@@ -747,7 +747,7 @@ if [ "$app_required" = true ]; then
     fail "Computer helper app has an invalid icon reference"
   if [ "$interaction_layout" = true ]; then
     report_progress 82 signatures
-    signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+    signer=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
     /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$signer\"" "$binary_file" ||
       fail "YCoding executable signature verification failed"
     if [ "$runtime_required" = true ]; then

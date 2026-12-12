@@ -14,7 +14,7 @@ digest() {
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 root=$(CDPATH= cd -- "$here/.." && pwd -P)
 version=${RELEASE_VERSION:-}
-signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+signer=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
 
 printf '%s\n' "$version" | LC_ALL=C awk '
   NR == 1 && /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/ {

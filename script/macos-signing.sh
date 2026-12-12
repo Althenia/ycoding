@@ -9,7 +9,7 @@ set -eu
 # The designated requirement is explicit: codesign otherwise derives it from the certificate chain
 # in the signer's keychain search list, which differs between the CI keychain and a workstation.
 
-signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+signer=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
 
 fail() {
   printf 'macOS signing: %s\n' "$1" >&2

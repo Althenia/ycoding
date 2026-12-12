@@ -12,8 +12,8 @@ const installer = path.join(import.meta.dir, "install.sh")
 const fixtureVersion = "0.7.0"
 const releaseListURL = "https://api.github.com/repos/Althenia/ycoding/releases?per_page=20"
 const macTest = process.platform === "darwin" ? test : test.skip
-const pinnedSigner = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85"
-const pinnedTest = process.env.YCODING_TEST_WITHOUT_SIGNING_IDENTITIES !== "1" && process.platform === "darwin" && Bun.spawnSync(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"]).stdout.toString().toLowerCase().includes(pinnedSigner) ? test : test.skip
+const pinnedSigner = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363"
+const pinnedTest = process.env.YCODING_TEST_WITHOUT_SIGNING_IDENTITIES !== "1" && process.platform === "darwin" && Bun.spawnSync(["/usr/bin/security", "find-identity", "-p", "codesigning"]).stdout.toString().toLowerCase().includes(pinnedSigner) ? test : test.skip
 setDefaultTimeout(30_000)
 
 afterEach(async () => {

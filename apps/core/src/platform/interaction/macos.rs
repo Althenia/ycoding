@@ -18,7 +18,7 @@ pub const APPLICATION: &str = "YCoding Interaction.app";
 pub const BUNDLE_ID: &str = "app.ycoding.interaction";
 pub const EXECUTABLE: &str = "ycoding-interaction";
 const HELPER_VERSION: u32 = 3;
-pub const SIGNING_SHA1: &str = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85";
+pub const SIGNING_SHA1: &str = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363";
 pub struct IsolatedConsent {
     link: Arc<Link>,
     candidate: String,

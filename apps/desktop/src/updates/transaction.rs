@@ -6,7 +6,7 @@ use std::{
 };
 
 const BUNDLE_ID: &str = "app.ycoding.desktop";
-const PIN: &str = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85";
+const PIN: &str = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {

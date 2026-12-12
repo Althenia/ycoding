@@ -158,7 +158,7 @@ impl Bundle {
             #[cfg(feature = "local-bundle")]
             const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop.local""#;
             #[cfg(not(feature = "local-bundle"))]
-            const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85""#;
+            const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363""#;
             let app = self.app.clone();
             let status = crate::runtime::timeout(
                 Duration::from_secs(20),

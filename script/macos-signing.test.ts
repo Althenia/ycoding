@@ -6,7 +6,7 @@ import { interactionApplication, interactionChromeHostIdentifier } from "./relea
 
 const root = path.resolve(import.meta.dir, "..")
 const contract = path.join(import.meta.dir, "macos-signing.sh")
-const signer = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85"
+const signer = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363"
 const bundles = new Set(["interaction", "desktop"])
 const components = ["cli", "runtime", "chrome-host", "interaction", "desktop"] as const
 const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-macos-signing-"))

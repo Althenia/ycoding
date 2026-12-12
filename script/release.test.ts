@@ -118,7 +118,7 @@ test("release source verification selects duplicate-pin and reclaim durability c
     run: [
       "pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)",
       'cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact',
-      "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_sync --exact",
+      "cargo test --locked --manifest-path Cargo.toml -p ycoding-store --lib -- engine::tests::empty_submissions_settle_without_the_sync_a_write_requires engine::tests::empty_submission_preserves_quick_repair_allocator_state --exact",
     ].join("\n") + "\n",
   })
 })
@@ -213,8 +213,8 @@ test("macOS release builds sign the app with the pinned release certificate and 
   const build = darwinBuild
   const importStep = darwinStep("Import macOS signing identity")
   const stage = build.split("      - name: Verify packaged macOS signatures")[1]?.split("      - name: Upload native archive")[0] ?? ""
-  expect(build).toContain("      YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing")
-  expect(build).toContain("      YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85\n")
+  expect(build).toContain("      YCODING_MACOS_SIGNING_IDENTITY: althenia.dev")
+  expect(build).toContain("      YCODING_MACOS_SIGNING_SHA1: f1e7c84dcbf980e9bfd3aa046f56111796a7d363\n")
   expect(importStep).toContain("YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}")
   expect(importStep).toContain("YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}")
   expect(importStep).toContain('test -n "$YCODING_MACOS_SIGNING_P12" || { echo "Missing YCODING_MACOS_SIGNING_P12 Actions secret" >&2; exit 1; }')
@@ -836,7 +836,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(compile).not.toContain("codesign")
   const stage = darwinStep("Sign and stage Apple Silicon release runtime")
   expect(stage).toContain("id: runtime")
-  const signer = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85"
+  const signer = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363"
   const stages = [
     'set -euo pipefail',
     'runtime="$RUNNER_TEMP/runtime-signing/ycoding-runtime"',
@@ -947,7 +947,7 @@ test("release workflow builds and archives the macOS Desktop app from its native
   const archive = 'bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64'
   expect(darwinStep("Build desktop app")).toContain(build)
   expect(darwinStep("Build desktop app")).toContain('--executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256"')
-  expect(darwinStep("Build desktop app")).toContain('--sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85')
+  expect(darwinStep("Build desktop app")).toContain('--sign-identity=f1e7c84dcbf980e9bfd3aa046f56111796a7d363')
   expect(jobStep(darwinJob, "Build desktop app").env).toEqual({
     YCODING_RELEASE_RUNTIME_DIR: "${{ runner.temp }}/release-runtime",
     RECEIPT_SHA256: "${{ steps.runtime.outputs.receipt-sha256 }}",
@@ -984,7 +984,7 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   const build = darwinStep("Build desktop app")
   const verify = darwinStep("Verify desktop signature")
   const cleanup = darwinStep("Remove macOS signing keychain")
-  expect(importStep).toContain("        env:\n          YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}\n          YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}\n          YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing\n          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85\n")
+  expect(importStep).toContain("        env:\n          YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}\n          YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}\n          YCODING_MACOS_SIGNING_IDENTITY: althenia.dev\n          YCODING_MACOS_SIGNING_SHA1: f1e7c84dcbf980e9bfd3aa046f56111796a7d363\n")
   for (const command of [
     'security create-keychain -p "$keychain_password" "$keychain"',
     'security import "$RUNNER_TEMP/ycoding-signing.p12" -k "$keychain" -P "$YCODING_MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign',
@@ -1000,14 +1000,14 @@ test("release workflow signs the desktop app with the pinned self-signed identit
   expect(outside).not.toContain("secrets.YCODING_MACOS_SIGNING_")
   expect(outside).not.toContain("YCODING_MACOS_SIGNING_P12")
   expect(outside).not.toContain("YCODING_MACOS_SIGNING_PASSWORD")
-  expect(build).toContain('--sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85')
+  expect(build).toContain('--sign-identity=f1e7c84dcbf980e9bfd3aa046f56111796a7d363')
   expect([...build.matchAll(/^          ([A-Z0-9_]+):/gm)].map((match) => match[1]).sort()).toEqual([
     "DESKTOP_LAUNCHER_SHA256", "RECEIPT_SHA256", "YCODING_RELEASE_RUNTIME_DIR",
   ])
-  expect(verify).toContain(`codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"`)
+  expect(verify).toContain(`codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"`)
   expect(cleanup).toContain("        if: always()\n")
   const archived = darwinStep("Verify archived Desktop signatures")
-  expect(archived).toContain('certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"')
+  expect(archived).toContain('certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"')
   expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$app"')
   expect(archived).toContain('runtime="$app/Contents/Resources/backend/ycoding-runtime"')
   expect(archived).toContain('executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json')
@@ -1034,7 +1034,7 @@ printf '%s\\n' VERIFIED
   expect(result.exitCode, result.stderr.toString()).toBe(status)
   expect(result.stdout.toString().trimEnd().split("\n")).toEqual([
     "--verify", "--deep", "--strict", "-R",
-    '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"',
+    '=identifier "app.ycoding.desktop" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"',
     "/tmp/release runner/desktop/YCoding Desktop.app",
     ...(status === 0 ? ["VERIFIED"] : []),
   ])

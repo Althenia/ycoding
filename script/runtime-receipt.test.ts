@@ -34,7 +34,7 @@ const appleReleaseShims = {
   lipo: '#!/bin/sh\n[ "$1" = -archs ] && printf "%s\\n" "${SHIM_BINARY_ARCH:-arm64}"\n',
   codesign: [
     '#!/bin/sh',
-    'requirement=\'identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"\'',
+    'requirement=\'identifier "app.ycoding.runtime" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"\'',
     '[ "${SHIM_SIGNATURE_OK:-true}" = true ] || exit 1',
     'case "$*" in',
     '  "--verify --strict -R =$requirement $5") [ -f "$5" ] ;;',

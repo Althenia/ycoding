@@ -280,7 +280,7 @@ async fn executable_named_calls_use_moq_and_preserve_goal_refusal() {
     );
 }
 
-const PINNED_SIGNER: &str = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85";
+const PINNED_SIGNER: &str = "f1e7c84dcbf980e9bfd3aa046f56111796a7d363";
 const RELEASE_LIST: &str = "https://api.github.com/repos/Althenia/ycoding/releases?per_page=20";
 const EXTENSION_FILES: [&str; 14] = [
     "icons/active-16.png",
@@ -394,7 +394,7 @@ fn pinned_signing() -> bool {
         return false;
     }
     let identities = std::process::Command::new("/usr/bin/security")
-        .args(["find-identity", "-v", "-p", "codesigning"])
+        .args(["find-identity", "-p", "codesigning"])
         .output()
         .unwrap();
     let available = String::from_utf8_lossy(&identities.stdout)

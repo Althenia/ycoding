@@ -215,7 +215,7 @@ jobs:
         run: |
           pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
           cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_sync --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-store --lib -- engine::tests::empty_submissions_settle_without_the_sync_a_write_requires engine::tests::empty_submission_preserves_quick_repair_allocator_state --exact
 
       - name: Verify installer and web assets
         if: matrix.suite == 'web'
@@ -360,8 +360,8 @@ jobs:
         env:
           YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}
           YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}
-          YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing
-          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+          YCODING_MACOS_SIGNING_IDENTITY: althenia.dev
+          YCODING_MACOS_SIGNING_SHA1: f1e7c84dcbf980e9bfd3aa046f56111796a7d363
         run: |
           set -euo pipefail
           test -n "$YCODING_MACOS_SIGNING_P12" || { echo "Missing YCODING_MACOS_SIGNING_P12 Actions secret" >&2; exit 1; }
@@ -388,7 +388,7 @@ jobs:
         run: |
           set -euo pipefail
           runtime="$RUNNER_TEMP/runtime-signing/ycoding-runtime"
-          requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"'
+          requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"'
           mkdir "$RUNNER_TEMP/runtime-signing"
           install -m 755 "$RUNNER_TEMP/ycoding-runtime" "$runtime"
           /bin/sh script/macos-signing.sh sign runtime "$runtime"
@@ -404,7 +404,7 @@ jobs:
           host="$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
           install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"
           /bin/sh script/macos-signing.sh sign chrome-host "$host"
-          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\"" "$host"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"f1e7c84dcbf980e9bfd3aa046f56111796a7d363\"" "$host"
 
       - name: Upload Apple Silicon release runtime
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -420,7 +420,7 @@ jobs:
 
       - name: Stage native executables
         env:
-          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+          YCODING_MACOS_SIGNING_SHA1: f1e7c84dcbf980e9bfd3aa046f56111796a7d363
           RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
         run: |
           set -euo pipefail
@@ -441,7 +441,7 @@ jobs:
 
       - name: Verify packaged macOS signatures
         env:
-          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+          YCODING_MACOS_SIGNING_SHA1: f1e7c84dcbf980e9bfd3aa046f56111796a7d363
         run: |
           set -euo pipefail
           payload=$(mktemp -d "$RUNNER_TEMP/ycoding-payload.XXXXXX")
@@ -473,7 +473,7 @@ jobs:
         run: |
           /bin/sh script/build-desktop-release.sh --outdir="$RUNNER_TEMP/desktop" \
             --executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256" \
-            --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+            --sign-identity=f1e7c84dcbf980e9bfd3aa046f56111796a7d363
 
       - name: Verify desktop backend version
         env:
@@ -487,7 +487,7 @@ jobs:
       - name: Verify desktop signature
         run: |
           set -euo pipefail
-          codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"
+          codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"
 
       - name: Upload Desktop build receipt
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -508,10 +508,10 @@ jobs:
           trap 'rm -rf -- "$payload"' EXIT
           tar -xf "dist/release-archive/desktop-darwin-arm64/YCoding-Desktop-v$RELEASE_VERSION-darwin-arm64.zip" -C "$payload"
           app="$payload/YCoding Desktop.app"
-          requirement='=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"'
+          requirement='=identifier "app.ycoding.desktop" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"'
           codesign --verify --deep --strict -R "$requirement" "$app"
           runtime="$app/Contents/Resources/backend/ycoding-runtime"
-          codesign --verify --strict -R '=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$runtime"
+          codesign --verify --strict -R '=identifier "app.ycoding.runtime" and certificate leaf = H"f1e7c84dcbf980e9bfd3aa046f56111796a7d363"' "$runtime"
           cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
           receipt="$RUNNER_TEMP/desktop/build-receipt.json"
           for entry in executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json; do
