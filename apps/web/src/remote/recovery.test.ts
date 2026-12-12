@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import type { Decision } from "@ycoding-ai/remote"
+import { isRemoteLatencySample, remotePayloadCodecs, type Decision } from "@ycoding-ai/remote"
+import { writeWireMessage } from "@ycoding-ai/remote/wire"
 import { MOQ_PUBLISH_DONE_GOING_AWAY, MOQ_REQUEST_ERROR_DOES_NOT_EXIST } from "../../../shared/src/protocol/v5/moq"
 import { storeTracksFixture, type TracksTask } from "../../test/tracks-store"
 import { fixtureSession, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
@@ -7,6 +8,53 @@ import type { RemoteStore } from "./store"
 import { promptReceipt, transcriptPresentation } from "./view-model"
 
 type Dispatch = Extract<Decision, { type: "dispatch" }>
+
+const transcriptSamples = (store: RemoteStore) =>
+  store.latency.snapshot().samples.flatMap((sample) => sample.kind === "client" && sample.metric === "transcript.load" ? [sample] : [])
+
+test.each([true, false])("open and switch time one confirmed head each, with uploads gated by consent (%s)", async (enabled) => {
+  const snapshots = new Map<string, () => void>()
+  const uploaded: unknown[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "telemetry.consent.get") {
+      peer.result(dispatch, { data: { noticeVersion: 1, consent: { enabled, noticeVersion: 1, decidedAt: 1 } } })
+      return true
+    }
+    if (request.operation === "telemetry.append") {
+      const samples = request.input?.samples
+      if (!Array.isArray(samples)) throw new Error("Missing telemetry samples")
+      uploaded.push(...samples)
+      peer.result(dispatch, { accepted: samples.length })
+      return true
+    }
+    if (request.operation !== "session.snapshot" || !request.sessionID || request.input?.before !== undefined) return false
+    const sessionID = request.sessionID
+    snapshots.set(sessionID, () => peer.result(dispatch, snapshot(sessionID, [], 0)))
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    expect(f.store.state().telemetryConsent.status).toBe(enabled ? "enabled" : "disabled")
+    const observed: number[] = []
+    for (const [sessionID, elapsed] of [["ses_a", 17], ["ses_b", 37]] as const) {
+      const opening = f.store.selectSession(sessionID)
+      await f.flushMicrotasks()
+      expect(snapshots.has(sessionID)).toBe(true)
+      await f.advance(elapsed)
+      expect(transcriptSamples(f.store).map((sample) => sample.durationMs)).toEqual(observed)
+      snapshots.get(sessionID)!()
+      await opening
+      observed.push(elapsed)
+      expect(f.store.state().live).toMatchObject({ sessionID, status: "live", verified: true })
+      expect(transcriptSamples(f.store).map((sample) => sample.durationMs)).toEqual(observed)
+    }
+    const expectedSamples = transcriptSamples(f.store)
+    await f.advance(40_000)
+    expect(uploaded.filter(isRemoteLatencySample).filter((sample) => sample.kind === "client" && sample.metric === "transcript.load"))
+      .toEqual(enabled ? expectedSamples : [])
+    if (!enabled) expect(uploaded).toEqual([])
+  } finally { f.cleanup() }
+})
 
 test("a failed watermark probe never turns inventory refresh into another head snapshot", async () => {
   let probes = 0
@@ -29,9 +77,16 @@ test("a failed watermark probe never turns inventory refresh into another head s
   } finally { f.cleanup() }
 })
 
-test("an inventory probe repairs a confirmed newer watermark only once while it is unchanged", async () => {
+test("inventory retries a failed snapshot at the same watermark and stops once it is covered", async () => {
   let watermark = 0
+  let heads = 0
   const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "session.snapshot" && request.sessionID === "ses_a") {
+      heads += 1
+      if (heads === 2) peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", ref: "fixture", message: "Snapshot temporarily unavailable" })
+      else peer.result(dispatch, snapshot("ses_a", [], watermark))
+      return true
+    }
     if (request.operation !== "session.log.read" || request.input?.execution !== true) return false
     peer.result(dispatch, { data: { items: [], watermark } })
     return true
@@ -44,24 +99,35 @@ test("an inventory probe repairs a confirmed newer watermark only once while it 
       f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
       await f.advance(1_000)
     }
-    expect(f.snapshotCounts.get("ses_a")).toBe(2)
-    expect(f.store.state().view?.watermark).toBe(0)
+    expect(heads).toBe(3)
+    expect(f.store.state().view?.watermark).toBe(7)
+    expect(transcriptSamples(f.store)).toHaveLength(2)
   } finally { f.cleanup() }
 })
 
-test("switching Sessions cancels an obsolete head instead of letting it replace the selected history", async () => {
+test.each([false, true])("switching Sessions cancels an obsolete head instead of letting it replace the selected history (conditional: %s)", async (conditional) => {
   let oldHead: string | undefined
+  const requests: { sessionID: string; knownHead: unknown }[] = []
   const f = storeTracksFixture({ respond(request, dispatch, peer) {
-    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    if (request.operation !== "session.snapshot" || !request.sessionID) return false
+    requests.push({ sessionID: request.sessionID, knownHead: request.input?.knownHead })
+    if (request.sessionID !== "ses_a") return false
+    if (conditional && requests.length === 1) {
+      peer.result(dispatch, { data: { ...snapshot("ses_a", [userMessage("msg_old", "Obsolete")], 5).data, headToken: "head-a" } })
+      return true
+    }
     oldHead = dispatch.requestID
     peer.holdMessages = true
-    peer.result(dispatch, snapshot("ses_a", [userMessage("msg_old", "Obsolete")], 10))
+    peer.result(dispatch, conditional ? { data: { ...snapshot("ses_a", [], 10).data, headUnchanged: true } }
+      : snapshot("ses_a", [userMessage("msg_old", "Obsolete")], 10))
     return true
   } })
   try {
-    const first = f.store.selectSession("ses_a")
+    if (conditional) await f.store.selectSession("ses_a")
+    const first = conditional ? f.store.reloadMessages() : f.store.selectSession("ses_a")
     await f.flushMicrotasks()
     expect(oldHead).toBeDefined()
+    expect(transcriptSamples(f.store)).toHaveLength(conditional ? 1 : 0)
     const peer = f.sockets[0]!
     const second = f.store.selectSession("ses_b")
     expect(peer.sent.flatMap(({ body }) => body.case === "control" && body.value.kind.case === "cancel" ? [body.value.kind.value.target] : []))
@@ -74,19 +140,180 @@ test("switching Sessions cancels an obsolete head instead of letting it replace 
     expect(f.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(false)
     expect(f.store.state().live).toMatchObject({ sessionID: "ses_b", status: "live", verified: true })
     expect(f.snapshotCounts.get("ses_b")).toBe(1)
+    expect(transcriptSamples(f.store)).toHaveLength(conditional ? 2 : 1)
+    expect(requests).toEqual(conditional ? [{ sessionID: "ses_a", knownHead: "" }, { sessionID: "ses_a", knownHead: "head-a" }, { sessionID: "ses_b", knownHead: "" }]
+      : [{ sessionID: "ses_a", knownHead: "" }, { sessionID: "ses_b", knownHead: "" }])
     expect(peer.failures).toEqual([])
   } finally { f.cleanup() }
 })
 
 const userMessage = (id: string, text: string) => ({ id, type: "user", text, files: [], agents: [], time: { created: 1 } })
+const assistantMessage = (id: string, text: string) => ({ id, type: "assistant", agent: "build", model: { providerID: "openai", id: "gpt-5" },
+  content: [{ type: "text", text }], time: { created: 2 } })
 
-const snapshot = (sessionID: string, messages: readonly unknown[], seq: number, sourceEpoch = fixtureSourceEpoch) => ({
+const snapshot = (sessionID: string, messages: readonly unknown[], seq: number, sourceEpoch = fixtureSourceEpoch, before?: string) => ({
   data: {
     sourceEpoch,
     session: fixtureSession(sessionID),
     messages,
+    ...(before === undefined ? {} : { before }),
     watermark: { type: "log.synced", aggregateID: sessionID, seq },
   },
+})
+
+test("a matching head transfers only the header and watermark and retains the canonical window and older cursor", async () => {
+  const headRequests: { knownHead: unknown; limit: unknown }[] = []
+  const pageRequests: unknown[] = []
+  const bytes: number[] = []
+  const codec = remotePayloadCodecs.get("session.snapshot")!.result
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    if (request.input?.before !== undefined) {
+      pageRequests.push(request.input.before)
+      peer.result(dispatch, snapshot("ses_a", [userMessage("msg_1", "older")], 4, fixtureSourceEpoch, "before_older"))
+      return true
+    }
+    headRequests.push({ knownHead: request.input?.knownHead, limit: request.input?.limit })
+    const { data } = snapshot("ses_a", [], 9)
+    const result = request.input?.knownHead === "head-1"
+      ? { data: { ...data, session: { ...data.session, title: "New header" }, headUnchanged: true } }
+      : { data: { ...snapshot("ses_a", [assistantMessage("msg_2", "canonical ".repeat(640))], 4, fixtureSourceEpoch, "before_head").data, headToken: "head-1" } }
+    bytes.push(codec.encode(writeWireMessage(codec.schema, result)).byteLength)
+    peer.result(dispatch, result)
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    await f.store.loadOlderMessages()
+    const rows = f.store.state().view?.messages
+    const visible: string[][] = []
+    const unsubscribe = f.store.subscribe(() => visible.push(f.store.state().view?.messages.map((row) => row.id) ?? []))
+    try { await f.store.reloadMessages() } finally { unsubscribe() }
+    expect(headRequests.map((request) => request.knownHead)).toEqual(["", "head-1"])
+    expect(headRequests[1]?.limit).toBe(headRequests[0]?.limit)
+    expect(f.store.state().view).toMatchObject({ title: "New header", watermark: 9 })
+    expect(f.store.state().selectedSessionInfo?.title).toBe("New header")
+    expect(f.store.state().view?.messages).toBe(rows)
+    expect(visible.every((ids) => ids.length === 2)).toBe(true)
+    expect(f.store.state().history?.before).toBe("before_older")
+    expect(bytes[1]).toBeGreaterThan(0)
+    expect(bytes[1]).toBeLessThan(bytes[0]! / 4)
+    await f.store.loadOlderMessages()
+    expect(pageRequests).toEqual(["before_head", "before_older"])
+  } finally { f.cleanup() }
+})
+
+test("a live mutation invalidates an in-flight match and the repair sends no stale validator", async () => {
+  const requests: unknown[] = []
+  let match: (() => void) | undefined
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    requests.push(request.input?.knownHead)
+    if (request.input?.knownHead === "head-1") {
+      match = () => peer.result(dispatch, { data: { ...snapshot("ses_a", [], 3).data, headUnchanged: true } })
+    } else {
+      const first = requests.length === 1
+      peer.result(dispatch, { data: { ...snapshot("ses_a", [userMessage(first ? "msg_1" : "msg_2", "confirmed")], first ? 1 : 4).data,
+        headToken: first ? "head-1" : "head-2" } })
+    }
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    const reload = f.store.reloadMessages()
+    await f.flushMicrotasks()
+    expect(match).toBeDefined()
+    f.sockets[0]!.events("ses_a", [{
+      id: "evt_live_delta", created: f.clock.now, sourceEpoch: fixtureSourceEpoch, type: "session.text.delta",
+      data: { sessionID: "ses_a", assistantMessageID: "msg_live", ordinal: 0, delta: "live" },
+    }])
+    await f.advance(5)
+    expect(f.store.state().view?.messages.at(-1)?.id).toBe("msg_live")
+    match!()
+    await reload
+    expect(requests).toEqual(["", "head-1", ""])
+    expect(f.store.state().view?.messages.map((row) => row.id)).toEqual(["msg_2", "msg_live"])
+    expect(f.store.state().view?.watermark).toBe(4)
+  } finally { f.cleanup() }
+})
+
+test.each([fixtureSourceEpoch, "replacement"])("an unverifiable match repairs once and an old peer still returns ordinary heads (%s)", async (epoch) => {
+  const requests: unknown[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    requests.push(request.input?.knownHead)
+    if (requests.length === 1) peer.result(dispatch, { data: { ...snapshot("ses_a", [userMessage("msg_1", "old")], 5).data, headToken: "head-1" } })
+    else if (requests.length === 2) peer.result(dispatch, { data: { ...snapshot("ses_a", [], 3, epoch).data, headUnchanged: true } })
+    else peer.result(dispatch, snapshot("ses_a", [userMessage("msg_2", "full")], epoch === fixtureSourceEpoch ? 6 : 3, epoch))
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    await f.store.reloadMessages()
+    expect(requests).toEqual(["", "head-1", ""])
+    expect(f.store.state().view).toMatchObject({ sourceEpoch: epoch, watermark: epoch === fixtureSourceEpoch ? 6 : 3, messages: [{ id: "msg_2" }] })
+    await f.store.reloadMessages()
+    expect(requests).toEqual(["", "head-1", "", ""])
+  } finally { f.cleanup() }
+})
+
+test("a sparse durable sequence advances the view without rereading the head", async () => {
+  const f = storeTracksFixture()
+  try {
+    await f.store.selectSession("ses_a")
+    f.sockets[0]!.events("ses_a", [1, 3].map((seq) => ({
+      id: `evt_rename_${seq}`, type: "session.renamed", created: f.clock.now, sourceEpoch: fixtureSourceEpoch,
+      durable: { aggregateID: "ses_a", seq, version: 1 }, data: { sessionID: "ses_a", title: `Title ${seq}` },
+    })))
+    await f.advance(10)
+    expect(f.store.state().view).toMatchObject({ title: "Title 3", watermark: 3 })
+    expect(f.snapshotCounts.get("ses_a")).toBe(1)
+  } finally { f.cleanup() }
+})
+
+test.each([undefined, "before_older"])("a refreshed head preserves the joined history and its cursor (%s)", async (olderBefore) => {
+  let head = 0
+  const olderCursors: string[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation !== "session.snapshot" || request.sessionID !== "ses_a") return false
+    const cursor = request.input?.before
+    if (typeof cursor === "string") {
+      olderCursors.push(cursor)
+      peer.result(dispatch, snapshot("ses_a", [userMessage(cursor === "before_head" ? "msg_1" : "msg_0", "older")], 3, fixtureSourceEpoch,
+        cursor === "before_head" ? olderBefore : undefined))
+      return true
+    }
+    head += 1
+    peer.result(dispatch, head === 1
+      ? snapshot("ses_a", [userMessage("msg_2", "keep"), userMessage("msg_3", "old")], 3, fixtureSourceEpoch, "before_head")
+      : head === 2
+        ? snapshot("ses_a", [userMessage("msg_3", "updated"), userMessage("msg_4", "new")], 4, fixtureSourceEpoch, "before_shifted")
+        : snapshot("ses_a", [assistantMessage("msg_9", "disjoint")], 9, fixtureSourceEpoch, "before_disjoint"))
+    return true
+  } })
+  try {
+    await f.store.selectSession("ses_a")
+    await f.store.loadOlderMessages()
+    expect(transcriptSamples(f.store)).toHaveLength(1)
+    await f.store.reloadMessages()
+    expect(f.store.state().view?.messages).toMatchObject([
+      { id: "msg_1" }, { id: "msg_2" }, { id: "msg_3", text: "updated" }, { id: "msg_4" },
+    ])
+    expect(f.store.state().history?.before).toBe(olderBefore)
+    await f.store.loadOlderMessages()
+    expect(transcriptSamples(f.store)).toHaveLength(2)
+    expect(olderCursors).toEqual(olderBefore === undefined ? ["before_head"] : ["before_head", olderBefore])
+    f.sockets[0]!.events("ses_a", [{
+      id: "evt_unjoined_delta", created: f.clock.now, sourceEpoch: fixtureSourceEpoch, type: "session.text.delta",
+      data: { sessionID: "ses_a", assistantMessageID: "msg_9", ordinal: 0, delta: "preview" },
+    }])
+    await f.advance(10)
+    expect(f.store.state().view?.messages.at(-1)?.id).toBe("msg_9")
+    await f.store.reloadMessages()
+    expect(f.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_9"])
+    expect(f.store.state().history?.before).toBe("before_disjoint")
+    expect(transcriptSamples(f.store)).toHaveLength(3)
+  } finally { f.cleanup() }
 })
 
 const busy = (sessionID: string, id: string, at: number) => ({
@@ -238,9 +465,10 @@ describe("selected Session recovery", () => {
     }
   })
 
-  test("a backend source change resynchronizes from the new snapshot and the previous watermark", async () => {
+  test.each([3, 103])("a backend source change discards old rows, fragments, and cursors at watermark %d", async (newWatermark) => {
     const logs: { readonly socket: number; readonly after: unknown }[] = []
     const sockets: BinarySocket[] = []
+    const assistant = assistantMessage("msg_reply", "")
     const f = storeTracksFixture({
       sourceEpoch: (index) => `source-${index}`,
       respond: (request, dispatch, peer) => {
@@ -248,8 +476,10 @@ describe("selected Session recovery", () => {
         const index = sockets.indexOf(peer)
         if (request.operation === "session.snapshot" && request.sessionID === "ses_a") {
           peer.result(dispatch, index === 0
-            ? snapshot("ses_a", [userMessage("msg_1", "before")], 1, "source-0")
-            : snapshot("ses_a", [userMessage("msg_1", "before"), userMessage("msg_2", "while away")], 3, "source-1"))
+            ? request.input?.before === "before_old"
+              ? snapshot("ses_a", [userMessage("msg_paged", "older")], 100, "source-0")
+              : snapshot("ses_a", [userMessage("msg_1", "before"), assistant], 100, "source-0", "before_old")
+            : snapshot("ses_a", [userMessage("msg_2", "while away"), assistant], newWatermark, "source-1"))
           return true
         }
         if (request.operation === "session.log.read" && request.sessionID === "ses_a") {
@@ -262,12 +492,18 @@ describe("selected Session recovery", () => {
     try {
       await f.flushMicrotasks()
       await f.store.selectSession("ses_a")
+      await f.store.loadOlderMessages()
+      f.sockets[0]!.events("ses_a", [{
+        id: "evt_old_delta", created: f.clock.now, sourceEpoch: "source-0", type: "session.text.delta",
+        data: { sessionID: "ses_a", assistantMessageID: "msg_reply", ordinal: 0, delta: "old fragment" },
+      }])
       await f.advance(10)
-      expect(f.store.state().view?.watermark).toBe(1)
+      expect(f.store.state().view?.watermark).toBe(100)
+      expect(f.store.state().view?.messages.at(-1)).toMatchObject({ id: "msg_reply", parts: [{ text: "old fragment" }] })
 
       f.sockets[0]!.drop(1012, "EPOCH:source-epoch-changed")
       await f.advance(10)
-      expect(f.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_1"])
+      expect(f.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_paged", "msg_1", "msg_reply"])
       expect(presentation(f.store)).toMatchObject({ verified: true })
       expect(f.store.state().lastRelayDrop).toEqual({ code: 1012, reason: "EPOCH:source-epoch-changed" })
 
@@ -276,10 +512,12 @@ describe("selected Session recovery", () => {
       await f.advance(10)
 
       expect(f.subscribes(f.sockets[1]!, "session/ses_a/live")).toHaveLength(1)
-      expect(f.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_1", "msg_2"])
-      expect(f.store.state().view?.watermark).toBe(3)
+      expect(f.store.state().view?.messages.map((message) => message.id)).toEqual(["msg_2", "msg_reply"])
+      expect(f.store.state().view?.messages.at(-1)).toMatchObject({ id: "msg_reply", parts: [{ text: "" }] })
+      expect(f.store.state().view?.watermark).toBe(newWatermark)
       expect(f.store.state().view?.sourceEpoch).toBe("source-1")
-      expect(logs).toContainEqual({ socket: 1, after: 1 })
+      expect(logs).toContainEqual({ socket: 0, after: 100 })
+      expect(logs).not.toContainEqual({ socket: 1, after: 100 })
       expect(f.store.state().live).toMatchObject({ sessionID: "ses_a", status: "live", verified: true })
     } finally {
       f.cleanup()

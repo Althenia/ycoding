@@ -16,6 +16,15 @@ async fn bounded<F: std::future::Future>(future: F) -> F::Output {
 }
 
 fn snapshot_request(session: &str, limit: Option<u64>, before: Option<&str>) -> Vec<u8> {
+    snapshot_query(session, limit, before, None)
+}
+
+fn snapshot_query(
+    session: &str,
+    limit: Option<u64>,
+    before: Option<&str>,
+    known_head: Option<&str>,
+) -> Vec<u8> {
     v5::SessionSnapshotRequest {
         params: v5::SessionSnapshotRequestParams {
             session_id: text(session),
@@ -23,6 +32,7 @@ fn snapshot_request(session: &str, limit: Option<u64>, before: Option<&str>) -> 
         query: v5::SessionSnapshotQuery {
             limit,
             before: before.map(text),
+            known_head: known_head.map(text),
         },
     }
     .encode_to_vec()
@@ -33,6 +43,30 @@ fn synthetic_text(info: &v5::SessionMessageInfo) -> String {
         panic!("expected a synthetic message");
     };
     units(&synthetic.text)
+}
+
+async fn snapshot_reply(
+    client: &mut Client,
+    session: &str,
+    limit: Option<u64>,
+    before: Option<&str>,
+    known_head: Option<&str>,
+) -> (v5::SessionProjection, usize) {
+    use ycoding_protocol::connection::Outcome;
+
+    let reply = client
+        .call(
+            "session.snapshot",
+            session_scope(session),
+            snapshot_query(session, limit, before, known_head),
+        )
+        .await;
+    let bytes = match &reply {
+        Outcome::Success { payload, .. } => payload.payload.len(),
+        Outcome::BulkSuccess { bytes, .. } => bytes.len(),
+        other => panic!("expected snapshot success, got {other:?}"),
+    };
+    (success::<v5::SessionSnapshotResult>(reply).data, bytes)
 }
 
 #[compio::test]
@@ -148,6 +182,154 @@ async fn snapshot_limit_one_preserves_instruction_notices_and_backward_wire_cove
         );
         server.shutdown().await.unwrap();
     })
+    .await;
+}
+
+#[compio::test]
+async fn conditional_snapshot_elides_only_the_matching_resident_head() {
+    use ycoding_core::ycoding_schema::{model, provider_request, session as session_type};
+    use ycoding_core::ycoding_store::session::{MessageTable, reserve_sequence};
+
+    bounded(Box::pin(async {
+        let session = "ses_conditional_head";
+        let other = "ses_other_conditional_head";
+        for owner in [session, other] {
+            insert_session(owner, "/project", None).await;
+        }
+        let body = "message payload ".repeat(500);
+        let data = format!(r#"{{"text":"{body}","time":{{"created":1}}}}"#);
+        let messages = [(session, 3), (other, 2)]
+            .into_iter()
+            .flat_map(|(owner, count)| {
+                let data = &data;
+                (1..=count).map(move |seq| {
+                    message(owner, &format!("msg_{owner}_{seq}"), "synthetic", seq, data)
+                })
+            })
+            .collect::<Vec<_>>();
+        world()
+            .store
+            .submit(move |tx| {
+                for row in &messages {
+                    MessageTable::insert(tx, row)?;
+                }
+                for owner in [session, other] {
+                    reserve_sequence(tx, &owner.into(), 9)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let mut other_source = services(LocalAuth::disabled(), true);
+        other_source.identity.source_epoch = "alternate-source-epoch".into();
+        let other_server = start(other_source, standard().unwrap()).await;
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let mut other_client = Client::open(other_server.address(), &[]).await.unwrap();
+        let (full, full_bytes) =
+            snapshot_reply(&mut client, session, Some(2), None, Some("")).await;
+        let token = units(full.head_token.as_ref().unwrap());
+        assert!(!token.is_empty());
+        assert_eq!(full.head_unchanged, None);
+        assert_eq!(full.messages.items.len(), 2);
+        assert_eq!(full.watermark.seq, Some(9));
+        let cursor = units(full.before.as_ref().unwrap());
+
+        let (hit, hit_bytes) =
+            snapshot_reply(&mut client, session, Some(2), None, Some(&token)).await;
+        assert_eq!(hit.head_token, full.head_token);
+        assert_eq!(hit.head_unchanged, Some(true));
+        assert!(hit.messages.items.is_empty());
+        assert!(hit.before.is_none());
+        assert_eq!(hit.source_epoch, full.source_epoch);
+        assert_eq!(hit.session, full.session);
+        assert_eq!(hit.watermark, full.watermark);
+        assert_eq!(hit.generation_speed, full.generation_speed);
+        assert_eq!(hit.prediction, full.prediction);
+        println!(
+            "conditional snapshot protobuf body bytes: full={full_bytes}, unchanged={hit_bytes}"
+        );
+        assert!(
+            hit_bytes * 4 < full_bytes,
+            "hit {hit_bytes}, full {full_bytes}"
+        );
+
+        let meter = world().core.generation.start(
+            session_type::Id::new(session).unwrap(),
+            provider_request::Id::new("prq_conditional_head").unwrap(),
+            1,
+            model::Ref::decode(&parse_json(r#"{"providerID":"p1","id":"m1"}"#).unwrap()).unwrap(),
+            std::sync::Arc::new(|| 1),
+        );
+        let (live, _) = snapshot_reply(&mut client, session, Some(2), None, Some(&token)).await;
+        assert_eq!(live.head_unchanged, Some(true));
+        assert!(live.messages.items.is_empty());
+        assert_eq!(
+            units(&live.generation_speed.unwrap().live.unwrap().request_id),
+            "prq_conditional_head"
+        );
+        drop(meter);
+
+        let (legacy, _) = snapshot_reply(&mut client, session, Some(2), None, None).await;
+        let mut comparable = full.clone();
+        comparable.head_token = None;
+        assert_eq!(legacy, comparable);
+        let (unknown, _) =
+            snapshot_reply(&mut client, session, Some(2), None, Some("unknown")).await;
+        assert_eq!(unknown, full);
+
+        for (owner, limit, expected) in [(session, 1, 1), (other, 2, 2)] {
+            let (miss, _) =
+                snapshot_reply(&mut client, owner, Some(limit), None, Some(&token)).await;
+            assert_ne!(miss.head_token.unwrap(), text(&token));
+            assert_eq!(miss.head_unchanged, None);
+            assert_eq!(miss.messages.items.len(), expected);
+        }
+        let (miss, _) =
+            snapshot_reply(&mut other_client, session, Some(2), None, Some(&token)).await;
+        assert_eq!(units(&miss.source_epoch), "alternate-source-epoch");
+        assert_ne!(miss.head_token.unwrap(), text(&token));
+        assert_eq!(miss.head_unchanged, None);
+        assert_eq!(miss.messages, full.messages);
+
+        let (older, _) =
+            snapshot_reply(&mut client, session, Some(2), Some(&cursor), Some(&token)).await;
+        assert_eq!(older.messages.items.len(), 1);
+        assert!(older.before.is_none());
+        assert_eq!(older.head_token, None);
+        assert_eq!(older.head_unchanged, None);
+        let (wider, _) = snapshot_reply(&mut client, session, Some(101), None, Some(&token)).await;
+        assert_eq!(wider.messages.items.len(), 3);
+        assert_eq!(wider.head_token, None);
+        assert_eq!(wider.head_unchanged, None);
+
+        let changed = message(
+            session,
+            &format!("msg_{session}_3"),
+            "synthetic",
+            3,
+            r#"{"text":"Edited at the same watermark","time":{"created":1}}"#,
+        );
+        world()
+            .store
+            .submit(move |tx| MessageTable::put(tx, &changed))
+            .unwrap()
+            .await
+            .unwrap();
+        let (updated, _) = snapshot_reply(&mut client, session, Some(2), None, Some(&token)).await;
+        assert_ne!(updated.head_token.unwrap(), text(&token));
+        assert_eq!(updated.head_unchanged, None);
+        assert_eq!(updated.watermark, full.watermark);
+        assert_eq!(updated.before, full.before);
+        assert_eq!(
+            synthetic_text(updated.messages.items.last().unwrap()),
+            "Edited at the same watermark"
+        );
+        other_server.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    }))
     .await;
 }
 
@@ -426,7 +608,7 @@ async fn snapshot_windows_fit_the_field_bound_and_oversized_reads_fail_alone() {
             .send(
                 "session.snapshot",
                 session_scope(session),
-                snapshot_request(session, None, None),
+                snapshot_query(session, None, None, Some("")),
             )
             .await;
         let newest: v5::SessionSnapshotResult = success(client.settle(&id).await);
@@ -439,6 +621,7 @@ async fn snapshot_windows_fit_the_field_bound_and_oversized_reads_fail_alone() {
         );
         let window = newest.data.messages.items.len();
         assert!((1..12).contains(&window), "window {window}");
+        assert!(newest.data.head_token.is_none());
         let mut ids = newest
             .data
             .messages
@@ -618,6 +801,22 @@ async fn snapshot_single_oversized_message_preserves_older_page() {
                 panic!("expected original metadata");
             };
         assert_eq!(values.len(), 40_000);
+        let values = (0..40_000).map(|value| value.to_string()).collect::<Vec<_>>().join(",");
+        insert_message(
+            session,
+            "msg_snapshot_oversized_head",
+            "agent-switched",
+            5,
+            &format!(r#"{{"time":{{"created":5}},"agent":"build","metadata":{{"values":[{values}]}}}}"#),
+        ).await;
+        let (preview, _) = snapshot_reply(&mut client, session, Some(1), None, Some("")).await;
+        assert_eq!(preview.messages.items.len(), 1);
+        let Some(v5::session_message_info::Kind::Value5(notice)) = &preview.messages.items[0].kind else {
+            panic!("expected an omission preview for the oversized head");
+        };
+        assert_eq!(units(&notice.id), "msg_snapshot_oversized_head");
+        assert!(preview.before.is_some());
+        assert!(preview.head_token.is_none());
         server.shutdown().await.unwrap();
     })
     .await;

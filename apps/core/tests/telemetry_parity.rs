@@ -32,6 +32,8 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<resources::RequestTable>(),
         TableDeclaration::of::<resources::UsageTable>(),
         TableDeclaration::of::<resources::UsageAnalyticsRequestTable>(),
+        TableDeclaration::of::<resources::ProviderQuotaSnapshotTable>(),
+        TableDeclaration::of::<resources::ProviderQuotaSampleTable>(),
         TableDeclaration::of::<ycoding_store::project::ProjectTable>(),
         TableDeclaration::of::<ycoding_store::session::SessionTable>(),
         TableDeclaration::of::<ycoding_store::session::TaskTable>(),

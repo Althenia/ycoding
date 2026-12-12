@@ -374,3 +374,306 @@ async fn revert_stage_and_clear_move_real_files_between_snapshots() {
     assert_eq!(fixture.read("project/tracked.txt"), "two\n");
     assert!(service.get(&session).unwrap().unwrap().revert.is_none());
 }
+
+#[compio::test]
+#[ignore = "manual staged transcript benchmark"]
+async fn staged_transcript_benchmark() {
+    use std::{future::Future, time::Instant};
+    use ycoding_core::generation_activity;
+    use ycoding_store::session::reserve_sequence;
+
+    const SAMPLES: usize = 30;
+    const MESSAGES: usize = 200;
+    const TEXT_BYTES: usize = 10_000;
+    let store = support::store();
+    let payload = "word ".repeat(TEXT_BYTES / 5);
+    let data = parse_json(&format!(r#"{{"text":"{payload}","time":{{"created":1}}}}"#)).unwrap();
+    store
+        .submit(move |tx| {
+            for session in ["ses_one", "ses_two"] {
+                reserve_sequence(tx, &session.into(), MESSAGES as i64)?;
+                for seq in 1..=MESSAGES {
+                    MessageTable::insert(
+                        tx,
+                        &Message {
+                            id: format!("msg_{session}_{seq:04}").into(),
+                            session_id: session.into(),
+                            type_: "synthetic".into(),
+                            seq: seq as i64,
+                            time_created: seq as i64,
+                            time_updated: seq as i64,
+                            data: data.clone(),
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let activity = generation_activity::Service::new(0, 0);
+    let ids = [
+        session::Id::new("ses_one").unwrap(),
+        session::Id::new("ses_two").unwrap(),
+    ];
+    fn report(name: &str, values: &mut [f64]) {
+        values.sort_by(f64::total_cmp);
+        println!(
+            "{name}: n={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+            values.len(),
+            values[values.len() / 2],
+            values[(values.len() * 95).div_ceil(100) - 1],
+            values[values.len() - 1]
+        );
+    }
+    println!(
+        "input: sessions=2 messages_per_session={MESSAGES} text_bytes_per_session={} approximate_tokens_per_session={} heuristic_bytes_per_token=4 samples={SAMPLES}",
+        MESSAGES * TEXT_BYTES,
+        MESSAGES * TEXT_BYTES / 4
+    );
+    for (name, limit) in [("open_small", 10), ("open_default", 100)] {
+        let mut values = Vec::new();
+        for sample in 0..SAMPLES {
+            let service = Service::new(store.client());
+            let start = Instant::now();
+            let snapshot = service
+                .snapshot_staged_async(&ids[sample % ids.len()], limit, None, &activity)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.messages.len(), limit);
+            values.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(name, &mut values);
+    }
+    let service = Service::new(store.client());
+    for id in &ids {
+        service
+            .snapshot_staged_async(id, 100, None, &activity)
+            .await
+            .unwrap();
+    }
+    for (name, limit) in [("switch_small", 10), ("switch_default", 100)] {
+        let mut values = Vec::new();
+        for sample in 0..SAMPLES {
+            let id = &ids[sample % ids.len()];
+            let start = Instant::now();
+            let snapshot = service
+                .snapshot_staged_async(id, limit, None, &activity)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.messages.len(), limit);
+            values.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(name, &mut values);
+    }
+    for (name, limit) in [("dirty_small", 10), ("dirty_default", 100)] {
+        let mut values = Vec::new();
+        let mut updates = Vec::new();
+        for sample in 0..SAMPLES {
+            let session = if sample % 2 == 0 {
+                "ses_one"
+            } else {
+                "ses_two"
+            };
+            let start = Instant::now();
+            store
+                .submit(move |tx| {
+                    let message = Message {
+                        id: format!("msg_{session}_{MESSAGES:04}").into(),
+                        session_id: session.into(),
+                        type_: "synthetic".into(),
+                        seq: MESSAGES as i64,
+                        time_created: MESSAGES as i64,
+                        time_updated: sample as i64 + 1001,
+                        data: parse_json(&format!(
+                            r#"{{"text":"{}","time":{{"created":1}}}}"#,
+                            "word ".repeat(TEXT_BYTES / 5)
+                        ))
+                        .unwrap(),
+                    };
+                    MessageTable::put(tx, &message)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            updates.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = Instant::now();
+            let snapshot = service
+                .snapshot_staged_async(&ids[sample % 2], limit, None, &activity)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.messages.len(), limit);
+            values.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        report(name, &mut values);
+        report(&format!("{name}_update"), &mut updates);
+    }
+    let mut values = Vec::new();
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        let (one, two) = futures_util::future::join(
+            service.snapshot_staged_async(&ids[0], 100, None, &activity),
+            service.snapshot_staged_async(&ids[1], 100, None, &activity),
+        )
+        .await;
+        assert_eq!(one.unwrap().messages.len(), 100);
+        assert_eq!(two.unwrap().messages.len(), 100);
+        values.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    report("concurrent_default_pair", &mut values);
+
+    let mut concurrent_reads = Vec::new();
+    let mut concurrent_updates = Vec::new();
+    for sample in 0..SAMPLES {
+        let expected = format!("updated-{sample} {}", "word ".repeat(TEXT_BYTES / 5));
+        let text = expected.clone();
+        let sequence = MESSAGES as i64 + sample as i64 + 1;
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (polled_tx, polled_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let update_start = Instant::now();
+        let receipt = store
+            .submit(move |tx| {
+                MessageTable::put(
+                    tx,
+                    &Message {
+                        id: format!("msg_ses_one_{MESSAGES:04}").into(),
+                        session_id: "ses_one".into(),
+                        type_: "synthetic".into(),
+                        seq: MESSAGES as i64,
+                        time_created: MESSAGES as i64,
+                        time_updated: sequence,
+                        data: parse_json(&format!(r#"{{"text":"{text}","time":{{"created":1}}}}"#))
+                            .unwrap(),
+                    },
+                )?;
+                reserve_sequence(tx, &"ses_one".into(), sequence)?;
+                entered_tx.try_send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        entered_rx.recv().await.unwrap();
+        let read_start = Instant::now();
+        let mut read = Box::pin(service.snapshot_staged_async(&ids[1], 100, None, &activity));
+        let (hot, ()) = futures_util::future::join(
+            futures_util::future::poll_fn(|cx| {
+                let _ = polled_tx.try_send(());
+                read.as_mut().poll(cx)
+            }),
+            async {
+                polled_rx.recv().await.unwrap();
+                release_tx.send(()).unwrap();
+            },
+        )
+        .await;
+        concurrent_reads.push(read_start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hot.unwrap().messages.len(), 100);
+        receipt.await.unwrap();
+        concurrent_updates.push(update_start.elapsed().as_secs_f64() * 1000.0);
+        let updated = service
+            .snapshot_staged_async(&ids[0], 100, None, &activity)
+            .await
+            .unwrap();
+        assert_eq!(updated.watermark, Some(sequence));
+        assert!(updated.messages.iter().any(|message| matches!(message,
+            session_message::Info::Synthetic(row) if row.text.as_str() == Some(expected.as_str())
+        )));
+    }
+    report(
+        "hot_unrelated_read_during_large_write",
+        &mut concurrent_reads,
+    );
+    report("large_write_with_hot_read", &mut concurrent_updates);
+    let metrics = store.client().storage_metrics().unwrap();
+    println!(
+        "in_memory_storage: physical_bytes={} logical_live_bytes={} index_bytes={} active_snapshots={} committed_writes={}",
+        metrics.physical_bytes,
+        metrics.logical_live_bytes,
+        metrics.index_bytes,
+        metrics.active_snapshots,
+        metrics.committed_writes
+    );
+    drop(service);
+    store.shutdown().unwrap();
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("benchmark.redb");
+    let catalog = ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core);
+    let file_store = ycoding_store::Store::initialize(
+        &path,
+        ycoding_store::Options::core(),
+        catalog,
+        ycoding_store::Metadata::new([73; 16], 1),
+    )
+    .unwrap();
+    file_store
+        .submit(|tx| {
+            ycoding_store::project::ProjectTable::insert(
+                tx,
+                &ycoding_store::project::Project {
+                    id: "prj_one".into(),
+                    worktree: "/project".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            ycoding_store::session::SessionTable::insert(tx, &support::record("ses_one"))?;
+            reserve_sequence(tx, &"ses_one".into(), MESSAGES as i64)?;
+            let text = "word ".repeat(TEXT_BYTES / 5);
+            let data =
+                parse_json(&format!(r#"{{"text":"{text}","time":{{"created":1}}}}"#)).unwrap();
+            for seq in 1..=MESSAGES {
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: format!("msg_ses_one_{seq:04}").into(),
+                        session_id: "ses_one".into(),
+                        type_: "synthetic".into(),
+                        seq: seq as i64,
+                        time_created: seq as i64,
+                        time_updated: seq as i64,
+                        data: data.clone(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    file_store.shutdown().unwrap();
+    let file_bytes = fs::metadata(&path).unwrap().len();
+    let reopen_start = Instant::now();
+    let file_store =
+        ycoding_store::Store::open(&path, ycoding_store::Options::core(), catalog).unwrap();
+    let reopen_ms = reopen_start.elapsed().as_secs_f64() * 1000.0;
+    let file_service = Service::new(file_store.client());
+    let open_start = Instant::now();
+    let reopened = file_service
+        .snapshot_staged_async(&ids[0], 100, None, &activity)
+        .await
+        .unwrap();
+    let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(reopened.messages.len(), 100);
+    assert_eq!(reopened.watermark, Some(MESSAGES as i64));
+    let metrics = file_store.client().storage_metrics().unwrap();
+    println!(
+        "file_reopen: n=1 store_open_ms={reopen_ms:.3} staged_open_ms={open_ms:.3} file_bytes={file_bytes} logical_live_bytes={} index_bytes={} active_snapshots={}",
+        metrics.logical_live_bytes, metrics.index_bytes, metrics.active_snapshots
+    );
+    drop(file_service);
+    file_store.shutdown().unwrap();
+}
+
+#[path = "session_snapshot/pressure.rs"]
+mod pressure;

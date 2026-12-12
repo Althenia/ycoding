@@ -14,6 +14,7 @@ const params = new URLSearchParams(location.search)
 document.documentElement.dataset.theme = params.get("theme") === "dark" ? "dark" : "light"
 const [visible, setVisible] = createSignal(true)
 const calls: { readonly operation: string; readonly deviceID: string; readonly request?: RemoteTransportRequest }[] = []
+const heldMonitoring: ((outcome: RemoteRequestOutcome) => void)[] = []
 const heldReads: ((outcome: RemoteRequestOutcome) => void)[] = []
 const heldSets: ((outcome: RemoteRequestOutcome) => void)[] = []
 let currentHandlers: RemoteTransportHandlers | undefined
@@ -64,11 +65,14 @@ const store = createRemoteStore({
       status: () => ({ kind: "open" }),
       request: async (operation, request) => {
         calls.push({ operation, deviceID, request })
-        if (operation === "machine.keepAwake.get")
+        if (operation === "monitoring.get") return params.get("monitoring") === "held"
+          ? new Promise<RemoteRequestOutcome>((resolve) => heldMonitoring.push(resolve))
+          : { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }
+        if (operation === "keepAwake.get")
           return readMode === "held"
             ? new Promise<RemoteRequestOutcome>((resolve) => heldReads.push(resolve))
             : answer(readMode)
-        if (operation === "machine.keepAwake.set")
+        if (operation === "keepAwake.set")
           return mutationMode === "held"
             ? new Promise<RemoteRequestOutcome>((resolve) => heldSets.push(resolve))
             : answer(mutationMode)
@@ -89,6 +93,14 @@ Object.assign(window, {
     mutation: (mode: string) => {
       mutationMode = mode
     },
+    releaseMonitoring: () => heldMonitoring.shift()?.({ status: "ok", value: { data: {
+      scope: "machine", live: { state: "healthy", observedAtMs: 300 }, provider: { availability: "unavailable" },
+      tasks: { availability: "fresh", windowStartMs: 100, generatedAtMs: 250, samples: 5, completed: 2, nonterminal: 2, unknown: 1, lost: 0 },
+      historical: { availability: "stale", generatedAtMs: 200, droppedSamples: 17, build: "a".repeat(128), rows: [
+        { metric: "index_lookup_micros", unit: "microseconds", cohort: "warm", lastObservedAtMs: 180, samples: 800, failures: 1, mean: 25 },
+        { metric: "index_lookup_micros", unit: "microseconds", cohort: "cold", lastObservedAtMs: 190, samples: 4, failures: 0, mean: 50 },
+      ], regressions: [{ metric: "index_lookup_micros", baselineVersion: "0.1.0", baselineSamples: 50, currentSamples: 80, changeFraction: 0.25, matchedHours: 3 }] },
+    } } }),
     releaseRead: (mode: string) => heldReads.shift()?.(answer(mode)),
     releaseSet: (mode: string) => heldSets.shift()?.(answer(mode)),
     drop: () => {

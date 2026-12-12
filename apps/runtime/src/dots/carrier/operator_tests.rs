@@ -198,7 +198,9 @@ async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
     );
     assert_eq!(
         ycoding_app.get(&"omit_tools_from".into()),
-        Some(&ycoding_schema::JsonValue::Array(Vec::new()))
+        Some(&ycoding_schema::JsonValue::Array(vec![
+            ycoding_schema::JsonValue::String("deferred".into())
+        ]))
     );
     assert!(directory.launcher().is_file());
     let launcher_script = std::fs::read_to_string(directory.launcher()).unwrap();

@@ -29,7 +29,9 @@ pub const COUNTS: &[&str] = &[
     "generation_provider",
     "generation_observed",
     "cost_nonnegative_requests",
+    "usage_reported_requests",
 ];
+pub const USAGE_REPORTED: usize = 17;
 pub const AMOUNTS: &[&str] = &[
     "cost",
     "input",
@@ -45,12 +47,12 @@ pub const AMOUNTS: &[&str] = &[
 ];
 
 macro_rules! record {
-    ($name:ident {$($field:ident: $ty:ty),* $(,)?}) => {
+    ($name:ident {$($field:ident: $ty:ty),* $(,)?} $(, $normalize:ident)?) => {
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name { $(pub $field: $ty),* }
         impl Field for $name {
             fn encode(&self, bytes: &mut Vec<u8>) -> Result<(), Error> { $(Field::encode(&self.$field,bytes)?;)* Ok(()) }
-            fn decode(input: &mut &[u8]) -> Result<Self, Error> { Ok(Self { $($field: <$ty as Field>::decode(input)?),* }) }
+            fn decode(input: &mut &[u8]) -> Result<Self, Error> { Ok((Self { $($field: <$ty as Field>::decode(input)?),* })$(.$normalize())?) }
         }
     };
 }
@@ -104,7 +106,7 @@ record!(Dimensions {
     anchor_session_id: Option<LosslessString>, anchor_input_id: Option<LosslessString>,
     input_key: Option<LosslessString>, task_path: Vec<LosslessString>
 });
-record!(Cell { family: LosslessString, span: i64, bucket: i64, dimensions: Dimensions, counts: Vec<i64>, amounts: Vec<Decimal>, generation_rate: f64 });
+record!(Cell { family: LosslessString, span: i64, bucket: i64, dimensions: Dimensions, counts: Vec<i64>, amounts: Vec<Decimal>, generation_rate: f64 }, normalize_coverage);
 record!(Leaf { family: LosslessString, source_id: LosslessString, span: i64, contribution: Cell, samples: Vec<Option<Decimal>>, generation_sample: Option<f64>, context: Decimal });
 record!(Sample {
     cell: Cell,
@@ -117,6 +119,13 @@ record!(Unpriced { cell: Cell, context: Decimal, requests: i64, tokens: Vec<Deci
 record!(Backfill { family: LosslessString, after: Option<LosslessString>, complete: i64 });
 
 impl Cell {
+    fn normalize_coverage(mut self) -> Self {
+        if self.counts.len() == USAGE_REPORTED {
+            self.counts.push(0);
+        }
+        self
+    }
+
     fn check(&self) -> Result<(), Error> {
         let aligned = match self.span {
             SESSION_TOTAL_SPAN => self.family.as_str() == Some("session") && self.bucket == 0,
@@ -132,6 +141,7 @@ impl Cell {
             || self.generation_rate < 0.0
             || self.amounts[6..].iter().any(Decimal::is_negative)
             || self.counts[16] > self.counts[6]
+            || self.counts[USAGE_REPORTED] > self.counts[0]
             || (self.counts[16] == 0 && self.amounts[10] != Decimal::default())
         {
             return Err(Error::Incompatible("invalid prepared Usage cell"));
@@ -294,7 +304,14 @@ impl Unpriced {
         let mut key = Vec::with_capacity(cell_key.len() + suffix.len());
         key.extend_from_slice(cell_key);
         key.extend_from_slice(&suffix);
+        if self.usage_reported() {
+            key.push(1);
+        }
         key
+    }
+
+    pub fn usage_reported(&self) -> bool {
+        self.cell.counts[USAGE_REPORTED] == 1
     }
 
     pub(crate) fn legacy_v2_key(&self) -> Vec<u8> {
@@ -425,6 +442,7 @@ struct Measures<'a> {
     source: &'a LosslessString,
     continuation: &'a LosslessString,
     cache_read_reported: Option<i64>,
+    usage_reported: Option<i64>,
     cost: Option<f64>,
     tokens: &'a session::Document<token_usage::Info>,
     timing: Option<&'a session::Document<provider_request::Timing>>,
@@ -483,6 +501,7 @@ fn projection(request: Measures<'_>, dimensions: Dimensions) -> Result<Projectio
                 .cost
                 .is_some_and(|cost| cost.is_finite() && cost >= 0.0),
         ),
+        i64::from(request.usage_reported == Some(1)),
     ];
     let amounts = vec![
         request.cost.unwrap_or(0.0),
@@ -565,6 +584,7 @@ fn request_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Projectio
             source: &row.source,
             continuation: &row.continuation,
             cache_read_reported: row.cache_read_reported,
+            usage_reported: row.usage_reported,
             cost: row.cost,
             tokens: &row.tokens,
             timing: row.timing.as_ref(),
@@ -608,6 +628,7 @@ fn fact_projection(tx: &mut Write<'_>, key: &[u8]) -> Result<Option<Projection>,
             source: &row.source,
             continuation: &row.continuation,
             cache_read_reported: row.cache_read_reported,
+            usage_reported: row.usage_reported,
             cost: row.cost,
             tokens: &row.tokens,
             timing: row.timing.as_ref(),
@@ -845,7 +866,7 @@ pub fn consume(client: &crate::Client) -> Result<analytics::facts::Consumed, Err
         });
     }
     let result = client
-        .submit(|tx| {
+        .submit_background(|tx| {
             if recovery::clearing(tx)? {
                 return Ok(None);
             }
@@ -996,7 +1017,7 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
         return Ok(true);
     }
     client
-        .submit(|tx| {
+        .submit_background(|tx| {
             if recovery::clearing(tx)? {
                 return Ok(false);
             }
@@ -1135,6 +1156,11 @@ mod tests {
         row.counts[0] = -1;
         assert!(CellTable::encode(&row).is_err());
         row.counts[0] = 0;
+        let mut legacy = row.clone();
+        legacy.counts.pop();
+        let mut bytes = vec![CODEC_V3];
+        Field::encode(&legacy, &mut bytes).unwrap();
+        assert_eq!(CellTable::decode(&bytes).unwrap(), row);
         row.generation_rate = f64::NAN;
         assert!(CellTable::encode(&row).is_err());
     }

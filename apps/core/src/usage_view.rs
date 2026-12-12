@@ -697,7 +697,10 @@ impl Service {
                 let next = rows.last().map(UnpricedTable::primary_key);
                 let rows = rows
                     .into_iter()
-                    .filter(|row| row.cell.dimensions.source.as_str() != Some("decision"))
+                    .filter(|row| {
+                        row.usage_reported()
+                            && row.cell.dimensions.source.as_str() != Some("decision")
+                    })
                     .map(|row| {
                         let dimensions = &row.cell.dimensions;
                         let model = dimensions.model.domain()?;
@@ -995,14 +998,6 @@ fn price_unpriced_row(
     tokens: &[Decimal],
     requests: i64,
 ) -> Result<(Decimal, i64), Error> {
-    let zero_priced = price.input.get() == 0.0
-        && price.output.get() == 0.0
-        && price.cache.read.get() == 0.0
-        && price.cache.write.get() == 0.0;
-    let has_reported_tokens = tokens.iter().any(|token| !token.is_zero());
-    if !zero_priced && !has_reported_tokens {
-        return Ok((Decimal::default(), 0));
-    }
     let amount = tokens[0]
         .checked_mul(&Decimal::from_f64(price.input.get())?)?
         .checked_add(
@@ -1046,7 +1041,7 @@ mod tests {
     use ycoding_schema::{DomainDecode, model, parse_json};
 
     #[test]
-    fn unreported_zero_token_rows_do_not_fabricate_zero_dollar_catalog_cost() {
+    fn reported_zero_token_rows_can_be_priced_at_paid_and_free_rates() {
         let paid = model::Cost::decode(
             &parse_json(r#"{"input":2,"output":6,"cache":{"read":0.5,"write":2.5}}"#).unwrap(),
         )
@@ -1058,7 +1053,7 @@ mod tests {
         let zero_tokens = vec![Decimal::default(); 5];
         assert_eq!(
             price_unpriced_row(&paid, &zero_tokens, 3).unwrap(),
-            (Decimal::default(), 0)
+            (Decimal::default(), 3)
         );
         assert_eq!(
             price_unpriced_row(&free, &zero_tokens, 3).unwrap(),

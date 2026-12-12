@@ -227,7 +227,13 @@ pub(super) async fn interact(
     pending_seen: &maitake_sync::WaitQueue,
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
-    let child = pty.spawn(slave, &[format!("--server=http://{address}")]);
+    let child = pty.spawn(
+        slave,
+        &[
+            format!("--server=http://{address}"),
+            format!("--workspace={FORM_WORKSPACE}"),
+        ],
+    );
     pty.until("Message").await;
     pty.key(b"\x18r");
     pty.until("Choose a label").await;
@@ -557,6 +563,13 @@ async fn form_review_in_the_terminal_validates_resizes_and_sends_one_typed_reply
     };
     let (result, requests) = run(&[], fixture, false).await;
     assert!(result.status.success());
+    assert!(
+        requests
+            .iter()
+            .any(|(name, request)| name == "session.form.list"
+                && request["params"]["sessionID"] == "global")
+    );
+    assert!(!requests.iter().any(|(name, _)| name == "form.request.list"));
     let replies: Vec<_> = requests
         .iter()
         .filter(|(name, _)| matches!(name.as_str(), "session.form.reply" | "session.form.cancel"))

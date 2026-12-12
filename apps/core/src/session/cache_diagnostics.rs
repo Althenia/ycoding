@@ -133,7 +133,8 @@ pub(crate) fn generation_sample(
     model: &model::Ref,
     timing: Option<&provider_request::Timing>,
 ) -> Option<session_cache_diagnostics::GenerationSpeed> {
-    estimated_sample(model, timing?)
+    let timing = timing?;
+    measured_sample(model, timing).or_else(|| estimated_sample(model, timing))
 }
 
 pub fn generation_speed(

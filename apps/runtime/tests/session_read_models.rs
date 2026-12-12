@@ -94,6 +94,7 @@ fn request(spec: &Usage) -> Request {
         attempts: 1,
         invalidation: "first-request".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         timing: spec
             .timing

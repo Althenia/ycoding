@@ -76,6 +76,39 @@ pub(super) fn storage_exhausted(message: &str) -> bool {
 }
 
 pub(super) fn open(root: &Path, filename: Option<&str>, bytes: u64) -> Result<Native, Error> {
+    open_native(root, filename, bytes, false)
+}
+
+pub(super) fn open_operations(root: &Path, bytes: u64) -> Result<Native, Error> {
+    use super::operations::{FILENAME, SPILL_DIRECTORY};
+    if let Ok(metadata) = std::fs::symlink_metadata(root.join("spill"))
+        && !metadata.is_dir()
+    {
+        return Err(Error::Configuration);
+    }
+    super::worker::cleanup_spill_directory(&root.join("spill").join(SPILL_DIRECTORY), &[])?;
+    for suffix in ["", ".wal", ".wal.checkpoint", ".wal.recovery"] {
+        match std::fs::symlink_metadata(root.join(format!("{FILENAME}{suffix}"))) {
+            Ok(metadata) if metadata.is_file() => {
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+                    return Err(Error::Configuration);
+                }
+            }
+            Ok(_) => return Err(Error::Configuration),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    open_native(root, Some(FILENAME), bytes, true)
+}
+
+fn open_native(
+    root: &Path,
+    filename: Option<&str>,
+    bytes: u64,
+    operations: bool,
+) -> Result<Native, Error> {
     let root = root.canonicalize()?;
     let spill = root.join("spill");
     match std::fs::create_dir(&spill) {
@@ -85,7 +118,9 @@ pub(super) fn open(root: &Path, filename: Option<&str>, bytes: u64) -> Result<Na
                 && std::fs::symlink_metadata(&spill)?.is_dir() => {}
         Err(error) => return Err(error.into()),
     }
-    let spill = spill.join(if filename.is_some() {
+    let spill = spill.join(if operations {
+        super::operations::SPILL_DIRECTORY
+    } else if filename.is_some() {
         "mirror"
     } else {
         "snapshot"
@@ -102,14 +137,18 @@ pub(super) fn open(root: &Path, filename: Option<&str>, bytes: u64) -> Result<Na
         ),
         ("threads", "1"),
         ("max_expression_depth", "1000"),
-        ("max_memory", "256MiB"),
-        ("max_temp_directory_size", "256MiB"),
+        ("max_memory", if operations { "48MiB" } else { "256MiB" }),
+        (
+            "max_temp_directory_size",
+            if operations { "8MiB" } else { "256MiB" },
+        ),
         ("autoload_known_extensions", "false"),
         ("autoinstall_known_extensions", "false"),
         ("enable_external_access", "false"),
         ("lock_configuration", "true"),
     ]
     .into_iter()
+    .chain(operations.then_some(("wal_autocheckpoint", "2MiB")))
     .map(|(key, value)| {
         Ok::<_, Error>((
             CString::new(key).map_err(|_| Error::Configuration)?,
@@ -166,15 +205,17 @@ pub(super) fn open(root: &Path, filename: Option<&str>, bytes: u64) -> Result<Na
             Error::Unavailable
         });
     }
-    let mut raw = ptr::null_mut();
-    if unsafe { ffi::duckdb_connect(database.0, &mut raw) } != ffi::duckdb_state_DuckDBSuccess {
-        return Err(Error::Unavailable);
+    if !operations {
+        let mut raw = ptr::null_mut();
+        if unsafe { ffi::duckdb_connect(database.0, &mut raw) } != ffi::duckdb_state_DuckDBSuccess {
+            return Err(Error::Unavailable);
+        }
+        let registered = unsafe { register(raw) };
+        unsafe {
+            ffi::duckdb_disconnect(&mut raw);
+        }
+        registered?;
     }
-    let registered = unsafe { register(raw) };
-    unsafe {
-        ffi::duckdb_disconnect(&mut raw);
-    }
-    registered?;
     let connection = unsafe { Connection::open_from_raw(database.0) }?;
     Ok(Native {
         connection,

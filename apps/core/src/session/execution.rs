@@ -1146,7 +1146,7 @@ async fn settle_task(
     };
     let id = id.clone();
     let succeeded = matches!(terminal, Terminal::Succeeded);
-    store
+    let settled = store
         .client
         .submit(move |tx| {
             let successors = successors.lock().unwrap_or_else(|error| error.into_inner());
@@ -1155,7 +1155,7 @@ async fn settle_task(
                 .get::<TaskTable>(&key)?
                 .is_some_and(|task| task.state.as_str() == Some("running"))
             {
-                return Ok(());
+                return Ok(false);
             }
             if succeeded
                 && (successors.woken.contains(&id)
@@ -1173,12 +1173,24 @@ async fn settle_task(
                         )?
                         .is_empty())
             {
-                return Ok(());
+                return Ok(false);
             }
             super::projector::append(tx, &event)?;
-            Ok(())
+            Ok(true)
         })?
-        .await
+        .await?;
+    if settled {
+        ycoding_store::analytics::operations::record(
+            ycoding_store::analytics::operations::Metric::AgentTask,
+            1,
+            if succeeded {
+                ycoding_store::analytics::operations::Outcome::Ok
+            } else {
+                ycoding_store::analytics::operations::Outcome::Failed
+            },
+        );
+    }
+    Ok(())
 }
 
 fn orchestration_error(error: orchestration::Error) -> Error {

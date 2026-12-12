@@ -928,6 +928,8 @@ async fn storage_bounded_growth_snapshot_retention_and_page_reuse() {
         .await
         .unwrap();
 
+    let pipeline = ycoding_core::session::read_pipeline::ReadPipeline::for_client(&client);
+    pipeline.sync().await.unwrap();
     let baseline = client.storage_metrics().unwrap();
     assert_eq!(client.active_snapshots(), 0);
     assert!(baseline.physical_bytes > 0);
@@ -961,6 +963,7 @@ async fn storage_bounded_growth_snapshot_retention_and_page_reuse() {
         assert_eq!(listed.len(), 5);
     }
 
+    pipeline.sync().await.unwrap();
     assert_eq!(
         client.active_snapshots(),
         0,
@@ -2838,6 +2841,60 @@ async fn off_session_reads_settle_with_an_error_when_the_core_pool_has_stopped()
 
         client.shutdown().await.unwrap();
         server.shutdown().await.unwrap();
+        fixture.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn failed_duckdb_does_not_block_health_writes_or_navigation_over_moq() {
+    let _shared = GLOBAL_POOL.read().await;
+    timeout(Duration::from_secs(20), async {
+        use ycoding_core::ycoding_store::analytics::{Engine, reports::SOURCES};
+
+        let fixture = remote_derived_support::Fixture::new().await;
+        let root = fixture.path.join("not-an-analytics-directory");
+        std::fs::write(&root, b"not a directory").unwrap();
+        let store = remote_derived_support::world().store.clone();
+        let analytics =
+            Engine::start_with_operations(store, root, SOURCES, "0.16.8", "test").unwrap();
+        assert!(analytics.maintain().is_err());
+
+        let id = format!("{}_with_analytics_down", fixture.root);
+        remote_derived_support::create(&id, &fixture.project, &fixture.directory, None, "build")
+            .await;
+        let server = start(
+            fixture.environment(true).services.clone(),
+            standard().unwrap(),
+        )
+        .await;
+        let endpoint = Endpoint::explicit(&format!("http://{}", server.address()), None).unwrap();
+        let client = Client::connect(endpoint).await.unwrap();
+        let params = domain_json(&format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#));
+        let (health, monitoring, session) = futures_util::join!(
+            client.call("health.get", Scope::Machine, domain_json("{}")),
+            client.call("monitoring.get", Scope::Machine, domain_json("{}")),
+            client.call("session.get", Scope::Session(id.clone()), params),
+        );
+        health.unwrap();
+        let monitoring = to_json(monitoring.unwrap()).unwrap();
+        let session = to_json(session.unwrap()).unwrap();
+        assert_eq!(
+            json_text(&monitoring, &["data", "live", "state"]).as_deref(),
+            Some("healthy")
+        );
+        assert_eq!(
+            json_text(&monitoring, &["data", "historical", "availability"]).as_deref(),
+            Some("unavailable")
+        );
+        assert_eq!(
+            json_text(&session, &["data", "id"]).as_deref(),
+            Some(id.as_str())
+        );
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        analytics.shutdown().unwrap();
         fixture.close().await;
     })
     .await

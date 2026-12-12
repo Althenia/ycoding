@@ -39,10 +39,10 @@ pub async fn get(
     let agent_snapshot = services.agents.snapshot();
     let command_snapshot = services.commands.snapshot();
     let reference_snapshot = services.references.snapshot();
-    let saved = invocation
-        .core()?
-        .credentials
-        .all()
+    let credentials = invocation.core()?.credentials.clone();
+    let saved = ycoding_core::exec::spawn_read_blocking(move || credentials.all())
+        .await
+        .map_err(|_| target::error(10, "Catalog credentials unavailable"))?
         .map_err(|_| target::error(10, "Catalog credentials unavailable"))?;
     let skills = services
         .skills

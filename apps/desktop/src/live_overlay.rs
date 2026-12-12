@@ -16,6 +16,12 @@ pub(crate) struct TranscriptOverlay {
 }
 
 impl TranscriptOverlay {
+    pub(crate) fn has_live_messages(&self, session: &str) -> bool {
+        self.active_messages
+            .get(session)
+            .is_some_and(|messages| !messages.is_empty())
+    }
+
     pub(crate) fn observe_event(&mut self, value: &Value, selected: Option<&str>) -> bool {
         let event = value
             .get("event")

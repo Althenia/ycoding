@@ -1188,7 +1188,13 @@ fn question_answer(request: &Value, draft: &str) -> io::Result<Value> {
     Ok(answers)
 }
 
-pub(crate) fn location_form_changed(event: &Value) -> bool {
+pub(crate) fn location_form_changed(event: &Value, location: &Location) -> bool {
+    let place = &event["location"];
+    if field(place, "directory") != Some(location.directory.as_str())
+        || field(place, "workspaceID") != location.workspace_id.as_deref()
+    {
+        return false;
+    }
     let data = &event["data"];
     match event["type"].as_str() {
         Some("form.created") => data["form"]["sessionID"] == "global",
@@ -1200,31 +1206,19 @@ pub(crate) fn location_form_changed(event: &Value) -> bool {
     }
 }
 
-pub(crate) async fn read_location(
-    client: &Client,
-    location: &Location,
-) -> io::Result<Vec<Pending>> {
-    let mut query = json!({"directory":location.directory});
-    if let Some(workspace) = &location.workspace_id {
-        query["workspace"] = json!(workspace);
-    }
+pub(crate) async fn read_location(client: &Client, location: &Location) -> io::Result<Value> {
     let result = compio::time::timeout(
         wire::READ_TIMEOUT,
         client.call(
-            "form.request.list",
-            Scope::Location(location.clone()),
-            wire::encode(json!({"query":{"location":query}})),
+            "session.form.list",
+            Scope::GlobalForm(location.clone()),
+            wire::encode(json!({"params":{"sessionID":"global"}})),
         ),
     )
     .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Location Forms read timed out. Wait for the runtime, then press Ctrl+R.",
-        )
-    })?
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "The Forms read timed out."))?
     .map_err(location_forms_error)?;
-    location_forms(location, &wire::decode(result)?)
+    wire::decode(result)
 }
 
 fn location_forms_error(error: ClientError) -> io::Error {
@@ -1292,30 +1286,22 @@ fn location_forms_error(error: ClientError) -> io::Error {
     io::Error::new(kind, message)
 }
 
-fn location_forms(location: &Location, result: &Value) -> io::Result<Vec<Pending>> {
-    let resolved = &result["location"];
-    if field(resolved, "directory") != Some(location.directory.as_str())
-        || field(resolved, "workspaceID") != location.workspace_id.as_deref()
-    {
-        return Err(io::Error::other(
-            "the backend returned Forms for a different Location",
-        ));
-    }
+pub(crate) fn location_forms(location: &Location, result: &Value) -> io::Result<Vec<Pending>> {
     let items = result["data"]
         .as_array()
-        .ok_or_else(|| io::Error::other("invalid Location Form list"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Location Form list."))?;
     let mut seen = BTreeSet::new();
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let mut form = Pending::parse(Kind::Form, "global", item)?;
-            if !seen.insert(form.identity.clone()) {
-                return None;
-            }
+    let mut forms = Vec::new();
+    for item in items {
+        let mut form = Pending::parse(Kind::Form, "global", item).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid Location Form in list.")
+        })?;
+        if seen.insert(form.identity.clone()) {
             form.location = Some(location.clone());
-            Some(form)
-        })
-        .collect())
+            forms.push(form);
+        }
+    }
+    Ok(forms)
 }
 
 pub(crate) async fn read(client: &Client, id: &str, kind: Kind) -> io::Result<Vec<Pending>> {
@@ -1461,7 +1447,11 @@ mod tests {
     }
 
     #[test]
-    fn only_global_form_events_invalidate_location_forms() {
+    fn only_form_events_for_the_selected_directory_and_workspace_invalidate_location_forms() {
+        let location = Location {
+            directory: "/work".into(),
+            workspace_id: Some("wrk_current".into()),
+        };
         for kind in [
             "form.created",
             "form.assessed",
@@ -1470,20 +1460,41 @@ mod tests {
             "form.timed_out",
             "form.deferred",
         ] {
-            for (session, expected) in [("global", true), ("ses_background", false)] {
+            for (session, same_owner) in [("global", true), ("ses_background", false)] {
                 let data = if kind == "form.created" {
                     json!({"form":{"id":"frm_test","sessionID":session}})
                 } else {
                     json!({"id":"frm_test","sessionID":session})
                 };
-                assert_eq!(
-                    super::location_form_changed(&json!({"type":kind,"data":data})),
-                    expected
-                );
+                for (place, matching) in [
+                    (
+                        json!({"directory":"/work","workspaceID":"wrk_current"}),
+                        true,
+                    ),
+                    (
+                        json!({"directory":"/other","workspaceID":"wrk_current"}),
+                        false,
+                    ),
+                    (
+                        json!({"directory":"/work","workspaceID":"wrk_other"}),
+                        false,
+                    ),
+                    (json!({"directory":"/work"}), false),
+                    (Value::Null, false),
+                ] {
+                    assert_eq!(
+                        super::location_form_changed(
+                            &json!({"type":kind,"data":data,"location":place}),
+                            &location
+                        ),
+                        same_owner && matching,
+                    );
+                }
             }
         }
         assert!(!super::location_form_changed(
-            &json!({"type":"session.text.delta","data":{"sessionID":"global"}})
+            &json!({"type":"session.text.delta","data":{"sessionID":"global"},"location":{"directory":"/work","workspaceID":"wrk_current"}}),
+            &location,
         ));
     }
 
@@ -1556,14 +1567,13 @@ mod tests {
     }
 
     #[test]
-    fn location_forms_reject_foreign_results_and_settle_only_in_the_original_workspace() {
+    fn location_forms_reject_session_items_and_settle_only_in_the_selected_workspace() {
         let location = Location {
             directory: "/work".into(),
             workspace_id: Some("wrk_a".into()),
         };
-        let mut result = json!({"location":{"directory":"/work","workspaceID":"wrk_a"},"data":[
-            {"id":"frm_a","sessionID":"global","title":"Choose","fields":[{"key":"ready","type":"boolean"}]},
-            {"id":"frm_b","sessionID":"ses_other","title":"Foreign","fields":[]}
+        let mut result = json!({"data":[
+            {"id":"frm_a","sessionID":"global","title":"Choose","fields":[{"key":"ready","type":"boolean"}]}
         ]});
         let forms = location_forms(&location, &result).unwrap();
         assert_eq!(forms.len(), 1);
@@ -1590,7 +1600,7 @@ mod tests {
             cancel.request,
             json!({"params":{"sessionID":"global","formID":"frm_a"}})
         );
-        result["location"]["workspaceID"] = json!("wrk_other");
+        result["data"][0]["sessionID"] = json!("ses_other");
         assert!(location_forms(&location, &result).is_err());
     }
 

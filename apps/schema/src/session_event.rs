@@ -172,6 +172,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         durable("session.compaction.failed", 1),
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
+        durable("session.provider.request.recorded", 2),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
         durable("session.question.settled", 1),
@@ -327,6 +328,7 @@ fn all_definitions() -> Vec<crate::event::Definition> {
     result.extend([
         durable("session.usage.recorded", 1),
         durable("session.provider.request.recorded", 1),
+        durable("session.provider.request.recorded", 2),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
         durable("session.question.settled", 1),
@@ -406,6 +408,12 @@ fn decode_event_data(
                 checked_field(event_type.as_str().unwrap_or(""), key, value, path)?,
             );
         }
+    }
+    if event_type.as_str() == Some("session.provider.request.recorded") && version == Some(2) {
+        data.insert(
+            "usageReported".into(),
+            object.field::<bool>("usageReported")?.encode(),
+        );
     }
     Ok(Data(data))
 }
@@ -1280,6 +1288,10 @@ fn validate_event_field(
             "decision",
             "prediction",
             "prompt",
+            "harness-probe",
+            "harness-propose",
+            "harness-compose",
+            "harness-reflect",
         ]),
         ("session.provider.request.recorded", "invalidation") => Some(&[
             "first-request",

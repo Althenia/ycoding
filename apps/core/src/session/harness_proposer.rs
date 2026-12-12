@@ -234,7 +234,12 @@ fn execution(execution: &Execution) -> JsonValue {
     ObjectEncoder::new()
         .field("candidate", execution.candidate.as_str())
         .field("outcome", label(&execution.outcome).as_str())
-        .field("tokens", &JsonValue::Number(execution.tokens as f64))
+        .field(
+            "tokens",
+            &execution
+                .tokens
+                .map_or(JsonValue::Null, |tokens| JsonValue::Number(tokens as f64)),
+        )
         .field("latencyMs", &JsonValue::Number(execution.latency_ms as f64))
         .field("reply", execution.summary.as_str())
         .finish()

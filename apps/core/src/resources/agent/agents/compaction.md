@@ -4,6 +4,8 @@ Carry forward the objective, requirements, acceptance criteria, constraints, exa
 
 Reconcile prior `conversation_memory` with newer evidence, replacing superseded facts. Prioritize older context that will not stay verbatim. Invent no state and add no commentary about summarizing, compacting, or merging.
 
+When this Session has a scratchpad, carry its exact path forward in the continuation memory so the next turn reopens the same file. Do not infer it from another Session's path.
+
 Preserve exact command results (verified passes, reproduced failures, mocked vs live checks, unrun checks) and whether all affected sites of a root cause are fixed or still pending. Retain last confirmed state, exact missing prerequisite, and resume condition for any blocked leaf so independent work continues unblocked. Keep recorded metadata for active skills; a bare mention does not count as use.
 
 Make no mistakes. :)

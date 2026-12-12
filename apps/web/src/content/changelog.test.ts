@@ -9,8 +9,62 @@ const removedNoteTest = /v0\.(?:11|12)\..*(?:published notes|with its notes|Bun 
 const test = (name: string, body: () => void | Promise<unknown>) => removedNoteTest.test(name) ? bunTest.skip(name, body) : bunTest(name, body)
 
 describe("release entries", () => {
-  test("lists v0.16.8 first and matches its release notes", async () => {
+  test("lists v0.16.13 first and matches its release notes", async () => {
     const entry = RELEASES[0]
+    expect(entry).toMatchObject({ version: "0.16.13", date: "2026-12-11", title: "Large Session snapshot delivery, incremental transcript heads, and bulk pacing fix", tags: ["Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.13.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.13\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.13")?.version).toBe("0.16.12")
+    expect(after("0.16.12")?.version).toBe("0.16.11")
+    expect(after("0.16.11")?.version).toBe("0.16.10")
+  })
+
+  test("retains v0.16.12 and matches its release notes", async () => {
+    const entry = byVersion("0.16.12")
+    expect(entry).toMatchObject({ version: "0.16.12", date: "2026-12-11", title: "Isolated read capacity, staged read projections, and responsive core reactors", tags: ["Added", "Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.12.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.12\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.12")?.version).toBe("0.16.11")
+  })
+
+  test("retains v0.16.10 and matches its release notes", async () => {
+    const entry = byVersion("0.16.10")
+    expect(entry).toMatchObject({ version: "0.16.10", date: "2026-12-11", title: "Evidence-based telemetry evaluation and store upgrade fix", tags: ["Added", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.10.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.10\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.10")?.version).toBe("0.16.9")
+  })
+
+  test("retains v0.16.9 and matches its release notes", async () => {
+    const entry = byVersion("0.16.9")
+    expect(entry).toMatchObject({ version: "0.16.9", date: "2026-12-11", title: "Machine monitoring, background quota refresh, and Forms recovery", tags: ["Added", "Changed", "Fixed"] })
+    const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.9.md", import.meta.url)).text()
+    expect(notes).toStartWith("# YCoding v0.16.9\n")
+    const changes = notes.split(/^## /m).flatMap((section) => {
+      const tag = TAGS.find((tag) => section.startsWith(tag + "\n"))
+      return tag ? [...section.matchAll(/^- (.+)$/gm)].map((match) => ({ tag, text: match[1]! })) : []
+    })
+    expect(entry?.changes).toEqual(changes)
+    expect(after("0.16.9")?.version).toBe("0.16.8")
+  })
+
+  test("retains v0.16.8 and matches its release notes", async () => {
+    const entry = byVersion("0.16.8")
     expect(entry).toMatchObject({ version: "0.16.8", date: "2026-12-11", title: "Automatic prompt suggestions, ChatGPT connectors, and safer recovery", tags: ["Added", "Fixed"] })
     const notes = await Bun.file(new URL("../../../../docs/releases/v0.16.8.md", import.meta.url)).text()
     expect(notes).toStartWith("# YCoding v0.16.8\n")
@@ -2189,7 +2243,12 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 89)).toEqual([
+    expect(versions.slice(0, 94)).toEqual([
+      "0.16.13",
+      "0.16.12",
+      "0.16.11",
+      "0.16.10",
+      "0.16.9",
       "0.16.8",
       "0.16.7",
       "0.16.6",

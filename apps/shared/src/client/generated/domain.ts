@@ -72,6 +72,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "12": "profile",
     "13": "prompt",
     "14": "task",
+    "15": "source",
   },
   "ycoding.v5.ProviderRequest_ReportDimensionsValue1_group": {
     "1": "provider",
@@ -135,6 +136,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "12": "profile",
     "13": "prompt",
     "14": "task",
+    "15": "source",
   },
   "ycoding.v5.SessionUsageReportQuery_sort": {
     "1": "key",
@@ -772,6 +774,10 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "5": "decision",
     "6": "prediction",
     "7": "prompt",
+    "8": "harness-probe",
+    "9": "harness-propose",
+    "10": "harness-compose",
+    "11": "harness-reflect",
   },
   "ycoding.v5.UsageAccounting_PromptCosts_history": {
     "1": "retained",
@@ -2622,6 +2628,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "prompt.admit",
     "2": "stream.delay",
     "3": "transcript.load",
+    "4": "terminal.render",
   },
   "ycoding.v5.TelemetryDisabled__tag": {
     "1": "TelemetryDisabled",
@@ -2634,6 +2641,18 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "added",
     "2": "deleted",
     "3": "modified",
+  },
+  "ycoding.v5.Monitoring_Scope": {
+    "1": "machine",
+  },
+  "ycoding.v5.Monitoring_State": {
+    "1": "healthy",
+    "2": "stalled",
+  },
+  "ycoding.v5.Monitoring_Availability": {
+    "1": "unavailable",
+    "2": "fresh",
+    "3": "stale",
   },
   "ycoding.v5.RemoteDeviceCredentialState": {
     "1": "not_authenticated",
@@ -2975,6 +2994,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "12": "profile",
     "13": "prompt",
     "14": "task",
+    "15": "source",
   },
   "ycoding.v5.ProviderRequest_ReportInput_sort": {
     "1": "key",

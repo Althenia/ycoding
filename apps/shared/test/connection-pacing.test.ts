@@ -430,3 +430,147 @@ test("healthy bulk delivery paces credits within the peer tiny rate", () => {
   expect(relay.state).toBe("established")
   expect(now).toBeLessThan(60_000)
 })
+
+test("max bulk transfer coalesces credits without hitting tiny rate stall", () => {
+  const operation = operations.find((item) => item.diagnosticName === "session.attachment.read")!
+  const scope = create(ScopeSchema, { target: { case: "session", value: "ses_bulk_max" } })
+  const payload = encodeStrict(
+    session_attachment_read_RequestSchema,
+    create(session_attachment_read_RequestSchema, {
+      params: { sessionID: encodeLossless("ses_bulk_max"), digest: encodeLossless("b".repeat(64)) },
+    }),
+  )
+  const chunkCount = defaultBudgets.pieces
+  const length = chunkCount * defaultBudgets.pieceBytes
+  const pieceData = new Uint8Array(defaultBudgets.pieceBytes)
+  pieceData.fill(0xcd)
+
+  for (const tracks of [true, false]) {
+    const { client, relay } = makePair(0, tracks)
+    const now = 5
+    const admitted = client.request(operation.operationId, scope, payload, payload.byteLength + 512, now)
+    const requestID = admitted.requestID!
+    const sent = drain(client, relay, now)
+    const reqFrame = sent.sent.find((frame) => frame.body.case === "request")!
+    relay.consume(LedgerClass.NORMAL, reqFrame.deliveryOrdinal, now)
+
+    const metadataPayload = encodeStrict(
+      session_attachment_read_ResultSchema,
+      create(session_attachment_read_ResultSchema, {
+        data: { mime: encodeLossless("application/octet-stream"), bytes: BigInt(length) },
+      }),
+    )
+    expect(
+      relay
+        .enqueue(
+          {
+            case: "result",
+            value: create(ResultSchema, {
+              requestId: requestID,
+              operationId: operation.operationId,
+              settlement: operation.settlement,
+              outcome: {
+                case: "assetMetadata",
+                value: {
+                  mime: encodeLossless("application/octet-stream"),
+                  byteCount: BigInt(length),
+                  metadata: create(TypedPayloadSchema, { typeName: operation.resultType, payload: metadataPayload }),
+                },
+              },
+            }),
+          },
+          1024,
+          now,
+        )
+        .find((d) => d.type === "closed"),
+    ).toBeUndefined()
+    expect(
+      relay
+        .enqueue(
+          {
+            case: "bulkStart",
+            value: create(BulkStartSchema, {
+              requestId: requestID,
+              transferId: "asset-max",
+              operationId: operation.operationId,
+              typeName: operation.resultType,
+              contentKind: ContentKind.ASSET,
+              byteCount: BigInt(length),
+              chunkCount,
+            }),
+          },
+          1024,
+          now,
+        )
+        .find((d) => d.type === "closed"),
+    ).toBeUndefined()
+
+    const state = { pieceIndex: 0, ended: false, completed: false, bulkCredits: 0 }
+    while (!state.completed) {
+      while (
+        state.pieceIndex < chunkCount &&
+        relay.retainedBytes + pieceData.byteLength + 256 <= defaultBudgets.bulkWindowBytes
+      ) {
+        const queued = relay.enqueue(
+          {
+            case: "bulkPiece",
+            value: create(BulkPieceSchema, {
+              transferId: "asset-max",
+              index: state.pieceIndex,
+              offset: BigInt(state.pieceIndex * defaultBudgets.pieceBytes),
+              data: pieceData,
+            }),
+          },
+          pieceData.byteLength + 256,
+          now,
+        )
+        if (queued.some((decision) => decision.type === "closed")) throw new Error("unexpected close")
+        state.pieceIndex++
+      }
+      if (state.pieceIndex === chunkCount && !state.ended) {
+        const queued = relay.enqueue(
+          {
+            case: "bulkEnd",
+            value: create(BulkEndSchema, {
+              transferId: "asset-max",
+              byteCount: BigInt(length),
+              outcome: { case: "success", value: {} },
+            }),
+          },
+          512,
+          now,
+        )
+        expect(queued.find((d) => d.type === "closed")).toBeUndefined()
+        state.ended = true
+      }
+
+      const progress = { moved: false }
+      const fromRelay = handoff(relay, now)
+      if (fromRelay) {
+        progress.moved = true
+        const delivered = receive(client, fromRelay, now)
+        if (delivered.decisions.some((decision) => decision.type === "bulkComplete")) state.completed = true
+      }
+      const fromClient = drain(client, relay, now)
+      if (fromClient.sent.length) progress.moved = true
+      for (const frame of fromClient.sent) {
+        if (
+          frame.body.case === "control" &&
+          frame.body.value.kind.case === "credit" &&
+          frame.body.value.kind.value.ledger === LedgerClass.BULK
+        ) {
+          state.bulkCredits++
+        }
+      }
+      if (!progress.moved) {
+        throw new Error(
+          `tracks=${tracks} stalled at piece=${state.pieceIndex}/${chunkCount} credits=${state.bulkCredits} clientDeadline=${client.nextDeadline()} relayDeadline=${relay.nextDeadline()} retained=${relay.retainedBytes}`,
+        )
+      }
+    }
+
+    expect(client.state).toBe("established")
+    expect(relay.state).toBe("established")
+    expect(state.bulkCredits).toBeLessThan(Math.floor((defaultBudgets.tinyRate * 3) / 4))
+  }
+})

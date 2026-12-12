@@ -293,20 +293,47 @@ pub fn messages(
     after: Option<&IndexCursor>,
     limit: usize,
 ) -> Result<Vec<IndexEntry<Message>>, Error> {
+    message_query(session, lower, upper, order, after, limit, |query| {
+        snapshot.index_range::<MessageTable>(MESSAGE_SEQUENCE_INDEX, query)
+    })
+}
+
+pub fn message_cursors(
+    snapshot: &Snapshot,
+    session: &LosslessString,
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+    order: IndexOrder,
+    after: Option<&IndexCursor>,
+    limit: usize,
+) -> Result<Vec<IndexCursor>, Error> {
+    message_query(session, lower, upper, order, after, limit, |query| {
+        snapshot.index_cursors::<MessageTable>(MESSAGE_SEQUENCE_INDEX, query)
+    })
+}
+
+const MESSAGE_SEQUENCE_INDEX: &str = "session_message_session_seq_idx";
+
+fn message_query<T>(
+    session: &LosslessString,
+    lower: Bound<i64>,
+    upper: Bound<i64>,
+    order: IndexOrder,
+    after: Option<&IndexCursor>,
+    limit: usize,
+    read: impl FnOnce(IndexQuery<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
     let prefix = key(session);
     let lower = lower.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]));
     let upper = upper.map(|seq| tuple_key(&[KeyPart::String(session), KeyPart::I64(seq)]));
-    snapshot.index_range::<MessageTable>(
-        "session_message_session_seq_idx",
-        IndexQuery {
-            lower: lower.as_ref().map(Vec::as_slice),
-            upper: upper.as_ref().map(Vec::as_slice),
-            prefix: Some(&prefix),
-            order,
-            after,
-            limit,
-        },
-    )
+    read(IndexQuery {
+        lower: lower.as_ref().map(Vec::as_slice),
+        upper: upper.as_ref().map(Vec::as_slice),
+        prefix: Some(&prefix),
+        order,
+        after,
+        limit,
+    })
 }
 
 pub fn pending(

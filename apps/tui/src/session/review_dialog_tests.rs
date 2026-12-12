@@ -1016,6 +1016,117 @@ fn paged_command_preserves_line_breaks_wide_graphemes_and_escaped_controls() {
 }
 
 #[test]
+fn stale_location_form_has_no_actions_until_its_list_recovers() {
+    let size = (110, 40);
+    let location = Location {
+        directory: "/sample".into(),
+        workspace_id: Some("wrk_current".into()),
+    };
+    let mut app = App::new(location.clone(), Selection::Exact("ses_review".into()));
+    let mut form = decision::Pending::parse(
+        decision::Kind::Form,
+        "global",
+        &json!({"id":"frm_current","sessionID":"global","title":"Choose a name",
+            "fields":[{"key":"name","type":"string","required":true}]}),
+    )
+    .unwrap();
+    form.location = Some(location.clone());
+    app.online = true;
+    app.fresh = true;
+    app.status("Session command failed", true);
+    app.settle_location_forms(Ok(vec![form.clone()]));
+    app.open_decision(form.clone());
+    app.edit(Key::Char('A'), size);
+    app.edit(Key::Tab, size);
+    let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
+        panic!("the confirmed Form should be actionable");
+    };
+    assert_eq!(call.scope, Scope::GlobalForm(location));
+
+    app.settle_location_forms(Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Forms deadline expired",
+    )));
+    let text = screen(&app, size);
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .contains("Session command failed")
+    );
+    assert!(
+        !text
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("Forms deadline expired")
+    );
+    assert!(text.contains("Forms deadline expired"));
+    assert!(text.contains("Read-only"), "{text}");
+    assert!(!text.contains("Cancel request"));
+    assert!(!text.contains("Enter confirm"));
+    assert!(!app.control_ready(&identity, &call));
+    assert!(matches!(
+        app.edit(Key::Ctrl('r'), size),
+        Action::RefreshForms
+    ));
+    for key in [Key::Tab, Key::Char('B'), Key::Ctrl('o'), Key::Enter] {
+        assert!(matches!(app.edit(key, size), Action::None));
+    }
+
+    app.settle_location_forms(Ok(vec![form]));
+    let text = screen(&app, size);
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .contains("Session command failed")
+    );
+    assert!(!text.contains("Forms deadline expired"));
+    let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
+        panic!("a fresh list should restore the retained Form actions");
+    };
+    assert!(app.control_ready(&identity, &call));
+    assert_eq!(call.request["payload"]["answer"], json!({"name":"A"}));
+}
+
+#[test]
+fn location_forms_failure_does_not_render_an_empty_list_or_survive_a_workspace_switch() {
+    let size = (110, 40);
+    let mut app = App::new(
+        Location {
+            directory: "/sample".into(),
+            workspace_id: Some("wrk_first".into()),
+        },
+        Selection::Home,
+    );
+    app.online = true;
+    app.fresh = true;
+    app.modal = Modal::Decisions(0);
+    app.settle_location_forms(Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Forms deadline expired",
+    )));
+    let text = screen(&app, size);
+    assert!(text.contains("Location Forms: Forms deadline expired"));
+    assert!(!text.contains("No pending requests"));
+    assert!(matches!(
+        app.edit(Key::Ctrl('r'), size),
+        Action::RefreshForms
+    ));
+
+    app.bind_location(Location {
+        directory: "/sample".into(),
+        workspace_id: Some("wrk_second".into()),
+    });
+    let text = screen(&app, size);
+    assert!(!text.contains("Forms deadline expired"));
+    assert!(!text.contains("No pending requests"));
+    app.settle_location_forms(Ok(Vec::new()));
+    assert!(screen(&app, size).contains("No pending requests"));
+}
+
+#[test]
 fn reopened_location_form_with_changed_fields_starts_with_no_decision() {
     let size = (80, 24);
     let location_form = |label: &str| {

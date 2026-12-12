@@ -10,6 +10,18 @@ pub struct Task {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluationBasis {
+    DryRun,
+    Fixture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureOutcome {
+    Improved,
+    NotImproved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     ToolError,
     Retry,
@@ -32,7 +44,7 @@ pub enum Outcome {
 pub struct Execution {
     pub candidate: String,
     pub outcome: Outcome,
-    pub tokens: u64,
+    pub tokens: Option<u64>,
     pub latency_ms: u64,
     pub steps: u32,
     pub signals: Vec<(Signal, u32)>,

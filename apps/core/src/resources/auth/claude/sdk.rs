@@ -1204,16 +1204,7 @@ impl Native {
                     }
                 }
                 AdvanceEvent::Response(response) => {
-                    let response = response.map_err(|_| invalid())?.map_err(|error| {
-                        super::adapter::authentication_required(&error).map_or_else(
-                            || {
-                                AiError::output(
-                                    "Claude Agent ACP did not settle the submitted prompt",
-                                )
-                            },
-                            cli_error,
-                        )
-                    })?;
+                    let response = response.map_err(|_| invalid())?.map_err(prompt_error)?;
                     let response = serde_json::to_value(response).map_err(|_| invalid())?;
                     let reason = response["stopReason"].as_str().ok_or_else(invalid)?;
                     let Some(mut turn) = self.turn.take() else {
@@ -1377,6 +1368,29 @@ fn user_prompt(history: &[serde_json::Value]) -> Option<String> {
         .collect::<Option<Vec<_>>>()?
         .join("\n\n");
     (!prompt.trim().is_empty()).then_some(prompt)
+}
+
+fn prompt_error(error: agent_client_protocol::Error) -> AiError {
+    use ycoding_ai::provider_error::Reason;
+
+    if let Some(authentication) = super::adapter::authentication_required(&error) {
+        return cli_error(authentication);
+    }
+    if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED {
+        return AiError::interrupted();
+    }
+    match error
+        .data
+        .as_ref()
+        .and_then(|data| data["errorKind"].as_str())
+    {
+        Some("rate_limit") => AiError::new(Reason::RateLimit, "Claude Code rate limit exceeded"),
+        Some("billing_error" | "account_on_hold") => AiError::new(
+            Reason::QuotaExceeded,
+            "The selected Claude Code subscription cannot run this request",
+        ),
+        _ => AiError::output("Claude Agent ACP did not settle the submitted prompt"),
+    }
 }
 
 fn cli_error(error: Error) -> AiError {

@@ -220,6 +220,7 @@ pub fn record(tx: &mut Write<'_>, change: Change) -> Result<u64, Error> {
         state.order = increment(state.order)?;
         if change.delete {
             state.privacy = increment(state.privacy)?;
+            tx.mark_analytics_privacy_changed();
         }
         if state.valid {
             let intent = Intent {
@@ -269,6 +270,7 @@ pub fn privacy_changed(tx: &mut Write<'_>, scope: Vec<u8>, purge: bool) -> Resul
         let mut state = current(tx)?;
         state.order = increment(state.order)?;
         state.privacy = increment(state.privacy)?;
+        tx.mark_analytics_privacy_changed();
         state.valid = false;
         if purge && !state.purge_all && !state.purges.contains(&scope) {
             let bytes = state

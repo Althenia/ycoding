@@ -41,6 +41,8 @@ pub(crate) struct State {
     pub remote: RemoteState,
     pub telemetry: bool,
     pub diagnostics: Vec<Value>,
+    monitoring: Option<Result<Value, String>>,
+    monitoring_serial: u64,
     pub info: Info,
 }
 
@@ -61,6 +63,8 @@ impl Default for State {
             remote: RemoteState::default(),
             telemetry: false,
             diagnostics: Vec::new(),
+            monitoring: None,
+            monitoring_serial: 0,
             info: Info::detect(),
         }
     }
@@ -818,6 +822,7 @@ pub(crate) enum Request {
     Remote(u64, Option<bool>),
     Telemetry,
     Diagnostics,
+    Monitoring(u64),
     Dots(u64, DotsOp),
     Server,
     Connect(crate::connect::Request),
@@ -833,6 +838,7 @@ pub(crate) enum Response {
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
+    Monitoring(u64, Result<Value, String>),
     Dots(u64, Option<Result<Value, String>>, Result<Value, String>),
     Server(Result<Value, String>),
     Connect(crate::connect::Response),
@@ -879,14 +885,19 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
                 vec![Request::IsolatedBrowser(origin)],
             )
         }
-        Command::Status => (
-            Dialog::Status(List::default()),
-            vec![
-                Request::Telemetry,
-                Request::Diagnostics,
-                Request::KeepAwakeGet,
-            ],
-        ),
+        Command::Status => {
+            app.services.monitoring = None;
+            app.services.monitoring_serial = app.services.monitoring_serial.wrapping_add(1);
+            (
+                Dialog::Status(List::default()),
+                vec![
+                    Request::Telemetry,
+                    Request::Diagnostics,
+                    Request::KeepAwakeGet,
+                    Request::Monitoring(app.services.monitoring_serial),
+                ],
+            )
+        }
         Command::Debug => (
             Dialog::Debug {
                 list: List::default(),
@@ -1471,6 +1482,35 @@ fn status_items(app: &App) -> Vec<Item> {
                 Glyph::Connected
             })),
     ];
+    match &app.services.monitoring {
+        None => items.push(
+            item("Operational monitoring")
+                .footer("Loading")
+                .category("Machine"),
+        ),
+        Some(Err(error)) => items.push(
+            item("Operational monitoring")
+                .footer("Degraded")
+                .details(vec![error.clone()])
+                .category("Machine"),
+        ),
+        Some(Ok(value)) => {
+            items.extend(
+                ycoding_client::monitoring::lines(value)
+                    .into_iter()
+                    .map(|line| {
+                        let (label, detail) = line.split_once(": ").unwrap_or((&line, ""));
+                        let detail = crate::terminal_text::safe(detail);
+                        Item {
+                            keywords: detail.clone(),
+                            ..item(crate::terminal_text::safe(label))
+                                .details(vec![detail])
+                                .category("Operational monitoring · machine")
+                        }
+                    }),
+            );
+        }
+    }
     items.extend(
         mcp.iter()
             .filter(|server| {
@@ -2387,6 +2427,9 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
         Request::Telemetry => {
             Response::Telemetry(machine("telemetry.consent.get", json!({})).await)
         }
+        Request::Monitoring(serial) => {
+            Response::Monitoring(serial, data(machine("monitoring.get", json!({})).await))
+        }
         Request::Diagnostics => Response::Diagnostics(data(
             call(
                 client,
@@ -2673,6 +2716,11 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                 value["consent"]["enabled"] == true || value["data"]["consent"]["enabled"] == true
             });
         }
+        Response::Monitoring(serial, result) => {
+            if serial == app.services.monitoring_serial {
+                app.services.monitoring = Some(result);
+            }
+        }
         Response::Diagnostics(result) => {
             if let Ok(Value::Array(list)) = result {
                 app.services.diagnostics = list;
@@ -2753,7 +2801,7 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
     None
 }
 
-fn iso(ms: u64) -> String {
+pub(crate) fn iso(ms: u64) -> String {
     let (year, month, day, hour, minute, second, milli) = crate::usage::civil(ms as f64);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
 }
@@ -4744,6 +4792,56 @@ mod tests {
     }
 
     #[test]
+    fn status_items_present_monitoring_states_and_evidence() {
+        let mut app = app();
+        assert!(
+            super::status_items(&app)
+                .iter()
+                .any(|row| row.title == "Operational monitoring" && row.footer == "Loading")
+        );
+        app.services.monitoring = Some(Ok(
+            json!({"scope":"machine", "live":{"state":"stalled", "observedAtMs":7}, "historical":{"availability":"stale", "incidents":[{"metric":"work", "outcome":"failed", "atMs":5, "precedingSamples":2}]}}),
+        ));
+        let rows = super::status_items(&app);
+        assert!(rows.iter().any(|row| row.title == "Live"
+            && row.details.iter().any(|detail| detail.contains("stalled"))));
+        assert!(rows.iter().any(|row| {
+            row.title == "Incident"
+                && row
+                    .details
+                    .iter()
+                    .any(|detail| detail.contains("preceding samples: 2"))
+        }));
+    }
+
+    #[test]
+    fn status_renders_searchable_operational_metric_evidence() {
+        let size = (110, 50);
+        let mut app = app();
+        let _ = super::open(&mut app, Command::Status);
+        app.services.monitoring = Some(Ok(json!({
+            "scope": "machine", "live": {"state": "healthy", "observedAtMs": 30},
+            "historical": {"availability": "fresh", "rows": [{
+              "metric": "snapshot_lookup", "unit": "microseconds", "cohort": "warm",
+              "lastObservedAtMs": 29, "samples": 12, "failures": 1, "mean": 42
+            }]}
+        })));
+        for character in "snapshot_lookup".chars() {
+            app.press(Key::Char(character), size);
+        }
+        let screen = render(&app, size);
+        assert!(screen.contains("cohort: warm"));
+        let details = super::status_items(&app)
+            .into_iter()
+            .find(|row| row.keywords.contains("snapshot_lookup"))
+            .unwrap()
+            .details
+            .join(" ");
+        assert!(details.contains("last observed (Unix ms): 29"));
+        assert!(details.contains("retained samples: 12"));
+    }
+
+    #[test]
     fn status_leader_opens_the_status_dialog() {
         let mut app = app();
         keys(&mut app, &[Key::Ctrl('x'), Key::Char('s')], SIZE);
@@ -4751,5 +4849,33 @@ mod tests {
             &app.modal,
             Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Status(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod monitoring_presentation_tests {
+    use serde_json::json;
+    use ycoding_client::monitoring::lines;
+
+    #[test]
+    fn reports_live_history_and_missing_optional_values() {
+        let lines = lines(&json!({"scope":"machine", "live":{"state":"stalled", "observedAtMs":12}, "historical":{"availability":"stale", "rows":[{"metric":"queue", "samples":3, "mean":2.0, "unit":"ms"}]}, "provider":{"availability":"fresh", "completed":2}})).join("\n");
+        assert!(lines.contains("state: stalled"));
+        assert!(lines.contains("availability: stale"));
+        assert!(lines.contains("retained samples: 3"));
+        assert!(lines.contains("unit: ms"));
+        assert!(lines.contains("completed: 2"));
+        assert!(!lines.contains("failed:"));
+        assert!(lines.contains("Incident count: 0"));
+        assert!(!lines.contains("p95:"));
+        assert!(!lines.contains("non-OK samples:"));
+    }
+
+    #[test]
+    fn unavailable_history_does_not_invent_counts() {
+        let lines = lines(&json!({"scope":"machine", "live":{"state":"healthy", "observedAtMs":1}, "historical":{"availability":"unavailable"}})).join("\n");
+        assert!(lines.contains("state: healthy"));
+        assert!(lines.contains("availability: unavailable"));
+        assert!(!lines.contains("count:"));
     }
 }

@@ -387,14 +387,19 @@ impl Host {
         expected_binding: &str,
     ) -> Result<Configuration, Error> {
         let access = self.access();
-        if access.get()?.revision != expected_revision {
-            return Err(Error::Conflict);
-        }
         let candidate = access::Preference {
             enabled: true,
             revision: expected_revision,
         };
-        let initial = self.resolve_configuration(candidate)?;
+        let host = self.clone();
+        let initial = crate::exec::spawn_blocking(move || {
+            if host.access().get()?.revision != expected_revision {
+                return Err(Error::Conflict);
+            }
+            host.resolve_configuration(candidate)
+        })
+        .await
+        .map_err(|_| Error::Unavailable)??;
         let Configuration::Enabled { profile, .. } = &initial else {
             return Err(Error::Unavailable);
         };
@@ -422,15 +427,26 @@ impl Host {
             Ok(identity.clone())
         });
         let receipt = access.grant_scope(expected_revision, check.clone()).await?;
-        let expected_identity = check()?;
-        let selected = self.configuration()?;
-        if !matches!(&selected, Configuration::Enabled { access_revision, .. } if *access_revision == receipt.revision)
-            || scoped_identity(&selected).as_ref() != Some(&expected_identity)
-            || !self.is_scoped(&selected)?
-        {
-            return Err(Error::Conflict);
-        }
-        Ok(selected)
+        let host = self.clone();
+        crate::exec::spawn_blocking(move || {
+            let expected_identity = check()?;
+            let selected = host.configuration()?;
+            let Configuration::Enabled {
+                access_revision, ..
+            } = &selected
+            else {
+                return Err(Error::Conflict);
+            };
+            if *access_revision != receipt.revision
+                || scoped_identity(&selected).as_ref() != Some(&expected_identity)
+                || !host.is_scoped(&selected)?
+            {
+                return Err(Error::Conflict);
+            }
+            Ok(selected)
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
     }
     pub fn is_scoped(&self, expected: &Configuration) -> Result<bool, Error> {
         let Configuration::Enabled {
@@ -455,12 +471,18 @@ impl Host {
             Some(_) => Err(Error::Conflict),
         }
     }
+    async fn configuration_off_reactor(&self) -> Result<Configuration, Error> {
+        let host = self.clone();
+        crate::exec::spawn_blocking(move || host.configuration())
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
     pub async fn credential(
         &self,
         profile: &str,
         rejected_access_token: Option<String>,
     ) -> Result<Option<ResolvedCredential>, Error> {
-        let expected = self.configuration()?;
+        let expected = self.configuration_off_reactor().await?;
         let Configuration::Enabled {
             profile: selected,
             credential_id,
@@ -475,7 +497,7 @@ impl Host {
             return Ok(None);
         }
         let resolved = (self.0.options.credential)(profile.into(), rejected_access_token).await?;
-        if self.configuration()? != expected {
+        if self.configuration_off_reactor().await? != expected {
             return Ok(None);
         }
         Ok(resolved.filter(|resolved| {
@@ -764,6 +786,15 @@ struct ChannelInner {
 }
 #[derive(Clone)]
 pub struct Channel(Arc<ChannelInner>);
+impl Admission {
+    pub(crate) async fn validate_async(
+        &self,
+        store: &Service,
+        owner: Option<&session::Id>,
+    ) -> Result<(), ycoding_store::Error> {
+        self.validation_receipt(store, owner)?.await
+    }
+}
 impl Channel {
     fn host(&self) -> &Host {
         &self.0.connection.0.host
@@ -857,15 +888,42 @@ impl Channel {
             .await
             .map_err(|_| Error::Unavailable)?
     }
-    async fn validated(&self, root: Option<&session::Id>) -> Result<Gate, Error> {
+    async fn gate_off_reactor(
+        &self,
+        root: Option<&session::Id>,
+        request_id: Option<&str>,
+    ) -> Result<Gate, Error> {
         let root = root.cloned();
-        self.off_reactor(move |channel| channel.validate(root.as_ref()))
+        let request_id = request_id.map(str::to_owned);
+        self.off_reactor(move |channel| channel.gate(root.as_ref(), request_id.as_deref()))
             .await
     }
-    async fn validated_session(&self, root: &session::Id) -> Result<session::Info, Error> {
-        let root = root.clone();
-        self.off_reactor(move |channel| channel.session(&root))
+    async fn validated(&self, root: Option<&session::Id>) -> Result<Gate, Error> {
+        let gate = self.gate_off_reactor(root, None).await?;
+        if self.admit_gate(gate.clone(), root).await.is_err() {
+            if let Some(root) = root {
+                self.retire_root(root);
+            }
+            return Err(Error::Unavailable);
+        }
+        Ok(gate)
+    }
+    async fn admit_gate(&self, gate: Gate, owner: Option<&session::Id>) -> Result<(), Error> {
+        (Admission { gate })
+            .validate_async(&self.host().0.options.sessions, owner)
             .await
+            .map_err(|_| Error::Unavailable)
+    }
+    async fn validated_session(&self, root: &session::Id) -> Result<session::Info, Error> {
+        self.validated(Some(root)).await?;
+        self.host()
+            .0
+            .options
+            .sessions
+            .get_async(root)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .ok_or(Error::Unavailable)
     }
     fn retire_root(&self, root: &session::Id) {
         let root = self
@@ -877,16 +935,6 @@ impl Channel {
         if let Some(root) = root {
             Lifetime::retire(&root.lifetime);
         }
-    }
-    fn session(&self, root: &session::Id) -> Result<session::Info, Error> {
-        self.validate(Some(root))?;
-        self.host()
-            .0
-            .options
-            .sessions
-            .get(root)
-            .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Unavailable)
     }
     fn catalog_visible(&self, sources: &[session::Id]) -> bool {
         sources
@@ -911,7 +959,7 @@ impl Channel {
             .cloned()
             .collect())
     }
-    fn admitted(&self, checks: Vec<(session::Id, Gate)>) -> Result<Vec<bool>, Error> {
+    async fn admitted(&self, checks: Vec<(session::Id, Gate)>) -> Result<Vec<bool>, Error> {
         if checks.is_empty() {
             return Ok(Vec::new());
         }
@@ -927,13 +975,13 @@ impl Channel {
                     .collect())
             })
             .map_err(|_| Error::Unavailable)?
-            .wait()
+            .await
             .map_err(|_| Error::Unavailable)
     }
-    fn admit_roots(
+    fn root_checks(
         &self,
         entries: Vec<Arc<SessionEntry>>,
-    ) -> Result<Vec<Arc<SessionEntry>>, Error> {
+    ) -> (Vec<Arc<SessionEntry>>, Vec<(session::Id, Gate)>) {
         let mut checks = Vec::with_capacity(entries.len());
         let mut candidates = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -942,7 +990,16 @@ impl Channel {
                 candidates.push(entry);
             }
         }
-        let verdicts = self.admitted(checks)?;
+        (candidates, checks)
+    }
+    async fn admitted_roots(
+        &self,
+        entries: Vec<Arc<SessionEntry>>,
+    ) -> Result<Vec<Arc<SessionEntry>>, Error> {
+        let (candidates, checks) = self
+            .off_reactor(move |channel| Ok(channel.root_checks(entries)))
+            .await?;
+        let verdicts = self.admitted(checks).await?;
         Ok(candidates
             .into_iter()
             .zip(verdicts)
@@ -953,13 +1010,6 @@ impl Channel {
                 admitted.then_some(entry)
             })
             .collect())
-    }
-    async fn admitted_roots(
-        &self,
-        entries: Vec<Arc<SessionEntry>>,
-    ) -> Result<Vec<Arc<SessionEntry>>, Error> {
-        self.off_reactor(move |channel| channel.admit_roots(entries))
-            .await
     }
     async fn catalog_sessions(&self) -> Result<Vec<(session::Info, Vec<session::Id>)>, Error> {
         self.validated(None).await?;
@@ -1065,7 +1115,7 @@ impl Channel {
         })
     }
     pub async fn default_model(&self) -> Result<Option<model::Ref>, Error> {
-        let gate = self.validate(None)?;
+        let gate = self.validated(None).await?;
         self.host()
             .0
             .options
@@ -1151,13 +1201,11 @@ impl Channel {
         model: model::Ref,
     ) -> Result<RootSnapshot, Error> {
         let model = normalized_model(model)?;
-        let session = self.session(root)?;
+        let session = self.validated_session(root).await?;
         let admission = Admission {
-            gate: self.gate(Some(root), Some("model"))?,
+            gate: self.gate_off_reactor(Some(root), Some("model")).await?,
         };
-        admission
-            .validate(&self.host().0.options.sessions, Some(root))
-            .map_err(|_| Error::Unavailable)?;
+        self.admit_gate(admission.gate.clone(), Some(root)).await?;
         self.host()
             .0
             .options
@@ -1251,14 +1299,19 @@ impl Channel {
     }
     pub async fn read_root(&self, root: &session::Id) -> Result<RootRead, Error> {
         let root_snapshot = self.get_root(root).await?.ok_or(Error::Unavailable)?;
+        let owner = root.clone();
         let messages = self
-            .host()
-            .0
-            .options
-            .sessions
-            .context(root)
-            .map_err(|_| Error::Unavailable)?;
-        self.validate(Some(root))?;
+            .off_reactor(move |channel| {
+                channel
+                    .host()
+                    .0
+                    .options
+                    .sessions
+                    .context(&owner)
+                    .map_err(|_| Error::Unavailable)
+            })
+            .await?;
+        self.validated(Some(root)).await?;
         Ok(RootRead {
             root: root_snapshot,
             messages,
@@ -1278,7 +1331,7 @@ impl Channel {
             directory: AbsolutePath::new(directory).map_err(|_| Error::InvalidInput)?,
             workspace_id: None,
         };
-        let gate = self.validate(None)?;
+        let gate = self.validated(None).await?;
         let model = match model {
             Some(model) => Some(normalized_model(
                 self.host()
@@ -1378,7 +1431,7 @@ impl Channel {
         if access::trim_units(&title.encode_utf16().collect::<Vec<_>>()).is_empty() {
             return Err(Error::InvalidInput);
         }
-        let gate = self.validate(Some(root))?;
+        let gate = self.validated(Some(root)).await?;
         let root = root.clone();
         let title = LosslessString::from(title);
         self.host()
@@ -1410,7 +1463,7 @@ impl Channel {
             .map_err(|_| Error::Unavailable)
     }
     pub async fn archive_root(&self, root: &session::Id) -> Result<(), Error> {
-        let gate = self.validate(Some(root))?;
+        let gate = self.validated(Some(root)).await?;
         let target = root.clone();
         self.host()
             .0
@@ -1440,7 +1493,7 @@ impl Channel {
         Ok(())
     }
     pub async fn unarchive_root(&self, root: &session::Id) -> Result<RootSnapshot, Error> {
-        let gate = self.gate(Some(root), None)?;
+        let gate = self.gate_off_reactor(Some(root), None).await?;
         let target = root.clone();
         self.host()
             .0
@@ -1485,11 +1538,9 @@ impl Channel {
         self.get_root(root).await?.ok_or(Error::Unavailable)
     }
     pub async fn remove_root(&self, root: &session::Id) -> Result<(), Error> {
-        let gate = self.gate(Some(root), None)?;
+        let gate = self.gate_off_reactor(Some(root), None).await?;
         let admission = Admission { gate: gate.clone() };
-        admission
-            .validate(&self.host().0.options.sessions, Some(root))
-            .map_err(|_| Error::Unavailable)?;
+        self.admit_gate(admission.gate.clone(), Some(root)).await?;
         let lease: Arc<dyn RemovalLease> = Arc::from(
             self.host()
                 .0
@@ -1567,7 +1618,7 @@ impl Channel {
         &self,
         listener: EscalationListener,
     ) -> Result<Subscription, Error> {
-        self.validate(None)?;
+        self.validated(None).await?;
         let stopped = Arc::new(AtomicBool::new(false));
         let notify: EscalationListener = {
             let stopped = stopped.clone();
@@ -1580,13 +1631,24 @@ impl Channel {
         let weak = Arc::downgrade(&self.0);
         let failed = weak.clone();
         let observed = notify.clone();
-        let subscription = self.host().0.options.backend.subscribe(
-            Arc::new(move |item| {
+        let (owners, received) = async_channel::bounded(128);
+        let forward = crate::exec::try_spawn_on_pool(async move {
+            while let Ok(owner) = received.recv().await {
                 let Some(channel) = weak.upgrade().map(Channel) else {
                     return;
                 };
-                if let Some(owner) = escalation_owner(item) {
-                    channel.escalate(&owner, &observed);
+                channel.escalate(&owner, &observed).await;
+            }
+        })
+        .map_err(|_| Error::Unavailable)?;
+        let overflow = failed.clone();
+        let subscription = self.host().0.options.backend.subscribe(
+            Arc::new(move |item| {
+                if let Some(owner) = escalation_owner(item)
+                    && let Err(async_channel::TrySendError::Full(_)) = owners.try_send(owner)
+                    && let Some(channel) = overflow.upgrade()
+                {
+                    Channel(channel).retire();
                 }
             }),
             Arc::new(move || {
@@ -1595,7 +1657,7 @@ impl Channel {
                 }
             }),
         )?;
-        let shared = Arc::new(Mutex::new(Some(subscription)));
+        let shared = Arc::new(Mutex::new(Some((subscription, forward))));
         let owned = shared.clone();
         let fenced = stopped.clone();
         {
@@ -1635,42 +1697,34 @@ impl Channel {
             .iter()
             .filter(|root| root.snapshot_error || !root.waiting.is_empty())
         {
-            if self.validate(Some(&root.session.id)).is_ok() {
+            if self.validated(Some(&root.session.id)).await.is_ok() {
                 notify(&root.session.id);
             }
         }
-        if self.validate(None).is_err() {
+        if self.validated(None).await.is_err() {
             stop.stop();
             return Err(Error::Unavailable);
         }
         Ok(stop)
     }
-    fn escalate(&self, owner: &session::Id, notify: &EscalationListener) {
-        let Ok(snapshot) = self.host().0.options.client.snapshot() else {
-            return;
-        };
-        let Ok(Some(root)) = sessions::family::root(
-            &mut sessions::family::Reader::Snapshot(&snapshot),
-            owner.as_lossless(),
-        ) else {
+    async fn escalate(&self, owner: &session::Id, notify: &EscalationListener) {
+        let Ok(Some(root)) = self
+            .host()
+            .0
+            .options
+            .sessions
+            .root_id_of(owner.as_lossless())
+        else {
             return;
         };
         let Ok(root) = session::Id::new(root) else {
             return;
         };
-        if self.validate(Some(&root)).is_err() {
+        let Ok(gate) = self.validated(Some(&root)).await else {
             return;
-        }
-        if root.as_lossless() != owner.as_lossless() {
-            let Ok(gate) = self.gate(Some(&root), None) else {
-                return;
-            };
-            if (Admission { gate })
-                .validate(&self.host().0.options.sessions, Some(owner))
-                .is_err()
-            {
-                return;
-            }
+        };
+        if &root != owner && self.admit_gate(gate, Some(owner)).await.is_err() {
+            return;
         }
         notify(&root);
     }
@@ -1688,7 +1742,7 @@ impl Channel {
         {
             return Err(Error::InvalidInput);
         }
-        let session = self.session(root)?;
+        let session = self.validated_session(root).await?;
         let digest = sessions::prompt_cache::sha256(&format!(
             "{}\0{}\0{}\0{}",
             ycoding_schema::stringify_json(&root.encode()),
@@ -1698,7 +1752,7 @@ impl Channel {
         ));
         let id = session_message::Id::new(format!("msg_{}", &digest[..32]))
             .map_err(|_| Error::InvalidInput)?;
-        let gate = self.gate(Some(root), Some(input_id))?;
+        let gate = self.gate_off_reactor(Some(root), Some(input_id)).await?;
         if let Some(model) = model {
             let model = normalized_model(model)?;
             let current = self
@@ -1709,9 +1763,7 @@ impl Channel {
                 .selected_model(session.clone())
                 .await?;
             let admission = Admission { gate: gate.clone() };
-            admission
-                .validate(&self.host().0.options.sessions, Some(root))
-                .map_err(|_| Error::Unavailable)?;
+            self.admit_gate(admission.gate.clone(), Some(root)).await?;
             if current.as_ref() != Some(&model) {
                 self.host()
                     .0
@@ -1720,7 +1772,7 @@ impl Channel {
                     .switch_model(session, model, admission)
                     .await?;
             }
-            self.validate(Some(root))?;
+            self.validated(Some(root)).await?;
         }
         let input = session_pending::Message::decode(
             &ObjectEncoder::new()
@@ -1749,7 +1801,7 @@ impl Channel {
         Ok(id)
     }
     pub async fn interrupt(&self, root: &session::Id) -> Result<(), Error> {
-        self.session(root)?;
+        self.validated_session(root).await?;
         self.host().0.options.backend.interrupt(root.clone()).await
     }
     pub async fn pending(&self, root: &session::Id) -> Result<Vec<NativeRequest>, Error> {
@@ -1767,17 +1819,14 @@ impl Channel {
             .iter()
             .map(|entry| entry.info.id.clone())
             .collect::<Vec<_>>();
-        let family_root = root.clone();
+        let gate = self.gate_off_reactor(Some(root), None).await?;
         let verdicts = self
-            .off_reactor(move |channel| {
-                let gate = channel.gate(Some(&family_root), None)?;
-                channel.admitted(
-                    owners
-                        .into_iter()
-                        .map(|owner| (owner, gate.clone()))
-                        .collect(),
-                )
-            })
+            .admitted(
+                owners
+                    .into_iter()
+                    .map(|owner| (owner, gate.clone()))
+                    .collect(),
+            )
             .await?;
         let mut pending = Vec::new();
         for (entry, admitted) in members.into_iter().zip(verdicts) {
@@ -1829,7 +1878,7 @@ impl Channel {
         Ok(result)
     }
     pub async fn settle(&self, candidate: &Candidate, answers: &Answers) -> Result<(), Error> {
-        self.validate(None)?;
+        self.validated(None).await?;
         let found = {
             let roots = self
                 .0
@@ -1843,41 +1892,67 @@ impl Channel {
             })
         }
         .ok_or(Error::InvalidInput)?;
-        let gate = self.gate(Some(&found.0), Some(&found.1))?;
-        let (service, pending, answer) = {
-            let mut roots = self
-                .0
-                .roots
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let root = roots.get_mut(&found.0).ok_or(Error::Unavailable)?;
-            let draft = root
-                .drafts
-                .get_mut(&found.1)
-                .filter(|draft| Arc::ptr_eq(&draft.handle, &candidate.0))
-                .ok_or(Error::InvalidInput)?;
-            if !draft.service.current(&draft.pending)? {
-                root.drafts.remove(&found.1);
-                return Err(Error::InvalidInput);
-            }
-            let answer = match draft.stage.read(answers)? {
-                Read::Next(stage) => {
-                    (Admission { gate })
-                        .validate(
-                            &self.host().0.options.sessions,
-                            Some(&draft.pending.session_id),
-                        )
-                        .map_err(|_| Error::Unavailable)?;
-                    draft.stage = stage;
-                    draft.handle = Arc::new(Opaque);
-                    root.next += 1;
-                    draft.generation = root.next;
-                    return Ok(());
+        let gate = self
+            .gate_off_reactor(Some(&found.0), Some(&found.1))
+            .await?;
+        let handle = candidate.0.clone();
+        let location = found.clone();
+        let answers = answers.clone();
+        let (service, pending, read) = self
+            .off_reactor(move |channel| {
+                let mut roots = channel
+                    .0
+                    .roots
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let root = roots.get_mut(&location.0).ok_or(Error::Unavailable)?;
+                let draft = root
+                    .drafts
+                    .get(&location.1)
+                    .filter(|draft| Arc::ptr_eq(&draft.handle, &handle))
+                    .ok_or(Error::InvalidInput)?;
+                if !draft.service.current(&draft.pending)? {
+                    root.drafts.remove(&location.1);
+                    return Err(Error::InvalidInput);
                 }
-                Read::Answer(value) => Some(value),
-                Read::Cancel => None,
-            };
-            (draft.service.clone(), draft.pending.clone(), answer)
+                Ok((
+                    draft.service.clone(),
+                    draft.pending.clone(),
+                    draft.stage.read(&answers)?,
+                ))
+            })
+            .await?;
+        let answer = match read {
+            Read::Next(stage) => {
+                self.admit_gate(gate, Some(&pending.session_id)).await?;
+                let handle = candidate.0.clone();
+                return self
+                    .off_reactor(move |channel| {
+                        let mut roots = channel
+                            .0
+                            .roots
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let root = roots.get_mut(&found.0).ok_or(Error::Unavailable)?;
+                        let draft = root
+                            .drafts
+                            .get_mut(&found.1)
+                            .filter(|draft| Arc::ptr_eq(&draft.handle, &handle))
+                            .ok_or(Error::InvalidInput)?;
+                        if !draft.service.current(&draft.pending)? {
+                            root.drafts.remove(&found.1);
+                            return Err(Error::InvalidInput);
+                        }
+                        draft.stage = stage;
+                        draft.handle = Arc::new(Opaque);
+                        root.next += 1;
+                        draft.generation = root.next;
+                        Ok(())
+                    })
+                    .await;
+            }
+            Read::Answer(value) => Some(value),
+            Read::Cancel => None,
         };
         service.settle(pending, gate, answer).await?;
         let mut roots = self
@@ -1902,19 +1977,19 @@ impl Channel {
         on_retire: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Subscription, Error> {
         let gate = self.validate(Some(root))?;
-        let services = self.host().0.options.sessions.clone();
         let root_id = root.clone();
         let gate_for_events = gate.clone();
         let weak = Arc::downgrade(&self.0);
         let event_root = root.clone();
         let failed = Arc::downgrade(&self.0);
         let failed_root = root.clone();
-        let subscription = self.host().0.options.backend.subscribe(
-            Arc::new(move |item| {
+        let (events, received) = async_channel::bounded::<event_feed::Item>(128);
+        let forward = crate::exec::try_spawn_on_pool(async move {
+            while let Ok(item) = received.recv().await {
                 let Some(channel) = weak.upgrade().map(Channel) else {
                     return;
                 };
-                if channel.validate(Some(&event_root)).is_err() {
+                if channel.validated(Some(&event_root)).await.is_err() {
                     channel.retire_root(&event_root);
                     return;
                 }
@@ -1925,15 +2000,26 @@ impl Channel {
                     event_feed::Payload::Ephemeral(event) => event.session.clone(),
                 };
                 let Some(owner) = owner else {
-                    return;
+                    continue;
                 };
-                if (Admission {
-                    gate: gate_for_events.clone(),
-                })
-                .validate(&services, Some(&owner))
-                .is_ok()
+                if channel
+                    .admit_gate(gate_for_events.clone(), Some(&owner))
+                    .await
+                    .is_ok()
                 {
-                    listener(item);
+                    listener(&item);
+                }
+            }
+        })
+        .map_err(|_| Error::Unavailable)?;
+        let overflow = failed.clone();
+        let overflow_root = failed_root.clone();
+        let subscription = self.host().0.options.backend.subscribe(
+            Arc::new(move |item| {
+                if let Err(async_channel::TrySendError::Full(_)) = events.try_send(item.clone())
+                    && let Some(channel) = overflow.upgrade()
+                {
+                    Channel(channel).retire_root(&overflow_root);
                 }
             }),
             Arc::new(move || {
@@ -1942,7 +2028,7 @@ impl Channel {
                 }
             }),
         )?;
-        let shared = Arc::new(Mutex::new(Some(subscription)));
+        let shared = Arc::new(Mutex::new(Some((subscription, forward))));
         let owned = shared.clone();
         let lifetime = gate.lifetimes.last().ok_or(Error::Unavailable)?;
         {

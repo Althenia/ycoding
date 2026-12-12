@@ -11,7 +11,7 @@ use crate::{
 };
 crate::schema::string_type!(Id, "prq_");
 macro_rules! literal_type {($name:ident[$($value:literal),+])=>{#[derive(Clone,Debug,PartialEq)]pub struct $name(pub LosslessString);impl DomainDecode for $name{fn decode_at(v:&JsonValue,p:&JsonPath)->Result<Self,DecodeError>{domain::literal_enum(v,&[$($value),+],p).map(Self)}}impl DomainEncode for $name{fn encode(&self)->JsonValue{self.0.encode()}}}}
-literal_type!(Source["step","title","goal","compaction","decision","prediction","prompt"]);
+literal_type!(Source["step","title","goal","compaction","decision","prediction","prompt","harness-probe","harness-propose","harness-compose","harness-reflect"]);
 crate::schema::literal_enum_type!(Outcome, { Completed => "completed", Failed => "failed", Cancelled => "cancelled" });
 crate::schema::record_type!(Outcomes { completed: NonNegativeInt => "completed", failed: NonNegativeInt => "failed", cancelled: NonNegativeInt => "cancelled" } {});
 crate::schema::record_type!(ReceivedOutput { estimated_tokens: PositiveInt => "estimatedTokens", duration_ns: PositiveInt => "durationNs" } {});
@@ -20,7 +20,7 @@ literal_type!(Continuation["full","continued","fallback"]);
 literal_type!(CostProvenance["recorded","current_catalog"]);
 literal_type!(Scope["session","family","subtree","backend"]);
 crate::schema::literal_enum_type!(Selection, { Session => "session", Subtree => "subtree" });
-literal_type!(ReportGroup["model","hour","day","month","session","project","agent","provider","provider-profile-model","provider-model","model-id","profile","prompt","task"]);
+literal_type!(ReportGroup["model","hour","day","month","session","project","agent","provider","provider-profile-model","provider-model","model-id","profile","prompt","task","source"]);
 mod dimensions;
 pub use dimensions::{Attribution, ReportDimensions};
 literal_type!(ReportOrder["asc","desc"]);
@@ -133,6 +133,7 @@ pub struct ModelSpend {
 pub struct ReportMetrics {
     pub outcomes: Option<Outcomes>,
     pub cost_coverage: Option<CostCoverage>,
+    pub usage_reported_requests: Option<NonNegativeInt>,
     pub logical: NonNegativeInt,
     pub physical: NonNegativeInt,
     pub helpers: NonNegativeInt,
@@ -490,10 +491,20 @@ fn cost_fields(o: &ObjectDecoder<'_>, p: &JsonPath) -> Result<CostFields, Decode
 }
 fn metrics(o: &ObjectDecoder<'_>, p: &JsonPath) -> Result<ReportMetrics, DecodeError> {
     let (cost, cost_provenance, cache_read_reported) = cost_fields(o, p)?;
+    let logical = o.field::<NonNegativeInt>("logical")?;
+    let usage_reported_requests = o.optional::<NonNegativeInt>("usageReportedRequests")?;
+    if usage_reported_requests.is_some_and(|reported| reported.get() > logical.get()) {
+        return Err(p
+            .key("usageReportedRequests")
+            .error(DecodeErrorKind::Expected(
+                "reported requests within logical request count",
+            )));
+    }
     Ok(ReportMetrics {
         outcomes: o.optional("outcomes")?,
         cost_coverage: o.optional("costCoverage")?,
-        logical: o.field("logical")?,
+        usage_reported_requests,
+        logical,
         physical: o.field("physical")?,
         helpers: o.field("helpers")?,
         continued: o.field("continued")?,
@@ -518,6 +529,7 @@ impl DomainEncode for ReportMetrics {
             .field("continued", &self.continued)
             .field("fallback", &self.fallback)
             .optional("costCoverage", &self.cost_coverage)
+            .optional("usageReportedRequests", &self.usage_reported_requests)
             .field("tokens", &self.tokens)
             .optional("cost", &self.cost)
             .optional("costProvenance", &self.cost_provenance)
@@ -625,6 +637,10 @@ impl DomainEncode for ReportRow {
             .field("continued", &self.metrics.continued)
             .field("fallback", &self.metrics.fallback)
             .optional("costCoverage", &self.metrics.cost_coverage)
+            .optional(
+                "usageReportedRequests",
+                &self.metrics.usage_reported_requests,
+            )
             .field("tokens", &self.metrics.tokens)
             .optional("cost", &self.metrics.cost)
             .optional("costProvenance", &self.metrics.cost_provenance)

@@ -68,6 +68,7 @@ pub mod provider_state;
 pub(crate) mod question_settlement;
 pub mod read_instructions;
 mod read_json;
+pub mod read_pipeline;
 pub mod recall;
 pub mod removal;
 pub mod retention;

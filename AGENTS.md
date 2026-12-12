@@ -44,6 +44,8 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 
 ### Sessions and events
 
+- Each main and subagent Session keeps its own `scratchpad.md` under the YCoding tasks directory. Reopen it on each turn and update it before the next step whenever the scope, an agreement, progress, a blocker, or a todo changes. If filesystem access is unavailable, maintain the same notes in Session context.
+
 - Admit before you execute. Prompt admission is one durable transaction (the admitted event, the pending row and the receipt) that completes before any wake. `resume: false` admits without waking ([trace](./docs/architecture.md#trace-a-prompt)).
 - Reusing a Session ID adopts the Session. Reusing an input ID returns the first admission. An input ID belongs to one Session and one input kind.
 - Promote pending inputs only at Step boundaries. Prompts steer by default; a `queue` input waits until the Session would go idle, and one queued input is promoted at a time.
@@ -104,6 +106,7 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 
 - Removing or renaming a configuration key, built-in role, or provider must keep existing user config directories bootable: trace every consumer of `config.diagnostics` (`reason`, `fail_closed`, `json_path`) and seeded `builtin_role: true` agent files, and prove a full Location (`Factory::compose`) still boots against an upgraded config containing the removed keys or role files.
 - Never match `config.diagnostics` on `reason` and `fail_closed` alone without scoping to the owning `json_path` or diagnostic category (for example, `extension::Configuration::reject_obsolete` checks obsolete plugin/provider paths only, never unrelated fail-closed guardrail or permission diagnostics).
+- Bumping the store catalog version in `apps/store/src/native/mod.rs` must keep every `Predecessor` match in `apps/store/src/upgrade.rs` exhaustive (no wildcard `self` arms in `converter`, `backfills_origins`, or `backup_path` that silently inherit legacy row converters) and prove the immediate predecessor upgrades cleanly with populated domain rows (including `session` and `session_task`), not only an empty store.
 
 ### Clients
 

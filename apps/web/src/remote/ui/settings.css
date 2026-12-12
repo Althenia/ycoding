@@ -122,6 +122,24 @@
   color: var(--yc-ink);
 }
 
+.machine-monitoring .settings__disclosure {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.machine-monitoring__report {
+  display: grid;
+  align-content: start;
+  gap: var(--yc-space-1);
+  block-size: 12rem;
+  min-inline-size: 0;
+  overflow-y: auto;
+}
+
+.machine-monitoring .button {
+  justify-self: start;
+}
+
 .settings .machine-selected {
   display: flex;
   flex-wrap: wrap;

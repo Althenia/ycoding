@@ -287,6 +287,9 @@ struct AcquiredSearch {
     tool: Search,
 }
 impl Tool for AcquiredSearch {
+    fn external_support(&self) -> registry::ExternalSupport {
+        self.tool.external_support()
+    }
     fn definition(&self, name: &str) -> ToolDefinition {
         self.tool.definition(name)
     }
@@ -315,6 +318,9 @@ impl Tool for AcquiredSearch {
 }
 
 impl Tool for Shell {
+    fn external_support(&self) -> registry::ExternalSupport {
+        registry::ExternalSupport::Session
+    }
     fn definition(&self, name: &str) -> ToolDefinition {
         ShellTool::tool_definition(name)
     }

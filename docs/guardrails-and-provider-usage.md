@@ -161,7 +161,7 @@ The Session sidebar displays the custom-rule count, approvals, blocked actions, 
 
 ### Workspace and user configuration
 
-Place a workspace rule in `.ycoding/guardrails/<rule-name>.md` under the project you open in YCoding. Place a user rule in `~/.ycoding/config/guardrails/<rule-name>.md` with the default configuration location, or under `guardrails/` in the configured global YCoding directory. Use one rule per file; nested directories are not scanned. See [configuration discovery](./configuration.md) for global-directory overrides.
+Place a workspace rule in `.ycoding/guardrails/<rule-name>.md` under the project you open in YCoding. Place a user rule in `~/.ycoding/config/guardrails/<rule-name>.md` with the default configuration location, or under `guardrails/` in the configured global YCoding directory. Use one rule per file; nested directories are not scanned. See [configuration discovery](./configuration.md#runtime-configuration-discovery-and-precedence) for global-directory overrides.
 
 Workspace files can be reviewed and versioned with the repository. User files provide personal defaults across projects; they are not an organization-wide enforcement boundary. The source-layer order above means a matching nearer workspace rule takes precedence over a user rule, including a default rule. A high numeric `priority` changes ordering within its source layer, not across layers. Do not put credentials, account tokens, or private resource inventories in rule files.
 
@@ -204,9 +204,11 @@ The TUI waits 500 ms after a pending guardrail checkpoint. If the review is stil
 
 ## Provider usage
 
-The provider-usage service is read-only and best effort. Standard reads serve the prepared publication without initiating provider refreshes; explicit `refresh: true` requests refresh snapshots asynchronously with bounded concurrency. A refresh failure never blocks Session startup or model execution, and the last valid snapshot stays readable as `stale` until revoked or expired.
+The provider-usage service is read-only and best effort. Standard reads serve the prepared publication without initiating provider refreshes; explicit `refresh: true` requests refresh snapshots asynchronously with bounded concurrency, and the runtime maintainer runs scheduled background inquiries every 60 seconds while active Locations exist. Published snapshots (`provider_quota_snapshot`) and available window samples (`provider_quota_sample`, excluding `local_spend`, `unsupported`, and email-shaped profiles) are persisted in redb and staged into the DuckDB analytics mirror so startup hydrates the trailing one-hour forecast window (bounded to 2048 recent samples). A refresh failure never blocks Session startup or model execution, and the last valid snapshot stays readable as `stale` until revoked or expired.
 
 The Session footer's **usage** action and `<leader>Shift+U` open the dedicated Usage screen; `<leader>u` remains Undo. Escape or **back** returns to the Session with its draft intact, and `r` or **refresh** reloads statistics and quotas. It is not a command-palette item. Overview, Models, Daily, Hourly, Monthly, Sessions, Projects, Stats, and Agents show retained usage across all Sessions in the local backend. The Usage view renders provider-reported quotas, with one section per available configured provider in the current Location, including connected providers not selected by any Session. A provider with several stored credential profiles renders one section per profile, named by its stored profile name. YCoding local Today spend sections appear after all provider quota sections. Account-level percentages are never combined. Backend statistics describe retained records, not complete historical invoices. See [runtime report controls](./runtime.md#telemetry).
+
+Usage reports distinguish no token evidence from partial coverage and an explicitly reported zero. Scope totals include retained data; a historical recorded estimate can still appear when its token coverage is unknown. Missing or partial token telemetry cannot create a new price, even on a zero-rate model. See [Usage statistics](./runtime.md#usage-statistics-prompt-costs-and-forecasts).
 
 ```text
 Provider Usage
@@ -222,6 +224,16 @@ Spark weekly  █░░░░░░░░░ 7% used
 Percentage windows show stable ten-cell progress bars, reset times, freshness, and source stability. Claude Pro/Max and ChatGPT Plus/Pro are included in the safe provider label only when the account source reports the tier; YCoding does not infer a tier from missing quota categories. Claude session, all-model, model-specific, and extra-usage windows and Codex weekly, Spark, credit, and additional named windows render only when reported. Percentages below 70% use normal styling, 70–89% use warning styling, and 90% or above use error styling. Providers without a supported quota path or usable credential are hidden. Unauthorized and failed providers remain visible with their status and safe message. A failed request retains a prior snapshot as stale and surfaces a partial-refresh warning.
 
 Named quota profiles remain visible even when only one profile is configured. Local quota alerts name the provider, profile, and affected window; remote notifications keep generic copy. The Usage view lists accounts independently of the Session's selected model. The single-provider usage API defaults to the provider's active profile, not the Session's bound profile. Compare the named account and each relevant window: an exhausted Claude subscription or model window blocks requests even when another account or window has capacity. A rejected unified response remains exhausted until its reported reset or a later response for that window; a best-effort OAuth poll cannot clear it.
+
+### Quota evidence and next steps
+
+The prepared quota forecast shows each provider and window separately. A carried Claude response window keeps its own source and observation time even when a later response reports a different window or the snapshot also contains OAuth data. A bound, exhausted Claude response window remains **Exhausted** until its reported reset; it does not show a forecast ETA or pace verdict. The details advise waiting for the reported reset, or checking the provider's quota or balance before retrying when exhaustion has no reported reset.
+
+An **Estimated** run-out or a whole-window pace verdict is a projection, not proof of a rejected request. Allow for changes in consumption and check current quota before relying on an estimate. Stale, unbound, or insufficient history cannot establish an account-specific forecast. A local CLI snapshot with unknown account provenance is not attributed to a saved profile. These reads and recommendations do not select profiles, change fallback order, or authorize paid routes.
+
+To diagnose a stopped request, compare the Session's typed failure with the matching provider, profile, and window in Usage. A `provider.quota` failure reports quota exhaustion from that request. A rate limit, interrupted stream, user cancellation, or runtime restart is not quota evidence by itself. [Model incidents](../specs/model-incidents.md) record fallback transitions and their reason; a transition alone does not prove the target was dispatched or succeeded. A route using a provider-managed agent can omit quota and interruption details that its client does not report.
+
+Operational counts separate completed refresh attempts from reads, and the settlement of actually dispatched fallback requests from their routing decision. Fallbacks initiated by `provider.quota` are counted separately from other causes. Counts carry a fixed outcome, including cancellation for a cancelled fallback, and no Session, model, account, or request key. They do not reconstruct outcomes lost to a runtime crash.
 
 Unknown quota values render as `Not reported`; unreported report values render as `Unknown` rather than a bare placeholder, and an empty activity period reads `No usage yet`. Displayed report costs are catalog/provider estimates, not provider bills; missing prices remain unreported and never become a bare `$0.00` (a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced), and aggregates include cost and provenance when any request is priced.
 
@@ -243,7 +255,7 @@ Provider results are cached by provider and credential identity. Credentials, ac
 
 ### Codex app-server configuration
 
-The local Codex app-server path is optional and takes precedence over the native ChatGPT OAuth fallback when it succeeds.
+The optional local Codex app-server snapshot is separate from stored ChatGPT OAuth profiles. It never substitutes for a named profile's quota.
 
 ```jsonc
 {
@@ -260,7 +272,7 @@ The local Codex app-server path is optional and takes precedence over the native
 
 YCoding executes the command directly with the configured argument array; it does not invoke a shell. Request timeouts are bounded between 100 milliseconds and 30 seconds, response buffering is capped at 1 MiB, and the child process is terminated after the snapshot attempt.
 
-The client performs the app-server sequence `initialize`, `initialized`, then `account/rateLimits/read`. Additional returned limit IDs are preserved. Spark and future named lanes render separately instead of being collapsed into the general Codex row.
+The client performs the app-server sequence `initialize`, `initialized`, then `account/rateLimits/read` (with `excludeResetCreditDetails: true`). Additional returned limit IDs are preserved. Spark and future named lanes render separately instead of being collapsed into the general Codex row. Stored ChatGPT OAuth usage inquiries send `OAI-Product-Sku: CODEX` and `originator` (defaulting to `Codex Desktop` unless `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` is set).
 
 ## Public API
 
@@ -279,6 +291,7 @@ Provider usage uses these v5 operations:
 ```text
 providerUsage.list
 providerUsage.get                 providerID
+providerUsage.forecast            localScope
 ```
 
-Both operations accept the query field `refresh: true` and an optional Location (`protocol/ycoding/v5/resources.proto:2539-2594`). The list enumerates the current Location's available configured providers independently of Session/model selection, respecting disabled providers and provider policy. Provider refreshes run independently with concurrency bounded to four. The operations return normalized snapshots; provider authentication or refresh failures are represented by each snapshot's status rather than discarding other providers or failing coding Sessions.
+`list` and `get` accept the query field `refresh: true` and an optional Location. The list enumerates the current Location's available configured providers independently of Session/model selection, respecting disabled providers and provider policy. Provider refreshes run independently with concurrency bounded to four. The operations return normalized snapshots; provider authentication or refresh failures are represented by each snapshot's status rather than discarding other providers or failing coding Sessions. `forecast` only reads the prepared publication; `localScope` selects the scope of local consumption rates, not a different account quota inventory.

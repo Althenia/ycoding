@@ -113,6 +113,7 @@ pub fn request(id: &str, suffix: &str, number: i64, time: i64) -> resources::Req
         attempts: 1,
         invalidation: "first-request".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         timing: None,
         cost: Some(1.0),
@@ -146,6 +147,7 @@ pub fn fact(id: &str, session: &str, time: i64) -> resources::UsageAnalyticsRequ
         continuation: "full".into(),
         invalidation: "first-request".into(),
         prompt_cache_key: "abcdefgh".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         tokens: tables::Document::new(
             parse_json(r#"{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#)

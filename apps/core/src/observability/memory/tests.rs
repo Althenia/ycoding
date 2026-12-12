@@ -12,6 +12,7 @@ fn sample(timestamp_ms: Option<u64>, rss: Reading, peak_rss: Reading) -> Value {
             peak_rss,
             minor_faults: Reading::Unsupported,
             major_faults: Reading::Unsupported,
+            cpu_micros: Reading::Unsupported,
         },
     }
     .value()
@@ -485,4 +486,58 @@ fn linux_rss_read_keeps_the_self_status_byte_cap() {
     assert!(source.contains("std::fs::File::open(\"/proc/self/status\")"));
     assert!(source.contains("file.take(65_537)"));
     assert!(source.contains("contents.len() > 65_536"));
+}
+
+#[test]
+fn rss_transitions_accumulate_changes_without_counting_each_high_water() {
+    let mut telemetry = Telemetry::default();
+    let record = |telemetry: &mut Telemetry, rss| {
+        telemetry.record(
+            (0, 0, 0),
+            0,
+            RuntimeSample {
+                timestamp_ms: None,
+                rss,
+                resources: ResourceSummary::unavailable(Reading::Unsupported),
+            },
+        )
+    };
+    let mib = 1024 * 1024;
+    record(&mut telemetry, Reading::Available(100 * mib));
+    record(&mut telemetry, Reading::Available(140 * mib));
+    assert_eq!(telemetry.last_transition_rss, Some(100 * mib));
+    record(&mut telemetry, Reading::Unsupported);
+    assert_eq!(telemetry.last_transition_rss, Some(100 * mib));
+    record(&mut telemetry, Reading::Available(164 * mib));
+    assert_eq!(telemetry.last_transition_rss, Some(164 * mib));
+    record(&mut telemetry, Reading::Available(100 * mib));
+    assert_eq!(telemetry.last_transition_rss, Some(100 * mib));
+}
+
+#[test]
+fn cpu_rate_uses_valid_consecutive_intervals_and_normalizes_to_one_minute() {
+    assert_eq!(
+        cpu_micros_per_minute(1_000_000, 31_000_000, Duration::from_secs(60)),
+        Some(30_000_000)
+    );
+    assert_eq!(
+        cpu_micros_per_minute(1_000_000, 31_000_000, Duration::from_secs(90)),
+        Some(20_000_000)
+    );
+    assert_eq!(
+        cpu_micros_per_minute(1_000_000, 31_000_000, Duration::from_secs(44)),
+        None
+    );
+    assert_eq!(
+        cpu_micros_per_minute(1_000_000, 31_000_000, Duration::from_secs(91)),
+        None
+    );
+    assert_eq!(
+        cpu_micros_per_minute(31_000_000, 1_000_000, Duration::from_secs(60)),
+        None
+    );
+    assert_eq!(
+        cpu_micros_per_minute(1_000_000, 1_000_000, Duration::from_secs(45)),
+        Some(0)
+    );
 }

@@ -10,10 +10,11 @@ use std::{
 use ycoding_core::{
     harness::{
         Applicability, Basis, Budget, Candidate, Ceiling, Change, Completion, Component,
-        Composition, Contrast, Controller, Detail, Edit, Engine, Error, Event, Events, Evidence,
-        Execution, Experience, Experiences, FileVersions, Harness, MemoryExperiences, Mode,
-        Observation, Op, Origin, Outcome, Parts, Pending, PriorEvidence, Prober, Proposer, Replay,
-        Settings, Signal, Stage, Strategy, Task, Version, VersionId, Versions, rules,
+        Composition, Contrast, Controller, Detail, Edit, Engine, Error, EvaluationBasis, Event,
+        Events, Evidence, Execution, Experience, Experiences, FileVersions, FixtureOutcome,
+        Harness, MemoryExperiences, Mode, Observation, Op, Origin, Outcome, Parts, Pending,
+        PriorEvidence, Prober, Proposer, Replay, Settings, Signal, Stage, Strategy, Task, Version,
+        VersionId, Versions, rules,
     },
     resources::memory::{
         Limits, Options, Repository, Scope, Service,
@@ -144,6 +145,8 @@ impl Proposer for Proposing {
 }
 
 struct Probing {
+    basis: EvaluationBasis,
+    fixture: Option<fn(&Harness) -> Outcome>,
     baseline: Execution,
     tokens: u64,
     results: Mutex<HashMap<String, Result<Execution, Error>>>,
@@ -154,14 +157,35 @@ struct Probing {
 }
 
 impl Prober for Probing {
+    fn basis(&self) -> EvaluationBasis {
+        self.basis
+    }
+
+    fn fixture_outcome(
+        &self,
+        baseline: &Execution,
+        candidate: &Execution,
+    ) -> Option<FixtureOutcome> {
+        Some(
+            if baseline.outcome != Outcome::Completed && candidate.outcome == Outcome::Completed {
+                FixtureOutcome::Improved
+            } else {
+                FixtureOutcome::NotImproved
+            },
+        )
+    }
+
     fn baseline(
         &self,
         _task: &Task,
-        _harness: &Harness,
+        harness: &Harness,
         _budget: Budget,
     ) -> Pending<'_, (Execution, Replay)> {
         self.baselines.fetch_add(1, Ordering::SeqCst);
-        let baseline = self.baseline.clone();
+        let mut baseline = self.baseline.clone();
+        if let Some(fixture) = self.fixture {
+            baseline.outcome = fixture(harness);
+        }
         Box::pin(async move { Ok((baseline, Replay { performed: vec![] })) })
     }
     fn probe(
@@ -172,6 +196,9 @@ impl Prober for Probing {
         budget: Budget,
     ) -> Pending<'_, Execution> {
         let id = candidate.id.clone();
+        let outcome = self
+            .fixture
+            .map_or(Outcome::Completed, |fixture| fixture(&candidate.harness));
         self.probed.lock().unwrap().push((id.clone(), budget));
         Box::pin(async move {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -182,7 +209,7 @@ impl Prober for Probing {
                 .lock()
                 .unwrap()
                 .remove(&id)
-                .unwrap_or_else(|| Ok(execution(&id, Outcome::Completed, self.tokens, 10, vec![])))
+                .unwrap_or_else(|| Ok(execution(&id, outcome, self.tokens, 10, vec![])))
         })
     }
 }
@@ -288,7 +315,7 @@ fn execution(
     Execution {
         candidate: candidate.into(),
         outcome,
-        tokens,
+        tokens: Some(tokens),
         latency_ms,
         steps: 3,
         signals,
@@ -318,6 +345,8 @@ struct Rig {
 }
 
 struct Setup {
+    basis: EvaluationBasis,
+    fixture: Option<fn(&Harness) -> Outcome>,
     settings: Settings,
     baseline: Execution,
     tokens: u64,
@@ -333,6 +362,8 @@ struct Setup {
 impl Setup {
     fn new(candidates: Proposals) -> Self {
         Self {
+            basis: EvaluationBasis::Fixture,
+            fixture: None,
             settings: Settings::default(),
             baseline: failing(),
             tokens: 10,
@@ -359,6 +390,8 @@ impl Setup {
             reflected: AtomicUsize::new(0),
         });
         let probing = Arc::new(Probing {
+            basis: self.basis,
+            fixture: self.fixture,
             baseline: self.baseline,
             tokens: self.tokens,
             results: Mutex::new(self.results),
@@ -501,10 +534,9 @@ async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
     assert!(rig.proposing.proposed.lock().unwrap().is_empty());
     let path = fs::read_dir(comparisons)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(report["pairs"], serde_json::json!([]));
     assert_eq!(
@@ -521,11 +553,10 @@ async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
             Detail::Skipped("baseline-sufficient".into())
         ]
     );
-    let reflection = rig
-        .engine
-        .reflect(task(), completion(Outcome::Completed))
-        .await
-        .unwrap();
+    let mut completed = completion(Outcome::Completed);
+    completed.observation =
+        Evidence::default().observation(&session_id(), completed.execution.steps);
+    let reflection = rig.engine.reflect(task(), completed).await.unwrap();
     assert!(reflection.experiences.is_empty());
     assert_eq!(rig.proposing.reflected.load(Ordering::SeqCst), 0);
 }
@@ -672,7 +703,22 @@ async fn proposals_beyond_the_step_count_are_truncated_before_probing() {
     let rig = setup.rig();
     rig.engine.prepare(task(), ceiling()).await.unwrap();
     assert_eq!(*rig.proposing.proposed.lock().unwrap(), [(2, 0)]);
-    assert_eq!(rig.probing.probed.lock().unwrap().len(), 2);
+    let probed = rig.probing.probed.lock().unwrap();
+    assert_eq!(
+        probed
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !id.starts_with("verify-"))
+            .collect::<Vec<_>>(),
+        ["c0", "c1"]
+    );
+    assert_eq!(
+        probed
+            .iter()
+            .filter(|(id, _)| id.starts_with("verify-"))
+            .count(),
+        1
+    );
 }
 
 #[compio::test]
@@ -980,7 +1026,10 @@ async fn probes_run_concurrently_inside_the_token_budget() {
         );
         assert_eq!(rig.probing.widest.load(Ordering::SeqCst), 2, "{mode:?}");
         assert_eq!(prepared.probes.len(), 2);
-        assert_eq!(prepared.adopted.len(), 2);
+        assert!(
+            prepared.adopted.is_empty(),
+            "the composed revision had no budget for verification"
+        );
     }
 }
 
@@ -1035,8 +1084,8 @@ async fn sequential_mode_runs_one_probe_at_a_time_with_a_shared_run_budget() {
     setup.settings.steps = 2;
     setup.settings.max_depth = 2;
     setup.settings.max_concurrency = 2;
-    setup.settings.max_tokens = 240;
-    setup.settings.max_latency_ms = 140;
+    setup.settings.max_tokens = 260;
+    setup.settings.max_latency_ms = 160;
     let rig = setup.rig();
 
     let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
@@ -1047,16 +1096,18 @@ async fn sequential_mode_runs_one_probe_at_a_time_with_a_shared_run_budget() {
     assert_eq!(
         probed
             .iter()
+            .filter(|(id, _)| !id.starts_with("verify-"))
             .map(|(id, budget)| (id.as_str(), budget.tokens, budget.latency_ms))
             .collect::<Vec<_>>(),
         [
-            ("c0", 140, 90),
-            ("c1", 130, 80),
-            ("c2", 20, 20),
-            ("c3", 10, 10)
+            ("c0", 160, 110),
+            ("c1", 150, 100),
+            ("c2", 30, 30),
+            ("c3", 20, 20)
         ]
     );
-    assert_eq!(prepared.probes.len(), 4);
+    assert_eq!(prepared.probes.len(), 6);
+    assert_eq!(prepared.adopted.len(), 4);
 }
 
 #[compio::test]
@@ -1134,6 +1185,185 @@ async fn adoption_requires_a_matched_probe_of_the_composed_revision() {
             ));
         }
     }
+}
+
+#[compio::test]
+async fn matched_fixture_oracle_links_finding_to_candidate_and_publishes_only_verified_output() {
+    fn fixture(harness: &Harness) -> Outcome {
+        let input = ["cedar", "elm", "ash"];
+        let mut result = input.to_vec();
+        if harness
+            .items
+            .get(&Component::ToolGuidance)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.key == "fixture-order" && item.content == "ascending")
+            })
+        {
+            result.sort_unstable();
+        }
+        if result == ["ash", "cedar", "elm"] {
+            Outcome::Completed
+        } else {
+            Outcome::Failed("fixture refused unexpected output".into())
+        }
+    }
+
+    for (guidance, adopted) in [("ascending", true), ("descending", false)] {
+        let proposed = edit(Component::ToolGuidance, "fixture-order", guidance);
+        let genesis = rules::genesis();
+        let revision = rules::identify(
+            Some(&genesis.id),
+            &rules::apply(&genesis.harness, std::slice::from_ref(&proposed)),
+        );
+        let mut setup = Setup::new(single(vec![proposed]));
+        setup.fixture = Some(fixture);
+        let store = memory();
+        setup.memory = Some(store.service.clone());
+        let test_call = "tool:fixture:sorted-output:succeeded";
+        let learned = Experience {
+            id: "fixture-lexical-order".into(),
+            strategy: Strategy::Success,
+            cue: "fixture lexical ordering".into(),
+            lesson: "Sort the input before checking lexical order.".into(),
+            evidence: vec![test_call.into()],
+            change: Some(Change {
+                version: revision,
+                edits: vec!["tool-guidance/fixture-order".into()],
+            }),
+            ..lesson()
+        };
+        setup.reflection = vec![learned.clone()];
+        let mut rig = setup.rig();
+        let reports = rig.directory.with_file_name("comparisons");
+        rig.engine = rig
+            .engine
+            .with_composition_verification()
+            .with_comparison_directory(reports.clone());
+        let before = rig.engine.current().await.unwrap();
+        let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+        let after = rig.engine.current().await.unwrap();
+        let checked = fixture(&after.harness);
+        let evidence = Evidence {
+            calls: vec![ycoding_core::harness::evidence::Call {
+                tool: "fixture".into(),
+                call: "sorted-output".into(),
+                input: "{}".into(),
+                status: if checked == Outcome::Completed {
+                    ycoding_core::harness::evidence::Status::Succeeded
+                } else {
+                    ycoding_core::harness::evidence::Status::Failed
+                },
+            }],
+            ..Evidence::default()
+        };
+        let mut completion = completion(checked);
+        completion.version = after.id.clone();
+        completion.observation = evidence.observation(&session_id(), 1);
+        let reflected = rig.engine.reflect(task(), completion).await.unwrap();
+        let later_task = Task {
+            session: session::Id::new("ses_next").unwrap(),
+            text: learned.cue.clone(),
+            ..task()
+        };
+        let recalled = MemoryExperiences::new(store.service.clone(), Scope::Repository)
+            .recall(&later_task, 5)
+            .await
+            .unwrap();
+        let batches = fs::read_dir(reports)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                let report: serde_json::Value =
+                    serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                (report["phase"].as_str().unwrap().to_owned(), report)
+            })
+            .collect::<HashMap<_, _>>();
+        let candidate = &batches["candidate"];
+        let pair = &candidate["pairs"][0];
+        assert_eq!(candidate["measurement"], "fixture-execution");
+        assert_eq!(candidate["finding"]["kind"], "baseline-insufficient");
+        assert_eq!(candidate["finding"]["id"], pair["findingID"]);
+        assert_eq!(pair["baseline"]["outcome"], "failed");
+        assert_eq!(pair["baseline"]["tokenBasis"], "synthetic");
+        assert!(pair["baseline"]["costMicrousd"].is_null());
+        if adopted {
+            assert_eq!(pair["eligibility"], "eligible");
+            assert_eq!(pair["candidate"]["outcome"], "completed");
+            let verified = &batches["verification"];
+            assert_eq!(verified["finding"], candidate["finding"]);
+            assert_eq!(verified["parentCandidateIDs"][0], pair["candidateID"]);
+            assert_eq!(verified["result"], "fixture-verified");
+            assert_eq!(after.parent, Some(before.id));
+            assert_eq!(after, prepared.version);
+            assert_eq!(fixture(&after.harness), Outcome::Completed);
+            assert_eq!(reflected.experiences, std::slice::from_ref(&learned));
+            assert_eq!(recalled, std::slice::from_ref(&learned));
+            let stored = store
+                .service
+                .read(Scope::Repository, &format!("experiences/{}", learned.id))
+                .unwrap();
+            let Parsed::Concept(doc) = okf::parse(&stored.content) else {
+                panic!("expected experience")
+            };
+            assert!(doc.meta.verified.is_empty());
+            assert_eq!(
+                doc.meta.sources[0].resource,
+                format!("harness://evidence/{test_call}")
+            );
+        } else {
+            assert_eq!(pair["eligibility"], "not-completed");
+            assert_eq!(pair["candidate"]["outcome"], "failed");
+            assert!(!batches.contains_key("verification"));
+            assert_eq!(after, before);
+            assert!(prepared.adopted.is_empty());
+            assert!(reflected.experiences.is_empty());
+            assert!(recalled.is_empty());
+        }
+    }
+}
+
+#[compio::test]
+async fn adaptive_native_replay_uses_settled_failure_provenance_without_publishing() {
+    let mut setup = Setup::new(single(vec![edit(
+        Component::ToolGuidance,
+        "first",
+        "inspect",
+    )]));
+    setup.basis = EvaluationBasis::DryRun;
+    setup.settings.mode = Mode::Adaptive;
+    setup.baseline.outcome = Outcome::Completed;
+    setup.baseline.signals.clear();
+    let mut evidence = lesson();
+    evidence.strategy = Strategy::Failure;
+    evidence.evidence = vec![settled()];
+    setup.lessons = vec![evidence];
+    let mut rig = setup.rig();
+    let reports = rig.directory.with_file_name("comparisons");
+    rig.engine = rig.engine.with_comparison_directory(reports.clone());
+    let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
+    assert!(prepared.adopted.is_empty());
+    assert_eq!(rig.engine.current().await.unwrap(), rules::genesis());
+    let mut aliases = Vec::new();
+    for path in fs::read_dir(reports)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+    {
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(report["finding"]["kind"], "settled-observation");
+        let alias = report["finding"]["evidenceIDs"][0].as_str().unwrap();
+        assert_eq!(alias.len(), 64);
+        assert!(!report.to_string().contains(&settled()));
+        aliases.push(alias.to_owned());
+        if report["phase"] == "verification" {
+            assert_eq!(report["result"], "advisory-only");
+        }
+    }
+    assert_eq!(aliases.len(), 2);
+    assert_eq!(aliases[0], aliases[1]);
 }
 
 #[compio::test]
@@ -1453,6 +1683,20 @@ async fn a_fabricated_citation_is_assumed_without_evidence_and_never_recalled_as
 }
 
 #[compio::test]
+async fn observation_identity_without_a_settled_fact_is_not_learning_evidence() {
+    let references = observation().references();
+    let cited = references
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let (memory, stored) = settle(&cited).await;
+    assert_eq!(stored.basis, Basis::Assumed);
+    assert!(stored.evidence.is_empty());
+    assert!(!guides(&recalled(&memory, &stored.id).await.1));
+}
+
+#[compio::test]
 async fn a_mixed_citation_keeps_only_the_valid_reference() {
     let real = settled();
     let (memory, stored) = settle(&[&real, FABRICATED, &real]).await;
@@ -1584,6 +1828,11 @@ async fn verified_canonical_proposal_waits_for_operator_without_mutation() {
         );
         let files = fs::read_dir(dir.0.join("comparisons"))
             .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            })
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(files.len(), 2);
@@ -1591,7 +1840,7 @@ async fn verified_canonical_proposal_waits_for_operator_without_mutation() {
             let text = fs::read_to_string(file.path()).unwrap();
             let record: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(record["pairs"].as_array().unwrap().len(), 1);
-            assert_eq!(record["measurement"], "native-dry-run");
+            assert_eq!(record["measurement"], "fixture-execution");
             assert_eq!(
                 record["pairs"][0]["candidateID"].as_str().unwrap().len(),
                 64

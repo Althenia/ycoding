@@ -200,10 +200,12 @@ pub(crate) fn apply(
         for entry in page {
             let mut message = entry.record;
             if message.type_.as_str() == Some("compaction")
-                && super::read_json::field(&message.data, &["status"])
-                    .and_then(super::read_json::text)
-                    .and_then(LosslessString::as_str)
-                    == Some("running")
+                && !matches!(
+                    super::read_json::field(&message.data, &["status"])
+                        .and_then(super::read_json::text)
+                        .and_then(LosslessString::as_str),
+                    Some("completed" | "failed")
+                )
             {
                 continue;
             }

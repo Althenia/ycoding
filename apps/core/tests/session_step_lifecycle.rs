@@ -728,6 +728,7 @@ async fn request_summary_counts_helpers_but_speed_uses_only_steps_and_snapshot_i
                 invalidation: "provider-not-reported",
                 continuation: "full",
                 attempts,
+                usage_reported: false,
                 cache_read_reported: None,
                 timing: measured.then(|| {
                     parse_json(r#"{"generatedTokens":12,"generationDurationNs":2000000000}"#)

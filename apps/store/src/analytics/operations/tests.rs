@@ -1,0 +1,580 @@
+use super::*;
+use std::path::PathBuf;
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-operations-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        super::super::worker::private_root(&path).unwrap();
+        Self(path)
+    }
+
+    fn open(&self, version: &str, build: &str, at_ms: u64) -> history::History {
+        history::History::open(
+            &self.0,
+            super::super::STORAGE_BYTES,
+            &Identity::new(version, build).unwrap(),
+            at_ms,
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn sample(metric: Metric, at_ms: u64, value: u64, outcome: Outcome, workload: u16) -> Sample {
+    Sample {
+        at_ms,
+        captured: Instant::now(),
+        metric,
+        value,
+        outcome,
+        workload,
+        key: 0,
+    }
+}
+
+fn append(db: &mut history::History, samples: impl IntoIterator<Item = Sample>) {
+    let mut evidence = Evidence::default();
+    let batch = samples
+        .into_iter()
+        .map(|sample| evidence.observe(sample))
+        .collect::<Vec<_>>();
+    assert_eq!(db.append(&batch).unwrap(), batch.len());
+}
+
+#[test]
+fn transcript_metrics_have_bounded_percentiles_and_fixed_labels() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    for metric in [
+        Metric::TranscriptCacheHit,
+        Metric::TranscriptProjectionMicros,
+        Metric::TranscriptRowsDecoded,
+        Metric::TranscriptSnapshotReadMicros,
+        Metric::TranscriptSnapshotBytes,
+        Metric::TranscriptSessionBytes,
+        Metric::TranscriptResidentBytes,
+        Metric::TranscriptDirtyKeys,
+        Metric::TranscriptProjectionLagMicros,
+    ] {
+        assert_eq!(Metric::parse(metric.as_str()).unwrap(), metric);
+        append(
+            &mut db,
+            (1..=100).map(|n| sample(metric, start + n, n, Outcome::Ok, 0)),
+        );
+    }
+    let report = db.report(start + 100, 0).unwrap();
+    for row in &report.rows {
+        assert_eq!(row.cohort, None);
+        assert_eq!(row.samples, 100);
+        assert!((row.p99.unwrap() - 99.01).abs() < 1e-10);
+    }
+    assert_eq!(report.rows.len(), 9);
+}
+
+#[test]
+fn transcript_replacement_and_conditional_samples_preserve_zero_values() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    for (metric, unit, values) in [
+        (
+            Metric::TranscriptReplacementReclaimedBytes,
+            "bytes",
+            [0, 40],
+        ),
+        (Metric::TranscriptConditionalMatch, "count", [0, 1]),
+    ] {
+        assert_eq!(metric.unit(), unit);
+        assert_eq!(Metric::parse(metric.as_str()).unwrap(), metric);
+        append(
+            &mut db,
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(n, value)| sample(metric, start + n as u64, value, Outcome::Ok, 0)),
+        );
+    }
+    let report = db.report(start + 1, 0).unwrap();
+    for (metric, mean) in [
+        (Metric::TranscriptReplacementReclaimedBytes, 20.0),
+        (Metric::TranscriptConditionalMatch, 0.5),
+    ] {
+        let row = report.rows.iter().find(|row| row.metric == metric).unwrap();
+        assert_eq!(
+            (row.samples, row.failures, row.mean, row.cohort),
+            (2, 0, mean, None)
+        );
+    }
+}
+
+#[test]
+fn transcript_cold_windows_are_grouped_by_fixed_reason() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    append(
+        &mut db,
+        [
+            sample(
+                Metric::TranscriptColdWindow,
+                start + 1,
+                1,
+                Outcome::Ok,
+                TranscriptColdReason::Cold as u16,
+            ),
+            sample(
+                Metric::TranscriptColdWindow,
+                start + 2,
+                1,
+                Outcome::Ok,
+                TranscriptColdReason::Overflow as u16,
+            ),
+            sample(
+                Metric::TranscriptColdWindow,
+                start + 3,
+                1,
+                Outcome::Ok,
+                TranscriptColdReason::Fence as u16,
+            ),
+            sample(
+                Metric::TranscriptColdWindow,
+                start + 4,
+                1,
+                Outcome::Ok,
+                8192,
+            ),
+        ],
+    );
+    let report = db.report(start + 4, 0).unwrap();
+    let cohorts = report
+        .rows
+        .iter()
+        .map(|row| (row.cohort, row.samples))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cohorts,
+        vec![
+            (None, 1),
+            (Some("cold"), 1),
+            (Some("overflow"), 1),
+            (Some("fence"), 1)
+        ]
+    );
+}
+
+#[test]
+fn raw_quantiles_and_matched_build_regression_use_distinct_sample_gates() {
+    let root = Root::new();
+    let start = 60 * DAY_MS;
+    let mut db = root.open("1.0.0", "old", start - DAY_MS);
+    let controls = |db: &mut history::History, at, rss, unknown, mismatched_workload| {
+        append(
+            db,
+            (1..=20).flat_map(|n| {
+                [
+                    sample(Metric::RuntimeCpuMicros, at + n, 100, Outcome::Ok, 1),
+                    sample(Metric::RuntimeRssBytes, at + n, rss, Outcome::Ok, 1),
+                    sample(
+                        Metric::BlockingQueueWaitMicros,
+                        at + n,
+                        unknown,
+                        Outcome::Ok,
+                        0,
+                    ),
+                    sample(
+                        Metric::StoreWriteMicros,
+                        at + n,
+                        unknown,
+                        Outcome::Ok,
+                        mismatched_workload,
+                    ),
+                ]
+            }),
+        );
+    };
+    for hour in [0, HOUR_MS] {
+        controls(&mut db, start - DAY_MS + hour, 100, 20, 1);
+        append(
+            &mut db,
+            (1..=20).map(|n| {
+                sample(
+                    Metric::RpcReadMicros,
+                    start - DAY_MS + hour + n,
+                    n * 10,
+                    Outcome::Ok,
+                    3,
+                )
+            }),
+        );
+        append(
+            &mut db,
+            [sample(
+                Metric::RpcReadMicros,
+                start - DAY_MS + hour + 30,
+                9999,
+                Outcome::Timeout,
+                3,
+            )],
+        );
+    }
+    let prior = db.report(start - DAY_MS + 2 * HOUR_MS, 0).unwrap();
+    drop(db);
+
+    let mut db = root.open("1.0.0", "new", start);
+    for hour in [0, HOUR_MS] {
+        controls(&mut db, start + hour, 115, 200, 2);
+        append(
+            &mut db,
+            (1..=20).map(|n| {
+                sample(
+                    Metric::RpcReadMicros,
+                    start + hour + n,
+                    n * 20,
+                    Outcome::Ok,
+                    3,
+                )
+            }),
+        );
+        append(
+            &mut db,
+            (1..=4).map(|n| sample(Metric::RpcWriteMicros, start + hour + n, n, Outcome::Ok, 7)),
+        );
+    }
+    append(
+        &mut db,
+        [sample(
+            Metric::StoreReadMicros,
+            start + 10,
+            7,
+            Outcome::Failed,
+            0,
+        )],
+    );
+    let report = db.report(start + 2 * HOUR_MS, 9).unwrap();
+    assert!(report.runtime_generation > prior.runtime_generation);
+    assert_eq!(report.dropped_samples, 9);
+    assert_eq!(report.window_start_ms, start);
+    let row = report
+        .rows
+        .iter()
+        .find(|row| row.metric == Metric::RpcReadMicros)
+        .unwrap();
+    assert_eq!((row.samples, row.failures, row.mean), (40, 0, 210.0));
+    assert_eq!(row.last_observed_at_ms, start + HOUR_MS + 20);
+    assert_eq!(row.cohort, None);
+    assert_eq!(row.p50, Some(210.0));
+    assert!((row.p95.unwrap() - 381.0).abs() < 1e-10);
+    let sparse = report
+        .rows
+        .iter()
+        .find(|row| row.metric == Metric::RpcWriteMicros)
+        .unwrap();
+    assert_eq!(
+        (sparse.p50, sparse.p95, sparse.p99),
+        (Some(2.5), None, None)
+    );
+    assert_eq!(report.incidents[0].outcome, Outcome::Failed);
+    let [regression] = report.regressions.as_slice() else {
+        panic!(
+            "expected exactly one comparable cohort: {:?}",
+            report.regressions
+        );
+    };
+    assert_eq!(regression.workload, Some(3));
+    assert_eq!(regression.baseline_build, "old");
+    assert_eq!(
+        (regression.baseline_samples, regression.current_samples),
+        (40, 40)
+    );
+    assert_eq!(regression.change_fraction, 1.0);
+    assert!(
+        db.report(start + HOUR_MS, 0)
+            .unwrap()
+            .regressions
+            .is_empty()
+    );
+}
+
+#[test]
+fn recall_cohorts_keep_empty_selections_and_restorations_distinct() {
+    use super::recall::Opportunity;
+    let root = Root::new();
+    let now = 2 * DAY_MS;
+    let mut db = root.open("1.0", "", now - 100);
+    for (lag, cohort) in [
+        (8, Opportunity::NoMatch),
+        (30, Opportunity::ReplayDelivered),
+        (17, Opportunity::NoMatch),
+    ] {
+        append(
+            &mut db,
+            [sample(
+                Metric::RecallOpportunity,
+                now - lag,
+                1,
+                Outcome::Ok,
+                cohort as u16,
+            )],
+        );
+    }
+    let report = db.report(now, 2).unwrap();
+    assert_eq!(report.window_start_ms, now - 100);
+    let observations: Vec<_> = report
+        .rows
+        .iter()
+        .map(|row| (row.cohort, row.samples, row.last_observed_at_ms, row.p95))
+        .collect();
+    assert_eq!(
+        observations,
+        [
+            (Some("no_match"), 2, now - 8, None),
+            (Some("replay_delivered"), 1, now - 30, None)
+        ]
+    );
+    assert!(report.incidents.is_empty());
+    drop(db);
+    let next = root.open("1.0", "", now + 1);
+    assert!(next.report(now + 2, 0).unwrap().rows.is_empty());
+}
+
+#[test]
+fn settled_fallback_cancellations_are_distinct_from_provider_failures() {
+    let root = Root::new();
+    let now = 2 * DAY_MS;
+    let mut db = root.open("1.0", "", now - 100);
+    append(
+        &mut db,
+        [Outcome::Ok, Outcome::Failed, Outcome::Cancelled]
+            .map(|outcome| sample(Metric::QuotaModelFallback, now, 1, outcome, 0)),
+    );
+    let report = db.report(now, 0).unwrap();
+    let rows: Vec<_> = report
+        .rows
+        .iter()
+        .map(|row| (row.cohort, row.samples, row.failures))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Some("cancelled"), 1, 1),
+            (Some("failed"), 1, 1),
+            (Some("completed"), 1, 0)
+        ]
+    );
+}
+
+#[test]
+fn retention_keeps_weighted_hourly_statistics_and_opaque_keys_stay_in_memory() {
+    let root = Root::new();
+    let now = 60 * DAY_MS;
+    let mut db = root.open("1.0.0", "old", now - 32 * DAY_MS);
+    append(
+        &mut db,
+        [sample(
+            Metric::StoreReadMicros,
+            now - 31 * DAY_MS,
+            1,
+            Outcome::Ok,
+            0,
+        )],
+    );
+    append(
+        &mut db,
+        [sample(
+            Metric::StoreReadMicros,
+            now - 2 * DAY_MS,
+            100,
+            Outcome::Ok,
+            0,
+        )],
+    );
+    append(
+        &mut db,
+        (0..9).map(|n| {
+            sample(
+                Metric::StoreReadMicros,
+                now - 2 * DAY_MS + n,
+                10,
+                Outcome::Ok,
+                0,
+            )
+        }),
+    );
+    let mut evidence = Evidence::default();
+    let mut first = sample(Metric::RpcReadMicros, now - 5, 1, Outcome::Ok, 1);
+    first.key = 17849877245932041320;
+    let mut second = sample(Metric::MoqTransport, now, 1, Outcome::Timeout, 0);
+    second.key = first.key;
+    let batch = [evidence.observe(first), evidence.observe(second)];
+    db.append(&batch).unwrap();
+    db.prune(now).unwrap();
+    let report = db.report(now, 0).unwrap();
+    let [incident] = report.incidents.as_slice() else {
+        panic!("expected one incident")
+    };
+    assert_eq!(
+        (
+            incident.metric,
+            incident.outcome,
+            incident.preceding_samples,
+            incident.key_matches
+        ),
+        (Metric::MoqTransport, Outcome::Timeout, 1, 1)
+    );
+    assert_eq!(
+        db.connection
+            .query_row("SELECT count(*) FROM operations_raw", [], |row| row
+                .get::<_, u64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(db.connection.query_row("SELECT sum(samples)::UBIGINT, sum(total)::UBIGINT, min(minimum), max(maximum) FROM operations_hourly WHERE metric = ?", [Metric::StoreReadMicros.as_str()], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?, row.get::<_, u64>(3)?))).unwrap(), (10, 190, 10, 100));
+    assert_eq!(db.connection.query_row("SELECT count(*) FROM duckdb_columns() WHERE table_name LIKE 'operations_%' AND column_name IN ('key', 'session_id', 'provider', 'payload')", [], |row| row.get::<_, u64>(0)).unwrap(), 0);
+    assert!(Identity::new("private/path", "build").is_none());
+    append(
+        &mut db,
+        [sample(Metric::MemoryTransition, now, 1, Outcome::Ok, 0)],
+    );
+    let report = db.report(now, 0).unwrap();
+    assert!(
+        report
+            .incidents
+            .iter()
+            .any(|incident| incident.metric == Metric::MemoryTransition
+                && incident.outcome == Outcome::Ok)
+    );
+    assert_eq!(
+        report
+            .rows
+            .iter()
+            .find(|row| row.metric == Metric::MemoryTransition)
+            .unwrap()
+            .failures,
+        0
+    );
+}
+
+#[test]
+fn bounded_capture_drops_without_waiting_or_replaying() {
+    let (capture, receiver) = Capture::new();
+    for n in 0..QUEUE_LIMIT + 28 {
+        capture.enqueue(sample(Metric::RpcReadMicros, 10, n as u64, Outcome::Ok, 0));
+    }
+    assert_eq!(capture.dropped.load(Ordering::Relaxed), 28);
+    assert_eq!(capture.depth.load(Ordering::Relaxed), QUEUE_LIMIT);
+    assert_eq!(receiver.try_iter().count(), QUEUE_LIMIT);
+    let mut limits = RateLimit::default();
+    let event = sample(Metric::RpcReadMicros, 10, 50, Outcome::Ok, 0);
+    assert!((0..8).all(|_| limits.admit(&event)));
+    assert!(!limits.admit(&event));
+    assert!(limits.admit(&Sample {
+        outcome: Outcome::Timeout,
+        ..event
+    }));
+    assert!(limits.admit(&Sample {
+        at_ms: MINUTE_MS + 10,
+        ..event
+    }));
+}
+
+#[test]
+#[ignore = "controlled DuckDB ingestion, rollover, footprint and raw accuracy workload"]
+fn controlled_cost_growth_accuracy() {
+    let n = 250_000;
+    let began = Instant::now();
+    for _ in 0..n {
+        record(Metric::RpcReadMicros, 100, Outcome::Ok);
+    }
+    let disabled_ns = began.elapsed().as_nanos() / n;
+    let (capture, receiver) = Capture::new();
+    *CAPTURE.write().unwrap() = Some(capture.clone());
+    let mut admitted_time = Duration::ZERO;
+    let cycles = n / QUEUE_LIMIT as u128;
+    for _ in 0..cycles {
+        let began = Instant::now();
+        for _ in 0..QUEUE_LIMIT {
+            record(Metric::RpcReadMicros, 100, Outcome::Ok);
+        }
+        admitted_time += began.elapsed();
+        assert_eq!(receiver.try_iter().count(), QUEUE_LIMIT);
+        capture.depth.store(0, Ordering::Relaxed);
+    }
+    assert_eq!(capture.dropped.load(Ordering::Relaxed), 0);
+    let queued_ns = admitted_time.as_nanos() / (cycles * QUEUE_LIMIT as u128);
+    for _ in 0..QUEUE_LIMIT {
+        record(Metric::RpcReadMicros, 100, Outcome::Ok);
+    }
+    let began = Instant::now();
+    for _ in 0..n {
+        record(Metric::RpcReadMicros, 100, Outcome::Ok);
+    }
+    let full_ns = began.elapsed().as_nanos() / n;
+    CAPTURE.write().unwrap().take();
+    assert_eq!(capture.dropped.load(Ordering::Relaxed), n as u64);
+    eprintln!(
+        "capture_disabled_ns={disabled_ns} capture_accepted_ns={queued_ns} capture_full_ns={full_ns}"
+    );
+    let root = Root::new();
+    let now = 120 * DAY_MS;
+    let mut db = root.open("1.0.0", "a", now - 4 * DAY_MS);
+    let started = Instant::now();
+    let mut bytes_at_24_hours = None;
+    for hour in 0..72 {
+        let at_ms = now - 72 * HOUR_MS + hour * HOUR_MS;
+        for _ in 0..8 {
+            append(
+                &mut db,
+                (1..=512).map(|value| {
+                    sample(Metric::RpcReadMicros, at_ms + value, value, Outcome::Ok, 1)
+                }),
+            );
+        }
+        while db.prune(at_ms + HOUR_MS).unwrap() {}
+        if hour == 23 {
+            db.connection.execute_batch("CHECKPOINT").unwrap();
+            bytes_at_24_hours = Some(super::super::numeric::storage_footprint(&root.0).0);
+        }
+    }
+    let ingestion_ms = started.elapsed().as_millis();
+    let report = db.report(now - 1, 0).unwrap();
+    let mut query_us = (0..21)
+        .map(|_| {
+            let started = Instant::now();
+            std::hint::black_box(db.report(now - 1, 0).unwrap());
+            started.elapsed().as_micros()
+        })
+        .collect::<Vec<_>>();
+    query_us.sort_unstable();
+    let row = &report.rows[0];
+    assert_eq!(row.samples, 24 * 4096);
+    assert_eq!((row.mean, row.p50), (256.5, Some(256.5)));
+    assert!((row.p95.unwrap() - 487.0).abs() < 1e-10);
+    db.connection.execute_batch("CHECKPOINT").unwrap();
+    let (size, allocated) = super::super::numeric::storage_footprint(&root.0);
+    assert!(size < 64 * 1024 * 1024 && allocated < 64 * 1024 * 1024);
+    assert!(started.elapsed() < Duration::from_secs(120));
+    eprintln!(
+        "accepted={} retained={} ingest_and_prune_ms={ingestion_ms} query_p50_us={} query_p95_us={} bytes_at_24h={} bytes_at_72h={size} allocated_at_72h={allocated} mean={} p50={} p95={}",
+        72 * 4096,
+        row.samples,
+        query_us[10],
+        query_us[19],
+        bytes_at_24_hours.unwrap(),
+        row.mean,
+        row.p50.unwrap(),
+        row.p95.unwrap()
+    );
+}

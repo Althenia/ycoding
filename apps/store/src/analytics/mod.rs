@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub mod facts;
 mod numeric;
+pub mod operations;
 pub mod reports;
 mod state;
 mod usage;
@@ -403,6 +404,7 @@ enum Phase {
     Admission,
     Queue,
     Worker,
+    Operations,
     UsageBackfill,
     DeliveryRead,
     RebuildInvalidate,
@@ -569,11 +571,46 @@ impl Engine {
         Self::start_with_budget(store, root.as_ref(), sources, STORAGE_BYTES)
     }
 
+    pub fn start_with_operations(
+        store: crate::Client,
+        root: impl AsRef<Path>,
+        sources: &'static [Source],
+        version: &str,
+        build: &str,
+    ) -> Result<Self, Error> {
+        Self::start_worker(
+            store,
+            root.as_ref(),
+            sources,
+            worker::Options {
+                storage_bytes: STORAGE_BYTES,
+                operations: operations::Identity::new(version, build),
+            },
+        )
+    }
+
     fn start_with_budget(
         store: crate::Client,
         root: &Path,
         sources: &'static [Source],
         storage_bytes: u64,
+    ) -> Result<Self, Error> {
+        Self::start_worker(
+            store,
+            root,
+            sources,
+            worker::Options {
+                storage_bytes,
+                operations: None,
+            },
+        )
+    }
+
+    fn start_worker(
+        store: crate::Client,
+        root: &Path,
+        sources: &'static [Source],
+        options: worker::Options,
     ) -> Result<Self, Error> {
         worker::validate_sources(sources)?;
         if !store
@@ -613,7 +650,7 @@ impl Engine {
                     receiver,
                     worker_wake_pending,
                     worker_storage_exhausted,
-                    storage_bytes,
+                    options,
                 )
             }) {
             Ok(writer) => writer,

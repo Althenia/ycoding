@@ -69,6 +69,7 @@ async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
                     continuation: "full".into(),
                     invalidation: "first-request".into(),
                     prompt_cache_key: "samplekey".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: Some(1),
                     tokens: Document::new(
                         parse_json(

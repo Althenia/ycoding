@@ -2,11 +2,15 @@ pub(crate) mod event_streams;
 
 use crate::{
     convert,
-    dispatch::{Boxed, Bulk, Failure, ReadFailure, Settled, availability_read_deadline, run_read},
+    dispatch::{
+        Bulk, CompletionReceivers, Failure, ReadFailure, Settled, availability_read_deadline,
+        run_read, spawn_read_stream,
+    },
     log,
     server::Shared,
     wire_trace::Trace,
 };
+use futures_channel::oneshot;
 use futures_util::FutureExt as _;
 use maitake_sync::{Semaphore, WaitQueue};
 use prost::{Message, Name};
@@ -23,6 +27,7 @@ use std::{
 use ycoding_core::event_feed::Subscriber;
 use ycoding_core::exec::{TaskError, TaskHandle};
 use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
+use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_moq::{
     Carrier, Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, TrackPublisher,
     TrackRequest,
@@ -33,13 +38,12 @@ use ycoding_protocol::{
 };
 
 const LOG_PAGE: usize = 64;
-const LANE_CAPACITY: usize = 256;
-const LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Inflight {
     cancelled: Arc<AtomicBool>,
     abort: Option<TaskHandle<()>>,
     trace: Option<Trace>,
+    mutation: bool,
 }
 
 struct Transfer {
@@ -97,87 +101,29 @@ fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
     }
 }
 
-type LaneMap = HashMap<Option<String>, (u64, async_channel::Sender<Boxed<()>>)>;
-
-struct Lanes {
-    senders: Arc<std::sync::Mutex<LaneMap>>,
-    next_id: u64,
-}
+#[derive(Default)]
+struct Lanes(HashMap<Option<String>, oneshot::Receiver<()>>);
 
 impl Lanes {
-    fn new() -> Self {
-        Self {
-            senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            next_id: 0,
+    fn submit<F>(&mut self, key: Option<String>, job: F, unsettled: Unsettled)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.0.len() >= limits::PENDING_REQUESTS as usize {
+            self.0.retain(|_, tail| matches!(tail.try_recv(), Ok(None)));
         }
-    }
-
-    fn submit(&mut self, key: Option<String>, mut job: Boxed<()>) {
-        let mut senders = self
-            .senders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, sender)) = senders.get(&key) {
-            match sender.try_send(job) {
-                Ok(()) => return,
-                Err(async_channel::TrySendError::Full(returned)) => {
-                    let sender = sender.clone();
-                    drop(senders);
-                    ycoding_core::exec::spawn(async move {
-                        let _ = sender.send(returned).await;
-                    })
-                    .detach();
-                    return;
-                }
-                Err(async_channel::TrySendError::Closed(returned)) => {
-                    job = returned;
-                }
-            }
-        }
-        let lane_id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        let (sender, receiver) = async_channel::bounded::<Boxed<()>>(LANE_CAPACITY);
-        let _ = sender.try_send(job);
-        senders.insert(key.clone(), (lane_id, sender));
-        let weak_senders = Arc::downgrade(&self.senders);
+        let (release, tail) = oneshot::channel();
         let core_key = key.clone().unwrap_or_default();
-        offload(
-            &core_key,
-            async move {
-                loop {
-                    match ycoding_core::exec::timeout(LANE_IDLE_TIMEOUT, receiver.recv()).await {
-                        Ok(Ok(job)) => job.await,
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            let Some(senders) = weak_senders.upgrade() else {
-                                break;
-                            };
-                            let should_exit = {
-                                let mut map = senders
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if receiver.is_empty() {
-                                    if map.get(&key).is_some_and(|(id, _)| *id == lane_id) {
-                                        map.remove(&key);
-                                    }
-                                    receiver.close();
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if should_exit {
-                                while let Ok(job) = receiver.try_recv() {
-                                    job.await;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            },
-            None,
-        )
+        let predecessor = self.0.insert(key, tail);
+        ycoding_core::exec::spawn_local(async move {
+            if let Some(predecessor) = predecessor {
+                let _ = predecessor.await;
+            }
+            if !unsettled.cancelled.load(Ordering::Acquire) {
+                run_write(&core_key, job, unsettled).await;
+            }
+            let _ = release.send(());
+        })
         .detach();
     }
 }
@@ -208,9 +154,9 @@ impl Unsettled {
             ReadFailure::Worker(TaskError::Cancelled) => {
                 "Request worker stopped before the request completed"
             }
-            ReadFailure::Worker(TaskError::Overloaded) => "Request worker is overloaded",
+            ReadFailure::Worker(TaskError::Overloaded) => crate::wire_trace::LOCAL_OVERLOAD,
             ReadFailure::Worker(TaskError::Panicked) => "Request handler failed",
-            ReadFailure::Deadline => "The runtime could not complete the read in time",
+            ReadFailure::Deadline => crate::wire_trace::READ_TIMEOUT,
         };
         Settled::Result(v5::Result {
             request_id: self.request_id.clone(),
@@ -226,20 +172,29 @@ impl Unsettled {
 // Request handlers run on the CorePool, pinned by Session, so the runtime thread that accepts
 // connections, drives QUIC and WebSocket I/O and answers /api/health never runs handler work.
 // The local shim owns the remote handle: aborting or dropping it cancels the handler.
-fn offload<F>(key: &str, job: F, unsettled: Option<Unsettled>) -> TaskHandle<()>
+fn offload<F>(key: &str, job: F, unsettled: Unsettled) -> TaskHandle<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let Some(pool) = ycoding_core::exec::CorePool::global() else {
-        return ycoding_core::exec::spawn(job);
-    };
-    let core = pool.core_for_session(key);
-    ycoding_core::exec::spawn_local(async move {
-        let outcome = pool.spawn_on_core_bounded(core, job).await.await;
-        if let (Err(error), Some(unsettled)) = (outcome, unsettled) {
-            unsettled.settle(ReadFailure::Worker(error)).await;
+    let key = key.to_owned();
+    ycoding_core::exec::spawn_local(async move { run_write(&key, job, unsettled).await })
+}
+
+async fn run_write<F>(key: &str, job: F, unsettled: Unsettled)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let outcome = match ycoding_core::exec::CorePool::global() {
+        Some(pool) => {
+            pool.spawn_on_core_bounded(pool.core_for_session(key), job)
+                .await
+                .await
         }
-    })
+        None => ycoding_core::exec::spawn(job).await,
+    };
+    if let Err(error) = outcome {
+        unsettled.settle(ReadFailure::Worker(error)).await;
+    }
 }
 
 fn offload_read<F>(session: Option<&str>, job: F, unsettled: Unsettled) -> TaskHandle<()>
@@ -269,11 +224,13 @@ struct Driver {
     closed: Arc<AtomicBool>,
     started: Instant,
     inflight: HashMap<String, Inflight>,
-    handler_slots: Arc<Semaphore>,
+    read_slots: Arc<Semaphore>,
+    write_slots: Arc<Semaphore>,
     lanes: Lanes,
-    completions: async_channel::Sender<(String, Option<Settled>)>,
+    read_completions: async_channel::Sender<(String, Option<Settled>)>,
+    write_completions: async_channel::Sender<(String, Option<Settled>)>,
     close: Option<Close>,
-    pending_completions: VecDeque<(String, Settled)>,
+    pending_completions: VecDeque<(String, Settled, bool)>,
     transfers: VecDeque<Transfer>,
     active_transfers: BTreeSet<String>,
     next_transfer: u64,
@@ -322,7 +279,9 @@ pub(crate) async fn run(
     let Ok(connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
         return;
     };
-    let (completions, results) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+    let (read_completions, reads) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+    let (write_completions, writes) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+    let mut results = CompletionReceivers::new(reads, writes);
     let (track_stop, _) = watch::channel(false);
     let mut driver = Driver {
         connection,
@@ -333,9 +292,11 @@ pub(crate) async fn run(
         closed: Arc::new(AtomicBool::new(false)),
         started: Instant::now(),
         inflight: HashMap::new(),
-        handler_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
-        lanes: Lanes::new(),
-        completions,
+        read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        lanes: Lanes::default(),
+        read_completions,
+        write_completions,
         close: None,
         pending_completions: VecDeque::new(),
         transfers: VecDeque::new(),
@@ -366,6 +327,7 @@ pub(crate) async fn run(
                 None
             };
             if !carrier.send(frame) {
+                driver.transport(Outcome::Failed);
                 return;
             }
             if let Some(request) = stopped {
@@ -373,6 +335,9 @@ pub(crate) async fn run(
             }
         }
         if let Some(close) = driver.close.take() {
+            if close.code != 1012 {
+                driver.transport(Outcome::Failed);
+            }
             tracing::info!(
                 connection = %driver.epoch,
                 initiator = "local",
@@ -394,20 +359,27 @@ pub(crate) async fn run(
             Incoming(Incoming),
             Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
             Track(Result<TrackRequest, async_channel::RecvError>),
-            LogPage,
+            StreamRead,
             Wake,
             Timer,
             Shutdown,
         }
         let event = {
             let mut incoming = std::pin::pin!(carrier.recv().fuse());
-            let mut completed = std::pin::pin!(if driver.pending_completions.len()
-                < limits::PENDING_REQUESTS as usize
-            {
-                results.recv().fuse()
-            } else {
-                futures_util::future::Fuse::terminated()
-            });
+            let pending = driver.pending_completions.len();
+            let pending_writes = driver
+                .pending_completions
+                .iter()
+                .filter(|(_, _, mutation)| *mutation)
+                .count();
+            let mut completed = std::pin::pin!(
+                results
+                    .recv_available(
+                        pending - pending_writes < limits::PENDING_REQUESTS as usize,
+                        pending_writes < limits::PENDING_REQUESTS as usize,
+                    )
+                    .fuse()
+            );
             let mut track = std::pin::pin!(
                 async {
                     match &track_requests {
@@ -428,43 +400,70 @@ pub(crate) async fn run(
                 .fuse()
             );
             let mut halted = std::pin::pin!(shutdown.changed().fuse());
-            let mut page = std::pin::pin!(driver.log_page_ready().fuse());
+            let mut page = std::pin::pin!(driver.stream_read_ready().fuse());
             futures_util::select! {
                 incoming = incoming => Event::Incoming(incoming),
                 completed = completed => Event::Completed(completed),
                 request = track => Event::Track(request),
-                _ = page => Event::LogPage,
+                _ = page => Event::StreamRead,
                 _ = woke => Event::Wake,
                 _ = timer => Event::Timer,
                 _ = halted => Event::Shutdown,
             }
         };
         match event {
-            Event::Incoming(incoming) => match incoming {
-                Incoming::Frame(bytes) => driver.receive(&bytes),
-                Incoming::Oversized(length) => driver.reject(length),
-                Incoming::Failed => {
-                    tracing::info!(connection = %driver.epoch, cause = "carrier_failed", "v5 carrier failed");
-                    driver.fail(ProtocolError::Malformed)
+            Event::Incoming(incoming) => {
+                let mut next = Some(incoming);
+                let mut processed = 0usize;
+                let mut closed = false;
+                while let Some(incoming) = next {
+                    match incoming {
+                        Incoming::Frame(bytes) => {
+                            driver.receive(&bytes);
+                            processed += 1;
+                            if driver.close.is_some() || processed >= 16 {
+                                break;
+                            }
+                            next = carrier.try_recv();
+                        }
+                        Incoming::Oversized(length) => {
+                            driver.reject(length);
+                            break;
+                        }
+                        Incoming::Failed => {
+                            tracing::info!(connection = %driver.epoch, cause = "carrier_failed", "v5 carrier failed");
+                            driver.fail(ProtocolError::Malformed);
+                            break;
+                        }
+                        Incoming::Closed { code, reason } => {
+                            driver.transport(if matches!(code, Some(1000 | 1001 | 1012)) {
+                                Outcome::Ok
+                            } else {
+                                Outcome::Failed
+                            });
+                            tracing::info!(
+                                connection = %driver.epoch,
+                                initiator = "peer",
+                                ?code,
+                                reason = crate::wire_trace::close_label(&reason),
+                                uptime_ms = driver.started.elapsed().as_millis() as u64,
+                                streams = driver.subs.len() + driver.streams.len(),
+                                "v5 peer closed the connection"
+                            );
+                            closed = true;
+                            break;
+                        }
+                    }
                 }
-                Incoming::Closed { code, reason } => {
-                    tracing::info!(
-                        connection = %driver.epoch,
-                        initiator = "peer",
-                        ?code,
-                        reason = crate::wire_trace::close_label(&reason),
-                        uptime_ms = driver.started.elapsed().as_millis() as u64,
-                        streams = driver.subs.len() + driver.streams.len(),
-                        "v5 peer closed the connection"
-                    );
+                if closed {
                     break;
                 }
-            },
+            }
             Event::Completed(Ok((request_id, result))) => driver.complete(request_id, result),
             Event::Completed(Err(_)) => {}
             Event::Track(Ok(request)) => driver.handle_track_request(request),
             Event::Track(Err(_)) => track_requests = None,
-            Event::Wake | Event::Timer | Event::LogPage => {}
+            Event::Wake | Event::Timer | Event::StreamRead => {}
             Event::Shutdown => driver.fail_with(Close {
                 code: 1012,
                 category: ProtocolError::Closed,
@@ -558,7 +557,17 @@ impl Driver {
         }
     }
 
+    fn transport(&self, outcome: Outcome) {
+        operations::record_keyed(
+            Metric::MoqTransport,
+            1,
+            outcome,
+            crate::wire_trace::connection_key(&self.epoch),
+        );
+    }
+
     fn reject(&mut self, length: u64) {
+        self.transport(Outcome::Busy);
         let Some(token) = self.connection.admit_incoming(length) else {
             return self.refused();
         };
@@ -604,6 +613,13 @@ impl Driver {
     }
 
     fn stall_track(&mut self, track_id: &str) {
+        operations::record_keyed(
+            Metric::MoqTrackBackpressure,
+            1,
+            Outcome::Timeout,
+            crate::wire_trace::connection_key(&self.epoch),
+        );
+        self.transport(Outcome::Timeout);
         if let Some(publisher) = self.bound_tracks.remove(track_id) {
             publisher.end(PublishDoneCode::TooFarBehind, "track stalled");
         }
@@ -654,7 +670,7 @@ impl Driver {
                 let publisher = request.accept(1);
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_index_track(
+                spawn_read_stream(crate::tracks::run_index_track(
                     publisher,
                     core,
                     epoch,
@@ -675,34 +691,19 @@ impl Driver {
                 };
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                let key = session_id.clone();
-                offload(
-                    &key,
-                    async move {
-                        let sessions = core.sessions.clone();
-                        let lookup = id.clone();
-                        match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup))
-                            .await
-                        {
-                            Ok(Ok(Some(_))) => {}
-                            _ => {
-                                request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                                return;
-                            }
-                        }
-                        crate::tracks::run_session_live_track(
-                            request,
-                            core,
-                            id,
-                            epoch,
-                            source_epoch,
-                            None,
-                            stop,
-                        )
-                        .await;
-                    },
+                if !matches!(core.sessions.get_cached(&id), Ok(Some(_))) {
+                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
+                    return;
+                }
+                spawn_read_stream(crate::tracks::run_session_live_track(
+                    request,
+                    core,
+                    id,
+                    epoch,
+                    source_epoch,
                     None,
-                )
+                    stop,
+                ))
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
@@ -737,7 +738,7 @@ impl Driver {
                 match bound {
                     Some((after, follow)) => {
                         let publisher = request.accept(1);
-                        ycoding_core::exec::spawn(Box::pin(crate::tracks::run_session_log_track(
+                        spawn_read_stream(Box::pin(crate::tracks::run_session_log_track(
                             publisher,
                             core,
                             id,
@@ -752,34 +753,23 @@ impl Driver {
                         .detach();
                     }
                     None => {
-                        ycoding_core::exec::spawn(Box::pin(async move {
-                            let sessions = core.sessions.clone();
-                            let lookup = id.clone();
-                            match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup))
-                                .await
-                            {
-                                Ok(Ok(Some(_))) => {}
-                                _ => {
-                                    request
-                                        .reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                                    return;
-                                }
-                            }
-                            let publisher = request.accept(1);
-                            crate::tracks::run_session_log_track(
-                                publisher,
-                                core,
-                                id,
-                                sub_id,
-                                None,
-                                false,
-                                epoch,
-                                source_epoch,
-                                None,
-                                stop,
-                            )
-                            .await;
-                        }))
+                        if !matches!(core.sessions.get_cached(&id), Ok(Some(_))) {
+                            request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
+                            return;
+                        }
+                        let publisher = request.accept(1);
+                        spawn_read_stream(Box::pin(crate::tracks::run_session_log_track(
+                            publisher,
+                            core,
+                            id,
+                            sub_id,
+                            None,
+                            false,
+                            epoch,
+                            source_epoch,
+                            None,
+                            stop,
+                        )))
                         .detach();
                     }
                 }
@@ -828,28 +818,34 @@ impl Driver {
         };
         let request_id = request.request_id.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let (slots, completions) = if mutation {
+            (&self.write_slots, &self.write_completions)
+        } else {
+            (&self.read_slots, &self.read_completions)
+        };
         let unsettled = Unsettled {
-            completions: self.completions.clone(),
+            completions: completions.clone(),
             cancelled: cancelled.clone(),
             request_id: request_id.clone(),
             descriptor: descriptor.clone(),
         };
-        let Ok(permit) = self.handler_slots.try_acquire_owned(1) else {
+        let Ok(permit) = slots.try_acquire_owned(1) else {
             let settled = unsettled.failure(ReadFailure::Worker(TaskError::Overloaded));
             if let Some(trace) = trace {
                 trace.settled("local", &self.epoch, &request_id, Some(&settled));
             }
-            self.pending_completions.push_back((request_id, settled));
+            self.pending_completions
+                .push_back((request_id, settled, mutation));
             self.feed_completions();
             return;
         };
+        let completions = completions.clone();
         let stashed = stash_log(&shared, &request);
         if let Some(scope) = stash_events(&shared, &request) {
             self.pending_events
                 .insert(request.request_id.clone(), scope);
         }
         let job = {
-            let completions = self.completions.clone();
             let cancelled = cancelled.clone();
             let connection_id = self.epoch.clone();
             let closed = self.closed.clone();
@@ -871,13 +867,13 @@ impl Driver {
             }
         };
         let abort = if serialized {
-            self.lanes.submit(lane, Box::pin(job));
+            self.lanes.submit(lane, job, unsettled);
             None
         } else if mutation {
             Some(offload(
                 lane.as_deref().unwrap_or(&request_id),
                 job,
-                Some(unsettled),
+                unsettled,
             ))
         } else {
             Some(offload_read(lane.as_deref(), job, unsettled))
@@ -891,6 +887,7 @@ impl Driver {
                 cancelled,
                 abort,
                 trace,
+                mutation,
             },
         );
     }
@@ -921,7 +918,8 @@ impl Driver {
         };
         self.pending_logs.remove(request_id);
         self.pending_events.remove(request_id);
-        self.pending_completions.retain(|(id, _)| id != request_id);
+        self.pending_completions
+            .retain(|(id, _, _)| id != request_id);
         let Some(inflight) = self.inflight.remove(request_id) else {
             return;
         };
@@ -947,7 +945,8 @@ impl Driver {
         let Some(settled) = settled else {
             return self.fail(ProtocolError::Direction);
         };
-        self.pending_completions.push_back((request_id, settled));
+        self.pending_completions
+            .push_back((request_id, settled, inflight.mutation));
         self.feed_completions();
     }
 
@@ -967,7 +966,7 @@ impl Driver {
     fn feed_completions(&mut self) {
         let mut index = 0;
         while index < self.pending_completions.len() && self.close.is_none() {
-            let (request_id, settled) = self.pending_completions.remove(index).unwrap();
+            let (request_id, settled, mutation) = self.pending_completions.remove(index).unwrap();
             let (result, bulk) = match settled {
                 Settled::Bulk(bulk) => {
                     self.push_transfer(bulk);
@@ -1000,7 +999,7 @@ impl Driver {
                             None => Settled::Result(result),
                         };
                         self.pending_completions
-                            .insert(index, (request_id, settled));
+                            .insert(index, (request_id, settled, mutation));
                         index += 1;
                         continue;
                     }
@@ -1027,7 +1026,7 @@ impl Driver {
                         continue;
                     }
                     self.pending_completions
-                        .insert(index, (request_id, Settled::Result(failure)));
+                        .insert(index, (request_id, Settled::Result(failure), mutation));
                 }
                 Err(error) => self.fail(error),
             }
@@ -1183,7 +1182,7 @@ impl Driver {
         }
     }
 
-    async fn log_page_ready(&mut self) {
+    async fn stream_read_ready(&mut self) {
         std::future::poll_fn(|cx| {
             for sub in &mut self.subs {
                 if let LogPage::Loading(job) = &mut sub.page
@@ -1198,7 +1197,15 @@ impl Driver {
                     return Poll::Ready(());
                 }
             }
-            Poll::Pending
+            if self
+                .streams
+                .iter_mut()
+                .any(|stream| stream.poll_encoding(cx))
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
         })
         .await
     }
@@ -1298,7 +1305,7 @@ impl Driver {
                 let session = sub.session.clone();
                 let next = sub.next;
                 sub.dirty = false;
-                sub.page = LogPage::Loading(ycoding_core::exec::spawn_blocking(move || {
+                sub.page = LogPage::Loading(ycoding_core::exec::spawn_read_blocking(move || {
                     sessions.log(&session, next, LOG_PAGE)
                 }));
                 Progress::Blocked
@@ -1628,7 +1635,7 @@ mod tests {
     struct Harness {
         driver: Driver,
         client: Connection,
-        results: async_channel::Receiver<(String, Option<Settled>)>,
+        results: CompletionReceivers<(String, Option<Settled>)>,
         _store: Store,
     }
 
@@ -1771,7 +1778,9 @@ mod tests {
                 transfer_all(&mut client_conn, &mut server_conn);
                 transfer_all(&mut server_conn, &mut client_conn);
             }
-            let (completions, results) =
+            let (read_completions, reads) =
+                async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+            let (write_completions, writes) =
                 async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
             let (track_stop, _) = watch::channel(false);
             let driver = Driver {
@@ -1783,9 +1792,11 @@ mod tests {
                 closed: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
                 inflight: HashMap::new(),
-                handler_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
-                lanes: Lanes::new(),
-                completions,
+                read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+                write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+                lanes: Lanes::default(),
+                read_completions,
+                write_completions,
                 close: None,
                 pending_completions: VecDeque::new(),
                 transfers: VecDeque::new(),
@@ -1803,7 +1814,7 @@ mod tests {
             Self {
                 driver,
                 client: client_conn,
-                results,
+                results: CompletionReceivers::new(reads, writes),
                 _store: store,
             }
         }
@@ -2237,7 +2248,7 @@ mod tests {
         assert!(matches!(harness.driver.subs[0].page, LogPage::Loading(_)));
 
         release.send(()).unwrap();
-        ycoding_core::exec::timeout(Duration::from_secs(2), harness.driver.log_page_ready())
+        ycoding_core::exec::timeout(Duration::from_secs(2), harness.driver.stream_read_ready())
             .await
             .unwrap();
         assert!(harness.driver.pump().iter().any(|bytes| matches!(
@@ -2276,7 +2287,7 @@ mod tests {
         harness.driver.complete(done_id, settled);
 
         let mut frames = harness.driver.pump();
-        harness.driver.log_page_ready().await;
+        harness.driver.stream_read_ready().await;
         frames.extend(harness.driver.pump());
         assert!(
             harness.driver.close.is_none(),
@@ -2345,7 +2356,7 @@ mod tests {
         harness.driver.complete(done_id, settled);
 
         let mut frames = harness.driver.pump();
-        harness.driver.log_page_ready().await;
+        harness.driver.stream_read_ready().await;
         frames.extend(harness.driver.pump());
         assert!(
             harness.driver.close.is_none(),

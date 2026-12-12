@@ -15,7 +15,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 
 | Path | Responsibility |
 | --- | --- |
-| `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, offline `compact` subcommand (`Store::compact`), `compio` runtime and `CorePool` startup, registration, signals, shutdown order |
+| `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, offline `compact` subcommand (`Store::compact`), `compio` runtime, `CorePool` and `ReadPool` startup, registration, signals, shutdown order |
 | `src/liveness.rs` | Plain-thread reactor and worker liveness supervisor: `/api/health` returns `503` past 15 s, stops the managed service after a 60 s wedge, and arms the 60 s managed shutdown deadline ([runtime liveness](../../docs/runtime.md#runtime-liveness)) |
 | `src/bin/ycoding-chrome-host.rs` | The Chrome Native Messaging host: answers `service.address` from `chrome-service.json` and nothing else |
 | `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools, and `view_consumers.rs` (CQRS `workspace_view` and `usage_cells` consumers plus `usage_fact` retirement) |
@@ -23,6 +23,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/connection.rs`, `src/connection/event_streams.rs`, `src/tracks.rs` | One v5 `Connection` per socket; `session.log`, `event.subscribe` and `index.subscribe` feeds; per-concern MoQ track publishers (`index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`) when `Mapping::Tracks` is negotiated |
 | `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
 | `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
+| `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |
 | `src/*_convert.rs`, `src/convert.rs`, `src/log.rs` | Domain to wire conversion and the `session.log` item mapping |
 | `src/locations.rs` | Per-Location service sets and generation lifecycle |
 | `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |

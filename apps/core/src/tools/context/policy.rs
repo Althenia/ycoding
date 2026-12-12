@@ -158,6 +158,15 @@ impl LeafPolicy {
         {
             return Err(Failure::Cancelled);
         }
+        ycoding_store::analytics::operations::record(
+            ycoding_store::analytics::operations::Metric::AutonomyDecision,
+            1,
+            if result.is_ok() {
+                ycoding_store::analytics::operations::Outcome::Ok
+            } else {
+                ycoding_store::analytics::operations::Outcome::Failed
+            },
+        );
         Ok(result)
     }
     pub async fn reserve(
@@ -241,7 +250,14 @@ impl LeafPolicy {
             source: Some(identity.source.clone()),
         }) {
             Ok(admission) => admission,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => {
+                ycoding_store::analytics::operations::record(
+                    ycoding_store::analytics::operations::Metric::AutonomyDecision,
+                    1,
+                    ycoding_store::analytics::operations::Outcome::Failed,
+                );
+                return Ok(Err(error));
+            }
         };
         if let Some(wait) = admission.wait {
             let result = futures_util::select! {
@@ -253,11 +269,30 @@ impl LeafPolicy {
             {
                 return Err(Failure::Cancelled);
             }
+            ycoding_store::analytics::operations::record(
+                ycoding_store::analytics::operations::Metric::AutonomyDecision,
+                1,
+                if result.is_ok() {
+                    ycoding_store::analytics::operations::Outcome::Ok
+                } else {
+                    ycoding_store::analytics::operations::Outcome::Failed
+                },
+            );
             return Ok(result);
         }
-        admission
+        let result = admission
             .reservation
             .map(Ok)
-            .ok_or_else(|| Failure::Defect("Guardrail admission has no reservation".into()))
+            .ok_or_else(|| Failure::Defect("Guardrail admission has no reservation".into()));
+        ycoding_store::analytics::operations::record(
+            ycoding_store::analytics::operations::Metric::AutonomyDecision,
+            1,
+            if result.is_ok() {
+                ycoding_store::analytics::operations::Outcome::Ok
+            } else {
+                ycoding_store::analytics::operations::Outcome::Failed
+            },
+        );
+        result
     }
 }

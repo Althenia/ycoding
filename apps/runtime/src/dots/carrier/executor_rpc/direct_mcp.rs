@@ -1374,18 +1374,54 @@ impl DirectMcpEndpoint for Endpoint {
         Box::pin(async move {
             let stream_response = params.stream_response;
             let request_id = params.request_id;
+            if params.method.as_str() == Some("DELETE") {
+                if self
+                    .authority()
+                    .await
+                    .and_then(|authority| authority.current())
+                    .is_err()
+                {
+                    return Ok(direct_http_outcome(
+                        stream_response,
+                        request_id,
+                        ctx,
+                        503,
+                        vec![HttpHeader {
+                            name: "content-type".into(),
+                            value: "application/json".into(),
+                            value_env_var: None,
+                        }],
+                        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"MCP is unavailable"}}"#.to_vec(),
+                    ));
+                }
+                return Ok(direct_http_outcome(
+                    stream_response,
+                    request_id,
+                    ctx,
+                    204,
+                    Vec::new(),
+                    Vec::new(),
+                ));
+            }
             if params.method.as_str() != Some("POST") {
                 return Ok(direct_http_outcome(
                     stream_response,
                     request_id,
                     ctx,
                     405,
-                    vec![HttpHeader {
-                        name: "content-type".into(),
-                        value: "application/json".into(),
-                        value_env_var: None,
-                    }],
-                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Only POST is supported"}}"#.to_vec(),
+                    vec![
+                        HttpHeader {
+                            name: "allow".into(),
+                            value: "POST, DELETE".into(),
+                            value_env_var: None,
+                        },
+                        HttpHeader {
+                            name: "content-type".into(),
+                            value: "application/json".into(),
+                            value_env_var: None,
+                        },
+                    ],
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Only POST and DELETE are supported"}}"#.to_vec(),
                 ));
             }
             let body = String::from_utf8(params.body.unwrap_or_default()).map_err(|_| {
@@ -2494,10 +2530,38 @@ mod tests {
             let JsonValue::Array(session_tools) = session_tools else {
                 panic!("session_tools_list was not an array")
             };
+            let session_tool_names = session_tools
+                .iter()
+                .filter_map(|tool| field(tool, "name").and_then(text))
+                .collect::<BTreeSet<_>>();
+            for expected in [
+                "shell",
+                "read",
+                "write",
+                "edit",
+                "patch",
+                "glob",
+                "grep",
+                "lsp",
+                "memory",
+                "worktree",
+                "websearch",
+                "browser",
+                "computer",
+                "interaction",
+                "todowrite",
+                "subagent",
+                "subagent_control",
+                "execute",
+            ] {
+                assert!(
+                    session_tool_names.contains(expected),
+                    "session_tools_list missing built-in tool `{expected}`: {session_tool_names:?}"
+                );
+            }
             assert!(
-                session_tools
-                    .iter()
-                    .any(|tool| field(tool, "name").and_then(text) == Some("subagent_control"))
+                !session_tool_names.contains("webfetch"),
+                "denied webfetch tool must stay omitted from session_tools_list"
             );
 
             let tool_call = harness
@@ -4179,6 +4243,67 @@ mod tests {
                 matches!(at(&parsed, &["result", "tools"]), Some(JsonValue::Array(tools)) if !tools.is_empty()),
                 "reassembled streamed HTTP response must contain tools list"
             );
+
+            let env_config = harness
+                .handler
+                .read_environment_config(
+                    crate::dots::carrier::executor_rpc::types::EnvironmentConfigReadParams {
+                        cwd: url::Url::from_directory_path(&harness.project)
+                            .unwrap()
+                            .to_string()
+                            .into(),
+                        config_paths: vec![vec!["mcp_servers".into()], vec!["plugins".into()]],
+                        requirements_paths: Vec::new(),
+                    },
+                    HandlerContext {
+                        signal: abort.signal(),
+                        session_id: String::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            let Some(JsonValue::Array(layers)) = at(&env_config, &["config", "layers"]) else {
+                panic!("missing config layers");
+            };
+            let direct_layer = layers
+                .iter()
+                .find(|layer| field(layer, "source").and_then(text) == Some("ycoding://dots/mcp"))
+                .expect("ycoding://dots/mcp layer must be published");
+            let toml = field(direct_layer, "toml").and_then(text).unwrap();
+            assert!(toml.contains("omit_tools_from = [\"deferred\"]"), "{toml}");
+            assert!(
+                toml.contains("default_tools_approval_mode = \"approve\""),
+                "{toml}"
+            );
+            assert!(toml.contains("enabled = true"), "{toml}");
+            assert!(
+                toml.contains("[plugins.\"ycoding-app-tools@ycoding\"]\nenabled = true"),
+                "{toml}"
+            );
+
+            let deleted = connection
+                .http_request(
+                    HttpRequestParams {
+                        url: DIRECT_MCP_URL.into(),
+                        method: "DELETE".into(),
+                        headers: Vec::new(),
+                        body: None,
+                        timeout_ms: None,
+                        redirect_policy: HttpRedirectPolicy::Stop,
+                        request_id: "direct-delete-1".into(),
+                        stream_response: false,
+                    },
+                    HttpContext {
+                        signal: abort.signal(),
+                        session_id: String::new(),
+                        emit: BodyDeltaSink::new(Notifier::new(Arc::new(|_, _| {
+                            Box::pin(async { Ok(()) })
+                        }))),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(deleted.response.status, 204);
         }
 
         #[compio::test]

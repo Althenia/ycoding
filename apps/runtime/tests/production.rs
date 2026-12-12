@@ -333,6 +333,7 @@ async fn production_flow(host: &production_owner::Host) {
                 attempts: 1,
                 invalidation: "first-request".into(),
                 continuation: "full".into(),
+                usage_reported: Some(1),
                 cache_read_reported: None,
                 timing: None,
                 cost: None,
@@ -1517,7 +1518,7 @@ async fn production_flow(host: &production_owner::Host) {
             1
         );
         assert!(events(&store, &invalid_id, "session.step.started.1").is_empty());
-        assert!(events(&store, &invalid_id, "session.provider.request.recorded.1").is_empty());
+        assert!(events(&store, &invalid_id, "session.provider.request.recorded.2").is_empty());
     }
     core.locations.reload(&info).unwrap();
     assert_eq!(

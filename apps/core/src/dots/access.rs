@@ -577,12 +577,18 @@ impl Access {
             configuration,
         })
     }
+    async fn snapshot_async(&self) -> Result<Snapshot, Error> {
+        let access = self.clone();
+        crate::exec::spawn_read_blocking(move || access.snapshot())
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
     pub async fn status(&self) -> Result<Status, Error> {
-        let baseline = self.snapshot()?;
+        let baseline = self.snapshot_async().await?;
         self.observe(None, baseline).await
     }
     pub async fn status_with_computer(&self, observed: ComputerStatus) -> Result<Status, Error> {
-        let baseline = self.snapshot()?;
+        let baseline = self.snapshot_async().await?;
         self.observe(Some(observed), baseline).await
     }
     pub(super) fn scoped_attachment_claim(
@@ -653,7 +659,7 @@ impl Access {
         &self,
         run: impl FnOnce(Arc<dyn Transport>) -> ComputerFutureOwned,
     ) -> Result<(ComputerStatus, Snapshot), Error> {
-        let baseline = self.snapshot()?;
+        let baseline = self.snapshot_async().await?;
         let owner = baseline.owner.clone().ok_or(Error::Unavailable)?;
         let result = if baseline.access.enabled && baseline.configuration.ready {
             run(owner.transport.clone())
@@ -686,11 +692,14 @@ impl Access {
         if result.state != ComputerState::Removed {
             return self.observe(Some(result), baseline).await;
         }
-        let current = self.get()?;
+        let access = self.clone();
+        let current = crate::exec::spawn_read_blocking(move || access.get())
+            .await
+            .map_err(|_| Error::Unavailable)??;
         if current.enabled {
             self.set(false, current.revision).await?;
         }
-        let baseline = self.snapshot()?;
+        let baseline = self.snapshot_async().await?;
         self.observe(Some(result), baseline).await
     }
     async fn observe(
@@ -727,16 +736,10 @@ impl Access {
             }
             None => (None, None),
         };
-        let access = self.get()?;
-        let current = (self.0.configuration)()?;
-        let same_owner = {
-            let attached = self
-                .0
-                .transport
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            matches!((&owner, attached.as_ref()), (Some(owner), Some(attached)) if Arc::ptr_eq(owner, attached))
-        };
+        let latest = self.snapshot_async().await?;
+        let access = latest.access;
+        let current = latest.configuration;
+        let same_owner = matches!((&owner, latest.owner.as_ref()), (Some(owner), Some(attached)) if Arc::ptr_eq(owner, attached));
         let observed_binding = same_owner && initial.revision == access.revision;
         let hostname = if observed_binding {
             observed

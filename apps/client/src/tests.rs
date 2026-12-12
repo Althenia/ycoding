@@ -1643,6 +1643,8 @@ async fn queued_backlog_requests_settle_unsent_on_shutdown() {
 async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_rejection() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
+    let max = limits::PENDING_REQUESTS as usize;
+    let write_cap = max - (max / 4).clamp(1, 8);
     let total = limits::PENDING_REQUESTS as usize + 10;
     let stop = || value(r#"{"payload":{"instanceID":"source-current"}}"#);
     let reply_body = value(r#"{"data":{"accepted":true}}"#);
@@ -1659,14 +1661,12 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
         let mut answered = 0usize;
         let mut max_inflight = 0usize;
         while answered < total {
-            while inflight.len() < limits::PENDING_REQUESTS as usize
-                && answered + inflight.len() < total
-            {
+            while inflight.len() < write_cap && answered + inflight.len() < total {
                 let req = peer.request("health.stop").await;
                 inflight.push(req);
                 max_inflight = max_inflight.max(inflight.len());
             }
-            assert!(max_inflight <= limits::PENDING_REQUESTS as usize);
+            assert!(max_inflight <= write_cap);
             let req = inflight.remove(0);
             peer.reply(
                 req,
@@ -1679,7 +1679,7 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
             .await;
             answered += 1;
         }
-        assert_eq!(max_inflight, limits::PENDING_REQUESTS as usize);
+        assert_eq!(max_inflight, write_cap);
     };
     let (results, ()) = timeout(GUARD, async { futures_util::join!(client_task, peer_task) })
         .await
@@ -1785,7 +1785,8 @@ async fn burst_beyond_pending_request_limit_queues_and_completes_without_limit_r
 async fn abandoned_waiting_request_is_dropped_and_shutdown_rejects_waiting_as_unsent() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();
-    let cap = limits::PENDING_REQUESTS as usize;
+    let max = limits::PENDING_REQUESTS as usize;
+    let cap = max - (max / 4).clamp(1, 8);
     let stop =
         |id: &str| wire::object([("payload", wire::object([("instanceID", wire::text(id))]))]);
 

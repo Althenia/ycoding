@@ -1066,6 +1066,7 @@ pub fn excluded(type_: &str) -> bool {
             | "session.question.settled.1"
             | "session.usage.recorded.1"
             | "session.provider.request.recorded.1"
+            | "session.provider.request.recorded.2"
             | "session.harness.before.1"
             | "session.harness.after.1"
             | "session.compaction.admitted.1"

@@ -27,27 +27,13 @@ async fn location_identity(
     invocation: &Invocation,
     requested: Option<&v5::LocationQueryLocation>,
 ) -> Result<location::Project, Failure> {
-    let (directory, workspace) = if invocation.remote {
-        if requested.is_some() {
-            return Err(Failure::Forbidden(
-                "Remote input cannot select a Location".into(),
-            ));
-        }
-        let target = crate::remote_derived::target::recorded_location(
-            invocation.core()?,
-            &invocation.scope,
-        )?;
-        (
-            target.directory.as_lossless().clone(),
-            target.workspace_id.map(|id| id.as_lossless().clone()),
-        )
-    } else {
-        invocation.location_key(requested)?
-    };
+    if invocation.remote && requested.is_some() {
+        return Err(Failure::Forbidden(
+            "Remote input cannot select a Location".into(),
+        ));
+    }
     invocation
-        .core()?
-        .locations
-        .info_async(&directory, workspace.as_ref())
+        .location_info_async(requested)
         .await
         .map(|info| info.project)
 }
@@ -57,9 +43,9 @@ pub async fn list(
     _request: v5::ProjectListRequest,
 ) -> Result<v5::ProjectListResult, Failure> {
     let sessions = invocation.core()?.sessions.clone();
-    let projects = ycoding_core::exec::spawn_blocking(move || sessions.project_list())
+    let projects = sessions
+        .project_list_staged_async()
         .await
-        .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?;
     Ok(v5::ProjectListResult {
         items: projects.iter().map(project).collect::<Result<_, _>>()?,
@@ -73,11 +59,10 @@ pub async fn directories(
     location_identity(&invocation, request.query.location.as_ref()).await?;
     let project_id = convert::domain(&request.params.project_id)?;
     let sessions = invocation.core()?.sessions.clone();
-    let directories =
-        ycoding_core::exec::spawn_blocking(move || sessions.project_directories(&project_id))
-            .await
-            .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?
-            .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?;
+    let directories = sessions
+        .project_directories_staged_async(&project_id)
+        .await
+        .map_err(|_| Failure::Unavailable("Project store unavailable".into()))?;
     Ok(v5::ProjectDirectoriesResult {
         data: v5::ProjectDirectories {
             items: directories
@@ -170,9 +155,9 @@ pub async fn inventory(
         search: search.clone(),
         after,
     };
-    let page = ycoding_core::exec::spawn_blocking(move || sessions.project_inventory(&query))
+    let page = sessions
+        .project_inventory_staged_async(&query)
         .await
-        .map_err(|_| Failure::Unavailable("Project inventory unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Project inventory unavailable".into()))?;
     let next = page
         .next

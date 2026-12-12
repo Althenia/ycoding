@@ -298,7 +298,7 @@ impl Service {
                 let configured_at: Option<(LosslessString, usize)> = configured.clone();
                 let batch = self
                     .client
-                    .submit(move |tx| {
+                    .submit_background(move |tx| {
                         if terminal(tx, owner.as_lossless())?.is_none_or(|row| {
                             row.id != end.id || row.seq != end.seq || row.created != end.created
                         }) {
@@ -540,7 +540,10 @@ fn dispensable(
         return Ok(false);
     }
     let session = &event.aggregate_id;
-    if event.type_.as_str() == Some("session.provider.request.recorded.1") {
+    if matches!(
+        event.type_.as_str(),
+        Some("session.provider.request.recorded.1" | "session.provider.request.recorded.2")
+    ) {
         let Some(JsonValue::String(id)) = field(&event.data, "id") else {
             return Ok(false);
         };
@@ -601,7 +604,10 @@ fn is_dispensable<R: ReadStore + ?Sized>(
             return Ok(true);
         }
     }
-    if kind == "session.provider.request.recorded.1" {
+    if matches!(
+        kind,
+        "session.provider.request.recorded.1" | "session.provider.request.recorded.2"
+    ) {
         let Some(JsonValue::String(id)) = field(&event.data, "id") else {
             return Ok(false);
         };

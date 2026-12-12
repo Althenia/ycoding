@@ -1041,7 +1041,7 @@ pub(crate) fn presentation_key(
 
 #[derive(Default)]
 struct Aggregate {
-    counts: [i64; 17],
+    counts: [i64; ycoding_store::usage_cells::COUNTS.len()],
     amounts: [Decimal; 11],
     generation_rate: f64,
     corrections: i64,
@@ -1086,6 +1086,7 @@ impl Aggregate {
             Value::BigInt(self.counts[8]),
             Value::BigInt(self.counts[9]),
             Value::BigInt(self.counts[10]),
+            Value::BigInt(self.counts[ycoding_store::usage_cells::USAGE_REPORTED]),
         ]);
         reports::metrics(&values)
     }
@@ -1716,6 +1717,7 @@ fn report_groups(
                 )
             }
             "agent" => (text(&d.agent), text(&d.agent)),
+            "source" => (text(&d.source), text(&d.source)),
             "provider" => (
                 group_key(grouping, &[Some(&model.provider_id.0)]),
                 text(&model.provider_id.0),

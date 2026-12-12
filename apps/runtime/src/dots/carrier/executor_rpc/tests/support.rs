@@ -436,6 +436,30 @@ impl ExecutorHandler for Backend {
         }))
     }
 
+    fn get_metadata_batch<'a>(
+        &'a self,
+        params: FsGetMetadataBatchParams,
+        _ctx: HandlerContext,
+    ) -> Boxed<'a, Result<FsGetMetadataBatchResult, HandlerError>> {
+        self.record("fs/getMetadataBatch");
+        ready(Ok(FsGetMetadataBatchResult {
+            results: params
+                .paths
+                .into_iter()
+                .map(|_| {
+                    FsGetMetadataBatchItem::Ok(FsGetMetadataResult {
+                        is_directory: false,
+                        is_file: true,
+                        is_symlink: false,
+                        size: 2,
+                        created_at_ms: 10,
+                        modified_at_ms: 20,
+                    })
+                })
+                .collect(),
+        }))
+    }
+
     fn read_directory<'a>(
         &'a self,
         _params: FsReadDirectoryParams,

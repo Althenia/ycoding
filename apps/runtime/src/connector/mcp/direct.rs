@@ -358,6 +358,11 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert!(names.contains(&LosslessString::from("session_status")));
         assert!(direct_spec("session_status").is_some());
+        assert!(names.contains(&LosslessString::from("monitoring_get")));
+        let monitoring = direct_spec("monitoring_get").unwrap();
+        assert_eq!(monitoring.tool.operation, Some("monitoring.get"));
+        assert!(!monitoring.tool.mutation);
+        assert!(catalog::spec("monitoring_get").is_none());
     }
 
     #[test]

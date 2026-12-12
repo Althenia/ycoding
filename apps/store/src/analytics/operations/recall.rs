@@ -1,0 +1,92 @@
+use super::{Metric, Outcome, record_workload};
+
+macro_rules! workloads {
+    ($name:ident, $($kind:ident = $code:literal => $label:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u16)]
+        pub enum $name { $($kind = $code),+ }
+
+        impl $name {
+            fn label(workload: u16) -> Option<&'static str> {
+                match workload {
+                    $($code => Some($label),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+workloads!(
+    Opportunity,
+    Ineligible = 1 => "ineligible",
+    OutOfBudget = 2 => "out_of_budget",
+    NoMatch = 3 => "no_match",
+    BelowThreshold = 4 => "below_threshold",
+    Rejected = 5 => "rejected",
+    Injected = 6 => "injected",
+    Failed = 7 => "failed",
+    ReplayDelivered = 8 => "replay_delivered",
+    ReplayDropped = 9 => "replay_dropped",
+);
+
+workloads!(
+    Context,
+    AutomaticSkill = 1 => "automatic_skill",
+    Replay = 2 => "replay",
+    Delegated = 3 => "delegated",
+    FreshMemory = 4 => "fresh_memory",
+);
+
+impl Opportunity {
+    pub fn record(self) {
+        let outcome = if self == Self::Failed {
+            Outcome::Failed
+        } else {
+            Outcome::Ok
+        };
+        record_workload(Metric::RecallOpportunity, 1, outcome, self as u16, 0);
+    }
+}
+
+impl Context {
+    pub fn record(self, tokens: usize) {
+        if tokens > 0 {
+            record_workload(
+                Metric::RecallContextTokens,
+                tokens as u64,
+                Outcome::Ok,
+                self as u16,
+                0,
+            );
+        }
+    }
+}
+
+pub fn workload_label(metric: Metric, workload: u16) -> Option<&'static str> {
+    match metric {
+        Metric::RecallOpportunity => Opportunity::label(workload),
+        Metric::RecallContextTokens => Context::label(workload),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_workloads_have_metric_specific_public_labels() {
+        assert_eq!(
+            workload_label(Metric::RecallOpportunity, Opportunity::NoMatch as u16),
+            Some("no_match")
+        );
+        assert_eq!(
+            workload_label(Metric::RecallContextTokens, Context::Replay as u16),
+            Some("replay")
+        );
+        assert_eq!(workload_label(Metric::RecallMicros, 1), None);
+        assert_eq!(workload_label(Metric::RecallContextTokens, 0), None);
+        assert_eq!(workload_label(Metric::RecallOpportunity, u16::MAX), None);
+    }
+}

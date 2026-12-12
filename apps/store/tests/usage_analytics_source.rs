@@ -44,6 +44,7 @@ fn fact(index: i64, session: &str) -> resources::UsageAnalyticsRequest {
         continuation: "full".into(),
         invalidation: "none".into(),
         prompt_cache_key: "private-".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         tokens: Document::new(
             parse_json(r#"{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
@@ -354,6 +355,7 @@ fn session_deletion_purges_the_ledger_source_but_never_the_fact_source() {
                     attempts: 1,
                     invalidation: "none".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: Some(1),
                     timing: None,
                     cost: Some(1.0),

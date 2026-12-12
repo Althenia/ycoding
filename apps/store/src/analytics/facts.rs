@@ -162,7 +162,7 @@ pub fn seed_batch(store: &Client) -> Result<super::Maintenance, Error> {
     if !backfilling(&store.snapshot()?)? {
         return Ok(super::Maintenance::Complete);
     }
-    store.submit(backfill_batch)?.wait()
+    store.submit_background(backfill_batch)?.wait()
 }
 
 impl TableSpec for FactTable {
@@ -396,7 +396,7 @@ pub fn consume(
     apply: fn(&mut Write<'_>, &Fact) -> Result<bool, Error>,
 ) -> Result<Consumed, Error> {
     client
-        .submit(move |tx| consume_tx(tx, name, batch, apply))?
+        .submit_background(move |tx| consume_tx(tx, name, batch, apply))?
         .wait()
 }
 
@@ -456,7 +456,7 @@ pub fn ensure_consumer(client: &Client, name: &'static str) -> Result<Position, 
         }
     }
     client
-        .submit(move |tx| {
+        .submit_background(move |tx| {
             let current = match tx.get::<CursorTable>(&cursor_key(name))? {
                 Some(row) => row.sequence,
                 None => {
@@ -498,7 +498,7 @@ pub fn advance_consumer(client: &Client, name: &'static str, sequence: i64) -> R
         return Ok(());
     }
     client
-        .submit(move |tx| advance_consumer_tx(tx, name, sequence))?
+        .submit_background(move |tx| advance_consumer_tx(tx, name, sequence))?
         .wait()
 }
 
@@ -605,7 +605,7 @@ pub fn retire_batch(
         return Ok(Retirement::Blocked { notice });
     }
     client
-        .submit(|tx| {
+        .submit_background(|tx| {
             let covered = covered_tx(tx)?;
             let floor = cursor(tx, RETIRED)?;
             let high = high_water(tx)?;

@@ -276,34 +276,32 @@ impl<'a> CapacityObserver<'a> {
                 if message.params["sessionId"].as_str() != Some(self.session_id) {
                     return Ok(());
                 }
-                let Some(kind) = message.params["update"]["sessionUpdate"].as_str() else {
-                    return Ok(());
-                };
-                if !matches!(kind, "config_option_update" | "usage_update") {
-                    return Ok(());
-                }
-                let update: schema::SessionNotification =
-                    serde_json::from_value(message.params).map_err(|_| Error::Protocol)?;
-                match update.update {
-                    schema::SessionUpdate::ConfigOptionUpdate(update) => {
-                        self.confirmed = options_confirmed(self.options, &update.config_options);
-                        if let Some(target) = self.target_model {
-                            self.model_confirmed =
-                                selected_option(&update.config_options, "model") == Some(target);
+                match message.params["update"]["sessionUpdate"].as_str() {
+                    Some("config_option_update") => {
+                        let update: schema::SessionNotification =
+                            serde_json::from_value(message.params).map_err(|_| Error::Protocol)?;
+                        if let schema::SessionUpdate::ConfigOptionUpdate(update) = update.update {
+                            self.confirmed =
+                                options_confirmed(self.options, &update.config_options);
+                            if let Some(target) = self.target_model {
+                                self.model_confirmed =
+                                    selected_option(&update.config_options, "model")
+                                        == Some(target);
+                            }
                         }
                     }
-                    schema::SessionUpdate::UsageUpdate(update) => {
-                        let size = (update.size > 0)
-                            .then(|| i64::try_from(update.size).ok())
-                            .flatten();
-                        match (self.model_confirmed, size) {
-                            (true, Some(size)) => self.post_model_size = Some(size),
-                            (true, None) => {
-                                self.post_model_size = None;
-                                self.initial_size = None;
+                    Some("usage_update") => {
+                        if let Some((_, size)) = language::context_counts(&message.params["update"])
+                        {
+                            let size = (size > 0).then_some(size as i64);
+                            if self.model_confirmed {
+                                self.post_model_size = size;
+                                if size.is_none() {
+                                    self.initial_size = None;
+                                }
+                            } else {
+                                self.initial_size = size;
                             }
-                            (false, Some(size)) => self.initial_size = Some(size),
-                            (false, None) => self.initial_size = None,
                         }
                     }
                     _ => {}

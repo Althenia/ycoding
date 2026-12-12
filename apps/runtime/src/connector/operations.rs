@@ -112,7 +112,7 @@ pub(crate) async fn authorize(
                 | "permission.request.list"
                 | "question.request.list"
         ) {
-            crate::remote_derived::target::recorded_location(core, &request.scope)?;
+            crate::remote_derived::target::recorded_location_async(core, &request.scope).await?;
         } else {
             crate::remote_derived::target::workspace_async(core, &id.as_str().into()).await?;
         }
@@ -165,7 +165,7 @@ pub(crate) async fn authorize(
                 | "question.request.list"
         );
     let info = if storage {
-        crate::remote_derived::target::verify_recorded(core, &id)
+        crate::remote_derived::target::verify_recorded_async(core, &id).await
     } else {
         crate::remote_derived::target::verify_async(core, &id)
             .await
@@ -215,7 +215,7 @@ pub(crate) async fn authorize(
     }
     if let Some(parent) = &info.parent_id {
         if storage {
-            crate::remote_derived::target::verify_recorded(core, parent)?;
+            crate::remote_derived::target::verify_recorded_async(core, parent).await?;
         } else {
             crate::remote_derived::target::verify_async(core, parent).await?;
         }

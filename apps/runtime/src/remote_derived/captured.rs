@@ -127,7 +127,7 @@ pub async fn list(
     invocation: Invocation,
     request: v5::SessionCapturedChangesListRequest,
 ) -> Result<v5::SessionCapturedChangesListResult, Failure> {
-    let (owner, _) = target::session_async(&invocation).await?;
+    let owner = target::session_recorded_async(&invocation).await?;
     let core = invocation.core()?;
     tracing::debug!(session = %convert::readable(owner.id.as_lossless()), "captured read requested");
     let captured = match core
@@ -150,7 +150,7 @@ pub async fn list(
             return Err(error);
         }
     };
-    if let Err(error) = stable(core, &captured) {
+    if let Err(error) = stable(core, &captured).await {
         core.captured.invalidate(&owner.id);
         return Err(error);
     }
@@ -203,7 +203,7 @@ async fn load(
     read_at: u64,
     cached: Option<Arc<Captured>>,
 ) -> Result<Arc<Captured>, Failure> {
-    let parent_position = position(core, &owner.id)?;
+    let parent_position = position(core, &owner.id).await?;
     let cached = cached.filter(|entry| entry.epoch == epoch);
     if let Some(entry) = &cached
         && (entry.owner.parent_id != owner.parent_id || entry.owner.location != owner.location)
@@ -231,8 +231,8 @@ async fn load(
             if members.contains_key(&id) {
                 continue;
             }
-            let child = match target::verify(core, &id) {
-                Ok((child, _)) => child,
+            let child = match target::verify_recorded_async(core, &id).await {
+                Ok(child) => child,
                 Err(Failure::Connector { code: 5, .. })
                     if cached
                         .as_ref()
@@ -256,7 +256,7 @@ async fn load(
                 }
                 continue;
             }
-            let mark = position(core, &id)?;
+            let mark = position(core, &id).await?;
             let previous = cached.as_ref().and_then(|entry| entry.members.get(&id));
             if previous.is_some_and(|member| {
                 member.info.location != child.location || member.info.parent_id != child.parent_id
@@ -328,7 +328,7 @@ async fn load(
         groups,
         digest,
     });
-    stable(core, &captured)?;
+    stable(core, &captured).await?;
     let mut state = core
         .captured
         .0
@@ -347,19 +347,19 @@ async fn load(
     Ok(captured)
 }
 
-fn stable(core: &Core, captured: &Captured) -> Result<(), Failure> {
+async fn stable(core: &Core, captured: &Captured) -> Result<(), Failure> {
     for (info, mark) in std::iter::once((&captured.owner, captured.parent_position)).chain(
         captured
             .members
             .values()
             .map(|member| (&member.info, member.position)),
     ) {
-        let current = target::verify(core, &info.id)?.0;
+        let current = target::verify_recorded_async(core, &info.id).await?;
         if current.parent_id != info.parent_id
             || current.location != info.location
             || current.project_id != info.project_id
             || current.agent != info.agent
-            || position(core, &info.id)? != mark
+            || position(core, &info.id).await? != mark
         {
             return Err(target::error(15, "Captured changes changed while reading"));
         }
@@ -380,10 +380,11 @@ fn stable(core: &Core, captured: &Captured) -> Result<(), Failure> {
     Ok(())
 }
 
-fn position(core: &Core, id: &session::Id) -> Result<Option<i64>, Failure> {
+async fn position(core: &Core, id: &session::Id) -> Result<Option<i64>, Failure> {
     let snapshot = core
         .sessions
-        .snapshot(id, 1, None, &core.generation)
+        .snapshot_staged_async(id, 1, None, &core.generation)
+        .await
         .map_err(|_| target::error(10, "Captured change position unavailable"))?;
     Ok(snapshot.watermark)
 }
@@ -420,7 +421,7 @@ async fn read(core: &Core, id: &session::Id) -> Result<Vec<Input>, Failure> {
         ycoding_core::exec::yield_now().await;
         let sessions = core.sessions.clone();
         let session_id = id.clone();
-        let page = ycoding_core::exec::spawn_blocking(move || {
+        let page = ycoding_core::exec::spawn_read_blocking(move || {
             tracing::debug!(session = %convert::readable(session_id.as_lossless()), "captured input page read");
             sessions
                 .captured_inputs(&session_id, after, 200)

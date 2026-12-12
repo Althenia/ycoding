@@ -13,6 +13,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
+use ycoding_client::usage::{Coverage, coverage};
 use ycoding_client::{Client, Location, Scope};
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -937,7 +938,7 @@ impl Usage {
         if quota["status"] == "error" {
             self.quota_error = Some(wire::field(quota, "message").unwrap_or("").to_owned());
         } else if quota["status"] == "ready" {
-            self.snapshots = visible_snapshots(quota["providers"].as_array().map_or(&[], |v| v));
+            self.snapshots = quota["providers"].as_array().cloned().unwrap_or_default();
             self.forecast = Some(quota["forecast"].clone());
         }
     }
@@ -2310,7 +2311,8 @@ impl Usage {
             blocks.push(Block::text(&[span("Quota forecasts unavailable", SUBDUED)]));
         }
         let as_of = forecast.and_then(|forecast| forecast["asOf"].as_f64());
-        for snapshot in &self.snapshots {
+        let snapshots = visible_snapshots(&self.snapshots);
+        for &snapshot in &snapshots {
             self.quota_section(snapshot, quotas, as_of.unwrap_or(now), blocks);
         }
         if let Some(message) = &self.quota_error {
@@ -2327,7 +2329,7 @@ impl Usage {
                 blocks,
             );
         }
-        if self.quota_error.is_none() && self.snapshots.is_empty() {
+        if self.quota_error.is_none() && snapshots.is_empty() {
             let text = if self.quota_preparing {
                 "Preparing provider quotas..."
             } else if self.refreshing {
@@ -2410,13 +2412,7 @@ impl Usage {
                 span(&format!("{}{deadline}", window_value(window)), PLAIN),
             ]));
             let matching = quotas.and_then(|quotas| {
-                quotas.iter().find(|quota| {
-                    quota["providerID"] == snapshot["providerID"]
-                        && quota["profile"] == snapshot["profile"]
-                        && quota["windowID"] == window["id"]
-                        && quota["unit"] == window["unit"]
-                        && quota["updatedAt"] == snapshot["updatedAt"]
-                })
+                ycoding_client::quota::dashboard_forecast(&self.snapshots, quotas, snapshot, window)
             });
             match matching {
                 Some(quota) if self.details => {
@@ -2768,6 +2764,9 @@ impl Usage {
                 if !tokens.is_empty() {
                     second.push(span(" · ", SUBDUED));
                     second.push(span(&format!("{tokens} tokens"), INFO));
+                } else if let Some(note) = coverage(row).and_then(Coverage::note) {
+                    second.push(span(" · ", SUBDUED));
+                    second.push(span(&note, SUBDUED));
                 }
                 let cost = table_cost(row);
                 if !cost.is_empty() {
@@ -2787,6 +2786,7 @@ impl Usage {
                 ]
             } else {
                 let tokens = &row["tokens"];
+                let token = |value: &Value| token_subtotal(row, value, compact_number);
                 let mut cells = vec![
                     styled(
                         &pad_end(
@@ -2803,23 +2803,15 @@ impl Usage {
                         chosen,
                     ),
                     styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&compact_number(number(&tokens["input"])), 8),
-                        SUCCESS,
-                        chosen,
-                    ),
+                    styled(&pad_start(&token(&tokens["input"]), 8), SUCCESS, chosen),
                     styled(" ", PLAIN, chosen),
                     styled(
-                        &pad_start(&compact_number(number(&tokens["output"])), 8),
+                        &pad_start(&token(&tokens["output"]), 8),
                         WARNING_SUBDUED,
                         chosen,
                     ),
                     styled(" ", PLAIN, chosen),
-                    styled(
-                        &pad_start(&compact_number(number(&tokens["reasoning"])), 8),
-                        LABEL,
-                        chosen,
-                    ),
+                    styled(&pad_start(&token(&tokens["reasoning"]), 8), LABEL, chosen),
                     styled(" ", PLAIN, chosen),
                     styled(
                         &pad_start(&cache_read(row, compact_number), 11),
@@ -2828,7 +2820,7 @@ impl Usage {
                     ),
                     styled(" ", PLAIN, chosen),
                     styled(
-                        &pad_start(&compact_number(number(&tokens["cache"]["write"])), 11),
+                        &pad_start(&token(&tokens["cache"]["write"]), 11),
                         INFO_SUBDUED,
                         chosen,
                     ),
@@ -2904,6 +2896,7 @@ impl Usage {
         if !tokens.is_empty() {
             parts.push(format!("{tokens} tokens"));
         }
+        parts.extend(coverage(total).and_then(Coverage::note));
         let cost = cost_label(total);
         if !cost.is_empty() {
             parts.push(cost);
@@ -3160,7 +3153,15 @@ impl Usage {
                 ),
             ],
             [
-                ("Total tokens", token_total(total, compact_number), INFO),
+                (
+                    "Total tokens",
+                    if coverage(total) == Some(Coverage::Unreported) {
+                        "No measurements".into()
+                    } else {
+                        token_total(total, compact_number)
+                    },
+                    INFO,
+                ),
                 ("Total cost", table_cost(total), WARNING),
                 ("Longest streak", day_count(longest), INFO),
                 ("Busiest day", busiest, INFO),
@@ -3736,8 +3737,6 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
             .as_f64()
             .map(|value| format!("{}ms", format_number(value)))
     };
-    let read = cache_read(row, format_number);
-    let write = format_number(number(&tokens["cache"]["write"]));
     let mut lines = vec![
         (report_label(row, group), INFO),
         (
@@ -3757,30 +3756,38 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
             ),
             PLAIN,
         ),
-        (
-            format!(
-                "Input {} · Output (excluding reported reasoning) {}",
-                format_number(number(&tokens["input"])),
-                format_number(number(&tokens["output"]))
-            ),
-            PLAIN,
-        ),
-        (
-            format!(
-                "Reported reasoning {}",
-                format_number(number(&tokens["reasoning"]))
-            ),
-            PLAIN,
-        ),
-        (
-            if read.is_empty() {
-                format!("Cache write {write}")
-            } else {
-                format!("Cache read {read} · write {write}")
-            },
-            PLAIN,
-        ),
     ];
+    let usage = coverage(row);
+    if let Some(note) = usage.and_then(Coverage::note) {
+        lines.push((note, SUBDUED));
+    }
+    if usage != Some(Coverage::Unreported) {
+        let token = |value: &Value| token_subtotal(row, value, format_number);
+        let read = cache_read(row, format_number);
+        let write = token(&tokens["cache"]["write"]);
+        lines.extend([
+            (
+                format!(
+                    "Input {} · Output (excluding reported reasoning) {}",
+                    token(&tokens["input"]),
+                    token(&tokens["output"])
+                ),
+                PLAIN,
+            ),
+            (
+                format!("Reported reasoning {}", token(&tokens["reasoning"])),
+                PLAIN,
+            ),
+            (
+                if read.is_empty() {
+                    format!("Cache write {write}")
+                } else {
+                    format!("Cache read {read} · write {write}")
+                },
+                PLAIN,
+            ),
+        ]);
+    }
     let cost = if group == "task" {
         "Cost (inclusive)"
     } else {
@@ -4307,8 +4314,8 @@ impl OverviewItem {
     }
 }
 
-fn visible_snapshots(snapshots: &[Value]) -> Vec<Value> {
-    let mut kept: Vec<Value> = Vec::new();
+fn visible_snapshots(snapshots: &[Value]) -> Vec<&Value> {
+    let mut kept: Vec<&Value> = Vec::new();
     for snapshot in snapshots.iter().filter(|snapshot| {
         snapshot["status"] != "unsupported"
             || snapshot["source"] == "response_stream"
@@ -4322,10 +4329,10 @@ fn visible_snapshots(snapshots: &[Value]) -> Vec<Value> {
         });
         match same {
             Some(index) if number(&snapshot["updatedAt"]) >= number(&kept[index]["updatedAt"]) => {
-                kept[index] = snapshot.clone()
+                kept[index] = snapshot
             }
             Some(_) => {}
-            None => kept.push(snapshot.clone()),
+            None => kept.push(snapshot),
         }
     }
     let text = |value: &Value, key: &str| wire::field(value, key).unwrap_or("").to_owned();
@@ -4459,27 +4466,47 @@ fn known_tokens(value: &Value) -> f64 {
 
 fn token_total(value: &Value, format: fn(f64) -> String) -> String {
     let total = known_tokens(value);
-    if value["cacheReadReported"] == true {
-        format(total)
-    } else if total > 0.0 {
-        format!("≥{}", format(total))
-    } else {
-        String::new()
+    match coverage(value) {
+        Some(Coverage::Unreported) => String::new(),
+        Some(Coverage::Partial { .. }) => format!("≥{}", format(total)),
+        Some(Coverage::Complete) if total == 0.0 => format(total),
+        _ if value["cacheReadReported"] == true => format(total),
+        _ if total > 0.0 => format!("≥{}", format(total)),
+        _ => String::new(),
+    }
+}
+
+fn token_subtotal(report: &Value, value: &Value, format: fn(f64) -> String) -> String {
+    match coverage(report) {
+        Some(Coverage::Unreported) => String::new(),
+        Some(Coverage::Partial { .. }) => format!("≥{}", format(number(value))),
+        _ => format(number(value)),
     }
 }
 
 fn cache_read(value: &Value, format: fn(f64) -> String) -> String {
-    let read = number(&value["tokens"]["cache"]["read"]);
+    if coverage(value) == Some(Coverage::Unreported) {
+        return String::new();
+    }
+    let read = &value["tokens"]["cache"]["read"];
     if value["cacheReadReported"] == true {
-        format(read)
-    } else if read > 0.0 {
-        format!("≥{}", format(read))
+        token_subtotal(value, read, format)
+    } else if number(read) > 0.0 {
+        format!("≥{}", format(number(read)))
     } else {
         String::new()
     }
 }
 
 fn table_cost(value: &Value) -> String {
+    if value["usageReportedRequests"].is_number()
+        && value["costCoverage"]["unpricedRequests"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    {
+        return "Incomplete".into();
+    }
     match value["cost"].as_f64() {
         None => String::new(),
         Some(cost) if cost >= 100_000.0 => format!("${}", compact_number(cost)),
@@ -4494,6 +4521,11 @@ fn cost_label(value: &Value) -> String {
         return cost
             .map(|cost| format!("${}", to_fixed(cost, 2)))
             .unwrap_or_default();
+    }
+    if value["usageReportedRequests"].is_number()
+        && coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0
+    {
+        return format!("{} · incomplete", money(cost.unwrap_or_default()));
     }
     cost.map(money).unwrap_or_default()
 }
@@ -5131,6 +5163,49 @@ mod tests {
     }
 
     #[test]
+    fn usage_report_distinguishes_unknown_partial_and_explicit_zero() {
+        let row = |reported, cost| {
+            serde_json::json!({
+                "logical": 2, "usageReportedRequests": reported, "cost": cost,
+                "costCoverage": { "unpricedRequests": if reported == 2 { 0 } else { 2 } },
+            })
+        };
+        assert_eq!(super::token_total(&row(0, None), super::format_number), "");
+        assert_eq!(super::cost_label(&row(0, None)), "$0.00 · incomplete");
+        assert_eq!(
+            super::token_total(&row(1, None), super::format_number),
+            "≥0"
+        );
+        assert_eq!(
+            super::token_total(&row(2, Some(0.0)), super::format_number),
+            "0"
+        );
+    }
+
+    #[test]
+    fn usage_report_renders_token_coverage_without_filling_missing_usage() {
+        let (mut usage, _) = Usage::open();
+        usage.view = 2;
+        usage.report.report = Some(json!({"rows":[
+            {"label":"No sample","logical":1,"usageReportedRequests":0,"tokens":{"input":0}},
+            {"label":"One sample","logical":2,"usageReportedRequests":1,"tokens":{"input":12}},
+            {"label":"Measured zero","logical":1,"usageReportedRequests":1,"tokens":{"input":0}},
+            {"label":"Older record","logical":1,"tokens":{"input":18},"cacheReadReported":true}
+        ],"total":{"logical":5,"tokens":{"input":30},"usageReportedRequests":2}}));
+        let frame = usage.frame((105, 34), 1_800_000_000_000.0, &Keymap::default());
+        let text = encode(&frame, (0, 0, 105, 34));
+        for expected in [
+            "≥12 tokens",
+            "0 tokens",
+            "18 tokens",
+            "2/5 requests reported",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(text.contains("Token usage unreported"), "{text}");
+    }
+
+    #[test]
     fn usage_details_exclude_only_reported_reasoning_from_output() {
         let lines = details_lines(
             &json!({"tokens":{"input":1,"output":18,"reasoning":2,"cache":{"read":0,"write":0}}}),
@@ -5177,6 +5252,26 @@ mod tests {
                 ycoding_protocol::v5::ScopeKind::Machine as i32
             );
         }
+    }
+
+    #[test]
+    fn usage_renders_a_paired_forecast_without_requiring_the_summary_timestamp() {
+        let (mut usage, _) = Usage::open();
+        usage.view = 1;
+        let now = 600_001.0;
+        let quota = json!({
+            "status": "ready", "providers": [{
+                "providerID": "fixture", "profile": "Team", "label": "Fixture",
+                "status": "available", "updatedAt": now,
+                "windows": [{"id":"week", "unit":"percent", "label":"Weekly", "used":40}]
+            }], "forecast": {"asOf": now, "quotas": [{
+                "providerID":"fixture", "profile":"Team", "windowID":"week", "unit":"percent",
+                "updatedAt":600_000, "state":"estimated", "evidence":"medium", "ratePerHour":10
+            }]}
+        });
+        usage.settle_dashboard(false, Ok(json!({"status":"ready", "quota":quota})));
+        let frame = || usage.frame((110, 40), now, &Keymap::default());
+        assert!(encode(&frame(), (0, 0, 110, 40)).contains("Quota burn 10 percentage points/hour"));
     }
 
     #[test]

@@ -2338,13 +2338,15 @@ impl Service {
         change: Change,
         event_id: Option<LosslessString>,
     ) -> Result<(), Error> {
-        let settles = matches!(
-            change,
-            Change::Cancelled
-                | Change::Completed { .. }
-                | Change::Failed { .. }
-                | Change::Lost { .. }
-        );
+        let outcome = match &change {
+            Change::Cancelled => Some(ycoding_store::analytics::operations::Outcome::Cancelled),
+            Change::Completed { .. } => Some(ycoding_store::analytics::operations::Outcome::Ok),
+            Change::Failed { .. } | Change::Lost { .. } => {
+                Some(ycoding_store::analytics::operations::Outcome::Failed)
+            }
+            _ => None,
+        };
+        let settles = outcome.is_some();
         self.sessions
             .publish(NewEvent {
                 id: match event_id {
@@ -2360,6 +2362,13 @@ impl Service {
                     .finish(),
             })
             .await?;
+        if let Some(outcome) = outcome {
+            ycoding_store::analytics::operations::record(
+                ycoding_store::analytics::operations::Metric::AgentTask,
+                1,
+                outcome,
+            );
+        }
         if settles {
             self.held
                 .lock()

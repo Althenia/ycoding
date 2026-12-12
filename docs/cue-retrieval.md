@@ -32,7 +32,8 @@ flowchart TD
     S6 --> R
     M7 --> R
     M8 --> R
-    M7 --> Row["session-recall selection row"]
+    M5 --> Row["session-recall selection row"]
+    M7 --> Row
     M8 --> Row
     Row --> Later["Later Steps, reopen, restart"]
     S5 --> Later
@@ -112,6 +113,21 @@ TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` f
 
 Web reads the selected history when opening or refreshing a Session. It applies a completed history read without changing the transcript watermark. Leaving the Session stops further requests for that read. A history read above the client limit of 20,000 selected rows reports the limit and leaves the transcript and any already loaded rows intact.
 
+### Operational measurements
+
+The existing operational analytics sink receives bounded samples, separate from Session receipts. It receives only fixed categories, counts, durations and estimated token sizes: no question text, reference text, IDs, paths, digests or other keys. Samples can be dropped or rate-limited. Counts describe captured opportunities, not an exhaustive inventory or an estimate of relevance.
+
+| Metric | Observation |
+| --- | --- |
+| `recall_opportunity` | One sample for a committed fresh prompt selection: `ineligible` (tool, query, scope or authority gate), `out_of_budget`, `no_match` (no ranked hit), `below_threshold` (ranked hits but none passed automatic calibration), `rejected` (calibrated hits did not survive selection checks), `injected` or `failed`. A successful empty selection is not a failure and does not become a replay opportunity. |
+| `recall_opportunity` | At the attempt boundary, `replay_delivered` or `replay_dropped` describes a request with at least one nonempty historical slot to resolve. It records delivery if any slot survives the source, authority and budget checks. A latest-prompt replay can be dropped and trigger a separate fresh selection. Neither kind of replay is a fresh opportunity. |
+| `recall_micros` | Time for a fresh repository lookup and candidate gathering, including blocking-pool wait, but excluding replay, request fitting and the final authority recheck. Successful lookup with zero candidates counts as success. |
+| `recall_context_tokens` | Per-request estimated tokens of the whole automatic context messages retained after fitting: `automatic_skill`, `replay`, `delegated` and `fresh_memory`. Absent categories emit no token sample. These estimates include message and provenance overhead, not provider token counts, cache usage or billing. |
+
+Ranking samples distinguish the broad memory search, the automatic memory filter and implicit skill ranking. Each records the number returned and elapsed microseconds by semantic state: not needed, unavailable or used. Index synchronization records elapsed time for memory and skill indexes separately. Top BM25 scores are scaled by 1,000; cosine is encoded as `(score + 1) × 1,000`, so 1,000 denotes a measured zero. Missing scores produce no sample. Query embedding and vector scoring durations are recorded separately when attempted. The scoring pass counts eligible documents and those with a cached vector that supplied a score. No scoring pass means no coverage measurement. These are distributions of top scores over sampled searches, not a histogram of every candidate.
+
+An observed abstention, restoration or injection does not establish whether the chosen reference was relevant or improved the next Step. Use labeled fixtures for those ranking measurements.
+
 ## Pipeline
 
 The engine serves the `memory` tool's search action, automatic memory recall, implicit skill selection and harness experience lookup. Its document kinds are `concept`, `skill` and `experience`. Memory concepts, including Experience-type concepts, are indexed as `concept` (`apps/core/src/resources/memory/retrieval.rs`, `project`).
@@ -162,6 +178,10 @@ The prebuilt ONNX Runtime static library calls `__isPlatformVersionAtLeast`, whi
 ## Benchmark
 
 `cargo bench -p ycoding-core --bench cue_recall -- --variant <name> --scratch <dir> [--models <dir>]` runs one variant. The `bm25`, `bge` and `hybrid` variants run against `apps/core/benches/cue-recall-labelled.json`, which holds 144 labelled queries: 72 development, 72 holdout and 20 negatives. The other variants are `precision` (the Markdown precision suite), `scale` (1000 documents) and `prefix` (prompt-prefix stability). `bge` and `hybrid` need `--models` pointing at a provisioned model directory.
+
+Benchmark output marks its evidence as `synthetic_fixture`. Ranking summaries report Recall@5, Precision@1/3/5, MRR, nDCG@5, coverage, false positives on negative queries, and abstentions on positives. For the top-candidate activation proxy, coverage is the fraction of all queries returning any result, and precision is the fraction of nonempty results whose first hit is relevant. Accuracy also credits correct abstention on negative queries. Reports separate skill and concept queries, categories, and holdout from development; a rate without qualifying queries is `null`, not zero. The top-three candidate token proxy estimates text size from fixture bytes, including the portion labeled irrelevant. It does not run request assembly, apply budgets or measure injection. The `prefix` benchmark separately compares local wire encodings without contacting a provider; neither benchmark measures task completion, live relevance or billing.
+
+The `exchange` variant compares message and exchange units over the same synthetic messages and labeled evidence, with identical ranking and context limits. It does not index Session history or write to OKF.
 
 The tables below are recorded measurements. Readers of this page have not re-run them. `auto` applies the default floors and `ranked` applies none.
 

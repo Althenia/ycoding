@@ -2930,6 +2930,7 @@ async fn damaged_prepared_histogram_serves_session_inventory_and_recovers_dashbo
                     attempts: 1,
                     invalidation: "first-request".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     timing: Some(Document::new(
                         parse_json(r#"{"generatedTokens":7,"generationDurationNs":1000000000}"#)

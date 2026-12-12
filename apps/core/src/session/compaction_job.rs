@@ -1,4 +1,4 @@
-use super::{key, message_updater, projector, store::Service};
+use super::{context_manifest, key, message_updater, projector, store::Service};
 use std::ops::Bound;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
@@ -8,7 +8,8 @@ use ycoding_store::{
     Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Write,
     session::{
         ContextState, ContextStateTable, Document, Event, Exclusion, ExclusionTable, Job, JobTable,
-        ManifestTable, Message, MessageTable, NewEvent, Revision, RevisionTable,
+        Manifest, ManifestTable, Message, MessageTable, NewEvent, Revision, RevisionTable,
+        SessionTable,
     },
     tuple_key,
 };
@@ -72,7 +73,7 @@ pub enum Target {
 pub struct EndInput {
     pub id: session_compaction::Id,
     pub owner: String,
-    pub manifest_digest: String,
+    pub manifest: context_manifest::Manifest,
     pub revision: i64,
     pub boundary: session_compaction::Boundary,
     pub metrics: session_compaction::Metrics,
@@ -334,6 +335,12 @@ fn admit(
             )
         });
     }
+    if revert_staged(tx, session)? {
+        return Ok(conflict(
+            input.id.as_ref().map(text),
+            "Compaction cannot activate while a revert is staged",
+        ));
+    }
     let active = active(tx, session)?;
     if matches!(
         input.trigger,
@@ -446,13 +453,52 @@ fn validate(tx: &mut Write<'_>, input: &AdmitInput) -> Result<Settled<()>, Error
     let boundary = tx
         .get::<MessageTable>(&key(&text(&input.requested_through_message)))?
         .filter(|row| row.session_id == *input.session.as_lossless());
-    if boundary.is_none_or(|row| row.seq != input.requested_through_seq) {
+    if boundary.is_none_or(|row| row.seq != input.requested_through_seq)
+        && checkpoint_anchor(
+            tx,
+            &input.session,
+            input.trigger == session_compaction::Trigger::Mandatory,
+            &input.requested_through_message,
+            input.requested_through_seq,
+        )?
+        .is_none()
+    {
         return Ok(conflict(
             input.id.as_ref().map(text),
             "Compaction admission boundary does not match canonical Session history",
         ));
     }
     Ok(Ok(()))
+}
+
+fn revert_staged(tx: &mut Write<'_>, session: &LosslessString) -> Result<bool, Error> {
+    Ok(tx
+        .get::<SessionTable>(&key(session))?
+        .is_some_and(|row| row.revert.is_some()))
+}
+
+fn checkpoint_anchor(
+    tx: &mut Write<'_>,
+    session: &session::Id,
+    mandatory: bool,
+    message: &session_message::Id,
+    sequence: i64,
+) -> Result<Option<context_manifest::RollingSummary>, Error> {
+    if !mandatory {
+        return Ok(None);
+    }
+    let Some(checkpoint) = super::history_pruning::checkpoint_in(tx, session)? else {
+        return Ok(None);
+    };
+    super::model_history::checkpoint_anchor(&checkpoint, |digest| {
+        tx.get::<ManifestTable>(&key(digest))
+    })
+    .map(|anchor| {
+        anchor.filter(|anchor| {
+            anchor.covered_through.message_id == *message
+                && anchor.covered_through.seq.get() == sequence
+        })
+    })
 }
 
 fn claim(
@@ -483,6 +529,14 @@ fn claim(
         return Ok(conflict(
             Some(row.id),
             "Legacy compaction work is not claimable by this authority",
+        ));
+    }
+    if matches!(row.status.as_str(), Some("pending" | "running"))
+        && revert_staged(tx, &row.session_id)?
+    {
+        return Ok(conflict(
+            Some(row.id),
+            "Compaction cannot activate while a revert is staged",
         ));
     }
     match row.status.as_str() {
@@ -576,13 +630,15 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
             "Legacy compaction work is not settled by this authority",
         ));
     }
+    let manifest = &input.manifest;
+    let manifest_digest = context_manifest::manifest_digest(manifest);
     if row.status.as_str() == Some("ended") {
         return Ok(
             if row
                 .manifest_digest
                 .as_ref()
                 .and_then(|value| value.as_str())
-                == Some(input.manifest_digest.as_str())
+                == Some(manifest_digest.as_str())
             {
                 Ok(row)
             } else {
@@ -617,8 +673,7 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
         ));
     }
     let metrics = &input.metrics;
-    if !digest(&input.manifest_digest)
-        || input.now < 0
+    if input.now < 0
         || [
             metrics.excluded_messages.get(),
             metrics.excluded_parts.get(),
@@ -633,18 +688,6 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
             "Compaction settlement values are invalid",
         ));
     }
-    if tx
-        .get::<ManifestTable>(&key(&input.manifest_digest.as_str().into()))?
-        .is_none()
-    {
-        return Ok(conflict(identity, "Compaction manifest is not durable"));
-    }
-    let Some(blob) = tx.get::<ManifestTable>(&key(&input.manifest_digest.as_str().into()))? else {
-        return Ok(conflict(identity, "Compaction manifest is not durable"));
-    };
-    let Ok(manifest) = super::context_manifest::parse_manifest(blob.content.value()) else {
-        return Ok(conflict(identity, "Compaction manifest content is invalid"));
-    };
     if manifest.base_context_revision.get() != row.base_context_revision
         || text(&manifest.covered_through.message_id) != row.requested_through_message_id
         || manifest.covered_through.seq.get() != row.requested_through_seq
@@ -663,10 +706,40 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
             "Compaction activation does not match the active context revision",
         ));
     }
+    if revert_staged(tx, &row.session_id)? {
+        return Ok(conflict(
+            identity,
+            "Compaction cannot activate while a revert is staged",
+        ));
+    }
     let boundary = tx
         .get::<MessageTable>(&key(&text(&manifest.covered_through.message_id)))?
         .filter(|message| message.session_id == row.session_id);
-    if boundary.is_none_or(|message| message.seq != manifest.covered_through.seq.get()) {
+    let inherited = if boundary.is_none() {
+        let session = session::Id::new(row.session_id.clone()).map_err(projector::record_error)?;
+        checkpoint_anchor(
+            tx,
+            &session,
+            row.trigger.as_str() == Some("mandatory"),
+            &manifest.covered_through.message_id,
+            manifest.covered_through.seq.get(),
+        )?
+    } else {
+        None
+    };
+    if boundary.is_none_or(|message| message.seq != manifest.covered_through.seq.get())
+        && !inherited
+            .as_ref()
+            .zip(manifest.summary.as_ref())
+            .is_some_and(|(old, new)| {
+                old.covered_through == new.covered_through
+                    && old.digest == new.digest
+                    && !new.text.is_empty()
+                    && manifest.exclusions.is_empty()
+                    && manifest.remote.is_none()
+                    && manifest.retained_tokens < manifest.input_tokens
+            })
+    {
         return Ok(conflict(
             identity,
             "Compaction activation boundary does not match canonical Session history",
@@ -690,12 +763,35 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
             message.seq != summary_seq
                 || crate::instructions::hash(&message.data).encode()
                     != JsonValue::String(summary.digest.clone())
-        }) {
+        }) && inherited.is_none()
+        {
             return Ok(conflict(
                 identity,
                 "Compaction summary does not match canonical history",
             ));
         }
+    }
+    let digest_key = LosslessString::from(manifest_digest.as_str());
+    let content = Document::new(manifest.encode())?;
+    if let Some(existing) = tx.get::<ManifestTable>(&key(&digest_key))? {
+        if context_manifest::payload_digest(existing.content.value()) != manifest_digest {
+            return Ok(conflict(
+                identity,
+                "Compaction manifest content does not match its digest",
+            ));
+        }
+    } else {
+        ManifestTable::insert(
+            tx,
+            &Manifest {
+                digest: digest_key.clone(),
+                schema_version: 1,
+                content,
+                input_tokens: manifest.input_tokens,
+                retained_tokens: manifest.retained_tokens,
+                time_created: input.now,
+            },
+        )?;
     }
     let ended_event = publish(
         tx,
@@ -713,8 +809,8 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
     activate(
         tx,
         &row,
-        &manifest,
-        &input.manifest_digest,
+        manifest,
+        &manifest_digest,
         &ended_event,
         input.now,
     )?;
@@ -729,7 +825,7 @@ fn end(tx: &mut Write<'_>, input: &EndInput) -> Result<Settled<Job>, Error> {
         status: "ended".into(),
         lease_owner: None,
         lease_expires_at: None,
-        manifest_digest: Some(input.manifest_digest.as_str().into()),
+        manifest_digest: Some(digest_key),
         time_ended: Some(input.now),
         ..row
     };

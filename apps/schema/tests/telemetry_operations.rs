@@ -38,3 +38,22 @@ fn current_operations_reject_retired_requests() {
         assert!(Operation::decode(&JsonValue::String(label.into())).is_err());
     }
 }
+
+#[test]
+fn terminal_render_round_trips_as_a_content_free_client_sample() {
+    use ycoding_schema::telemetry::Sample;
+    let decode = |json: &str| {
+        let value = ycoding_schema::parse_json(json).unwrap();
+        Sample::<Operation>::decode(&value).map(|sample| sample.encode())
+    };
+    let sample = r#"{"kind":"client","at":"2026-12-11T12:00:00.000Z","surface":"tui","metric":"terminal.render","durationMs":0}"#;
+    assert_eq!(
+        decode(sample).unwrap(),
+        ycoding_schema::parse_json(sample).unwrap()
+    );
+    assert!(
+        decode(&sample.replace("\"durationMs\":0", "\"durationMs\":0,\"text\":\"screen\""))
+            .is_err()
+    );
+    assert!(PLATFORM_PROTO.contains("TELEMETRY_CLIENTSAMPLE_METRIC_TERMINAL_RENDER = 4"));
+}

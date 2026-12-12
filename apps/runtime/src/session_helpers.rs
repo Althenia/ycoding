@@ -7,6 +7,7 @@ use ycoding_core::session::{
     prediction,
     prompt_generator::{self, Mode},
 };
+use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_protocol::v5;
 
 pub async fn prediction(
@@ -38,9 +39,20 @@ pub async fn prediction(
         .transpose()?;
     let suggestion = match &services.prediction {
         Some(service) => {
-            service
+            let started = std::time::Instant::now();
+            let suggestion = service
                 .request(&id, prediction::Input { memory, hint })
-                .await
+                .await;
+            operations::record(
+                Metric::PredictionMicros,
+                started.elapsed().as_micros() as u64,
+                if suggestion.is_some() {
+                    Outcome::Ok
+                } else {
+                    Outcome::Failed
+                },
+            );
+            suggestion
         }
         None => None,
     };

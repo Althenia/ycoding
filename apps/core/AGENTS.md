@@ -14,8 +14,8 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 
 | Path | Responsibility |
 | --- | --- |
-| `src/exec.rs` | Thread-per-core `CorePool` (`compio::runtime::Runtime` per core, `io-uring` + `polling` fusion on Linux, bounded `AsyncifyPool` for compio file operations, per-core heartbeats and `stalled_cores`, the dedicated queueing `ycoding-blocking` pool behind `spawn_blocking`, bounded cross-core dispatch, `DriverType` diagnostics), explicit pool dispatch (`spawn_on_pool`, `try_spawn_on_pool`), FNV-1a Session-ID core pinning (`spawn_pinned`, `spawn_on_core_local`), `spawn_blocking`, owned-buffer `exec::fs`, and `Weak`-pruned thread-local per-core `cyper` `HttpClient`. |
-| `src/session` | Admission, run coordinator, runner, lock-free `SessionIndex` (`index.rs`), autonomy, orchestration, history, compaction ([guide](./src/session/AGENTS.md)). |
+| `src/exec.rs` | Bounded `CorePool` (2–6 cores) + dedicated `ReadPool` (1–2 cores) over `compio` (`io-uring` + `polling` fusion on Linux, bounded `AsyncifyPool`, idle-aware heartbeats and `stalled_cores`), separate `ycoding-blocking` (`spawn_blocking`) and `ycoding-read-blocking` (`spawn_read_blocking`) pools, bounded cross-core dispatch, `DriverType` diagnostics, explicit pool dispatch (`spawn_on_pool`, `try_spawn_on_pool`), FNV-1a Session-ID core pinning (`spawn_pinned`, `spawn_on_core_local`), owned-buffer `exec::fs`, and `Weak`-pruned thread-local per-core `cyper` `HttpClient`. |
+| `src/session` | Admission, run coordinator, runner, lock-free `SessionIndex` (`index.rs`), async CQRS `ReadPipeline` (`read_pipeline.rs`), autonomy, orchestration, history, compaction ([guide](./src/session/AGENTS.md)). |
 | `src/tools` | Registry, built-in tools, Code Mode, policy services ([guide](./src/tools/AGENTS.md)). |
 | `src/lsp` | Language server catalog, process service and protocol client behind the `lsp` tool ([guide](./src/lsp/AGENTS.md)). |
 | `src/process` | Guardrail classification and review ([guide](./src/process/AGENTS.md)). |

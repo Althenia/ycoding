@@ -287,6 +287,15 @@ struct FencedTool {
 }
 
 impl Tool for FencedTool {
+    fn external_support(&self) -> ycoding_core::tools::registry::ExternalSupport {
+        self.tool.external_support()
+    }
+    fn code_path(&self) -> Option<&ycoding_core::ycoding_schema::LosslessString> {
+        self.tool.code_path()
+    }
+    fn mcp(&self) -> Option<&ycoding_core::tools::builtin::mcp::Call> {
+        self.tool.mcp()
+    }
     fn definition(&self, name: &str) -> ToolDefinition {
         self.tool.definition(name)
     }

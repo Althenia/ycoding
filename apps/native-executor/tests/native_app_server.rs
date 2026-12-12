@@ -53,12 +53,11 @@ struct RuntimeFixture {
 
 impl RuntimeFixture {
     async fn start(label: &str) -> Self {
-        Self::start_with(
-            label,
-            services(LocalAuth::with_password(PASSWORD), true),
-            &world().global_config,
-        )
-        .await
+        let mut services = services(LocalAuth::with_password(PASSWORD), true);
+        let core = services.core.as_mut().unwrap();
+        let configuration = core.global_configuration.clone().unwrap();
+        core.configuration = Some(Arc::new(move |_| Ok(configuration.clone())));
+        Self::start_with(label, services, &world().global_config).await
     }
 
     async fn start_with(label: &str, config: Services, home: &std::path::Path) -> Self {
@@ -1065,6 +1064,16 @@ async fn reconnect_attaches_a_thread_and_rehydrates_all_structured_conversation_
         .await
         .unwrap();
     let runtime = RuntimeFixture::start("history").await;
+    let observer = Native::new(runtime.registration.0.clone(), WORKSPACE.into());
+    let autonomy = observer
+        .call(
+            "session.autonomy.get",
+            ycoding_client::Scope::Session(HISTORY.into()),
+            json!({"params":{"sessionID":HISTORY}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(autonomy["effective"]["guardrailsEnabled"], true);
     let mut first = runtime.open(WORKSPACE).await;
     let observed = first
         .call(

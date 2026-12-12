@@ -223,6 +223,17 @@ impl Carrier {
         })
     }
 
+    pub fn try_recv(&mut self) -> Option<Incoming> {
+        match self.incoming.try_recv() {
+            Ok(incoming) => Some(incoming),
+            Err(async_channel::TryRecvError::Empty) => None,
+            Err(async_channel::TryRecvError::Closed) => Some(Incoming::Closed {
+                code: None,
+                reason: String::new(),
+            }),
+        }
+    }
+
     pub fn subscribe_track(&self, track: impl Into<String>) -> Result<TrackReceiver, Error> {
         if self.mapping != Mapping::Tracks {
             return Err(Error::Protocol);

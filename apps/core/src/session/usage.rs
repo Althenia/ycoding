@@ -161,6 +161,14 @@ pub fn estimated_cost_with_context(
     })
 }
 
+pub(crate) fn reported(usage: Option<&llm::Usage>) -> bool {
+    usage.is_some_and(|usage| {
+        [usage.non_cached_input_tokens, usage.output_tokens]
+            .into_iter()
+            .all(|value| value.is_some_and(|value| value.is_finite() && value >= 0.0))
+    })
+}
+
 pub fn estimated_cost_from_llm(
     costs: &[model::Cost],
     report: &llm::Usage,
@@ -168,28 +176,15 @@ pub fn estimated_cost_from_llm(
     route_id: &str,
     context_used: Option<f64>,
 ) -> Option<f64> {
-    if costs.is_empty() {
+    if costs.is_empty() || !reported(Some(report)) {
         return None;
     }
-    let finite_non_negative =
-        |value: Option<f64>| value.is_some_and(|value| value.is_finite() && value >= 0.0);
     let tier_context = if super::cache_diagnostics::subscription_context(route_id) {
         context_used.filter(|value| value.is_finite() && *value >= 0.0)
     } else {
         let usage = token_usage::Info::decode(tokens).expect("normalized tokens encode usage");
         Some(usage.input.get() + usage.cache.read.get() + usage.cache.write.get())
     };
-    let selected = select_cost_tier(costs, tier_context)?;
-    let zero_priced = selected.input.get() == 0.0
-        && selected.output.get() == 0.0
-        && selected.cache.read.get() == 0.0
-        && selected.cache.write.get() == 0.0;
-    if !zero_priced
-        && ((selected.input.get() > 0.0 && !finite_non_negative(report.non_cached_input_tokens))
-            || (selected.output.get() > 0.0 && !finite_non_negative(report.output_tokens)))
-    {
-        return None;
-    }
     estimated_cost_with_context(
         costs,
         tokens,
@@ -303,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_billable_tokens_return_none_on_priced_models_and_zero_on_free_models() {
+    fn missing_billable_tokens_return_none_even_on_free_models() {
         let costs = tiered_costs();
         let missing_input = llm::Usage {
             non_cached_input_tokens: None,
@@ -346,6 +341,21 @@ mod tests {
                 &free,
                 &missing_input,
                 &tokens(Some(&missing_input)),
+                "antigravity-interactions",
+                None
+            ),
+            None
+        );
+        let zero = llm::Usage {
+            non_cached_input_tokens: Some(0.0),
+            output_tokens: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            estimated_cost_from_llm(
+                &free,
+                &zero,
+                &tokens(Some(&zero)),
                 "antigravity-interactions",
                 None
             ),

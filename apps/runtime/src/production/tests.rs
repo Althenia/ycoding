@@ -2164,6 +2164,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
                     attempts: 1,
                     invalidation: "first-request".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     timing: None,
                     cost: Some(0.75),
@@ -2204,6 +2205,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
                     continuation: "full".into(),
                     invalidation: "first-request".into(),
                     prompt_cache_key: "namespac".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     tokens: Document::new(
                         parse_json(

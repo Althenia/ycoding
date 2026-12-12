@@ -20,6 +20,7 @@ pub(crate) enum Feed {
         session: String,
         event: Domain,
     },
+    IndexGap,
     IndexResubscribed,
     SessionCovered(String),
     SessionGap(String),
@@ -129,6 +130,10 @@ impl EventFeed {
         }
     }
 
+    pub(crate) fn covers_index(&self) -> bool {
+        matches!(self.index, State::Live { .. })
+    }
+
     pub(crate) fn covers_session(&self, id: &str) -> bool {
         matches!(self.live.get(id), Some(State::Live { .. }))
     }
@@ -191,6 +196,7 @@ impl EventFeed {
                     ) => {
                         let client = self.client.clone();
                         self.index = resubscribe(&self.index, || subscribe_index(client));
+                        return Feed::IndexGap;
                     }
                     Err(_) => {
                         self.index = State::Stopped;
@@ -781,7 +787,7 @@ mod tests {
         timeout(GUARD, async {
             loop {
                 match feed.next().await {
-                    Feed::SessionCovered(_) | Feed::SessionGap(_) => {}
+                    Feed::IndexGap | Feed::SessionCovered(_) | Feed::SessionGap(_) => {}
                     other => return other,
                 }
             }
@@ -791,6 +797,11 @@ mod tests {
     }
 
     async fn resubscription(feed: &mut EventFeed, runtime: &mut Runtime, id: &str) -> Feed {
+        assert!(matches!(
+            timeout(GUARD, feed.next()).await.unwrap(),
+            Feed::IndexGap
+        ));
+        assert!(!feed.covers_index());
         let serve = runtime.accept(id).fuse();
         let mut serve = std::pin::pin!(serve);
         select! {
@@ -1005,6 +1016,11 @@ mod tests {
         assert_eq!(wire::decode(event).unwrap()["id"], "evt-a-after");
 
         index_pub.end(PublishDoneCode::TooFarBehind, "slow index");
+        assert!(matches!(
+            timeout(GUARD, feed.next()).await.unwrap(),
+            Feed::IndexGap
+        ));
+        assert!(!feed.covers_index());
         let (index_outcome, index_retry) = futures_util::join!(next(&mut feed), async {
             let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
             assert_eq!(req.track(), "index");
@@ -1014,6 +1030,7 @@ mod tests {
             matches!(index_outcome, Feed::IndexResubscribed),
             "expected IndexResubscribed, got {index_outcome:?}"
         );
+        assert!(feed.covers_index());
 
         assert!(index_retry.send(track_event_frame(
             "track:index",

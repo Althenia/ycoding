@@ -1828,17 +1828,26 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                     detail: None,
                 })
                 .collect();
-            let empty = if app.fresh {
-                "No pending requests"
-            } else {
+            let empty = if !app.fresh {
                 "Waiting for current request state"
+            } else if !app.forms_fresh {
+                "Location Forms are not current"
+            } else {
+                "No pending requests"
             };
+            let mut footer = Vec::new();
+            if app.online
+                && let Some(error) = &app.forms_error
+            {
+                footer.push(format!("Location Forms: {}", terminal::safe(error)));
+            }
+            footer.push("↑↓ select · Enter inspect · Ctrl+R refresh · Esc close".into());
             return Some(crate::dialog::compact_panel(
                 "Pending decisions",
                 &options,
                 selected,
                 empty,
-                &["↑↓ select · Enter inspect · Ctrl+R refresh · Esc close".into()],
+                &footer,
                 size,
             ));
         }

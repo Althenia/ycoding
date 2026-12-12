@@ -7,6 +7,7 @@ use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use see::sync as watch;
 use std::{collections::HashMap, sync::Arc};
+use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
     ycoding_schema::{
@@ -870,6 +871,16 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
     let (event_id, created_ms, mut notice, session_id) = build_index_notice(item)?;
     if let Some(session_id) = session_id {
         populate_session_context(&mut notice, core, &session_id, remote);
+    } else if !remote
+        && notice.kind == v5::IndexNoticeKind::IndexNoticeGlobalForm as i32
+        && let Payload::Ephemeral(event) = &item.payload
+    {
+        let location = event.location.as_ref()?;
+        notice.directory = Some(bounded_directory(location.directory.as_lossless())?);
+        if let Some(workspace) = &location.workspace_id {
+            let id = workspace.as_lossless().as_str()?;
+            notice.workspace_id = Some(bounded_string(id, 128).filter(|bounded| bounded == id)?);
+        }
     }
     Some(encode_index_notice(event_id, created_ms, notice))
 }
@@ -916,9 +927,21 @@ async fn publish_event(
     next_ordinal: &mut u64,
 ) -> Result<(), (PublishDoneCode, &'static str)> {
     let backpressure = (PublishDoneCode::TooFarBehind, "track backpressure");
+    let connection_key = frame
+        .connection_epoch
+        .as_deref()
+        .map_or(0, crate::wire_trace::connection_key);
     frame.delivery_ordinal = Some(*next_ordinal);
     if let Some(bytes) = bounded_frame(&frame) {
         if !publisher.send_wait(bytes).await {
+            if !publisher.is_closed() {
+                operations::record_keyed(
+                    Metric::MoqTrackBackpressure,
+                    1,
+                    Outcome::Busy,
+                    connection_key,
+                );
+            }
             return Err(backpressure);
         }
         *next_ordinal += 1;
@@ -931,6 +954,15 @@ async fn publish_event(
     let record = batch.events.pop().expect("event frame contains one record");
     let total_bytes = record.encoded_len();
     if total_bytes > limits::BULK_MESSAGE_BYTES as usize {
+        operations::record_keyed(
+            Metric::MoqTransport,
+            1,
+            Outcome::Busy,
+            frame
+                .connection_epoch
+                .as_deref()
+                .map_or(0, crate::wire_trace::connection_key),
+        );
         tracing::warn!(
             type_name = record.event.type_name,
             sequence = record.durable.as_ref().map(|position| position.sequence),
@@ -967,10 +999,19 @@ async fn publish_event(
             "event fragment exceeds frame bound",
         ))?;
         if !publisher.send_wait(bytes).await {
+            if !publisher.is_closed() {
+                operations::record_keyed(
+                    Metric::MoqTrackBackpressure,
+                    1,
+                    Outcome::Busy,
+                    connection_key,
+                );
+            }
             return Err(backpressure);
         }
         *next_ordinal += 1;
     }
+    operations::record_keyed(Metric::MoqEventFragmented, 1, Outcome::Ok, connection_key);
     Ok(())
 }
 
@@ -1011,7 +1052,7 @@ fn close_matching_subgroups(
 }
 
 async fn owner_matches(core: &Core, session_id: &session::Id, owner: &session::Info) -> bool {
-    let Ok((current, _)) = crate::remote_derived::target::verify_async(core, session_id).await
+    let Ok(current) = crate::remote_derived::target::verify_recorded_async(core, session_id).await
     else {
         return false;
     };
@@ -1104,6 +1145,12 @@ pub(crate) async fn run_session_live_track(
                             for (_, delta) in subgroups.drain() {
                                 delta.finish();
                             }
+                            operations::record_keyed(
+                                Metric::MoqTransport,
+                                1,
+                                Outcome::Failed,
+                                crate::wire_trace::connection_key(&connection_epoch),
+                            );
                             publisher.end(PublishDoneCode::InternalError, "unrepresentable event");
                             return;
                         }
@@ -1169,6 +1216,12 @@ pub(crate) async fn run_session_live_track(
                                         if publisher.is_closed() {
                                             return;
                                         }
+                                        operations::record_keyed(
+                                            Metric::MoqTrackBackpressure,
+                                            1,
+                                            Outcome::Busy,
+                                            crate::wire_trace::connection_key(&connection_epoch),
+                                        );
                                         continue;
                                     };
                                     entry.insert(sub_pub)
@@ -1176,6 +1229,12 @@ pub(crate) async fn run_session_live_track(
                             };
                             let sent = entry.send(bytes);
                             if !sent && let Some(delta) = subgroups.remove(&delta_lane) {
+                                operations::record_keyed(
+                                    Metric::MoqTrackBackpressure,
+                                    1,
+                                    Outcome::Busy,
+                                    crate::wire_trace::connection_key(&connection_epoch),
+                                );
                                 delta.reset_timeout();
                             }
                         }
@@ -1191,6 +1250,12 @@ pub(crate) async fn run_session_live_track(
                     for (_, delta) in subgroups.drain() {
                         delta.finish();
                     }
+                    operations::record_keyed(
+                        Metric::MoqTrackBackpressure,
+                        1,
+                        Outcome::Busy,
+                        crate::wire_trace::connection_key(&connection_epoch),
+                    );
                     publisher.end(PublishDoneCode::TooFarBehind, "subscriber overflow");
                     return;
                 }
@@ -1289,6 +1354,12 @@ pub(crate) async fn run_index_track(
                         connection = %connection_epoch,
                         track = "index",
                         "index track ended because its subscriber overflowed"
+                    );
+                    operations::record_keyed(
+                        Metric::MoqTrackBackpressure,
+                        1,
+                        Outcome::Busy,
+                        crate::wire_trace::connection_key(&connection_epoch),
                     );
                     publisher.end(PublishDoneCode::TooFarBehind, "subscriber overflow");
                     return;
@@ -1421,7 +1492,7 @@ async fn run_session_log_track_with_subscribe<S>(
                 let page = {
                     let sessions = core.sessions.clone();
                     let id = session_id.clone();
-                    match ycoding_core::exec::spawn_blocking(move || {
+                    match ycoding_core::exec::spawn_read_blocking(move || {
                         sessions.log(&id, next, LOG_PAGE)
                     })
                     .await
@@ -1464,6 +1535,12 @@ async fn run_session_log_track_with_subscribe<S>(
                                 event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
                                 reason = error.0,
                                 "event stream ended because an event has no wire shape"
+                            );
+                            operations::record_keyed(
+                                Metric::MoqTransport,
+                                1,
+                                Outcome::Failed,
+                                crate::wire_trace::connection_key(&connection_epoch),
                             );
                             publisher.end(PublishDoneCode::InternalError, "unrepresentable event");
                             return;
@@ -1930,6 +2007,45 @@ mod tests {
         );
         assert_eq!(decoded.state, Some(v5::IndexSessionState::Completed as i32));
         assert_eq!(decoded.unread, Some(true));
+    }
+
+    #[test]
+    fn global_form_index_notice_keeps_location_only_for_local_clients() {
+        use ycoding_core::ycoding_schema::{DomainDecode, form, parse_json};
+
+        let (core, _store) = test_core();
+        let mut item = ephemeral_item(Data::FormCreated(Box::new(
+            form::CreatedData::decode(
+                &parse_json(r#"{"form":{"id":"frm_local","sessionID":"global","title":"Confirm location","fields":[{"key":"name","type":"string","required":true}]}}"#)
+                    .unwrap(),
+            )
+            .unwrap(),
+        )));
+        let Payload::Ephemeral(event) = &mut item.payload else {
+            unreachable!();
+        };
+        event.location = Some(
+            ycoding_core::ycoding_schema::location::Ref::decode(
+                &parse_json(r#"{"directory":"/sample","workspaceID":"wrk_current"}"#).unwrap(),
+            )
+            .unwrap(),
+        );
+        for remote in [false, true] {
+            let record = index_notice(&item, &core, remote).unwrap();
+            let notice = v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap();
+            assert_eq!(
+                notice.kind,
+                v5::IndexNoticeKind::IndexNoticeGlobalForm as i32
+            );
+            assert_eq!(
+                notice.directory,
+                (!remote).then(|| convert::text("/sample"))
+            );
+            assert_eq!(
+                notice.workspace_id.as_deref(),
+                (!remote).then_some("wrk_current")
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use super::{
     index::{SessionEntry, SessionIndex, SessionIndexSnapshot},
     key,
-    workspace_view::{BEHIND_LIMIT, Readiness},
+    read_pipeline::ReadPipeline,
+    workspace_view::{Readiness, readiness_in},
 };
 use std::sync::Arc;
 use ycoding_schema::{LosslessString, ObjectEncoder, session, session_message};
@@ -16,12 +17,18 @@ use ycoding_store::{
 pub struct Service {
     pub(crate) client: Client,
     index: Arc<SessionIndex>,
+    pub(super) pipeline: Arc<ReadPipeline>,
 }
 
 impl Service {
     pub fn new(client: Client) -> Self {
         let index = SessionIndex::for_client(&client);
-        Self { client, index }
+        let pipeline = ReadPipeline::for_client(&client);
+        Self {
+            client,
+            index,
+            pipeline,
+        }
     }
 
     /// A live source that folds a producer's Session set into the prepared
@@ -59,7 +66,7 @@ impl Service {
         sessions_only: bool,
     ) -> Result<Result<Vec<View>, Readiness>, Error> {
         let snapshot = self.client.snapshot()?;
-        let readiness = workspace_readiness_in(&snapshot)?;
+        let readiness = readiness_in(&snapshot)?;
         if readiness != Readiness::Ready {
             return Ok(Err(readiness));
         }
@@ -71,7 +78,7 @@ impl Service {
         id: &LosslessString,
     ) -> Result<Result<Option<View>, Readiness>, Error> {
         let snapshot = self.client.snapshot()?;
-        let readiness = workspace_readiness_in(&snapshot)?;
+        let readiness = readiness_in(&snapshot)?;
         if readiness != Readiness::Ready {
             return Ok(Err(readiness));
         }
@@ -333,19 +340,4 @@ impl Service {
             })?
             .await
     }
-}
-
-fn workspace_readiness_in(snapshot: &ycoding_store::Snapshot) -> Result<Readiness, Error> {
-    let position = workspace_view::position(snapshot)?;
-    Ok(
-        if workspace_view::rebuilding(snapshot)?
-            || (position.cursor == 0 && position.high_water > 0)
-        {
-            Readiness::NotMaterialized
-        } else if position.behind() > BEHIND_LIMIT {
-            Readiness::Behind(position.behind())
-        } else {
-            Readiness::Ready
-        },
-    )
 }

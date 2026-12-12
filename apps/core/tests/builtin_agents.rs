@@ -51,6 +51,11 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         agent::builtin::catalog(&roots(), ycoding_schema::session_scope::Scope::Bound).unwrap(),
     );
     let project = prompts::PROJECT;
+    let scratchpad = include_str!("../../../prompts/project.md")
+        .split("\n\n")
+        .find(|section| section.starts_with("Session scratchpad:\n"))
+        .unwrap();
+    assert!(project.contains(scratchpad));
     let main = prompts::MAIN;
     let notice = prompts::NOTICE;
     let child = prompts::CHILD;
@@ -62,7 +67,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "7188939ae244b095f37c1c8826093ffc57ce90c6f6f871c83a7a34dcddffa83a",
+            "c35f5b756fab2b947af3cae1ea712927ec7b1ea8168081fab1c8e5574edaf228",
         ),
         (
             "architech",
@@ -71,7 +76,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "8b8d6127ac6976f00bb4bac147a5598120e3d008839228fafd396ae15c71099a",
+            "695c44a08e5e3f3d057b4d791d2ccb50453a46cad7af6cb24fc9fd079ee8f740",
         ),
         (
             "god",
@@ -80,7 +85,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/god.md"),
-            "bc10e3b37b6a51bd156c4c5cbcb3b3c4204c652dbedfac0ba18bf342c8b2c0d7",
+            "c0878c70673fa96bc12c6f8b1ac2cda87980a1b182ca3d54e211eabab22af6d5",
         ),
         (
             "yangi",
@@ -89,7 +94,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "2afc0f80dfd5911921e39a8265819cadc683e511ff927dbd85ca497960182514",
+            "a272be46139cfac98b4d1a314a3883ab27807a00111cfd7ade071c8772a434dc",
         ),
         (
             "occam",
@@ -98,7 +103,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/occam.md"),
-            "075a801b360e2b446a72bcb419da7a97c90ccc2207b891609a2f36df613bdb5d",
+            "64fa2ad5ce8e6800e0b771b124230ed275164abd35af6b1d32a53609df52c51f",
         ),
         (
             "omoikane",
@@ -107,7 +112,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/omoikane.md"),
-            "803cd4db051c2f6de2f989ccbb784ed8d674099ca1dbdad8eccae8d4389811f5",
+            "8ecd3930a54d6617e633731f122225cac5c414ede1d42b6c9204ee8fb7c4abb9",
         ),
         (
             "wittgenstein",
@@ -116,7 +121,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/agents/wittgenstein.md"),
-            "25edfbbf430a726b96d67a3a798f5bb0023cb1a16d6ecbdf8378dfc7f7deea46",
+            "a4c2beccff4db4dd9f9714b47a30555ec210bec45e7cfc9f835121ff2c22f2f3",
         ),
         (
             "zeus",
@@ -125,7 +130,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/zeus.md"),
-            "0c9c3ce9736a01e58d3917966def170ef4b4390842d817bdf8478dd84a37875e",
+            "503bd65790fb75520dc2410eab80e34747d1f1d61e52afd90cd21ff541337817",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -185,12 +190,12 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "btw",
             "BTW",
-            "16ef778127f5dc739af52fa39c9c81b6d36daf854cb0eab5b1bd135b251d86fc",
+            "e6751666497d23fcf0bd4fe2f9d502c8eb4d407c966f47c6c8639def6fd4ba58",
         ),
         (
             "compaction",
             "Compaction",
-            "aab54e628952e5c2e3a7123e876adbfb63b1ec32e0661f9ad73be2767d02e7ad",
+            "4f0960c910a8711c1f8abae239197a431114cfc775087e4b822a5d2e27377aea",
         ),
         (
             "title",
@@ -872,6 +877,7 @@ fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
         for clause in [
             "After verified delivery",
             "safe to recreate",
+            "Keep Session scratchpads",
             "Session history",
             "rollback evidence",
             "git merge-base --is-ancestor <branch> <target>",

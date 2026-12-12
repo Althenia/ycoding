@@ -1,5 +1,7 @@
 //! Requests and presentation for the native Desktop Usage route.
 
+use ycoding_client::usage::{Coverage, coverage};
+
 use serde_json::{Value, json};
 
 use crate::{
@@ -483,6 +485,7 @@ pub struct Report {
 pub struct ActivityDay {
     pub date: String,
     pub tokens: u64,
+    pub token_label: Option<String>,
     pub level: u8,
 }
 
@@ -1189,13 +1192,33 @@ fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
     let today = now / DAY;
     let first = today.saturating_sub((today + 4) % 7 + 51 * 7);
     let by_date = entries(&daily["rows"])
-        .filter_map(|row| Some((text(row, "key")?.get(..10)?, token_count(row))))
+        .filter_map(|row| Some((text(row, "key")?.get(..10)?, row)))
         .collect::<std::collections::HashMap<_, _>>();
-    let maximum = by_date.values().copied().max().unwrap_or(0).max(1);
+    let maximum = by_date
+        .values()
+        .copied()
+        .map(token_count)
+        .max()
+        .unwrap_or(0)
+        .max(1);
     (first..=today)
         .map(|day| {
             let date = date_key(day * DAY);
-            let tokens = by_date.get(date.as_str()).copied().unwrap_or(0);
+            let record = by_date.get(date.as_str()).copied();
+            let tokens = record.map_or(0, token_count);
+            let token_label = record.and_then(|row| {
+                let usage = coverage(row);
+                if usage == Some(Coverage::Unreported) {
+                    usage.and_then(Coverage::note)
+                } else {
+                    let prefix = if matches!(usage, Some(Coverage::Partial { .. })) {
+                        "≥"
+                    } else {
+                        ""
+                    };
+                    Some(format!("{prefix}{tokens} tokens"))
+                }
+            });
             let level = if tokens == 0 {
                 0
             } else {
@@ -1204,6 +1227,7 @@ fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
             ActivityDay {
                 date,
                 tokens,
+                token_label,
                 level,
             }
         })
@@ -1236,8 +1260,16 @@ fn stats_count(value: u64) -> String {
 
 fn stats_tokens(metrics: &Value) -> Option<String> {
     let tokens = token_count(metrics);
-    let complete = metrics["cacheReadReported"] == true;
-    (complete || tokens > 0)
+    let usage = coverage(metrics);
+    if usage == Some(Coverage::Unreported) {
+        return None;
+    }
+    let complete = match usage {
+        Some(Coverage::Partial { .. }) => false,
+        Some(Coverage::Complete) if tokens == 0 => true,
+        _ => metrics["cacheReadReported"] == true,
+    };
+    (complete || tokens > 0 || usage.is_some())
         .then(|| format!("{}{}", if complete { "" } else { "≥" }, stats_count(tokens)))
 }
 
@@ -1257,44 +1289,41 @@ fn report_metrics(value: &Value, detailed: bool) -> Vec<String> {
             ("fallback", "Fallback"),
         ],
     );
-    let tokens = &value["tokens"];
-    lines.extend(record(
-        tokens,
-        &[
-            ("input", "Input"),
-            ("output", "Output"),
-            ("reasoning", "Reasoning"),
-        ],
-    ));
-    lines.extend(record(&tokens["cache"], &[("write", "Cache write")]));
-    if let Some(read) = value_label(&tokens["cache"]["read"]) {
-        match value["cacheReadReported"].as_bool() {
-            Some(true) => lines.push(format!("Cache read {read}")),
-            Some(false)
-                if tokens["cache"]["read"]
-                    .as_f64()
-                    .is_some_and(|value| value > 0.0) =>
-            {
-                lines.push(format!("Cache read ≥{read}"));
-            }
-            _ => {}
-        }
-    }
-    let known_tokens = [
-        &tokens["input"],
-        &tokens["output"],
-        &tokens["reasoning"],
-        &tokens["cache"]["read"],
-        &tokens["cache"]["write"],
-    ];
-    if known_tokens.iter().any(|value| value.is_number()) {
-        let total = token_count(value);
-        let lower_bound = if value["cacheReadReported"] == true {
-            ""
-        } else {
+    let usage = coverage(value);
+    lines.extend(usage.and_then(Coverage::note));
+    if usage != Some(Coverage::Unreported) {
+        let tokens = &value["tokens"];
+        let prefix = if matches!(usage, Some(Coverage::Partial { .. })) {
             "≥"
+        } else {
+            ""
         };
-        lines.push(format!("Total tokens {lower_bound}{total}"));
+        for (label, field) in [
+            ("Input", &tokens["input"]),
+            ("Output", &tokens["output"]),
+            ("Reasoning", &tokens["reasoning"]),
+            ("Cache write", &tokens["cache"]["write"]),
+        ] {
+            if let Some(amount) = value_label(field) {
+                lines.push(format!("{label} {prefix}{amount}"));
+            }
+        }
+        if let Some(read) = value_label(&tokens["cache"]["read"]) {
+            match value["cacheReadReported"].as_bool() {
+                Some(true) => lines.push(format!("Cache read {prefix}{read}")),
+                Some(false)
+                    if tokens["cache"]["read"]
+                        .as_f64()
+                        .is_some_and(|read| read > 0.) =>
+                {
+                    lines.push(format!("Cache read ≥{read}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(total) = stats_tokens(value).filter(|_| usage.is_some() || tokens.is_object()) {
+            lines.push(format!("Total tokens {total}"));
+        }
     }
     lines.extend(record(
         &value["outcomes"],
@@ -1358,7 +1387,14 @@ fn report_metrics(value: &Value, detailed: bool) -> Vec<String> {
         ));
     }
     let coverage = &value["costCoverage"];
-    if let Some(cost) = value["cost"].as_f64() {
+    let incomplete = value["usageReportedRequests"].is_number()
+        && coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0;
+    if incomplete {
+        lines.push(format!(
+            "Cost {} · incomplete",
+            usd(value["cost"].as_f64().unwrap_or_default(), 2)
+        ));
+    } else if let Some(cost) = value["cost"].as_f64() {
         let partial = coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0;
         lines.push(format!(
             "Cost ${cost:.4}{}",
@@ -1441,7 +1477,9 @@ fn pricing_metrics(value: &Value, detailed: bool) -> Vec<String> {
             {
                 formatted.pop();
             }
-            let partial = if line.ends_with(" partial") {
+            let partial = if line.ends_with(" · incomplete") {
+                " · incomplete"
+            } else if line.ends_with(" partial") {
                 " partial"
             } else {
                 ""
@@ -1450,7 +1488,16 @@ fn pricing_metrics(value: &Value, detailed: bool) -> Vec<String> {
         }
         match text(value, "costProvenance") {
             Some("current_catalog") => lines.push("Current-catalog estimate".into()),
-            Some("recorded") => lines.push("Recorded cost".into()),
+            Some("recorded") => lines.push(
+                if ycoding_client::usage::coverage(value)
+                    .and_then(ycoding_client::usage::Coverage::note)
+                    .is_some()
+                {
+                    "Recorded cost (historical estimate)".into()
+                } else {
+                    "Recorded cost".into()
+                },
+            ),
             _ => {}
         }
     }
@@ -1714,19 +1761,18 @@ fn quota_windows(windows: &Value, now: u64) -> Vec<QuotaWindow> {
         .collect()
 }
 
-fn matched_quota_windows(snapshot: &Value, forecast: &Value, now: u64) -> Vec<QuotaWindow> {
+fn matched_quota_windows(
+    snapshot: &Value,
+    providers: &[Value],
+    forecast: &Value,
+    now: u64,
+) -> Vec<QuotaWindow> {
     let mut windows = quota_windows(&snapshot["windows"], now);
     let as_of = forecast["asOf"].as_u64().unwrap_or(now);
     let raw = entries(&snapshot["windows"]).filter(|window| text(window, "label").is_some());
     for (raw, window) in raw.zip(&mut windows) {
-        let matched = entries(&forecast["quotas"]).find(|estimate| {
-            text(snapshot, "providerID") == text(estimate, "providerID")
-                && text(snapshot, "profile") == text(estimate, "profile")
-                && text(raw, "id").is_some_and(|id| text(estimate, "windowID") == Some(id))
-                && text(raw, "unit").is_some_and(|unit| text(estimate, "unit") == Some(unit))
-                && snapshot["updatedAt"]
-                    .as_u64()
-                    .is_some_and(|at| estimate["updatedAt"].as_u64() == Some(at))
+        let matched = forecast["quotas"].as_array().and_then(|estimates| {
+            ycoding_client::quota::dashboard_forecast(providers, estimates, snapshot, raw)
         });
         if let Some(label) = matched.and_then(|estimate| forecast_summary(estimate, now, as_of)) {
             window.details.push(label);
@@ -2050,6 +2096,7 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
             let quota = &value["quota"];
             let forecast = &quota["forecast"];
             let snapshots = quota_snapshots(quota);
+            let providers = quota["providers"].as_array().map_or(&[][..], Vec::as_slice);
             let has_provider_quotas = !snapshots.is_empty();
             let labels = quota_account_labels(&snapshots);
             for (provider, (label, account)) in snapshots.into_iter().zip(labels) {
@@ -2067,7 +2114,7 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 provider_row.quota = Some(QuotaProvider {
                     account,
                     status: text(provider, "status").map(str::to_owned),
-                    windows: matched_quota_windows(provider, forecast, now),
+                    windows: matched_quota_windows(provider, providers, forecast, now),
                 });
                 report.rows.push(provider_row);
             }
@@ -2121,7 +2168,10 @@ fn present(query: &Query, value: &Value, now: u64) -> Report {
                 }
             });
             let total = &daily["total"];
-            let mut totals = Vec::new();
+            let mut totals: Vec<_> = coverage(total)
+                .and_then(Coverage::note)
+                .into_iter()
+                .collect();
             if let Some(tokens) = stats_tokens(total) {
                 totals.push(format!("Total tokens {tokens}"));
             }
@@ -2384,23 +2434,21 @@ mod tests {
     }
 
     #[test]
-    fn usage_quota_forecasts_match_only_the_current_profile_window_and_observation() {
+    fn usage_quota_forecasts_match_unique_dashboard_windows_with_independent_times() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/usage-quota-observation.json"
         ))
         .unwrap();
         let now = fixture["asOf"].as_u64().unwrap();
-        let limited = &fixture["snapshots"][0];
-        let healthy = &fixture["snapshots"][1];
+        let snapshots = fixture["snapshots"].as_array().unwrap();
+        let limited = &snapshots[0];
+        let healthy = &snapshots[1];
         let mut forecast = json!({"asOf":now,"quotas":fixture["estimates"]});
-        let reported_limited = matched_quota_windows(limited, &forecast, now);
+        let reported_limited = matched_quota_windows(limited, snapshots, &forecast, now);
         assert_eq!(reported_limited[0].details, ["100%", "Exhausted"]);
-        let reported_healthy = matched_quota_windows(healthy, &forecast, now);
-        assert_eq!(
-            reported_healthy[0].details,
-            ["5%", "Forecast unavailable · No matching quota observation"]
-        );
-        let unrequested = matched_quota_windows(healthy, &Value::Null, now);
+        let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now);
+        assert_eq!(reported_healthy[0].details, ["5%", "Exhausted"]);
+        let unrequested = matched_quota_windows(healthy, snapshots, &Value::Null, now);
         assert_eq!(
             unrequested[0].details,
             ["5%", "Forecast unavailable · Not loaded"]
@@ -2409,8 +2457,11 @@ mod tests {
             "providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"percent",
             "updatedAt":now,"state":"insufficient","evidence":"insufficient"
         }));
-        let reported_healthy = matched_quota_windows(healthy, &forecast, now);
-        assert_eq!(reported_healthy[0].details, ["5%", "Forecast unavailable"]);
+        let reported_healthy = matched_quota_windows(healthy, snapshots, &forecast, now);
+        assert_eq!(
+            reported_healthy[0].details,
+            ["5%", "Forecast unavailable · No matching quota observation"]
+        );
     }
 
     #[test]
@@ -2818,6 +2869,39 @@ mod tests {
         assert_eq!(query.filters[1].as_deref(), Some("work"));
         query.change(Control::Select(View::Overview), None).unwrap();
         assert!(query.filters.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn usage_rows_distinguish_missing_partial_complete_and_legacy_tokens() {
+        let row = |label, reported, input| {
+            json!({
+                "label":label, "logical":2, "usageReportedRequests":reported,
+                "tokens":{"input":input}, "cacheReadReported":true, "cost":1.0
+            })
+        };
+        let breakdown = json!({"status":"ready","breakdown":{
+            "rows":[row("No measure",Some(0),0),row("Partial",Some(1),12),
+                row("Complete",Some(2),0),row("Legacy",None,12)],
+            "total":row("Total",Some(2),24)
+        }});
+        let report = present(
+            &Query {
+                view: View::Models,
+                ..Query::default()
+            },
+            &breakdown,
+            0,
+        );
+        let lines = |index: usize| report.rows[index].lines.join(" · ");
+        assert!(lines(1).contains("Token usage unreported"));
+        assert!(!lines(1).contains("Input 0"));
+        assert!(lines(1).contains("Cost $1.0000"));
+        assert!(lines(2).contains("1/2 requests reported"));
+        assert!(lines(2).contains("Total tokens ≥12"));
+        assert!(lines(2).contains("Input ≥12"));
+        assert!(lines(3).contains("Total tokens 0"));
+        assert!(lines(4).contains("Total tokens 12"));
+        assert!(!lines(4).contains("Token usage"));
     }
 
     #[test]

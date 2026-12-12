@@ -43,6 +43,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
                     attempts: 1,
                     invalidation: "first-request".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     timing: None,
                     cost: None,

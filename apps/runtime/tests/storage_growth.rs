@@ -318,6 +318,7 @@ async fn workload(hold_snapshot: bool) {
                     attempts: 1,
                     invalidation: "first-request".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     timing: Some(session::Document::new(
                         parse_json(r#"{"generatedTokens":7,"generationDurationNs":1000000000}"#)

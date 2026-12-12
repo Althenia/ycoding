@@ -247,6 +247,17 @@ async fn exhausted_quota_switches_at_once_and_records_one_incident_in_the_rerout
         incident.target.as_ref().unwrap().domain().unwrap(),
         reference("backup")
     );
+    let rows = provider_requests(&fixture.store);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].outcome.as_ref().and_then(|value| value.as_str()),
+        Some("failed")
+    );
+    assert_eq!(rows[1].model.domain().unwrap(), reference("backup"));
+    assert_eq!(
+        rows[1].outcome.as_ref().and_then(|value| value.as_str()),
+        Some("completed")
+    );
     finish(fixture).await;
 }
 
@@ -1015,6 +1026,10 @@ async fn interrupting_a_fallback_retry_backoff_closes_the_step_once() {
     assert_eq!(rows[0].invalidation.as_str(), Some("retry-fallback"));
     assert_eq!(rows[0].connection_identity_digest, None);
     assert_eq!(rows[1].model.domain().unwrap(), reference("backup"));
+    assert_eq!(
+        rows[1].outcome.as_ref().and_then(|value| value.as_str()),
+        Some("cancelled")
+    );
     finish(fixture).await;
 }
 

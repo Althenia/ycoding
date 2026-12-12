@@ -98,6 +98,8 @@ fn old() -> Catalog {
                     | "external_invocation"
                     | "session_admission_receipt"
                     | "session_attachment_retirement"
+                    | "provider_quota_snapshot"
+                    | "provider_quota_sample"
             )
         })
         .collect::<Vec<_>>();

@@ -185,6 +185,208 @@ async fn foreign_message_remains_not_found() {
 }
 
 #[compio::test]
+async fn staged_revert_blocks_compaction_settlement_and_a_stale_commit_cannot_cross_a_checkpoint() {
+    use ycoding_core::session::{
+        compaction_job::{AdmitInput, CompactionError, EndInput, Lease, Target},
+        context_manifest::{
+            CoveredThrough, Manifest, RollingSummary, manifest_digest, payload_digest,
+        },
+    };
+    use ycoding_schema::{DomainDecode, schema::NonNegativeInt, session_compaction};
+    use ycoding_store::session::ManifestTable;
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_revert_fence";
+    let session = checkpoint::id(name);
+    checkpoint::session(&client, name);
+    let user = checkpoint::user(&service, name, "Remove this input", 1).await;
+    let assistant = checkpoint::run(
+        &service,
+        name,
+        "Remove this output",
+        checkpoint::Outcome::Succeeded,
+        2,
+    )
+    .await;
+    let row = client
+        .snapshot()
+        .unwrap()
+        .get::<MessageTable>(&checkpoint::key(&assistant))
+        .unwrap()
+        .unwrap();
+    let number = |number| NonNegativeInt::new(number).unwrap();
+    let boundary = CoveredThrough {
+        message_id: checkpoint::message_id(&assistant),
+        seq: number(row.seq),
+    };
+    let request = || AdmitInput {
+        id: None,
+        session: session.clone(),
+        trigger: session_compaction::Trigger::Manual,
+        requested_through_message: boundary.message_id.clone(),
+        requested_through_seq: row.seq,
+        base_context_revision: 0,
+        target_max_input_tokens: 1000,
+        config_digest: "a".repeat(64),
+        pressure: None,
+    };
+    let job = service.compaction_admit(request(), 3).await.unwrap();
+    let job_id = session_compaction::Id::decode(&JsonValue::String(job.id)).unwrap();
+    service
+        .compaction_claim(
+            Target::Job(job_id.clone()),
+            Lease {
+                owner: "owner".into(),
+                now: 4,
+                expires_at: 40,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let info = service.get(&session).unwrap().unwrap();
+    let snapshots = Snapshots::default();
+    revert::stage(
+        &service,
+        &snapshots,
+        &info,
+        &checkpoint::message_id(&user),
+        false,
+        5,
+    )
+    .await
+    .unwrap();
+    let staged = service.get(&session).unwrap().unwrap();
+    let manifest = Manifest {
+        base_context_revision: number(0),
+        covered_through: boundary.clone(),
+        protected_state: vec![],
+        exclusions: vec![],
+        summary: Some(RollingSummary {
+            text: "Remove this input and output".into(),
+            covered_through: boundary.clone(),
+            digest: payload_digest(&row.data).into(),
+        }),
+        remote: None,
+        remote_item: None,
+        input_tokens: 10,
+        retained_tokens: 5,
+    };
+    let digest = manifest_digest(&manifest);
+    let end = |now| EndInput {
+        id: job_id.clone(),
+        owner: "owner".into(),
+        manifest: manifest.clone(),
+        revision: 1,
+        boundary: session_compaction::Boundary {
+            message_id: boundary.message_id.clone(),
+            seq: boundary.seq,
+        },
+        metrics: session_compaction::Metrics {
+            excluded_messages: number(2),
+            excluded_parts: number(0),
+            input_tokens: number(10),
+            retained_tokens: number(5),
+        },
+        now,
+    };
+    assert!(matches!(
+        service.compaction_admit(request(), 6).await,
+        Err(CompactionError::Conflict { .. })
+    ));
+    assert!(matches!(
+        service.compaction_end(end(6)).await,
+        Err(CompactionError::Conflict { .. })
+    ));
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .get::<ManifestTable>(&checkpoint::key(&digest))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        history_pruning::checkpoint(&snapshot, &session)
+            .unwrap()
+            .is_none()
+    );
+    drop(snapshot);
+    revert::clear(&service, &snapshots, &staged, 7)
+        .await
+        .unwrap();
+    service.compaction_end(end(8)).await.unwrap();
+    let before = state(&store);
+    assert!(matches!(
+        revert::commit(&service, &staged, 9).await,
+        Err(Error::Domain {
+            kind: "history_pruned",
+            ..
+        })
+    ));
+    assert_eq!(state(&store), before);
+}
+
+#[compio::test]
+async fn fork_does_not_copy_pending_or_running_compactions() {
+    use ycoding_core::session::compaction_job::{AdmitInput, Lease, Target};
+    use ycoding_schema::session_compaction;
+    let store = support::store();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let scenario = checkpoint::scenario(&client, &service, "ses_fork_jobs", 1).await;
+    let request = || AdmitInput {
+        id: None,
+        session: scenario.session.clone(),
+        trigger: session_compaction::Trigger::Manual,
+        requested_through_message: checkpoint::message_id(&scenario.ids.tail_answer),
+        requested_through_seq: checkpoint::seq(&client, &scenario.ids.tail_answer),
+        base_context_revision: 1,
+        target_max_input_tokens: 1000,
+        config_digest: "a".repeat(64),
+        pressure: None,
+    };
+    service.compaction_admit(request(), 2).await.unwrap();
+    service
+        .compaction_claim(
+            Target::Session(scenario.session.clone()),
+            Lease {
+                owner: "owner".into(),
+                now: 3,
+                expires_at: 30,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    service.compaction_admit(request(), 4).await.unwrap();
+    let fork = service.fork(&scenario.session, None).await.unwrap();
+    assert!(
+        service
+            .transcript(&fork.id)
+            .unwrap()
+            .iter()
+            .any(|message| matches!(
+                message,
+                session_message::Info::Compaction(session_message::Compaction::Completed(_))
+            ))
+    );
+    assert!(
+        !service
+            .transcript(&fork.id)
+            .unwrap()
+            .iter()
+            .any(|message| matches!(
+                message,
+                session_message::Info::Compaction(
+                    session_message::Compaction::Pending(_)
+                        | session_message::Compaction::Running(_)
+                )
+            ))
+    );
+}
+
+#[compio::test]
 async fn retained_fork_copies_summary_and_only_retained_prefix() {
     for prune in [false, true] {
         let store = support::store();

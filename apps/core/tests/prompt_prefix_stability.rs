@@ -1002,15 +1002,20 @@ async fn responses_replayed_reasoning_stays_at_its_original_position() {
 
 #[compio::test]
 async fn responses_recall_slot_keeps_recalled_memory_at_its_original_position() {
-    recall_slot(false).await;
+    recall_slot(false, false).await;
 }
 
 #[compio::test]
 async fn anthropic_recall_slot_keeps_recalled_memory_at_its_original_position() {
-    recall_slot(true).await;
+    recall_slot(true, false).await;
 }
 
-async fn recall_slot(anthropic: bool) {
+#[compio::test]
+async fn responses_empty_recall_stays_empty_until_a_new_prompt() {
+    recall_slot(false, true).await;
+}
+
+async fn recall_slot(anthropic: bool, initially_empty: bool) {
     use ycoding_core::resources::memory::{Options, Repository, Scope, Service as Memory};
     use ycoding_core::tools::policy::{Authority, permissions::Permissions};
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1040,16 +1045,18 @@ async fn recall_slot(anthropic: bool) {
         })
         .unwrap(),
     );
-    memory
-        .write(
+    let write_fixture = || {
+        memory.write(
             Scope::Repository,
             "fixture/renderer-backend",
             "---\ntype: Decision\n---\nThe renderer fixture shares one backend harness.\n",
             None,
             false,
         )
-        .await
-        .unwrap();
+    };
+    if !initially_empty {
+        write_fixture().await.unwrap();
+    }
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
@@ -1089,34 +1096,80 @@ async fn recall_slot(anthropic: bool) {
         "steer",
     )
     .await;
-    let replies = if anthropic {
+    let mut replies = if anthropic {
         vec![ANTHROPIC_TOOL, THINKING]
     } else {
         vec![RESPONSES_TOOL, RESPONSES_TEXT]
     };
-    let (endpoint, requests, server) = server(replies).await;
+    if initially_empty {
+        replies.push(RESPONSES_TEXT);
+    }
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = if initially_empty {
+        server_headers_gated(
+            replies.into_iter().map(|reply| (200, "", reply)).collect(),
+            Some(gate),
+        )
+        .await
+    } else {
+        server(replies).await
+    };
     let local = if anthropic {
         anthropic_local(&store, &endpoint, "fixture", tools)
     } else {
         responses_local_with_registry(&store, &endpoint, tools)
     };
     let coordinator = Coordinator::new(Arc::new(local.with_recall(recall)));
-    coordinator
-        .run(&session::Id::new("ses_one").unwrap())
-        .await
-        .unwrap();
-    let first = requests.recv().await.unwrap();
+    let id = session::Id::new("ses_one").unwrap();
+    let first = if initially_empty {
+        let (settled, first) = futures_util::join!(coordinator.run(&id), async {
+            let first = requests.recv().await.unwrap();
+            write_fixture().await.unwrap();
+            release.send(()).unwrap();
+            first
+        });
+        settled.unwrap();
+        first
+    } else {
+        coordinator.run(&id).await.unwrap();
+        requests.recv().await.unwrap()
+    };
     let second = requests.recv().await.unwrap();
-    assert!(
-        ycoding_schema::stringify_json(&first)
+    let has_reference = |request| {
+        ycoding_schema::stringify_json(request)
             .contains("renderer fixture shares one backend harness")
-    );
+    };
+    assert_eq!(has_reference(&first), !initially_empty);
+    assert_eq!(has_reference(&second), !initially_empty);
     if anthropic {
         let first = serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
         let second = serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
         assert_anthropic_prefix(&first, &second);
     } else {
         assert_prefix(&first, &second, "recall slot");
+    }
+    if initially_empty {
+        assert!(
+            service
+                .log(&id, None, 512)
+                .unwrap()
+                .events
+                .iter()
+                .all(|event| {
+                    event.event.0.event_type.as_str() != Some("session.recall.recorded")
+                })
+        );
+        admit_input(
+            &service,
+            "after_empty",
+            "renderer fixture shared backend harness",
+            "steer",
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let third = requests.recv().await.unwrap();
+        assert!(has_reference(&third));
+        assert_prefix(&second, &third, "next prompt after empty recall");
     }
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();

@@ -9,11 +9,14 @@ use crate::resources::catalog::{
 use crate::{event_feed::Data, resources::credential::Info, tools::builtin::antigravity};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use ycoding_schema::{
-    JsonValue, LosslessString, credential, location, model, provider,
+    DomainEncode, JsonValue, LosslessString, credential, location, model, provider,
     provider_usage::{self, Observation, Snapshot},
     schema::NonNegativeInt,
     usage_forecast,
@@ -40,6 +43,8 @@ pub struct Service {
     observations: Arc<Mutex<Observations>>,
     accepted: Arc<Mutex<AcceptedSnapshots>>,
     history: Arc<Mutex<super::forecast::History>>,
+    persisted: Arc<Mutex<PersistedSnapshots>>,
+    hydrated: Arc<AtomicBool>,
     user_agent: String,
     app_server: Option<super::AppServerCommand>,
     antigravity: Option<antigravity::CatalogSource>,
@@ -76,6 +81,7 @@ struct GoodPublication {
     expected_epoch: u64,
     credentials: Option<ycoding_store::Versions>,
     accounting: Accounting,
+    quota_reset: Option<Instant>,
     publication: Arc<Publication>,
 }
 
@@ -186,9 +192,70 @@ struct AlertJob {
     observation: super::pace_alerts::Observation,
     events: Option<crate::event_feed::Feed>,
 }
-type Observations = BTreeMap<(provider::Id, Option<LosslessString>), Snapshot>;
+#[derive(Clone, PartialEq)]
+struct PersistedSnapshot {
+    updated_at: i64,
+    status: LosslessString,
+    message: Option<LosslessString>,
+    windows: Vec<provider_usage::Window>,
+    window_sources: BTreeMap<LosslessString, Snapshot>,
+}
+
+struct ObservedSnapshot {
+    snapshot: Snapshot,
+    carried_at: BTreeMap<LosslessString, NonNegativeInt>,
+}
+
+struct PreparedQuota {
+    snapshot: Snapshot,
+    account: Option<LosslessString>,
+    window_sources: BTreeMap<LosslessString, Snapshot>,
+}
+
+impl PreparedQuota {
+    fn new(snapshot: Snapshot, account: Option<LosslessString>) -> Self {
+        Self {
+            snapshot,
+            account,
+            window_sources: BTreeMap::new(),
+        }
+    }
+
+    fn with_observation(
+        mut self,
+        evidence: &ObservedSnapshot,
+        windows: &[provider_usage::Window],
+    ) -> Self {
+        for window in windows {
+            let updated_at = evidence
+                .carried_at
+                .get(&window.id)
+                .copied()
+                .unwrap_or(evidence.snapshot.updated_at);
+            self.window_sources.insert(
+                window.id.clone(),
+                Snapshot {
+                    provider_id: evidence.snapshot.provider_id.clone(),
+                    label: evidence.snapshot.label.clone(),
+                    profile: None,
+                    status: evidence.snapshot.status.clone(),
+                    source: evidence.snapshot.source.clone(),
+                    stability: evidence.snapshot.stability.clone(),
+                    updated_at,
+                    windows: vec![],
+                    message: None,
+                },
+            );
+        }
+        self
+    }
+}
+
+type Observations = BTreeMap<(provider::Id, Option<LosslessString>), ObservedSnapshot>;
 type AcceptedSnapshots =
     BTreeMap<(provider::Id, Option<LosslessString>, Option<LosslessString>), Snapshot>;
+type PersistedSnapshots =
+    BTreeMap<(provider::Id, LosslessString, LosslessString), PersistedSnapshot>;
 impl Service {
     pub fn new(
         credentials: crate::resources::credential::Service,
@@ -213,6 +280,8 @@ impl Service {
             observations: Arc::new(Mutex::new(BTreeMap::new())),
             accepted: Arc::new(Mutex::new(BTreeMap::new())),
             history: Arc::new(Mutex::new(super::forecast::History::new(256, 256))),
+            persisted: Arc::new(Mutex::new(BTreeMap::new())),
+            hydrated: Arc::new(AtomicBool::new(false)),
             user_agent: "ycoding".into(),
             app_server: None,
             antigravity: None,
@@ -252,12 +321,7 @@ impl Service {
             .push(Box::new(observer));
     }
 
-    fn accept(
-        &self,
-        snapshot: &Snapshot,
-        account: Option<&LosslessString>,
-        now: i64,
-    ) -> Result<(), Error> {
+    fn accept(&self, snapshot: &Snapshot, account: Option<&LosslessString>) -> Result<(), Error> {
         let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
         if state.closed {
             return Err(Error::Closed);
@@ -290,27 +354,17 @@ impl Service {
                     accepted.remove(&oldest);
                 }
             }
-            if let Some(account) = account {
-                self.record(snapshot, account);
-            }
             state.revision = state.revision.wrapping_add(1);
         }
         drop(accepted);
         drop(state);
-        if let Some(account) = account {
-            self.alert(snapshot, account, now);
-        }
         if changed {
             self.notify_changes();
         }
         Ok(())
     }
 
-    fn snapshots(
-        &self,
-        providers: &[provider::Id],
-        now: i64,
-    ) -> Result<Vec<(Snapshot, Option<LosslessString>)>, Error> {
+    fn snapshots(&self, providers: &[provider::Id], now: i64) -> Result<Vec<PreparedQuota>, Error> {
         let mut providers = providers.to_vec();
         providers.sort();
         providers.dedup();
@@ -329,8 +383,9 @@ impl Service {
             } else {
                 saved
                     .iter()
+                    .rev()
                     .find(|account| account.active())
-                    .or_else(|| saved.first())
+                    .or_else(|| saved.last())
                     .into_iter()
                     .collect()
             };
@@ -352,6 +407,14 @@ impl Service {
                         .transpose()?
                         .flatten()
                         .map(|snapshot| (snapshot, identity.clone()))
+                        .or_else(|| {
+                            accepted
+                                .get(&(provider.clone(), identity.clone(), None))
+                                .filter(|snapshot| {
+                                    !matches!(snapshot.status.as_str(), Some("available" | "stale"))
+                                })
+                                .map(|snapshot| (snapshot.clone(), identity.clone()))
+                        })
                 } else {
                     accepted
                         .get(&(provider.clone(), identity.clone(), None))
@@ -368,42 +431,50 @@ impl Service {
                 };
                 let observed = observations
                     .get(&key)
-                    .and_then(|snapshot| current_observation(snapshot, now))
-                    .map(|snapshot| (snapshot, identity.clone()))
+                    .and_then(|evidence| {
+                        current_observation(&evidence.snapshot, now)
+                            .map(|snapshot| (snapshot, identity.clone(), evidence))
+                    })
                     .or_else(|| {
                         (saved.len() <= 1)
                             .then(|| {
-                                observations
-                                    .get(&unbound)
-                                    .and_then(|snapshot| current_observation(snapshot, now))
-                                    .map(|snapshot| (snapshot, None))
+                                observations.get(&unbound).and_then(|evidence| {
+                                    current_observation(&evidence.snapshot, now)
+                                        .map(|snapshot| (snapshot, None, evidence))
+                                })
                             })
                             .flatten()
                     });
-                let snapshot = match (observed, cached) {
-                    (Some((observed, account)), Some((cached, _)))
+                let mut prepared = match (observed, cached) {
+                    (Some((observed, account, evidence)), Some((cached, _)))
                         if provider.0 == "anthropic".into()
                             && account.is_some()
                             && observed.source == "response_headers".into()
                             && cached.source == "provider_internal_api".into()
                             && matches!(cached.status.as_str(), Some("available" | "stale")) =>
                     {
-                        Some((merge_claude_observation(&observed, &cached, now), account))
+                        let (merged, windows) = merge_claude_observation(observed, &cached, now);
+                        PreparedQuota::new(merged, account).with_observation(evidence, &windows)
                     }
-                    (Some((observed, account)), Some((cached, cached_account))) => {
-                        Some(if observed.updated_at >= cached.updated_at {
-                            (observed, account)
-                        } else {
-                            (cached, cached_account)
-                        })
+                    (Some((mut observed, account, evidence)), Some((cached, _)))
+                        if provider.0.as_str() == Some("anthropic")
+                            && account.is_some()
+                            && !matches!(cached.status.as_str(), Some("available" | "stale")) =>
+                    {
+                        observed.message = cached.message;
+                        let windows = observed.windows.clone();
+                        PreparedQuota::new(observed, account).with_observation(evidence, &windows)
                     }
-                    (Some((snapshot, account)), None) | (None, Some((snapshot, account))) => {
-                        Some((snapshot, account))
+                    (Some((observed, account, evidence)), cached)
+                        if cached
+                            .as_ref()
+                            .is_none_or(|(cached, _)| observed.updated_at >= cached.updated_at) =>
+                    {
+                        let windows = observed.windows.clone();
+                        PreparedQuota::new(observed, account).with_observation(evidence, &windows)
                     }
-                    (None, None) => None,
-                };
-                let (mut snapshot, identity) = snapshot.unwrap_or_else(|| {
-                    (
+                    (_, Some((snapshot, account))) => PreparedQuota::new(snapshot, account),
+                    (_, None) => PreparedQuota::new(
                         unavailable(
                             provider.clone(),
                             &label(provider),
@@ -412,18 +483,18 @@ impl Service {
                             "Provider usage has not been observed",
                         ),
                         identity,
-                    )
-                });
-                if identity.is_some() {
-                    snapshot.profile = account.and_then(safe_profile);
+                    ),
+                };
+                if prepared.account.is_some() {
+                    prepared.snapshot.profile = account.and_then(safe_profile);
                 }
-                result.push((snapshot, identity));
+                result.push(prepared);
             }
             if saved.len() > 1
-                && let Some(snapshot) = observations.get(&(provider.clone(), None))
-                && let Some(snapshot) = current_observation(snapshot, now)
+                && let Some(evidence) = observations.get(&(provider.clone(), None))
+                && let Some(snapshot) = current_observation(&evidence.snapshot, now)
             {
-                result.push((snapshot, None));
+                result.push(PreparedQuota::new(snapshot, None));
             }
         }
         Ok(result)
@@ -647,6 +718,12 @@ impl Service {
     }
 
     fn good_coherent(&self, good: &GoodPublication) -> Result<bool, Error> {
+        if good
+            .quota_reset
+            .is_some_and(|reset| Instant::now() >= reset)
+        {
+            return Ok(false);
+        }
         Ok(
             *good.epoch.lock().map_err(|_| Error::Worker)? == good.expected_epoch
                 && good
@@ -853,6 +930,7 @@ impl Service {
             .cloned()
             .collect::<Vec<_>>();
         let providers = active.as_slice();
+        self.hydrate_history(now.get()).await;
         let started = Instant::now();
         let credentials = self.credentials.versions().map_err(|_| Error::Storage);
         let (refresh, requests, poll) = {
@@ -927,16 +1005,25 @@ impl Service {
                 .map(|mut snapshots| {
                     if let Some(polled) = state.polled.get(&publication_key(location)) {
                         for auxiliary in &polled.auxiliary {
-                            let current = snapshots.iter().position(|(current, _)| {
-                                current.provider_id == auxiliary.0.provider_id
-                                    && current.profile == auxiliary.0.profile
+                            let current = snapshots.iter().position(|current| {
+                                current.snapshot.provider_id == auxiliary.0.provider_id
+                                    && current.snapshot.profile == auxiliary.0.profile
+                                    && (current.account.is_none()
+                                        || auxiliary.0.provider_id.0.as_str()
+                                            == Some(antigravity::PROVIDER_ID))
                             });
                             match current {
-                                None => snapshots.push(auxiliary.clone()),
+                                None => snapshots.push(PreparedQuota::new(
+                                    auxiliary.0.clone(),
+                                    auxiliary.1.clone(),
+                                )),
                                 Some(index)
-                                    if snapshots[index].0.status == "unsupported".into() =>
+                                    if snapshots[index].snapshot.status == "unsupported".into() =>
                                 {
-                                    snapshots[index] = auxiliary.clone();
+                                    snapshots[index] = PreparedQuota::new(
+                                        auxiliary.0.clone(),
+                                        auxiliary.1.clone(),
+                                    );
                                 }
                                 Some(_) => {}
                             }
@@ -946,25 +1033,36 @@ impl Service {
                 });
             (state.revision, snapshots)
         };
-        let lifetime = self
-            .observations
-            .lock()
-            .map_err(|_| Error::Worker)?
-            .values()
-            .filter(|snapshot| {
-                providers.contains(&snapshot.provider_id)
-                    && snapshot.provider_id.0 == "anthropic".into()
-                    && snapshot.source == "response_headers".into()
+        let quota_reset = snapshots
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flatten()
+            .flat_map(|quota| {
+                quota.snapshot.windows.iter().filter(|window| {
+                    quota.snapshot.provider_id.0.as_str() == Some("anthropic")
+                        && quota
+                            .window_sources
+                            .get(&window.id)
+                            .unwrap_or(&quota.snapshot)
+                            .source
+                            .as_str()
+                            == Some("response_headers")
+                })
             })
-            .flat_map(|snapshot| &snapshot.windows)
             .filter_map(|window| window.reset_at)
             .map(NonNegativeInt::get)
             .filter(|reset| *reset > now.get())
-            .map(|reset| (reset - now.get()) as u64)
             .min()
-            .unwrap_or(60_000)
-            .min(60_000);
-        let expires = started + Duration::from_millis(lifetime);
+            .and_then(|reset| {
+                started.checked_add(Duration::from_millis((reset - now.get()) as u64))
+            });
+        let expires = quota_reset.map_or(started + Duration::from_secs(60), |reset| {
+            reset.min(started + Duration::from_secs(60))
+        });
+        if let Ok(snapshots) = &snapshots {
+            self.persist_snapshots(snapshots).await;
+        }
         let value = (|| {
             let snapshots = snapshots?;
             let local = self
@@ -1003,22 +1101,23 @@ impl Service {
                     .map_err(|_| Error::Storage)?;
                 let selected = saved
                     .iter()
+                    .rev()
                     .find(|account| account.active())
-                    .or_else(|| saved.first());
+                    .or_else(|| saved.last());
                 let account = selected.map(super::super::account_identity);
                 let index = snapshots
                     .iter()
-                    .position(|(snapshot, identity)| {
-                        &snapshot.provider_id == provider && identity == &account
+                    .position(|snapshot| {
+                        &snapshot.snapshot.provider_id == provider && snapshot.account == account
                     })
                     .or_else(|| {
                         if saved.len() > 1 {
                             return None;
                         }
-                        snapshots.iter().position(|(snapshot, identity)| {
-                            &snapshot.provider_id == provider
-                                && identity.is_none()
-                                && snapshot.profile.is_none()
+                        snapshots.iter().position(|snapshot| {
+                            &snapshot.snapshot.provider_id == provider
+                                && snapshot.account.is_none()
+                                && snapshot.snapshot.profile.is_none()
                         })
                     });
                 if let Some(index) = index {
@@ -1027,7 +1126,7 @@ impl Service {
             }
             let mut snapshots = snapshots
                 .into_iter()
-                .map(|(snapshot, _)| snapshot)
+                .map(|quota| quota.snapshot)
                 .collect::<Vec<_>>();
             snapshots.extend(
                 spend
@@ -1078,6 +1177,7 @@ impl Service {
                     expected_epoch,
                     credentials: credentials.as_ref().ok().cloned(),
                     accounting: accounting.clone(),
+                    quota_reset,
                     publication: publication.clone(),
                 },
             );
@@ -1136,6 +1236,248 @@ impl Service {
     pub fn with_store(mut self, store: ycoding_store::Client) -> Self {
         self.store = Some(store);
         self
+    }
+    async fn hydrate_history(&self, now: i64) {
+        if self.hydrated.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if !supports_quota_staging(&store) {
+            self.hydrated.store(true, Ordering::Release);
+            return;
+        }
+        let history = self.history.clone();
+        let loaded = crate::exec::spawn_blocking(move || -> Result<Vec<ycoding_store::resources::ProviderQuotaSample>, ycoding_store::Error> {
+            use std::ops::Bound;
+            use ycoding_store::{IndexOrder, IndexQuery, KeyPart, resources::ProviderQuotaSampleTable, tuple_key};
+            let snapshot = store.snapshot()?;
+            let lower = tuple_key(&[KeyPart::I64(now.saturating_sub(3_600_000))]);
+            let upper = tuple_key(&[KeyPart::I64(now)]);
+            let rows = snapshot.index_range::<ProviderQuotaSampleTable>(
+                "provider_quota_sample_observed_at_idx",
+                IndexQuery {
+                    lower: Bound::Included(&lower),
+                    upper: Bound::Included(&upper),
+                    prefix: None,
+                    order: IndexOrder::Descending,
+                    after: None,
+                    limit: 2048,
+                },
+            )?;
+            Ok(rows.into_iter().map(|entry| entry.record).collect())
+        })
+        .await;
+        let Ok(Ok(mut rows)) = loaded else {
+            return;
+        };
+        rows.reverse();
+        if let Ok(mut history) = history.lock() {
+            let hydrated_rows = rows.into_iter().filter_map(|row| {
+                let observed_at = NonNegativeInt::new(row.observed_at).ok()?;
+                let provider_id = provider::Id(row.provider_id);
+                let window = provider_usage::Window {
+                    group: row.group_name,
+                    id: row.window_id,
+                    label: row.label,
+                    unit: row.unit,
+                    used: row.used,
+                    limit: row.limit,
+                    remaining: row.remaining,
+                    unlimited: row.unlimited.map(|value| value == 1),
+                    reset_at: row
+                        .reset_at
+                        .and_then(|value| NonNegativeInt::new(value).ok()),
+                    period_seconds: row
+                        .period_seconds
+                        .and_then(|value| NonNegativeInt::new(value).ok()),
+                };
+                let snapshot = Snapshot {
+                    provider_id: provider_id.clone(),
+                    label: window.label.clone(),
+                    profile: None,
+                    status: "available".into(),
+                    source: row.source,
+                    stability: row.stability,
+                    updated_at: observed_at,
+                    windows: vec![window.clone()],
+                    message: None,
+                };
+                let semantics = super::forecast::semantics(&provider_id, &window);
+                Some((row.account_key, snapshot, window, semantics))
+            });
+            history.hydrate(hydrated_rows);
+        }
+        self.hydrated.store(true, Ordering::Release);
+    }
+    async fn persist_snapshots(&self, snapshots: &[PreparedQuota]) {
+        use ycoding_store::{
+            resources::{
+                ProviderQuotaSample, ProviderQuotaSampleTable, ProviderQuotaSnapshot,
+                ProviderQuotaSnapshotTable,
+            },
+            session::Document,
+        };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if !supports_quota_staging(&store) {
+            return;
+        }
+        let mut snapshot_rows = Vec::new();
+        let mut sample_rows = Vec::new();
+        let mut pending_keys = Vec::new();
+        {
+            let Ok(persisted) = self.persisted.lock() else {
+                return;
+            };
+            for quota in snapshots {
+                let snapshot = &quota.snapshot;
+                let account = &quota.account;
+                if snapshot.source == "local_spend".into()
+                    || snapshot.status == "unsupported".into()
+                {
+                    continue;
+                }
+                let account_key = account.clone().unwrap_or_else(|| {
+                    if snapshot.source == "local_client_rpc".into() {
+                        snapshot
+                            .profile
+                            .as_ref()
+                            .filter(|value| visible_nonempty(value) && !has_at(value))
+                            .cloned()
+                            .unwrap_or_else(|| "local".into())
+                    } else {
+                        "unbound".into()
+                    }
+                });
+                if ![
+                    &snapshot.provider_id.0,
+                    &account_key,
+                    &snapshot.source,
+                    &snapshot.label,
+                    &snapshot.status,
+                    &snapshot.stability,
+                ]
+                .into_iter()
+                .all(visible_nonempty)
+                {
+                    continue;
+                }
+                let updated_at = snapshot.updated_at.get();
+                let key = (
+                    snapshot.provider_id.clone(),
+                    account_key.clone(),
+                    snapshot.source.clone(),
+                );
+                if persisted.get(&key).is_some_and(|recorded| {
+                    recorded.updated_at > updated_at
+                        || ((recorded.updated_at == updated_at
+                            || snapshot.status != "available".into())
+                            && recorded.status == snapshot.status
+                            && recorded.message == snapshot.message
+                            && recorded.windows == snapshot.windows
+                            && recorded.window_sources == quota.window_sources)
+                }) {
+                    continue;
+                }
+                let Ok(windows) = Document::new(snapshot.windows.encode()) else {
+                    continue;
+                };
+                let profile = snapshot
+                    .profile
+                    .as_ref()
+                    .filter(|value| visible_nonempty(value) && !has_at(value))
+                    .cloned();
+                snapshot_rows.push(ProviderQuotaSnapshot {
+                    provider_id: snapshot.provider_id.0.clone(),
+                    account_key: account_key.clone(),
+                    source: snapshot.source.clone(),
+                    profile,
+                    label: snapshot.label.clone(),
+                    status: snapshot.status.clone(),
+                    stability: snapshot.stability.clone(),
+                    updated_at,
+                    message: snapshot.message.clone(),
+                    windows,
+                });
+                for window in &snapshot.windows {
+                    let evidence = quota.window_sources.get(&window.id).unwrap_or(snapshot);
+                    if evidence.status != "available".into() {
+                        continue;
+                    }
+                    if ![&window.id, &window.unit, &window.label]
+                        .into_iter()
+                        .all(visible_nonempty)
+                    {
+                        continue;
+                    }
+                    if [window.used, window.limit, window.remaining]
+                        .into_iter()
+                        .any(|value| {
+                            value.is_some_and(|number| !number.is_finite() || number < 0.0)
+                        })
+                    {
+                        continue;
+                    }
+                    sample_rows.push(ProviderQuotaSample {
+                        account_key: account_key.clone(),
+                        provider_id: snapshot.provider_id.0.clone(),
+                        window_id: window.id.clone(),
+                        source: evidence.source.clone(),
+                        observed_at: evidence.updated_at.get(),
+                        stability: evidence.stability.clone(),
+                        unit: window.unit.clone(),
+                        used: window.used,
+                        limit: window.limit,
+                        remaining: window.remaining,
+                        unlimited: window.unlimited.map(i64::from),
+                        reset_at: window.reset_at.map(NonNegativeInt::get),
+                        period_seconds: window.period_seconds.map(NonNegativeInt::get),
+                        group_name: window.group.clone(),
+                        label: window.label.clone(),
+                    });
+                }
+                pending_keys.push((
+                    key,
+                    PersistedSnapshot {
+                        updated_at,
+                        status: snapshot.status.clone(),
+                        message: snapshot.message.clone(),
+                        windows: snapshot.windows.clone(),
+                        window_sources: quota.window_sources.clone(),
+                    },
+                ));
+            }
+        }
+        if snapshot_rows.is_empty() && sample_rows.is_empty() {
+            return;
+        }
+        let write = store.submit(move |tx| {
+            for row in &snapshot_rows {
+                ProviderQuotaSnapshotTable::put(tx, row)?;
+            }
+            for row in &sample_rows {
+                ProviderQuotaSampleTable::put(tx, row)?;
+            }
+            Ok(())
+        });
+        if let Ok(future) = write
+            && future.await.is_ok()
+            && let Ok(mut persisted) = self.persisted.lock()
+        {
+            for (key, next) in pending_keys {
+                persisted
+                    .entry(key)
+                    .and_modify(|recorded| {
+                        if next.updated_at >= recorded.updated_at {
+                            *recorded = next.clone();
+                        }
+                    })
+                    .or_insert(next);
+            }
+        }
     }
     pub fn with_events(mut self, events: crate::event_feed::Feed) -> Self {
         self.events = Some(events);
@@ -1217,7 +1559,7 @@ impl Service {
         now: i64,
     ) -> (Snapshot, Option<LosslessString>) {
         let result = self.load_bound(provider, credential_id, refresh, now).await;
-        if self.accept(&result.0, result.1.as_ref(), now).is_err() {
+        if self.accept(&result.0, result.1.as_ref()).is_err() {
             return (
                 unavailable(
                     result.0.provider_id.clone(),
@@ -1258,7 +1600,11 @@ impl Service {
             .and_then(|id| saved.iter().find(|c| c.id() == id))
             .or_else(|| {
                 if credential_id.is_none() {
-                    saved.iter().find(|c| c.active()).or_else(|| saved.first())
+                    saved
+                        .iter()
+                        .rev()
+                        .find(|c| c.active())
+                        .or_else(|| saved.last())
                 } else {
                     None
                 }
@@ -1283,11 +1629,11 @@ impl Service {
             .0
             .contains_key(provider.0.as_str().unwrap_or_default());
         if (!refresh || !has_endpoint)
-            && (profile_source.is_some() || credential_id.is_none())
+            && (profile_source.is_some() || credential_id.is_none() && saved.len() <= 1)
             && let Ok(observations) = self.observations.lock()
             && let Some(observed) = observations
                 .get(&(provider.clone(), profile_source.clone()))
-                .and_then(|snapshot| current_observation(snapshot, now))
+                .and_then(|evidence| current_observation(&evidence.snapshot, now))
         {
             if profile_source.is_some()
                 && let Some(selected) = selected
@@ -1339,7 +1685,7 @@ impl Service {
                 && let Ok(observations) = self.observations.lock()
                 && let Some(observed) = observations
                     .get(&(provider.clone(), None))
-                    .and_then(|snapshot| current_observation(snapshot, now))
+                    .and_then(|evidence| current_observation(&evidence.snapshot, now))
             {
                 return (observed, None);
             }
@@ -1373,7 +1719,9 @@ impl Service {
                         60_000
                     },
                     refresh,
-                    move || async move { service.load(provider_copy, &label_copy, input, now).await },
+                    move || async move {
+                        record_refresh(service.load(provider_copy, &label_copy, input, now).await)
+                    },
                 )
                 .await
         };
@@ -1441,15 +1789,17 @@ impl Service {
         };
         snapshot.profile = safe_profile(credential);
         let account = super::super::account_identity(credential);
-        let observed = if profile_source.is_some() || credential_id.is_none() {
+        self.record(&snapshot, &account);
+        let observed = if profile_source.is_some() || credential_id.is_none() && saved.len() <= 1 {
             self.observations.lock().ok().and_then(|observations| {
                 observations
                     .get(&(provider.clone(), profile_source.clone()))
-                    .and_then(|snapshot| current_observation(snapshot, now))
+                    .and_then(|evidence| current_observation(&evidence.snapshot, now))
             })
         } else {
             None
         };
+        self.alert(&snapshot, &account, now, observed.as_ref());
         if let Some(mut observed) = observed {
             let claude_headers = provider.0 == "anthropic".into()
                 && profile_source.is_some()
@@ -1461,7 +1811,7 @@ impl Service {
                     .iter()
                     .any(|window| exhausted_window(window, now))
             {
-                let mut merged = merge_claude_observation(&observed, &snapshot, now);
+                let (mut merged, _) = merge_claude_observation(observed, &snapshot, now);
                 merged.profile = safe_profile(credential);
                 return (merged, profile_source.clone());
             }
@@ -1486,7 +1836,7 @@ impl Service {
                     && snapshot.source == "provider_internal_api".into()
                     && (snapshot.status == "available".into() || snapshot.status == "stale".into())
                 {
-                    merge_claude_observation(&observed, &snapshot, now)
+                    merge_claude_observation(observed, &snapshot, now).0
                 } else {
                     observed
                 };
@@ -1604,12 +1954,15 @@ impl Service {
                                 .list(&provider.0)
                                 .is_ok_and(|saved| saved.len() > 1)
                     })
-                    .filter_map(|(_, snapshot)| {
-                        current_observation(snapshot, now).map(|snapshot| (snapshot, None))
+                    .filter_map(|(_, evidence)| {
+                        current_observation(&evidence.snapshot, now)
+                            .map(|snapshot| (snapshot, None))
                     }),
             );
         }
-        if let Some(command) = &self.app_server {
+        if let Some(command) = &self.app_server
+            && available.contains(&provider::Id("openai".into()))
+        {
             let command = command.clone();
             let result = self
                 .cache
@@ -1620,23 +1973,22 @@ impl Service {
                     60000,
                     refresh,
                     move || async move {
-                        let mut snapshot = super::load_app_server(
-                            &command,
-                            provider::Id("openai".into()),
-                            "Codex",
-                            now,
+                        record_refresh(
+                            super::load_app_server(
+                                &command,
+                                provider::Id("openai".into()),
+                                "Codex",
+                                now,
+                            )
+                            .await,
                         )
-                        .await?;
-                        snapshot.profile = Some("Codex app-server".into());
-                        Ok(snapshot)
                     },
                 )
                 .await;
             match result {
-                Ok(snapshot) => {
-                    if available.contains(&snapshot.provider_id) {
-                        snapshots.push((snapshot, None));
-                    }
+                Ok(mut snapshot) => {
+                    snapshot.profile = Some("Codex app-server".into());
+                    snapshots.push((snapshot, None));
                     if let Ok(mut errors) = self.auxiliary_errors.lock() {
                         errors.remove("codex-app-server");
                     }
@@ -1649,17 +2001,19 @@ impl Service {
             }
         }
         if let Some(source) = antigravity {
-            let result = self
-                .cache
-                .get(
-                    "antigravity:cli-usage".into(),
-                    0,
-                    now,
-                    60000,
-                    refresh,
-                    move || async move { super::load_antigravity(&source, now).await },
-                )
-                .await;
+            let result =
+                self.cache
+                    .get(
+                        "antigravity:cli-usage".into(),
+                        0,
+                        now,
+                        60000,
+                        refresh,
+                        move || async move {
+                            record_refresh(super::load_antigravity(&source, now).await)
+                        },
+                    )
+                    .await;
             let snapshot = match result {
                 Ok(snapshot) => {
                     if let Ok(mut errors) = self.auxiliary_errors.lock() {
@@ -1727,16 +2081,21 @@ impl Service {
         }
         let key = (observation.provider_id.clone(), profile_source.clone());
         let profile = if let Some(source) = &profile_source {
-            self.credentials
+            let saved = self
+                .credentials
                 .list(&observation.provider_id.0)
-                .map_err(|_| Error::Storage)?
+                .map_err(|_| Error::Storage)?;
+            let Some(account) = saved
                 .iter()
                 .find(|credential| super::super::account_identity(credential) == *source)
-                .and_then(safe_profile)
+            else {
+                return Err(Error::InvalidResponse);
+            };
+            safe_profile(account)
         } else {
             None
         };
-        let mut snapshot = Snapshot {
+        let snapshot = Snapshot {
             provider_id: observation.provider_id,
             label: observation.label,
             profile,
@@ -1753,37 +2112,52 @@ impl Service {
         }
         {
             let mut observations = self.observations.lock().map_err(|_| Error::Worker)?;
+            let mut merged = snapshot.clone();
+            let mut carried_at = BTreeMap::new();
             if let Some(current) = observations.get(&key) {
-                if current.updated_at > snapshot.updated_at {
+                if current.snapshot.updated_at > snapshot.updated_at {
                     return Ok(());
                 }
-                if snapshot.provider_id.0 == "anthropic".into() {
-                    let retained = current
-                        .windows
-                        .iter()
-                        .filter(|window| {
-                            exhausted_window(window, snapshot.updated_at.get())
-                                && !snapshot
-                                    .windows
-                                    .iter()
-                                    .any(|reported| reported.id == window.id)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    snapshot.windows.extend(retained);
+                if snapshot.provider_id.0.as_str() == Some("anthropic")
+                    && snapshot.source.as_str() == Some("response_headers")
+                    && current.snapshot.source == snapshot.source
+                {
+                    for window in current.snapshot.windows.iter().filter(|window| {
+                        exhausted_window(window, snapshot.updated_at.get())
+                            && !snapshot
+                                .windows
+                                .iter()
+                                .any(|reported| reported.id == window.id)
+                    }) {
+                        carried_at.insert(
+                            window.id.clone(),
+                            current
+                                .carried_at
+                                .get(&window.id)
+                                .copied()
+                                .unwrap_or(current.snapshot.updated_at),
+                        );
+                        merged.windows.push(window.clone());
+                    }
                 }
-                if current == &snapshot {
+                if current.snapshot == merged && current.carried_at == carried_at {
                     return Ok(());
                 }
             }
-            observations.insert(key, snapshot.clone());
+            observations.insert(
+                key,
+                ObservedSnapshot {
+                    snapshot: merged,
+                    carried_at,
+                },
+            );
             if observations.len() > 256 {
                 let now = snapshot.updated_at.get();
-                observations.retain(|_, value| current_observation(value, now).is_some());
+                observations.retain(|_, value| current_observation(&value.snapshot, now).is_some());
                 while observations.len() > 256 {
                     let Some(oldest) = observations
                         .iter()
-                        .min_by_key(|(_, value)| value.updated_at)
+                        .min_by_key(|(_, value)| value.snapshot.updated_at)
                         .map(|(key, _)| key.clone())
                     else {
                         break;
@@ -1798,14 +2172,14 @@ impl Service {
         state.revision = state.revision.wrapping_add(1);
         drop(state);
         if let Some(account) = &profile_source {
-            self.alert(&snapshot, account, snapshot.updated_at.get());
+            self.alert(&snapshot, account, snapshot.updated_at.get(), None);
         }
         self.notify_changes();
         Ok(())
     }
     fn forecast_snapshot(
         &self,
-        snapshots: &[(Snapshot, Option<LosslessString>)],
+        snapshots: &[PreparedQuota],
         location: bool,
         now: NonNegativeInt,
         local_rates: Option<Vec<usage_forecast::LocalRate>>,
@@ -1815,14 +2189,27 @@ impl Service {
         let quotas = Some({
             snapshots
                 .iter()
-                .filter(|(snapshot, _)| snapshot.source != "local_session".into())
-                .flat_map(|(snapshot, account)| {
+                .filter(|quota| quota.snapshot.source.as_str() != Some("local_session"))
+                .flat_map(|quota| {
                     let history = &history;
-                    snapshot.windows.iter().map(move |window| {
-                        let semantics = super::forecast::semantics(&snapshot.provider_id, window);
-                        let pace = (snapshot.status == "available".into()
-                            && snapshot.updated_at.get() <= as_of
-                            && as_of - snapshot.updated_at.get() <= super::forecast::FRESHNESS)
+                    quota.snapshot.windows.iter().map(move |window| {
+                        let evidence = quota
+                            .window_sources
+                            .get(&window.id)
+                            .unwrap_or(&quota.snapshot);
+                        let semantics = super::forecast::semantics(&evidence.provider_id, window);
+                        let estimate = history.quota(super::forecast::QuotaRequest {
+                            account: quota.account.as_ref(),
+                            snapshot: evidence,
+                            window,
+                            now: as_of,
+                            semantics,
+                            whole_window_mean: false,
+                        });
+                        let pace = (estimate.state != "exhausted"
+                            && evidence.status.as_str() == Some("available")
+                            && evidence.updated_at.get() <= as_of
+                            && as_of - evidence.updated_at.get() <= super::forecast::FRESHNESS)
                             .then(|| super::pace::pace(window, semantics, as_of))
                             .flatten()
                             .map(|pace| usage_forecast::Pace {
@@ -1832,17 +2219,9 @@ impl Service {
                                     .exhaustion_at
                                     .and_then(|at| NonNegativeInt::new(at).ok()),
                             });
-                        let estimate = history.quota(super::forecast::QuotaRequest {
-                            account: account.as_ref(),
-                            snapshot,
-                            window,
-                            now: as_of,
-                            semantics,
-                            whole_window_mean: false,
-                        });
                         usage_forecast::Quota {
-                            provider_id: snapshot.provider_id.clone(),
-                            profile: snapshot.profile.clone().map(model::ProfileName),
+                            provider_id: quota.snapshot.provider_id.clone(),
+                            profile: quota.snapshot.profile.clone().map(model::ProfileName),
                             window_id: window.id.clone(),
                             unit: provider_usage::Unit(window.unit.clone()),
                             source: provider_usage::Source(estimate.source),
@@ -1888,8 +2267,28 @@ impl Service {
             }
         }
     }
-    fn alert(&self, snapshot: &Snapshot, account: &LosslessString, now: i64) {
+    fn alert(
+        &self,
+        snapshot: &Snapshot,
+        account: &LosslessString,
+        now: i64,
+        observed: Option<&Snapshot>,
+    ) {
+        if snapshot.status.as_str() != Some("available") {
+            return;
+        }
         for window in &snapshot.windows {
+            if observed.is_some_and(|observation| {
+                observation.provider_id.0.as_str() == Some("anthropic")
+                    && observation.source.as_str() == Some("response_headers")
+                    && observation.windows.iter().any(|reported| {
+                        reported.id == window.id
+                            && (observation.updated_at >= snapshot.updated_at
+                                || exhausted_window(reported, now))
+                    })
+            }) {
+                continue;
+            }
             self.alerts.offer(AlertJob {
                 observation: super::pace_alerts::Observation {
                     account: account.clone(),
@@ -2042,7 +2441,9 @@ impl Service {
                         let mut request = self
                             .client
                             .get(format!("{base}/wham/usage"))
-                            .and_then(|req| req.bearer_auth(&key));
+                            .and_then(|req| req.bearer_auth(&key))
+                            .and_then(|req| req.header("OAI-Product-Sku", "CODEX"))
+                            .and_then(|req| req.header("originator", codex_originator()));
                         if let Some(account) = oauth
                             .metadata
                             .as_ref()
@@ -2307,6 +2708,17 @@ impl Service {
         }
     }
 }
+fn record_refresh(result: Result<Snapshot, Error>) -> Result<Snapshot, Error> {
+    use ycoding_store::analytics::operations::{Metric, Outcome, record};
+    let outcome = match &result {
+        Ok(snapshot) if snapshot.status.as_str() == Some("available") => Outcome::Ok,
+        Err(Error::Timeout) => Outcome::Timeout,
+        Err(Error::ClientUnavailable) | Ok(_) => return result,
+        Err(_) => Outcome::Failed,
+    };
+    record(Metric::ProviderQuotaRefresh, 1, outcome);
+    result
+}
 fn utc_starts(now: i64) -> (i64, i64) {
     let day = now.div_euclid(86400000);
     let week = day - (day + 3).rem_euclid(7);
@@ -2327,6 +2739,34 @@ fn utc_starts(now: i64) -> (i64, i64) {
 fn observed(at: i64) -> NonNegativeInt {
     NonNegativeInt::new(at).expect("observation times come from validated snapshot times")
 }
+fn supports_quota_staging(store: &ycoding_store::Client) -> bool {
+    use ycoding_store::{
+        TableSpec, analytics,
+        resources::{ProviderQuotaSampleTable, ProviderQuotaSnapshotTable},
+    };
+    let tables = store.catalog().tables();
+    [
+        ProviderQuotaSnapshotTable::NAME,
+        ProviderQuotaSampleTable::NAME,
+        analytics::DeliveryTable::NAME,
+        analytics::IntentTable::NAME,
+    ]
+    .into_iter()
+    .all(|name| tables.iter().any(|table| table.name == name))
+}
+fn visible_nonempty(value: &LosslessString) -> bool {
+    value.to_utf8().is_ok_and(|text| !text.trim().is_empty())
+}
+fn has_at(value: &LosslessString) -> bool {
+    value.code_units().any(|unit| unit == u16::from(b'@'))
+}
+fn codex_originator() -> String {
+    std::env::var("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Codex Desktop".to_owned())
+}
 fn valid_organization_uuid(value: &str) -> bool {
     let groups = value.split('-').collect::<Vec<_>>();
     if groups.len() != 5
@@ -2345,17 +2785,18 @@ fn valid_organization_uuid(value: &str) -> bool {
             .next()
             .is_some_and(|c| matches!(c, '8' | '9' | 'a' | 'b' | 'A' | 'B'))
 }
-fn merge_claude_observation(observation: &Snapshot, fetched: &Snapshot, now: i64) -> Snapshot {
-    let Some(mut observation) = current_observation(observation, now) else {
-        return fetched.clone();
-    };
+fn merge_claude_observation(
+    mut observation: Snapshot,
+    fetched: &Snapshot,
+    now: i64,
+) -> (Snapshot, Vec<provider_usage::Window>) {
     if observation.updated_at < fetched.updated_at {
         observation
             .windows
             .retain(|window| exhausted_window(window, now));
     }
     if observation.windows.is_empty() {
-        return fetched.clone();
+        return (fetched.clone(), vec![]);
     }
     let mut windows = observation.windows.clone();
     windows.extend(
@@ -2369,21 +2810,21 @@ fn merge_claude_observation(observation: &Snapshot, fetched: &Snapshot, now: i64
         && fetched.status == "available".into()
         && fetched.message.is_none()
     {
-        return observation;
+        let observed_windows = observation.windows.clone();
+        return (observation, observed_windows);
     }
     let mut merged = fetched.clone();
     merged.windows = windows;
     if fetched.status == "stale".into() || now - fetched.updated_at.get() >= 300_000 {
         merged.status = "stale".into();
     }
-    merged
+    (merged, observation.windows)
 }
 fn cache_key(provider: &provider::Id, credential: &Info) -> String {
     format!(
-        "{:?}:{:?}:{}",
+        "{:?}:{:?}",
         provider,
-        credential.id(),
-        credential.account_generation()
+        super::super::account_identity(credential)
     )
 }
 fn safe_profile(credential: &Info) -> Option<LosslessString> {
@@ -2404,9 +2845,10 @@ fn current_observation(snapshot: &Snapshot, now: i64) -> Option<Snapshot> {
     }
     Some(snapshot)
 }
-fn exhausted_window(window: &provider_usage::Window, now: i64) -> bool {
+pub(super) fn exhausted_window(window: &provider_usage::Window, now: i64) -> bool {
     window.unit == "percent".into()
         && window.used.is_some_and(|used| used >= 100.0)
+        && window.unlimited != Some(true)
         && window.reset_at.is_some_and(|reset| reset.get() > now)
 }
 fn unavailable(
@@ -2479,6 +2921,168 @@ mod pure_read_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_schema::{DomainDecode, parse_json};
     use ycoding_store::{Metadata, Options, Store, native};
+
+    #[compio::test]
+    async fn prepared_forecast_keeps_a_partial_rejection_scoped_to_its_account_and_source() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([78; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let provider = provider::Id("anthropic".into());
+        let service = Service::new(credentials.clone(), Endpoints::default())
+            .unwrap()
+            .with_store(store.client());
+        let views = crate::usage_view::Service::new(
+            crate::session::store::Service::new(store.client()),
+            None,
+        );
+        let location =
+            location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap();
+        let reset = 3_600_000;
+        let make_window = |id: &str, used| provider_usage::Window {
+            used: Some(used),
+            reset_at: Some(observed(reset)),
+            ..super::super::window(id, "Fixture", "percent")
+        };
+        for profile in ["first", "second"] {
+            credentials
+                .create(
+                    profile.into(),
+                    provider.0.clone(),
+                    Some(profile.into()),
+                    ycoding_store::resources::Secret::new(
+                        parse_json(r#"{"type":"key","key":"synthetic-key"}"#).unwrap(),
+                    )
+                    .unwrap(),
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        for credential in credentials.list(&provider.0).unwrap() {
+            let now = 1_200_000;
+            let mut cached = empty(
+                provider.clone(),
+                "Claude",
+                now,
+                "provider_internal_api",
+                "best_effort",
+            );
+            cached.windows = vec![
+                make_window("five-hour", 20.0),
+                make_window("seven-day", 10.0),
+            ];
+            service
+                .cache
+                .get(
+                    cache_key(&provider, &credential),
+                    credential.generation(),
+                    now,
+                    60_000,
+                    false,
+                    || async { Ok(cached) },
+                )
+                .await
+                .unwrap();
+            if credential.label().as_str() != Some("first") {
+                continue;
+            }
+            let account = Some(super::super::super::account_identity(&credential));
+            for (at, window) in [
+                (60_000, make_window("five-hour", 100.0)),
+                (now, make_window("seven-day", 25.0)),
+            ] {
+                service
+                    .observe(
+                        Observation {
+                            provider_id: provider.clone(),
+                            label: "Claude".into(),
+                            source: "response_headers".into(),
+                            stability: "observed".into(),
+                            observed_at: observed(at),
+                            windows: vec![window],
+                        },
+                        account.clone(),
+                    )
+                    .unwrap();
+            }
+        }
+        service
+            .observe(
+                Observation {
+                    provider_id: provider.clone(),
+                    label: "Claude".into(),
+                    source: "response_headers".into(),
+                    stability: "observed".into(),
+                    observed_at: observed(1_200_000),
+                    windows: vec![make_window("five-hour", 100.0)],
+                },
+                None,
+            )
+            .unwrap();
+        service
+            .publish(
+                &views,
+                &location,
+                1,
+                std::slice::from_ref(&provider),
+                observed(1_201_000),
+            )
+            .await
+            .unwrap();
+        let published = service.read_prepared(&location, 1).unwrap().unwrap();
+        let quotas = published.backend.quotas.as_ref().unwrap();
+        let get = |profile: &str, window: &str| {
+            quotas
+                .iter()
+                .find(|quota| {
+                    quota.profile.as_ref().and_then(|p| p.0.as_str()) == Some(profile)
+                        && quota.window_id.as_str() == Some(window)
+                })
+                .unwrap()
+        };
+        let rejected = get("first", "five-hour");
+        assert_eq!(rejected.state.0.as_str(), Some("exhausted"));
+        assert_eq!(rejected.source.0.as_str(), Some("response_headers"));
+        assert_eq!(rejected.updated_at.get(), 60_000);
+        let samples = store
+            .snapshot()
+            .unwrap()
+            .scan::<ycoding_store::resources::ProviderQuotaSampleTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                16,
+            )
+            .unwrap();
+        assert!(
+            samples
+                .iter()
+                .any(|sample| sample.window_id.as_str() == Some("five-hour")
+                    && sample.source.as_str() == Some("response_headers")
+                    && sample.observed_at == 60_000
+                    && sample.used == Some(100.0))
+        );
+
+        assert_eq!(rejected.exhaustion_at, None);
+        assert_eq!(rejected.pace, None);
+        assert_ne!(
+            get("first", "seven-day").state.0.as_str(),
+            Some("exhausted")
+        );
+        let other = get("second", "five-hour");
+        assert_ne!(other.state.0.as_str(), Some("exhausted"));
+        assert_eq!(other.source.0.as_str(), Some("provider_internal_api"));
+        let unbound = quotas.iter().find(|quota| quota.profile.is_none()).unwrap();
+        assert_eq!(unbound.reason, Some("Quota account is unbound".into()));
+        assert_eq!(
+            published.providers[published.primary[&provider]].profile,
+            Some("second".into())
+        );
+        service.shutdown().await.unwrap();
+    }
 
     #[compio::test]
     async fn read_prepared_is_pure_survives_unrelated_commits_and_refresh_until_revocation() {

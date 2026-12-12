@@ -785,6 +785,7 @@ impl Workspace {
         Ok(lease.at(self.session_at(&lease, id).await?.item))
     }
 
+    #[cfg(test)]
     pub(crate) async fn transcript(
         &self,
         id: &str,
@@ -799,23 +800,66 @@ impl Workspace {
     ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
+        let value = self.snapshot_page(&lease, id, before, None).await?;
+        let page = transcript_paging::Page::parse(&value, id)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: Self::project_transcript(page)?,
+        }))
+    }
+
+    async fn snapshot_page(
+        &self,
+        lease: &Lease,
+        id: &str,
+        before: Option<&str>,
+        known_head: Option<&str>,
+    ) -> Result<Value, WorkspaceError> {
         let mut query = json!({"limit":100});
         if let Some(before) = before {
             query["before"] = json!(before);
         }
-        let value = self
+        if let Some(known_head) = known_head {
+            query["knownHead"] = json!(known_head);
+        }
+        let mut value = self
             .read(
-                &lease,
+                lease,
                 "session.snapshot",
                 session_scope(id),
                 json!({"params":{"sessionID":id},"query":query}),
             )
             .await?;
-        let page = transcript_paging::Page::parse(field(&value, "data")?, id)?;
-        Ok(lease.at(SessionData {
-            session_id: id.into(),
-            data: Self::project_transcript(page)?,
-        }))
+        Ok(value.get_mut("data").ok_or(INVALID_DATA)?.take())
+    }
+
+    pub(crate) async fn transcript_head(
+        &self,
+        lease: &Lease,
+        id: &str,
+        known_head: Option<&str>,
+    ) -> Result<(SessionRecord, transcript_paging::Page), WorkspaceError> {
+        validate_session(id)?;
+        let value = self.snapshot_page(lease, id, None, known_head).await?;
+        let mut page = transcript_paging::Page::parse(&value, id)?;
+        if let Some((origin, epoch)) = lease.client.snapshot_head_source() {
+            if page.epoch != epoch {
+                return Err(INVALID_DATA);
+            }
+            if let Some(head) = &mut page.head {
+                if head.unchanged && known_head != Some(head.token.as_str()) {
+                    return Err(INVALID_DATA);
+                }
+                if known_head.is_some() {
+                    head.origin = Some(origin.clone());
+                }
+            }
+        } else if page.is_unchanged() {
+            return Err(INVALID_DATA);
+        } else {
+            page.head = None;
+        }
+        Ok((session_record(field(&value, "session")?)?, page))
     }
 
     pub(crate) fn project_transcript(

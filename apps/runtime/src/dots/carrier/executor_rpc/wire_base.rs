@@ -623,6 +623,10 @@ fn encode_capabilities(capabilities: &EnvironmentCapabilities) -> JsonValue {
             "networkProxyReviewDomains",
             capabilities.network_proxy_review_domains,
         ),
+        (
+            "networkProxyTransparentTcp",
+            capabilities.network_proxy_transparent_tcp,
+        ),
         ("credentialMasking", capabilities.credential_masking),
         (
             "credentialMaskingCustomProviders",
@@ -683,6 +687,11 @@ pub fn unbacked_capability(
         (
             "networkProxyReviewDomains",
             advertised(capabilities.network_proxy_review_domains),
+            features.network_proxy,
+        ),
+        (
+            "networkProxyTransparentTcp",
+            advertised(capabilities.network_proxy_transparent_tcp),
             features.network_proxy,
         ),
         (

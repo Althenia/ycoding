@@ -34,6 +34,7 @@ pub fn retained(tx: &mut Write<'_>, request: &Request) -> Result<(), Error> {
             prompt_cache_key: LosslessString::from_utf16(
                 request.prompt_cache_key.code_units().take(8).collect(),
             ),
+            usage_reported: Some(1),
             cache_read_reported: request.cache_read_reported,
             tokens: request.tokens.clone(),
             cost: request.cost,

@@ -643,7 +643,7 @@ async fn diagnostics_report_the_latest_measured_assistant_step() {
         assert_eq!(speed.recent.items.len(), 1);
         let snapshot: v5::SessionSnapshotResult = success(client.call("session.snapshot", session_scope("ses_state_diag"), v5::SessionSnapshotRequest {
             params: v5::SessionSnapshotRequestParams { session_id: text("ses_state_diag") },
-            query: v5::SessionSnapshotQuery { limit: Some(100), before: None },
+            query: v5::SessionSnapshotQuery { limit: Some(100), before: None, known_head: None },
         }.encode_to_vec()).await);
         assert_eq!(snapshot.data.generation_speed, Some(speed));
 

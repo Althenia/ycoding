@@ -174,6 +174,22 @@ async fn an_attached_connection_reaches_the_backend() {
             .process_id,
         Text::from("p1")
     );
+    let batch = handler
+        .get_metadata_batch(
+            FsGetMetadataBatchParams {
+                paths: vec![Text::from(FILE)],
+                follow_symlinks: Some(true),
+                sandbox: None,
+            },
+            context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.results.len(), 1);
+    assert!(matches!(
+        batch.results[0],
+        FsGetMetadataBatchItem::Ok(FsGetMetadataResult { is_file: true, .. })
+    ));
     assert_eq!(handler.features(), full_features());
     assert!(environment_info_of(&handler)().await.is_ok());
 }

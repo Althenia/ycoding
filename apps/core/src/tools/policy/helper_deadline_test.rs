@@ -250,7 +250,7 @@ impl World {
             .unwrap();
         for (kind, expected) in [
             ("session.usage.recorded.1", usize::from(usage)),
-            ("session.provider.request.recorded.1", 1),
+            ("session.provider.request.recorded.2", 1),
         ] {
             let matching = events
                 .iter()
@@ -292,7 +292,7 @@ impl World {
                 .iter()
                 .all(|event| !matches!(
                     event.type_.as_str(),
-                    Some("session.usage.recorded.1" | "session.provider.request.recorded.1")
+                    Some("session.usage.recorded.1" | "session.provider.request.recorded.2")
                 ))
         );
         assert_eq!(self.stopped.load(Ordering::SeqCst), 1);
@@ -663,7 +663,7 @@ async fn helper_drop_during_queued_settlement_keeps_both_ledger_events() {
     world.store.observe_events(move |events| {
         if !events
             .iter()
-            .any(|event| event.type_.as_str() == Some("session.provider.request.recorded.1"))
+            .any(|event| event.type_.as_str() == Some("session.provider.request.recorded.2"))
         {
             return true;
         }

@@ -1340,6 +1340,12 @@ const DIRECT_ROWS: &[Row] = &[
         &[],
     ),
     (
+        "monitoring_get",
+        Some("monitoring.get"),
+        "Read live machine health and prepared diagnostic evidence. Regression comparisons are hypotheses, not causes.",
+        &[],
+    ),
+    (
         "telemetry_list",
         Some("telemetry.list"),
         "List recorded local telemetry entries.",

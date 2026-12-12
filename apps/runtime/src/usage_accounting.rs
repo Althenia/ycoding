@@ -18,7 +18,7 @@ use ycoding_core::ycoding_schema::{
 };
 use ycoding_protocol::v5;
 
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 11] = [
     "step",
     "title",
     "goal",
@@ -26,6 +26,10 @@ const SOURCES: [&str; 7] = [
     "decision",
     "prediction",
     "prompt",
+    "harness-probe",
+    "harness-propose",
+    "harness-compose",
+    "harness-reflect",
 ];
 const PROVENANCES: [&str; 2] = ["recorded", "current_catalog"];
 const STATUSES: [&str; 2] = ["settled", "so-far"];
@@ -92,7 +96,7 @@ async fn read<T: Send + 'static>(
     let sessions = core.sessions.clone();
     let retention = core.retention.clone();
     let active = core.execution.active().into_iter().collect::<BTreeSet<_>>();
-    ycoding_core::exec::spawn_blocking(move || {
+    ycoding_core::exec::spawn_read_blocking(move || {
         read(
             &sessions,
             &Context {

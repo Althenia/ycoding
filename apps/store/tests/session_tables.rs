@@ -3758,3 +3758,144 @@ fn event_empty_owner_preserves_ts_truthiness_without_coercing_null_identity() {
         Some("".into())
     );
 }
+
+#[test]
+fn projection_keys_include_message_owners_and_state_primary_keys() {
+    let store = store();
+    store
+        .submit(|tx| {
+            session::SessionTable::put(tx, &record("s"))?;
+            session::SessionTable::put(tx, &record("t"))?;
+            session::RevisionTable::put(tx, &revision(0))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    store.observe_projections(move |_, keys, _, _| {
+        sender.send(keys.to_vec()).unwrap();
+        true
+    });
+    let index = "session_message_session_seq_idx";
+    let key = session::MessageTable::primary_key(&message("msg", 1));
+    let old = tuple_key(&[KeyPart::String(&"s".into()), KeyPart::I64(1)]);
+    let new = tuple_key(&[KeyPart::String(&"t".into()), KeyPart::I64(2)]);
+    store
+        .submit(|tx| session::MessageTable::put(tx, &message("msg", 1)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        vec![
+            (index, old.clone()),
+            (session::MessageTable::NAME, key.clone())
+        ]
+    );
+    store
+        .submit(|tx| {
+            let mut row = message("msg", 1);
+            row.time_updated = 4;
+            session::MessageTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        vec![
+            (index, old.clone()),
+            (session::MessageTable::NAME, key.clone())
+        ]
+    );
+    store
+        .submit(|tx| {
+            let mut row = message("msg", 2);
+            row.session_id = "t".into();
+            session::MessageTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        vec![
+            (index, old),
+            (index, new.clone()),
+            (session::MessageTable::NAME, key.clone())
+        ]
+    );
+    store
+        .submit(|tx| {
+            let mut other = message("other", 3);
+            other.session_id = "t".into();
+            session::MessageTable::put(tx, &other)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    receiver.try_recv().unwrap();
+    let conflict = store
+        .submit(|tx| {
+            let mut row = message("msg", 3);
+            row.session_id = "t".into();
+            session::MessageTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait();
+    assert!(matches!(conflict, Err(Error::UniqueViolation { .. })));
+    assert!(receiver.try_recv().is_err());
+    let delete_key = key.clone();
+    store
+        .submit(move |tx| tx.delete::<session::MessageTable>(&delete_key))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        vec![(index, new), (session::MessageTable::NAME, key)]
+    );
+    store
+        .submit(|tx| {
+            let mut row = context();
+            row.manifest_digest = None;
+            session::ContextStateTable::put(tx, &row)?;
+            session::InstructionStateTable::put(
+                tx,
+                &session::InstructionState {
+                    session_id: "s".into(),
+                    epoch_start: 0,
+                    through_seq: 0,
+                    initial_values: session::Document::new(
+                        ycoding_schema::parse_json("{}").unwrap(),
+                    )
+                    .unwrap(),
+                    current_values: session::Document::new(
+                        ycoding_schema::parse_json("{}").unwrap(),
+                    )
+                    .unwrap(),
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let state_keys = receiver.try_recv().unwrap();
+    assert_eq!(
+        state_keys,
+        vec![
+            (session::ContextStateTable::NAME, s("s")),
+            (session::InstructionStateTable::NAME, s("s"))
+        ]
+    );
+    store
+        .submit(|tx| {
+            tx.delete::<session::ContextStateTable>(&s("s"))?;
+            tx.delete::<session::InstructionStateTable>(&s("s"))?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(receiver.try_recv().unwrap(), state_keys);
+}

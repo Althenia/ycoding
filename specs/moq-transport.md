@@ -43,11 +43,13 @@ Over WebTransport each subgroup maps to its own QUIC unidirectional stream with 
 | Track | Direction | Subgroups | Delivery | MoQ priority |
 | --- | --- | --- | --- | --- |
 | `control` | both | `0` | Reliable and ordered: Hello, Ready, Request, Result, StreamEnd, and Control | `0` |
-| `index` | runtime → client | `0` | Reliable and ordered small notices for visible Sessions | `1` |
+| `index` | runtime → client | `0` | Reliable and ordered small notices for visible Sessions and runtime-scoped changes | `1` |
 | `session/<sessionID>/live` | runtime → client | `0` (`durable`) | Reliable and ordered durable events of that Session | `1` |
 | | | allocated varint `>= 1` | Text/reasoning deltas and tool-input deltas/progress, droppable | `2` |
 | `session/<sessionID>/log/<subscriptionID>` | runtime → client | `0` | One `session.log` replay or follow cursor; never shared | `1` |
 | `bulk/<transferID>` | both | `0` | BulkStart, BulkPiece, BulkEnd | `3` |
+
+For a Location Form, a local `IndexNotice` carries the event's directory and optional workspace ID so clients invalidate only that Location. Remote notices do not carry that Location placement.
 
 ### Subgroup headers, priorities and object framing
 

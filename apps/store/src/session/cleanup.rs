@@ -235,6 +235,45 @@ pub fn has_expired_facts(snapshot: &Snapshot, cutoff: i64) -> Result<bool, Error
         .is_empty())
 }
 
+pub fn delete_expired_quota_samples(tx: &mut Write<'_>, cutoff: i64) -> Result<usize, Error> {
+    let upper = tuple_key(&[KeyPart::I64(cutoff)]);
+    let rows = tx.index_range::<crate::resources::ProviderQuotaSampleTable>(
+        "provider_quota_sample_observed_at_idx",
+        IndexQuery {
+            lower: Bound::Unbounded,
+            upper: Bound::Excluded(&upper),
+            prefix: None,
+            order: IndexOrder::Ascending,
+            after: None,
+            limit: CLEANUP_ROWS,
+        },
+    )?;
+    for row in &rows {
+        crate::resources::ProviderQuotaSampleTable::delete(
+            tx,
+            &crate::resources::ProviderQuotaSampleTable::primary_key(&row.record),
+        )?;
+    }
+    Ok(rows.len())
+}
+
+pub fn has_expired_quota_samples(snapshot: &Snapshot, cutoff: i64) -> Result<bool, Error> {
+    let upper = tuple_key(&[KeyPart::I64(cutoff)]);
+    Ok(!snapshot
+        .index_range::<crate::resources::ProviderQuotaSampleTable>(
+            "provider_quota_sample_observed_at_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Excluded(&upper),
+                prefix: None,
+                order: IndexOrder::Ascending,
+                after: None,
+                limit: 1,
+            },
+        )?
+        .is_empty())
+}
+
 fn is_expired_external_invocation(row: &ExternalInvocation, cutoff: i64) -> bool {
     matches!(
         row.state.as_str(),
@@ -488,14 +527,14 @@ mod tests {
 
         assert!(has_expired_external_invocations(&store.snapshot().unwrap(), cutoff).unwrap());
         let first = store
-            .submit(move |tx| delete_expired_external_invocations(tx, cutoff))
+            .submit_background(move |tx| delete_expired_external_invocations(tx, cutoff))
             .unwrap()
             .wait()
             .unwrap();
         assert_eq!(first, CLEANUP_ROWS);
 
         let second = store
-            .submit(move |tx| delete_expired_external_invocations(tx, cutoff))
+            .submit_background(move |tx| delete_expired_external_invocations(tx, cutoff))
             .unwrap()
             .wait()
             .unwrap();

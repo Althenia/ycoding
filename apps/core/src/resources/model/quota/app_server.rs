@@ -17,7 +17,7 @@ pub async fn load_app_server(
     label: &str,
     now: i64,
 ) -> Result<Snapshot, Error> {
-    let timeout = input.timeout_ms.unwrap_or(5000.0);
+    let timeout = input.timeout_ms.unwrap_or(3000.0);
     if !timeout.is_finite() {
         return Err(Error::InvalidResponse);
     }
@@ -52,7 +52,14 @@ pub async fn load_app_server(
             .write(&object(&[("method", "initialized".encode())]))
             .await?;
         let result = process
-            .call("account/rateLimits/read", None, timeout)
+            .call(
+                "account/rateLimits/read",
+                Some(object(&[(
+                    "excludeResetCreditDetails",
+                    JsonValue::Bool(true),
+                )])),
+                timeout,
+            )
             .await?;
         normalize_codex(
             provider,

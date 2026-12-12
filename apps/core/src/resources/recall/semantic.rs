@@ -301,9 +301,11 @@ impl Semantic {
         &self,
         query: &[f32],
         candidates: impl Iterator<Item = (&'a str, &'a str, &'a [String])>,
-    ) -> HashMap<String, f32> {
+    ) -> (HashMap<String, f32>, usize) {
         let mut out = HashMap::new();
+        let mut eligible = 0;
         for (key, doc_hash, chunks) in candidates {
+            eligible += 1;
             let mut best: Option<f32> = None;
             for hash in chunks {
                 if let Some(vector) = self.shared.cache.get(hash) {
@@ -320,7 +322,7 @@ impl Semantic {
                 out.insert(key.to_owned(), score);
             }
         }
-        out
+        (out, eligible)
     }
 }
 
@@ -436,6 +438,30 @@ mod tests {
     use super::super::provision::tests::{FIXTURE, scratch, serve};
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn score_chunks_reports_eligible_and_cached_documents() {
+        let semantic = Semantic::new(Config::new(PathBuf::new(), None));
+        semantic
+            .cache()
+            .insert("chunk", vec![1.0; provision::DIMENSIONS]);
+        let chunks = vec!["chunk".to_owned()];
+        let missing: Vec<String> = Vec::new();
+        let (scores, eligible) = semantic.score_chunks(
+            &[1.0; provision::DIMENSIONS],
+            [
+                ("cached", "document", chunks.as_slice()),
+                ("missing", "absent", missing.as_slice()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(eligible, 2);
+        assert_eq!(scores.len(), 1);
+        assert!(scores.contains_key("cached"));
+        let (scores, eligible) = semantic.score_chunks(&[], std::iter::empty());
+        assert_eq!(eligible, 0);
+        assert!(scores.is_empty());
+    }
 
     #[compio::test]
     async fn install_provisions_the_pin_and_lets_a_failed_load_retry() {

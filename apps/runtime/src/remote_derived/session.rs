@@ -122,34 +122,38 @@ pub async fn economics(
     for id in &selected_ids {
         members.push(target::member_async(core, &root, id, true).await?);
     }
-    let items = members
-        .iter()
-        .map(|member| {
-            let diagnostics = core
-                .sessions
-                .step_diagnostics(&member.id)
-                .map_err(|_| target::error(10, "Session diagnostics unavailable"))?;
-            let occupancy = diagnostics.as_ref().and_then(|value| value.occupancy);
-            let diagnostics = diagnostics.as_ref().map(|value| &value.info);
-            let wire = convert::session_info(member)
-                .map_err(|_| target::error(15, "Session is unrepresentable"))?;
-            Ok(v5::SessionTeamEconomicsResultDataItem {
-                session_id: wire.id,
-                cost: wire.cost,
-                tokens: wire.tokens,
-                context_total: occupancy.map(|value| value.get() as f64),
-                context_limit: diagnostics
-                    .and_then(|value| value.context.limit.map(|value| value.get() as f64)),
-                cache_hit_ratio: diagnostics.and_then(|value| value.cache.hit_ratio),
-                cache_read: diagnostics
-                    .filter(|value| value.cache.read_reported)
-                    .map(|value| value.tokens.cache_read.get() as f64),
-                cache_write: diagnostics
-                    .filter(|value| value.cache.write_reported)
-                    .map(|value| value.tokens.cache_write.get() as f64),
+    let sessions = core.sessions.clone();
+    let items = ycoding_core::exec::spawn_read_blocking(move || {
+        members
+            .iter()
+            .map(|member| {
+                let diagnostics = sessions
+                    .step_diagnostics(&member.id)
+                    .map_err(|_| target::error(10, "Session diagnostics unavailable"))?;
+                let occupancy = diagnostics.as_ref().and_then(|value| value.occupancy);
+                let diagnostics = diagnostics.as_ref().map(|value| &value.info);
+                let wire = convert::session_info(member)
+                    .map_err(|_| target::error(15, "Session is unrepresentable"))?;
+                Ok(v5::SessionTeamEconomicsResultDataItem {
+                    session_id: wire.id,
+                    cost: wire.cost,
+                    tokens: wire.tokens,
+                    context_total: occupancy.map(|value| value.get() as f64),
+                    context_limit: diagnostics
+                        .and_then(|value| value.context.limit.map(|value| value.get() as f64)),
+                    cache_hit_ratio: diagnostics.and_then(|value| value.cache.hit_ratio),
+                    cache_read: diagnostics
+                        .filter(|value| value.cache.read_reported)
+                        .map(|value| value.tokens.cache_read.get() as f64),
+                    cache_write: diagnostics
+                        .filter(|value| value.cache.write_reported)
+                        .map(|value| value.tokens.cache_write.get() as f64),
+                })
             })
-        })
-        .collect::<Result<_, Failure>>()?;
+            .collect::<Result<_, Failure>>()
+    })
+    .await
+    .map_err(|_| target::error(10, "Session diagnostics unavailable"))??;
     Ok(v5::SessionTeamEconomicsResult {
         data: v5::SessionTeamEconomicsResultData { items },
     })
@@ -511,7 +515,7 @@ async fn platforms(
     let core = invocation.core()?;
     let resolver = core
         .platform
-        .as_ref()
+        .clone()
         .ok_or_else(|| target::error(10, "Location platform services are not composed"))?;
     let children = core
         .sessions
@@ -530,22 +534,38 @@ async fn platforms(
             locations.push(current.location);
         }
     }
-    locations
-        .into_iter()
-        .map(|location| {
-            let services = resolver(&location)
-                .map_err(|_| target::error(10, "Location shell services unavailable"))?;
-            if services.shell.directory()
-                != std::path::Path::new(&convert::readable(location.directory.as_lossless()))
-            {
-                return Err(target::error(
-                    10,
-                    "Shell resolver returned another Location",
-                ));
-            }
-            Ok((location, services))
-        })
-        .collect()
+    let loaded = core.locations.current_sets();
+    let mut resolved = Vec::with_capacity(locations.len());
+    for location in locations {
+        let services = if let Some(platform) = loaded
+            .iter()
+            .find(|services| target::reference(&services.info) == location)
+            .and_then(|services| {
+                services
+                    .production
+                    .as_ref()
+                    .map(|composed| composed.platform.clone())
+            }) {
+            platform
+        } else {
+            let resolver = resolver.clone();
+            let target_location = location.clone();
+            ycoding_core::exec::spawn_read_blocking(move || resolver(&target_location))
+                .await
+                .map_err(|_| target::error(10, "Location shell services unavailable"))?
+                .map_err(|_| target::error(10, "Location shell services unavailable"))?
+        };
+        if services.shell.directory()
+            != std::path::Path::new(&convert::readable(location.directory.as_lossless()))
+        {
+            return Err(target::error(
+                10,
+                "Shell resolver returned another Location",
+            ));
+        }
+        resolved.push((location, services));
+    }
+    Ok(resolved)
 }
 
 fn owner(info: &shell::Info) -> Option<session::Id> {
@@ -633,7 +653,7 @@ pub async fn activity(
     invocation: Invocation,
     request: v5::SessionFamilyActivityRequest,
 ) -> Result<v5::SessionFamilyActivityResult, Failure> {
-    let root = target::session_async(&invocation).await?.0;
+    let root = target::session_recorded_async(&invocation).await?;
     if root.parent_id.is_some() {
         return Err(target::error(5, "Family activity requires a root Session"));
     }
@@ -648,33 +668,32 @@ pub async fn activity(
     let mut members = Vec::with_capacity(ids.len() + 1);
     members.push(root.clone());
     for id in &ids {
-        let member = target::verify_async(core, id).await?.0;
+        let member = target::verify_recorded_async(core, id).await?;
         if member.parent_id.as_ref() != Some(&root.id) {
             return Err(target::error(5, "Session is not a direct family member"));
         }
         members.push(member);
     }
     let executing = core.execution.active().into_iter().collect::<BTreeSet<_>>();
-    let items = members
-        .iter()
-        .map(|member| {
-            let active = executing.contains(&member.id);
-            let activity = if active {
-                let snapshot = core
-                    .sessions
-                    .snapshot(&member.id, 8, None, &core.generation)
-                    .map_err(|_| target::error(10, "Family snapshot unavailable"))?;
-                Some(summarize(&snapshot.messages)?)
-            } else {
-                None
-            };
-            Ok(v5::SessionFamilyActivityResultDataItem {
-                session_id: convert::wire(member.id.as_lossless()),
-                executing: active,
-                activity,
-            })
-        })
-        .collect::<Result<_, Failure>>()?;
+    let mut items = Vec::with_capacity(members.len());
+    for member in members {
+        let active = executing.contains(&member.id);
+        let activity = if active {
+            let snapshot = core
+                .sessions
+                .snapshot_staged_async(&member.id, 8, None, &core.generation)
+                .await
+                .map_err(|_| target::error(10, "Family snapshot unavailable"))?;
+            Some(summarize(&snapshot.messages)?)
+        } else {
+            None
+        };
+        items.push(v5::SessionFamilyActivityResultDataItem {
+            session_id: convert::wire(member.id.as_lossless()),
+            executing: active,
+            activity,
+        });
+    }
     Ok(v5::SessionFamilyActivityResult {
         data: v5::SessionFamilyActivityResultData { items },
     })

@@ -583,12 +583,13 @@ async fn global_forms_are_created_listed_and_settled_in_the_selected_location_on
             .events
             .subscribe(ycoding_core::event_feed::Scope::Global, None, || {})
             .unwrap();
-        let scope = |directory: &str| v5::Scope {
+        let at = |directory: &str, workspace: Option<&str>| v5::Scope {
             target: Some(v5::scope::Target::GlobalForm(v5::GlobalFormScope {
                 directory: text(directory),
-                workspace_id: None,
+                workspace_id: workspace.map(text),
             })),
         };
+        let scope = |directory: &str| at(directory, None);
         let created: v5::SessionFormCreateResult = ask(
             &mut client,
             "session.form.create",
@@ -597,11 +598,15 @@ async fn global_forms_are_created_listed_and_settled_in_the_selected_location_on
         )
         .await;
         assert_eq!(units(&created.data.session_id), "global");
-        for (directory, count) in [("/global/forms/one", 1), ("/global/forms/two", 0)] {
+        for (directory, workspace, count) in [
+            ("/global/forms/one", None, 1),
+            ("/global/forms/two", None, 0),
+            ("/global/forms/one", Some("wrk_other"), 0),
+        ] {
             let list: v5::SessionFormListResult = ask(
                 &mut client,
                 "session.form.list",
-                scope(directory),
+                at(directory, workspace),
                 v5::SessionFormListRequest {
                     params: v5::SessionFormListRequestParams {
                         session_id: text("global"),

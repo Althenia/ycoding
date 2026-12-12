@@ -41,6 +41,16 @@ pub async fn handle<R: Runtime>(
     method: &str,
     params: &Value,
 ) -> Result<Value, Fault> {
+    handle_with_resident(runtime, workspace, method, params, false).await
+}
+
+pub(crate) async fn handle_with_resident<R: Runtime>(
+    runtime: &R,
+    workspace: &Path,
+    method: &str,
+    params: &Value,
+    resident_turns: bool,
+) -> Result<Value, Fault> {
     let empty = json!({});
     let params = if params.is_null() { &empty } else { params };
     let directory = workspace
@@ -81,7 +91,7 @@ pub async fn handle<R: Runtime>(
                 flag(params, "includeTurns")?
             };
             let id = required(params, "threadId")?;
-            let (mut info, turns) = if include_turns {
+            let (mut info, turns) = if include_turns && !resident_turns {
                 history(runtime, id).await?
             } else {
                 (session_read(runtime, "session.get", id).await?, Vec::new())
@@ -403,14 +413,6 @@ fn thread(
     } else {
         json!({"type":"idle"})
     };
-    let preview = turns
-        .iter()
-        .filter_map(|turn| turn["items"].as_array())
-        .flatten()
-        .find(|item| item["type"] == "userMessage")
-        .and_then(|item| item["content"].as_array())
-        .and_then(|content| content.iter().find_map(|part| part["text"].as_str()))
-        .unwrap_or_default();
     let time = &info["time"];
     let model = &info["model"];
     if model.is_null() {
@@ -418,15 +420,31 @@ fn thread(
             "Thread has no configured model or workspace default",
         ));
     }
-    Ok(json!({
+    let mut thread = json!({
         "id":id,"sessionId":id,"cwd":directory,"name":native_string(info,"title")?,
         "parentThreadId":null,
         "projectId":native_string(info,"projectID")?,"forkedFromId":info["fork"]["sessionID"],
         "model":native_string(model,"id")?,"modelProvider":native_string(model,"providerID")?,
         "reasoningEffort":model["variant"],"createdAt":seconds(&time["created"])?,
-        "updatedAt":seconds(&time["updated"])?,"preview":preview,"cliVersion":env!("CARGO_PKG_VERSION"),
-        "source":THREAD_SOURCE,"ephemeral":false,"status":status,"turns":turns
-    }))
+        "updatedAt":seconds(&time["updated"])?,"preview":"","cliVersion":env!("CARGO_PKG_VERSION"),
+        "source":THREAD_SOURCE,"ephemeral":false,"status":status,"turns":[]
+    });
+    set_turns(&mut thread, turns);
+    Ok(thread)
+}
+
+pub(crate) fn set_turns(thread: &mut Value, turns: Vec<Value>) {
+    let preview = turns
+        .iter()
+        .filter_map(|turn| turn["items"].as_array())
+        .flatten()
+        .find(|item| item["type"] == "userMessage")
+        .and_then(|item| item["content"].as_array())
+        .and_then(|content| content.iter().find_map(|part| part["text"].as_str()))
+        .unwrap_or_default()
+        .to_owned();
+    thread["preview"] = json!(preview);
+    thread["turns"] = json!(turns);
 }
 
 fn seconds(value: &Value) -> Result<i64, Fault> {
@@ -511,4 +529,76 @@ fn native_string<'a>(value: &'a Value, key: &str) -> Result<&'a str, Fault> {
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Fault::internal(&format!("Runtime did not report {key}")))
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Fixture(Mutex<Vec<&'static str>>);
+
+    impl Runtime for Fixture {
+        async fn call(
+            &self,
+            operation: &'static str,
+            scope: Scope,
+            body: Value,
+        ) -> Result<Value, Fault> {
+            self.0.lock().unwrap().push(operation);
+            match operation {
+                "session.get" => {
+                    assert_eq!(scope, Scope::Session("ses_one".into()));
+                    assert_eq!(body, json!({"params":{"sessionID":"ses_one"}}));
+                    Ok(
+                        json!({"id":"ses_one","title":"Example","projectID":"prj_one","scope":"bound","location":{"directory":"/fixture"},"time":{"created":1000,"updated":2000},"model":{"id":"model","providerID":"provider"}}),
+                    )
+                }
+                "session.active" => {
+                    assert_eq!(scope, Scope::Machine);
+                    assert_eq!(body, json!({}));
+                    Ok(json!({}))
+                }
+                "session.autonomy.get" => {
+                    assert_eq!(scope, Scope::Session("ses_one".into()));
+                    assert_eq!(body, json!({"params":{"sessionID":"ses_one"}}));
+                    Ok(
+                        json!({"effective":{"permissions":"manual","guardrails":"manual","answers":"manual","guardrailsEnabled":true}}),
+                    )
+                }
+                _ => panic!("unexpected operation {operation}"),
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn resident_turns_skip_history_and_keep_preview() {
+        for method in ["thread/resume", "thread/read"] {
+            let runtime = Fixture(Mutex::new(Vec::new()));
+            let params = if method == "thread/read" {
+                json!({"threadId":"ses_one","includeTurns":true})
+            } else {
+                json!({"threadId":"ses_one"})
+            };
+            let mut response =
+                handle_with_resident(&runtime, Path::new("/fixture"), method, &params, true)
+                    .await
+                    .unwrap();
+            let turns = vec![
+                json!({"id":"turn_one","items":[{"type":"userMessage","content":[{"type":"inputText","text":"First input"}]}]}),
+            ];
+            set_turns(&mut response["thread"], turns.clone());
+            assert_eq!(response["thread"]["turns"], json!(turns));
+            assert_eq!(response["thread"]["preview"], "First input");
+            let calls = runtime.0.lock().unwrap();
+            assert_eq!(
+                calls.as_slice(),
+                if method == "thread/read" {
+                    &["session.get", "session.active"][..]
+                } else {
+                    &["session.get", "session.active", "session.autonomy.get"][..]
+                }
+            );
+        }
+    }
 }

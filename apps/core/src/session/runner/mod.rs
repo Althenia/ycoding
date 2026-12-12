@@ -56,6 +56,7 @@ use ycoding_schema::{
     DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, event, harness::RunOutcome,
     instruction, session, session_message, session_pending, skill as skill_schema,
 };
+use ycoding_store::analytics::operations::{self, Metric};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> i64;
@@ -126,6 +127,7 @@ struct Work {
     continuation_used: bool,
     continuation_generation: Mutex<Option<i64>>,
     fallback: std::sync::atomic::AtomicBool,
+    model_fallback: Mutex<Option<(Metric, bool)>>,
     overflow: std::sync::atomic::AtomicBool,
     reroutable: std::sync::atomic::AtomicBool,
     auth_rejected: std::sync::atomic::AtomicBool,
@@ -166,12 +168,29 @@ impl Work {
             continuation_used,
             continuation_generation: Mutex::new(None),
             fallback: std::sync::atomic::AtomicBool::new(false),
+            model_fallback: Mutex::new(None),
             overflow: std::sync::atomic::AtomicBool::new(false),
             reroutable: std::sync::atomic::AtomicBool::new(false),
             auth_rejected: std::sync::atomic::AtomicBool::new(false),
             text_only,
             start_snapshot,
             queue: publication::Queue::default(),
+        }
+    }
+
+    fn settle_model_fallback(&self, outcome: super::generation_meter::Outcome) {
+        if let Some((metric, true)) = self
+            .model_fallback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let outcome = match outcome {
+                super::generation_meter::Outcome::Completed => operations::Outcome::Ok,
+                super::generation_meter::Outcome::Failed => operations::Outcome::Failed,
+                super::generation_meter::Outcome::Cancelled => operations::Outcome::Cancelled,
+            };
+            operations::record(metric, 1, outcome);
         }
     }
 }
@@ -186,6 +205,7 @@ struct Route {
     primary: Option<ycoding_schema::model::Ref>,
     current: Option<ycoding_schema::model::Ref>,
     tried: Vec<ycoding_schema::model::Ref>,
+    fallback_metric: Option<Metric>,
 }
 struct Reroute<'a> {
     session: &'a session::Id,
@@ -278,6 +298,32 @@ const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const ACP_PARKED: usize = 32;
 const MAX_COMPACTION_RESTARTS: usize = 8;
 
+struct ToolMeasurement {
+    started: std::time::Instant,
+    outcome: Option<ycoding_store::analytics::operations::Outcome>,
+}
+
+impl ToolMeasurement {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            outcome: Some(ycoding_store::analytics::operations::Outcome::Cancelled),
+        }
+    }
+}
+
+impl Drop for ToolMeasurement {
+    fn drop(&mut self) {
+        ycoding_store::analytics::operations::record(
+            ycoding_store::analytics::operations::Metric::ToolMicros,
+            self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            self.outcome
+                .take()
+                .unwrap_or(ycoding_store::analytics::operations::Outcome::Cancelled),
+        );
+    }
+}
+
 struct HarnessRun {
     id: event::Id,
     phase: HarnessRunPhase,
@@ -346,6 +392,7 @@ struct AttemptUsage {
     counts: [f64; 5],
     cost: Option<f64>,
     cost_complete: bool,
+    usage_reported: bool,
 }
 impl Default for AttemptUsage {
     fn default() -> Self {
@@ -353,10 +400,19 @@ impl Default for AttemptUsage {
             counts: [0.0; 5],
             cost: None,
             cost_complete: true,
+            usage_reported: true,
         }
     }
 }
 impl AttemptUsage {
+    fn missing() -> Self {
+        Self {
+            cost_complete: false,
+            usage_reported: false,
+            ..Self::default()
+        }
+    }
+
     fn reported(
         report: &llm::Usage,
         costs: &[ycoding_schema::model::Cost],
@@ -378,7 +434,8 @@ impl AttemptUsage {
         Self {
             counts,
             cost,
-            cost_complete: cost.is_some() || !has_tokens,
+            cost_complete: usage::reported(Some(report)) && (cost.is_some() || !has_tokens),
+            usage_reported: usage::reported(Some(report)),
         }
     }
     fn add(self, next: Self) -> Self {
@@ -394,6 +451,7 @@ impl AttemptUsage {
                 }
             },
             cost_complete,
+            usage_reported: self.usage_reported && next.usage_reported,
         }
     }
     fn tokens(self) -> JsonValue {
@@ -438,7 +496,7 @@ impl Work {
         prior.add(
             current
                 .or(latest.as_ref())
-                .map_or_else(AttemptUsage::default, |report| {
+                .map_or_else(AttemptUsage::missing, |report| {
                     AttemptUsage::reported(report, costs, route_id, context_used)
                 }),
         )
@@ -515,6 +573,28 @@ fn external_materialization_digest(materialization: &materialization::Materializ
 }
 
 impl Local {
+    async fn off_reactor<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Local) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let local = self.clone();
+        crate::exec::spawn_blocking(move || read(&local))
+            .await
+            .map_err(|_| Error::from(ycoding_store::Error::Closed))?
+    }
+
+    async fn read_session<T: Send + 'static>(
+        &self,
+        id: &session::Id,
+        read: impl FnOnce(&Service, &session::Id) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let store = self.0.services.store.clone();
+        let id = id.clone();
+        crate::exec::spawn_read_blocking(move || read(&store, &id))
+            .await
+            .map_err(|_| Error::from(ycoding_store::Error::Closed))?
+    }
+
     fn tool_ceiling(
         &self,
         session: &session::Info,
@@ -557,27 +637,23 @@ impl Local {
             let current = current.clone();
             Box::pin(async move {
                 current().await?;
-                let row = runner
+                let session = runner
                     .0
                     .services
                     .store
-                    .client
-                    .snapshot()
-                    .map_err(|_| Failure::Defect("Session state is unavailable".into()))?
-                    .get::<ycoding_store::session::SessionTable>(&super::key(
-                        session_id.as_lossless(),
-                    ))
+                    .get_async(&session_id)
+                    .await
                     .map_err(|_| Failure::Defect("Session state is unavailable".into()))?
                     .ok_or(Failure::Cancelled)?;
-                let session = super::info::from_row(&row)
-                    .map_err(|_| Failure::Defect("Session state is unavailable".into()))?;
+                let expected = session.clone();
+                let current_ceiling = runner
+                    .off_reactor(move |local| local.tool_ceiling(&expected))
+                    .await
+                    .map_err(|_| Failure::Cancelled)?;
                 if session.location != location
                     || session.agent != selected_agent
                     || session.time.archived.is_some()
-                    || runner
-                        .tool_ceiling(&session)
-                        .map_err(|_| Failure::Cancelled)?
-                        != ceiling
+                    || current_ceiling != ceiling
                 {
                     return Err(Failure::Cancelled);
                 }
@@ -937,7 +1013,19 @@ impl Local {
                 .await;
         }
         let services = &self.0.services;
-        let selected = self.select_attempt(selection, saved, saved_binding)?;
+        let (candidate, saved, saved_binding) =
+            (selection.clone(), saved.to_vec(), saved_binding.cloned());
+        let local = self.clone();
+        let selected = crate::exec::spawn_blocking(move || {
+            local.select_attempt(&candidate, &saved, saved_binding.as_ref())
+        })
+        .await
+        .map_err(|_| {
+            Unresolved::other(error(
+                "provider.auth",
+                "Provider selection could not be read",
+            ))
+        })??;
         let SelectedModel {
             resolved,
             account_identity,
@@ -1128,7 +1216,9 @@ impl Local {
         }
         if requested.is_empty() {
             let permissions = super::instruction_assembly::tool_permissions(agent, ceiling);
-            let active = services.store.skills(&session.id, &[])?;
+            let active = self
+                .read_session(&session.id, |store, id| Ok(store.skills(id, &[])?))
+                .await?;
             let mut automatic = Vec::new();
             let mut remaining = super::recall::AUTOMATIC_TOKEN_LIMIT;
             let mut candidates = Vec::new();
@@ -1355,9 +1445,10 @@ impl Local {
             .filter_map(|(key, _)| instruction::Key::decode(&JsonValue::String(key.clone())).ok())
             .collect::<Vec<_>>();
         for (info, content, automatic) in skills {
-            if let Some(active) = services
-                .store
-                .skills(&session.id, &instruction_keys)?
+            let keys = instruction_keys.clone();
+            if let Some(active) = self
+                .read_session(&session.id, move |store, id| Ok(store.skills(id, &keys)?))
+                .await?
                 .iter()
                 .find(|status| {
                     status.id == info.id
@@ -1420,7 +1511,7 @@ impl Local {
             return Box::pin(self.run_steps(request, &mut None)).await;
         };
         let id = request.session_id.clone();
-        let Some(session) = self.0.services.store.get(&id)? else {
+        let Some(session) = self.0.services.store.get_async(&id).await? else {
             return Box::pin(self.run_steps(request, &mut None)).await;
         };
         let lifecycle = self.start_harness_run(&id)?;
@@ -1437,6 +1528,10 @@ impl Local {
             self.remove_harness_run(&id);
             return Err(error.into());
         }
+        let pending = self
+            .read_session(&id, |store, id| Ok(Self::pending_text(store, id)))
+            .await
+            .unwrap_or_default();
         let task = harness_hooks::task(
             &id,
             session
@@ -1444,16 +1539,27 @@ impl Local {
                 .as_ref()
                 .and_then(|agent| agent.as_str())
                 .unwrap_or(""),
-            &self.pending_text(&id),
+            &pending,
         );
         let mut run = harness_hooks::prepare(&hooks, task.clone()).await;
         lifecycle.lock().await.phase = HarnessRunPhase::Prepared {
             failed: run.is_none(),
         };
-        let after = self.last_message(&id);
+        let after = self
+            .read_session(&id, |store, id| {
+                Ok(super::history::latest_seq(&store.client.snapshot()?, id)?)
+            })
+            .await
+            .ok()
+            .flatten();
         let outcome = Box::pin(self.run_steps(request, &mut run)).await;
         if let Some(run) = run {
-            let evidence = self.evidence(&task.session, after);
+            let evidence = self
+                .read_session(&task.session, move |store, id| {
+                    Ok(Self::evidence(store, id, after))
+                })
+                .await
+                .unwrap_or_default();
             let ran = outcome
                 .as_ref()
                 .map(|_| ())
@@ -1535,19 +1641,14 @@ impl Local {
         receipt.await.map_err(Into::into)
     }
 
-    fn last_message(&self, id: &session::Id) -> Option<i64> {
-        let snapshot = self.0.services.store.client.snapshot().ok()?;
-        super::history::latest_seq(&snapshot, id).ok().flatten()
-    }
-
-    fn evidence(&self, id: &session::Id, after: Option<i64>) -> crate::harness::Evidence {
-        let Ok(snapshot) = self.0.services.store.client.snapshot() else {
+    fn evidence(store: &Service, id: &session::Id, after: Option<i64>) -> crate::harness::Evidence {
+        let Ok(snapshot) = store.client.snapshot() else {
             return crate::harness::Evidence::default();
         };
         let entries = super::history::entries_after(&snapshot, id, after).unwrap_or_default();
         let mut evidence =
             crate::harness::Evidence::from_messages(entries.iter().map(|entry| &entry.message));
-        let goals = super::autonomy::Service::new(self.0.services.store.client.clone());
+        let goals = super::autonomy::Service::new(store.client.clone());
         let owner = goals
             .goal_owner(id)
             .ok()
@@ -1561,10 +1662,8 @@ impl Local {
         evidence
     }
 
-    fn pending_text(&self, id: &session::Id) -> String {
-        self.0
-            .services
-            .store
+    fn pending_text(store: &Service, id: &session::Id) -> String {
+        store
             .pending_list(id)
             .unwrap_or_default()
             .iter()
@@ -1601,10 +1700,10 @@ impl Local {
         loop {
             if !force
                 && !self
-                    .0
-                    .services
-                    .store
-                    .has_eligible_pending(&request.session_id)?
+                    .read_session(&request.session_id, |store, id| {
+                        Ok(store.has_eligible_pending(id)?)
+                    })
+                    .await?
             {
                 return Ok(());
             }
@@ -1614,8 +1713,11 @@ impl Local {
             };
             let local = refreshed.as_ref().map_or(self, |current| &current.runner);
             let services = &local.0.services;
-            let pending = services.store.pending_list(&request.session_id)?;
-            let eligible = services.store.has_eligible_pending(&request.session_id)?;
+            let (pending, eligible) = local
+                .read_session(&request.session_id, |store, id| {
+                    Ok((store.pending_list(id)?, store.has_eligible_pending(id)?))
+                })
+                .await?;
             if !force && !eligible {
                 return Ok(());
             }
@@ -1624,13 +1726,15 @@ impl Local {
                 .await;
             let session = services
                 .store
-                .get(&request.session_id)?
+                .get_async(&request.session_id)
+                .await?
                 .ok_or_else(|| error("not_found", "Session not found"))?;
             if session.location != services.location {
                 return Err(error("location", "Session belongs to another Location"));
             }
-            if let Some(state) = &local.0.standalone {
-                state.session(&session.id)?;
+            if let Some(state) = local.0.standalone.clone() {
+                let owner = session.id.clone();
+                local.off_reactor(move |_| state.session(&owner)).await?;
                 for input in pending
                     .iter()
                     .filter(|input| input.type_.as_str() == Some("user"))
@@ -1649,18 +1753,29 @@ impl Local {
             let agent = agents
                 .resolve(session.agent.as_ref())
                 .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
-            let saved = services
-                .credentials
-                .all()
-                .map_err(|_| error("provider.auth", "Credentials could not be read"))?;
-            let model_override = super::coordination_model::current(&services.store, &session.id)?;
+            let owner = session.clone();
+            let (saved, model_override, entry_sources, ceiling) = local
+                .off_reactor(move |local| {
+                    let services = &local.0.services;
+                    let saved = services
+                        .credentials
+                        .all()
+                        .map_err(|_| error("provider.auth", "Credentials could not be read"))?;
+                    Ok((
+                        saved,
+                        super::coordination_model::current(&services.store, &owner.id)?,
+                        services.store.instruction_entry_sources(&owner.id)?,
+                        local.tool_ceiling(&owner)?,
+                    ))
+                })
+                .await?;
             let guidance = model_override
                 .clone()
                 .or_else(|| session.model.clone())
                 .or_else(|| services.models.catalog().default_selection(&saved));
             let sources = crate::instructions::combine(vec![
                 services.instructions.clone(),
-                services.store.instruction_entry_sources(&session.id)?,
+                entry_sources,
                 guidance
                     .filter(|_| local.0.instructions.is_some() || services.configuration.is_some())
                     .map(|model| {
@@ -1678,7 +1793,6 @@ impl Local {
                     .collect(),
             ])
             .map_err(|_| error("instructions", "Instruction source keys are duplicated"))?;
-            let ceiling = local.tool_ceiling(&session)?;
             let sources = match &local.0.instructions {
                 Some(context) => Box::pin(context.sources(sources, agent, &ceiling))
                     .await
@@ -1703,8 +1817,14 @@ impl Local {
             };
             let restarting = restart.is_some();
             if !restarting
-                || super::instruction_state::read(&services.store.client.snapshot()?, &session.id)?
-                    .is_none()
+                || local
+                    .read_session(&session.id, |store, id| {
+                        Ok(
+                            super::instruction_state::read(&store.client.snapshot()?, id)?
+                                .is_none(),
+                        )
+                    })
+                    .await?
             {
                 services
                     .store
@@ -1714,15 +1834,16 @@ impl Local {
                         error("instructions", "Session instructions could not be prepared")
                     })?;
             }
-            let assembly = services
-                .store
-                .assemble_instructions(&session.id, &sources)
-                .map_err(|_| {
-                    error(
-                        "instructions",
-                        "Session instructions could not be assembled",
-                    )
-                })?;
+            let assembly = local
+                .read_session(&session.id, move |store, id| {
+                    store.assemble_instructions(id, &sources).map_err(|_| {
+                        error(
+                            "instructions",
+                            "Session instructions could not be assembled",
+                        )
+                    })
+                })
+                .await?;
             let mut to_promote = if eligible && !continuation {
                 pending
                     .iter()
@@ -1758,7 +1879,11 @@ impl Local {
             });
             let promoting = !to_promote.is_empty()
                 && !restarting
-                && !services.store.has_pending_compaction(&session.id)?;
+                && !local
+                    .read_session(&session.id, |store, id| {
+                        Ok(store.has_pending_compaction(id)?)
+                    })
+                    .await?;
             let model_override = match to_promote
                 .iter()
                 .rev()
@@ -1774,7 +1899,9 @@ impl Local {
                 .cloned()
                 .or_else(|| services.models.catalog().default_selection(&saved))
                 .ok_or_else(|| error("model.not-selected", "No model is selected"))?;
-            let saved_binding = services.store.profile_binding(&session.id)?;
+            let saved_binding = local
+                .read_session(&session.id, |store, id| Ok(store.profile_binding(id)?))
+                .await?;
             if route
                 .primary
                 .as_ref()
@@ -1931,8 +2058,11 @@ impl Local {
                     {
                         continue;
                     }
-                    let lifecycle =
-                        skill::lifecycle_cues(&services.store.client.snapshot()?, &session.id)?;
+                    let lifecycle = local
+                        .read_session(&session.id, |store, id| {
+                            Ok(skill::lifecycle_cues(&store.client.snapshot()?, id)?)
+                        })
+                        .await?;
                     let mut trace = super::activation::Trace::new();
                     let prepared = Box::pin(local.resolve_requested_skills(
                         &session,
@@ -2023,7 +2153,11 @@ impl Local {
                 step = 1;
                 recovery = false;
                 recovery_used = false;
-                if super::coordination_model::current(&services.store, &session.id)?
+                if local
+                    .read_session(&session.id, |store, id| {
+                        Ok(super::coordination_model::current(store, id)?)
+                    })
+                    .await?
                     != model_override
                 {
                     continuation = true;
@@ -2039,7 +2173,7 @@ impl Local {
                             .await?
                     }
                 };
-                local
+                route.fallback_metric = local
                     .reroute(Reroute {
                         session: &session.id,
                         agent: &agent.id,
@@ -2074,8 +2208,11 @@ impl Local {
             };
             if !restarting {
                 if !promoting {
-                    let lifecycle =
-                        skill::lifecycle_cues(&services.store.client.snapshot()?, &session.id)?;
+                    let lifecycle = local
+                        .read_session(&session.id, |store, id| {
+                            Ok(skill::lifecycle_cues(&store.client.snapshot()?, id)?)
+                        })
+                        .await?;
                     if !lifecycle.is_empty() {
                         let mut trace = super::activation::Trace::new();
                         let prepared = Box::pin(local.resolve_requested_skills(
@@ -2256,128 +2393,145 @@ impl Local {
                 )
                 .await?;
             }
-            let snapshot = services.store.client.snapshot()?;
-            let mut entries = super::model_history::select(&snapshot, &session.id)?;
-            entries.extend(assembly.updates);
-            entries.sort_by_key(|entry| entry.seq);
-            if let Some(active) = &restart {
-                entries.retain(|entry| {
-                    message_id(&entry.message).as_ref() != Some(active.assistant.as_lossless())
-                });
-            }
-            let after = entries.last().map(|entry| entry.seq);
-            let sequences = entries
-                .iter()
-                .filter_map(|entry| Some((message_id(&entry.message)?, entry.seq)))
-                .collect::<BTreeMap<_, _>>();
-            let mut loaded = entries
-                .into_iter()
-                .map(|entry| entry.message)
-                .collect::<Vec<_>>();
-            let covered = snapshot
-                .get::<ycoding_store::session::ContextStateTable>(&super::key(
-                    session.id.as_lossless(),
-                ))?
-                .filter(|state| state.status.as_str() == Some("active"))
-                .and_then(|state| state.covered_through_seq);
-            if covered.is_some() {
-                let instruction_keys = assembly
-                    .current
-                    .iter()
-                    .filter_map(|(key, _)| {
-                        instruction::Key::decode(&JsonValue::String(key.clone())).ok()
-                    })
-                    .collect::<Vec<_>>();
-                let statuses = services.store.skills(&session.id, &instruction_keys)?;
-                let mut restored = Vec::new();
-                for status in &statuses {
-                    let eligible = status.conflicts.is_empty()
-                        && match &status.state {
-                            ycoding_schema::session_skill_status::State::Active => true,
-                            ycoding_schema::session_skill_status::State::Inactive {
-                                inactive_reason,
-                            } => inactive_reason.as_str() == Some("compacted"),
-                        };
-                    if !eligible
-                        || loaded.iter().any(|existing| {
-                            matches!(
-                                existing,
-                                session_message::Info::Skill(current)
-                                    if current.id == status.activation_message_id
-                                        || current.skill == status.id
-                            )
-                        })
-                    {
-                        continue;
+            let updates = assembly.updates;
+            let current_sources = assembly.current.clone();
+            let restart_assistant = restart.as_ref().map(|active| active.assistant.clone());
+            let resolve_skills = services.skill_resolver.is_some();
+            let recall_enabled = local.0.recall.is_some();
+            let (after, sequences, mut loaded, skill_origins, mut recall_selections, covered) = local
+                .read_session(&session.id, move |store, id| {
+                    let snapshot = store.client.snapshot()?;
+                    let mut entries = super::model_history::select(&snapshot, id)?;
+                    entries.extend(updates);
+                    entries.sort_by_key(|entry| entry.seq);
+                    if let Some(active) = &restart_assistant {
+                        entries.retain(|entry| {
+                            message_id(&entry.message).as_ref() != Some(active.as_lossless())
+                        });
                     }
-                    let Some(row) = snapshot.get::<ycoding_store::session::MessageTable>(
-                        &super::key(status.activation_message_id.as_lossless()),
-                    )?
-                    else {
-                        continue;
-                    };
-                    if row.session_id != *session.id.as_lossless() {
-                        continue;
-                    }
-                    let message = row.info()?;
-                    let session_message::Info::Skill(item) = &message else {
-                        continue;
-                    };
-                    if matches!(
-                        ycoding_store::resources::get_kv(
-                            &snapshot,
-                            &skill::automatic_key(&session.id, &item.id),
-                        )?
-                        .as_ref()
-                        .map(|document| document.value()),
-                        Some(JsonValue::Bool(_))
-                    ) {
-                        restored.push((row.seq, message));
-                    }
-                }
-                restored.sort_by_key(|(seq, _)| *seq);
-                let restored = restored.into_iter().map(|(_, message)| message);
-                let insert_at = usize::from(
-                    matches!(
-                        loaded.first(),
-                        Some(session_message::Info::Synthetic(message))
-                            if message
-                                .metadata
+                    let after = entries.last().map(|entry| entry.seq);
+                    let sequences = entries
+                        .iter()
+                        .filter_map(|entry| Some((message_id(&entry.message)?, entry.seq)))
+                        .collect::<BTreeMap<_, _>>();
+                    let mut loaded = entries
+                        .into_iter()
+                        .map(|entry| entry.message)
+                        .collect::<Vec<_>>();
+                    let covered = snapshot
+                        .get::<ycoding_store::session::ContextStateTable>(&super::key(
+                            id.as_lossless(),
+                        ))?
+                        .filter(|state| state.status.as_str() == Some("active"))
+                        .and_then(|state| state.covered_through_seq);
+                    if covered.is_some() {
+                        let instruction_keys = current_sources
+                            .iter()
+                            .filter_map(|(key, _)| {
+                                instruction::Key::decode(&JsonValue::String(key.clone())).ok()
+                            })
+                            .collect::<Vec<_>>();
+                        let statuses = store.skills(id, &instruction_keys)?;
+                        let mut restored = Vec::new();
+                        for status in &statuses {
+                            let eligible = status.conflicts.is_empty()
+                                && match &status.state {
+                                    ycoding_schema::session_skill_status::State::Active => true,
+                                    ycoding_schema::session_skill_status::State::Inactive {
+                                        inactive_reason,
+                                    } => inactive_reason.as_str() == Some("compacted"),
+                                };
+                            if !eligible
+                                || loaded.iter().any(|existing| {
+                                    matches!(
+                                        existing,
+                                        session_message::Info::Skill(current)
+                                            if current.id == status.activation_message_id
+                                                || current.skill == status.id
+                                    )
+                                })
+                            {
+                                continue;
+                            }
+                            let Some(row) = snapshot.get::<ycoding_store::session::MessageTable>(
+                                &super::key(status.activation_message_id.as_lossless()),
+                            )?
+                            else {
+                                continue;
+                            };
+                            if row.session_id != *id.as_lossless() {
+                                continue;
+                            }
+                            let message = row.info()?;
+                            let session_message::Info::Skill(item) = &message else {
+                                continue;
+                            };
+                            if matches!(
+                                ycoding_store::resources::get_kv(
+                                    &snapshot,
+                                    &skill::automatic_key(id, &item.id),
+                                )?
                                 .as_ref()
-                                .and_then(|meta| meta.get(&"compactionCheckpoint".into()))
-                                .is_some()
-                    ) || matches!(loaded.first(), Some(session_message::Info::Compaction(_))),
-                );
-                loaded.splice(insert_at..insert_at, restored);
-            }
-            let mut skill_origins = BTreeMap::new();
-            let mut recall_selections = BTreeMap::new();
-            for message in &loaded {
-                match message {
-                    session_message::Info::Skill(item) if services.skill_resolver.is_some() => {
-                        if let Some(JsonValue::Bool(automatic)) = ycoding_store::resources::get_kv(
-                            &snapshot,
-                            &skill::automatic_key(&session.id, &item.id),
-                        )?
-                        .as_ref()
-                        .map(|document| document.value())
-                        {
-                            skill_origins.insert(item.id.clone(), *automatic);
+                                .map(|document| document.value()),
+                                Some(JsonValue::Bool(_))
+                            ) {
+                                restored.push((row.seq, message));
+                            }
+                        }
+                        restored.sort_by_key(|(seq, _)| *seq);
+                        let restored = restored.into_iter().map(|(_, message)| message);
+                        let insert_at = usize::from(
+                            matches!(
+                                loaded.first(),
+                                Some(session_message::Info::Synthetic(message))
+                                    if message
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|meta| meta.get(&"compactionCheckpoint".into()))
+                                        .is_some()
+                            ) || matches!(
+                                loaded.first(),
+                                Some(session_message::Info::Compaction(_))
+                            ),
+                        );
+                        loaded.splice(insert_at..insert_at, restored);
+                    }
+                    let mut skill_origins = BTreeMap::new();
+                    let mut recall_selections = BTreeMap::new();
+                    for message in &loaded {
+                        match message {
+                            session_message::Info::Skill(item) if resolve_skills => {
+                                if let Some(JsonValue::Bool(automatic)) =
+                                    ycoding_store::resources::get_kv(
+                                        &snapshot,
+                                        &skill::automatic_key(id, &item.id),
+                                    )?
+                                    .as_ref()
+                                    .map(|document| document.value())
+                                {
+                                    skill_origins.insert(item.id.clone(), *automatic);
+                                }
+                            }
+                            session_message::Info::User(user) if recall_enabled => {
+                                if let Some(selection) =
+                                    super::recall::replay::Selection::read(&snapshot, id, &user.id)?
+                                {
+                                    recall_selections.insert(user.id.clone(), selection);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    session_message::Info::User(user) if local.0.recall.is_some() => {
-                        if let Some(selection) = super::recall::replay::Selection::read(
-                            &snapshot,
-                            &session.id,
-                            &user.id,
-                        )? {
-                            recall_selections.insert(user.id.clone(), selection);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            drop(snapshot);
+                    Ok((
+                        after,
+                        sequences,
+                        loaded,
+                        skill_origins,
+                        recall_selections,
+                        covered,
+                    ))
+                })
+                .await?;
             let history_had_skills = loaded
                 .iter()
                 .any(|message| matches!(message, session_message::Info::Skill(_)));
@@ -2568,20 +2722,24 @@ impl Local {
                     JsonValue::String("preset".into()),
                 );
             }
-            let accounts = match &account_identity {
-                Some(digest) => services.store.provider_accounts(&session.id, digest)?,
-                None => Default::default(),
-            };
-            let states = if stateless(&prepared) {
-                services.store.provider_states(
-                    &session.id,
-                    &prepared.model.provider.0,
-                    &text(&selection.id),
-                    &accounts,
-                )?
-            } else {
-                Default::default()
-            };
+            let account = account_identity.clone();
+            let provider = prepared.model.provider.0.clone();
+            let model = text(&selection.id);
+            let replay_state = stateless(&prepared);
+            let (accounts, states) = local
+                .read_session(&session.id, move |store, id| {
+                    let accounts = match &account {
+                        Some(digest) => store.provider_accounts(id, digest)?,
+                        None => Default::default(),
+                    };
+                    let states = if replay_state {
+                        store.provider_states(id, &provider, &model, &accounts)?
+                    } else {
+                        Default::default()
+                    };
+                    Ok((accounts, states))
+                })
+                .await?;
             let replay = messages::Replay {
                 model: selection.clone(),
                 metadata_key: metadata_key.clone(),
@@ -2843,6 +3001,7 @@ impl Local {
                 }));
                 local_skills.extend(super::skill_status::delivered_tools(&loaded, &results));
             }
+            let replay_opportunity = !recall_slots.is_empty();
             let mut replayed_blocks = BTreeMap::new();
             if let Some(recall) = &local.0.recall
                 && !recall_slots.is_empty()
@@ -2896,7 +3055,7 @@ impl Local {
                     }
                 }
             }
-            let (automatic_budget, omitted) = super::recall::fit_automatic(
+            let (automatic_budget, omitted, mut recall_context) = super::recall::fit_automatic(
                 &mut prepared,
                 &automatic_skill_ids,
                 &mut replayed_blocks,
@@ -2957,12 +3116,9 @@ impl Local {
                                     }),
                             );
                         }
-                        if delegated.injected
-                            && let Some(message) = prepared.messages.last()
-                        {
-                            let used = super::recall::message_tokens(message);
-                            automatic_remaining = automatic_remaining.saturating_sub(used);
-                        }
+                        recall_context.delegated = delegated.context_tokens;
+                        automatic_remaining =
+                            automatic_remaining.saturating_sub(delegated.context_tokens);
                         delegated
                     } else {
                         super::recall::Appended::none()
@@ -2980,6 +3136,8 @@ impl Local {
                             &delivered,
                         )
                         .await;
+                    recall_context.fresh_memory = appended.context_tokens;
+                    let opportunity = appended.opportunity;
                     for item in &mut appended.items {
                         if item.rejection == Some(recall_schema::Rejection::Duplicate)
                             && replayed_memories.iter().any(|(id, revision)| {
@@ -3027,7 +3185,7 @@ impl Local {
                         after,
                         &mut [delegated, appended],
                     );
-                    recall_record = Some((user, selection, recordings, now));
+                    recall_record = Some((user, selection, recordings, now, opportunity));
                     recalled
                 }
                 _ => false,
@@ -3084,7 +3242,7 @@ impl Local {
                                         .await?
                                 }
                             };
-                            local
+                            route.fallback_metric = local
                                 .reroute(Reroute {
                                     session: &session.id,
                                     agent: &agent.id,
@@ -3129,7 +3287,7 @@ impl Local {
             if overflow == Some(Overflow::Pending) {
                 overflow = Some(Overflow::Used);
             }
-            if let Some((user, selection, recordings, now)) = recall_record {
+            if let Some((user, selection, recordings, now, opportunity)) = recall_record {
                 super::activation::record_recall_selection(
                     &services.store,
                     session.id.clone(),
@@ -3139,6 +3297,9 @@ impl Local {
                     now,
                 )
                 .await?;
+                if let Some(opportunity) = opportunity {
+                    opportunity.record();
+                }
             }
             if !skill_traces.is_empty() {
                 let visible: BTreeMap<_, _> = prepared
@@ -3208,24 +3369,35 @@ impl Local {
             } else {
                 (0, 0)
             };
-            let effort_updates = super::effort::prepare(
-                &services.store.client.snapshot()?,
-                &session.id,
-                &selection,
-                account_identity.as_deref(),
-                &begin.prompt_cache_key,
-                &mut prepared,
-                |historical| {
-                    let resolved = model::resolve_catalog(
-                        &services.models.catalog(),
-                        historical,
-                        &saved,
-                        connection.as_ref(),
-                    )
-                    .ok()?;
-                    model::from_catalog_model(&resolved.info, None).ok()
-                },
-            )?;
+            let owner = session.id.clone();
+            let effort_selection = selection.clone();
+            let effort_account = account_identity.clone();
+            let effort_cache_key = begin.prompt_cache_key.clone();
+            let effort_saved = saved.clone();
+            let effort_connection = connection.clone();
+            let (mut prepared, effort_updates) = local
+                .off_reactor(move |local| {
+                    let updates = super::effort::prepare(
+                        &local.0.services.store.client.snapshot()?,
+                        &owner,
+                        &effort_selection,
+                        effort_account.as_deref(),
+                        &effort_cache_key,
+                        &mut prepared,
+                        |historical| {
+                            let resolved = model::resolve_catalog(
+                                &local.0.services.models.catalog(),
+                                historical,
+                                &effort_saved,
+                                effort_connection.as_ref(),
+                            )
+                            .ok()?;
+                            model::from_catalog_model(&resolved.info, None).ok()
+                        },
+                    )?;
+                    Ok((prepared, updates))
+                })
+                .await?;
             // Keep the reconstructed effort baseline when family keys or continuation options are added.
             cache.provider_options = prepared.provider_options.clone().unwrap_or(JsonValue::Null);
             let volatile = prepared
@@ -3281,10 +3453,7 @@ impl Local {
                     })
                     .flatten()
                 && let Some(account) = account_identity.as_deref()
-                && let Some(root) = super::family::root(
-                    &mut super::family::Reader::Snapshot(&services.store.client.snapshot()?),
-                    session.id.as_lossless(),
-                )?
+                && let Some(root) = services.store.root_id_of(session.id.as_lossless())?
                 && let Some(key) =
                     prompt_cache::family_experiment_key(&prompt_cache::FamilyExperiment {
                         root_session_id: &root,
@@ -3479,6 +3648,7 @@ impl Local {
                 },
             );
             work.prior_route_usage = prior_route_usage;
+            work.model_fallback = Mutex::new(route.fallback_metric.map(|metric| (metric, false)));
             work.abandoned_usage = Mutex::new(
                 resumed
                     .as_ref()
@@ -3525,6 +3695,17 @@ impl Local {
                 work.queue.clone(),
             );
             publisher.reject_local_tools = recovery;
+            if replay_opportunity {
+                use ycoding_store::analytics::operations::recall::Opportunity;
+
+                if replayed {
+                    Opportunity::ReplayDelivered.record();
+                } else {
+                    Opportunity::ReplayDropped.record();
+                }
+            }
+            recall_context.record();
+            let mut publisher = Arc::new(publisher);
             let result = Box::pin(local.attempt(
                 &prepared,
                 &mut publisher,
@@ -3534,6 +3715,8 @@ impl Local {
                 &work,
             ))
             .await;
+            let mut publisher =
+                Arc::into_inner(publisher).expect("provider attempt has released its publisher");
             let tools = local.join_tools(&work).await;
             let result = result.and_then(|end| tools.map(|()| end));
             let result = result.and_then(|end| {
@@ -3648,7 +3831,7 @@ impl Local {
                             &prepared.model.route.id,
                             None,
                         ));
-                        local
+                        route.fallback_metric = local
                             .reroute(Reroute {
                                 session: &session.id,
                                 agent: &agent.id,
@@ -3853,6 +4036,7 @@ impl Local {
                 }
             }
             self.remove(&session.id);
+            route.fallback_metric = None;
             prior_route_usage = AttemptUsage::default();
             compaction_restarts = 0;
             step += 1;
@@ -3901,7 +4085,7 @@ impl Local {
     async fn attempt(
         &self,
         request: &llm::Request,
-        publisher: &mut publisher::Publisher,
+        publisher: &mut Arc<publisher::Publisher>,
         inputs: &[session_message::Id],
         tools: Arc<materialization::Materialization>,
         agent: &ycoding_schema::agent::Id,
@@ -4035,7 +4219,10 @@ impl Local {
                         return Err(ai_error(failure));
                     }
                     self.account_abandoned_attempt(work);
-                    publisher.flush(self.0.services.clock.now()).await?;
+                    Arc::get_mut(publisher)
+                        .expect("publisher is exclusive between diagnostics")
+                        .flush(self.0.services.clock.now())
+                        .await?;
                     let exponential = (2000 * 2u64.pow(attempt - 1)).min(120_000);
                     let delay = failure
                         .retry_after_ms
@@ -4070,7 +4257,7 @@ impl Local {
                     }
                     drop(timing);
                     let reject_local_tools = publisher.reject_local_tools;
-                    *publisher = publisher::Publisher::new(
+                    let mut replacement = publisher::Publisher::new(
                         publisher.store.clone(),
                         self.0.services.events.clone(),
                         self.0.services.location.clone(),
@@ -4079,7 +4266,8 @@ impl Local {
                         publisher.metadata_key.clone(),
                         publisher.queue.clone(),
                     );
-                    publisher.reject_local_tools = reject_local_tools;
+                    replacement.reject_local_tools = reject_local_tools;
+                    *publisher = Arc::new(replacement);
                 }
             }
         }
@@ -4112,25 +4300,28 @@ impl Local {
         let (costs, route_id) = recording.as_ref().map_or((&[][..], ""), |recording| {
             (recording.costs.as_slice(), recording.route_id.as_str())
         });
-        let Some(report) = work
+        let report = work
             .latest_usage
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take()
-        else {
-            return;
-        };
+            .take();
         let mut abandoned = work
             .abandoned_usage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *abandoned = abandoned.add(AttemptUsage::reported(&report, costs, route_id, None));
+        *abandoned = abandoned.add(
+            report
+                .as_ref()
+                .map_or_else(AttemptUsage::missing, |report| {
+                    AttemptUsage::reported(report, costs, route_id, None)
+                }),
+        );
     }
 
     async fn physical(
         &self,
         request: &llm::Request,
-        publisher: &mut publisher::Publisher,
+        publisher: &mut Arc<publisher::Publisher>,
         tools: Arc<materialization::Materialization>,
         agent: &ycoding_schema::agent::Id,
         work: &Arc<Work>,
@@ -4155,13 +4346,14 @@ impl Local {
             None
         } else {
             stall::Stall::new(
-                &services.store.client,
+                &services.store,
                 &publisher.session,
                 services
                     .configuration
                     .as_ref()
                     .map_or(600, |configuration| configuration.stall_timeout_seconds()),
-            )?
+            )
+            .await?
         };
         let waits = stall
             .as_ref()
@@ -4194,6 +4386,14 @@ impl Local {
             outcome: super::generation_meter::Outcome::Cancelled,
         };
         let result = async {
+            if let Some((_, dispatched)) = work
+                .model_fallback
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_mut()
+            {
+                *dispatched = true;
+            }
             let opening = Box::pin(services.executor.stream(request));
             let provider_stalled = async || {
                 let stall = stall.as_ref().expect("goal stall enabled");
@@ -4201,12 +4401,12 @@ impl Local {
                 Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {} seconds", stall.seconds), "read"))
             };
             let mut stream = match &stall {
-                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || Ok(false), None).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
+                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || std::future::ready(Ok(false)), None).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
                 None => opening.await.map_err(AttemptError::opening)?,
             };
             loop {
                 let event = match &stall {
-                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || Ok(false), None).await? { Some(result) => result, None => Err(provider_stalled().await?) },
+                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || std::future::ready(Ok(false)), None).await? { Some(result) => result, None => Err(provider_stalled().await?) },
                     None => stream.next().await,
                 };
                 let reported = match &event {
@@ -4304,9 +4504,13 @@ impl Local {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let settled = matches!(event, llm::Event::StepFinish { .. });
-                let call = Box::pin(publisher.push(event, services.clock.now())).await?;
+                let output = Arc::get_mut(publisher).expect("publisher is exclusive between diagnostics");
+                let call = Box::pin(output.push(event, services.clock.now())).await?;
                 if settled {
-                    self.publish_diagnostics(request, publisher, work)?;
+                    let (request, work, publisher) = (request.clone(), work.clone(), publisher.clone());
+                    let local = self.clone();
+                    crate::exec::spawn_read_blocking(move || local.publish_diagnostics(&request, &publisher, &work))
+                        .await.map_err(|_| Error::from(ycoding_store::Error::Closed))??;
                 }
                 if let Some(call) = call {
                     if request.tools.is_empty() {
@@ -4404,6 +4608,7 @@ impl Local {
                                 })
                             })),
                         };
+                        let mut measurement = ToolMeasurement::new();
                         let invocation = tools
                             .invoke(
                                 call.name.as_str().ok_or_else(|| {
@@ -4416,12 +4621,14 @@ impl Local {
                             Some(stall) => {
                                 let wake = waits.as_ref().map(|waits| waits.lock().unwrap_or_else(|error| error.into_inner()).wake.clone());
                                 let result = futures_util::select! {
-                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || match &waits { Some(waits) => waits.lock().unwrap_or_else(|error| error.into_inner()).waiting(), None => Ok(false) }, wake.as_deref()).fuse() => result?,
+                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || { let waits = waits.clone(); async move { match &waits { Some(waits) => stall::Requests::waiting(waits).await, None => Ok(false) } } }, wake.as_deref()).fuse() => result?,
                                     () = cancellation.cancelled().fuse() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)),
                                 };
                                 match result {
                                     Some(result) => result,
                                     None => {
+                                        measurement.outcome = Some(ycoding_store::analytics::operations::Outcome::Timeout);
+                                        drop(measurement);
                                         call_cancellation.cancel();
                                         let name = call.name.to_utf8().unwrap_or_default();
                                         stall.record("tool.stalled", &format!("tool/{name}")).await?;
@@ -4431,6 +4638,12 @@ impl Local {
                             }
                             None => futures_util::select! { result = invocation.fuse() => result, () = cancellation.cancelled().fuse() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)), },
                         };
+                        measurement.outcome = Some(match &result {
+                            Ok(settlement) if settlement.error.is_none() && settlement.output.is_some() => ycoding_store::analytics::operations::Outcome::Ok,
+                            Err(materialization::Error::Execution(crate::tools::registry::Failure::Cancelled)) => ycoding_store::analytics::operations::Outcome::Cancelled,
+                            _ => ycoding_store::analytics::operations::Outcome::Failed,
+                        });
+                        drop(measurement);
                         match result {
                             Ok(settlement) => {
                                 if let Some(failure) = settlement.error {
@@ -4582,7 +4795,7 @@ impl Local {
         &self,
         tracked: &Tracked,
         agent: &ycoding_schema::agent::Id,
-        work: &Work,
+        work: &Arc<Work>,
         (settlement, outcome): (Option<&llm::Finish>, super::generation_meter::Outcome),
         costs: &[ycoding_schema::model::Cost],
         route_id: &str,
@@ -4591,6 +4804,11 @@ impl Local {
     ) -> Outcome {
         let services = &self.0.services;
         let usage = settlement.and_then(|settlement| settlement.usage.as_ref());
+        let timing_work = work.clone();
+        let timing_usage = usage.cloned();
+        let timing = self
+            .off_reactor(move |local| local.timing(&timing_work, timing_usage.as_ref()))
+            .await?;
         let totals = work.request_usage(usage, costs, route_id, context_used);
         let tokens = totals.tokens();
         let reported = settlement.map(|_| {
@@ -4609,21 +4827,15 @@ impl Local {
         let cache_read = usage
             .and_then(|usage| usage.cache_read_input_tokens)
             .unwrap_or(0.0);
-        let eligible = usage.map_or(0.0, |usage| {
-            let safe = |value: Option<f64>| {
-                value
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .unwrap_or(0.0)
-            };
-            safe(usage.non_cached_input_tokens)
-                + safe(usage.cache_read_input_tokens)
-                + safe(usage.cache_write_input_tokens)
-        });
-        let below_minimum = settlement.is_some()
-            && cache_read == 0.0
+        let eligible = usage.and_then(|usage| usage.input_tokens);
+        let below_minimum = cache_read == 0.0
             && reported.as_ref().is_some_and(|reported| reported.read)
-            && ycoding_ai::cache::profile(api_model_id)
-                .is_some_and(|profile| eligible < profile.minimum_tokens as f64);
+            && eligible.is_some_and(|input| {
+                input.is_finite()
+                    && input >= 0.0
+                    && ycoding_ai::cache::profile(api_model_id)
+                        .is_some_and(|profile| input < profile.minimum_tokens as f64)
+            });
         let invalidation = {
             if settlement.is_none() {
                 "provider-not-reported"
@@ -4637,6 +4849,7 @@ impl Local {
                     | "tool-prefix-changed"
                     | "model-switched"
                     | "model-variant-switched"
+                    | "prefix-changed"
             ) {
                 tracked.pending.default_invalidation
             } else if tracked.pending.instruction_reset {
@@ -4675,7 +4888,8 @@ impl Local {
                 },
                 attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                 cache_read_reported: reported.as_ref().map(|reported| reported.read),
-                timing: self.timing(work, usage)?,
+                timing,
+                usage_reported: totals.usage_reported,
                 cost: totals.cost,
                 tokens: &tokens,
                 time: services.clock.now(),
@@ -4689,7 +4903,9 @@ impl Local {
             fields,
             services.clock.now(),
         )
-        .await
+        .await?;
+        work.settle_model_fallback(outcome);
+        Ok(())
     }
 
     fn is_subscription_selection(
@@ -4833,7 +5049,7 @@ impl Local {
         Ok(assistant)
     }
 
-    async fn reroute(&self, input: Reroute<'_>) -> Outcome {
+    async fn reroute(&self, input: Reroute<'_>) -> Result<Option<Metric>, Error> {
         let services = &self.0.services;
         let now = services.clock.now();
         let failure = match input.failure {
@@ -4873,6 +5089,7 @@ impl Local {
                             attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
                             cache_read_reported: None,
                             timing: None,
+                            usage_reported: totals.usage_reported,
                             cost: totals.cost,
                             tokens: &totals.tokens(),
                             time: now,
@@ -4901,9 +5118,14 @@ impl Local {
             category: failure.r#type.clone(),
             time: now,
         };
+        let metric = if failure.r#type.as_str() == Some("provider.quota") {
+            Metric::QuotaModelFallback
+        } else {
+            Metric::ModelFallback
+        };
         let id: ycoding_schema::model_incident::Id =
             crate::tools::policy::state::decode_id("inc_", 0);
-        services
+        let recorded = services
             .store
             .client
             .submit(move |tx| {
@@ -4911,11 +5133,13 @@ impl Local {
                     projector::append(tx, abandoned)?;
                 }
                 projector::append(tx, &rerouted)?;
-                crate::model_incident::record::fallback(tx, &id, &incident)?;
-                Ok(())
+                crate::model_incident::record::fallback(tx, &id, &incident)
             })?
             .await?;
-        Ok(())
+        if let Some((_, work)) = input.abandoned {
+            work.settle_model_fallback(super::generation_meter::Outcome::Failed);
+        }
+        Ok(recorded.then_some(metric))
     }
 
     fn remove(&self, id: &session::Id) {
@@ -4927,8 +5151,10 @@ impl Local {
     }
     async fn fail(&self, id: &session::Id, work: &Work, failure: &Error) -> Outcome {
         let services = &self.0.services;
-        let Some((_, session_message::Info::Assistant(assistant))) =
-            services.store.message(&work.assistant)?
+        let assistant_id = work.assistant.clone();
+        let Some((_, session_message::Info::Assistant(assistant))) = self
+            .off_reactor(move |local| Ok(local.0.services.store.message(&assistant_id)?))
+            .await?
         else {
             return Ok(());
         };
@@ -5010,7 +5236,9 @@ impl Local {
         recovery: bool,
     ) -> Outcome {
         let services = &self.0.services;
-        let observed = services.store.observation_state(id)?;
+        let observed = self
+            .read_session(id, |store, id| Ok(store.observation_state(id)?))
+            .await?;
         let (state, team) = if services
             .analysis
             .as_ref()
@@ -5027,21 +5255,28 @@ impl Local {
             } else {
                 None
             };
-            let state = live_state::load_with_shell_jobs(
-                &services.store.client,
-                id,
-                || {
-                    services
-                        .guardrails
-                        .snapshot(id)
-                        .map(|snapshot| live_state::Source {
-                            sequence: snapshot.sequence,
-                            digest: snapshot.digest,
-                        })
-                },
-                shells.as_ref(),
-            )
-            .map_err(|_| error("session.state", "Session state could not be loaded"))?;
+            let owner = id.clone();
+            let state = self
+                .off_reactor(move |local| {
+                    live_state::load_with_shell_jobs(
+                        &local.0.services.store.client,
+                        &owner,
+                        || {
+                            local
+                                .0
+                                .services
+                                .guardrails
+                                .snapshot(&owner)
+                                .map(|snapshot| live_state::Source {
+                                    sequence: snapshot.sequence,
+                                    digest: snapshot.digest,
+                                })
+                        },
+                        shells.as_ref(),
+                    )
+                    .map_err(|_| error("session.state", "Session state could not be loaded"))
+                })
+                .await?;
             let text = state.model_text();
             let team = match state.team_view {
                 Some(view) => Some(view.text),
@@ -5099,8 +5334,10 @@ impl Local {
         failure: &ycoding_schema::session_error::Error,
     ) -> Outcome {
         let services = &self.0.services;
-        let Some((_, session_message::Info::Assistant(assistant))) =
-            services.store.message(&work.assistant)?
+        let assistant_id = work.assistant.clone();
+        let Some((_, session_message::Info::Assistant(assistant))) = self
+            .off_reactor(move |local| Ok(local.0.services.store.message(&assistant_id)?))
+            .await?
         else {
             return Ok(());
         };
@@ -5358,7 +5595,7 @@ impl execution::Runner for Local {
         let standalone = self.0.standalone.clone();
         Box::pin(async move {
             if let Some(state) = standalone {
-                state.assert_current()?;
+                self.off_reactor(move |_| state.assert_current()).await?;
                 if let session_pending::Message::User(user) = &input
                     && user
                         .data
@@ -5710,7 +5947,11 @@ fn event(
         id: projector::random_event_id()?.as_lossless().clone(),
         aggregate_id: id.as_lossless().clone(),
         created: now,
-        type_: format!("{kind}.1").into(),
+        type_: if kind == "session.provider.request.recorded" {
+            "session.provider.request.recorded.2".into()
+        } else {
+            format!("{kind}.1").into()
+        },
         data: JsonValue::Object(data),
     })
 }

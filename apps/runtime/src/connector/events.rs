@@ -9,8 +9,9 @@ use std::{
 };
 use ycoding_core::{
     event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber},
-    exec::{TaskError, TaskHandle, spawn_blocking},
+    exec::{TaskError, TaskHandle, spawn, spawn_read_blocking},
     ycoding_schema::session,
+    ycoding_store::analytics::operations::{self, Metric, Outcome},
 };
 use ycoding_protocol::{
     connection::{Direction, EventMetadata, ProtocolError},
@@ -303,6 +304,12 @@ impl Driver {
                     .to_utf8()
                     .map_err(|_| Error::Incompatible)?;
                 self.register_interest(session, id)?;
+                operations::record_keyed(
+                    Metric::RemoteReconciliation,
+                    1,
+                    Outcome::Ok,
+                    crate::wire_trace::connection_key(&self.epoch),
+                );
             }
             settled => {
                 let outcome = match &settled {
@@ -316,6 +323,12 @@ impl Driver {
                     session = %session,
                     outcome,
                     "remote event interest is unavailable until the relay names the Session again"
+                );
+                operations::record_keyed(
+                    Metric::RemoteReconciliation,
+                    1,
+                    Outcome::Failed,
+                    crate::wire_trace::connection_key(&self.epoch),
                 );
                 self.events.unavailable.insert(session);
             }
@@ -431,8 +444,9 @@ impl Driver {
                     .clone()
                     .ok_or(Error::Setup)?;
                 let checked = session.clone();
-                let owner = Read::Pending(spawn_blocking(move || {
-                    crate::remote_derived::target::verify_recorded(&core, &checked)
+                let owner = Read::Pending(spawn(async move {
+                    crate::remote_derived::target::verify_recorded_async(&core, &checked)
+                        .await
                         .map_err(|_| Error::Transport)
                 }));
                 self.events.bindings.insert(
@@ -648,6 +662,12 @@ impl Driver {
                         pending = self.events.pending_count,
                         "retiring stalled remote event interest after pending queue reached capacity"
                     );
+                    operations::record_keyed(
+                        Metric::MoqTrackBackpressure,
+                        1,
+                        Outcome::Busy,
+                        crate::wire_trace::connection_key(&self.epoch),
+                    );
                     if !self.retire_interest(&victim)? {
                         return Err(Error::Transport);
                     }
@@ -688,7 +708,7 @@ impl Driver {
                     let item = item.clone();
                     let epoch = source_epoch.as_str().into();
                     let core = self.events.environment.services.core.clone();
-                    entry.insert(Read::Pending(spawn_blocking(move || {
+                    entry.insert(Read::Pending(spawn_read_blocking(move || {
                         crate::connection::event_streams::event_record(&item, &epoch, core.as_ref())
                     })));
                     return Ok(false);
@@ -866,8 +886,22 @@ impl Driver {
                     let after = log.after;
                     let created = log.created;
                     log.dirty = false;
-                    log.replay = Replay::Reading(Read::Pending(spawn_blocking(move || {
-                        read_log(&core, &owner, after, created, &epoch, &id)
+                    log.replay = Replay::Reading(Read::Pending(spawn(async move {
+                        let current =
+                            crate::remote_derived::target::verify_recorded_async(&core, &owner.id)
+                                .await
+                                .map_err(|_| Error::Transport)?;
+                        if current.parent_id != owner.parent_id
+                            || current.location != owner.location
+                            || current.project_id != owner.project_id
+                        {
+                            return Err(Error::Transport);
+                        }
+                        spawn_read_blocking(move || {
+                            read_log(&core, &owner.id, after, created, &epoch, &id)
+                        })
+                        .await
+                        .map_err(|_| Error::Transport)?
                     })));
                 }
                 Replay::Ending => ended.push(id.clone()),
@@ -911,21 +945,12 @@ fn unavailable_log_interest(mut result: v5::Result) -> Result<v5::Result, Error>
 
 fn read_log(
     core: &crate::Core,
-    owner: &session::Info,
+    session: &session::Id,
     after: Option<i64>,
     created: i64,
     epoch: &str,
     subscription: &str,
 ) -> LogRead {
-    let session = &owner.id;
-    let current = crate::remote_derived::target::verify_recorded(core, session)
-        .map_err(|_| Error::Transport)?;
-    if current.parent_id != owner.parent_id
-        || current.location != owner.location
-        || current.project_id != owner.project_id
-    {
-        return Err(Error::Transport);
-    }
     let Ok(page) = core.sessions.log(session, after, LOG_PAGE) else {
         tracing::warn!(
             subscription,

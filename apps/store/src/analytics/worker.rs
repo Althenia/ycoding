@@ -1,15 +1,15 @@
-use super::numeric;
 use super::{
     BATCH_SIZE, Cancellation, ColumnType, Command, Delivery, DeliveryTable, Error, Intent,
     IntentTable, MAINTENANCE_SLICE_BUDGET, Maintenance, Operation, Phase, Query,
     REBUILD_SLICE_PAGES, REPORT_BYTES, REPORT_ROWS, ROW_BYTES, ReportRows, Request, Source,
     SourceRow, identifier, state,
 };
+use super::{numeric, operations};
 use crate::engine::SnapshotView;
 use crate::{Snapshot, TableSpec};
 use duckdb::types::Value;
 use duckdb::{Appender, Connection, appender_params_from_iter, params_from_iter};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 const REBUILD_COMMIT_SLICES: usize = 4;
 const REBUILD_COMMIT_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) struct Options {
+    pub(super) storage_bytes: u64,
+    pub(super) operations: Option<operations::Identity>,
+}
 
 pub(super) fn validate_sources(sources: &[Source]) -> Result<(), Error> {
     let mut names = BTreeSet::new();
@@ -52,7 +57,7 @@ pub(super) fn run(
     receiver: mpsc::Receiver<Command>,
     wake_pending: std::sync::Arc<AtomicBool>,
     storage_exhausted: std::sync::Arc<AtomicBool>,
-    storage_bytes: u64,
+    mut options: Options,
 ) {
     let mut worker = Worker {
         schema: schema(sources),
@@ -64,12 +69,16 @@ pub(super) fn run(
         progress: None,
         exhausted: None,
         staged: None,
-        storage_bytes,
+        storage_bytes: options.storage_bytes,
         #[cfg(test)]
         before_release: None,
         lease: None,
     };
     let mut watchdog = Watchdog::start().ok();
+    if options.operations.is_some() {
+        let _ = worker.ensure_root();
+    }
+    let mut operations_worker = options.start_operations(&worker, watchdog.as_ref());
     while let Ok(command) = receiver.recv() {
         let cancellation = &command.cancellation;
         let deadline = command.deadline;
@@ -116,6 +125,30 @@ pub(super) fn run(
                 let _ = reply.send(result);
             }
         }
+        if operations_worker.is_none() {
+            operations_worker = options.start_operations(&worker, watchdog.as_ref());
+        }
+    }
+    drop(operations_worker);
+}
+
+impl Options {
+    fn start_operations(
+        &mut self,
+        owner: &Worker,
+        watchdog: Option<&Arc<Watchdog>>,
+    ) -> Option<operations::Worker> {
+        let lease = owner.lease.as_ref()?.clone();
+        let watchdog = watchdog?.clone();
+        let identity = self.operations.take()?;
+        operations::Worker::start(
+            owner.root.clone(),
+            lease,
+            self.storage_bytes,
+            identity,
+            watchdog,
+        )
+        .ok()
     }
 }
 
@@ -129,7 +162,7 @@ fn publish_storage<T>(exhausted: &AtomicBool, result: &Result<T, Error>) {
 
 fn serve<T>(
     worker: &mut Worker,
-    watchdog: &mut Option<Watchdog>,
+    watchdog: &mut Option<Arc<Watchdog>>,
     cancellation: &Cancellation,
     deadline: Instant,
     work: impl FnOnce(&mut Worker) -> Result<T, Error>,
@@ -145,20 +178,7 @@ fn serve<T>(
                 .ok_or(Error::Unavailable)?
                 .arm(cancellation.clone(), deadline);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let lease = worker
-                    .lease
-                    .is_none()
-                    .then(|| lock_root(&worker.root))
-                    .transpose()?;
-                if worker.connection.is_none()
-                    && worker.progress.is_none()
-                    && worker.staged.is_none()
-                {
-                    cleanup_spill(&worker.root)?;
-                }
-                if let Some(lease) = lease {
-                    worker.lease = Some(lease);
-                }
+                worker.ensure_root()?;
                 work(worker)
             }))
             .unwrap_or_else(|_| {
@@ -362,9 +382,24 @@ struct Worker {
     storage_bytes: u64,
     #[cfg(test)]
     before_release: Option<Box<dyn FnOnce() + Send>>,
-    lease: Option<std::fs::File>,
+    lease: Option<Arc<std::fs::File>>,
 }
 impl Worker {
+    fn ensure_root(&mut self) -> Result<(), Error> {
+        let lease = self
+            .lease
+            .is_none()
+            .then(|| lock_root(&self.root))
+            .transpose()?;
+        if self.connection.is_none() && self.progress.is_none() && self.staged.is_none() {
+            cleanup_spill(&self.root)?;
+        }
+        if let Some(lease) = lease {
+            self.lease = Some(Arc::new(lease));
+        }
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         operation: Operation,
@@ -774,7 +809,7 @@ impl Worker {
         self.generation = None;
         cancellation.enter(Phase::RebuildInvalidate, None, deadline)?;
         settle(
-            self.store.submit(move |tx| {
+            self.store.submit_background(move |tx| {
                 let mut current = state::current(tx)?;
                 current.valid = false;
                 tx.put::<DeliveryTable>(&current)
@@ -784,7 +819,7 @@ impl Worker {
         loop {
             cancellation.enter(Phase::IntentPrune, None, deadline)?;
             let removed = settle(
-                self.store.submit(|tx| {
+                self.store.submit_background(|tx| {
                     let intents =
                         tx.scan::<IntentTable>(Bound::Unbounded, Bound::Unbounded, BATCH_SIZE)?;
                     for intent in &intents {
@@ -821,7 +856,7 @@ impl Worker {
         cleanup_spill(&self.root)?;
         cancellation.enter(Phase::GenerationCapture, None, deadline)?;
         let captured = settle(
-            self.store.submit(move |tx| {
+            self.store.submit_background(move |tx| {
                 let mut current = state::current(tx)?;
                 current.generation = state::increment(current.generation)?;
                 current.applied = 0;
@@ -960,7 +995,7 @@ impl Worker {
         let generation = active.generation;
         let privacy = active.privacy;
         let cleared = settle(
-            self.store.submit(move |tx| {
+            self.store.submit_background(move |tx| {
                 let mut current = tx
                     .get::<DeliveryTable>(&[])?
                     .ok_or(crate::Error::Incompatible("missing analytics delivery"))?;
@@ -1016,7 +1051,7 @@ fn acknowledge(
 ) -> Result<bool, Error> {
     let captured = captured.clone();
     let result = settle(
-        store.submit(move |tx| {
+        store.submit_background(move |tx| {
             let mut current = tx
                 .get::<DeliveryTable>(&[])?
                 .ok_or(crate::Error::Incompatible("missing analytics delivery"))?;
@@ -1572,13 +1607,20 @@ pub(super) fn private_root(root: &Path) -> Result<(), Error> {
             .map_err(|_| Error::Configuration)?;
         let kind = entry.file_type()?;
         if kind.is_symlink()
-            || (name != "spill" && (!kind.is_file() || (name != ROOT_LOCK && !owned_file(&name))))
+            || (name != "spill"
+                && (!kind.is_file()
+                    || (name != ROOT_LOCK && !owned_file(&name) && !owned_operations_file(&name))))
             || (name == "spill" && !kind.is_dir())
         {
             return Err(Error::Configuration);
         }
     }
     Ok(())
+}
+
+fn owned_operations_file(name: &str) -> bool {
+    name.strip_prefix(operations::FILENAME)
+        .is_some_and(|suffix| matches!(suffix, "" | ".wal" | ".wal.checkpoint" | ".wal.recovery"))
 }
 fn owned_file(name: &str) -> bool {
     let Some(name) = name.strip_prefix("generation-") else {
@@ -1631,49 +1673,54 @@ fn cleanup(root: &Path, keep: Option<&str>) -> Result<(), Error> {
 }
 fn cleanup_spill(root: &Path) -> Result<(), Error> {
     let spill = root.join("spill");
-    for directory in [spill.clone(), spill.join("mirror"), spill.join("snapshot")] {
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+    cleanup_spill_directory(&spill, &["mirror", "snapshot", operations::SPILL_DIRECTORY])?;
+    for directory in ["mirror", "snapshot"] {
+        cleanup_spill_directory(&spill.join(directory), &[])?;
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_spill_directory(
+    directory: &Path,
+    subdirectories: &[&str],
+) -> Result<(), Error> {
+    let entries = match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(directory)?,
+        Ok(_) => return Err(Error::Configuration),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(Error::Configuration);
         };
-        if !std::fs::symlink_metadata(&directory)?.is_dir() {
+        let number =
+            |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+        let owned = name
+            .strip_prefix("duckdb_temp_block-")
+            .and_then(|name| name.strip_suffix(".block"))
+            .is_some_and(number)
+            || name
+                .strip_prefix("duckdb_temp_storage_")
+                .and_then(|name| name.strip_suffix(".tmp"))
+                .and_then(|name| name.rsplit_once('-'))
+                .is_some_and(|(kind, id)| {
+                    !kind.is_empty()
+                        && kind
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        && number(id)
+                });
+        let kind = entry.file_type()?;
+        if subdirectories.contains(&name) && kind.is_dir() {
+            continue;
+        }
+        if !owned || !kind.is_file() {
             return Err(Error::Configuration);
         }
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                return Err(Error::Configuration);
-            };
-            let number =
-                |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-            let owned = name
-                .strip_prefix("duckdb_temp_block-")
-                .and_then(|name| name.strip_suffix(".block"))
-                .is_some_and(number)
-                || name
-                    .strip_prefix("duckdb_temp_storage_")
-                    .and_then(|name| name.strip_suffix(".tmp"))
-                    .and_then(|name| name.rsplit_once('-'))
-                    .is_some_and(|(kind, id)| {
-                        !kind.is_empty()
-                            && kind
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                            && number(id)
-                    });
-            if directory == spill
-                && matches!(name, "mirror" | "snapshot")
-                && entry.file_type()?.is_dir()
-            {
-                continue;
-            }
-            if !owned || !entry.file_type()?.is_file() {
-                return Err(Error::Configuration);
-            }
-            std::fs::remove_file(entry.path())?;
-        }
+        std::fs::remove_file(entry.path())?;
     }
     Ok(())
 }
@@ -1683,17 +1730,17 @@ fn open(root: &Path, state: &Delivery, bytes: u64) -> Result<numeric::Native, Er
 }
 
 struct WatchdogState {
-    active: Option<(Cancellation, Instant)>,
+    active: BTreeMap<u64, (Cancellation, Instant)>,
     generation: u64,
     stopped: bool,
 }
 
-struct Watchdog {
+pub(super) struct Watchdog {
     shared: Arc<(Mutex<WatchdogState>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
-struct WatchdogGuard<'a> {
+pub(super) struct WatchdogGuard<'a> {
     watchdog: &'a Watchdog,
     generation: u64,
 }
@@ -1714,10 +1761,10 @@ fn trigger_deadline(cancellation: &Cancellation) {
 }
 
 impl Watchdog {
-    fn start() -> Result<Self, Error> {
+    fn start() -> Result<Arc<Self>, Error> {
         let shared = Arc::new((
             Mutex::new(WatchdogState {
-                active: None,
+                active: BTreeMap::new(),
                 generation: 0,
                 stopped: false,
             }),
@@ -1733,48 +1780,40 @@ impl Watchdog {
                     if state.stopped {
                         break;
                     }
-                    let Some((cancellation, deadline)) = state.active.clone() else {
+                    let Some((&generation, (cancellation, deadline))) = state
+                        .active
+                        .iter()
+                        .min_by_key(|(_, (_, deadline))| deadline)
+                    else {
                         state = condvar
                             .wait(state)
                             .unwrap_or_else(|error| error.into_inner());
                         continue;
                     };
-                    let expected = state.generation;
+                    let deadline = *deadline;
                     let now = Instant::now();
                     if now >= deadline {
-                        state.active = None;
+                        let cancellation = cancellation.clone();
+                        state.active.remove(&generation);
                         drop(state);
                         trigger_deadline(&cancellation);
                         state = lock.lock().unwrap_or_else(|error| error.into_inner());
                         continue;
                     }
                     let remaining = deadline.saturating_duration_since(now);
-                    let (guard, timeout) = condvar
+                    let (guard, _) = condvar
                         .wait_timeout(state, remaining)
                         .unwrap_or_else(|error| error.into_inner());
                     state = guard;
-                    if state.stopped {
-                        break;
-                    }
-                    if timeout.timed_out()
-                        && state.generation == expected
-                        && state.active.is_some()
-                        && Instant::now() >= deadline
-                    {
-                        state.active = None;
-                        drop(state);
-                        trigger_deadline(&cancellation);
-                        state = lock.lock().unwrap_or_else(|error| error.into_inner());
-                    }
                 }
             })?;
-        Ok(Self {
+        Ok(Arc::new(Self {
             shared,
             thread: Some(thread),
-        })
+        }))
     }
 
-    fn arm(&self, cancellation: Cancellation, deadline: Instant) -> WatchdogGuard<'_> {
+    pub(super) fn arm(&self, cancellation: Cancellation, deadline: Instant) -> WatchdogGuard<'_> {
         let generation = self.arm_raw(cancellation, deadline);
         WatchdogGuard {
             watchdog: self,
@@ -1787,8 +1826,9 @@ impl Watchdog {
         let generation = {
             let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
             state.generation = state.generation.wrapping_add(1);
-            state.active = Some((cancellation, deadline));
-            state.generation
+            let generation = state.generation;
+            state.active.insert(generation, (cancellation, deadline));
+            generation
         };
         condvar.notify_one();
         generation
@@ -1797,8 +1837,7 @@ impl Watchdog {
     fn disarm_raw(&self, generation: u64) {
         let (lock, condvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation == generation {
-            state.active = None;
+        if state.active.remove(&generation).is_some() {
             condvar.notify_one();
         }
     }
@@ -1816,7 +1855,7 @@ impl Drop for Watchdog {
         {
             let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
             state.stopped = true;
-            state.active = None;
+            state.active.clear();
         }
         condvar.notify_all();
         if let Some(thread) = self.thread.take() {
@@ -1827,7 +1866,7 @@ impl Drop for Watchdog {
 
 #[cfg(test)]
 struct DeadlineGuard {
-    watchdog: Watchdog,
+    watchdog: Arc<Watchdog>,
     generation: u64,
 }
 #[cfg(test)]
@@ -1869,14 +1908,65 @@ mod watchdog_tests {
         }
 
         let expiring = Cancellation::default();
+        let independent = Cancellation::default();
+        let _independent =
+            watchdog.arm(independent.clone(), Instant::now() + Duration::from_secs(5));
         let _guard = watchdog.arm(expiring.clone(), Instant::now() + Duration::from_millis(20));
         let start = Instant::now();
         while !expiring.0.state.lock().unwrap().expired {
             assert!(start.elapsed() < Duration::from_secs(2));
             thread::sleep(Duration::from_millis(5));
         }
+        assert!(!independent.0.state.lock().unwrap().expired);
         drop(_guard);
+        drop(_independent);
         drop(watchdog);
+    }
+
+    #[test]
+    fn operations_sidecar_survives_generation_cleanup_and_opens_independently() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ycoding-sidecar-{}-{nanos}", std::process::id()));
+        let lease = lock_root(&root).unwrap();
+        assert!(matches!(lock_root(&root), Err(Error::Busy)));
+        let bytes = crate::analytics::STORAGE_BYTES;
+        let mirror_name = "generation-00000000000000000000000000000001-1-1.duckdb";
+        let mirror = numeric::open(&root, Some(mirror_name), bytes).unwrap();
+        mirror.execute_batch("CREATE TABLE private_source(value VARCHAR); INSERT INTO private_source VALUES ('private synthetic value');").unwrap();
+        let operations = numeric::open_operations(&root, bytes).unwrap();
+        operations
+            .execute_batch(
+                "CREATE TABLE public_shape(value UBIGINT); INSERT INTO public_shape VALUES (10);",
+            )
+            .unwrap();
+        assert!(
+            operations
+                .prepare("SELECT value FROM private_source")
+                .is_err()
+        );
+        drop(mirror);
+        cleanup(&root, None).unwrap();
+        cleanup_spill(&root).unwrap();
+        assert!(!root.join(mirror_name).exists());
+        assert_eq!(
+            operations
+                .query_row("SELECT value FROM public_shape", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            10
+        );
+        drop(operations);
+        std::fs::write(root.join(operations::FILENAME), b"invalid DuckDB").unwrap();
+        assert!(numeric::open_operations(&root, bytes).is_err());
+        let rebuilt = numeric::open(&root, Some(mirror_name), bytes).unwrap();
+        assert!(rebuilt.prepare("SELECT value FROM public_shape").is_err());
+        drop(rebuilt);
+        drop(lease);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -91,7 +91,11 @@ async fn a_cancelled_local_mutation_still_occupies_handler_capacity_until_it_set
                     .await,
             );
         }
-        let refusal = client.call("server.get", machine(), Vec::new()).await;
+        let _: v5::ServerGetResult =
+            success(client.call("server.get", machine(), Vec::new()).await);
+        let refusal = client
+            .call("keepAwake.set", machine(), payload.clone())
+            .await;
         let _ = release.send_replace(true);
         let error = rejected(refusal);
         assert_eq!(error.type_name, v5::InvalidRequestError::full_name());
@@ -100,6 +104,8 @@ async fn a_cancelled_local_mutation_still_occupies_handler_capacity_until_it_set
         for id in &queued {
             let _: v5::KeepAwakeSetResult = success(client.settle(id).await);
         }
+        let _: v5::KeepAwakeSetResult =
+            success(client.call("keepAwake.set", machine(), payload).await);
         let _: v5::ServerGetResult =
             success(client.call("server.get", machine(), Vec::new()).await);
         server.shutdown().await.unwrap();
@@ -130,6 +136,7 @@ fn snapshot_request(session: &str) -> Vec<u8> {
         query: v5::SessionSnapshotQuery {
             limit: Some(100),
             before: None,
+            known_head: None,
         },
     }
     .encode_to_vec()

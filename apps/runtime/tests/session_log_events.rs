@@ -320,6 +320,7 @@ fn unknown_future_variants_versions_and_inconsistent_positions_are_rejected() {
         "session.guardrail.approved.1",
         "session.usage.recorded.1",
         "session.provider.request.recorded.1",
+        "session.provider.request.recorded.2",
         "session.harness.before.1",
         "session.harness.after.1",
         "session.compaction.admitted.1",

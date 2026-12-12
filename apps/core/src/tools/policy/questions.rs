@@ -164,6 +164,32 @@ impl Questions {
             .set(super::reviewer::Reviewer::new(reviewer));
     }
 
+    async fn off_reactor<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> Result<T, ycoding_store::Error> {
+        let service = self.clone();
+        crate::exec::spawn_blocking(move || work(&service))
+            .await
+            .map_err(|_| ycoding_store::Error::Closed)
+    }
+
+    async fn read_autonomy(
+        &self,
+        id: &SessionId,
+    ) -> Option<(autonomy::Snapshot, autonomy::Effective)> {
+        let id = id.clone();
+        self.off_reactor(move |service| {
+            Some((
+                service.autonomy_fence(&id)?,
+                service.0.authority.session(&id, None).ok()?.autonomy,
+            ))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     fn autonomy_fence(&self, session: &SessionId) -> Option<autonomy::Snapshot> {
         self.0
             .authority
@@ -198,15 +224,8 @@ impl Questions {
             questions: payload.questions.clone(),
             tool: None,
         };
-        let fence = self.autonomy_fence(session)?;
-        if !self
-            .0
-            .authority
-            .session(session, None)
-            .ok()?
-            .autonomy
-            .can_auto_answer()
-        {
+        let (fence, effective) = self.read_autonomy(session).await?;
+        if !effective.can_auto_answer() {
             return None;
         }
         let answers = if let Some(answers) = deterministic_goal_answers(&request) {
@@ -234,28 +253,31 @@ impl Questions {
                 )
                 .await
             else {
-                if self.autonomy_fence(session).as_ref() == Some(&fence) {
+                if self
+                    .read_autonomy(session)
+                    .await
+                    .as_ref()
+                    .map(|(fence, _)| fence)
+                    == Some(&fence)
+                {
                     self.0.deferred_attempts.record(&item.deferral.item_id);
                 }
                 return None;
             };
             value
         };
-        (self.autonomy_fence(session).as_ref() == Some(&fence)
+        (self
+            .read_autonomy(session)
+            .await
+            .as_ref()
+            .map(|(fence, _)| fence)
+            == Some(&fence)
             && !invalid_answers(&request, &answers))
         .then_some(answers)
     }
 
     pub async fn reconcile_autonomy(&self, session: &SessionId) -> Result<(), Error> {
-        let Some(fence) = self.autonomy_fence(session) else {
-            return Ok(());
-        };
-        let Ok(effective) = self
-            .0
-            .authority
-            .session(session, None)
-            .map(|authority| authority.autonomy)
-        else {
+        let Some((fence, effective)) = self.read_autonomy(session).await else {
             return Ok(());
         };
         let auto = effective.can_auto_answer();
@@ -281,7 +303,13 @@ impl Questions {
             let Some(_claim) = Claim::acquire(&self.0.reconsidering, request.id.clone()) else {
                 continue;
             };
-            if self.autonomy_fence(session).as_ref() != Some(&fence) {
+            if self
+                .read_autonomy(session)
+                .await
+                .as_ref()
+                .map(|(fence, _)| fence)
+                != Some(&fence)
+            {
                 break;
             }
             let answers = if let Some(answers) =
@@ -325,33 +353,40 @@ impl Questions {
             if invalid_answers(&request, &answers) {
                 continue;
             }
-            let mut pending = self
-                .0
-                .pending
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let Some(item) = pending
-                .get(&request.id)
-                .filter(|item| item.order == order && item.spending.is_none())
-            else {
-                continue;
-            };
-            if self.autonomy_fence(session).as_ref() != Some(&fence) {
-                continue;
-            }
-            state::emit::<question::Replied>(
-                &self.0.publish,
-                &question::RepliedData {
-                    session_id: item.request.session_id.clone(),
-                    request_id: request.id.clone(),
-                    answers: answers.clone(),
-                },
-            )
-            .map_err(Error::Publish)?;
-            let item = pending
-                .remove(&request.id)
-                .expect("pending question held by lock");
-            let _ = item.sender.send(Ok(answers));
+            let owner = session.clone();
+            let fence = fence.clone();
+            self.off_reactor(move |service| {
+                let mut pending = service
+                    .0
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let Some(item) = pending
+                    .get(&request.id)
+                    .filter(|item| item.order == order && item.spending.is_none())
+                else {
+                    return Ok(());
+                };
+                if service.autonomy_fence(&owner).as_ref() != Some(&fence) {
+                    return Ok(());
+                }
+                state::emit::<question::Replied>(
+                    &service.0.publish,
+                    &question::RepliedData {
+                        session_id: item.request.session_id.clone(),
+                        request_id: request.id.clone(),
+                        answers: answers.clone(),
+                    },
+                )
+                .map_err(Error::Publish)?;
+                let item = pending
+                    .remove(&request.id)
+                    .expect("pending question held by lock");
+                let _ = item.sender.send(Ok(answers));
+                Ok::<_, Error>(())
+            })
+            .await
+            .map_err(|error| Error::Review(review::Error::Store(error)))??;
         }
         Ok(())
     }
@@ -444,15 +479,10 @@ impl Questions {
                 if cancel_task.is_cancelled() || sender.is_canceled() {
                     return;
                 }
-                let fresh_autonomy = service
-                    .0
-                    .authority
-                    .session(&req.session_id, None)
-                    .ok()
-                    .map(|session| session.autonomy)
-                    .unwrap_or_default();
+                let fresh = service.read_autonomy(&req.session_id).await;
+                let fresh_autonomy = fresh.as_ref().map(|(_, fresh)| *fresh).unwrap_or_default();
                 let unchanged = initial_fence.is_some()
-                    && service.autonomy_fence(&req.session_id) == initial_fence
+                    && fresh.map(|(fence, _)| fence) == initial_fence
                     && fresh_autonomy.answers == autonomy.answers;
                 match outcome {
                     super::reviewer::AnswerOutcome::Answered { value: answers, .. }
@@ -648,8 +678,15 @@ impl Questions {
         answers: Option<Vec<question::Answer>>,
         owner_reply: bool,
     ) -> Result<(), Error> {
-        self.settle(Some(session), id, answers, owner_reply, false)
-            .await
+        self.settle(
+            Some(session),
+            id,
+            answers,
+            owner_reply,
+            |receipt| receipt,
+            false,
+        )
+        .await
     }
     fn settle_blocking(
         &self,
@@ -658,20 +695,32 @@ impl Questions {
         answers: Option<Vec<question::Answer>>,
         owner_reply: bool,
     ) -> Result<(), Error> {
-        self.settle(session, id, answers, owner_reply, true)
-            .now_or_never()
-            .expect("blocking settlement completes without suspending")
+        self.settle(
+            session,
+            id,
+            answers,
+            owner_reply,
+            |receipt| std::future::ready(receipt.wait()),
+            true,
+        )
+        .now_or_never()
+        .expect("blocking settlement completes without suspending")
     }
-    async fn settle(
+    async fn settle<F: std::future::Future<Output = Result<(), ycoding_store::Error>>>(
         &self,
         session: Option<&SessionId>,
         id: &question::Id,
         answers: Option<Vec<question::Answer>>,
         owner_reply: bool,
+        wait: impl FnOnce(ycoding_store::Receipt<()>) -> F,
         blocking: bool,
     ) -> Result<(), Error> {
-        let (approval, item) = {
-            let mut pending = self
+        let request_id = id.clone();
+        let owner = session.cloned();
+        let prepare = move |service: &Self| {
+            let id = &request_id;
+            let session = owner.as_ref();
+            let mut pending = service
                 .0
                 .pending
                 .lock()
@@ -682,13 +731,13 @@ impl Questions {
                 .ok_or(Error::NotFound)?;
             let Some(approval) = item.spending.clone() else {
                 let published =
-                    emit_settled(&self.0.publish, &item.request, id, answers.as_deref());
+                    emit_settled(&service.0.publish, &item.request, id, answers.as_deref());
                 if let Err(error) = published {
                     return Err(Error::Publish(error));
                 }
                 let item = pending.remove(id).expect("pending question held by lock");
                 let _ = item.sender.send(answers.ok_or(Error::Rejected));
-                return Ok(());
+                return Ok(None);
             };
             if !owner_reply
                 || answers
@@ -700,21 +749,29 @@ impl Questions {
             if answers.is_some() {
                 approval.check()?;
             }
-            (
-                approval,
-                pending.remove(id).expect("pending question held by lock"),
-            )
+            let item = pending.remove(id).expect("pending question held by lock");
+            drop(pending);
+            let request = item.request.clone();
+            let answered = answers.is_some();
+            let written = service
+                .0
+                .authority
+                .store
+                .submit(move |tx| approval.settle(tx, &request, answered));
+            Ok(Some((written, item, answers)))
         };
-        let request = item.request.clone();
-        let answered = answers.is_some();
-        let written = match self
-            .0
-            .authority
-            .store
-            .submit(move |tx| approval.settle(tx, &request, answered))
-        {
-            Ok(receipt) if blocking => receipt.wait(),
-            Ok(receipt) => receipt.await,
+        let prepared = if blocking {
+            prepare(self)?
+        } else {
+            self.off_reactor(prepare)
+                .await
+                .map_err(|error| Error::Review(review::Error::Store(error)))??
+        };
+        let Some((receipt, item, answers)) = prepared else {
+            return Ok(());
+        };
+        let written = match receipt {
+            Ok(receipt) => wait(receipt).await,
             Err(error) => Err(error),
         };
         if let Err(error) = written {
@@ -828,21 +885,29 @@ impl Questions {
         if !(input.gate.validate)(request.clone()).await {
             return escalate("delegation-invalid");
         }
-        match self.0.authority.session(&request.session_id, None) {
-            Ok(_) => {}
-            Err(state::Error::NotFound(_)) => return Ok(Reconsidered::stale(fingerprint)),
-            Err(state::Error::Store(error)) => return Err(CoordError::Store(error)),
-            Err(error) => return Err(CoordError::refused(format!("{error:?}"))),
-        }
-        let snapshot = self.0.authority.store.snapshot()?;
-        let fence = match autonomy::inherited_in(&snapshot, &request.session_id) {
-            Ok(fence) => fence,
-            Err(autonomy::Error::NotFound(_)) => return Ok(Reconsidered::stale(fingerprint)),
-            Err(autonomy::Error::Store(error)) => return Err(CoordError::Store(error)),
+        let owner = request.session_id.clone();
+        let Some((fence, effective)) = self
+            .off_reactor(move |service| {
+                match service.0.authority.session(&owner, None) {
+                    Ok(_) => {}
+                    Err(state::Error::NotFound(_)) => return Ok(None),
+                    Err(state::Error::Store(error)) => return Err(CoordError::Store(error)),
+                    Err(error) => return Err(CoordError::refused(format!("{error:?}"))),
+                }
+                let snapshot = service.0.authority.store.snapshot()?;
+                let fence = match autonomy::inherited_in(&snapshot, &owner) {
+                    Ok(fence) => fence,
+                    Err(autonomy::Error::NotFound(_)) => return Ok(None),
+                    Err(autonomy::Error::Store(error)) => return Err(CoordError::Store(error)),
+                };
+                let effective = autonomy::effective_in(&snapshot, &owner)
+                    .map_err(|error| CoordError::refused(error.to_string()))?;
+                Ok(Some((fence, effective)))
+            })
+            .await??
+        else {
+            return Ok(Reconsidered::stale(fingerprint));
         };
-        let effective = autonomy::effective_in(&snapshot, &request.session_id)
-            .map_err(|error| CoordError::refused(error.to_string()))?;
-        drop(snapshot);
         if !effective.can_auto_answer() {
             return escalate("explicit-decision:manual-answers");
         }
@@ -873,10 +938,12 @@ impl Questions {
             return escalate("delegation-invalid");
         }
         input.source.reply_source(AUTO_VIA, None)?;
-        let mut settled =
-            self.settle_automatic(&request, order, &fence, answers, AUTO_VIA, || {
-                (input.gate.current)()
-            })?;
+        let current = input.gate.current.clone();
+        let mut settled = self
+            .off_reactor(move |service| {
+                service.settle_automatic(&request, order, &fence, answers, AUTO_VIA, || current())
+            })
+            .await??;
         if settled.settled {
             settled.source = Some(input.source.reply_source(AUTO_VIA, None)?);
         }
@@ -954,12 +1021,12 @@ impl Questions {
             .unwrap_or_else(|error| error.into_inner())
             .get(id)
             .map(|entry| entry.request.clone());
-        if request.as_ref().is_some_and(|request| {
-            self.0
-                .authority
-                .session(&request.session_id, None)
-                .is_ok_and(|authority| authority.autonomy.can_auto_answer())
-        }) {
+        if let Some(request) = request
+            && self
+                .read_autonomy(&request.session_id)
+                .await
+                .is_some_and(|(_, authority)| authority.can_auto_answer())
+        {
             return self
                 .reconsider(
                     id,
@@ -999,24 +1066,33 @@ impl Questions {
         if !(input.gate.validate)(request.clone()).await {
             return escalate("delegation-invalid");
         }
-        match self.0.authority.session(&request.session_id, None) {
-            Ok(_) => {}
-            Err(state::Error::NotFound(_)) => return Ok(Reconsidered::stale(fingerprint)),
-            Err(state::Error::Store(error)) => return Err(CoordError::Store(error)),
-            Err(error) => return Err(CoordError::refused(format!("{error:?}"))),
-        }
-        let fence = {
-            let snapshot = self.0.authority.store.snapshot()?;
-            let fence = autonomy::inherited_in(&snapshot, &request.session_id)
-                .map_err(|error| CoordError::refused(error.to_string()))?;
-            if self.reviewer().is_some()
-                && autonomy::effective_in(&snapshot, &request.session_id)
-                    .map_err(|error| CoordError::refused(error.to_string()))?
-                    .can_auto_answer()
-            {
-                return escalate("stale-assessment");
-            }
-            fence
+        let owner = request.session_id.clone();
+        let key = fingerprint.clone();
+        let fence = match self
+            .off_reactor(move |service| {
+                match service.0.authority.session(&owner, None) {
+                    Ok(_) => {}
+                    Err(state::Error::NotFound(_)) => return Ok(Err(Reconsidered::stale(&key))),
+                    Err(state::Error::Store(error)) => return Err(CoordError::Store(error)),
+                    Err(error) => return Err(CoordError::refused(format!("{error:?}"))),
+                }
+
+                let snapshot = service.0.authority.store.snapshot()?;
+                let fence = autonomy::inherited_in(&snapshot, &owner)
+                    .map_err(|error| CoordError::refused(error.to_string()))?;
+                if service.reviewer().is_some()
+                    && autonomy::effective_in(&snapshot, &owner)
+                        .map_err(|error| CoordError::refused(error.to_string()))?
+                        .can_auto_answer()
+                {
+                    return Ok(Err(Reconsidered::escalated(&key, "stale-assessment")));
+                }
+                Ok(Ok(fence))
+            })
+            .await??
+        {
+            Ok(fence) => fence,
+            Err(result) => return Ok(result),
         };
         if input
             .confidence
@@ -1055,46 +1131,52 @@ impl Questions {
         if !(input.gate.validate)(current).await {
             return escalate("delegation-invalid");
         }
-        let mut pending = self
-            .0
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(item) = pending
-            .get(id)
-            .filter(|item| item.order == order && &self::fingerprint(&item.request) == fingerprint)
-        else {
-            return Ok(Reconsidered::stale(fingerprint));
-        };
-        if !(input.gate.current)() {
-            return escalate("delegation-invalid");
-        }
-        if crate::session::autonomy::inherited_in(
-            &self.0.authority.store.snapshot()?,
-            &request.session_id,
-        )
-        .map_err(|error| CoordError::refused(error.to_string()))?
-            != fence
-        {
-            return escalate("stale-assessment");
-        }
-        let confidence = (via == GOAL_VIA).then_some(input.confidence).flatten();
-        let source = input.source.reply_source(via, confidence)?;
-        state::emit::<question::Replied>(
-            &self.0.publish,
-            &question::RepliedData {
-                session_id: item.request.session_id.clone(),
-                request_id: id.clone(),
-                answers: answers.clone(),
-            },
-        )
-        .map_err(CoordError::refused)?;
-        let item = pending.remove(id).expect("pending question held by lock");
-        let _ = item.sender.send(Ok(answers));
-        let mut settled = Reconsidered::settled(fingerprint, DecisionOutcome::Allowed, via);
-        settled.confidence = confidence;
-        settled.source = Some(source);
-        Ok(settled)
+        let id = id.clone();
+        self.off_reactor(move |service| {
+            let id = &id;
+            let fingerprint = &input.fingerprint;
+            let escalate = |reason: &str| Ok(Reconsidered::escalated(fingerprint, reason));
+            let mut pending = service
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(item) = pending.get(id).filter(|item| {
+                item.order == order && &self::fingerprint(&item.request) == fingerprint
+            }) else {
+                return Ok(Reconsidered::stale(fingerprint));
+            };
+            if !(input.gate.current)() {
+                return escalate("delegation-invalid");
+            }
+            if crate::session::autonomy::inherited_in(
+                &service.0.authority.store.snapshot()?,
+                &request.session_id,
+            )
+            .map_err(|error| CoordError::refused(error.to_string()))?
+                != fence
+            {
+                return escalate("stale-assessment");
+            }
+            let confidence = (via == GOAL_VIA).then_some(input.confidence).flatten();
+            let source = input.source.reply_source(via, confidence)?;
+            state::emit::<question::Replied>(
+                &service.0.publish,
+                &question::RepliedData {
+                    session_id: item.request.session_id.clone(),
+                    request_id: id.clone(),
+                    answers: answers.clone(),
+                },
+            )
+            .map_err(CoordError::refused)?;
+            let item = pending.remove(id).expect("pending question held by lock");
+            let _ = item.sender.send(Ok(answers));
+            let mut settled = Reconsidered::settled(fingerprint, DecisionOutcome::Allowed, via);
+            settled.confidence = confidence;
+            settled.source = Some(source);
+            Ok(settled)
+        })
+        .await?
     }
     pub fn cancel(&self, id: &question::Id) {
         if let Some(item) = self

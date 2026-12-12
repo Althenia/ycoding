@@ -57,7 +57,7 @@ impl Service {
         let finish = |outcome, tokens, latency_ms, summary: String| Execution {
             candidate: id.to_owned(),
             outcome,
-            tokens,
+            tokens: Some(tokens),
             latency_ms,
             steps: 1,
             signals: Vec::new(),

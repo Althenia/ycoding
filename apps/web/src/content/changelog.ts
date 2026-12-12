@@ -22,6 +22,60 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.16.13",
+    date: "2026-12-11",
+    title: "Large Session snapshot delivery, incremental transcript heads, and bulk pacing fix",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      { tag: "Changed", text: "Keep Session transcript windows and their active checkpoint current as rows change, through pruning, restart, and recompaction, and let clients keep a verified resident head across reconnects instead of transferring it again." },
+      { tag: "Fixed", text: "Prevent large Session snapshots from timing out by coalescing bulk flow-control credits to the peer window, batching queued incoming transport frames, and encoding each snapshot payload once on the read worker." },
+    ],
+  },
+  {
+    version: "0.16.12",
+    date: "2026-12-11",
+    title: "Isolated read capacity, staged read projections, and responsive core reactors",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Serve Session, workspace, and project reads from dedicated read capacity, with their read projections staged through an event-driven pipeline." },
+      { tag: "Changed", text: "Prioritize interactive store writes over background maintenance and coalesce concurrent writes into durable group commits." },
+      { tag: "Fixed", text: "Keep core reactors responsive while synchronous store and configuration reads run, and prioritize read requests so they still complete when writes saturate the store driver." },
+    ],
+  },
+  {
+    version: "0.16.11",
+    date: "2026-12-11",
+    title: "Dots executor attachment and background macOS computer control fixes",
+    tags: ["Fixed"],
+    changes: [
+      { tag: "Fixed", text: "Emit a valid file URI base directory for the direct MCP config layer during Dots executor configuration reads so Dot threads attach cleanly and reach YCoding tools." },
+      { tag: "Fixed", text: "Keep macOS background computer control off the user's active focus and Space by delivering window-local pointer coordinates, per-PID synthetic app focus, and active focus-steal suppression during launches and input." },
+    ],
+  },
+  {
+    version: "0.16.10",
+    date: "2026-12-11",
+    title: "Evidence-based telemetry evaluation and store upgrade fix",
+    tags: ["Added", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Connect bounded runtime telemetry to evidence-based evaluation." },
+      { tag: "Fixed", text: "Keep v6-to-v7 store upgrades off the legacy session task converter." },
+    ],
+  },
+  {
+    version: "0.16.9",
+    date: "2026-12-11",
+    title: "Machine monitoring, background quota refresh, and Forms recovery",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Inspect machine health and recent runtime performance from the CLI, terminal, Desktop, Remote Web, and authorized MCP tools. Historical measurements stay local and follow telemetry consent." },
+      { tag: "Added", text: "Usage refreshes provider quotas in the background for active workspaces. Recent quota observations survive a restart so forecasts can resume without starting from scratch. Token and cost reports still cover YCoding requests only." },
+      { tag: "Changed", text: "Agents keep a separate scratchpad for each Session and reopen it after a resume or compaction." },
+      { tag: "Fixed", text: "ChatGPT Dot threads can discover and invoke eligible YCoding Session and MCP tools, subject to existing permissions and guardrails." },
+      { tag: "Fixed", text: "The terminal keeps the last confirmed Forms visible but read-only when a workspace refresh fails. Replies and notices stay scoped to their workspace, and a Forms failure no longer changes Session status." },
+    ],
+  },
+  {
     version: "0.16.8",
     date: "2026-12-11",
     title: "Automatic prompt suggestions, ChatGPT connectors, and safer recovery",

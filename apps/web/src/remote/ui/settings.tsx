@@ -16,7 +16,7 @@ import { useRemote } from "../context"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
-import { keepAwakeState } from "../queries"
+import { keepAwakeState, usageRead } from "../queries"
 import { createPushHttp, createRemoteHttp } from "../http"
 import { browserPushPlatform, disablePush, enablePush, pushStatusView, savePushCategories, syncPushState, type PushPlatform, type PushStatus } from "../push"
 import type { OfficeSettingsStore, WorkspacePresentation } from "../office/storage"
@@ -51,6 +51,10 @@ const themeOptions: readonly { readonly id: ThemePreference; readonly label: str
 
 const schemeOptions = SCHEME_IDS.map((id) => ({ value: id, label: SCHEMES[id].label }))
 
+const monitoringTime = (label: string, value: number | undefined) => value === undefined ? "" : ` · ${label} ${new Date(value).toLocaleString()}`
+const monitoringCounts = (entries: readonly (readonly [string, number | undefined])[]) => entries.flatMap((entry) =>
+  entry[1] === undefined ? [] : [`${entry[0]}: ${entry[1]}`]).join(" · ")
+
 export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.Element {
   const [safetyOpen, setSafetyOpen] = createSignal(false)
   const remote = useRemote()
@@ -62,6 +66,8 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
   const machineIDs = createMemo(() => state().devices.filter((device) => device.status === "active" || device.id === state().activeDeviceID).map((device) => device.id))
   const reachable = () => state().activeDeviceID !== undefined && state().transport.kind === "open" && state().connection.kind === "connected"
   const keepAwake = createRemoteQuery(remote.store.queryClient, () => remote.queries.keepAwake(remote.scope(), reachable()))
+  const monitoring = createRemoteQuery(remote.store.queryClient, () => remote.queries.monitoring(remote.scope(), reachable()))
+  const monitor = () => usageRead(monitoring())
   const setKeepAwake = createMutation(() => remote.queries.keepAwakeMutation(remote.scope()))
   const awake = () => keepAwakeView({ keepAwake: keepAwakeState(keepAwake()), reachable: reachable() })
   const availability = () => deviceAvailabilityView(accountReadState({ connection: state().connection, owner: state().owner }), state().devices.length, {
@@ -196,6 +202,54 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
       <Collapsible id="machine-awake-safety" open={!props.phoneLayout || safetyOpen()}>
         <p id="machine-awake-caveat" class="field__hint machine-awake__caveat">{awake().caveat}</p>
       </Collapsible>
+    </div>
+    <div class="defs__row machine-monitoring">
+      <h3 class="defs__key">Machine monitoring</h3>
+      <div class="settings__disclosure">
+        <p class="field__hint">Machine scope · Read-only operational observations</p>
+        <button type="button" class="button button--secondary button--small" disabled={!reachable() || monitoring().fetchStatus === "fetching"} onClick={() => void monitoring().refetch()}>Refresh monitoring</button>
+        <section class="machine-monitoring__report" aria-label="Monitoring report" tabindex={0}>
+          <p class="field__hint" role="status">
+            {!reachable() ? "Monitoring is unavailable while the machine is disconnected." : monitor().status === "unsupported" ? "Monitoring is unsupported. Update YCoding on the machine." : monitor().status === "error" ? monitor().message : monitor().status === "loading" || monitor().status === "idle" ? "Checking monitoring…" : "Monitoring loaded."}
+          </p>
+          <Show when={reachable() && monitor().data}>
+            {(data) => <>
+              <h4 class="defs__key">Live</h4>
+              <p class="field__hint">{data().live.state} · Observed {new Date(data().live.observedAtMs).toLocaleString()}</p>
+              <Show when={data().tasks}>{(tasks) => <>
+                <h4 class="defs__key">Managed tasks · {tasks().availability}</h4>
+                <Show when={tasks().availability !== "unavailable"}>
+                  <p class="field__hint">Latest durable states{monitoringTime("Published", tasks().generatedAtMs)}{monitoringTime("Creation window starts", tasks().windowStartMs)}</p>
+                  <Show when={tasks().samples !== undefined}><p class="field__hint">{tasks().samples} retained tasks created in window</p></Show>
+                  <p class="field__hint">{monitoringCounts([["Nonterminal", tasks().nonterminal], ["Recorded completed", tasks().completed], ["Recorded failed", tasks().failed], ["Recorded cancelled", tasks().cancelled], ["Recorded lost", tasks().lost], ["Unknown state", tasks().unknown]])}</p>
+                </Show>
+              </>}</Show>
+              <Show when={data().provider}>{(provider) => <>
+                <h4 class="defs__key">Provider aggregate · {provider().availability}</h4>
+                <Show when={provider().availability !== "unavailable"}>
+                  <p class="field__hint">Provider-request mirror{monitoringTime("Published", provider().generatedAtMs)}{monitoringTime("Window starts", provider().windowStartMs)}</p>
+                  <p class="field__hint">{monitoringCounts([["Request samples", provider().samples], ["Reported completed", provider().completed], ["Reported failed", provider().failed], ["Reported cancelled", provider().cancelled], ["First-token samples", provider().firstTokenSamples], ["First-token P95 (ms)", provider().firstTokenP95Ms], ["Total-duration samples", provider().totalSamples], ["Total-duration P95 (ms)", provider().totalP95Ms], ["Generation samples", provider().generationSamples], ["Generation (tokens/s)", provider().generationTokensPerSecond]])}</p>
+                </Show>
+              </>}</Show>
+              <h4 class="defs__key">Historical · {data().historical.availability}</h4>
+              <Show when={data().historical.availability !== "unavailable"}>
+                <p class="field__hint">
+                  Operational samples{monitoringTime("Published", data().historical.generatedAtMs)}{monitoringTime("Window starts", data().historical.windowStartMs)}
+                  {data().historical.runtimeGeneration === undefined ? "" : ` · Runtime ${data().historical.runtimeGeneration}`}
+                  {data().historical.version === undefined ? "" : ` · Version ${data().historical.version}`}
+                  {data().historical.build === undefined ? "" : ` · Build ${data().historical.build}`}
+                  {data().historical.droppedSamples === undefined ? "" : ` · Generation-wide dropped samples: ${data().historical.droppedSamples}`}
+                </p>
+                <Show when={(data().historical.droppedSamples ?? 0) > 0}><p class="field__hint">Partial generation capture; window loss unknown</p></Show>
+                <p class="field__hint">{data().historical.rows.length} metric rows · {data().historical.incidents.length} incident groups · {data().historical.regressions.length} regression hypotheses</p>
+                <For each={data().historical.rows}>{(row) => <p class="field__hint">{row.metric} ({row.unit}){row.cohort === undefined ? "" : ` · Cohort ${row.cohort}`} · {row.samples} retained samples · {row.failures} non-OK samples · Mean {row.mean}{row.p50 === undefined ? "" : ` · P50 ${row.p50}`}{row.p95 === undefined ? "" : ` · P95 ${row.p95}`}{monitoringTime("Published", row.generatedAtMs)}{monitoringTime("Window starts", row.windowStartMs)}{monitoringTime("Last observed", row.lastObservedAtMs)}</p>}</For>
+                <For each={data().historical.incidents}>{(incident) => <p class="field__hint">{incident.metric} · {incident.outcome} · {new Date(incident.atMs).toLocaleString()} · {incident.precedingSamples} preceding samples · Class {incident.class} · {incident.keyMatches} correlated key matches · {incident.occurrences} occurrences · Nearby observations, not a cause</p>}</For>
+                <For each={data().historical.regressions}>{(regression) => <p class="field__hint">Regression hypothesis: {regression.metric} · Baseline {regression.baselineVersion}{regression.baselineBuild === undefined ? "" : ` ${regression.baselineBuild}`} ({regression.baselineSamples} samples) · Current {regression.currentSamples} samples · Change {(regression.changeFraction * 100).toFixed(1)}%{regression.workload === undefined ? "" : ` · Workload ${regression.workload}`} · {regression.matchedHours} matched hours · Not a causal finding</p>}</For>
+              </Show>
+            </>}
+          </Show>
+        </section>
+      </div>
     </div>
   </Section>
 }

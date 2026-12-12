@@ -314,6 +314,13 @@ impl ExecutorScopes {
         }
     }
 
+    async fn configuration_off_reactor(&self) -> Result<Configuration, ExecutorError> {
+        let scopes = self.clone();
+        crate::exec::spawn_blocking(move || scopes.current_configuration())
+            .await
+            .map_err(|_| scope_unavailable())?
+    }
+
     fn gate_for(
         &self,
         key: &LosslessString,
@@ -375,7 +382,7 @@ impl ExecutorScopes {
             && current.time.archived.is_none()
     }
 
-    fn current_session(&self, entry: &Entry) -> Result<session::Info, ExecutorError> {
+    async fn current_session(&self, entry: &Entry) -> Result<session::Info, ExecutorError> {
         if !self.pinned(entry) {
             entry.retire();
             return Err(scope_unavailable());
@@ -385,7 +392,7 @@ impl ExecutorScopes {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let current = self.0.host.0.options.sessions.get(&expected.id);
+        let current = self.0.host.0.options.sessions.get_async(&expected.id).await;
         let active = entry
             .lifetime
             .lock()
@@ -401,34 +408,30 @@ impl ExecutorScopes {
     }
 
     async fn validate(&self, entry: &Arc<Entry>) -> Result<(), ExecutorError> {
-        let expected = self.current_session(entry)?;
+        let expected = self.current_session(entry).await?;
         let gate = entry.gate.clone();
         let store = self.0.host.0.options.sessions.clone();
-        let outcome = crate::exec::spawn_blocking(move || {
-            store
-                .client
-                .submit(move |tx| {
-                    gate.with(tx, Some(&expected.id), |tx| {
-                        let row = tx
-                            .get::<ycoding_store::session::SessionTable>(&crate::session::key(
-                                expected.id.as_lossless(),
-                            ))?
-                            .ok_or_else(unavailable)?;
-                        let current = crate::session::info::from_row(&row)?;
-                        if !Self::same_session(&expected, &current) {
-                            return Err(unavailable());
-                        }
-                        Ok(())
-                    })
-                })?
-                .wait()
-        })
-        .await;
-        if !matches!(outcome, Ok(Ok(()))) {
+        let outcome = store.client.submit(move |tx| {
+            gate.with(tx, Some(&expected.id), |tx| {
+                let row = tx
+                    .get::<SessionTable>(&crate::session::key(expected.id.as_lossless()))?
+                    .ok_or_else(unavailable)?;
+                let current = crate::session::info::from_row(&row)?;
+                if !Self::same_session(&expected, &current) {
+                    return Err(unavailable());
+                }
+                Ok(())
+            })
+        });
+        let outcome = match outcome {
+            Ok(receipt) => receipt.await,
+            Err(error) => Err(error),
+        };
+        if outcome.is_err() {
             entry.retire();
             return Err(scope_unavailable());
         }
-        self.current_session(entry).map(|_| ())
+        self.current_session(entry).await.map(|_| ())
     }
 
     fn current_check(&self, entry: &Arc<Entry>) -> CurrentCheck {
@@ -607,7 +610,8 @@ impl ExecutorScopes {
             .0
             .options
             .sessions
-            .get(&id)
+            .get_async(&id)
+            .await
             .map_err(|_| scope_unavailable())?
             .ok_or_else(scope_unavailable)
     }
@@ -620,7 +624,7 @@ impl ExecutorScopes {
         configuration: &Configuration,
     ) -> Result<Arc<Entry>, ExecutorError> {
         if !matches!(configuration, Configuration::Enabled { .. })
-            || self.current_configuration()? != *configuration
+            || self.configuration_off_reactor().await? != *configuration
         {
             return Err(scope_unavailable());
         }
@@ -728,7 +732,7 @@ impl ExecutorScopes {
             .await
             .map_err(|_| scope_unavailable())?;
         entry.authorization.get_or_init(|| authorization);
-        if self.current_session(&entry).is_err() {
+        if self.current_session(&entry).await.is_err() {
             self.close_entry(&entry).await?;
             return Err(scope_unavailable());
         }
@@ -744,7 +748,7 @@ impl ExecutorScopes {
         command: &LosslessString,
     ) -> Result<(), ExecutorError> {
         self.validate(entry).await?;
-        let current = self.current_session(entry)?;
+        let current = self.current_session(entry).await?;
         let directory = lossless_text(current.location.directory.as_lossless());
         if current.title != self.automatic_title(&directory).await? {
             return Ok(());
@@ -798,7 +802,7 @@ impl ExecutorScopes {
     ) -> Result<Arc<dyn ExecutorScope>, ExecutorError> {
         let lock = self.lock_for(&key);
         let _held = lock.acquire(1).await.map_err(|_| scope_unavailable())?;
-        let configuration = self.current_configuration()?;
+        let configuration = self.configuration_off_reactor().await?;
         let cached = self
             .0
             .entries
@@ -851,8 +855,15 @@ impl ExecutorScopes {
                 self.close_entry(&cached).await?;
             }
         }
-        let stored = self.mapping(&key);
-        let existing = self.usable(stored.as_ref().map(|(id, _)| id));
+        let scopes = self.clone();
+        let mapping_key = key.clone();
+        let (stored, existing) = crate::exec::spawn_blocking(move || {
+            let stored = scopes.mapping(&mapping_key);
+            let existing = scopes.usable(stored.as_ref().map(|(id, _)| id));
+            (stored, existing)
+        })
+        .await
+        .map_err(|_| scope_unavailable())?;
         let session = match existing {
             Some(mut session) => {
                 if kind == Kind::Unattributed
@@ -1117,7 +1128,7 @@ impl ScopeProvider for ExecutorScopes {
         context: ScopeContext,
     ) -> BoxFuture<'_, Result<Option<Arc<super::direct::Authority>>, ExecutorError>> {
         Box::pin(async move {
-            self.current_configuration()?;
+            self.configuration_off_reactor().await?;
             super::direct::Authority::new(
                 self.0.host.clone(),
                 self.0.expected.clone(),
@@ -1171,7 +1182,7 @@ impl LibraryFactory for FencedFactory {
                 Opening(&entry)
             };
             check().await?;
-            let session = scopes.current_session(&entry)?;
+            let session = scopes.current_session(&entry).await?;
             let factory = provider
                 .factory(
                     LibraryScope {

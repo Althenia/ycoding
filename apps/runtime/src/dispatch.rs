@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use ycoding_core::exec::{self, CorePool, TaskError};
+use ycoding_core::exec::{self, CorePool, ReadPool, TaskError};
 use ycoding_core::ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, session,
 };
@@ -46,12 +46,18 @@ where
     F::Output: Send + 'static,
 {
     let run = async {
+        if let Some(read_pool) = ReadPool::global() {
+            return read_pool
+                .run_responsive(worker_bound, job)
+                .await
+                .map_err(ReadFailure::Worker);
+        }
         match pool {
             Some(pool) => pool
                 .read_responsive(exclude, worker_bound, job)
                 .await
                 .map_err(ReadFailure::Worker),
-            None => Ok(job.await),
+            None => exec::spawn(job).await.map_err(ReadFailure::Worker),
         }
     };
     match deadline {
@@ -59,6 +65,83 @@ where
             .await
             .map_err(|_| ReadFailure::Deadline)?,
         None => run.await,
+    }
+}
+
+pub(crate) fn spawn_read_stream(
+    job: impl Future<Output = ()> + Send + 'static,
+) -> exec::TaskHandle<()> {
+    exec::spawn_local(async move {
+        if let Err(error) = run_read(
+            CorePool::global(),
+            None,
+            crate::liveness::STALL_BOUND,
+            None,
+            job,
+        )
+        .await
+        {
+            tracing::warn!(?error, "read stream worker stopped");
+        }
+    })
+}
+
+pub(crate) struct CompletionReceivers<T> {
+    read: async_channel::Receiver<T>,
+    write: async_channel::Receiver<T>,
+    read_streak: u8,
+}
+
+impl<T> CompletionReceivers<T> {
+    pub(crate) fn new(read: async_channel::Receiver<T>, write: async_channel::Receiver<T>) -> Self {
+        Self {
+            read,
+            write,
+            read_streak: 0,
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Result<T, async_channel::RecvError> {
+        self.recv_available(true, true).await
+    }
+
+    pub(crate) async fn recv_available(
+        &mut self,
+        accept_reads: bool,
+        accept_writes: bool,
+    ) -> Result<T, async_channel::RecvError> {
+        use futures_util::future::{Either, select};
+        let read = std::pin::pin!(async {
+            if accept_reads {
+                self.read.recv().await
+            } else {
+                std::future::pending().await
+            }
+        });
+        let write = std::pin::pin!(async {
+            if accept_writes {
+                self.write.recv().await
+            } else {
+                std::future::pending().await
+            }
+        });
+        let (read, result) = if self.read_streak < 4 {
+            match select(read, write).await {
+                Either::Left((result, _)) => (true, result),
+                Either::Right((result, _)) => (false, result),
+            }
+        } else {
+            match select(write, read).await {
+                Either::Left((result, _)) => (false, result),
+                Either::Right((result, _)) => (true, result),
+            }
+        };
+        self.read_streak = if read {
+            (self.read_streak + 1).min(4)
+        } else {
+            0
+        };
+        result
     }
 }
 
@@ -211,32 +294,25 @@ impl Invocation {
         requested: Option<&v5::LocationQueryLocation>,
     ) -> Result<ycoding_core::ycoding_schema::location::Info, Failure> {
         let core = self.core()?;
-        let (directory, workspace) = self.location_info_key(core, requested)?;
-        core.locations
-            .info_async(&directory, workspace.as_ref())
-            .await
-    }
-
-    fn location_info_key(
-        &self,
-        core: &crate::services::Core,
-        requested: Option<&v5::LocationQueryLocation>,
-    ) -> Result<(LosslessString, Option<LosslessString>), Failure> {
-        if self.remote {
+        let (directory, workspace) = if self.remote {
             if requested.is_some_and(|query| query.directory.is_some() || query.workspace.is_some())
             {
                 return Err(Failure::Forbidden(
                     "Remote input cannot select a Location".into(),
                 ));
             }
-            let reference = crate::remote_derived::target::recorded_location(core, &self.scope)?;
-            Ok((
+            let reference =
+                crate::remote_derived::target::recorded_location_async(core, &self.scope).await?;
+            (
                 reference.directory.as_lossless().clone(),
                 reference.workspace_id.map(|id| id.as_lossless().clone()),
-            ))
+            )
         } else {
-            self.local_location_key(requested)
-        }
+            self.local_location_key(requested)?
+        };
+        core.locations
+            .info_async(&directory, workspace.as_ref())
+            .await
     }
 
     pub(crate) fn usage_location(
@@ -350,7 +426,8 @@ impl Invocation {
                     .1)
             }
             Some(v5::scope::Target::Workspace(id)) => {
-                crate::remote_derived::target::workspace_async(core, &id.as_str().into()).await
+                crate::remote_derived::target::activate_workspace_async(core, &id.as_str().into())
+                    .await
             }
             Some(v5::scope::Target::Machine(_)) => {
                 let directory = std::env::current_dir().map_err(|_| {
@@ -448,9 +525,30 @@ pub struct Bulk {
     pub content_kind: v5::ContentKind,
 }
 
+pub struct Encoded<R> {
+    bytes: Vec<u8>,
+    _marker: std::marker::PhantomData<R>,
+}
+
+impl<R: Message + Name> Encoded<R> {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn validate(value: &R) -> Result<Self, &'static str> {
+        let bytes = value.encode_to_vec();
+        ycoding_protocol::validate_binary(&R::full_name(), &bytes).map_err(|error| error.0)?;
+        Ok(Self {
+            bytes,
+            _marker: std::marker::PhantomData,
+        })
+    }
+}
+
 enum Body {
     Inline(Vec<u8>),
     Bulk(Vec<u8>),
+    Validated(Vec<u8>),
     Asset(v5::AssetMetadataResult, Vec<u8>),
 }
 
@@ -696,6 +794,45 @@ impl Dispatcher {
                 handler(invocation, query)
                     .await
                     .map(|result| Body::Inline(result.encode_to_vec()))
+            })
+        }));
+        Ok(())
+    }
+
+    pub fn handle_encoded<Q, R, F, Fut>(
+        &mut self,
+        name: &str,
+        handler: F,
+    ) -> Result<(), RegistrationError>
+    where
+        Q: Message + Name + Default + 'static,
+        R: Message + Name + Default + 'static,
+        F: Fn(Invocation, Q) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Encoded<R>, Failure>> + Send + 'static,
+    {
+        let entry = self.entry(name)?;
+        if entry.descriptor.request_type != Q::full_name()
+            || entry.descriptor.result_type != R::full_name()
+        {
+            return Err(RegistrationError::TypeMismatch(name.into()));
+        }
+        if entry.handler.is_some() {
+            return Err(RegistrationError::Duplicate(name.into()));
+        }
+        let handler = Arc::new(handler);
+        entry.handler = Some(Arc::new(move |invocation, payload| {
+            let handler = handler.clone();
+            Box::pin(async move {
+                let decode = if invocation.remote && invocation.mcp.is_none() {
+                    decode_compatible::<Q>
+                } else {
+                    decode_strict::<Q>
+                };
+                let query = decode(&payload)
+                    .map_err(|_| Failure::Invalid("malformed request payload".into()))?;
+                handler(invocation, query)
+                    .await
+                    .map(|encoded| Body::Validated(encoded.bytes))
             })
         }));
         Ok(())
@@ -953,7 +1090,7 @@ impl PromptAdmissionLog {
         let (outcome, reason, input_ref) = match result {
             Ok(body) => {
                 let pending = match body {
-                    Body::Inline(bytes) | Body::Bulk(bytes) => {
+                    Body::Inline(bytes) | Body::Bulk(bytes) | Body::Validated(bytes) => {
                         v5::SessionPromptResult::decode(bytes.as_slice()).ok()
                     }
                     Body::Asset(..) => None,
@@ -1013,7 +1150,7 @@ async fn run(
 ) -> Result<Body, Failure> {
     match &entry.authorize {
         Authorizer::Default => {
-            session_exists(&environment, &request, &entry.descriptor.diagnostic_name).await?;
+            session_exists(&environment, &request, &entry.descriptor).await?;
         }
         Authorizer::Custom(authorize) => {
             authorize(&environment, &request)?;
@@ -1042,16 +1179,21 @@ async fn run(
         request.payload,
     )
     .await?;
-    let body = match body {
-        Body::Inline(body) | Body::Bulk(body) => body,
+    let (body, already_validated) = match body {
+        Body::Inline(body) | Body::Bulk(body) => (body, false),
+        Body::Validated(body) => (body, true),
         Body::Asset(metadata, bytes) => return Ok(Body::Asset(metadata, bytes)),
     };
     let inline = body.len() as u64 <= limits::INLINE_BODY_BYTES;
     let bulk = entry.descriptor.streaming == v5::Streaming::TypedBulk as i32
         && body.len() as u64 <= limits::BULK_MESSAGE_BYTES;
     let bounded = if inline || bulk {
-        ycoding_protocol::validate_binary(&entry.descriptor.result_type, &body)
-            .map_err(|error| error.0)
+        if already_validated {
+            Ok(())
+        } else {
+            ycoding_protocol::validate_binary(&entry.descriptor.result_type, &body)
+                .map_err(|error| error.0)
+        }
     } else {
         Err("byte limit")
     };
@@ -1106,10 +1248,12 @@ fn settle(
                 content_kind: v5::ContentKind::TypedMessage,
             });
         }
-        Ok(Body::Inline(payload)) => v5::result::Outcome::Success(v5::TypedPayload {
-            type_name: descriptor.result_type.clone(),
-            payload,
-        }),
+        Ok(Body::Inline(payload) | Body::Validated(payload)) => {
+            v5::result::Outcome::Success(v5::TypedPayload {
+                type_name: descriptor.result_type.clone(),
+                payload,
+            })
+        }
         Err(failure) => v5::result::Outcome::Error(failure.payload(descriptor)),
     };
     Settled::Result(v5::Result {
@@ -1123,7 +1267,7 @@ fn settle(
 async fn session_exists(
     environment: &Environment,
     request: &v5::Request,
-    operation: &str,
+    descriptor: &v5::OperationDescriptor,
 ) -> Result<(), Failure> {
     let Some(v5::scope::Target::Session(id)) = &request.scope.target else {
         return Ok(());
@@ -1133,9 +1277,12 @@ async fn session_exists(
     };
     let session = session::Id::decode(&JsonValue::String(LosslessString::from(id.as_str())))
         .map_err(|_| Failure::Invalid("invalid Session ID".into()))?;
-    match core.sessions.get_async(&session).await {
+    let operation = descriptor.diagnostic_name.as_str();
+    let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
+    match core.sessions.get_cached(&session) {
         Ok(Some(session))
-            if session.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+            if session.info.scope
+                == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
                 && !matches!(
                     operation,
                     "session.get"
@@ -1150,22 +1297,12 @@ async fn session_exists(
                 "Standalone Session operation is unavailable".into(),
             ))
         }
-        Ok(Some(info)) => {
-            if operation.starts_with("session.")
-                && !storage_read(operation)
-                && !matches!(
-                    operation,
-                    "session.archive"
-                        | "session.active"
-                        | "session.usage"
-                        | "session.usageReport"
-                        | "session.promptCosts"
-                        | "session.taskCosts"
-                        | "session.permission.list"
-                        | "session.question.list"
-                        | "session.guardrail.request.list"
-                )
-                && info.scope != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+        Ok(Some(entry)) => {
+            if mutation
+                && operation.starts_with("session.")
+                && operation != "session.archive"
+                && entry.info.scope
+                    != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
             {
                 core.locations.session_async(&session).await?;
             }
@@ -1177,26 +1314,10 @@ async fn session_exists(
 }
 
 pub(crate) fn storage_read(operation: &str) -> bool {
-    matches!(
-        operation,
-        "session.get"
-            | "session.snapshot"
-            | "session.compaction.list"
-            | "session.diagnostics"
-            | "session.attachment.read"
-            | "session.context"
-            | "session.fileChange.list"
-            | "session.message"
-            | "session.messages"
-            | "session.log"
-            | "session.log.read"
-            | "session.capturedInputs"
-            | "session.review.list"
-            | "session.subagent.list"
-            | "session.pending.list"
-            | "session.todo.list"
-            | "session.instructions.entry.list"
-    )
+    ycoding_protocol::OPERATIONS.iter().any(|descriptor| {
+        descriptor.diagnostic_name == operation
+            && descriptor.mutation == v5::MutationClass::Read as i32
+    })
 }
 
 impl Failure {
@@ -1784,6 +1905,24 @@ fn encoded<T: Message + Name>(error: T) -> v5::TypedPayload {
 #[cfg(test)]
 mod read_deadline_tests {
     use super::*;
+
+    #[compio::test]
+    async fn completions_prefer_reads_but_admit_a_waiting_write() {
+        let (read, reads) = async_channel::bounded(8);
+        let (write, writes) = async_channel::bounded(1);
+        for value in 0..6 {
+            read.try_send(value).unwrap();
+        }
+        write.try_send(6).unwrap();
+        let mut results = CompletionReceivers::new(reads, writes);
+        for expected in [0, 1, 2, 3, 6, 4, 5] {
+            assert_eq!(results.recv().await.unwrap(), expected);
+        }
+        read.try_send(7).unwrap();
+        write.try_send(8).unwrap();
+        assert_eq!(results.recv_available(false, true).await.unwrap(), 8);
+        assert_eq!(results.recv_available(true, false).await.unwrap(), 7);
+    }
 
     #[compio::test]
     async fn availability_deadline_cancels_pending_work_on_a_responsive_core() {

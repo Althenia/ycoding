@@ -7,8 +7,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-use ycoding_core::ycoding_schema::{
-    LosslessString, location, schema::AbsolutePath, session, workspace_id::WorkspaceId,
+use ycoding_core::{
+    exec::spawn_read_blocking,
+    ycoding_schema::{
+        LosslessString, location, schema::AbsolutePath, session, workspace_id::WorkspaceId,
+    },
 };
 use ycoding_protocol::v5;
 
@@ -71,11 +74,24 @@ pub(crate) fn prepare_session_usage(
 }
 
 pub(crate) fn verify_recorded(core: &Core, id: &session::Id) -> Result<session::Info, Failure> {
-    if !living(core, id)? {
-        return Err(error(5, "Session is deleted"));
-    }
     let info = recorded_session(core, id)?;
     recorded_project(core, info.project_id.as_lossless())?;
+    verify_recorded_directory(core, info)
+}
+
+pub(crate) async fn verify_recorded_async(
+    core: &Core,
+    id: &session::Id,
+) -> Result<session::Info, Failure> {
+    let info = recorded_session(core, id)?;
+    recorded_project_async(core, info.project_id.as_lossless()).await?;
+    let core = core.clone();
+    spawn_read_blocking(move || verify_recorded_directory(&core, info))
+        .await
+        .map_err(|_| error(10, "Session placement check failed"))?
+}
+
+fn verify_recorded_directory(core: &Core, info: session::Info) -> Result<session::Info, Failure> {
     normalized(info.location.directory.as_lossless())?;
     if !directory_exists(info.location.directory.as_lossless()) {
         return Err(error(5, "Session placement is unavailable"));
@@ -117,6 +133,31 @@ pub(crate) fn recorded_location(core: &Core, scope: &v5::Scope) -> Result<locati
         _ => return Err(error(5, "Remote placement scope is unavailable")),
     };
     recorded_project(core, &target.project)?;
+    workspace_location(core, target)
+}
+
+pub(crate) async fn recorded_location_async(
+    core: &Core,
+    scope: &v5::Scope,
+) -> Result<location::Ref, Failure> {
+    match &scope.target {
+        Some(v5::scope::Target::Session(id) | v5::scope::Target::Form(id)) => {
+            let id = session::Id::new(id.as_str())
+                .map_err(|_| error(5, "Session identity is invalid"))?;
+            Ok(verify_recorded_async(core, &id).await?.location)
+        }
+        Some(v5::scope::Target::Workspace(id)) => {
+            let target = workspace_async(core, &id.as_str().into()).await?;
+            let core = core.clone();
+            spawn_read_blocking(move || workspace_location(&core, target))
+                .await
+                .map_err(|_| error(10, "Workspace placement check failed"))?
+        }
+        _ => recorded_location(core, scope),
+    }
+}
+
+fn workspace_location(core: &Core, target: Workspace) -> Result<location::Ref, Failure> {
     if let Some(services) = usage_loaded(core, &target.directory, target.workspace.as_ref())? {
         assert_workspace_placement(&target, &services)?;
     }
@@ -133,8 +174,9 @@ pub(crate) fn recorded_location(core: &Core, scope: &v5::Scope) -> Result<locati
 
 fn recorded_session(core: &Core, id: &session::Id) -> Result<session::Info, Failure> {
     core.sessions
-        .get(id)
+        .get_cached(id)
         .map_err(|_| error(10, "Session lifecycle unavailable"))?
+        .map(|entry| entry.info.clone())
         .ok_or_else(|| error(5, "Session is deleted"))
 }
 
@@ -142,6 +184,18 @@ fn recorded_project(core: &Core, id: &LosslessString) -> Result<(), Failure> {
     if !core
         .sessions
         .project_recorded(id)
+        .map_err(|_| error(10, "Project inventory unavailable"))?
+    {
+        return Err(error(5, "Recorded Project is unavailable"));
+    }
+    Ok(())
+}
+
+async fn recorded_project_async(core: &Core, id: &LosslessString) -> Result<(), Failure> {
+    if !core
+        .sessions
+        .project_recorded_staged_async(id)
+        .await
         .map_err(|_| error(10, "Project inventory unavailable"))?
     {
         return Err(error(5, "Recorded Project is unavailable"));
@@ -214,7 +268,7 @@ fn assert_session_placement(
 
 pub fn living(core: &Core, id: &session::Id) -> Result<bool, Failure> {
     core.sessions
-        .get(id)
+        .get_cached(id)
         .map(|row| row.is_some())
         .map_err(|_| error(10, "Session lifecycle unavailable"))
 }
@@ -233,11 +287,22 @@ pub async fn session_async(
 }
 
 pub async fn root_async(invocation: &Invocation) -> Result<session::Info, Failure> {
-    let info = session_async(invocation).await?.0;
+    let info = session_recorded_async(invocation).await?;
     if info.parent_id.is_some() {
         return Err(error(12, "Operation requires a root Session"));
     }
     Ok(info)
+}
+
+pub async fn session_recorded_async(invocation: &Invocation) -> Result<session::Info, Failure> {
+    let Some(v5::scope::Target::Session(id)) = &invocation.scope.target else {
+        return Err(error(4, "Session scope required"));
+    };
+    verify_recorded_async(
+        invocation.core()?,
+        &session::Id::new(id.as_str()).map_err(|_| error(1, "Invalid Session ID"))?,
+    )
+    .await
 }
 
 pub async fn member_async(
@@ -249,7 +314,7 @@ pub async fn member_async(
     if root.parent_id.is_some() {
         return Err(error(12, "Operation requires a root Session"));
     }
-    let info = verify_async(core, id).await?.0;
+    let info = verify_recorded_async(core, id).await?;
     if info.id != root.id
         && (info.parent_id.as_ref() != Some(&root.id)
             || managed
@@ -343,17 +408,23 @@ fn readiness_failure(readiness: ycoding_core::session::workspace_view::Readiness
     )
 }
 
-pub fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, Failure> {
+async fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, Failure> {
     let views = core
         .sessions
-        .workspaces_when_ready(sessions_only)
+        .workspaces_when_ready_staged_async(sessions_only)
+        .await
         .map_err(|_| error(10, "Workspace view unavailable"))?
         .map_err(readiness_failure)?;
-    let mut entries = views
-        .into_iter()
-        .filter(|view| permitted(&core.state, &view.directory))
-        .map(wire)
-        .collect::<Vec<_>>();
+    let state = core.state.clone();
+    let mut entries = spawn_read_blocking(move || {
+        views
+            .into_iter()
+            .filter(|view| permitted(&state, &view.directory))
+            .map(wire)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|_| error(10, "Workspace placement check failed"))?;
     entries.sort_by(|a, b| {
         compare(&a.project, &b.project)
             .then_with(|| compare(&a.directory, &b.directory))
@@ -374,7 +445,8 @@ pub(crate) async fn workspace_lookup_async(
 ) -> Result<Option<Workspace>, Failure> {
     let Some(view) = core
         .sessions
-        .workspace_when_ready(id)
+        .workspace_when_ready_staged_async(id)
+        .await
         .map_err(|_| error(10, "Workspace view unavailable"))?
         .map_err(readiness_failure)?
     else {
@@ -385,7 +457,7 @@ pub(crate) async fn workspace_lookup_async(
     }
     let state = core.state.clone();
     let directory = view.directory.clone();
-    let allowed = ycoding_core::exec::spawn_blocking(move || permitted(&state, &directory))
+    let allowed = spawn_read_blocking(move || permitted(&state, &directory))
         .await
         .map_err(|_| error(10, "Workspace placement check failed"))?;
     Ok(allowed.then(|| wire(view)))
@@ -402,11 +474,19 @@ pub fn workspace(core: &Core, id: &LosslessString) -> Result<Arc<LocationService
     workspace_placement(core, id, false)
 }
 
-pub async fn workspace_async(
+pub async fn workspace_async(core: &Core, id: &LosslessString) -> Result<Workspace, Failure> {
+    let candidate = workspace_lookup_async(core, id, false)
+        .await?
+        .ok_or_else(|| error(1, "Workspace is unavailable"))?;
+    recorded_project_async(core, &candidate.project).await?;
+    Ok(candidate)
+}
+
+pub async fn activate_workspace_async(
     core: &Core,
     id: &LosslessString,
 ) -> Result<Arc<LocationServices>, Failure> {
-    let candidate = workspace_reference(core, id)?;
+    let candidate = workspace_async(core, id).await?;
     let services = core
         .locations
         .location_async(&candidate.directory, candidate.workspace.as_ref())
@@ -488,7 +568,7 @@ pub async fn scoped_async(invocation: &Invocation) -> Result<Arc<LocationService
     match &invocation.scope.target {
         Some(v5::scope::Target::Session(_)) => Ok(session_async(invocation).await?.1),
         Some(v5::scope::Target::Workspace(id)) => {
-            workspace_async(invocation.core()?, &id.as_str().into()).await
+            activate_workspace_async(invocation.core()?, &id.as_str().into()).await
         }
         _ => Err(error(
             12,
@@ -509,7 +589,7 @@ pub async fn auth_async(
         .await?
         .1),
         Some(v5::connector_auth_target::Kind::Value2(target)) => {
-            workspace_async(invocation.core()?, &convert::domain(&target.workspace)?).await
+            activate_workspace_async(invocation.core()?, &convert::domain(&target.workspace)?).await
         }
         None => Err(error(1, "Invalid authentication target")),
     }
@@ -521,9 +601,7 @@ pub async fn list(
 ) -> Result<v5::WorkspaceListResult, Failure> {
     let core = invocation.core()?.clone();
     let sessions_only = request.payload.sessions_only.unwrap_or(false);
-    let entries = ycoding_core::exec::spawn_blocking(move || inventory(&core, sessions_only))
-        .await
-        .map_err(|_| error(10, "Workspace view unavailable"))??;
+    let entries = inventory(&core, sessions_only).await?;
     Ok(v5::WorkspaceListResult {
         data: v5::WorkspaceListResultData {
             items: entries.into_iter().map(|entry| entry.wire).collect(),

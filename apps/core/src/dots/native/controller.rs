@@ -63,7 +63,10 @@ const TOOLS: Registry<NativeController, Error> = Registry::new(&[
 
 impl Channel {
     pub fn controller_tools(&self) -> Result<Vec<ToolDefinition>, Error> {
-        Ok(TOOLS.definitions(&self.controller_policy()?))
+        let gate = self.validate(None)?;
+        let global = gate.global.snapshot().map_err(|_| Error::Unavailable)?;
+        self.validate(None)?;
+        Ok(TOOLS.definitions(&global.capabilities))
     }
 
     pub async fn invoke_controller_tool(
@@ -71,9 +74,7 @@ impl Channel {
         name: &str,
         arguments: JsonValue,
     ) -> Result<JsonValue, Error> {
-        let policy = self
-            .off_reactor(|channel| channel.controller_policy())
-            .await?;
+        let policy = self.controller_policy().await?;
         TOOLS
             .invoke(
                 &NativeController(self.clone()),
@@ -85,10 +86,13 @@ impl Channel {
             .await
     }
 
-    fn controller_policy(&self) -> Result<ConfigCapabilities, Error> {
-        let gate = self.validate(None)?;
-        let global = gate.global.snapshot().map_err(|_| Error::Unavailable)?;
-        self.validate(None)?;
+    async fn controller_policy(&self) -> Result<ConfigCapabilities, Error> {
+        let gate = self.validated(None).await?;
+        let global = crate::exec::spawn_read_blocking(move || gate.global.snapshot())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| Error::Unavailable)?;
+        self.validated(None).await?;
         Ok(global.capabilities)
     }
 }

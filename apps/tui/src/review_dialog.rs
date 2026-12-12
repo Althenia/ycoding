@@ -464,6 +464,7 @@ fn status_badge(draft: &DecisionDraft, state: DecisionState) -> (Vec<String>, Co
         DecisionState::Uncertain => (vec![" UNCERTAIN ".into()], chrome::ERROR),
         DecisionState::Settled => (vec![" SETTLED ".into(), " DONE ".into()], SUBDUED),
         DecisionState::Syncing => (vec![" SYNCING ".into(), " WAIT ".into()], chrome::WARNING),
+        DecisionState::StaleLocationForm => (vec![" STALE ".into()], chrome::WARNING),
         DecisionState::Active if draft.request.is_review() => {
             (vec![" REVIEW BOX ".into(), " BOX ".into()], TEXT)
         }
@@ -585,6 +586,9 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             DecisionState::Settled => Some("Read-only · request settled"),
             DecisionState::Uncertain => Some("Read-only · outcome uncertain"),
             DecisionState::Submitting => Some("Submitting · waiting for settlement"),
+            DecisionState::StaleLocationForm => {
+                Some("Read-only · waiting for current Location Forms")
+            }
             DecisionState::Active | DecisionState::Syncing => None,
         };
         let choice_need = if read_only.is_some() {
@@ -791,7 +795,12 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
                 .collect()
             } else {
                 [
-                    (limit > 0).then_some(("PgUp/PgDn", "scroll", 1)),
+                    (state == DecisionState::StaleLocationForm && app.online).then_some((
+                        "Ctrl+R",
+                        "retry Forms",
+                        1,
+                    )),
+                    (limit > 0).then_some(("PgUp/PgDn", "scroll", 2)),
                     Some(("Esc", "back", 0)),
                 ]
                 .into_iter()

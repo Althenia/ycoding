@@ -313,7 +313,12 @@ fn with_origin(rows: &[(Vec<u8>, Vec<u8>)], mapped: &[&str]) -> Vec<(Vec<u8>, Ve
                 .iter()
                 .find(|(mapped_key, _)| mapped_key == key)
                 .map_or(&[0], |(_, suffix)| suffix.as_slice());
-            (key.clone(), [value.as_slice(), suffix, BOUND].concat())
+            let raw = [value.as_slice(), suffix, BOUND].concat();
+            let (&version, body) = raw.split_first().expect("session record version");
+            (
+                key.clone(),
+                ycoding_store::compression::encode_framed(version, body),
+            )
         })
         .collect()
 }
@@ -369,12 +374,12 @@ fn assert_only_sessions_and_metadata_changed(before: &Dump, after: &Dump, mapped
                     .iter()
                     .find(|(name, _)| name == b"catalog_version")
                     .map(|(_, value)| value.clone());
-                assert_eq!(version, Some(6u64.to_be_bytes().to_vec()));
+                assert_eq!(version, Some(7u64.to_be_bytes().to_vec()));
             }
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
     }
-    assert_eq!(common::retained(before) + 12, after.len());
+    assert_eq!(common::retained(before) + 15, after.len());
 }
 
 fn stored_manifest(catalog: Catalog) -> Vec<u8> {
@@ -398,7 +403,7 @@ fn the_current_catalog_is_a_distinct_version_from_its_recognized_predecessor() {
         common::predecessor_tables(target().tables())
     );
     assert_ne!(stored_manifest(predecessor()), stored_manifest(target()));
-    assert_eq!(target().version, 6);
+    assert_eq!(target().version, 7);
     assert_eq!(predecessor().version, 2);
 }
 

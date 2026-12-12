@@ -768,6 +768,7 @@ export function reconcilePendingInputs(view: SessionView, pending: readonly Remo
     if (existing && !(existing.kind === "user" && existing.state === "pending" || existing.kind === "synthetic" && existing.pending)) return []
     return [{ ...message, ...(existing?.kind === "user" && message.kind === "user" && existing.attachments && !message.attachments ? { attachments: existing.attachments } : {}) }]
   })
+  if (admitted.length === 0 && retained.length === view.messages.length) return view
   return { ...view, messages: visibleTranscript([...retained.filter((message) => !admitted.some((item) => item.id === message.id)), ...admitted]) }
 }
 
@@ -2275,6 +2276,8 @@ export type SessionSnapshot = {
   readonly generationSpeed?: GenerationSpeedHistoryView
   readonly contextWindow?: ContextWindowView
   readonly before?: string
+  readonly headToken?: string
+  readonly headUnchanged?: true
   readonly coveredAssistantIDs: readonly string[]
   readonly title?: string
   readonly parentID?: string
@@ -2295,6 +2298,11 @@ export type SessionSnapshot = {
 export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   if (!isRecord(payload) || !Array.isArray(payload.messages)) return undefined
   if (payload.before !== undefined && (typeof payload.before !== "string" || payload.before.length === 0 || payload.before.length > 256)) return undefined
+  if (payload.headUnchanged !== undefined && typeof payload.headUnchanged !== "boolean") return undefined
+  const headUnchanged = payload.headUnchanged === true
+  if (headUnchanged && (payload.messages.length !== 0 || payload.before !== undefined)) return undefined
+  const headToken = stringField(payload.headToken)
+  if (payload.headToken !== undefined && (headToken === undefined || headToken.length > 256)) return undefined
   const session = isRecord(payload.session) ? payload.session : {}
   if (session.id !== undefined && !isSessionID(session.id)) return undefined
   if (session.scope !== undefined && session.scope !== "bound" && session.scope !== "standalone") return undefined
@@ -2310,6 +2318,7 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   if (isRecord(payload.watermark) && payload.watermark.aggregateID !== undefined && !isSessionID(payload.watermark.aggregateID)) return undefined
   const watermarkSessionID = isRecord(payload.watermark) ? stringField(payload.watermark.aggregateID) : undefined
   const sourceEpoch = stringField(payload.sourceEpoch)
+  if (headUnchanged && (!validSession || watermarkSessionID !== session.id || sourceEpoch === undefined || watermark === undefined)) return undefined
   const archived = isRecord(session.time) && numberField(session.time.archived) !== undefined
   const model = readModelRef(session.model)
   const allMessages = payload.messages.flatMap((item) => {
@@ -2335,15 +2344,17 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
     ...(validSession ? { scope: session.scope === "standalone" ? "standalone" as const : "bound" as const } : {}),
     ...(watermarkSessionID === undefined ? {} : { watermarkSessionID }),
     ...(payload.before === undefined ? {} : { before: payload.before }),
+    ...(headToken !== undefined && allMessages.length === payload.messages.length ? { headToken } : {}),
+    ...(headUnchanged ? { headUnchanged: true } : {}),
     coveredAssistantIDs: allMessages.flatMap((message) => message.kind === "assistant" && !visibleIDs.has(message.id) ? [message.id] : []),
-    ...(stringField(session.title) === undefined ? {} : { title: stringField(session.title) }),
+    ...(typeof session.title === "string" ? { title: session.title } : {}),
     ...(stringField(session.parentID) === undefined ? {} : { parentID: stringField(session.parentID) }),
     ...(stringField(session.agent) === undefined ? {} : { agent: stringField(session.agent) }),
     ...(model === undefined ? {} : { model }),
     ...(contextWindow === undefined ? {} : { contextWindow }),
     ...(generationSpeed === undefined ? {} : { generationSpeed }),
     ...(prediction === undefined ? {} : { prediction }),
-    ...(archived ? { archived: true } : {}),
+    ...(archived || validSession ? { archived } : {}),
     ...(watermark === undefined ? {} : { watermark }),
     ...(sourceEpoch === undefined ? {} : { sourceEpoch }),
   }
@@ -2382,7 +2393,7 @@ export function streamedPartText(messages: readonly RemoteMessageView[]): Readon
 
 export function carryStreamedText(messages: readonly RemoteMessageView[], streamed: ReadonlyMap<string, string>): readonly RemoteMessageView[] {
   if (streamed.size === 0) return messages
-  return messages.map((message) => {
+  const updated = messages.map((message) => {
     if (message.kind !== "assistant") return message
     let changed = false
     const parts = message.parts.map((part) => {
@@ -2394,6 +2405,7 @@ export function carryStreamedText(messages: readonly RemoteMessageView[], stream
     })
     return changed ? { ...message, parts } : message
   })
+  return updated.every((message, index) => message === messages[index]) ? messages : updated
 }
 
 /** Part key for an ephemeral fragment, when it names one. */

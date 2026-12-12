@@ -506,3 +506,180 @@ async fn a_forecast_reads_the_app_server_cache_without_starting_the_process() {
     service.shutdown().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[compio::test]
+async fn published_quotas_stage_into_duckdb_and_hydrate_forecast_history_across_restart() {
+    use ycoding_store::{analytics, resources as store_resources};
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([34; 16], 1),
+    )
+    .unwrap();
+    let credentials = credential::Service::new(store.client());
+    credentials
+        .create(
+            "codex-restart".into(),
+            "openai".into(),
+            Some("Work".into()),
+            resources::Secret::new(
+                ycoding_schema::credential::Value::OAuth(ycoding_schema::credential::OAuth {
+                    method_id: ycoding_schema::integration_id::IntegrationMethodId::new(
+                        "chatgpt-browser",
+                    )
+                    .unwrap(),
+                    refresh: "refresh-codex".into(),
+                    access: "access-codex".into(),
+                    expires: NonNegativeInt::new(9_007_199_254_740_991).unwrap(),
+                    metadata: None,
+                })
+                .encode(),
+            )
+            .unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+    let used = Arc::new(AtomicUsize::new(10));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut server = {
+        let used = used.clone();
+        ycoding_core::exec::spawn_local(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..size]).to_ascii_lowercase();
+                let body = if request.starts_with("get /wham/usage ") {
+                    format!(
+                        r#"{{"rate_limits":{{"primary_window":{{"used_percent":{},"limit_window_seconds":18000,"reset_at":{}}}}}}}"#,
+                        used.load(Ordering::SeqCst),
+                        (ORIGIN + 5 * 3_600_000) / 1000
+                    )
+                } else {
+                    "{}".into()
+                };
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes(),
+                    )
+                    .await;
+            }
+        })
+    };
+    let endpoints = Endpoints(BTreeMap::from([
+        ("openai".into(), endpoint.clone()),
+        ("codex".into(), endpoint),
+    ]));
+    let reports = report_support::start(store.client());
+    let views = ycoding_core::usage_view::Service::new(
+        ycoding_core::session::store::Service::new(store.client()),
+        None,
+    );
+    prepared_support::publish(&store.client(), &views);
+    let openai = [provider::Id("openai".into())];
+
+    let first = Service::new(credentials.clone(), endpoints.clone())
+        .unwrap()
+        .with_store(store.client());
+    for (step, pct) in [(10_i64, 10_usize), (20, 20)] {
+        used.store(pct, Ordering::SeqCst);
+        let at = ORIGIN + step * MINUTE;
+        first.get(openai[0].clone(), None, true, at).await;
+        assert!(
+            first
+                .publish(
+                    &views,
+                    &location(),
+                    0,
+                    &openai,
+                    NonNegativeInt::new(at).unwrap()
+                )
+                .await
+                .unwrap()
+        );
+    }
+    first.shutdown().await.unwrap();
+
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(
+        snapshot
+            .scan::<store_resources::ProviderQuotaSnapshotTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                10
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        snapshot
+            .scan::<store_resources::ProviderQuotaSampleTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                10
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+    drop(snapshot);
+
+    let staged = store
+        .analytics()
+        .unwrap()
+        .report(vec![
+            analytics::Query {
+                sql: "SELECT provider_id, status FROM provider_quota_snapshot",
+                parameters: Vec::new(),
+                max_rows: 10,
+            },
+            analytics::Query {
+                sql: "SELECT observed_at, used FROM provider_quota_sample ORDER BY observed_at ASC",
+                parameters: Vec::new(),
+                max_rows: 10,
+            },
+        ])
+        .unwrap();
+    assert_eq!(staged[0].len(), 1);
+    assert_eq!(staged[1].len(), 2);
+
+    let restarted = Service::new(credentials, endpoints)
+        .unwrap()
+        .with_store(store.client());
+    used.store(30, Ordering::SeqCst);
+    let at = ORIGIN + 30 * MINUTE;
+    restarted.get(openai[0].clone(), None, true, at).await;
+    assert!(
+        restarted
+            .publish(
+                &views,
+                &location(),
+                0,
+                &openai,
+                NonNegativeInt::new(at).unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    let publication = restarted.prepared(&location(), 0).unwrap().unwrap();
+    let quotas = publication.backend.quotas.as_ref().unwrap();
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(
+        quotas[0].state,
+        usage_forecast::QuotaState("estimated".into())
+    );
+    assert!(quotas[0].rate_per_hour.is_some());
+
+    restarted.shutdown().await.unwrap();
+    server.abort();
+    drop(reports);
+}

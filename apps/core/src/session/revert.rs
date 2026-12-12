@@ -159,7 +159,12 @@ pub async fn commit_idle(
     now: i64,
 ) -> Result<(), Error> {
     let session = idle(service, runs, session_id)?;
-    Ok(commit(service, &session, now).await?)
+    let Some(revert) = &session.revert else {
+        return Ok(());
+    };
+    commit(service, &session, now)
+        .await
+        .map_err(|error| target_error(session_id, &revert.message_id, error))
 }
 
 pub fn committed_after(
@@ -243,23 +248,7 @@ pub fn plan(
     super::history_pruning::validate_target(session_id, boundary.as_ref(), || {
         super::history_pruning::checkpoint(snapshot, session_id)
     })
-    .map_err(|error| match error {
-        StoreError::Domain {
-            kind: "history_pruned",
-            ..
-        } => Error::HistoryPruned {
-            session_id: session_id.clone(),
-            message_id: message_id.clone(),
-        },
-        StoreError::Domain {
-            kind: "message_not_found",
-            ..
-        } => Error::MessageNotFound {
-            session_id: session_id.clone(),
-            message_id: message_id.clone(),
-        },
-        error => Error::Store(error),
-    })?;
+    .map_err(|error| target_error(session_id, message_id, error))?;
     let boundary = boundary.expect("validated boundary");
     let assistant = LosslessString::from("assistant");
     let prefix = tuple_key(&[
@@ -308,6 +297,30 @@ pub fn plan(
     }
 }
 
+fn target_error(
+    session_id: &session::Id,
+    message_id: &session_message::Id,
+    error: StoreError,
+) -> Error {
+    match error {
+        StoreError::Domain {
+            kind: "history_pruned",
+            ..
+        } => Error::HistoryPruned {
+            session_id: session_id.clone(),
+            message_id: message_id.clone(),
+        },
+        StoreError::Domain {
+            kind: "message_not_found",
+            ..
+        } => Error::MessageNotFound {
+            session_id: session_id.clone(),
+            message_id: message_id.clone(),
+        },
+        error => Error::Store(error),
+    }
+}
+
 pub async fn stage(
     service: &Service,
     snapshots: &dyn Snapshots,
@@ -317,14 +330,12 @@ pub async fn stage(
     now: i64,
 ) -> Result<session_revert::Revert, Error> {
     let next = plan(&service.client.snapshot()?, &session.id, message_id)?;
-    let original = match session
+    let before = snapshots.capture();
+    let original = session
         .revert
         .as_ref()
         .and_then(|revert| revert.snapshot.clone())
-    {
-        Some(original) => Some(original),
-        None => snapshots.capture(),
-    };
+        .or_else(|| before.clone());
     let mut restore = Plan::new();
     if let Some(original) = &original {
         for file in session
@@ -340,38 +351,64 @@ pub async fn stage(
             set(&mut restore, file.clone(), tree.clone());
         }
     }
-    if !restore.is_empty() {
+    let rollback = if restore.is_empty() {
+        Vec::new()
+    } else {
+        let before = before.ok_or_else(|| SnapshotFailure {
+            operation: "capture",
+            message: "Could not capture working files before staging the revert".into(),
+        })?;
         snapshots.restore(&restore)?;
-    }
+        restore
+            .into_iter()
+            .map(|(path, _)| (path, before.clone()))
+            .collect::<Plan>()
+    };
     let paths = if files {
         next.into_iter().map(|(file, _)| file).collect()
     } else {
         Vec::new()
     };
-    let diffs = match &original {
-        Some(original) => {
-            let current = snapshots.capture().unwrap_or_else(|| original.clone());
-            snapshots.diff(original, &current, &paths)?
-        }
-        None => Vec::new(),
-    };
-    let revert = session_revert::Revert {
-        message_id: message_id.clone(),
-        snapshot: original,
-        files: Some(diffs),
-    };
-    publish(
-        service,
-        &session.id,
-        now,
-        "session.revert.staged.1",
-        ObjectEncoder::new()
-            .field("sessionID", &session.id)
-            .field("revert", &revert)
-            .finish(),
-    )
-    .await?;
-    Ok(revert)
+    let result = async {
+        let diffs = match &original {
+            Some(original) => {
+                let current = snapshots.capture().unwrap_or_else(|| original.clone());
+                snapshots.diff(original, &current, &paths)?
+            }
+            None => Vec::new(),
+        };
+        let revert = session_revert::Revert {
+            message_id: message_id.clone(),
+            snapshot: original,
+            files: Some(diffs),
+        };
+        let id = session.id.clone();
+        let target = message_id.clone();
+        let event = NewEvent {
+            id: projector::random_event_id()?.as_lossless().clone(),
+            aggregate_id: id.as_lossless().clone(),
+            created: now,
+            type_: "session.revert.staged.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &id)
+                .field("revert", &revert)
+                .finish(),
+        };
+        service
+            .client
+            .submit(move |tx| {
+                target_in(tx, &id, &target)?;
+                projector::append(tx, &event).map(drop)
+            })?
+            .await
+            .map_err(|error| target_error(&session.id, message_id, error))?;
+        Ok(revert)
+    }
+    .await;
+    if result.is_err() && !rollback.is_empty() {
+        snapshots.restore(&rollback)?;
+    }
+    result
 }
 
 pub async fn clear(
@@ -414,12 +451,14 @@ pub async fn commit(
         return Ok(());
     };
     let snapshot = service.client.snapshot()?;
-    let boundary = snapshot
-        .get::<MessageTable>(&key(revert.message_id.as_lossless()))?
-        .filter(|row| &row.session_id == session.id.as_lossless())
-        .ok_or(StoreError::Rejected("Revert boundary message not found"))?;
+    let boundary = snapshot.get::<MessageTable>(&key(revert.message_id.as_lossless()))?;
+    super::history_pruning::validate_target(&session.id, boundary.as_ref(), || {
+        super::history_pruning::checkpoint(&snapshot, &session.id)
+    })?;
+    let boundary = boundary.expect("validated boundary");
     let withdrawals =
         super::review_fold::withdrawals(&snapshot, &session.id, boundary.seq, true, now)?;
+    drop(snapshot);
     let event = NewEvent {
         id: projector::random_event_id()?.as_lossless().clone(),
         aggregate_id: session.id.as_lossless().clone(),
@@ -430,9 +469,20 @@ pub async fn commit(
             .field("to", &revert.message_id)
             .finish(),
     };
+    let staged = revert.clone();
     service
         .client
         .submit(move |tx| {
+            let current = tx
+                .get::<SessionTable>(&key(&event.aggregate_id))?
+                .and_then(|row| row.revert)
+                .map(|revert| revert.domain())
+                .transpose()?;
+            if current.as_ref() != Some(&staged) {
+                return Err(StoreError::Rejected(
+                    "The staged revert changed before commit",
+                ));
+            }
             projector::append(tx, &event)?;
             withdrawals.append(tx)?;
             Ok(())
@@ -461,10 +511,8 @@ pub(crate) fn apply_committed(
     to: &session_message::Id,
     created: i64,
 ) -> Result<(), StoreError> {
-    let boundary = tx
-        .get::<MessageTable>(&key(to.as_lossless()))?
-        .filter(|row| &row.session_id == session)
-        .ok_or(StoreError::Rejected("Revert boundary message not found"))?;
+    let id = session::Id::new(session.clone()).map_err(projector::record_error)?;
+    let boundary = target_in(tx, &id, to)?;
     super::recall::replay::remove(tx, session, |sequence| sequence >= boundary.seq)?;
     remove_from::<MessageTable>(tx, "session_message_session_seq_idx", session, boundary.seq)?;
     remove_from::<PendingTable>(
@@ -480,6 +528,18 @@ pub(crate) fn apply_committed(
     SessionTable::put(tx, &row)?;
     tx.delete::<InstructionStateTable>(&key(session))?;
     Ok(())
+}
+
+fn target_in(
+    tx: &mut Write<'_>,
+    session: &session::Id,
+    to: &session_message::Id,
+) -> Result<ycoding_store::session::Message, StoreError> {
+    let boundary = tx.get::<MessageTable>(&key(to.as_lossless()))?;
+    super::history_pruning::validate_target(session, boundary.as_ref(), || {
+        super::history_pruning::checkpoint_in(tx, session)
+    })?;
+    Ok(boundary.expect("validated boundary"))
 }
 
 fn remove_from<T: TableSpec>(

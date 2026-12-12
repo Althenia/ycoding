@@ -73,13 +73,14 @@ pub(super) fn rank(
         })
         .collect();
     let retriever = cache.retriever(cache_path, semantic);
-    retriever
-        .sync(
-            &manifest,
-            |entry| documents.get(entry.id.as_str()).cloned(),
-            Instant::now() + Duration::from_secs(60),
-        )
-        .map_err(|_| Error::Unavailable)?;
+    let started = Instant::now();
+    let sync = retriever.sync(
+        &manifest,
+        |entry| documents.get(entry.id.as_str()).cloned(),
+        Instant::now() + Duration::from_secs(60),
+    );
+    crate::observability::retrieval::sync(started, false, sync.is_ok());
+    sync.map_err(|_| Error::Unavailable)?;
     let request = RecallQuery {
         text: query.text.trim().to_owned(),
         kinds: vec![Kind::Concept],
@@ -98,6 +99,7 @@ pub(super) fn rank(
         limit: query.limit,
         ..RecallQuery::default()
     };
+    let started = Instant::now();
     let ranked = retriever.search_with(
         &request,
         &Calibration {
@@ -105,15 +107,27 @@ pub(super) fn rank(
             ..Calibration::default()
         },
     );
-    let automatic: HashMap<String, crate::resources::recall::candidate::Candidate> = retriever
-        .search(&RecallQuery {
-            limit: 50,
-            ..request
-        })
-        .candidates
-        .into_iter()
-        .map(|c| (c.id.clone(), c))
-        .collect();
+    crate::observability::retrieval::ranked(
+        started,
+        crate::observability::retrieval::Route::MemoryRanked,
+        &ranked,
+    );
+    let started = Instant::now();
+    let automatic_result = retriever.search(&RecallQuery {
+        limit: 50,
+        ..request
+    });
+    crate::observability::retrieval::ranked(
+        started,
+        crate::observability::retrieval::Route::MemoryAuto,
+        &automatic_result,
+    );
+    let automatic: HashMap<String, crate::resources::recall::candidate::Candidate> =
+        automatic_result
+            .candidates
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
+            .collect();
     let by_id: HashMap<&str, &Concept> = concepts
         .iter()
         .map(|c| (c.summary.id.as_str(), c))

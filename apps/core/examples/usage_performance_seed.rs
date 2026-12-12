@@ -168,6 +168,7 @@ fn fact(recipe: &Recipe, index: i64) -> Result<UsageAnalyticsRequest, ycoding_st
         }
         .into(),
         prompt_cache_key: "perfkey0".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         tokens: canonical(json!({
             "input": 1_000 + index % 9_000,

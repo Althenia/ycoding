@@ -119,6 +119,7 @@ async fn seed() {
             attempts: 1,
             invalidation: "first-request".into(),
             continuation: "full".into(),
+            usage_reported: Some(1),
             cache_read_reported: Some(1),
             timing: None,
             cost: (index != 2).then_some(index as f64),

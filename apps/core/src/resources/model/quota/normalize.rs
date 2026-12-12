@@ -120,7 +120,13 @@ pub fn normalize_claude(
             if used.is_none() && limit.is_none() {
                 continue;
             }
-            let mut w = window("extra-usage", "Extra usage", "usd");
+            let unit = field(value, "currency")
+                .and_then(text)
+                .map(str::trim)
+                .filter(|currency| !currency.is_empty() && currency.is_ascii())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "usd".into());
+            let mut w = window("extra-usage", "Extra usage", &unit);
             w.used = used;
             w.limit = limit;
             w.remaining = used
@@ -129,7 +135,11 @@ pub fn normalize_claude(
             snapshot.windows.push(w);
             continue;
         }
-        if key != "five_hour" && key != "seven_day" && !key.starts_with("seven_day_") {
+        if key != "five_hour"
+            && key != "seven_day"
+            && !key.starts_with("seven_day_")
+            && key != "omelette_promotional"
+        {
             continue;
         }
         if *value == JsonValue::Null {
@@ -145,14 +155,19 @@ pub fn normalize_claude(
             "Session".into()
         } else if key == "seven_day" {
             "All models".into()
+        } else if key == "omelette_promotional" {
+            "Promotional".into()
         } else {
             format!("{} weekly", capitalize(&key[10..].replace('_', " ")))
         };
         let mut w = window(&key.replace('_', "-"), &label, "percent");
         w.used = Some(round(used));
         w.reset_at = reset(field(value, "resets_at"))?;
-        w.period_seconds =
-            NonNegativeInt::new(if key == "five_hour" { 18_000 } else { 604_800 }).ok();
+        w.period_seconds = match key {
+            "five_hour" => NonNegativeInt::new(18_000).ok(),
+            "omelette_promotional" => None,
+            _ => NonNegativeInt::new(604_800).ok(),
+        };
         snapshot.windows.push(w);
     }
     if let Some(JsonValue::Array(limits)) = field(response, "limits") {
@@ -318,6 +333,7 @@ pub fn normalize_codex(
             .and_then(text)
             .unwrap_or("codex"),
         false,
+        now,
         field(global, "credits")
             .filter(|value| **value != JsonValue::Null)
             .or_else(|| field(root, "credits")),
@@ -331,6 +347,7 @@ pub fn normalize_codex(
                 value,
                 id.as_str().ok_or(Error::InvalidResponse)?,
                 true,
+                now,
                 None,
             )?;
         }
@@ -357,7 +374,7 @@ pub fn normalize_codex(
             .and_then(text)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("additional-{}", index + 1));
-            codex_windows(&mut snapshot.windows, limits, &id, true, None)?;
+            codex_windows(&mut snapshot.windows, limits, &id, true, now, None)?;
         }
     }
     if let Some(credits) = first(root, &["rateLimitResetCredits", "rate_limit_reset_credits"])
@@ -395,6 +412,7 @@ fn codex_windows(
     value: &JsonValue,
     id: &str,
     named: bool,
+    now: i64,
     credits: Option<&JsonValue>,
 ) -> Result<(), Error> {
     if !matches!(value, JsonValue::Object(_)) {
@@ -453,7 +471,19 @@ fn codex_windows(
         w.reset_at = reset(first(
             value,
             &["resetsAt", "resets_at", "resetAt", "reset_at"],
-        ))?;
+        ))?
+        .or_else(|| {
+            numeric(
+                first(value, &["resetAfterSeconds", "reset_after_seconds"]),
+                9007199254740991.0,
+            )
+            .ok()
+            .flatten()
+            .and_then(|seconds| {
+                let target = (now as f64 + seconds * 1000.0).trunc();
+                integer(target).ok()
+            })
+        });
         w.period_seconds = minutes.map(|n| integer((n * 60.0).trunc())).transpose()?;
         windows.push(w);
     }

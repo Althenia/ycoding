@@ -160,6 +160,10 @@ pub trait Client: Send + Sync {
         None
     }
 
+    fn snapshot_head_source(&self) -> Option<(&Url, &str)> {
+        None
+    }
+
     fn read_attachment<'a>(
         &'a self,
         session: &'a str,
@@ -1202,6 +1206,12 @@ async fn next_session_event(
 impl Client for NativeClient {
     fn origin(&self) -> Option<&Url> {
         Some(self.client.origin())
+    }
+
+    fn snapshot_head_source(&self) -> Option<(&Url, &str)> {
+        self.client
+            .has_matching_contract()
+            .then(|| (self.client.origin(), self.client.source_epoch()))
     }
 
     fn transcript_events<'a>(

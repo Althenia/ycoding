@@ -196,6 +196,7 @@ fn request_row(
         attempts: 1,
         invalidation: "first-request".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         timing: None,
         cost,

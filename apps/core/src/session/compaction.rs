@@ -6,8 +6,7 @@ use super::{
         ProtectedStateEntry, RollingSummary, RuntimeEvidence, ValidationInput,
     },
     context_pressure::{estimate_json, strip_media},
-    history::Entry,
-    model_history::checkpoint_entry,
+    model_history::{self, checkpoint_entry},
     skill_status,
     store::Service,
     summary_toon::Memory,
@@ -17,7 +16,10 @@ use ycoding_schema::{
     DomainEncode, JsonValue, LosslessString, schema::NonNegativeInt, session, session_compaction,
     session_message, session_skill_status::State, stringify_json,
 };
-use ycoding_store::{IndexOrder, session::Job};
+use ycoding_store::{
+    IndexOrder, Snapshot,
+    session::{Job, SessionTable},
+};
 
 type Failure = session_compaction::FailureCode;
 
@@ -87,10 +89,10 @@ impl History {
 struct Prepared {
     items: Vec<ContextItem>,
     decoded: Vec<(i64, session_message::Info)>,
-    selected_before: Vec<Entry>,
     history: History,
     previous: Option<Memory>,
-    covered: i64,
+    checkpoint: Option<Source>,
+    checkpoint_anchor: Option<RollingSummary>,
     initial_tail: usize,
     sources: Vec<Source>,
 }
@@ -101,7 +103,6 @@ struct Tail {
     checkpoint: Option<Source>,
     last: Source,
     required_skills: Vec<String>,
-    recompact: bool,
 }
 
 impl SourceSet for Tail {
@@ -119,12 +120,31 @@ fn prepare(
     session: &session::Id,
     keep_recent_messages: i64,
 ) -> Result<Prepared, Failure> {
-    let rows = rows_through(store, job).map_err(|_| Failure::MigrationFailed)?;
-    if !rows.iter().any(|row| {
-        row.id == job.requested_through_message_id && row.seq == job.requested_through_seq
-    }) {
-        return Err(Failure::ContextLimitUnresolved);
-    }
+    let snapshot = store
+        .client
+        .snapshot()
+        .map_err(|_| Failure::MigrationFailed)?;
+    let checkpoint_anchor = if job.trigger.as_str() == Some("mandatory") {
+        model_history::checkpoint_source(&snapshot, session)
+            .map_err(|_| Failure::MigrationFailed)?
+            .filter(|anchor| {
+                anchor.covered_through.message_id.as_lossless() == &job.requested_through_message_id
+                    && anchor.covered_through.seq.get() == job.requested_through_seq
+            })
+    } else {
+        None
+    };
+    let rows = if checkpoint_anchor.is_some() {
+        Vec::new()
+    } else {
+        let rows = rows_through(&snapshot, job).map_err(|_| Failure::MigrationFailed)?;
+        if !rows.iter().any(|row| {
+            row.id == job.requested_through_message_id && row.seq == job.requested_through_seq
+        }) {
+            return Err(Failure::ContextLimitUnresolved);
+        }
+        rows
+    };
     let items = rows
         .iter()
         .enumerate()
@@ -148,19 +168,56 @@ fn prepare(
         .iter()
         .filter_map(|row| row.info().ok().map(|info| (row.seq, info)))
         .collect::<Vec<_>>();
-    let selected_before = store
-        .model_history(session)
+    let selected_before = model_history::select(&snapshot, session)
         .map_err(|_| Failure::MigrationFailed)?
         .into_iter()
         .filter(|entry| entry.seq <= job.requested_through_seq)
         .collect::<Vec<_>>();
+    let fork_seq = snapshot
+        .get::<SessionTable>(&super::key(session.as_lossless()))
+        .map_err(|_| Failure::MigrationFailed)?
+        .and_then(|row| row.fork_seq);
     let previous = selected_before
         .iter()
-        .filter_map(|entry| compaction_summary::checkpoint_memory(entry.seq, &entry.message))
+        .filter(|entry| {
+            entry
+                .message
+                .id()
+                .as_lossless()
+                .as_str()
+                .is_some_and(|id| id.starts_with("msg_compaction_"))
+                || fork_seq.is_some_and(|sequence| entry.seq <= sequence)
+        })
+        .filter_map(|entry| {
+            compaction_summary::checkpoint_memory(entry.seq, &entry.message)
+                .map(|memory| (entry, memory))
+        })
         .next_back();
     let covered = previous
         .as_ref()
-        .map_or(0, |memory| memory.through_sequence);
+        .map_or(0, |(_, memory)| memory.through_sequence);
+    let checkpoint = previous.as_ref().and_then(|(entry, _)| {
+        let item = items.iter().find(|item| item.terminal_seq == covered);
+        let (id, payload) = if let Some(anchor) = &checkpoint_anchor {
+            (
+                anchor.covered_through.message_id.clone(),
+                entry.message.encode(),
+            )
+        } else {
+            let item = item?;
+            (item.message_id.clone(), item.payload.clone())
+        };
+        Some(Source::new(
+            id,
+            covered,
+            "checkpoint",
+            Some(&entry.message),
+            &payload,
+        ))
+    });
+    if checkpoint_anchor.is_some() && checkpoint.is_none() {
+        return Err(Failure::ContextLimitUnresolved);
+    }
     let first = items.partition_point(|item| item.terminal_seq <= covered);
     let initial_tail = select_tail(
         &items[first..].iter().collect::<Vec<_>>(),
@@ -191,10 +248,10 @@ fn prepare(
     Ok(Prepared {
         items,
         decoded,
-        selected_before,
         history,
-        previous,
-        covered,
+        previous: previous.map(|(_, memory)| memory),
+        checkpoint,
+        checkpoint_anchor,
         initial_tail,
         sources,
     })
@@ -202,25 +259,8 @@ fn prepare(
 
 fn prepare_tail(prepared: &Arc<Prepared>, tail: usize, mandatory: bool) -> Option<Tail> {
     let count = prepared.sources.len() - tail;
-    let recompact = count == 0 && prepared.previous.is_some() && mandatory;
-    let checkpoint = if recompact {
-        prepared
-            .items
-            .iter()
-            .find(|item| item.terminal_seq == prepared.covered)
-            .zip(prepared.selected_before.iter().find(|entry| {
-                entry.seq == prepared.covered
-                    && compaction_summary::checkpoint_memory(entry.seq, &entry.message).is_some()
-            }))
-            .map(|(item, checkpoint)| {
-                Source::new(
-                    item.message_id.clone(),
-                    item.terminal_seq,
-                    "checkpoint",
-                    Some(&checkpoint.message),
-                    &item.payload,
-                )
-            })
+    let checkpoint = if count == 0 && mandatory {
+        prepared.checkpoint.clone()
     } else {
         None
     };
@@ -231,32 +271,35 @@ fn prepare_tail(prepared: &Arc<Prepared>, tail: usize, mandatory: bool) -> Optio
     let end = prepared
         .decoded
         .partition_point(|(seq, _)| *seq <= last.terminal_seq);
-    let required_skills = skill_status::list(
-        &prepared.decoded[..end]
-            .iter()
-            .map(|(_, info)| info.clone())
-            .collect::<Vec<_>>(),
-        &[],
-    )
-    .into_iter()
-    .filter(|skill| skill.state == State::Active)
-    .map(|skill| {
-        compaction_summary::skill_text(
-            &text(&skill.name),
-            &text(&skill.id),
-            &text(&skill.activated_by),
-            &text(skill.activation_message_id.as_lossless()),
-            &text(&skill.content),
+    let required_skills = if checkpoint.is_some() {
+        prepared.previous.as_ref()?.skill.clone()
+    } else {
+        skill_status::list(
+            &prepared.decoded[..end]
+                .iter()
+                .map(|(_, info)| info.clone())
+                .collect::<Vec<_>>(),
+            &[],
         )
-    })
-    .collect::<Vec<_>>();
+        .into_iter()
+        .filter(|skill| skill.state == State::Active)
+        .map(|skill| {
+            compaction_summary::skill_text(
+                &text(&skill.name),
+                &text(&skill.id),
+                &text(&skill.activated_by),
+                &text(skill.activation_message_id.as_lossless()),
+                &text(&skill.content),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
     Some(Tail {
         prepared: prepared.clone(),
         count,
         checkpoint,
         last,
         required_skills,
-        recompact,
     })
 }
 
@@ -323,11 +366,7 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
             max_input_tokens,
             accepts: accepts.clone(),
             required_skills: state.required_skills.clone(),
-            previous: if state.recompact {
-                None
-            } else {
-                prepared.previous.clone()
-            },
+            previous: prepared.previous.clone(),
         });
         let local = || {
             let run = Run::new(state.clone(), plan.clone());
@@ -338,20 +377,11 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
                 let Some(run) = Run::new(state.clone(), plan.clone()) else {
                     continue;
                 };
-                let generating = compaction_summary::generate(run, attempt);
-                if input.policy.timeout_seconds > 0 {
-                    match crate::exec::timeout(
-                        std::time::Duration::from_secs(input.policy.timeout_seconds as u64),
-                        generating,
-                    )
-                    .await
-                    {
-                        Ok(candidate) => candidate?,
-                        Err(_) => local().await?,
-                    }
-                } else {
-                    generating.await?
-                }
+                let deadline = (input.policy.timeout_seconds > 0).then(|| {
+                    std::time::Instant::now()
+                        + std::time::Duration::from_secs(input.policy.timeout_seconds as u64)
+                });
+                compaction_summary::generate(run, attempt, deadline).await?
             }
             None => local().await?,
         };
@@ -401,6 +431,28 @@ fn validate(
     summary: &str,
 ) -> Result<Manifest, Failure> {
     let summary_through = last.terminal_seq;
+    if let Some(anchor) = &prepared.checkpoint_anchor {
+        let input_tokens = prepared.history.input_tokens;
+        let retained_tokens = prepared.history.retained_tokens(summary, summary_through);
+        if retained_tokens >= input_tokens {
+            return Err(Failure::ContextLimitUnresolved);
+        }
+        return Ok(Manifest {
+            base_context_revision: NonNegativeInt::new(job.base_context_revision)
+                .map_err(|_| Failure::MigrationFailed)?,
+            covered_through: anchor.covered_through.clone(),
+            protected_state: live.protected_state,
+            exclusions: Vec::new(),
+            summary: Some(RollingSummary {
+                text: summary.into(),
+                ..anchor.clone()
+            }),
+            remote: None,
+            remote_item: None,
+            input_tokens,
+            retained_tokens,
+        });
+    }
     let covered_through = CoveredThrough {
         message_id: message_id(&job.requested_through_message_id),
         seq: NonNegativeInt::new(job.requested_through_seq)
@@ -495,15 +547,14 @@ fn select_tail(
 }
 
 fn rows_through(
-    store: &Service,
+    snapshot: &Snapshot,
     job: &Job,
 ) -> Result<Vec<ycoding_store::session::Message>, ycoding_store::Error> {
-    let snapshot = store.client.snapshot()?;
     let mut rows = Vec::new();
     let mut after = None;
     loop {
         let page = ycoding_store::session::messages(
-            &snapshot,
+            snapshot,
             &job.session_id,
             Bound::Unbounded,
             Bound::Included(job.requested_through_seq),

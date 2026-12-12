@@ -280,7 +280,7 @@ describe("windowed history", () => {
     } finally { await test.stop() }
   })
 
-  test("a gap during a machine resync schedules a second authoritative window", async () => {
+  test("an explicit loss signal during a machine resync schedules a second authoritative window", async () => {
     const gate = Promise.withResolvers<void>()
     let snapshots = 0
     let advanced = false
@@ -303,6 +303,8 @@ describe("windowed history", () => {
       await waitFor(() => snapshots === 2)
       test.relay.pushEvent("ses_a", { type: "session.execution.started", data: { sessionID: "ses_a" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } })
       await test.flush()
+      test.relay.pushResync("ses_a")
+      await test.flush()
       gate.resolve()
       await test.runUntil(() => test.store.state().view?.messages.some((entry) => entry.id === "msg_9") === true)
       expect(snapshots).toBeGreaterThanOrEqual(3)
@@ -322,7 +324,7 @@ describe("windowed history", () => {
     } finally { await test.stop() }
   })
 
-  test("merges a gap refresh by ID while retaining loaded older messages", async () => {
+  test("merges a confirmed refresh by ID while retaining loaded older messages", async () => {
     let latest = message("msg_3")
     const test = await harness({ handler: (request) => request.operation === "session.snapshot"
       ? { ok: true, value: request.input?.before === "older" ? page("ses_a", [message("msg_1")], undefined, 3)
@@ -334,7 +336,7 @@ describe("windowed history", () => {
       await test.store.selectSession("ses_a")
       await test.store.loadOlderMessages()
       latest = { ...latest, text: "changed" }
-      test.relay.pushEvent("ses_a", { type: "session.execution.started", data: {}, durable: { aggregateID: "ses_a", seq: 12, version: 1 } })
+      test.relay.pushResync("ses_a")
       await test.runUntil(() => test.store.state().view?.messages.some((entry) => entry.id === "msg_3" && entry.kind === "user" && entry.text === "changed") === true)
       expect(test.store.state().view?.messages.map((entry) => entry.id)).toEqual(["msg_1", "msg_2", "msg_3"])
       expect(test.store.state().view?.watermark).toBe(12)
@@ -860,13 +862,19 @@ describe("snapshot synchronization", () => {
 
   test("fences durable sequence per session aggregate and ignores other aggregates", async () => {
     let snapshotWatermark = 10
+    let sourceEpoch = "epoch_1"
+    const replacement = Promise.withResolvers<void>()
     const test = await harness({
-      snapshot: (sessionID) => ({
-        sourceEpoch: "epoch_1",
-        session: { title: "t", time: { created: 1, updated: 1 } },
-        messages: [{ id: "msg_live", type: "assistant", agent: "god", content: [{ type: "text", text: "BASE" }], time: { created: 1 } }],
-        watermark: { type: "log.synced", aggregateID: sessionID, seq: snapshotWatermark },
-      }),
+      handler: async (request) => {
+        if (request.operation !== "session.snapshot") return "default"
+        const first = sourceEpoch === "epoch_1"
+        if (!first) await replacement.promise
+        return { ok: true, value: {
+          sourceEpoch, session: { id: request.sessionID, title: "t", time: { created: 1, updated: 1 } },
+          messages: [{ id: "msg_live", type: "assistant", agent: "god", content: [{ type: "text", text: first ? "BASE" : "NEW BASE" }], time: { created: 1 } }],
+          watermark: { type: "log.synced", aggregateID: request.sessionID, seq: snapshotWatermark },
+        } }
+      },
     })
     try {
       await test.store.load()
@@ -890,31 +898,26 @@ describe("snapshot synchronization", () => {
       expect(textOf(test.store.state().view)).toEqual(["BASE"])
       expect(test.store.state().view?.watermark).toBe(10)
 
-      // A new process epoch does not reset the durable per-aggregate sequence.
+      sourceEpoch = "epoch_2"
+      snapshotWatermark = 11
+      const reads = () => test.relay.requests.filter((request) => request.operation === "session.snapshot").length
       test.relay.pushEvent("ses_a", {
         type: "session.text.ended",
         data: { assistantMessageID: "msg_new", ordinal: 0, text: "NEXT-EPOCH" },
         durable: { aggregateID: "ses_a", seq: 11, version: 1 },
         sourceEpoch: "epoch_2",
       })
-      await test.runUntil(() => textOf(test.store.state().view).includes("NEXT-EPOCH"))
-      expect(textOf(test.store.state().view)).toEqual(["BASE", "NEXT-EPOCH"])
-      expect(test.store.state().view?.watermark).toBe(11)
-
-      // A gap means a durable event was missed, so the canonical snapshot is re-read.
-      const before = test.relay.requests.filter((request) => request.operation === "session.snapshot").length
-      snapshotWatermark = 13
-      test.relay.pushEvent("ses_a", {
-        type: "session.execution.started",
-        data: {},
-        durable: { aggregateID: "ses_a", seq: 13, version: 1 },
-        sourceEpoch: "epoch_2",
-      })
       await test.flush()
-      await test.runUntil(() => test.relay.requests.filter((request) => request.operation === "session.snapshot").length > before)
-      await test.runUntil(() => test.store.state().view?.watermark === 13)
-      expect(test.store.state().notice).toBeUndefined()
+      test.relay.pushResync("ses_a")
+      await test.runUntil(() => reads() === 2)
+      expect(textOf(test.store.state().view)).toEqual(["BASE"])
+      expect(test.store.state().view?.watermark).toBe(10)
+      replacement.resolve()
+      await test.runUntil(() => test.store.state().view?.sourceEpoch === "epoch_2")
+      expect(textOf(test.store.state().view)).toEqual(["NEW BASE"])
+      expect(test.store.state().view?.watermark).toBe(11)
     } finally {
+      replacement.resolve()
       await test.stop()
     }
   })

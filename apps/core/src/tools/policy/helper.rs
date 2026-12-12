@@ -778,6 +778,7 @@ async fn consume_inner<S: Events>(
         meter,
         outcome: crate::session::generation_meter::Outcome::Cancelled,
         cache_read_reported: false,
+        usage_reported: None,
     };
     let mut result = Streamed {
         text: "".into(),
@@ -846,6 +847,9 @@ async fn consume_inner<S: Events>(
                     {
                         result.failed = true;
                     }
+                    let reported = usage::reported(finish.usage.as_ref());
+                    settlement.usage_reported =
+                        Some(settlement.usage_reported.unwrap_or(true) && reported);
                     if finish.usage.is_some() || input.source == "title" {
                         let reported = finish.usage.as_ref();
                         let normalized = usage::tokens(reported);
@@ -886,7 +890,6 @@ async fn consume_inner<S: Events>(
                                 &input.request.model.route.id,
                                 None,
                             )
-                            .filter(|priced| input.source != "title" || *priced != 0.0)
                         {
                             settlement.cost = Some(settlement.cost.unwrap_or(0.0) + priced);
                         }
@@ -941,6 +944,7 @@ struct Settlement<'a> {
     meter: crate::session::generation_meter::Meter,
     outcome: crate::session::generation_meter::Outcome,
     cache_read_reported: bool,
+    usage_reported: Option<bool>,
 }
 
 impl Settlement<'_> {
@@ -952,6 +956,8 @@ impl Settlement<'_> {
             .take()
             .expect("helper settlement is submitted once");
         let request_id = pending.id.as_lossless().to_utf8().unwrap_or_default();
+        let usage_reported = self.usage_reported.unwrap_or(false);
+        let cost = self.cost.filter(|_| usage_reported);
         let events = (|| {
             let now = chrono::Utc::now().timestamp_millis();
             let mut events = Vec::with_capacity(2);
@@ -964,7 +970,7 @@ impl Settlement<'_> {
                     data: ObjectEncoder::new()
                         .field("sessionID", &self.input.session.id)
                         .field("source", self.input.source)
-                        .field("cost", &self.cost.unwrap_or(0.0))
+                        .field("cost", &cost.unwrap_or(0.0))
                         .field("tokens", tokens)
                         .finish(),
                 });
@@ -989,7 +995,8 @@ impl Settlement<'_> {
                     timing: self
                         .meter
                         .recorded_timing(self.store.telemetry_enabled()?),
-                    cost: self.cost,
+                    usage_reported,
+                    cost,
                     tokens: &tokens,
                     time: now,
                 },
@@ -1007,7 +1014,7 @@ impl Settlement<'_> {
             events.push(ycoding_store::session::NewEvent {
                 id: projector::random_event_id()?.as_lossless().clone(),
                 aggregate_id: self.input.session.id.as_lossless().clone(),
-                type_: "session.provider.request.recorded.1".into(),
+                type_: "session.provider.request.recorded.2".into(),
                 created: now,
                 data: JsonValue::Object(fields),
             });

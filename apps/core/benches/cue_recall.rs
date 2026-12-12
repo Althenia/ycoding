@@ -1,5 +1,7 @@
 #[path = "recall/corpus.rs"]
 mod corpus;
+#[path = "recall/exchange.rs"]
+pub(crate) mod exchange;
 #[path = "recall/metrics.rs"]
 mod metrics;
 #[path = "../tests/policy_fixture.rs"]
@@ -170,26 +172,28 @@ fn wait_embedded(semantic: &Semantic, limit: Duration) {
     }
 }
 
-fn content_tokens(corpus: &Corpus, ids: &[String], skill: bool, take: usize) -> usize {
-    ids.iter()
-        .take(take)
-        .map(|id| {
-            if skill {
-                corpus
-                    .skills
-                    .iter()
-                    .find(|s| &s.id == id)
-                    .map_or(0, |s| s.description.len() + s.name.len())
-            } else {
-                corpus
-                    .concepts
-                    .iter()
-                    .find(|c| &c.id == id)
-                    .map_or(0, |c| c.title.len() + c.body.len())
-            }
-        })
-        .sum::<usize>()
-        .div_ceil(4)
+fn estimated_candidate_tokens<'a>(
+    corpus: &Corpus,
+    ids: impl Iterator<Item = &'a String>,
+    skill: bool,
+) -> usize {
+    ids.map(|id| {
+        if skill {
+            corpus
+                .skills
+                .iter()
+                .find(|s| &s.id == id)
+                .map_or(0, |s| s.description.len() + s.name.len())
+        } else {
+            corpus
+                .concepts
+                .iter()
+                .find(|c| &c.id == id)
+                .map_or(0, |c| c.title.len() + c.body.len())
+        }
+    })
+    .sum::<usize>()
+    .div_ceil(4)
 }
 
 type Views = (Vec<String>, Vec<String>);
@@ -209,23 +213,25 @@ impl Run<'_> {
                     .zip(self.results.iter().map(pick)),
             )
         };
-        let (mut tokens, mut wasted) = (0, 0);
+        const TOKEN_SAMPLE: usize = 3;
+        let (mut tokens, mut irrelevant_tokens) = (0, 0);
         for (query, (_, auto)) in self.corpus.queries.iter().zip(&self.results) {
-            let used = content_tokens(self.corpus, auto, query.skill, 3);
-            let relevant: Vec<String> = auto
-                .iter()
-                .take(3)
-                .filter(|id| query.relevant.contains_key(*id))
-                .cloned()
-                .collect();
-            tokens += used;
-            wasted += used - content_tokens(self.corpus, &relevant, query.skill, 3).min(used);
+            let top = auto.iter().take(TOKEN_SAMPLE);
+            tokens += estimated_candidate_tokens(self.corpus, top.clone(), query.skill);
+            irrelevant_tokens += estimated_candidate_tokens(
+                self.corpus,
+                top.filter(|id| !query.relevant.contains_key(*id)),
+                query.skill,
+            );
         }
         json!({
             "ranked": rows(|r| &r.0),
             "auto": rows(|r| &r.1),
-            "injected_tokens": tokens,
-            "wasted_injected_tokens": wasted,
+            "candidate_token_proxy": {
+                "top_k": TOKEN_SAMPLE,
+                "estimated_tokens": tokens,
+                "estimated_irrelevant_tokens": irrelevant_tokens,
+            },
         })
     }
 }
@@ -541,7 +547,7 @@ fn variant_scale(root: &Path, count: usize) -> Value {
            "single_document_update_us": update_us, "cold_reopen_sync_us": reopen_us})
 }
 
-fn variant_precision(root: &Path) -> Value {
+pub(crate) fn variant_precision(root: &Path) -> Value {
     use std::collections::BTreeMap;
     use ycoding_core::resources::recall::{
         document::Status as DocStatus,
@@ -1001,7 +1007,7 @@ fn variant_precision(root: &Path) -> Value {
         }
         samples.sort_unstable();
         let summary = metrics::summarize(pairs.iter().map(|(q, r)| (q, r)));
-        (summary, latency(&samples))
+        (summary, latency(&samples), pairs)
     };
 
     let legacy_cal = Calibration {
@@ -1009,10 +1015,47 @@ fn variant_precision(root: &Path) -> Value {
         semantic_confirm_floor: -1.0,
         ..Calibration::default()
     };
-    let (legacy_summary, legacy_latency) = eval_with(legacy_cal);
-    let (precision_summary, precision_latency) = eval_with(Calibration::default());
+    let (legacy_summary, legacy_latency, baseline) = eval_with(legacy_cal);
+    let (precision_summary, precision_latency, candidate) = eval_with(Calibration::default());
+    let mut fixed = Vec::new();
+    let mut regressed = Vec::new();
+    let mut gaps = Vec::new();
+    let mut paired = 0;
+    for ((case, before), (other, after)) in baseline.iter().zip(&candidate) {
+        assert_eq!(case.id, other.id);
+        if !case.holdout {
+            continue;
+        }
+        paired += 1;
+        let correct = |ids: &[String]| match ids.first() {
+            None => case.relevant.is_empty(),
+            Some(id) => case.relevant.contains_key(id),
+        };
+        match (correct(before), correct(after)) {
+            (false, true) => fixed.push(&case.id),
+            (true, false) => regressed.push(&case.id),
+            (false, false) => gaps.push(&case.id),
+            (true, true) => (),
+        }
+    }
+    let verdict = if paired == 0 {
+        "insufficient_evidence"
+    } else if !regressed.is_empty() {
+        "reject_regression"
+    } else if fixed.is_empty() {
+        "no_demonstrated_gain"
+    } else {
+        "improved_on_fixture"
+    };
     json!({
         "variant": "precision",
+        "evidence": "synthetic_fixture",
+        "calibration_evaluation": {
+            "component": "semantic relevance gates", "baseline": "legacy_calibration", "candidate": "precision_calibration",
+            "acceptance": "correct at least one held-out top match or abstention, regress none",
+            "paired_holdout_queries": paired, "fixed_case_ids": fixed, "regressed_case_ids": regressed,
+            "unresolved_case_ids": gaps, "verdict": verdict, "production_effect": null,
+        },
         "index_build_us": build_us,
         "index_disk_bytes": metrics::directory_bytes(&index),
         "legacy_calibration": { "summary": legacy_summary, "latency": legacy_latency },
@@ -1030,11 +1073,12 @@ async fn main() {
             .cloned()
     };
     let parent = flag("--scratch").expect("--scratch <dir>");
-    let variant = flag("--variant").expect("--variant bm25|bge|hybrid|scale|prefix|precision");
+    let variant =
+        flag("--variant").expect("--variant bm25|bge|hybrid|scale|prefix|precision|exchange");
     assert!(
         matches!(
             variant.as_str(),
-            "bm25" | "bge" | "hybrid" | "scale" | "prefix" | "precision"
+            "bm25" | "bge" | "hybrid" | "scale" | "prefix" | "precision" | "exchange"
         ),
         "unknown variant {variant}"
     );
@@ -1042,6 +1086,7 @@ async fn main() {
     let models = flag("--models").map(PathBuf::from);
     let corpus = corpus::load();
     let mut report = match variant.as_str() {
+        "exchange" => exchange::run(&root.0),
         "bm25" => variant_bm25(&corpus, &root.0),
         "bge" => variant_bge(&corpus, &root.0, models.as_deref().expect("--models <dir>")),
         "hybrid" => variant_hybrid(&corpus, &root.0, models.as_deref().expect("--models <dir>")),
@@ -1054,6 +1099,7 @@ async fn main() {
         other => panic!("unknown variant {other}"),
     };
     let usage = metrics::usage();
+    report["evidence"] = json!("synthetic_fixture");
     report["process"] = json!({"cpu_ms": usage.cpu_ms, "peak_rss_bytes": usage.peak_rss_bytes});
     let benchmark_executable = env::current_exe().expect("benchmark executable path");
     report["benchmark_executable_bytes"] = json!(
@@ -1201,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_benchmark_wasted_tokens_only_consider_injected_results() {
+    fn audit_benchmark_token_proxy_only_considers_the_labelled_cutoff() {
         use super::*;
         let corpus = Corpus {
             concepts: Vec::new(),
@@ -1229,7 +1275,11 @@ mod tests {
             results: vec![(Vec::new(), ["a", "b", "c", "d"].map(String::from).to_vec())],
         }
         .report();
-        assert_eq!(report["injected_tokens"], 3);
-        assert_eq!(report["wasted_injected_tokens"], 3);
+        assert_eq!(report["candidate_token_proxy"]["top_k"], 3);
+        assert_eq!(report["candidate_token_proxy"]["estimated_tokens"], 3);
+        assert_eq!(
+            report["candidate_token_proxy"]["estimated_irrelevant_tokens"],
+            3
+        );
     }
 }

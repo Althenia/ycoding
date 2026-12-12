@@ -173,8 +173,25 @@ async fn a_cancelled_mutation_holding_handler_capacity_refuses_only_the_next_req
                 .await,
         );
     }
-    let refused = opening
+    let isolated_read = opening
         .request(operation("workspace.list").operation_id, machine(), list())
+        .await;
+    let frame = relay
+        .matching(opening.generation, |frame| settled(frame, &isolated_read))
+        .await;
+    assert!(
+        matches!(
+            frame.body,
+            Some(v5::frame::Body::Result(v5::Result {
+                outcome: Some(v5::result::Outcome::Success(_)),
+                ..
+            }))
+        ),
+        "a read uses dedicated read capacity even while write slots are full"
+    );
+
+    let refused = opening
+        .request(keep_awake, machine(), payload.clone())
         .await;
     let frame = relay
         .matching(opening.generation, |frame| settled(frame, &refused))
@@ -183,11 +200,15 @@ async fn a_cancelled_mutation_holding_handler_capacity_refuses_only_the_next_req
         unreachable!();
     };
     let Some(v5::result::Outcome::Error(error)) = result.outcome else {
-        panic!("a request beyond handler capacity settles with a typed failure");
+        panic!("a mutation beyond write handler capacity settles with a typed failure");
     };
-    assert_eq!(error.type_name, v5::ConnectorError::full_name());
-    let error: v5::ConnectorError = decode_strict(&error.payload).unwrap();
-    assert_eq!(error.code, v5::ConnectorErrorCode::InternalError as i32);
+    assert!(
+        operation("keepAwake.set")
+            .error_types
+            .contains(&error.type_name),
+        "unexpected error type: {}",
+        error.type_name
+    );
 
     let _ = release.send_replace(true);
     for id in &queued {

@@ -1579,13 +1579,10 @@ export class Connection {
       if (this.pendingPong !== undefined && this.hasTinyRoom(tinyPongHeadroom)) deadline = Math.min(deadline, this.now)
       if (this.hasTinyRoom(tinyDataHeadroom)) {
         const credit = this.creditDeferred(this.now)
-        const creditLedgers = [
-          ...this.ledgers.values(),
-          ...[...this.trackLedgers.values()].flatMap((track) => [...track.ledgers.values()]),
-        ]
-        for (const ledger of creditLedgers) {
-          if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) continue
-          if (ledger.grantBytes >= this.budgets.creditBytes) {
+        const considerCredit = (ledger: Ledger, track: boolean) => {
+          if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) return
+          const threshold = this.creditThreshold(ledger.kind, track)
+          if (ledger.grantBytes >= threshold) {
             if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
             else if (!credit.deferred) deadline = Math.min(deadline, this.now)
           } else {
@@ -1593,6 +1590,10 @@ export class Connection {
             if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(due, credit.at, this.now))
             else if (!credit.deferred) deadline = Math.min(deadline, Math.max(due, this.now))
           }
+        }
+        for (const ledger of this.ledgers.values()) considerCredit(ledger, false)
+        for (const track of this.trackLedgers.values()) {
+          for (const ledger of track.ledgers.values()) considerCredit(ledger, true)
         }
         if (this.httpCredits.size > 0) {
           if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
@@ -2742,11 +2743,12 @@ export class Connection {
   private flushCredits(now: number): Decision[] {
     const decisions: Decision[] = []
     for (const ledger of this.ledgers.values()) {
+      const threshold = this.creditThreshold(ledger.kind, false)
       if (
         ledger.kind === LedgerClass.TINY ||
         ledger.consumed === ledger.grantSent ||
         !ledger.grantBytes ||
-        (ledger.grantBytes < this.budgets.creditBytes && now - ledger.grantTime! < this.budgets.creditDelayMs)
+        (ledger.grantBytes < threshold && now - ledger.grantTime! < this.budgets.creditDelayMs)
       )
         continue
       if (this.creditDeferred(now).deferred) break
@@ -2780,11 +2782,12 @@ export class Connection {
         const track = this.trackLedgers.get(trackID)
         if (!track) continue
         for (const ledger of track.ledgers.values()) {
+          const threshold = this.creditThreshold(ledger.kind, true)
           if (
             ledger.kind === LedgerClass.TINY ||
             ledger.consumed === ledger.grantSent ||
             !ledger.grantBytes ||
-            (ledger.grantBytes < this.budgets.creditBytes && now - ledger.grantTime! < this.budgets.creditDelayMs)
+            (ledger.grantBytes < threshold && now - ledger.grantTime! < this.budgets.creditDelayMs)
           )
             continue
           if (this.creditDeferred(now).deferred) return decisions
@@ -3008,6 +3011,16 @@ export class Connection {
     return 0
   }
 
+  private creditThreshold(kind: LedgerClass, track: boolean) {
+    const base = this.budgets.creditBytes
+    if (kind !== LedgerClass.BULK) return base
+    const window = track ? this.trackWindowCap(LedgerClass.BULK) : this.sendWindows.get(LedgerClass.BULK)!
+    const pieceCap = this.budgets.pieceBytes + 256
+    const maxPieces = Math.floor(window / pieceCap)
+    const targetPieces = maxPieces >= 4 ? Math.max(Math.floor(maxPieces / 2) + 1, 3) : maxPieces
+    return Math.max(base, targetPieces * this.budgets.pieceBytes)
+  }
+
   private totalHandedBytes(kind: LedgerClass) {
     const base = this.ledgers.get(kind)!.handedBytes
     if (kind === LedgerClass.TINY) return base
@@ -3135,7 +3148,7 @@ export class Connection {
       if (this.classify(record.frame) === LedgerClass.TINY) queued++
     }
     if (this.prepared && this.classify(this.prepared.record.frame) === LedgerClass.TINY) queued++
-    const reserved = queued + Math.floor(this.budgets.tinyRate / 4)
+    const reserved = queued + Math.min(this.budgets.tinyCount, Math.floor(this.budgets.tinyRate / 4))
     if (reserved >= this.rateCap(LedgerClass.TINY, false))
       return { deferred: true, at: this.sendRateRelease(LedgerClass.TINY, 0, now) }
     const at = this.sendRateRelease(LedgerClass.TINY, reserved, now)

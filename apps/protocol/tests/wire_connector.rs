@@ -197,10 +197,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
                 .collect::<Vec<_>>()
         );
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 104),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 100),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 115),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 111),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert!(!ids.is_empty()),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 250),
         }
     }
     for operation in OPERATIONS
@@ -211,7 +211,7 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
             operation
                 .roles
                 .contains(&(v5::PeerRole::LocalClient as i32)),
-            [5008, 5013, 5018].contains(&operation.operation_id)
+            [5008, 5013, 5018, 5023, 5054, 5055].contains(&operation.operation_id)
         );
         assert!(!operation.roles.contains(&(v5::PeerRole::Agent as i32)));
         assert!(!operation.roles.contains(&(v5::PeerRole::Server as i32)));

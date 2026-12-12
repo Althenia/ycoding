@@ -758,6 +758,7 @@ async fn finish(
             continuation: "full",
             attempts: 1,
             cache_read_reported: None,
+            usage_reported: false,
             timing: None,
             cost: None,
             tokens: &usage::tokens(None),

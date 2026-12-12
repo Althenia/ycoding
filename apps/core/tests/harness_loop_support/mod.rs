@@ -390,6 +390,7 @@ impl Rig {
                 events: Arc::new(Emitter::spawn(sessions.clone(), Arc::new(WallClock))),
             },
         )
+        .with_composition_verification()
         .with_comparison_directory(scratch.0.join("comparisons"));
         let (endpoint, requests, server) = server(replies).await;
         let runner = local(&store, &endpoint, tools(&scratch.0, &client));

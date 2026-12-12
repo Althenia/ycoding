@@ -1800,13 +1800,9 @@ impl Connection {
             && self.tiny_room(TINY_DATA_HEADROOM, limits::TINY_FRAME_BYTES)
         {
             let (deferred, paced) = self.credit_deferred();
-            for receive in self.receive[..3].iter().chain(
-                self.track_receive
-                    .values()
-                    .flat_map(|track| track.ledgers.iter().flatten()),
-            ) {
+            let mut consider_credit = |receive: &ReceiveLedger, threshold: u64| {
                 if receive.pending_bytes > 0 {
-                    if receive.pending_bytes >= self.config.budgets.credit_bytes {
+                    if receive.pending_bytes >= threshold {
                         if let Some(at) = paced {
                             include(at.max(self.now));
                         } else if !deferred {
@@ -1820,6 +1816,16 @@ impl Connection {
                         } else if !deferred {
                             include(due.max(self.now));
                         }
+                    }
+                }
+            };
+            for (index, receive) in self.receive[..3].iter().enumerate() {
+                consider_credit(receive, self.credit_threshold(index, false));
+            }
+            for track in self.track_receive.values() {
+                for (index, receive) in track.ledgers.iter().enumerate() {
+                    if let Some(receive) = receive.as_ref() {
+                        consider_credit(receive, self.credit_threshold(index, true));
                     }
                 }
             }
@@ -1858,9 +1864,10 @@ impl Connection {
             self.pending_pong = None;
         }
         for index in 0..3 {
+            let threshold = self.credit_threshold(index, false);
             let receive = &self.receive[index];
             if receive.pending_bytes > 0
-                && (receive.pending_bytes >= self.config.budgets.credit_bytes
+                && (receive.pending_bytes >= threshold
                     || receive.pending_since.is_some_and(|since| {
                         self.now.saturating_sub(since) >= self.config.budgets.credit_delay_ms
                     }))
@@ -1881,7 +1888,11 @@ impl Connection {
             }
         }
         if self.config.tracks {
-            let credit_bytes = self.config.budgets.credit_bytes;
+            let thresholds = [
+                self.credit_threshold(0, true),
+                self.credit_threshold(1, true),
+                self.credit_threshold(2, true),
+            ];
             let credit_delay_ms = self.config.budgets.credit_delay_ms;
             let now = self.now;
             let ready_tracks = self
@@ -1895,7 +1906,7 @@ impl Connection {
                         .filter_map(move |(index, ledger)| {
                             let receive = ledger.as_ref()?;
                             let due = receive.pending_bytes > 0
-                                && (receive.pending_bytes >= credit_bytes
+                                && (receive.pending_bytes >= thresholds[index]
                                     || receive.pending_since.is_some_and(|since| {
                                         now.saturating_sub(since) >= credit_delay_ms
                                     }));
@@ -2865,6 +2876,26 @@ impl Connection {
         }
     }
 
+    fn credit_threshold(&self, class: usize, track: bool) -> u64 {
+        let base = self.config.budgets.credit_bytes;
+        if class != 2 {
+            return base;
+        }
+        let window = if track {
+            self.track_window_cap(2)
+        } else {
+            self.class_window_cap(2)
+        };
+        let piece_cap = limits::BULK_PIECE_BYTES + 256;
+        let max_pieces = window / piece_cap;
+        let target_pieces = if max_pieces >= 4 {
+            (max_pieces / 2 + 1).max(3)
+        } else {
+            max_pieces
+        };
+        base.max(target_pieces.saturating_mul(limits::BULK_PIECE_BYTES))
+    }
+
     fn total_handed_bytes(&self, class: usize) -> u64 {
         let mut total = self.send[class].outstanding_bytes();
         if class < 3 {
@@ -3384,7 +3415,12 @@ impl Connection {
                     .as_ref()
                     .is_some_and(|record| record.class == 3),
             );
-        let reserved = queued + self.config.budgets.tiny_rate / 4;
+        let reserved = queued
+            + self
+                .config
+                .budgets
+                .tiny_queue_count
+                .min(self.config.budgets.tiny_rate / 4);
         if reserved >= self.rate_cap(3, false) {
             return (true, self.send_rate_release(3, 0));
         }
@@ -3623,11 +3659,20 @@ impl Connection {
     }
 
     fn select(&mut self) -> Option<(usize, usize)> {
-        if self.config.tracks {
-            return self.select_tracks();
-        }
         if self.eligible(3, 0) {
             return Some((3, 0));
+        }
+        if let Some(first) = (0..self.queues[0].len()).find(|&position| self.eligible(0, position))
+            && self.queued_mutation(first) == Some(v5::MutationClass::Mutation as i32)
+            && let Some(read) = (first + 1..self.queues[0].len()).find(|&position| {
+                self.queued_mutation(position) == Some(v5::MutationClass::Read as i32)
+                    && self.eligible(0, position)
+            })
+        {
+            return Some((0, read));
+        }
+        if self.config.tracks {
+            return self.select_tracks();
         }
         if let Some(position) =
             (0..self.queues[0].len()).find(|position| self.eligible(0, *position))
@@ -3643,6 +3688,17 @@ impl Connection {
             return Some((2, position));
         }
         None
+    }
+
+    fn queued_mutation(&self, position: usize) -> Option<i32> {
+        let operation_id = match self.queues[0].get(position)?.frame.body.as_ref()? {
+            v5::frame::Body::Request(request) => request.operation_id,
+            v5::frame::Body::Result(result) => result.operation_id,
+            _ => return None,
+        };
+        self.descriptor(operation_id)
+            .ok()
+            .map(|descriptor| descriptor.mutation)
     }
 
     fn select_tracks(&self) -> Option<(usize, usize)> {

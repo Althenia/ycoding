@@ -157,6 +157,7 @@ pub(crate) struct BootstrapOptions {
     pub ready: Option<watch::Receiver<bool>>,
     pub bundled_models_raw: Option<&'static str>,
     pub roots_initialized: bool,
+    pub operational_version: Option<String>,
 }
 
 #[derive(Default)]
@@ -333,10 +334,11 @@ impl Core {
             let accounts = globals::Globals::claude_accounts(&production.configuration.roots.data)?
                 .with_cli_environment(&production.configuration.env)
                 .await;
-            let composition = composition::Composition::start_reports(
+            let composition = composition::Composition::start_reports_for_version(
                 client.clone(),
                 production.analytics.clone(),
                 options.ready.clone(),
+                options.operational_version.clone(),
             )?;
             globals::Globals::start_with_bundled_models(
                 client.clone(),
@@ -3686,7 +3688,7 @@ impl Maintenance {
                 tracing::warn!(
                     ?kind,
                     cause,
-                    "Session cleanup will retry the derived analytics purge"
+                    "Session cleanup will retry derived data pruning"
                 );
             } else {
                 failed = true;
@@ -4680,6 +4682,7 @@ fn session_cleanup_deferral(
     use ycoding_core::{session::cleanups::Error, ycoding_store::analytics};
 
     match error {
+        Error::HarnessComparisons => Some("harness comparison cleanup unavailable"),
         Error::Analytics(analytics::Error::Deadline) => {
             Some("analytics maintenance deadline exceeded")
         }

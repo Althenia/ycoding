@@ -236,7 +236,7 @@ fn catalog_version(dump: &Dump) -> Option<Vec<u8>> {
 }
 
 fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
-    assert_eq!(common::retained(before) + 12, after.len());
+    assert_eq!(common::retained(before) + 15, after.len());
     for (name, rows) in before {
         if common::removed(name) {
             assert!(!after.contains_key(name), "{name}");
@@ -246,7 +246,14 @@ fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
             "session" => {
                 let expected = rows
                     .iter()
-                    .map(|(key, value)| (key.clone(), [value.as_slice(), BOUND].concat()))
+                    .map(|(key, value)| {
+                        let raw = [value.as_slice(), BOUND].concat();
+                        let (&version, body) = raw.split_first().expect("session record version");
+                        (
+                            key.clone(),
+                            ycoding_store::compression::encode_framed(version, body),
+                        )
+                    })
                     .collect::<Vec<_>>();
                 assert_eq!(after[name], expected, "{name}");
             }
@@ -266,7 +273,7 @@ fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
                     };
                     assert_eq!(find(before), find(after), "{key}");
                 }
-                assert_eq!(catalog_version(after), Some(6u64.to_be_bytes().to_vec()));
+                assert_eq!(catalog_version(after), Some(7u64.to_be_bytes().to_vec()));
             }
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
@@ -289,7 +296,7 @@ fn stored_manifest(catalog: Catalog) -> Vec<u8> {
 
 #[test]
 fn the_scope_catalog_is_a_new_version_over_the_same_tables() {
-    assert_eq!(target().version, 6);
+    assert_eq!(target().version, 7);
     assert_eq!(
         predecessor().tables(),
         common::predecessor_tables(target().tables())

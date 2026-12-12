@@ -1,8 +1,13 @@
 use super::{Driver, Progress};
 use crate::{convert, ephemeral, event_subscribe, log, message::Unrepresentable};
 use prost::{Message, Name};
-use std::sync::Arc;
+use std::{
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 use ycoding_core::event_feed::{Item, Payload, Subscriber};
+use ycoding_core::exec::{TaskHandle, spawn_read_blocking};
 use ycoding_core::session::log::Entry;
 use ycoding_core::ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, session, session_message,
@@ -28,6 +33,28 @@ pub(super) struct Stream {
     overflowed: bool,
     result_handed: bool,
     held: Option<Arc<Item>>,
+    encoding: Option<Encoding>,
+}
+
+type EncodedRecord = Result<Option<v5::EventRecord>, Unrepresentable>;
+
+enum Encoding {
+    Loading(TaskHandle<EncodedRecord>),
+    Ready(EncodedRecord),
+}
+
+impl Stream {
+    pub(super) fn poll_encoding(&mut self, cx: &mut Context<'_>) -> bool {
+        if let Some(Encoding::Loading(task)) = &mut self.encoding
+            && let Poll::Ready(encoded) = Pin::new(task).poll(cx)
+        {
+            self.encoding = Some(Encoding::Ready(
+                encoded.unwrap_or(Err(Unrepresentable("shell metadata"))),
+            ));
+            return true;
+        }
+        false
+    }
 }
 
 fn public_event(item: v5::SessionLogItem) -> Result<v5::PublicEvent, Unrepresentable> {
@@ -165,6 +192,7 @@ impl Driver {
             overflowed: false,
             result_handed: false,
             held: None,
+            encoding: None,
         });
     }
 
@@ -208,6 +236,7 @@ impl Driver {
             overflowed: false,
             result_handed: false,
             held: None,
+            encoding: None,
         });
     }
 
@@ -318,6 +347,7 @@ impl Driver {
         let stream = &mut self.streams[position];
         stream.subscriber = None;
         stream.held = None;
+        stream.encoding = None;
         stream.overflowed = true;
         self.end_stream(&sub_id)
     }
@@ -392,25 +422,50 @@ impl Driver {
                     }
                 },
             };
+            let mut retry_encoding = None;
             let record = match self.streams[position].kind {
-                StreamKind::Events => match event_record(
-                    &item,
-                    &self.source_epoch(),
-                    self.shared.environment.services.core.as_ref(),
-                ) {
-                    Ok(Some(record)) => record,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        tracing::warn!(
-                            connection = %self.epoch,
-                            subscription = %sub_id,
-                            event_type = item_type(&item),
-                            reason = error.0,
-                            "event stream ended because an event has no wire shape"
-                        );
-                        return self.retire_stream(position);
+                StreamKind::Events => {
+                    let result = match self.streams[position].encoding.take() {
+                        Some(Encoding::Ready(result)) => {
+                            retry_encoding = result.as_ref().ok().and_then(Option::as_ref).cloned();
+                            result
+                        }
+                        Some(loading @ Encoding::Loading(_)) => {
+                            self.streams[position].held = Some(item);
+                            self.streams[position].encoding = Some(loading);
+                            return Progress::Blocked;
+                        }
+                        None if needs_shell_metadata(&item) => {
+                            let source_epoch = self.source_epoch();
+                            let core = self.shared.environment.services.core.clone();
+                            self.streams[position].held = Some(item.clone());
+                            self.streams[position].encoding =
+                                Some(Encoding::Loading(spawn_read_blocking(move || {
+                                    event_record(&item, &source_epoch, core.as_ref())
+                                })));
+                            return Progress::Blocked;
+                        }
+                        None => event_record(
+                            &item,
+                            &self.source_epoch(),
+                            self.shared.environment.services.core.as_ref(),
+                        ),
+                    };
+                    match result {
+                        Ok(Some(record)) => record,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(
+                                connection = %self.epoch,
+                                subscription = %sub_id,
+                                event_type = item_type(&item),
+                                reason = error.0,
+                                "event stream ended because an event has no wire shape"
+                            );
+                            return self.retire_stream(position);
+                        }
                     }
-                },
+                }
                 StreamKind::Index => {
                     let Some(core) = self.shared.environment.services.core.as_ref() else {
                         return self.retire_stream(position);
@@ -425,6 +480,8 @@ impl Driver {
                 Ok(()) => {}
                 Err(ProtocolError::Limit) if !self.connection.is_closed() => {
                     self.streams[position].held = Some(item);
+                    self.streams[position].encoding =
+                        retry_encoding.map(|record| Encoding::Ready(Ok(Some(record))));
                     return Progress::Blocked;
                 }
                 Err(_) if !self.connection.is_closed() => {
@@ -449,17 +506,16 @@ pub(crate) async fn event_record_async(
     source_epoch: LosslessString,
     core: Option<crate::Core>,
 ) -> Result<Option<v5::EventRecord>, Unrepresentable> {
-    if matches!(
-        &item.payload,
-        Payload::Durable(event) if event.type_.as_str() == Some("session.shell.started.1")
-    ) {
-        return ycoding_core::exec::spawn_blocking(move || {
-            event_record(&item, &source_epoch, core.as_ref())
-        })
-        .await
-        .map_err(|_| Unrepresentable("shell metadata"))?;
+    if needs_shell_metadata(&item) {
+        return spawn_read_blocking(move || event_record(&item, &source_epoch, core.as_ref()))
+            .await
+            .map_err(|_| Unrepresentable("shell metadata"))?;
     }
     event_record(&item, &source_epoch, core.as_ref())
+}
+
+fn needs_shell_metadata(item: &Item) -> bool {
+    matches!(&item.payload, Payload::Durable(event) if event.type_.as_str() == Some("session.shell.started.1"))
 }
 
 pub(crate) fn event_record(

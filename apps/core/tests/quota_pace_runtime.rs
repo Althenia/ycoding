@@ -475,7 +475,22 @@ async fn observed_windows_alert_only_for_a_bound_account() {
         .subscribe_types(Scope::Global, &["provider.quota.pace"], || {})
         .unwrap();
     let usage = anthropic_service(&store).with_events(feed.clone());
-    let account = LosslessString::from("synthetic-account");
+    assert!(matches!(
+        usage.observe(header_observation(0, 40.0), Some("unknown-account".into()),),
+        Err(ycoding_core::resources::model::quota::Error::InvalidResponse)
+    ));
+    let credential = credential::Service::new(store.client())
+        .create(
+            "quota-fixture".into(),
+            "anthropic".into(),
+            None,
+            resources::Secret::new(parse_json(r#"{"type":"key","key":"synthetic-key"}"#).unwrap())
+                .unwrap(),
+            ORIGIN,
+        )
+        .await
+        .unwrap();
+    let account = account_identity(&credential);
     usage
         .observe(header_observation(0, 40.0), Some(account.clone()))
         .unwrap();

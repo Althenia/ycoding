@@ -13,7 +13,7 @@ use ycoding_core::ycoding_schema::{
 use ycoding_core::ycoding_store::Error;
 use ycoding_protocol::v5;
 
-const GROUPS: [&str; 14] = [
+const GROUPS: [&str; 15] = [
     "model",
     "hour",
     "day",
@@ -28,6 +28,7 @@ const GROUPS: [&str; 14] = [
     "profile",
     "prompt",
     "task",
+    "source",
 ];
 const SORTS: [&str; 9] = [
     "key",
@@ -65,7 +66,7 @@ pub async fn usage(
     let selection = selection(request.query.as_ref().and_then(|query| query.scope))?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let summary = ycoding_core::exec::spawn_blocking(move || {
+    let summary = ycoding_core::exec::spawn_read_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_request(
             &sessions,
             Some(&read_id),
@@ -93,7 +94,7 @@ pub async fn usage_report(
     let selection = selection(request.query.scope)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let report = ycoding_core::exec::spawn_blocking(move || {
+    let report = ycoding_core::exec::spawn_read_blocking(move || {
         ycoding_core::session::usage_read::prepared_or_request(
             &sessions,
             Some(&read_id),
@@ -127,33 +128,33 @@ pub async fn captured_inputs(
         .map_err(|_| Failure::Invalid("invalid captured input page".into()))?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    let page =
-        ycoding_core::exec::spawn_blocking(move || sessions.captured_inputs(&lookup, after, limit))
-            .await
-            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-            .map_err(|error| {
-                if let Error::Record(record) = &error
-                && let Some(decode) = record
-                    .downcast_ref::<ycoding_core::session::captured_changes::MessageDecodeError>(
-                )
-            {
-                let reference = format!(
-                    "err_{:08x}",
-                    RandomState::new().build_hasher().finish() as u32
-                );
-                tracing::error!(
-                    r#ref = reference,
-                    session_id = convert::readable(id.as_lossless()),
-                    message_id = convert::readable(&decode.message_id),
-                    "failed to decode captured change input"
-                );
-                return Failure::Unknown {
-                    message: "Unexpected server error. Check server logs for details.".into(),
-                    reference,
-                };
-            }
-                failure(error, &id)
-            })?;
+    let page = ycoding_core::exec::spawn_read_blocking(move || {
+        sessions.captured_inputs(&lookup, after, limit)
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+    .map_err(|error| {
+        if let Error::Record(record) = &error
+            && let Some(decode) =
+                record.downcast_ref::<ycoding_core::session::captured_changes::MessageDecodeError>()
+        {
+            let reference = format!(
+                "err_{:08x}",
+                RandomState::new().build_hasher().finish() as u32
+            );
+            tracing::error!(
+                r#ref = reference,
+                session_id = convert::readable(id.as_lossless()),
+                message_id = convert::readable(&decode.message_id),
+                "failed to decode captured change input"
+            );
+            return Failure::Unknown {
+                message: "Unexpected server error. Check server logs for details.".into(),
+                reference,
+            };
+        }
+        failure(error, &id)
+    })?;
     Ok(v5::SessionCapturedInputsResult {
         data: wire_captured(&page)?,
     })
@@ -167,10 +168,11 @@ pub async fn compaction_list(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    let history = ycoding_core::exec::spawn_blocking(move || sessions.compaction_history(&lookup))
-        .await
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-        .map_err(|error| failure(error, &id))?;
+    let history =
+        ycoding_core::exec::spawn_read_blocking(move || sessions.compaction_history(&lookup))
+            .await
+            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+            .map_err(|error| failure(error, &id))?;
     Ok(v5::SessionCompactionListResult {
         data: wire_history(&history)?,
     })
@@ -352,6 +354,7 @@ pub(crate) fn wire_report(
                     .map_err(|_| unrepresentable())?,
                 dimensions: row.dimensions.as_ref().map(wire_dimensions).transpose()?,
                 cost_coverage: row.metrics.cost_coverage.as_ref().map(wire_coverage),
+                usage_reported_requests: row.metrics.usage_reported_requests.map(count),
                 key: convert::wire(&row.key),
                 label: convert::wire(&row.label),
                 logical: count(row.metrics.logical),
@@ -380,6 +383,7 @@ pub(crate) fn wire_report(
         rows: v5::ProviderRequestReportRows { items: rows },
         total: v5::ProviderRequestReportMetrics {
             cost_coverage: total.cost_coverage.as_ref().map(wire_coverage),
+            usage_reported_requests: total.usage_reported_requests.map(count),
             logical: count(total.logical),
             physical: count(total.physical),
             helpers: count(total.helpers),
@@ -618,7 +622,7 @@ mod usage_wire_tests {
         for name in ["providerID", "modelID", "profile", "selectedEffort"] {
             assert!(encoded.contains(name), "{name}");
         }
-        let report = provider_request::Report::decode(&parse_json(r#"{"group":"model","rows":[{"key":"k","label":"l","model":{"providerID":"p","id":"m"},"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"costCoverage":{"pricedRequests":1,"unpricedRequests":1},"speed":{"samples":3,"generationSamples":2,"providerTimedSamples":1,"observedSamples":1,"generationP50TokensPerSecond":4,"generationP90TokensPerSecond":8}}],"total":{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"costCoverage":{"pricedRequests":1,"unpricedRequests":1}},"rowCount":1}"#).unwrap()).unwrap();
+        let report = provider_request::Report::decode(&parse_json(r#"{"group":"model","rows":[{"key":"k","label":"l","model":{"providerID":"p","id":"m"},"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"usageReportedRequests":0,"costCoverage":{"pricedRequests":1,"unpricedRequests":1},"speed":{"samples":3,"generationSamples":2,"providerTimedSamples":1,"observedSamples":1,"generationP50TokensPerSecond":4,"generationP90TokensPerSecond":8}}],"total":{"logical":2,"physical":2,"helpers":0,"continued":0,"fallback":0,"tokens":{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"usageReportedRequests":1,"costCoverage":{"pricedRequests":1,"unpricedRequests":1}},"rowCount":1}"#).unwrap()).unwrap();
         let wire = wire_report(&report).unwrap();
         assert_eq!(wire.scope, None);
         let scoped = provider_request::Report {
@@ -638,6 +642,8 @@ mod usage_wire_tests {
         let row = &wire.rows.items[0];
         assert!(row.model.is_some());
         assert_eq!(row.cost_coverage.as_ref().unwrap().unpriced_requests, 1);
+        assert_eq!(row.usage_reported_requests, Some(0));
+        assert_eq!(wire.total.usage_reported_requests, Some(1));
         assert_eq!(wire.total.cost_coverage.unwrap().priced_requests, 1);
         let speed = row.speed.as_ref().unwrap();
         assert_eq!(speed.generation_samples, 2);

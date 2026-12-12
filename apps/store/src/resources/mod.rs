@@ -23,6 +23,8 @@ pub const TABLES: &[TableDeclaration] = &[
     TableDeclaration::of::<UsageAnalyticsRequestTable>(),
     TableDeclaration::of::<UsageTable>(),
     TableDeclaration::of::<LatencyTable>(),
+    TableDeclaration::of::<ProviderQuotaSnapshotTable>(),
+    TableDeclaration::of::<ProviderQuotaSampleTable>(),
 ];
 
 pub(crate) fn source_changed(

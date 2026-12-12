@@ -64,6 +64,7 @@ fn row(index: i64) -> UsageAnalyticsRequest {
         continuation: "full".into(),
         invalidation: "first-request".into(),
         prompt_cache_key: "cachekey".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         tokens: Document::new(
             parse_json(&format!(

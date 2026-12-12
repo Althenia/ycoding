@@ -157,6 +157,7 @@ fn request(id: &str, count: i64) -> resources::Request {
         attempts: -1,
         invalidation: "odd".into(),
         continuation: "odd".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(7),
         timing: None,
         cost: None,

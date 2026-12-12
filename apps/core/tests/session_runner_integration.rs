@@ -5725,6 +5725,33 @@ async fn partial_cache_read_reports_changed_system_or_tool_digest() {
 }
 
 #[compio::test]
+async fn partial_cache_reads_do_not_hide_a_changed_cache_namespace() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, _requests, server) = server(vec![CACHED_HIT, CACHED_HIT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let mut first = provider_requests(&store).remove(0);
+    first.prompt_cache_key = "a".repeat(64).into();
+    store
+        .submit(move |tx| ycoding_store::resources::RequestTable::put(tx, &first))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "next", "Next", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let rows = provider_requests(&store);
+    assert_ne!(rows[0].prompt_cache_key, rows[1].prompt_cache_key);
+    assert_eq!(rows[1].tokens.domain().unwrap().cache.read.get(), 2.0);
+    assert_eq!(rows[1].cache_read_reported, Some(1));
+    assert_eq!(rows[1].invalidation.as_str(), Some("prefix-changed"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn partial_cache_read_reports_model_and_variant_switches() {
     for (model, expected) in [
         (
@@ -8614,7 +8641,7 @@ async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_ter
         .expect("the interrupted Step is closed");
     assert_eq!(
         &kinds[terminal + 1..],
-        ["session.provider.request.recorded.1"],
+        ["session.provider.request.recorded.2"],
         "{kinds:?}"
     );
     assert_eq!(count(&kinds, "session.step.started"), 1);
@@ -8713,7 +8740,7 @@ async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_orde
             "session.text.started.1",
             "session.text.ended.1",
             "session.step.ended.1",
-            "session.provider.request.recorded.1",
+            "session.provider.request.recorded.2",
             "session.lifecycle.recorded.1",
         ]
     );

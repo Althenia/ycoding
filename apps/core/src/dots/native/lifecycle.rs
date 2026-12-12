@@ -38,7 +38,8 @@ impl Lifecycle {
             workspace_id: None,
         };
         self.admission
-            .validate(&self.host.0.options.sessions, None)
+            .validate_async(&self.host.0.options.sessions, None)
+            .await
             .map_err(|_| Error::Unavailable)?;
         let model = match model {
             Some(model) => Some(super::normalized_model(
@@ -117,14 +118,14 @@ impl Lifecycle {
             .map_err(|_| Error::Unavailable)?
             .await
             .map_err(|_| Error::Unavailable)?;
-        self.session(&result_id)
+        self.session(&result_id).await
     }
 
     pub async fn rename(&self, root: &session::Id, title: &str) -> Result<(), Error> {
         if crate::dots::access::trim_units(&title.encode_utf16().collect::<Vec<_>>()).is_empty() {
             return Err(Error::InvalidInput);
         }
-        let gate = self.root_gate(root)?;
+        let gate = self.root_gate(root).await?;
         let root = root.clone();
         let title = LosslessString::from(title);
         self.host
@@ -157,7 +158,7 @@ impl Lifecycle {
     }
 
     pub async fn archive(&self, root: &session::Id) -> Result<(), Error> {
-        let gate = self.root_gate(root)?;
+        let gate = self.root_gate(root).await?;
         let target = root.clone();
         self.host
             .0
@@ -186,7 +187,7 @@ impl Lifecycle {
     }
 
     pub async fn unarchive(&self, root: &session::Id) -> Result<session::Info, Error> {
-        let gate = self.root_gate(root)?;
+        let gate = self.root_gate(root).await?;
         let target = root.clone();
         self.host
             .0
@@ -228,13 +229,14 @@ impl Lifecycle {
             .map_err(|_| Error::Unavailable)?
             .await
             .map_err(|_| Error::Unavailable)?;
-        self.session(root)
+        self.session(root).await
     }
 
     pub async fn remove(&self, root: &session::Id) -> Result<(), Error> {
-        let gate = self.root_gate(root)?;
+        let gate = self.root_gate(root).await?;
         self.admission
-            .validate(&self.host.0.options.sessions, Some(root))
+            .validate_async(&self.host.0.options.sessions, Some(root))
+            .await
             .map_err(|_| Error::Unavailable)?;
         let lease: Arc<dyn RemovalLease> = Arc::from(
             self.host
@@ -309,22 +311,24 @@ impl Lifecycle {
         Ok(())
     }
 
-    fn root_gate(&self, root: &session::Id) -> Result<crate::dots::authority::Gate, Error> {
+    async fn root_gate(&self, root: &session::Id) -> Result<crate::dots::authority::Gate, Error> {
         if self.admission.gate.root.as_ref() != Some(root) {
             return Err(Error::Unavailable);
         }
         self.admission
-            .validate(&self.host.0.options.sessions, None)
+            .validate_async(&self.host.0.options.sessions, None)
+            .await
             .map_err(|_| Error::Unavailable)?;
         Ok(self.admission.gate.clone())
     }
 
-    fn session(&self, id: &session::Id) -> Result<session::Info, Error> {
+    async fn session(&self, id: &session::Id) -> Result<session::Info, Error> {
         self.host
             .0
             .options
             .sessions
-            .get(id)
+            .get_async(id)
+            .await
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Unavailable)
     }

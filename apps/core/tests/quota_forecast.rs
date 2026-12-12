@@ -348,6 +348,79 @@ fn reports_exhausted_percent_usage_without_inventing_numbers() {
 }
 
 #[test]
+fn observed_claude_exhaustion_outlives_forecast_freshness_but_not_its_reported_reset() {
+    let history = History::new(256, 256);
+    let account = LosslessString::from("synthetic-account");
+    let reset = ORIGIN + 30 * MINUTE;
+    let mut rejected = snapshot(
+        0,
+        window(
+            Some(100.0),
+            &Extra {
+                unit: Some("percent"),
+                reset_at: Some(reset),
+                ..Extra::default()
+            },
+        ),
+        "response_headers",
+        "observed",
+    );
+    rejected.provider_id = provider::Id("anthropic".into());
+    rejected.windows[0].id = "five-hour".into();
+    let result = history.quota(request(Some(&account), &rejected, reset - 1));
+    assert_eq!(result.state, "exhausted");
+    assert_eq!(result.updated_at, ORIGIN);
+    assert_eq!(result.rate_per_hour, None);
+    assert_eq!(result.exhaustion_at, None);
+    assert_eq!(
+        result.reason,
+        Some("Quota exhausted; wait for the reported reset before retrying this window")
+    );
+
+    for (account, now, reason) in [
+        (Some(&account), reset, "Quota window has expired"),
+        (Some(&account), ORIGIN - 1, "Quota observations are stale"),
+        (None, reset - 1, "Quota account is unbound"),
+    ] {
+        let result = history.quota(request(account, &rejected, now));
+        numberless(&result);
+        assert_eq!(result.reason, Some(reason));
+    }
+    rejected.source = "provider_internal_api".into();
+    let result = history.quota(request(Some(&account), &rejected, reset - 1));
+    numberless(&result);
+    assert_eq!(result.reason, Some("Quota observations are stale"));
+}
+
+#[test]
+fn historical_exhaustion_from_another_source_does_not_replace_current_capacity() {
+    let mut history = History::new(256, 256);
+    let account = LosslessString::from("synthetic-account");
+    let bounds = Extra {
+        unit: Some("percent"),
+        reset_at: Some(ORIGIN + 30 * MINUTE),
+        ..Extra::default()
+    };
+    let old = snapshot(
+        0,
+        window(Some(100.0), &bounds),
+        "response_stream",
+        "observed",
+    );
+    history.observe(&account, &old, &old.windows[0], Semantics::FixedReset);
+    let current = snapshot(
+        MINUTE,
+        window(Some(50.0), &bounds),
+        "provider_api",
+        "stable",
+    );
+    let estimate = history.quota(request(Some(&account), &current, current.updated_at.get()));
+    numberless(&estimate);
+    assert_eq!(estimate.source.as_str(), Some("provider_api"));
+    assert_eq!(estimate.reason, Some("Collecting observations"));
+}
+
+#[test]
 fn quota_delta_etas_preserve_raw_finite_truncation_before_public_conversion() {
     let at = ORIGIN + 10 * MINUTE;
     let maximum = 9_007_199_254_740_991_i64;
@@ -1047,6 +1120,13 @@ async fn forecast_projects_a_bound_account_quota_without_exposing_account_identi
     assert_eq!(key.state.0, "estimated".into());
     assert_eq!(key.evidence.0, "medium".into());
     assert_eq!(
+        key.reason,
+        Some(
+            "Estimated run-out; allow room for changes and check current quota before retrying"
+                .into()
+        )
+    );
+    assert_eq!(
         key.method.as_ref().map(|method| method.0.clone()),
         Some("quota-delta-ema".into())
     );
@@ -1145,6 +1225,7 @@ fn fact(
         continuation: "full".into(),
         invalidation: "first-request".into(),
         prompt_cache_key: "abcdefgh".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         tokens: Document::new(parse_json(tokens).unwrap()).unwrap(),
         cost,

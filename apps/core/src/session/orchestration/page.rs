@@ -1,15 +1,16 @@
 use super::{
-    service::{Error, Service, non_negative},
+    service::{Error, Service},
     view::task_from_row,
 };
-use crate::session::{key, review_fold};
+use crate::session::{key, read_pipeline::StagedOrchestrationPage, review_fold};
 use std::ops::Bound;
 use ycoding_schema::{
+    schema::NonNegativeInt,
     session,
     session_orchestration::{Direction, ListAnchor, ListRank, State, Summary, Task},
 };
 use ycoding_store::{
-    IndexOrder, IndexQuery,
+    Error as StoreError, IndexOrder, IndexQuery, Snapshot,
     session::{SessionTable, TaskTable},
 };
 
@@ -33,13 +34,41 @@ impl Service {
         limit: Option<usize>,
         cursor: Option<&ListAnchor>,
     ) -> Result<Listing, Error> {
-        let limit = limit.unwrap_or(PAGE_SIZE).min(PAGE_SIZE);
         let snapshot = self.sessions.client.snapshot()?;
+        let staged = StagedOrchestrationPage::load(&snapshot, parent_id)?
+            .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?;
+        let mut listing = staged.page(limit, cursor);
+        for task in &mut listing.data {
+            review_fold::present_task(&snapshot, task)?;
+        }
+        Ok(listing)
+    }
+
+    pub async fn page_staged_async(
+        &self,
+        parent_id: &session::Id,
+        limit: Option<usize>,
+        cursor: Option<&ListAnchor>,
+    ) -> Result<Listing, Error> {
+        let staged = self.sessions.pipeline.orchestration(parent_id).await?;
+        Ok(staged
+            .as_ref()
+            .as_ref()
+            .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?
+            .page(limit, cursor))
+    }
+}
+
+impl StagedOrchestrationPage {
+    pub(crate) fn load(
+        snapshot: &Snapshot,
+        parent_id: &session::Id,
+    ) -> Result<Option<Self>, StoreError> {
         if snapshot
             .get::<SessionTable>(&key(parent_id.as_lossless()))?
             .is_none()
         {
-            return Err(Error::SessionNotFound(parent_id.clone()));
+            return Ok(None);
         }
         let prefix = key(parent_id.as_lossless());
         let mut after = None;
@@ -71,8 +100,7 @@ impl Service {
                     .as_ref()
                     .and_then(|session| session.model.as_ref())
                     .map(|model| model.domain())
-                    .transpose()
-                    .map_err(|error| Error::Store(ycoding_store::Error::Record(Box::new(error))))?;
+                    .transpose()?;
                 if let Some(model) = model {
                     task.model = model;
                 }
@@ -82,7 +110,7 @@ impl Service {
                     .transpose()?;
                 Ok((order_key(&task), task))
             })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect::<Result<Vec<_>, StoreError>>()?;
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let count = |predicate: fn(&State) -> bool| {
             non_negative(
@@ -98,27 +126,50 @@ impl Service {
             running: count(|state| *state == State::Running)?,
             waiting: count(|state| *state == State::Waiting)?,
         };
+        let children = entries
+            .iter()
+            .map(|(_, task)| task.session_id.as_lossless().clone())
+            .collect();
+        Ok(Some(Self {
+            entries,
+            summary,
+            children,
+        }))
+    }
+
+    pub(crate) fn load_presented(
+        snapshot: &Snapshot,
+        parent_id: &session::Id,
+    ) -> Result<Option<Self>, StoreError> {
+        let Some(mut staged) = Self::load(snapshot, parent_id)? else {
+            return Ok(None);
+        };
+        for (_, task) in &mut staged.entries {
+            review_fold::present_task(snapshot, task)?;
+        }
+        Ok(Some(staged))
+    }
+
+    fn page(&self, limit: Option<usize>, cursor: Option<&ListAnchor>) -> Listing {
+        let limit = limit.unwrap_or(PAGE_SIZE).min(PAGE_SIZE);
         let backward = cursor.is_some_and(|anchor| anchor.direction == Direction::Previous);
         let anchor = cursor.map(anchor_key);
-        let mut window = entries
-            .into_iter()
-            .filter(|(key, _)| match &anchor {
-                None => true,
-                Some(anchor) if backward => key < anchor,
-                Some(anchor) => key > anchor,
-            })
-            .map(|(_, task)| task)
-            .collect::<Vec<_>>();
-        let has_more = window.len() > limit;
-        window = if backward {
-            window.split_off(window.len().saturating_sub(limit))
+        let (start, end, has_more) = if backward {
+            let end = self.entries.partition_point(|(key, _)| {
+                key < anchor.as_ref().expect("previous needs a cursor")
+            });
+            (end.saturating_sub(limit), end, end > limit)
         } else {
-            window.truncate(limit);
-            window
+            let start = anchor.as_ref().map_or(0, |anchor| {
+                self.entries.partition_point(|(key, _)| key <= anchor)
+            });
+            let remaining = self.entries.len() - start;
+            (start, start + limit.min(remaining), remaining > limit)
         };
-        for task in &mut window {
-            review_fold::present_task(&snapshot, task)?;
-        }
+        let window = self.entries[start..end]
+            .iter()
+            .map(|(_, task)| task.clone())
+            .collect::<Vec<_>>();
         let previous = window
             .first()
             .filter(|_| if backward { has_more } else { cursor.is_some() })
@@ -127,13 +178,17 @@ impl Service {
             .last()
             .filter(|_| if backward { cursor.is_some() } else { has_more })
             .map(|task| anchor_of(task, Direction::Next));
-        Ok(Listing {
+        Listing {
             data: window,
-            summary,
+            summary: self.summary.clone(),
             previous,
             next,
-        })
+        }
     }
+}
+
+fn non_negative(value: i64) -> Result<NonNegativeInt, StoreError> {
+    NonNegativeInt::new(value).map_err(|error| StoreError::Record(Box::new(error)))
 }
 
 fn rank(state: &State) -> u8 {

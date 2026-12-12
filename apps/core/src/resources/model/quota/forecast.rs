@@ -252,8 +252,105 @@ impl History {
         self.series.drain(..excess);
     }
 
+    pub fn hydrate(
+        &mut self,
+        rows: impl IntoIterator<Item = (LosslessString, Snapshot, Window, Semantics)>,
+    ) {
+        let existing = std::mem::take(&mut self.series);
+        for (account, snapshot, window, semantics) in rows {
+            self.observe(&account, &snapshot, &window, semantics);
+        }
+        for series in existing {
+            let Some(pos) = self.series.iter().position(|hydrated| {
+                hydrated.matches(
+                    &series.account,
+                    &series.provider_id,
+                    &series.window.id,
+                    &series.source,
+                )
+            }) else {
+                self.series.push(series);
+                continue;
+            };
+            if series.updated_at < self.series[pos].updated_at {
+                continue;
+            }
+            if series.updated_at == self.series[pos].updated_at
+                && series.points.len() <= self.series[pos].points.len()
+            {
+                continue;
+            }
+            if series.corrected || self.series[pos].signature != series.signature {
+                self.series.remove(pos);
+                self.series.push(series);
+                continue;
+            }
+            let mut merged = self.series.remove(pos);
+            let mut reset = false;
+            for point in series.points {
+                if merged
+                    .points
+                    .last()
+                    .is_some_and(|latest| latest.at > point.at)
+                {
+                    continue;
+                }
+                if merged.points.last().is_some_and(|latest| {
+                    latest.at == point.at
+                        && latest.value == point.value
+                        && latest.remaining == point.remaining
+                }) {
+                    continue;
+                }
+                let corrected = merged.points.last().is_some_and(|latest| {
+                    point.value < latest.value
+                        || latest.at == point.at
+                        || matches!((latest.remaining, point.remaining), (Some(before), Some(after)) if after > before)
+                });
+                if corrected {
+                    merged.points.clear();
+                    reset = true;
+                } else {
+                    merged.points.retain(|existing| {
+                        existing.at >= point.at - HOUR
+                            && existing.at.div_euclid(BUCKET) != point.at.div_euclid(BUCKET)
+                    });
+                }
+                merged.points.push(point);
+                let excess = merged.points.len().saturating_sub(self.max_observations);
+                merged.points.drain(..excess);
+            }
+            merged.updated_at = series.updated_at;
+            merged.window = series.window;
+            merged.stability = series.stability;
+            merged.corrected = merged.corrected || reset;
+            self.series.push(merged);
+        }
+        let excess = self.series.len().saturating_sub(self.max_series);
+        self.series.drain(..excess);
+    }
+
     pub fn quota(&self, request: QuotaRequest<'_>) -> Estimate {
         let account = request.account.filter(|account| !account.is_empty());
+        let at = request.snapshot.updated_at.get();
+        if account.is_some()
+            && request.snapshot.provider_id.0.as_str() == Some("anthropic")
+            && request.snapshot.source.as_str() == Some("response_headers")
+            && request.snapshot.status.as_str() == Some("available")
+            && at <= request.now
+            && super::service::exhausted_window(request.window, at)
+        {
+            return Estimate {
+                source: request.snapshot.source.clone(),
+                stability: request.snapshot.stability.clone(),
+                updated_at: at,
+                ..if super::service::exhausted_window(request.window, request.now) {
+                    exhausted(request.window)
+                } else {
+                    insufficient("Quota window has expired")
+                }
+            };
+        }
         let current = account.and_then(|account| {
             self.series.iter().find(|series| {
                 series.matches(
@@ -289,6 +386,7 @@ impl History {
                             && series.provider_id == request.snapshot.provider_id
                             && series.window.id == request.window.id
                             && series.signature == signature
+                            && series.updated_at <= request.now
                             && (available || series.source != request.snapshot.source)
                     })
                     .collect::<Vec<_>>();
@@ -306,7 +404,7 @@ impl History {
                         },
                         Some(series),
                     );
-                    (result.state != "insufficient").then_some((series, result))
+                    (result.state == "estimated").then_some((series, result))
                 })
             });
         let (source, stability, updated_at, estimate) = match selected {
@@ -362,6 +460,17 @@ fn settled(state: &'static str) -> Estimate {
     }
 }
 
+fn exhausted(window: &Window) -> Estimate {
+    Estimate {
+        reason: Some(if window.reset_at.is_some() {
+            "Quota exhausted; wait for the reported reset before retrying this window"
+        } else {
+            "Quota exhausted; check the provider's quota or balance before retrying"
+        }),
+        ..settled("exhausted")
+    }
+}
+
 fn calculate(request: Calculation<'_>, current: Option<&Series>) -> Estimate {
     let window = request.window;
     let at = request.at;
@@ -381,7 +490,7 @@ fn calculate(request: Calculation<'_>, current: Option<&Series>) -> Estimate {
         return settled("unlimited");
     }
     if window.unit == "percent".into() && window.used.is_some_and(|used| used >= 100.0) {
-        return settled("exhausted");
+        return exhausted(window);
     }
     if request.semantics == Semantics::Unknown {
         return insufficient("Quota window semantics do not support projection");
@@ -391,7 +500,7 @@ fn calculate(request: Calculation<'_>, current: Option<&Series>) -> Estimate {
         _ => None,
     });
     if remaining == Some(0.0) {
-        return settled("exhausted");
+        return exhausted(window);
     }
     let Some(current) =
         current.filter(|series| series.signature == Signature::of(window, request.semantics))
@@ -500,7 +609,9 @@ fn calculate(request: Calculation<'_>, current: Option<&Series>) -> Estimate {
         } else {
             "window-mean"
         }),
-        reason: None,
+        reason: exhaustion_at.filter(|at| *at > request.now && NonNegativeInt::new(*at).is_ok()).map(|_| {
+            "Estimated run-out; allow room for changes and check current quota before retrying"
+        }),
         observed_from: if sufficient {
             first.map(|first| first.at)
         } else {

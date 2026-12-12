@@ -1,6 +1,6 @@
 use super::{
-    Budget, Candidate, Ceiling, Completion, Composition, Edit, Event, Execution, Experience,
-    Harness, Replay, Settings, Task, Version, VersionId,
+    Budget, Candidate, Ceiling, Completion, Composition, Edit, EvaluationBasis, Event, Execution,
+    Experience, FixtureOutcome, Harness, Replay, Settings, Task, Version, VersionId,
 };
 use std::{future::Future, pin::Pin};
 
@@ -78,6 +78,18 @@ pub trait Proposer: Send + Sync {
 }
 
 pub trait Prober: Send + Sync {
+    fn basis(&self) -> EvaluationBasis {
+        EvaluationBasis::DryRun
+    }
+
+    fn fixture_outcome(
+        &self,
+        _baseline: &Execution,
+        _candidate: &Execution,
+    ) -> Option<FixtureOutcome> {
+        None
+    }
+
     fn baseline(
         &self,
         task: &Task,

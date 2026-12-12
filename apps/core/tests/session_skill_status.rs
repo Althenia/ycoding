@@ -481,15 +481,15 @@ async fn compaction_v2_does_not_mark_uncovered_skills_between_covered_through_an
         instructions,
         session::{
             compaction_job::{AdmitInput, EndInput, Lease, Target},
-            prompt_cache::sha256,
+            context_manifest::parse_manifest,
         },
     };
     use ycoding_schema::{ObjectEncoder, schema::NonNegativeInt, session_compaction};
     use ycoding_store::{
         KeyPart,
         session::{
-            ContextState, ContextStateTable, Document, Manifest, ManifestTable, MessageTable,
-            Revision, RevisionTable, reserve_sequence,
+            ContextState, ContextStateTable, MessageTable, Revision, RevisionTable,
+            reserve_sequence,
         },
         tuple_key,
     };
@@ -632,31 +632,12 @@ async fn compaction_v2_does_not_mark_uncovered_skills_between_covered_through_an
                 .finish(),
         )
         .finish();
-    let digest = sha256("ses_one:compaction_v2_seq5");
-    let stored_digest = digest.clone();
-    store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: stored_digest.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(manifest)?,
-                    input_tokens: 1_000,
-                    retained_tokens: 100,
-                    time_created: 11,
-                },
-            )
-        })
-        .unwrap()
-        .await
-        .unwrap();
 
     service
         .compaction_end(EndInput {
             id: job_id,
             owner: "owner".into(),
-            manifest_digest: digest,
+            manifest: parse_manifest(&manifest).unwrap(),
             revision: 1,
             boundary: session_compaction::Boundary {
                 message_id: covered_id,
@@ -695,15 +676,15 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
         instructions,
         session::{
             compaction_job::{AdmitInput, EndInput, Lease, Target},
-            prompt_cache::sha256,
+            context_manifest::parse_manifest,
         },
     };
     use ycoding_schema::{ObjectEncoder, schema::NonNegativeInt, session_compaction};
     use ycoding_store::{
         KeyPart,
         session::{
-            ContextState, ContextStateTable, Document, Manifest, ManifestTable, MessageTable,
-            Revision, RevisionTable, reserve_sequence,
+            ContextState, ContextStateTable, MessageTable, Revision, RevisionTable,
+            reserve_sequence,
         },
         tuple_key,
     };
@@ -841,31 +822,12 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
                 .finish(),
         )
         .finish();
-    let digest = sha256("ses_one:compaction_v2_tail_seq4_6");
-    let stored_digest = digest.clone();
-    store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: stored_digest.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(manifest)?,
-                    input_tokens: 1_000,
-                    retained_tokens: 300,
-                    time_created: 11,
-                },
-            )
-        })
-        .unwrap()
-        .await
-        .unwrap();
 
     service
         .compaction_end(EndInput {
             id: job_id,
             owner: "owner".into(),
-            manifest_digest: digest,
+            manifest: parse_manifest(&manifest).unwrap(),
             revision: 1,
             boundary: session_compaction::Boundary {
                 message_id: manifest_id,

@@ -14,7 +14,10 @@ use std::{
 use ycoding_core::session::index::SessionIndex;
 use ycoding_core::ycoding_store::{
     Client, Error, TableSpec,
-    analytics::facts::{self, Consumed, Retirement},
+    analytics::{
+        facts::{self, Consumed, Retirement},
+        operations::{self, Metric, Outcome},
+    },
     usage_cells, workspace_view,
 };
 
@@ -237,25 +240,51 @@ impl Worker {
         let mut advanced = false;
         let mut failed = false;
         for (name, consume) in &consumers {
+            let started = Instant::now();
             match consume(&self.client) {
                 Ok(consumed) => {
+                    let lag = consumed.position.behind().max(0) as u64;
+                    operations::record(Metric::ProjectionLag, lag, Outcome::Ok);
+                    if consumed.changed || lag > 0 {
+                        operations::record(
+                            Metric::ProjectionWorkMicros,
+                            started.elapsed().as_micros() as u64,
+                            Outcome::Ok,
+                        );
+                    }
                     advanced |= consumed.changed;
-                    behind |= consumed.changed || consumed.position.behind() > 0;
+                    behind |= consumed.changed || lag > 0;
                 }
                 Err(error) => {
+                    operations::record(
+                        Metric::ProjectionWorkMicros,
+                        started.elapsed().as_micros() as u64,
+                        Outcome::Failed,
+                    );
                     failed = true;
                     tracing::error!("view consumer {name} failed ({error:?})");
                 }
             }
         }
         if self.session_index.is_degraded() {
+            let started = Instant::now();
             match self.session_index.recover_if_needed(&self.client) {
                 Ok(true) => {
+                    operations::record(
+                        Metric::ProjectionWorkMicros,
+                        started.elapsed().as_micros() as u64,
+                        Outcome::Ok,
+                    );
                     tracing::info!("session index projection recovered");
                 }
                 Ok(false) => {}
                 Err(error) => {
                     failed = true;
+                    operations::record(
+                        Metric::ProjectionWorkMicros,
+                        started.elapsed().as_micros() as u64,
+                        Outcome::Failed,
+                    );
                     tracing::error!(%error, "session index projection recovery failed");
                 }
             }

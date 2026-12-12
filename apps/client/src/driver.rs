@@ -4,7 +4,7 @@ use crate::{
 };
 use compio::time::{sleep_until, timeout};
 use futures_channel::oneshot;
-use futures_util::{FutureExt, pin_mut, select, select_biased};
+use futures_util::{FutureExt, pin_mut, select_biased};
 use maitake_sync::{Semaphore, WaitQueue, semaphore::OwnedPermit};
 use prost::{Message as _, Name as _};
 use see::sync as watch;
@@ -38,7 +38,8 @@ const DELTA_BUDGET_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct Owner {
-    commands: async_channel::Sender<DriverCommand>,
+    read_commands: async_channel::Sender<DriverCommand>,
+    write_commands: async_channel::Sender<DriverCommand>,
     pub(crate) wake: Arc<WaitQueue>,
     stop: Arc<Stop>,
     retired: watch::Receiver<bool>,
@@ -137,7 +138,12 @@ impl Owner {
         }
         let _wake = WakeOnDrop(&self.wake);
         let sent = Arc::new(AtomicBool::new(false));
-        self.commands
+        let commands = if request.operation.mutation == v5::MutationClass::Read as i32 {
+            &self.read_commands
+        } else {
+            &self.write_commands
+        };
+        commands
             .send(DriverCommand::Request(Command {
                 request,
                 reply,
@@ -160,7 +166,7 @@ impl Owner {
         }
         let _wake = WakeOnDrop(&self.wake);
         let (reply, answer) = oneshot::channel();
-        self.commands
+        self.read_commands
             .send(DriverCommand::SubscribeTrack { track, kind, reply })
             .await
             .map_err(|_| Error::Unsent)?;
@@ -400,7 +406,8 @@ struct Driver {
     ready: Option<oneshot::Sender<Result<(), Error>>>,
     start: Instant,
     pending: HashMap<String, Pending>,
-    backlog: VecDeque<Command>,
+    read_backlog: VecDeque<Command>,
+    write_backlog: VecDeque<Command>,
     streams: HashMap<String, Stream>,
     tracks: HashMap<u64, TrackEntry>,
     next_track: u64,
@@ -413,12 +420,14 @@ struct Driver {
 pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Owner, Error> {
     let tracks = carrier.mapping() == Mapping::Tracks;
     let (ready, established) = oneshot::channel();
-    let (commands, receive) = async_channel::bounded(limits::PENDING_REQUESTS as usize);
+    let (read_commands, read_receive) = async_channel::bounded(limits::PENDING_REQUESTS as usize);
+    let (write_commands, write_receive) = async_channel::bounded(limits::PENDING_REQUESTS as usize);
     let wake = Arc::new(WaitQueue::new());
     let stop = Arc::new(Stop::default());
     let (retire, retired) = watch::channel(false);
     let owner = Owner {
-        commands,
+        read_commands,
+        write_commands,
         wake: wake.clone(),
         stop: stop.clone(),
         retired,
@@ -429,7 +438,16 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
         return Err(Error::Transport("no compio runtime"));
     }
     compio::runtime::spawn(async move {
-        run(carrier, source_epoch, receive, wake, ready, stop).await;
+        run(
+            carrier,
+            source_epoch,
+            read_receive,
+            write_receive,
+            wake,
+            ready,
+            stop,
+        )
+        .await;
         let _ = retire.send_replace(true);
     })
     .detach();
@@ -442,7 +460,8 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
 async fn run(
     mut carrier: Carrier,
     source_epoch: Arc<str>,
-    commands: async_channel::Receiver<DriverCommand>,
+    read_commands: async_channel::Receiver<DriverCommand>,
+    write_commands: async_channel::Receiver<DriverCommand>,
     wake: Arc<WaitQueue>,
     ready: oneshot::Sender<Result<(), Error>>,
     stop: Arc<Stop>,
@@ -485,7 +504,8 @@ async fn run(
         ready: Some(ready),
         start: Instant::now(),
         pending: HashMap::new(),
-        backlog: VecDeque::new(),
+        read_backlog: VecDeque::new(),
+        write_backlog: VecDeque::new(),
         streams: HashMap::new(),
         tracks: HashMap::new(),
         next_track: 0,
@@ -496,14 +516,17 @@ async fn run(
     };
     let result = {
         let stop_wait = stop.wait().fuse();
-        let drive = driver.drive(&mut carrier, &commands, &wake, &stop).fuse();
+        let drive = driver
+            .drive(&mut carrier, &read_commands, &write_commands, &wake, &stop)
+            .fuse();
         pin_mut!(stop_wait, drive);
         select_biased! {
             _ = stop_wait => Ok(()),
             result = drive => result,
         }
     };
-    commands.close();
+    read_commands.close();
+    write_commands.close();
     let failed = result.is_err();
     let close = driver.finish(result.err());
     let (code, reason) = match close {
@@ -525,13 +548,22 @@ impl Driver {
     async fn drive(
         &mut self,
         carrier: &mut Carrier,
-        commands: &async_channel::Receiver<DriverCommand>,
+        read_commands: &async_channel::Receiver<DriverCommand>,
+        write_commands: &async_channel::Receiver<DriverCommand>,
         wake: &WaitQueue,
         stop: &Stop,
     ) -> Result<(), Error> {
         self.connection.start(0).map_err(Error::Protocol)?;
         loop {
             loop {
+                while let Ok(command) = read_commands.try_recv() {
+                    match command {
+                        DriverCommand::Request(command) => self.admit(command),
+                        DriverCommand::SubscribeTrack { track, kind, reply } => {
+                            self.subscribe_track(carrier, track, kind, reply);
+                        }
+                    }
+                }
                 self.cancel_abandoned()?;
                 let _ = self.drain_backlog();
                 self.flush(carrier, stop)?;
@@ -565,7 +597,8 @@ impl Driver {
                 Timer,
             }
             let event = {
-                let command = commands.recv().fuse();
+                let read_command = read_commands.recv().fuse();
+                let write_command = write_commands.recv().fuse();
                 let incoming = carrier.recv().fuse();
                 let woken = wake.wait().fuse();
                 let deadline = async {
@@ -576,10 +609,11 @@ impl Driver {
                     }
                 }
                 .fuse();
-                pin_mut!(command, incoming, woken, deadline);
-                select! {
-                    command = command => Event::Command(command),
+                pin_mut!(read_command, write_command, incoming, woken, deadline);
+                select_biased! {
+                    command = read_command => Event::Command(command),
                     incoming = incoming => Event::Incoming(incoming),
+                    command = write_command => Event::Command(command),
                     _ = woken => Event::Wake,
                     _ = deadline => Event::Timer,
                 }
@@ -590,16 +624,28 @@ impl Driver {
                     self.subscribe_track(carrier, track, kind, reply);
                 }
                 Event::Command(Err(_)) => return Ok(()),
-                Event::Incoming(Incoming::Frame(bytes)) => self.receive(&bytes)?,
-                Event::Incoming(Incoming::Oversized(length)) => {
-                    let _ = self.connection.admit_incoming(length);
-                    return Err(Error::Protocol(ProtocolError::Limit));
-                }
-                Event::Incoming(Incoming::Failed) => {
-                    return Err(Error::Protocol(ProtocolError::Malformed));
-                }
-                Event::Incoming(Incoming::Closed { code, reason }) => {
-                    return Err(Error::Transport(closed_reason(code, &reason)));
+                Event::Incoming(incoming) => {
+                    let mut next = Some(incoming);
+                    let mut processed = 0usize;
+                    while let Some(incoming) = next {
+                        match incoming {
+                            Incoming::Frame(bytes) => {
+                                self.receive(&bytes)?;
+                                processed += 1;
+                                next = (processed < 16).then(|| carrier.try_recv()).flatten();
+                            }
+                            Incoming::Oversized(length) => {
+                                let _ = self.connection.admit_incoming(length);
+                                return Err(Error::Protocol(ProtocolError::Limit));
+                            }
+                            Incoming::Failed => {
+                                return Err(Error::Protocol(ProtocolError::Malformed));
+                            }
+                            Incoming::Closed { code, reason } => {
+                                return Err(Error::Transport(closed_reason(code, &reason)));
+                            }
+                        }
+                    }
                 }
                 Event::Wake | Event::Timer => {}
             }
@@ -630,13 +676,30 @@ impl Driver {
         if command.reply.abandoned(&command.sent) {
             return;
         }
-        self.backlog.push_back(command);
-        let _ = self.drain_backlog();
+        if command.request.operation.mutation == v5::MutationClass::Read as i32 {
+            self.read_backlog.push_back(command);
+        } else {
+            self.write_backlog.push_back(command);
+        }
     }
 
     fn drain_backlog(&mut self) -> bool {
         let mut admitted = false;
-        while let Some(mut command) = self.backlog.pop_front() {
+        let max = limits::PENDING_REQUESTS as usize;
+        let reserve = if max >= 4 { (max / 4).clamp(1, 8) } else { 0 };
+        loop {
+            let read = !self.read_backlog.is_empty();
+            if !read && self.pending.len() >= max - reserve {
+                break;
+            }
+            let backlog = if read {
+                &mut self.read_backlog
+            } else {
+                &mut self.write_backlog
+            };
+            let Some(mut command) = backlog.pop_front() else {
+                break;
+            };
             if command.reply.abandoned(&command.sent) {
                 continue;
             }
@@ -653,8 +716,13 @@ impl Driver {
                     admitted = true;
                 }
                 Err(ProtocolError::Limit) if !self.pending.is_empty() => {
-                    self.backlog.push_front(command);
-                    return admitted;
+                    if read {
+                        &mut self.read_backlog
+                    } else {
+                        &mut self.write_backlog
+                    }
+                    .push_front(command);
+                    break;
                 }
                 Err(error) => command.reply.reject(Error::RequestRejected(error)),
             }
@@ -754,7 +822,9 @@ impl Driver {
 
     fn cancel_abandoned(&mut self) -> Result<(), Error> {
         self.tracks.retain(|_, entry| !entry.cancel.is_canceled());
-        self.backlog
+        self.read_backlog
+            .retain(|command| !command.reply.abandoned(&command.sent));
+        self.write_backlog
             .retain(|command| !command.reply.abandoned(&command.sent));
         let abandoned = self
             .pending
@@ -1271,7 +1341,11 @@ impl Driver {
             };
             let _ = ready.send(Err(error.unwrap_or(fallback)));
         }
-        for command in self.backlog.drain(..) {
+        for command in self
+            .read_backlog
+            .drain(..)
+            .chain(self.write_backlog.drain(..))
+        {
             command.reply.reject(send_disposition(&command.sent));
         }
         for (_, work) in self.pending.drain() {
@@ -1685,8 +1759,7 @@ fn send_disposition(sent: &AtomicBool) -> Error {
 mod budget_tests {
     use super::*;
 
-    #[test]
-    fn cancellation_waits_for_tiny_capacity_without_retiring_driver() {
+    fn test_driver() -> Driver {
         fn config(role: v5::PeerRole, peer: v5::PeerRole) -> Config {
             Config {
                 local_role: role,
@@ -1727,7 +1800,7 @@ mod budget_tests {
             transfer(&mut client, &mut server);
             transfer(&mut server, &mut client);
         }
-        let mut driver = Driver {
+        Driver {
             connection: client,
             tracks_enabled: false,
             source_epoch: Arc::from("source"),
@@ -1735,7 +1808,8 @@ mod budget_tests {
             ready: None,
             start: Instant::now(),
             pending: HashMap::new(),
-            backlog: VecDeque::new(),
+            read_backlog: VecDeque::new(),
+            write_backlog: VecDeque::new(),
             streams: HashMap::new(),
             tracks: HashMap::new(),
             next_track: 0,
@@ -1743,7 +1817,83 @@ mod budget_tests {
             fragment_budget: Arc::new(Semaphore::new(limits::BULK_MESSAGE_BYTES as usize)),
             close: None,
             stop: Arc::new(Stop::default()),
+        }
+    }
+
+    fn test_command(operation: &str) -> (Command, oneshot::Receiver<Result<Domain, Error>>) {
+        let request = if operation == "server.get" {
+            Request::new(operation, Scope::Machine, wire::object([]), false).unwrap()
+        } else {
+            Request::new(
+                operation,
+                Scope::Machine,
+                wire::object([("subscription_id", wire::text("sub"))]),
+                false,
+            )
+            .unwrap()
         };
+        let (reply, answer) = oneshot::channel();
+        (
+            Command {
+                request,
+                reply: Reply::Call(reply),
+                sent: Arc::new(AtomicBool::new(false)),
+            },
+            answer,
+        )
+    }
+
+    #[test]
+    fn write_saturation_leaves_read_headroom() {
+        let mut driver = test_driver();
+        let max = limits::PENDING_REQUESTS as usize;
+        let reserve = (max / 4).clamp(1, 8);
+        let mut answers = Vec::new();
+        for _ in 0..max {
+            let (command, answer) = test_command("index.unsubscribe");
+            assert_ne!(
+                command.request.operation.mutation,
+                v5::MutationClass::Read as i32
+            );
+            answers.push(answer);
+            driver.admit(command);
+        }
+        driver.drain_backlog();
+        assert_eq!(driver.pending.len(), max - reserve);
+        let (command, mut answer) = test_command("server.get");
+        driver.admit(command);
+        driver.drain_backlog();
+        assert_eq!(driver.pending.len(), max - reserve + 1);
+        let id = driver
+            .pending
+            .keys()
+            .max_by_key(|id| id.parse::<u64>().unwrap())
+            .unwrap()
+            .clone();
+        driver.settle(&id, Outcome::Unsent).unwrap();
+        assert!(matches!(answer.try_recv(), Ok(Some(Err(Error::Unsent)))));
+        assert!(!driver.write_backlog.is_empty());
+        drop(answers);
+    }
+
+    #[test]
+    fn read_backlog_precedes_write_backlog() {
+        let mut driver = test_driver();
+        let (read, _read_answer) = test_command("server.get");
+        let (write, _write_answer) = test_command("index.unsubscribe");
+        let read_operation = read.request.operation.operation_id;
+        driver.write_backlog.push_back(write);
+        driver.read_backlog.push_back(read);
+        assert!(driver.drain_backlog());
+        let first = driver.connection.prepare_handoff(driver.now()).unwrap();
+        assert!(
+            matches!(first.frame().body.as_ref(), Some(v5::frame::Body::Request(request)) if request.operation_id == read_operation)
+        );
+    }
+
+    #[test]
+    fn cancellation_waits_for_tiny_capacity_without_retiring_driver() {
+        let mut driver = test_driver();
         let request = Request::new("server.get", Scope::Machine, wire::object([]), false).unwrap();
         let mut ids = Vec::new();
         for _ in 0..limits::PENDING_REQUESTS {

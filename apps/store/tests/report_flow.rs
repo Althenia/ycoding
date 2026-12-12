@@ -101,6 +101,7 @@ fn request(id: &str, session: &str, order: i64, input: f64, cost: f64) -> resour
         attempts: 1,
         invalidation: "none".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         timing: None,
         cost: Some(cost),
@@ -740,4 +741,301 @@ fn advance_generation(path: &Path, generation: u64) {
             .unwrap();
     }
     transaction.commit().unwrap();
+}
+
+#[test]
+fn task_states_use_one_retained_durable_row_across_updates_deletion_and_restart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.init();
+    seed(&store, &mut Model::default());
+    let engine = root.engine(&store);
+    let count = |analytics: &analytics::Handle| reports::task_states(analytics, 10, 20).unwrap();
+    assert_eq!(count(&engine).samples, 0);
+    store
+        .submit(|tx| {
+            for (id, state, created) in [
+                ("s1", "running", 10),
+                ("s2", "unrecognized", 20),
+                ("s3", "completed", 9),
+                ("s4", "failed", 21),
+                ("s5", "lost", 15),
+            ] {
+                if tx.get::<session::SessionTable>(&key(id))?.is_none() {
+                    session::SessionTable::insert(tx, &session_row(id))?;
+                }
+                session::TaskTable::insert(
+                    tx,
+                    &session::Task {
+                        session_id: id.into(),
+                        parent_id: "s0".into(),
+                        parent_assistant_message_id: Some("msg_source".into()),
+                        tool_call_id: Some(id.into()),
+                        source: Some(session::Document::new(
+                            parse_json(&format!(
+                                r#"{{"type":"tool","messageID":"msg_source","callID":"{id}"}}"#
+                            ))
+                            .unwrap(),
+                        )?),
+                        invocation_id: Some(id.into()),
+                        input_id: id.into(),
+                        description: "synthetic description".into(),
+                        agent: "build".into(),
+                        model: request("unused", id, 1, 1.0, 1.0).model,
+                        prompt_digest: "synthetic-digest".into(),
+                        background: 1,
+                        delivery: "steer".into(),
+                        state: state.into(),
+                        progress: None,
+                        progress_time: None,
+                        question_id: None,
+                        question: None,
+                        question_data: None,
+                        question_time: None,
+                        attempt_started: 0,
+                        owner_pid: None,
+                        owner_started: None,
+                        revision: 0,
+                        time_created: created,
+                        time_updated: 21,
+                        usage_anchor: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        count(&engine),
+        reports::TaskReport {
+            generated_at_ms: 20,
+            window_start_ms: 10,
+            samples: 3,
+            nonterminal: 1,
+            completed: 0,
+            failed: 0,
+            cancelled: 0,
+            lost: 1,
+            unknown: 1,
+        }
+    );
+    store
+        .submit(|tx| {
+            let mut task = tx.get::<session::TaskTable>(&key("s1"))?.unwrap();
+            task.state = "failed".into();
+            session::TaskTable::put(tx, &task)?;
+            task.state = "completed".into();
+            session::TaskTable::put(tx, &task)?;
+            session::TaskTable::put(tx, &task)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let updated = count(&engine);
+    assert_eq!(
+        (
+            updated.samples,
+            updated.nonterminal,
+            updated.completed,
+            updated.failed
+        ),
+        (3, 0, 1, 0)
+    );
+    let snapshot = store.snapshot().unwrap();
+    let fence = snapshot.analytics_privacy_fence().unwrap();
+    drop(snapshot);
+    assert!(store.client().analytics_privacy_current(&fence));
+    store
+        .submit(|tx| session::delete_task(tx, &"s2".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!store.client().analytics_privacy_current(&fence));
+    let deleted = count(&engine);
+    assert_eq!(
+        (
+            deleted.samples,
+            deleted.completed,
+            deleted.lost,
+            deleted.unknown
+        ),
+        (2, 1, 1, 0)
+    );
+    engine.shutdown().unwrap();
+    store
+        .submit(|tx| {
+            let mut task = tx.get::<session::TaskTable>(&key("s1"))?.unwrap();
+            task.state = "lost".into();
+            session::TaskTable::put(tx, &task)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+
+    let store = root.open();
+    let engine = root.engine(&store);
+    let replayed = reports::TaskReport {
+        completed: 0,
+        lost: 2,
+        ..deleted
+    };
+    assert_eq!(count(&engine), replayed);
+    engine.rebuild().unwrap();
+    assert_eq!(count(&engine), replayed);
+    store
+        .submit(|tx| session::delete(tx, &"s0".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    engine.purge().unwrap();
+    assert_eq!(count(&engine).samples, 0);
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn provider_summary_separates_outcome_and_timing_evidence_under_consent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.init();
+    seed(&store, &mut Model::default());
+    let engine = root.engine(&store);
+    store
+        .submit(|tx| {
+            for (id, outcome, timing) in [
+                ("r1", "completed", r#"{"firstOutputMs":0,"totalMs":2000,"generatedTokens":20,"generationDurationNs":2000000000}"#),
+                ("r2", "failed", r#"{"totalMs":1000,"generatedTokens":5,"observedGenerationDurationNs":1000000000}"#),
+                ("r3", "cancelled", "{}"),
+            ] {
+                let mut row = tx.get::<resources::RequestTable>(&key(id))?.unwrap();
+                row.outcome = Some(outcome.into());
+                row.timing = Some(session::Document::new(parse_json(timing).unwrap())?);
+                resources::RequestTable::put(tx, &row)?;
+            }
+            for (id, outside_window) in [("r4", 0), ("r5", 5)] {
+                let mut row = tx.get::<resources::RequestTable>(&key(id))?.unwrap();
+                row.time_created = outside_window;
+                row.outcome = Some("completed".into());
+                resources::RequestTable::put(tx, &row)?;
+            }
+            let render = session::Document::new(parse_json(
+                r#"{"kind":"client","at":"2026-12-11T12:00:00.000Z","surface":"tui","metric":"terminal.render","durationMs":24}"#
+            ).unwrap())?;
+            resources::append_latency(tx, 3, &render).map(drop)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    engine.purge().unwrap();
+    let report = reports::provider_summary(&engine, 1, 4).unwrap();
+    assert_eq!(
+        (
+            report.samples,
+            report.completed,
+            report.failed,
+            report.cancelled
+        ),
+        (4, 1, 1, 1)
+    );
+    assert_eq!(
+        (report.first_token_samples, report.first_token_p95_ms),
+        (1, Some(0.0))
+    );
+    assert_eq!(
+        (report.total_samples, report.total_p95_ms),
+        (2, Some(1950.0))
+    );
+    assert_eq!(
+        (
+            report.generation_samples,
+            report.generation_tokens_per_second
+        ),
+        (1, Some(10.0))
+    );
+
+    let terminal = reports::terminal_render(&engine, 1, 4).unwrap().unwrap();
+    assert_eq!((terminal.samples, terminal.p95_ms), (1, 24.0));
+    store
+        .submit(|tx| {
+            resources::ConsentTable::put(
+                tx,
+                &resources::Consent {
+                    decided_at: 2,
+                    ..consent(true)
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let cutoff = reports::provider_summary(&engine, 1, 4).unwrap();
+    assert_eq!(cutoff.samples, 4);
+    assert_eq!(cutoff.first_token_p95_ms, None);
+    assert_eq!(cutoff.total_p95_ms, None);
+    assert_eq!(cutoff.generation_tokens_per_second, None);
+    assert!(reports::terminal_render(&engine, 1, 4).unwrap().is_some());
+
+    store
+        .submit(|tx| {
+            resources::ConsentTable::put(
+                tx,
+                &resources::Consent {
+                    notice_version: 0,
+                    ..consent(true)
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let unconsented = reports::provider_summary(&engine, 1, 4).unwrap();
+    assert!(reports::terminal_render(&engine, 1, 4).unwrap().is_none());
+    assert_eq!(unconsented.samples, 4);
+    assert_eq!(unconsented.completed, 1);
+    assert_eq!(
+        (
+            unconsented.first_token_samples,
+            unconsented.first_token_p95_ms
+        ),
+        (0, None)
+    );
+    assert_eq!(
+        (unconsented.total_samples, unconsented.total_p95_ms),
+        (0, None)
+    );
+    assert_eq!(
+        (
+            unconsented.generation_samples,
+            unconsented.generation_tokens_per_second
+        ),
+        (0, None)
+    );
+
+    store
+        .submit(|tx| {
+            resources::ConsentTable::put(tx, &consent(false))?;
+            resources::purge_telemetry(tx)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        reports::provider_summary(&engine, 1, 4),
+        Err(analytics::Error::Privacy)
+    ));
+    engine.purge().unwrap();
+    store
+        .submit(|tx| resources::ConsentTable::put(tx, &consent(true)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        reports::provider_summary(&engine, 1, 4).unwrap(),
+        unconsented
+    );
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
 }

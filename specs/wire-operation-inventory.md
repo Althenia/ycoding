@@ -110,6 +110,10 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 
 `session.log.read` (ID 4126) reads selected durable log views of one Session through cursor paging. The Session operation range is 4000–4126; IDs 4116–4125 belong to the native MCP and index groups.
 
+`session.file.read` resolves the Session on the selected runtime and returns at most 4 MiB of file bytes. It accepts paths only inside that Session's directory, rejects symlink components and non-regular files, and does not accept a caller-selected Location. The read is unavailable on non-Unix hosts.
+
+`session.file.open` resolves the Session on the selected runtime and starts its platform file opener for a regular HTML file, including files outside the Session directory. The caller explicitly selects the path; the request cannot select a Location and the result confirms only that the opener started, not that a viewer appeared. macOS and Linux are supported. HTML runs with the selected application's normal authority and companion files remain on the Session machine.
+
 ## Complete Remote Operation Inventory
 
 | Complete source group            | Count | Proposed disposition                                  |
@@ -230,13 +234,11 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | `index.subscribe` | 1 | RPC: canonical `index.subscribe`. |
 | `index.unsubscribe` | 1 | RPC: canonical `index.unsubscribe`. |
 
+| `monitoring.get` | 1 | RPC: [prepared machine monitoring](./operational-monitoring.md). |
+
 ### Relay-owned notice operations
 
 `notice.{subscribe,list,read,readAll}`
-
-`session.file.read` resolves the Session on the selected runtime and returns at most 4 MiB of file bytes. It accepts paths only inside that Session's directory, rejects symlink components and non-regular files, and does not accept a caller-selected Location. The read is unavailable on non-Unix hosts.
-
-`session.file.open` resolves the Session on the selected runtime and starts its platform file opener for a regular HTML file, including files outside the Session directory. The caller explicitly selects the path; the request cannot select a Location and the result confirms only that the opener started, not that a viewer appeared. macOS and Linux are supported. HTML runs with the selected application's normal authority and companion files remain on the Session machine.
 
 ## Canonical connector allocations
 
@@ -352,6 +354,7 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | machine.keepAwake.set          | keepAwake.set                   | 3026 | A          | S     | MUTATION |
 | machine.autonomyDefaults.get   | autonomyDefaults.get            | 3056 | A          | S     | READ     |
 | machine.autonomyDefaults.set   | autonomyDefaults.set            | 3057 | A          | S     | MUTATION |
+| monitoring.get                 | monitoring.get                  | 3058 | A          | S     | READ     |
 | machine.telemetry.consent.get  | telemetry.consent.get           | 3047 | A          | S     | READ     |
 | machine.telemetry.consent.set  | telemetry.consent.set           | 3048 | A          | S     | MUTATION |
 | machine.latency.append         | telemetry.append                | 3046 | B-reuse    | S     | MUTATION |

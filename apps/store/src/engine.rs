@@ -1,3 +1,4 @@
+use crate::analytics::operations::{self, Metric, Outcome};
 use crate::budget::{Backend, Budget};
 use crate::catalog::{definition, index_definition};
 use crate::metadata::{bootstrap, commit_error};
@@ -7,7 +8,7 @@ use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     WriteTransaction,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
@@ -16,7 +17,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -57,7 +58,106 @@ impl Options {
     }
 }
 
-type Request = Box<dyn FnOnce(&Arc<Database>, &AtomicBool, &Metadata) + Send>;
+const GROUP_COMMIT_MAX: usize = 16;
+const HIGH_BURST: usize = 8;
+
+type Request = Box<dyn FnOnce(&mut WriteBatch<'_>, Durability) + Send>;
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Interactive,
+    Background,
+}
+
+struct QueuedRequest {
+    run: Request,
+    snapshot: bool,
+}
+
+#[derive(Default)]
+struct WriteQueues {
+    high: VecDeque<QueuedRequest>,
+    low: VecDeque<QueuedRequest>,
+    consecutive_high: usize,
+    closed: bool,
+}
+
+impl WriteQueues {
+    fn pop(&mut self) -> Option<QueuedRequest> {
+        if self.low.is_empty() {
+            self.consecutive_high = 0;
+            return self.high.pop_front();
+        }
+        if self.consecutive_high < HIGH_BURST
+            && let Some(request) = self.high.pop_front()
+        {
+            self.consecutive_high += 1;
+            return Some(request);
+        }
+        self.consecutive_high = 0;
+        self.low.pop_front()
+    }
+}
+
+#[derive(Default)]
+struct WriteQueue {
+    queues: Mutex<WriteQueues>,
+    ready: Condvar,
+}
+
+impl WriteQueue {
+    fn push(&self, lane: Lane, capacity: usize, request: QueuedRequest) -> Result<(), Error> {
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if queues.closed {
+            return Err(Error::Closed);
+        }
+        let lane = match lane {
+            Lane::Interactive => &mut queues.high,
+            Lane::Background => &mut queues.low,
+        };
+        if lane.len() >= capacity {
+            return Err(Error::QueueFull);
+        }
+        lane.push_back(request);
+        drop(queues);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn take_batch(&self, batch: &mut Vec<QueuedRequest>) -> bool {
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while queues.high.is_empty() && queues.low.is_empty() && !queues.closed {
+            queues = self
+                .ready
+                .wait(queues)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        while batch.len() < GROUP_COMMIT_MAX
+            && let Some(request) = queues.pop()
+        {
+            let snapshot = request.snapshot;
+            batch.push(request);
+            if snapshot {
+                break;
+            }
+        }
+        !batch.is_empty()
+    }
+
+    fn close(&self) {
+        self.queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closed = true;
+        self.ready.notify_all();
+    }
+}
 
 struct WriterActivity {
     epoch: Instant,
@@ -94,12 +194,13 @@ impl WriterActivity {
     }
 }
 
-struct WriterExit(Arc<WriterActivity>);
+struct WriterExit(Arc<WriterActivity>, Arc<WriteState>);
 
 impl Drop for WriterExit {
     fn drop(&mut self) {
         self.0.end();
         self.0.exited.store(true, Ordering::Release);
+        self.1.shutdown.fire();
     }
 }
 const TRANSACTION_WORK: usize = 65_536;
@@ -109,7 +210,15 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::TaskTable::NAME,
     crate::session::NotificationTable::NAME,
     crate::session::PendingTable::NAME,
+    crate::session::TodoTable::NAME,
+    crate::session::MessageTable::NAME,
+    crate::session::ContextStateTable::NAME,
+    crate::session::InstructionStateTable::NAME,
+    crate::session::SequenceTable::NAME,
+    crate::session::EventTable::NAME,
+    crate::session::JobTable::NAME,
     crate::resources::ShellTable::NAME,
+    crate::resources::RequestTable::NAME,
 ];
 
 pub struct Store {
@@ -223,92 +332,99 @@ impl WeakClient {
     }
 }
 
-type EventObserver = Box<dyn Fn(&[Event]) -> bool + Send + Sync>;
-type CommitObserver = Box<dyn Fn(&[&'static str]) -> bool + Send + Sync>;
+type EventObserver = Arc<dyn Fn(&[Event]) -> bool + Send + Sync>;
+type CommitObserver = Arc<dyn Fn(&[&'static str]) -> bool + Send + Sync>;
 type ProjectionObserver =
-    Box<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event]) -> bool + Send + Sync>;
+    Arc<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event], u64) -> bool + Send + Sync>;
+
+struct ObserverList<O>(RwLock<Arc<Vec<O>>>);
+
+impl<O> Default for ObserverList<O> {
+    fn default() -> Self {
+        Self(RwLock::default())
+    }
+}
+
+impl<O: Clone> ObserverList<O> {
+    fn register(&self, observer: O) {
+        let mut registered = self.0.write().unwrap_or_else(|error| error.into_inner());
+        Arc::make_mut(&mut registered).push(observer);
+    }
+
+    fn publish(&self, call: impl Fn(&O) -> bool) {
+        let registered = Arc::clone(&self.0.read().unwrap_or_else(|error| error.into_inner()));
+        let mut expired = Vec::new();
+        for (index, observer) in registered.iter().enumerate() {
+            if !catch_unwind(AssertUnwindSafe(|| call(observer))).unwrap_or(false) {
+                expired.push(index);
+            }
+        }
+        if !expired.is_empty() {
+            let mut current = self.0.write().unwrap_or_else(|error| error.into_inner());
+            let mut expired = expired.into_iter().peekable();
+            let mut position = 0;
+            Arc::make_mut(&mut current).retain(|_| {
+                let keep = expired.next_if_eq(&position).is_none();
+                position += 1;
+                keep
+            });
+        }
+    }
+}
 
 #[derive(Default)]
-struct Observers(
-    Mutex<Vec<EventObserver>>,
-    Mutex<Vec<CommitObserver>>,
-    Mutex<Vec<ProjectionObserver>>,
-);
+struct Observers {
+    events: ObserverList<EventObserver>,
+    commits: ObserverList<CommitObserver>,
+    projections: ObserverList<ProjectionObserver>,
+}
 
-impl Observers {
-    fn project(
-        &self,
-        changed: &[&'static str],
-        changed_keys: &[(&'static str, Vec<u8>)],
-        events: &[Event],
-    ) {
-        if changed.is_empty() && events.is_empty() {
-            return;
-        }
-        let mut observers = {
-            let mut registered = self.2.lock().unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut *registered)
-        };
-        observers.retain(|observer| {
-            catch_unwind(AssertUnwindSafe(|| observer(changed, changed_keys, events)))
-                .unwrap_or(false)
-        });
-        let mut registered = self.2.lock().unwrap_or_else(|error| error.into_inner());
-        observers.append(&mut registered);
-        *registered = observers;
-    }
+type ShutdownObserver = Box<dyn FnOnce() + Send>;
 
-    fn committed(&self, changed: &[&'static str]) {
-        if changed.is_empty() {
-            return;
-        }
-        let mut observers = {
-            let mut registered = self.1.lock().unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut *registered)
-        };
-        observers.retain(|observer| {
-            catch_unwind(AssertUnwindSafe(|| observer(changed))).unwrap_or(false)
-        });
-        let mut registered = self.1.lock().unwrap_or_else(|error| error.into_inner());
-        observers.append(&mut registered);
-        *registered = observers;
-    }
+struct ShutdownObservers(Mutex<Option<Vec<ShutdownObserver>>>);
 
-    fn notify(&self, events: &[Event]) {
-        if events.is_empty() {
-            return;
-        }
-        let mut observers = {
-            let mut registered = self.0.lock().unwrap_or_else(|error| error.into_inner());
-            std::mem::take(&mut *registered)
-        };
-        observers.retain(|observer| {
-            catch_unwind(AssertUnwindSafe(|| observer(events))).unwrap_or(false)
-        });
-        let mut registered = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        observers.append(&mut registered);
-        *registered = observers;
+impl Default for ShutdownObservers {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
     }
+}
+
+impl ShutdownObservers {
+    fn fire(&self) {
+        let registered = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        for observer in registered.into_iter().flatten() {
+            let _ = catch_unwind(AssertUnwindSafe(observer));
+        }
+    }
+}
+
+struct WriteState {
+    storage_budget: Option<Budget>,
+    observers: Observers,
+    shutdown: ShutdownObservers,
+    fenced: AtomicBool,
+    stamp: Arc<Stamp>,
+    committed_writes: AtomicU64,
+    catalog: Catalog,
 }
 
 struct Shared {
     usage_validation: Arc<crate::usage_cells::Validation>,
-    storage_budget: Option<Budget>,
     path: Option<std::path::PathBuf>,
     backup: Mutex<crate::backup::State>,
     analytics: Mutex<crate::analytics::Link>,
-    observers: Arc<Observers>,
-    database: Mutex<Option<Arc<Database>>>,
-    sender: Mutex<Option<mpsc::SyncSender<Request>>>,
+    database: RwLock<Option<Arc<Database>>>,
+    queue: Arc<WriteQueue>,
     writer: ThreadId,
     activity: Arc<WriterActivity>,
     closed: AtomicBool,
-    fenced: Arc<AtomicBool>,
-    stamp: Arc<Stamp>,
+    write: Arc<WriteState>,
     snapshots: Arc<AtomicUsize>,
-    committed_writes: Arc<AtomicU64>,
     options: Options,
-    catalog: Catalog,
     metadata: Metadata,
 }
 
@@ -317,7 +433,7 @@ impl Shared {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        if self.fenced.load(Ordering::Acquire) {
+        if self.write.fenced.load(Ordering::Acquire) {
             return Err(Error::WriterFenced);
         }
         Ok(())
@@ -406,8 +522,21 @@ impl Store {
     ) -> Result<Self, Error> {
         let storage_budget = path.as_deref().map(Budget::for_store).transpose()?;
         let database = Arc::new(database);
-        let fenced = Arc::new(AtomicBool::new(false));
-        let (sender, receiver) = mpsc::sync_channel::<Request>(options.queue_capacity);
+        let write = Arc::new(WriteState {
+            storage_budget,
+            observers: Observers::default(),
+            shutdown: ShutdownObservers::default(),
+            fenced: AtomicBool::new(false),
+            stamp: Arc::new(Stamp {
+                epoch: AtomicU64::new(0),
+                projection_position: AtomicU64::new(0),
+                analytics_privacy: AtomicU64::new(0),
+                tables: TableVersions::new(catalog),
+            }),
+            committed_writes: AtomicU64::new(0),
+            catalog,
+        });
+        let queue = Arc::new(WriteQueue::default());
         let (ready, startup) = mpsc::sync_channel(1);
         let usage_validation = Arc::new(crate::usage_cells::Validation::new(
             initial.is_some()
@@ -415,13 +544,14 @@ impl Store {
                     != crate::native::catalog(crate::native::DatabaseKind::Core).version,
         ));
         let owned_database = Arc::clone(&database);
-        let owned_fence = Arc::clone(&fenced);
+        let owned_write = Arc::clone(&write);
+        let owned_queue = Arc::clone(&queue);
         let activity = Arc::new(WriterActivity::new());
         let owned_activity = Arc::clone(&activity);
         let writer = thread::Builder::new()
             .name("ycoding-store-writer".to_owned())
             .spawn(move || {
-                let _exit = WriterExit(Arc::clone(&owned_activity));
+                let _exit = WriterExit(Arc::clone(&owned_activity), Arc::clone(&owned_write));
                 let metadata = match bootstrap(&owned_database, catalog, initial) {
                     Ok(metadata) => {
                         if ready.send(Ok(metadata.clone())).is_err() {
@@ -434,22 +564,38 @@ impl Store {
                         return;
                     }
                 };
-                while let Ok(request) = receiver.recv() {
-                    owned_activity.begin();
-                    if catch_unwind(AssertUnwindSafe(|| {
-                        request(&owned_database, &owned_fence, &metadata)
-                    }))
-                    .is_err()
-                    {
-                        owned_fence.store(true, Ordering::Release);
+                let mut requests = Vec::with_capacity(GROUP_COMMIT_MAX);
+                let mut batch = WriteBatch {
+                    database: &owned_database,
+                    state: &owned_write,
+                    metadata: &metadata,
+                    pending: Vec::with_capacity(GROUP_COMMIT_MAX),
+                    needs_flush: false,
+                };
+                while owned_queue.take_batch(&mut requests) {
+                    let last = requests.len() - 1;
+                    for (index, request) in requests.drain(..).enumerate() {
+                        owned_activity.begin();
+                        let durability = if index == last {
+                            Durability::Immediate
+                        } else {
+                            Durability::None
+                        };
+                        if catch_unwind(AssertUnwindSafe(|| (request.run)(&mut batch, durability)))
+                            .is_err()
+                        {
+                            owned_write.fence();
+                        }
                     }
+                    owned_activity.begin();
+                    batch.finish();
                     owned_activity.end();
                 }
             })?;
         let metadata = match startup.recv() {
             Ok(Ok(metadata)) => metadata,
             result => {
-                drop(sender);
+                queue.close();
                 let joined = writer.join();
                 if joined.is_err() {
                     return Err(Error::WriterPanicked);
@@ -464,25 +610,17 @@ impl Store {
             client: Client(
                 Arc::new(Shared {
                     usage_validation,
-                    storage_budget,
                     path: path.clone(),
                     backup: Mutex::new(crate::backup::State::new(path)),
                     analytics: Mutex::default(),
-                    observers: Arc::default(),
-                    database: Mutex::new(Some(database)),
-                    sender: Mutex::new(Some(sender)),
+                    database: RwLock::new(Some(database)),
+                    queue,
                     writer: writer.thread().id(),
                     activity,
                     closed: AtomicBool::new(false),
-                    fenced,
-                    stamp: Arc::new(Stamp {
-                        epoch: AtomicU64::new(0),
-                        tables: TableVersions::new(catalog),
-                    }),
+                    write,
                     snapshots: Arc::new(AtomicUsize::new(0)),
-                    committed_writes: Arc::new(AtomicU64::new(0)),
                     options,
-                    catalog,
                     metadata,
                 }),
                 None,
@@ -505,12 +643,8 @@ impl Store {
         operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
     ) -> Result<(Database, R), Error> {
         self.client.0.closed.store(true, Ordering::Release);
-        self.client
-            .0
-            .sender
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        self.client.0.queue.close();
+        self.client.0.write.shutdown.fire();
         if let Some(writer) = self.writer.take() {
             writer.join().map_err(|_| Error::WriterPanicked)?;
         }
@@ -518,7 +652,7 @@ impl Store {
             .client
             .0
             .database
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner())
             .take()
             .ok_or(Error::Closed)?;
@@ -526,33 +660,31 @@ impl Store {
             kind: "database_busy",
             message: "exclusive database operation requires released snapshots",
         })?;
-        if self.client.is_fenced() {
-            return Err(Error::WriterFenced);
-        }
-        if let Some(budget) = &self.client.0.storage_budget {
-            budget.admit()?;
-        }
-        let result = transact(
+        let state = &self.client.0.write;
+        state.admit()?;
+        let mut outcome = state.transact(
             &database,
-            self.client.0.catalog,
-            &self.client.0.fenced,
-            &self.client.0.stamp,
-            &self.client.0.committed_writes,
             &self.client.0.metadata,
-            &self.client.0.observers,
+            Durability::Immediate,
             operation,
-        )?;
+        );
+        if let Ok((_, Some(changes))) = &mut outcome
+            && !state.bump(changes)
+        {
+            outcome = Err(Error::WriterFenced);
+        }
+        state.stabilize();
+        let (result, changes) = outcome?;
+        if let Some(changes) = changes {
+            state.publish(&changes);
+        }
         Ok((database, result))
     }
 
     fn join(&mut self) -> Result<(), Error> {
         self.client.0.closed.store(true, Ordering::Release);
-        self.client
-            .0
-            .sender
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
+        self.client.0.queue.close();
+        self.client.0.write.shutdown.fire();
         let result = self.writer.take().map_or(Ok(()), |writer| {
             writer.join().map_err(|_| Error::WriterPanicked)
         });
@@ -560,7 +692,7 @@ impl Store {
             .client
             .0
             .database
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner())
             .take();
         if let Some(database) = database {
@@ -623,35 +755,50 @@ impl Client {
             .backup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        state.prepare(now, free_bytes, self.0.catalog, &self.0.metadata, || {
-            let snapshot = self.snapshot()?;
-            if !snapshot.usage_validated {
-                crate::upgrade::decimal::validate_current_decimal(&snapshot.read)?;
-            }
-            if self.0.catalog.version
-                == crate::native::catalog(crate::native::DatabaseKind::Core).version
-                && crate::usage_cells::recovering(&snapshot)?
-            {
-                return Err(Error::Rejected("prepared Usage rebuild is in progress"));
-            }
-            Ok(snapshot)
-        })
+        state.prepare(
+            now,
+            free_bytes,
+            self.0.write.catalog,
+            &self.0.metadata,
+            || {
+                let snapshot = self.snapshot()?;
+                if !snapshot.usage_validated {
+                    crate::upgrade::decimal::validate_current_decimal(&snapshot.read)?;
+                }
+                if self.0.write.catalog.version
+                    == crate::native::catalog(crate::native::DatabaseKind::Core).version
+                    && crate::usage_cells::recovering(&snapshot)?
+                {
+                    return Err(Error::Rejected("prepared Usage rebuild is in progress"));
+                }
+                Ok(snapshot)
+            },
+        )
     }
 
     pub fn active_snapshots(&self) -> usize {
         self.0.snapshots.load(Ordering::Acquire)
     }
 
+    pub fn physical_storage_bytes(&self) -> Option<u64> {
+        self.0
+            .path
+            .as_ref()?
+            .metadata()
+            .ok()
+            .map(|metadata| metadata.len())
+    }
+
     pub fn storage_metrics(&self) -> Result<StorageMetrics, Error> {
         self.0.ensure_open()?;
         let active_snapshots = self.active_snapshots();
         let max_snapshots = self.0.options.max_snapshots;
-        let committed_writes = self.0.committed_writes.load(Ordering::Relaxed);
+        let committed_writes = self.0.write.committed_writes.load(Ordering::Relaxed);
         let database = {
             let guard = self
                 .0
                 .database
-                .lock()
+                .read()
                 .unwrap_or_else(|error| error.into_inner());
             guard.as_ref().cloned().ok_or(Error::Closed)?
         };
@@ -661,7 +808,7 @@ impl Client {
         let mut total_live_and_meta = 0_u64;
         let mut fragmented_bytes = 0_u64;
         let mut table_bytes = BTreeMap::new();
-        for table in self.0.catalog.tables() {
+        for table in self.0.write.catalog.tables() {
             match read.open_table(definition(table.name)) {
                 Ok(opened) => {
                     let stats = opened.stats()?;
@@ -744,9 +891,7 @@ impl Client {
         R: Send + 'static,
         F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
     {
-        if self.0.closed.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
+        self.0.ensure_open()?;
         self.0
             .snapshots
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -754,49 +899,30 @@ impl Client {
             })
             .map_err(|_| Error::SnapshotLimit)?;
         let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
-        let database = self
-            .0
-            .database
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .cloned()
-            .ok_or(Error::Closed)?;
-        let catalog = self.0.catalog;
-        let observers = Arc::clone(&self.0.observers);
-        let stamp = Arc::clone(&self.0.stamp);
-        let committed_writes = Arc::clone(&self.0.committed_writes);
         let budget = self.1.clone();
-        let validation = self.0.usage_validation.clone();
+        let validation = Arc::clone(&self.0.usage_validation);
         self.submit_operation(
-            move |db, fenced, metadata| {
-                let value = transact(
-                    db,
-                    catalog,
-                    fenced,
-                    &stamp,
-                    &committed_writes,
-                    metadata,
-                    &observers,
-                    operation,
-                )?;
+            Lane::Interactive,
+            true,
+            true,
+            operation,
+            move |value, database, state| {
                 let usage_validated = validation.complete();
-                let (read, view) = stamped(&database, &stamp)?;
+                let (read, view) = stamped(database, &state.stamp)?;
                 Ok((
                     value,
                     Snapshot {
                         read,
                         usage_validated,
                         _permit: permit,
-                        _database: database,
-                        catalog,
+                        _database: Arc::clone(database),
+                        catalog: state.catalog,
                         view,
                         reads: Mutex::default(),
                         budget,
                     },
                 ))
             },
-            true,
             |_| {},
         )
     }
@@ -804,10 +930,10 @@ impl Client {
         &self.0.metadata
     }
     pub fn catalog(&self) -> Catalog {
-        self.0.catalog
+        self.0.write.catalog
     }
     pub fn is_fenced(&self) -> bool {
-        self.0.fenced.load(Ordering::Acquire)
+        self.0.write.fenced.load(Ordering::Acquire)
     }
 
     pub fn writer_stalled(&self, bound: Duration) -> bool {
@@ -822,14 +948,28 @@ impl Client {
                 .is_some_and(|running| running >= bound)
     }
 
-    pub fn versions_current(&self, versions: &Versions) -> bool {
+    pub fn analytics_privacy_current(&self, fence: &AnalyticsPrivacyFence) -> bool {
         if self.0.closed.load(Ordering::Acquire)
             || self.is_fenced()
-            || !Arc::ptr_eq(&self.0.stamp, &versions.view.stamp)
+            || !Arc::ptr_eq(&self.0.write.stamp, &fence.stamp)
         {
             return false;
         }
-        let stamp = &self.0.stamp;
+        let stamp = &self.0.write.stamp;
+        let before = stamp.epoch.load(Ordering::SeqCst);
+        before.is_multiple_of(2)
+            && stamp.analytics_privacy.load(Ordering::SeqCst) == fence.generation
+            && before == stamp.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn versions_current(&self, versions: &Versions) -> bool {
+        if self.0.closed.load(Ordering::Acquire)
+            || self.is_fenced()
+            || !Arc::ptr_eq(&self.0.write.stamp, &versions.view.stamp)
+        {
+            return false;
+        }
+        let stamp = &self.0.write.stamp;
         let before = stamp.epoch.load(Ordering::SeqCst);
         let current = before.is_multiple_of(2)
             && versions.tables.iter().all(|name| {
@@ -846,24 +986,27 @@ impl Client {
         R: Send + 'static,
         F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
     {
-        let catalog = self.0.catalog;
-        let observers = Arc::clone(&self.0.observers);
-        let stamp = Arc::clone(&self.0.stamp);
-        let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
-            move |database, fenced, metadata| {
-                transact(
-                    database,
-                    catalog,
-                    fenced,
-                    &stamp,
-                    &committed_writes,
-                    metadata,
-                    &observers,
-                    operation,
-                )
-            },
+            Lane::Interactive,
+            false,
             true,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_background<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Background,
+            false,
+            true,
+            operation,
+            |value, _, _| Ok(value),
             |_| {},
         )
     }
@@ -874,72 +1017,69 @@ impl Client {
         F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
         O: FnOnce(&Result<R, Error>) + Send + 'static,
     {
-        let catalog = self.0.catalog;
-        let observers = Arc::clone(&self.0.observers);
-        let stamp = Arc::clone(&self.0.stamp);
-        let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
-            move |database, fenced, metadata| {
-                transact(
-                    database,
-                    catalog,
-                    fenced,
-                    &stamp,
-                    &committed_writes,
-                    metadata,
-                    &observers,
-                    operation,
-                )
-            },
+            Lane::Interactive,
             false,
+            false,
+            operation,
+            |value, _, _| Ok(value),
             observe,
         )
     }
 
     pub fn observe_events(&self, observer: impl Fn(&[Event]) -> bool + Send + Sync + 'static) {
-        self.0
-            .observers
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Box::new(observer));
+        self.0.write.observers.events.register(Arc::new(observer));
     }
 
     pub fn observe_commits(
         &self,
         observer: impl Fn(&[&'static str]) -> bool + Send + Sync + 'static,
     ) {
-        self.0
-            .observers
-            .1
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Box::new(observer));
+        self.0.write.observers.commits.register(Arc::new(observer));
     }
 
     pub fn observe_projections(
         &self,
-        observer: impl Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event]) -> bool
+        observer: impl Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event], u64) -> bool
         + Send
         + Sync
         + 'static,
     ) {
         self.0
+            .write
             .observers
-            .2
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Box::new(observer));
+            .projections
+            .register(Arc::new(observer));
     }
 
-    fn submit_operation<R: Send + 'static>(
+    pub fn observe_shutdown(&self, observer: impl FnOnce() + Send + 'static) {
+        {
+            let mut registered = self
+                .0
+                .write
+                .shutdown
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(observers) = registered.as_mut()
+                && self.0.ensure_open().is_ok()
+            {
+                observers.push(Box::new(observer));
+                return;
+            }
+        }
+        let _ = catch_unwind(AssertUnwindSafe(observer));
+    }
+
+    fn submit_operation<R: Send + 'static, V: Send + 'static>(
         &self,
-        operation: impl FnOnce(&Arc<Database>, &AtomicBool, &Metadata) -> Result<R, Error>
-        + Send
-        + 'static,
+        lane: Lane,
+        snapshot: bool,
         cancel_on_drop: bool,
-        observe: impl FnOnce(&Result<R, Error>) + Send + 'static,
-    ) -> Result<Receipt<R>, Error> {
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+        finish: impl FnOnce(R, &Arc<Database>, &WriteState) -> Result<V, Error> + Send + 'static,
+        observe: impl FnOnce(&Result<V, Error>) + Send + 'static,
+    ) -> Result<Receipt<V>, Error> {
         self.0.ensure_open()?;
         let writer = self.0.writer;
         if writer == thread::current().id() {
@@ -955,49 +1095,76 @@ impl Client {
             ready: Condvar::new(),
         });
         let owned_completion = Arc::clone(&completion);
-        let storage_budget = self.0.storage_budget.clone();
-        let request = Box::new(
-            move |database: &Arc<Database>, fenced: &AtomicBool, metadata: &Metadata| {
-                {
-                    let mut state = owned_completion
-                        .state
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if state.cancelled {
-                        return;
-                    }
-                    state.started = true;
+        let run = Box::new(move |batch: &mut WriteBatch<'_>, durability| {
+            {
+                let mut state = owned_completion
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if state.cancelled {
+                    return;
                 }
+                state.started = true;
+            }
+            let started = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                batch.state.admit()?;
+                batch
+                    .state
+                    .transact(batch.database, batch.metadata, durability, operation)
+            }))
+            .unwrap_or_else(|_| {
+                batch.state.fence();
+                Err(Error::WriterPanicked)
+            });
+            let settle = move |result: Result<R, Error>,
+                               durable: Result<(), Error>,
+                               database: &Arc<Database>,
+                               state: &WriteState| {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    if fenced.load(Ordering::Acquire) {
-                        return Err(Error::WriterFenced);
-                    }
-                    if let Some(budget) = &storage_budget {
-                        budget.admit()?;
-                    }
-                    operation(database, fenced, metadata)
+                    durable
+                        .and(result)
+                        .and_then(|value| finish(value, database, state))
                 }))
                 .unwrap_or_else(|_| {
-                    fenced.store(true, Ordering::Release);
+                    state.fence();
                     Err(Error::WriterPanicked)
                 });
                 if catch_unwind(AssertUnwindSafe(|| observe(&result))).is_err() {
-                    fenced.store(true, Ordering::Release);
+                    state.fence();
                 }
-                owned_completion.complete(result);
-            },
-        );
-        self.0
-            .sender
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .ok_or(Error::Closed)?
-            .try_send(request)
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => Error::QueueFull,
-                mpsc::TrySendError::Disconnected(_) => Error::Closed,
-            })?;
+                operations::record(
+                    Metric::StoreWriteMicros,
+                    started.elapsed().as_micros() as u64,
+                    measured(&result),
+                );
+                if catch_unwind(AssertUnwindSafe(|| owned_completion.complete(result))).is_err() {
+                    state.fence();
+                }
+            };
+            match result {
+                Ok((value, None)) if !batch.needs_flush && !snapshot => {
+                    settle(Ok(value), Ok(()), batch.database, batch.state);
+                }
+                Ok((value, changes)) => {
+                    if changes.is_some() {
+                        batch.needs_flush = matches!(durability, Durability::None);
+                    }
+                    batch.pending.push(PendingWrite {
+                        changes,
+                        settle: Box::new(move |durable, database, state| {
+                            settle(Ok(value), durable, database, state);
+                        }),
+                    });
+                }
+                Err(error) => settle(Err(error), Ok(()), batch.database, batch.state),
+            }
+        });
+        self.0.queue.push(
+            lane,
+            self.0.options.queue_capacity,
+            QueuedRequest { run, snapshot },
+        )?;
         Ok(Receipt {
             completion,
             writer,
@@ -1006,11 +1173,22 @@ impl Client {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        let start = Instant::now();
+        let result = self.open_snapshot();
+        operations::record(
+            Metric::StoreReadMicros,
+            start.elapsed().as_micros() as u64,
+            measured(&result),
+        );
+        result
+    }
+
+    fn open_snapshot(&self) -> Result<Snapshot, Error> {
         self.0.ensure_open()?;
         let database = self
             .0
             .database
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner());
         let database = database.as_ref().ok_or(Error::Closed)?;
         self.0
@@ -1021,17 +1199,27 @@ impl Client {
             .map_err(|_| Error::SnapshotLimit)?;
         let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
         let usage_validated = self.usage_validation().complete();
-        let (read, view) = stamped(database, &self.0.stamp)?;
+        let (read, view) = stamped(database, &self.0.write.stamp)?;
         Ok(Snapshot {
             read,
             usage_validated,
             _permit: permit,
             _database: Arc::clone(database),
-            catalog: self.0.catalog,
+            catalog: self.0.write.catalog,
             view,
             reads: Mutex::default(),
             budget: self.1.clone(),
         })
+    }
+}
+
+fn measured<T>(result: &Result<T, Error>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Ok,
+        Err(Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded) => {
+            Outcome::Busy
+        }
+        Err(_) => Outcome::Failed,
     }
 }
 
@@ -1163,6 +1351,8 @@ fn epoch_advance(epoch: &AtomicU64) {
 #[derive(Debug)]
 struct Stamp {
     epoch: AtomicU64,
+    projection_position: AtomicU64,
+    analytics_privacy: AtomicU64,
     tables: TableVersions,
 }
 
@@ -1215,98 +1405,226 @@ fn stamped(
 ) -> Result<(ReadTransaction, Option<SnapshotView>), Error> {
     let before = stamp.epoch.load(Ordering::SeqCst);
     let versions = stamp.tables.capture();
+    let analytics_privacy = stamp.analytics_privacy.load(Ordering::SeqCst);
+    let projection_position = stamp.projection_position.load(Ordering::SeqCst);
     let read = database.begin_read()?;
     let after = stamp.epoch.load(Ordering::SeqCst);
     let view = (before == after && before.is_multiple_of(2)).then(|| SnapshotView {
         epoch: before,
         stamp: Arc::clone(stamp),
         versions,
+        analytics_privacy,
+        projection_position,
     });
     Ok((read, view))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn transact<R>(
-    database: &Database,
-    catalog: Catalog,
-    fenced: &AtomicBool,
-    stamp: &Stamp,
-    committed_writes: &AtomicU64,
-    metadata: &Metadata,
-    observers: &Observers,
-    operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
-) -> Result<R, Error> {
-    let mut transaction = database.begin_write().inspect_err(|_| {
-        fenced.store(true, Ordering::Release);
-    })?;
-    transaction.set_durability(Durability::Immediate)?;
-    let mut write = Write {
-        transaction: &transaction,
-        metadata,
-        catalog,
-        dirty: false,
-        changed: Vec::new(),
-        changed_keys: Vec::new(),
-        failed: false,
-        rejection: None,
-        events: Vec::new(),
-        remaining_work: TRANSACTION_WORK,
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| operation(&mut write)));
-    let failed = write.failed;
-    let rejection = write.rejection.take();
-    let events = std::mem::take(&mut write.events);
-    let changed = std::mem::take(&mut write.changed);
-    let changed_keys = std::mem::take(&mut write.changed_keys);
-    let dirty = write.dirty || !events.is_empty();
-    match result {
-        Ok(Ok(value)) if !failed && !dirty => match transaction.abort() {
-            Ok(()) => Ok(value),
-            Err(abort) => {
-                fenced.store(true, Ordering::Release);
-                Err(Error::RollbackFailed(abort))
+struct Changes {
+    position: u64,
+    tables: Vec<&'static str>,
+    keys: Vec<(&'static str, Vec<u8>)>,
+    events: Vec<Event>,
+    analytics_privacy: bool,
+}
+
+type Settle = Box<dyn FnOnce(Result<(), Error>, &Arc<Database>, &WriteState)>;
+
+struct PendingWrite {
+    changes: Option<Changes>,
+    settle: Settle,
+}
+
+struct WriteBatch<'a> {
+    database: &'a Arc<Database>,
+    state: &'a WriteState,
+    metadata: &'a Metadata,
+    pending: Vec<PendingWrite>,
+    needs_flush: bool,
+}
+
+impl WriteBatch<'_> {
+    fn finish(&mut self) {
+        let durable = if self.state.fenced.load(Ordering::Acquire) {
+            Err(Error::WriterFenced)
+        } else if self.needs_flush {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut transaction = self.database.begin_write()?;
+                transaction.set_durability(Durability::Immediate)?;
+                transaction.set_quick_repair(true);
+                transaction.commit().map_err(commit_error)
+            }))
+            .unwrap_or(Err(Error::WriterPanicked));
+            if result.is_err() {
+                self.state.fence();
             }
-        },
-        Ok(Ok(value)) if !failed => {
-            transaction.set_quick_repair(true);
-            epoch_advance(&stamp.epoch);
-            let committed = transaction.commit();
-            stamp.tables.bump(&changed);
-            epoch_advance(&stamp.epoch);
-            match committed {
-                Ok(()) => {
-                    committed_writes.fetch_add(1, Ordering::Relaxed);
-                    observers.project(&changed, &changed_keys, &events);
-                    observers.committed(&changed);
-                    observers.notify(&events);
-                    Ok(value)
-                }
-                Err(error) => {
-                    let error = commit_error(error);
-                    if matches!(error, Error::CommitUncertain(_)) {
-                        fenced.store(true, Ordering::Release);
-                    }
-                    Err(error)
-                }
+            result
+        } else {
+            Ok(())
+        };
+        self.needs_flush = false;
+        if let Err(error) = durable {
+            let mut uncertain = matches!(error, Error::CommitUncertain(_)).then_some(error);
+            for write in self.pending.drain(..) {
+                (write.settle)(
+                    Err(uncertain.take().unwrap_or(Error::WriterFenced)),
+                    self.database,
+                    self.state,
+                );
             }
+            return;
         }
-        result => {
-            let error = match result {
-                Ok(Err(error)) => error,
-                Ok(Ok(_)) => rejection.unwrap_or(Error::TransactionAborted),
-                Err(_) => {
-                    fenced.store(true, Ordering::Release);
-                    Error::WriterPanicked
+        let bumped = self
+            .pending
+            .iter_mut()
+            .filter_map(|write| write.changes.as_mut())
+            .all(|changes| self.state.bump(changes));
+        if !bumped {
+            for write in self.pending.drain(..) {
+                (write.settle)(Err(Error::WriterFenced), self.database, self.state);
+            }
+            return;
+        }
+        self.state.stabilize();
+        for write in self.pending.drain(..) {
+            if let Some(changes) = write.changes {
+                self.state.publish(&changes);
+            }
+            (write.settle)(Ok(()), self.database, self.state);
+        }
+    }
+}
+
+impl WriteState {
+    fn fence(&self) {
+        if !self.fenced.swap(true, Ordering::AcqRel) {
+            self.shutdown.fire();
+        }
+    }
+
+    fn admit(&self) -> Result<(), Error> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::WriterFenced);
+        }
+        if let Some(budget) = &self.storage_budget {
+            budget.admit()?;
+        }
+        Ok(())
+    }
+
+    fn bump(&self, changes: &mut Changes) -> bool {
+        let Ok(previous) = self.stamp.projection_position.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |position| position.checked_add(1),
+        ) else {
+            self.fence();
+            return false;
+        };
+        changes.position = previous + 1;
+        self.stamp.tables.bump(&changes.tables);
+        if changes.analytics_privacy {
+            epoch_advance(&self.stamp.analytics_privacy);
+        }
+        true
+    }
+
+    fn stabilize(&self) {
+        if !self.fenced.load(Ordering::Acquire)
+            && !self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2)
+        {
+            epoch_advance(&self.stamp.epoch);
+        }
+    }
+
+    fn publish(&self, changes: &Changes) {
+        self.committed_writes.fetch_add(1, Ordering::Relaxed);
+        let observers = &self.observers;
+        if !changes.tables.is_empty() || !changes.events.is_empty() {
+            observers.projections.publish(|observer| {
+                observer(
+                    &changes.tables,
+                    &changes.keys,
+                    &changes.events,
+                    changes.position,
+                )
+            });
+        }
+        if !changes.tables.is_empty() {
+            observers
+                .commits
+                .publish(|observer| observer(&changes.tables));
+        }
+        if !changes.events.is_empty() {
+            observers
+                .events
+                .publish(|observer| observer(&changes.events));
+        }
+    }
+
+    fn transact<R>(
+        &self,
+        database: &Database,
+        metadata: &Metadata,
+        durability: Durability,
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
+    ) -> Result<(R, Option<Changes>), Error> {
+        let mut transaction = database.begin_write().inspect_err(|_| self.fence())?;
+        transaction.set_durability(durability)?;
+        let mut write = Write {
+            transaction: &transaction,
+            metadata,
+            catalog: self.catalog,
+            dirty: false,
+            analytics_privacy_changed: false,
+            changed: Vec::new(),
+            changed_keys: Vec::new(),
+            failed: false,
+            rejection: None,
+            events: Vec::new(),
+            remaining_work: TRANSACTION_WORK,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| operation(&mut write)));
+        let dirty = write.dirty || !write.events.is_empty();
+        let failed = write.failed;
+        let rejection = write.rejection.take();
+        let changes = Changes {
+            position: 0,
+            tables: std::mem::take(&mut write.changed),
+            keys: std::mem::take(&mut write.changed_keys),
+            events: std::mem::take(&mut write.events),
+            analytics_privacy: write.analytics_privacy_changed,
+        };
+        let result = match result {
+            Ok(Ok(value)) if !failed && dirty => {
+                transaction.set_quick_repair(true);
+                if self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2) {
+                    epoch_advance(&self.stamp.epoch);
                 }
-            };
-            match transaction.abort() {
-                Ok(()) => Err(error),
-                Err(_) if matches!(error, Error::StorageBudgetExceeded) => {
-                    fenced.store(true, Ordering::Release);
-                    Err(error)
-                }
-                Err(abort) => {
-                    fenced.store(true, Ordering::Release);
+                transaction
+                    .commit()
+                    .map_err(commit_error)
+                    .inspect_err(|error| {
+                        if matches!(error, Error::CommitUncertain(_)) {
+                            self.fence();
+                        }
+                    })?;
+                return Ok((value, Some(changes)));
+            }
+            Ok(Ok(value)) if !failed => Ok((value, None)),
+            Ok(Ok(_)) => Err(rejection.unwrap_or(Error::TransactionAborted)),
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                self.fence();
+                Err(Error::WriterPanicked)
+            }
+        };
+        match transaction.abort() {
+            Ok(()) => result,
+            Err(abort) => {
+                self.fence();
+                if matches!(result, Err(Error::StorageBudgetExceeded)) {
+                    result
+                } else {
                     Err(Error::RollbackFailed(abort))
                 }
             }
@@ -1319,6 +1637,7 @@ pub struct Write<'a> {
     metadata: &'a Metadata,
     catalog: Catalog,
     dirty: bool,
+    analytics_privacy_changed: bool,
     changed: Vec<&'static str>,
     changed_keys: Vec<(&'static str, Vec<u8>)>,
     failed: bool,
@@ -1356,6 +1675,10 @@ pub struct IndexQuery<'a> {
 }
 
 impl Write<'_> {
+    pub(crate) fn mark_analytics_privacy_changed(&mut self) {
+        self.analytics_privacy_changed = true;
+    }
+
     pub(crate) fn catalog(&self) -> Catalog {
         self.catalog
     }
@@ -1386,7 +1709,9 @@ impl Write<'_> {
         }
         if !keys.is_empty() {
             self.dirty = true;
-            self.changed.push(name);
+            if !self.changed.contains(&name) {
+                self.changed.push(name);
+            }
         }
         Ok(keys.len())
     }
@@ -1616,7 +1941,7 @@ impl Write<'_> {
     }
 
     fn update_indexes<T: TableSpec>(
-        &self,
+        &mut self,
         old: Option<&T::Record>,
         new: Option<&T::Record>,
         primary: &[u8],
@@ -1628,10 +1953,10 @@ impl Write<'_> {
             if previous.is_none() && next.is_none() {
                 continue;
             }
+            let unchanged = previous == next;
             let mut table = self.transaction.open_table(definition(index.name))?;
             if let Some(key) = &previous {
                 let storage_key = index_storage_key(index, key, primary);
-                let unchanged = previous == next;
                 let existing = if unchanged {
                     table.get(storage_key.as_slice())?
                 } else {
@@ -1640,12 +1965,9 @@ impl Write<'_> {
                 if existing.is_none_or(|value| value.value() != primary) {
                     return Err(Error::Incompatible("missing or inconsistent index entry"));
                 }
-                if unchanged {
-                    continue;
-                }
             }
-            if let Some(key) = next {
-                let storage_key = index_storage_key(index, &key, primary);
+            if !unchanged && let Some(key) = &next {
+                let storage_key = index_storage_key(index, key, primary);
                 if index.unique
                     && table
                         .get(storage_key.as_slice())?
@@ -1654,6 +1976,16 @@ impl Write<'_> {
                     return Err(Error::UniqueViolation { index: index.name });
                 }
                 table.insert(storage_key.as_slice(), primary)?;
+            }
+            if T::NAME == crate::session::MessageTable::NAME
+                && index.name == "session_message_session_seq_idx"
+            {
+                if let Some(key) = previous {
+                    self.changed_keys.push((index.name, key));
+                }
+                if !unchanged && let Some(key) = next {
+                    self.changed_keys.push((index.name, key));
+                }
             }
         }
         Ok(())
@@ -1687,6 +2019,14 @@ pub(crate) struct SnapshotView {
     epoch: u64,
     stamp: Arc<Stamp>,
     versions: Vec<u64>,
+    analytics_privacy: u64,
+    projection_position: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalyticsPrivacyFence {
+    stamp: Arc<Stamp>,
+    generation: u64,
 }
 
 impl SnapshotView {
@@ -1780,6 +2120,18 @@ impl Snapshot {
 
     pub(crate) fn view(&self) -> Option<&SnapshotView> {
         self.view.as_ref()
+    }
+
+    pub fn projection_position(&self) -> Option<u64> {
+        self.view.as_ref().map(|view| view.projection_position)
+    }
+
+    pub fn analytics_privacy_fence(&self) -> Option<AnalyticsPrivacyFence> {
+        let view = self.view.as_ref()?;
+        Some(AnalyticsPrivacyFence {
+            stamp: view.stamp.clone(),
+            generation: view.analytics_privacy,
+        })
     }
 
     pub fn versions(&self, tables: &[&'static str]) -> Option<Versions> {
@@ -2502,6 +2854,336 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn shutdown_observers_run_before_join_and_at_late_registration() {
+        let mut store = disposable_store();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (notified, calls) = mpsc::channel();
+        let join_thread = std::thread::current().id();
+        let early = notified.clone();
+        client.observe_shutdown(move || {
+            release.send(()).unwrap();
+            early.send(std::thread::current().id()).unwrap();
+        });
+        assert!(calls.try_recv().is_err());
+        store.join().unwrap();
+        blocker.wait().unwrap();
+        assert_eq!(calls.try_recv().unwrap(), join_thread);
+        client.observe_shutdown(move || notified.send(std::thread::current().id()).unwrap());
+        assert_eq!(calls.try_recv().unwrap(), join_thread);
+        drop(store);
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn priority_lanes_have_independent_capacity_and_drain_fairly_on_shutdown() {
+        let store = Store::disposable(
+            Options {
+                queue_capacity: 10,
+                ..Options::core()
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (send, order) = mpsc::channel();
+        let mut receipts = Vec::new();
+        for i in 10..20 {
+            let send = send.clone();
+            receipts.push(
+                client
+                    .submit_background(move |_| {
+                        send.send(i).unwrap();
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            client.submit_background(|_| Ok(())),
+            Err(Error::QueueFull)
+        ));
+        for i in 0..10 {
+            let send = send.clone();
+            receipts.push(
+                client
+                    .submit(move |_| {
+                        send.send(i).unwrap();
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+        release.send(()).unwrap();
+        store.shutdown().unwrap();
+        blocker.wait().unwrap();
+        for receipt in receipts {
+            receipt.wait().unwrap();
+        }
+        assert_eq!(
+            order.try_iter().collect::<Vec<_>>(),
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 10, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19
+            ]
+        );
+        assert!(matches!(
+            client.submit_background(|_| Ok(())),
+            Err(Error::Closed)
+        ));
+    }
+
+    fn hold_writer(
+        client: &super::Client,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>, super::Receipt<()>) {
+        let (entered, started) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let receipt = client
+            .submit(move |_| {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        (started, release, receipt)
+    }
+
+    #[test]
+    fn group_commit_isolates_errors_and_flushes_before_publication() {
+        assert_group_commit(false);
+        assert_group_commit(true);
+    }
+
+    #[test]
+    fn clean_snapshot_request_ends_the_group_before_later_writes() {
+        let store = disposable_store();
+        let (entered, release, blocker) = hold_writer(&store);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = store.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        let boundary = store.submit_with_snapshot(|_| Ok(())).unwrap();
+        let later = store.submit(|tx| tx.put::<Stamp>(&2)).unwrap();
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        let ((), snapshot) = boundary.wait().unwrap();
+        first.wait().unwrap();
+        later.wait().unwrap();
+        assert!(snapshot.view().is_some());
+        assert_eq!(
+            snapshot.get::<Stamp>(&Stamp::primary_key(&1)).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            snapshot.get::<Stamp>(&Stamp::primary_key(&2)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn panic_fences_pending_writes_and_wakes_shutdown_observers() {
+        let store = disposable_store();
+        let observed = Arc::new(AtomicBool::new(false));
+        let commits = Arc::clone(&observed);
+        store.observe_commits(move |_| {
+            commits.store(true, Ordering::Release);
+            true
+        });
+        let (fenced, notification) = mpsc::channel();
+        store.observe_shutdown(move || fenced.send(std::thread::current().id()).unwrap());
+        let (entered, release, blocker) = hold_writer(&store);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = store.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        let failing = store
+            .submit(|_| -> Result<(), Error> { panic!("test write panic") })
+            .unwrap();
+        let last = store.submit(|tx| tx.put::<Stamp>(&2)).unwrap();
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        assert!(matches!(failing.wait(), Err(Error::WriterPanicked)));
+        assert!(matches!(first.wait(), Err(Error::WriterFenced)));
+        assert!(matches!(last.wait(), Err(Error::WriterFenced)));
+        assert!(!observed.load(Ordering::Acquire));
+        assert!(store.is_fenced());
+        assert_eq!(notification.try_recv().unwrap(), store.client.0.writer);
+        store.shutdown().unwrap();
+        assert!(notification.try_recv().is_err());
+    }
+
+    fn assert_group_commit(clean_tail: bool) {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-store-group-{}-{clean_tail}.redb",
+            std::process::id()
+        ));
+        let crash_copy = path.with_extension("copy");
+        let syncs_until_error = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Mutex::new(None));
+        let options = Options::core();
+        let database = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create_with_backend(SyncFault {
+                file: redb::backends::FileBackend::new(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .unwrap(),
+                ),
+                syncs_until_error: Arc::clone(&syncs_until_error),
+                barrier: Arc::clone(&barrier),
+            })
+            .unwrap();
+        let store = Store::start(
+            database,
+            options,
+            STAMP_CATALOG,
+            Some(Metadata::new([9; 16], 1)),
+            None,
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                for key in 100..132_u64 {
+                    tx.put::<Stamp>(&key)?;
+                    tx.put::<Other>(&key)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store
+            .submit(|tx| {
+                for key in 100..132_u64 {
+                    tx.delete::<Stamp>(&Stamp::primary_key(&key))?;
+                    tx.delete::<Other>(&Other::primary_key(&key))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let baseline_writes = store.storage_metrics().unwrap().committed_writes;
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&trace);
+        let positions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_positions = Arc::clone(&positions);
+        let observed_client = store.client().downgrade();
+        let baseline_position = store.snapshot().unwrap().projection_position().unwrap();
+        store.observe_projections(move |changed, _, _, position| {
+            observed_positions.lock().unwrap().push((
+                position,
+                observed_client
+                    .upgrade()
+                    .unwrap()
+                    .snapshot()
+                    .unwrap()
+                    .projection_position(),
+            ));
+            observed.lock().unwrap().push(changed.to_vec());
+            true
+        });
+        let (entered, release, blocker) = hold_writer(&store);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let owned = Arc::clone(&trace);
+        let first = store
+            .submit_owned(
+                |tx| {
+                    tx.put::<Stamp>(&1)?;
+                    tx.put::<Stamp>(&2)
+                },
+                move |result| {
+                    assert!(result.is_ok());
+                    owned.lock().unwrap().push(vec!["first receipt"]);
+                },
+            )
+            .unwrap();
+        let rejected = store
+            .submit(|tx| {
+                tx.put::<Stamp>(&3)?;
+                Err::<(), _>(Error::Rejected("test rollback"))
+            })
+            .unwrap();
+        let owned = Arc::clone(&trace);
+        let last = store
+            .submit_owned(
+                |tx| tx.put::<Other>(&4),
+                move |result| {
+                    assert!(result.is_ok());
+                    owned.lock().unwrap().push(vec!["last receipt"]);
+                },
+            )
+            .unwrap();
+        let clean = clean_tail.then(|| {
+            store
+                .submit(|tx| tx.get::<Other>(&Other::primary_key(&4)))
+                .unwrap()
+        });
+        let (reached, flushing) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        *barrier.lock().unwrap() = Some((reached, held));
+        syncs_until_error.store(3, Ordering::Release);
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        flushing.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(trace.lock().unwrap().is_empty());
+        assert!(store.snapshot().unwrap().projection_position().is_none());
+        assert!(matches!(
+            rejected.wait_timeout(Duration::ZERO),
+            Some(Err(Error::Rejected("test rollback")))
+        ));
+        resume.send(()).unwrap();
+
+        first.wait().unwrap();
+        last.wait().unwrap();
+        if let Some(clean) = clean {
+            assert_eq!(clean.wait().unwrap(), Some(4));
+        }
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [
+                vec![Stamp::NAME],
+                vec!["first receipt"],
+                vec![Other::NAME],
+                vec!["last receipt"]
+            ]
+        );
+        let final_position = store.snapshot().unwrap().projection_position().unwrap();
+        assert_eq!(final_position, baseline_position + 2);
+        assert_eq!(
+            *positions.lock().unwrap(),
+            vec![
+                (baseline_position + 1, Some(final_position)),
+                (final_position, Some(final_position))
+            ]
+        );
+        assert_eq!(syncs_until_error.swap(0, Ordering::AcqRel), 1);
+        assert_eq!(
+            store.storage_metrics().unwrap().committed_writes - baseline_writes,
+            2
+        );
+        std::fs::copy(&path, &crash_copy).unwrap();
+        let reopened = Database::builder()
+            .set_repair_callback(redb::RepairSession::abort)
+            .open(&crash_copy)
+            .unwrap();
+        let reopened = Store::start(reopened, options, STAMP_CATALOG, None, None).unwrap();
+        let view = reopened.snapshot().unwrap();
+        assert_eq!(view.get::<Stamp>(&Stamp::primary_key(&1)).unwrap(), Some(1));
+        assert_eq!(view.get::<Stamp>(&Stamp::primary_key(&2)).unwrap(), Some(2));
+        assert_eq!(view.get::<Stamp>(&Stamp::primary_key(&3)).unwrap(), None);
+        assert_eq!(view.get::<Other>(&Other::primary_key(&4)).unwrap(), Some(4));
+        drop(view);
+        reopened.shutdown().unwrap();
+        store.shutdown().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(crash_copy).unwrap();
+    }
+
     struct Stamp;
     impl TableSpec for Stamp {
         type Record = u64;
@@ -3181,9 +3863,11 @@ mod tests {
         let store = disposable_store();
         let view = |store: &Store| store.snapshot().unwrap().view().unwrap().clone();
         let first = view(&store);
+        assert_eq!(first.projection_position, 0);
         assert!(first.same(&view(&store)));
         store.submit(|_| Ok(())).unwrap().wait().unwrap();
         assert!(first.same(&view(&store)));
+        assert_eq!(store.snapshot().unwrap().projection_position(), Some(0));
         let read = store
             .submit(|tx| tx.get::<Stamp>(&1_u64.to_be_bytes()))
             .unwrap()
@@ -3210,6 +3894,7 @@ mod tests {
             .wait()
             .unwrap();
         let committed = view(&store);
+        assert_eq!(committed.projection_position, 1);
         assert!(!first.same(&committed));
         store
             .submit(|tx| tx.put::<Stamp>(&1))
@@ -3227,6 +3912,7 @@ mod tests {
             .wait();
         assert!(rejected.is_err());
         assert!(rewritten.same(&view(&store)));
+        assert_eq!(store.snapshot().unwrap().projection_position(), Some(2));
         assert_eq!(
             store
                 .snapshot()
@@ -3264,9 +3950,10 @@ mod tests {
         let other = reopened.snapshot().unwrap().view().unwrap().clone();
         assert_eq!(other.epoch, first.epoch);
         assert!(!other.same(&first));
-        reopened.client.0.stamp.epoch.store(1, Ordering::SeqCst);
+        let epoch = &reopened.client.0.write.stamp.epoch;
+        epoch.store(1, Ordering::SeqCst);
         assert!(reopened.snapshot().unwrap().view().is_none());
-        reopened.client.0.stamp.epoch.store(2, Ordering::SeqCst);
+        epoch.store(2, Ordering::SeqCst);
         assert_eq!(reopened.snapshot().unwrap().view().unwrap().epoch, 2);
         reopened.shutdown().unwrap();
     }
@@ -3579,7 +4266,7 @@ mod tests {
 
         let order_proj = Arc::clone(&order);
         let keys_proj = Arc::clone(&observed_keys);
-        store.observe_projections(move |changed, changed_keys, events| {
+        store.observe_projections(move |changed, changed_keys, events, _position| {
             order_proj.lock().unwrap().push("project");
             keys_proj
                 .lock()

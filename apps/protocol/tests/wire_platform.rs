@@ -32,6 +32,53 @@ fn typescript_browser_fences_preserve_safe_uint64_and_lone_units() {
 }
 
 #[test]
+fn monitoring_optional_evidence_and_task_counts_round_trip() {
+    let text = |value: &str| encode_lossless(&value.encode_utf16().collect::<Vec<_>>());
+    let mut result = v5::MonitoringGetResult {
+        data: v5::MonitoringData {
+            scope: v5::MonitoringScope::Machine as i32,
+            live: v5::MonitoringLive {
+                state: v5::MonitoringState::Healthy as i32,
+                observed_at_ms: 100,
+            },
+            historical: v5::MonitoringHistorical {
+                availability: v5::MonitoringAvailability::Fresh as i32,
+                rows: vec![v5::MonitoringRow {
+                    metric: text("operation_duration"),
+                    unit: text("microseconds"),
+                    samples: 3,
+                    mean: 8.0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    let round_trip = |value: &v5::MonitoringGetResult| {
+        decode_strict::<v5::MonitoringGetResult>(&value.encode_to_vec()).unwrap()
+    };
+    let older = round_trip(&result);
+    assert!(older.data.tasks.is_none());
+    assert!(older.data.historical.rows[0].last_observed_at_ms.is_none());
+    assert!(older.data.historical.rows[0].cohort.is_none());
+    result.data.historical.rows[0].last_observed_at_ms = Some(71);
+    result.data.historical.rows[0].cohort = Some(text("warm"));
+    result.data.tasks = Some(v5::MonitoringTasks {
+        availability: v5::MonitoringAvailability::Fresh as i32,
+        samples: Some(0),
+        lost: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(round_trip(&result), result);
+    result.data.tasks.as_mut().unwrap().lost = Some(9_007_199_254_740_992);
+    assert_eq!(
+        decode_strict::<v5::MonitoringGetResult>(&result.encode_to_vec()).unwrap_err(),
+        WireError("integer constraint")
+    );
+}
+
+#[test]
 fn typescript_pty_input_preserves_optional_empty_collections() {
     let bytes = hex("0a070a057365735f781a003200");
     let value = v5::PtyCreateRequestPayload {

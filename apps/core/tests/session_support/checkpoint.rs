@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ycoding_core::{
     session::{
         compaction_job::{AdmitInput, EndInput, FailInput, Lease, Target},
+        context_manifest::parse_manifest,
         pending::Request,
-        prompt_cache::sha256,
         store::Service,
     },
     ycoding_schema::{
@@ -15,8 +15,7 @@ use ycoding_core::{
     ycoding_store::{
         self, Client, KeyPart,
         session::{
-            ContextState, ContextStateTable, Document, Manifest, ManifestTable, MessageTable,
-            NewEvent, Revision, RevisionTable,
+            ContextState, ContextStateTable, MessageTable, NewEvent, Revision, RevisionTable,
         },
         tuple_key,
     },
@@ -447,29 +446,6 @@ async fn compaction_inner(
         ),
     }
     .finish();
-    let digest = sha256(&format!(
-        "{session}:{}:{}",
-        job.id.to_utf8().unwrap(),
-        row.seq
-    ));
-    let stored = digest.clone();
-    client
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: stored.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(manifest)?,
-                    input_tokens: 1000,
-                    retained_tokens: 100,
-                    time_created: now,
-                },
-            )
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
     let tail = match tail {
         Some(text) => Some(user(service, session, text, now).await),
         None => None,
@@ -478,7 +454,7 @@ async fn compaction_inner(
         .compaction_end(EndInput {
             id: job_id,
             owner: "owner".into(),
-            manifest_digest: digest,
+            manifest: parse_manifest(&manifest).unwrap(),
             revision: revision + 1,
             boundary: session_compaction::Boundary {
                 message_id: message_id(boundary),

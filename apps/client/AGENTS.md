@@ -20,6 +20,9 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |
 | `src/executor.rs`, `src/executor/native.rs`, `src/executor/codex.rs` | `Backend`, `NativeExecutor`, and the decoder for the Codex app-server subset |
 | `src/terminal.rs` | PTY info, ticket and control requests |
+| `src/monitoring.rs` | Shared TUI and Desktop text for prepared monitoring observations |
+| `src/quota.rs` | Match windows to forecast evidence within one Usage dashboard publication |
+| `src/usage.rs` | Present token-reporting coverage for native Usage reports |
 | `src/lifecycle.rs`, `src/live_deltas.rs`, `src/recall.rs` | Folds of lifecycle and recall events and the subgroup-independent live delta overlay for rendering |
 | `src/draft_editor.rs`, `src/editor.rs`, `src/editor_socket.rs` | Composer draft files and editor selection (`editor` and `editor_socket` build on Unix only) |
 | `src/tests.rs`, `src/terminal/tests.rs` | In-crate unit tests with a fake peer |

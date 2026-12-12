@@ -88,6 +88,7 @@ enum ProviderRequest_Report_group {
   PROVIDERREQUEST_REPORT_GROUP_PROFILE = 12 [(ycoding.v5.domain_label) = "profile"];
   PROVIDERREQUEST_REPORT_GROUP_PROMPT = 13 [(ycoding.v5.domain_label) = "prompt"];
   PROVIDERREQUEST_REPORT_GROUP_TASK = 14 [(ycoding.v5.domain_label) = "task"];
+  PROVIDERREQUEST_REPORT_GROUP_SOURCE = 15 [(ycoding.v5.domain_label) = "source"];
 }
 
 enum ProviderRequest_ReportDimensionsValue1_group {
@@ -165,6 +166,7 @@ enum SessionUsageReportQuery_group {
   SESSIONUSAGEREPORTQUERY_GROUP_PROFILE = 12 [(ycoding.v5.domain_label) = "profile"];
   SESSIONUSAGEREPORTQUERY_GROUP_PROMPT = 13 [(ycoding.v5.domain_label) = "prompt"];
   SESSIONUSAGEREPORTQUERY_GROUP_TASK = 14 [(ycoding.v5.domain_label) = "task"];
+  SESSIONUSAGEREPORTQUERY_GROUP_SOURCE = 15 [(ycoding.v5.domain_label) = "source"];
 }
 
 enum SessionUsageReportQuery_sort {
@@ -372,6 +374,7 @@ message ProviderRequest_ReportRow {
   required uint64 continued = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportRow" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 fallback = 7 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportRow" integer_min: "0" integer_max: "9007199254740991" }];
   optional ProviderRequest_CostCoverage costCoverage = 15;
+  optional uint64 usageReportedRequests = 18 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
   required TokenUsage_Info tokens = 8;
   optional double cost = 9 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportRow" }];
   optional ProviderRequest_ReportRow_costProvenance costProvenance = 10;
@@ -472,6 +475,7 @@ message ProviderRequest_ReportMetrics {
   required uint64 continued = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportMetrics" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 fallback = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportMetrics" integer_min: "0" integer_max: "9007199254740991" }];
   optional ProviderRequest_CostCoverage costCoverage = 10;
+  optional uint64 usageReportedRequests = 12 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
   required TokenUsage_Info tokens = 6;
   optional double cost = 7 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.ReportMetrics" }];
   optional ProviderRequest_ReportMetrics_costProvenance costProvenance = 8;

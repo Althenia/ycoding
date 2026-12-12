@@ -196,7 +196,18 @@ impl Service {
     }
 
     pub fn pending_list(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
-        let mut rows = Self::pending_rows(&self.client.snapshot()?, id)?;
+        Self::pending_list_in(&self.client.snapshot()?, id)
+    }
+
+    pub async fn pending_list_staged_async(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
+        Ok(self.pipeline.pending(id).await?.as_ref().clone())
+    }
+
+    pub(super) fn pending_list_in(
+        snapshot: &ycoding_store::Snapshot,
+        id: &session::Id,
+    ) -> Result<Vec<Pending>, Error> {
+        let mut rows = Self::pending_rows(snapshot, id)?;
         rows.retain(|row| row.type_.as_str() != Some("compaction"));
         Ok(rows)
     }

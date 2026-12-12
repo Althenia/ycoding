@@ -1,9 +1,12 @@
 use super::{key, store::Service};
 use maitake_sync::WaitQueue;
-use std::sync::Weak;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+};
 use ycoding_schema::LosslessString;
 use ycoding_store::{
-    Error, TableSpec,
+    Error, Snapshot, TableSpec,
     analytics::facts::{BackfillTable, CursorTable},
     project::ProjectTable,
     usage_cells,
@@ -35,19 +38,31 @@ impl Readiness {
 
 impl Service {
     pub fn workspace_readiness(&self) -> Result<Readiness, Error> {
-        let snapshot = self.client.snapshot()?;
-        let position = workspace_view::position(&snapshot)?;
-        Ok(
-            if workspace_view::rebuilding(&snapshot)?
-                || (position.cursor == 0 && position.high_water > 0)
-            {
-                Readiness::NotMaterialized
-            } else if position.behind() > BEHIND_LIMIT {
-                Readiness::Behind(position.behind())
+        readiness_in(&self.client.snapshot()?)
+    }
+
+    pub async fn workspaces_when_ready_staged_async(
+        &self,
+        sessions_only: bool,
+    ) -> Result<Result<Vec<View>, Readiness>, Error> {
+        Ok(self.pipeline.workspaces().await?.map(|views| {
+            if sessions_only {
+                views.views_sessions_only.as_ref().clone()
             } else {
-                Readiness::Ready
-            },
-        )
+                views.views_all.as_ref().clone()
+            }
+        }))
+    }
+
+    pub async fn workspace_when_ready_staged_async(
+        &self,
+        id: &LosslessString,
+    ) -> Result<Result<Option<View>, Readiness>, Error> {
+        Ok(self
+            .pipeline
+            .workspaces()
+            .await?
+            .map(|views| views.by_id.get(id).cloned()))
     }
 
     pub fn views_current(&self) -> Result<bool, Error> {
@@ -105,5 +120,50 @@ impl Service {
             .snapshot()?
             .get::<ProjectTable>(&key(id))?
             .is_some())
+    }
+
+    pub async fn project_recorded_staged_async(&self, id: &LosslessString) -> Result<bool, Error> {
+        Ok(self
+            .pipeline
+            .projects()
+            .await?
+            .recorded_projects
+            .contains(id))
+    }
+}
+
+pub(super) fn readiness_in(snapshot: &Snapshot) -> Result<Readiness, Error> {
+    let position = workspace_view::position(snapshot)?;
+    Ok(
+        if workspace_view::rebuilding(snapshot)?
+            || (position.cursor == 0 && position.high_water > 0)
+        {
+            Readiness::NotMaterialized
+        } else if position.behind() > BEHIND_LIMIT {
+            Readiness::Behind(position.behind())
+        } else {
+            Readiness::Ready
+        },
+    )
+}
+
+pub(super) struct StagedViews {
+    pub views_all: Arc<Vec<View>>,
+    pub views_sessions_only: Arc<Vec<View>>,
+    pub by_id: Arc<HashMap<LosslessString, View>>,
+}
+
+impl StagedViews {
+    pub(super) fn load(snapshot: &Snapshot) -> Result<Self, Error> {
+        let all = workspace_view::list(snapshot, false)?;
+        let by_id = all
+            .iter()
+            .map(|view| (view.id.clone(), view.clone()))
+            .collect();
+        Ok(Self {
+            views_all: Arc::new(all),
+            views_sessions_only: Arc::new(workspace_view::list(snapshot, true)?),
+            by_id: Arc::new(by_id),
+        })
     }
 }

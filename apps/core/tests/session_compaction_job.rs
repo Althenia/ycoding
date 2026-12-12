@@ -1,5 +1,6 @@
 use ycoding_core::session::{
     compaction_job::{AdmitInput, CompactionError, EndInput, FailInput, Lease, Target},
+    context_manifest::{Manifest, manifest_digest, parse_manifest},
     store::Service,
 };
 use ycoding_schema::{
@@ -9,7 +10,7 @@ use ycoding_schema::{
 use ycoding_store::{
     resources::{StateBlob, StateBlobTable, StateLink, StateLinkTable},
     session::{
-        ContextState, ContextStateTable, Document, Manifest, ManifestTable, MessageTable, Revision,
+        ContextState, ContextStateTable, Document, ManifestTable, MessageTable, Revision,
         RevisionTable,
     },
 };
@@ -370,40 +371,23 @@ async fn a_claim_runs_the_job_once_and_only_an_expired_lease_is_reclaimed() {
     );
 }
 
-fn manifest(store: &ycoding_store::Store, digest: &str, message: &str, seq: i64) {
-    let digest = digest.to_string();
+fn manifest(message: &str, seq: i64) -> Manifest {
     let content = format!(
         r#"{{"schemaVersion":1,"baseContextRevision":0,"coveredThrough":{{"messageID":"{message}","seq":{seq}}},"protectedState":[],"exclusions":[],"inputTokens":10,"retainedTokens":5}}"#
     );
-    store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: digest.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(parse_json(&content).unwrap())?,
-                    input_tokens: 10,
-                    retained_tokens: 5,
-                    time_created: 3,
-                },
-            )
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
+    parse_manifest(&parse_json(&content).unwrap()).unwrap()
 }
 
 fn settlement(
     job: &ycoding_store::session::Job,
     owner: &str,
-    digest: &str,
+    manifest: Manifest,
     revision: i64,
 ) -> EndInput {
     EndInput {
         id: session_compaction::Id::decode(&JsonValue::String(job.id.clone())).unwrap(),
         owner: owner.into(),
-        manifest_digest: digest.into(),
+        manifest,
         revision,
         boundary: session_compaction::Boundary {
             message_id: session_message::Id::decode(&JsonValue::String(
@@ -423,7 +407,7 @@ fn settlement(
 }
 
 #[compio::test]
-async fn settlement_requires_the_lease_revision_boundary_and_a_durable_manifest() {
+async fn settlement_atomically_publishes_the_manifest_and_active_revision_once() {
     let (store, service, message, seq) = prepared().await;
     service
         .compaction_admit(
@@ -437,56 +421,45 @@ async fn settlement_requires_the_lease_revision_boundary_and_a_durable_manifest(
         .await
         .unwrap()
         .unwrap();
-    let digest = "d".repeat(64);
+    let candidate = manifest("msg_input", seq);
+    let digest = manifest_digest(&candidate);
+    let bad = manifest("msg_other", seq);
+    let has_manifest = |digest: &str| {
+        store
+            .snapshot()
+            .unwrap()
+            .get::<ManifestTable>(&ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(&digest.into()),
+            ]))
+            .unwrap()
+            .is_some()
+    };
     assert!(matches!(
         service
-            .compaction_end(settlement(&running, "owner-a", &digest, 1))
+            .compaction_end(settlement(&running, "owner-a", bad.clone(), 1))
             .await,
         Err(CompactionError::Conflict { .. })
     ));
-    let bad = "b".repeat(64);
-    let bad_content = bad.clone();
-    store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: bad_content.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(parse_json(r#"{"items":[]}"#).unwrap())?,
-                    input_tokens: 10,
-                    retained_tokens: 5,
-                    time_created: 3,
-                },
-            )
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
+    assert!(!has_manifest(&manifest_digest(&bad)));
     assert!(matches!(
         service
-            .compaction_end(settlement(&running, "owner-a", &bad, 1))
-            .await,
-        Err(CompactionError::Conflict { .. })
-    ));
-    manifest(&store, &digest, "msg_input", seq);
-    assert!(matches!(
-        service
-            .compaction_end(settlement(&running, "owner-b", &digest, 1))
+            .compaction_end(settlement(&running, "owner-b", candidate.clone(), 1))
             .await,
         Err(CompactionError::Ownership { .. })
     ));
     assert!(matches!(
         service
-            .compaction_end(settlement(&running, "owner-a", &digest, 5))
+            .compaction_end(settlement(&running, "owner-a", candidate.clone(), 5))
             .await,
         Err(CompactionError::Conflict { .. })
     ));
+    assert!(!has_manifest(&digest));
     let ended = service
-        .compaction_end(settlement(&running, "owner-a", &digest, 1))
+        .compaction_end(settlement(&running, "owner-a", candidate.clone(), 1))
         .await
         .unwrap();
     assert_eq!(ended.status.as_str(), Some("ended"));
+    assert!(has_manifest(&digest));
     assert_eq!(
         ended
             .manifest_digest
@@ -543,7 +516,7 @@ async fn settlement_requires_the_lease_revision_boundary_and_a_durable_manifest(
     );
     assert_eq!(
         service
-            .compaction_end(settlement(&running, "owner-a", &digest, 1))
+            .compaction_end(settlement(&running, "owner-a", candidate, 1))
             .await
             .unwrap()
             .id,
@@ -551,7 +524,7 @@ async fn settlement_requires_the_lease_revision_boundary_and_a_durable_manifest(
     );
     assert!(matches!(
         service
-            .compaction_end(settlement(&running, "owner-a", &"e".repeat(64), 1))
+            .compaction_end(settlement(&running, "owner-a", bad, 1))
             .await,
         Err(CompactionError::Conflict { .. })
     ));
@@ -640,11 +613,14 @@ async fn activation_rebases_provider_state_links_through_the_boundary_and_keeps_
         .await
         .unwrap()
         .unwrap();
-    let digest = "d".repeat(64);
-    manifest(&store, &digest, "msg_input", seq);
     assert!(has_state_link(&store, "msg_input"));
     service
-        .compaction_end(settlement(&running, "owner-a", &digest, 1))
+        .compaction_end(settlement(
+            &running,
+            "owner-a",
+            manifest("msg_input", seq),
+            1,
+        ))
         .await
         .unwrap();
     assert!(!has_state_link(&store, "msg_input"));
@@ -891,31 +867,17 @@ async fn compaction_end_accepts_a_summary_boundary_earlier_than_manifest_boundar
         .await
         .unwrap()
         .unwrap();
-    let digest = "d".repeat(64);
     let summary_digest = ycoding_core::session::context_manifest::payload_digest(&input_row.data);
     let content = format!(
         r#"{{"schemaVersion":1,"baseContextRevision":0,"coveredThrough":{{"messageID":"msg_after","seq":{after_seq}}},"protectedState":[],"exclusions":[],"summary":{{"text":"Earlier summary","coveredThrough":{{"messageID":"msg_input","seq":{seq}}},"digest":"{summary_digest}"}},"inputTokens":10,"retainedTokens":5}}"#
     );
-    let stored_digest = digest.clone();
-    store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: stored_digest.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(parse_json(&content).unwrap())?,
-                    input_tokens: 10,
-                    retained_tokens: 5,
-                    time_created: 3,
-                },
-            )
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
     let ended = service
-        .compaction_end(settlement(&running, "owner-a", &digest, 1))
+        .compaction_end(settlement(
+            &running,
+            "owner-a",
+            parse_manifest(&parse_json(&content).unwrap()).unwrap(),
+            1,
+        ))
         .await
         .unwrap();
     assert_eq!(ended.status.as_str(), Some("ended"));

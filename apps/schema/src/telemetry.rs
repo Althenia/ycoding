@@ -136,7 +136,7 @@ operations! {
 crate::schema::literal_enum_type!(Outcome,{Ok=>"ok",Failed=>"failed",Unknown=>"unknown",Unavailable=>"unavailable"});
 crate::schema::literal_enum_type!(Reason,{NotConnected=>"not-connected",InFlightLimit=>"in-flight-limit",RequestLimit=>"request-limit",Cancelled=>"cancelled"});
 crate::schema::literal_enum_type!(Surface,{Tui=>"tui",Web=>"web"});
-crate::schema::literal_enum_type!(Metric,{PromptAdmit=>"prompt.admit",StreamDelay=>"stream.delay",TranscriptLoad=>"transcript.load"});
+crate::schema::literal_enum_type!(Metric,{PromptAdmit=>"prompt.admit",StreamDelay=>"stream.delay",TranscriptLoad=>"transcript.load",TerminalRender=>"terminal.render"});
 fn strict(v: &JsonValue, p: &JsonPath, allowed: &[&str]) -> Result<(), DecodeError> {
     let JsonValue::Object(o) = v else {
         return Err(p.error(DecodeErrorKind::Expected("object")));

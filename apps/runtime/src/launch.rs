@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use ycoding_core::exec::{CorePool, TaskHandle};
+use ycoding_core::exec::{CorePool, ReadPool, TaskHandle};
 use ycoding_core::resources::{catalog::models_dev, config};
 use ycoding_core::ycoding_schema::{
     JsonObject, JsonValue, LosslessString, parse_json, stringify_json,
@@ -680,6 +680,7 @@ async fn build_services(
             ready,
             bundled_models_raw: Some(BUNDLED_MODELS),
             roots_initialized: true,
+            operational_version: Some(config.version.clone()),
         },
     )
     .await
@@ -801,17 +802,19 @@ pub fn run_inherited(
     cleanup: Option<u32>,
 ) -> Result<(), LaunchError> {
     let pool = CorePool::new(CorePool::default_cores())?;
+    let read_pool = ReadPool::new(ReadPool::default_cores())?;
     CorePool::install_global(pool.clone());
-    struct PoolGuard(Option<Arc<CorePool>>);
+    ReadPool::install_global(read_pool.clone());
+    struct PoolGuard(Arc<CorePool>, Arc<ReadPool>);
     impl Drop for PoolGuard {
         fn drop(&mut self) {
-            if let Some(pool) = self.0.take() {
-                CorePool::clear_global();
-                pool.shutdown();
-            }
+            ReadPool::clear_global();
+            self.1.shutdown();
+            CorePool::clear_global();
+            self.0.shutdown();
         }
     }
-    let mut pool_guard = PoolGuard(Some(pool));
+    let pool_guard = PoolGuard(pool, read_pool);
     let parent = ycoding_core::extension::ParentOwner::inherit(data, cleanup)
         .map_err(|error| LaunchError::Message(format!("parent plugin descriptors: {error}")))?
         .map(Arc::new);
@@ -825,10 +828,7 @@ pub fn run_inherited(
     let cleanup = runtime
         .block_on(crate::production::close_parent(parent.as_deref()))
         .map_err(LaunchError::CoreShutdown);
-    if let Some(pool) = pool_guard.0.take() {
-        CorePool::clear_global();
-        pool.shutdown();
-    }
+    drop(pool_guard);
     crate::liveness::Deadline::process().disarm();
     launch_results([body, cleanup])
 }

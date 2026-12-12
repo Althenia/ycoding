@@ -101,6 +101,7 @@ fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_s
                         continuation: "full".into(),
                         invalidation: "first-request".into(),
                         prompt_cache_key: "stagekey".into(),
+                        usage_reported: Some(1),
                         cache_read_reported: Some(1),
                         tokens: Document::new(
                             parse_json(r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#)

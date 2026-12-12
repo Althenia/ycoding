@@ -15,6 +15,8 @@ pub mod settings;
 pub mod store;
 pub mod version;
 
+pub(crate) use comparison::prune_comparisons;
+pub use comparison::validate_comparison_report;
 pub use component::{Component, Mode, Origin, Stage};
 pub use engine::{Engine, Parts};
 pub use event::{Detail, Event};
@@ -22,7 +24,8 @@ pub use evidence::{Evidence, Observation};
 pub use experience::{Applicability, Basis, Change, Experience, Strategy};
 pub use memory::MemoryExperiences;
 pub use probe::{
-    Budget, Candidate, Completion, Composition, Contrast, Execution, Outcome, Replay, Signal, Task,
+    Budget, Candidate, Completion, Composition, Contrast, EvaluationBasis, Execution,
+    FixtureOutcome, Outcome, Replay, Signal, Task,
 };
 pub use service::{
     Controller, Error, Events, Experiences, Pending, Prepared, PriorEvidence, Prober, Proposer,

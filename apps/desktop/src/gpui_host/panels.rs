@@ -323,6 +323,17 @@ impl Desktop {
             ));
         };
 
+        panel = panel.child(title("Operational monitoring · Machine"));
+        panel = match &current.monitoring {
+            Read::Ready(lines) => lines
+                .iter()
+                .fold(panel, |panel, line| panel.child(view::safe_text(line))),
+            Read::Failed(error) => {
+                panel.child(format!("Monitoring degraded: {}", view::safe_text(error)))
+            }
+            Read::Loading => panel.child("Monitoring loading…"),
+            Read::Unavailable => panel.child("Monitoring unavailable."),
+        };
         let enabled = !state.backend_settings_busy && !state.backend_settings_review;
         panel = panel.child(title("Keep machine awake"));
         panel = match &current.keep_awake {

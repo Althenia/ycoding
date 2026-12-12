@@ -1,8 +1,8 @@
 use super::codec::{Document, Field, check, key, require, table};
 use crate::{Error, IndexDefinition, KeyPart, TableSpec, tuple_key};
 use ycoding_schema::{
-    JsonValue, LosslessString, credential, domain, model, provider_request, telemetry, token_usage,
-    usage_anchor,
+    JsonValue, LosslessString, credential, domain, model, provider_request, provider_usage,
+    telemetry, token_usage, usage_anchor,
 };
 
 #[derive(Clone, PartialEq)]
@@ -169,35 +169,41 @@ table!(StateLinkTable, StateLink, "session_provider_state_link", {
     require::<StateBlobTable>(tx, &key(&r.blob_digest))?;
 });
 
-table!(versioned, RequestTable, Request, "session_provider_request", {
+table!(versioned 3, RequestTable, Request, "session_provider_request", {
     id: LosslessString, session_id: LosslessString, input_id: Option<LosslessString>, assistant_message_id: Option<LosslessString>,
     connection_identity_digest: Option<LosslessString>, source: LosslessString, agent: LosslessString, model: Document<model::Ref>,
     route_id: LosslessString, prompt_cache_key: LosslessString, system_digest: LosslessString, tool_digest: LosslessString,
     request: i64, attempts: i64, invalidation: LosslessString, continuation: LosslessString, cache_read_reported: Option<i64>,
     timing: Option<Document<provider_request::Timing>>, cost: Option<f64>, tokens: Document<token_usage::Info>, time_created: i64,
     usage_anchor: Option<Document<usage_anchor::Ref>>
-}, outcome: Option<LosslessString>, r, key(&r.id), &[
+}, { 2 => outcome: Option<LosslessString>, 3 => usage_reported: Option<i64> }, r, key(&r.id), &[
     IndexDefinition::unique("session_provider_request_session_request_idx"), IndexDefinition::secondary("session_provider_request_session_source_idx")
 ], index, match index.name {
     "session_provider_request_session_request_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.request)]))),
     "session_provider_request_session_source_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::String(&r.source)]))),
     _ => Err(Error::UnregisteredIndex)
-}, check(r.outcome.as_ref().is_none_or(|value| matches!(value.as_str(), Some("completed" | "failed" | "cancelled"))), "session_provider_request_outcome"), tx, {
+}, {
+    check(r.outcome.as_ref().is_none_or(|value| matches!(value.as_str(), Some("completed" | "failed" | "cancelled"))), "session_provider_request_outcome")?;
+    check(r.usage_reported.is_none_or(|reported| reported == 1 || (reported == 0 && r.cost.is_none())), "session_provider_request_usage_reported")
+}, tx, {
     require::<crate::session::SessionTable>(tx, &key(&r.session_id))?;
     super::source_changed(tx, "session_provider_request", Self::primary_key(r), false)?;
 });
 
-table!(versioned, UsageAnalyticsRequestTable, UsageAnalyticsRequest, "usage_analytics_request", {
+table!(versioned 3, UsageAnalyticsRequestTable, UsageAnalyticsRequest, "usage_analytics_request", {
     id: LosslessString, session_id: LosslessString, project_id: LosslessString, directory: LosslessString,
     workspace_id: Option<LosslessString>, session_updated: i64, agent: LosslessString, source: LosslessString,
     model: Document<model::Ref>, usage_anchor: Option<Document<usage_anchor::Ref>>, task_path: Document<Vec<LosslessString>>,
     request: i64, attempts: i64, continuation: LosslessString, invalidation: LosslessString, prompt_cache_key: LosslessString,
     cache_read_reported: Option<i64>, tokens: Document<token_usage::Info>, cost: Option<f64>,
     timing: Option<Document<provider_request::Timing>>, time_created: i64
-}, outcome: Option<LosslessString>, r, key(&r.id), &[IndexDefinition::secondary("usage_analytics_request_time_created_id_idx")], index, match index.name {
+}, { 2 => outcome: Option<LosslessString>, 3 => usage_reported: Option<i64> }, r, key(&r.id), &[IndexDefinition::secondary("usage_analytics_request_time_created_id_idx")], index, match index.name {
     "usage_analytics_request_time_created_id_idx" => Ok(Some(tuple_key(&[KeyPart::I64(r.time_created), KeyPart::String(&r.id)]))),
     _ => Err(Error::UnregisteredIndex)
-}, check(r.outcome.as_ref().is_none_or(|value| matches!(value.as_str(), Some("completed" | "failed" | "cancelled"))), "usage_analytics_request_outcome"), tx, {
+}, {
+    check(r.outcome.as_ref().is_none_or(|value| matches!(value.as_str(), Some("completed" | "failed" | "cancelled"))), "usage_analytics_request_outcome")?;
+    check(r.usage_reported.is_none_or(|reported| reported == 1 || (reported == 0 && r.cost.is_none())), "usage_analytics_request_usage_reported")
+}, tx, {
     super::source_changed(tx, "usage_analytics_request", Self::primary_key(r), false)?;
 });
 
@@ -217,4 +223,40 @@ table!(LatencyTable, Latency, "web_latency", {
 }, Ok::<_, Error>(()), tx, {
     super::seed_latency_sequence(tx, r.id)?;
     super::source_changed(tx, "web_latency", Self::primary_key(r), false)?;
+});
+
+table!(ProviderQuotaSnapshotTable, ProviderQuotaSnapshot, "provider_quota_snapshot", {
+    provider_id: LosslessString, account_key: LosslessString, source: LosslessString,
+    profile: Option<LosslessString>, label: LosslessString, status: LosslessString,
+    stability: LosslessString, updated_at: i64, message: Option<LosslessString>,
+    windows: Document<Vec<provider_usage::Window>>
+}, r, tuple_key(&[KeyPart::String(&r.provider_id), KeyPart::String(&r.account_key), KeyPart::String(&r.source)]), &[], index, {
+    let _ = (index, r);
+    Err(Error::UnregisteredIndex)
+}, {
+    check([&r.provider_id, &r.account_key, &r.source, &r.label, &r.status, &r.stability].into_iter().all(visible_nonempty), "provider_quota_snapshot_identity_check")?;
+    check(r.profile.as_ref().is_none_or(|value| visible_nonempty(value) && !value.code_units().any(|unit| unit == u16::from(b'@'))), "provider_quota_snapshot_profile_check")?;
+    check(r.updated_at >= 0, "provider_quota_snapshot_time_check")
+}, tx, {
+    super::source_changed(tx, "provider_quota_snapshot", Self::primary_key(r), false)?;
+});
+
+table!(ProviderQuotaSampleTable, ProviderQuotaSample, "provider_quota_sample", {
+    account_key: LosslessString, provider_id: LosslessString, window_id: LosslessString,
+    source: LosslessString, observed_at: i64, stability: LosslessString, unit: LosslessString,
+    used: Option<f64>, limit: Option<f64>, remaining: Option<f64>, unlimited: Option<i64>,
+    reset_at: Option<i64>, period_seconds: Option<i64>, group_name: Option<LosslessString>,
+    label: LosslessString
+}, r, tuple_key(&[KeyPart::String(&r.account_key), KeyPart::String(&r.provider_id), KeyPart::String(&r.window_id), KeyPart::String(&r.source), KeyPart::I64(r.observed_at)]), &[IndexDefinition::secondary("provider_quota_sample_observed_at_idx")], index, match index.name {
+    "provider_quota_sample_observed_at_idx" => Ok(Some(tuple_key(&[KeyPart::I64(r.observed_at)]))),
+    _ => Err(Error::UnregisteredIndex)
+}, {
+    check([&r.account_key, &r.provider_id, &r.window_id, &r.source, &r.stability, &r.unit, &r.label].into_iter().all(visible_nonempty), "provider_quota_sample_identity_check")?;
+    check(r.observed_at >= 0, "provider_quota_sample_time_check")?;
+    check(r.unlimited.is_none_or(|value| matches!(value, 0 | 1)), "provider_quota_sample_unlimited_check")?;
+    check(r.reset_at.is_none_or(|value| value >= 0), "provider_quota_sample_reset_check")?;
+    check(r.period_seconds.is_none_or(|value| value >= 0), "provider_quota_sample_period_check")?;
+    check([r.used, r.limit, r.remaining].into_iter().all(|value| value.is_none_or(|number| number.is_finite() && number >= 0.0)), "provider_quota_sample_amount_check")
+}, tx, {
+    super::source_changed(tx, "provider_quota_sample", Self::primary_key(r), false)?;
 });

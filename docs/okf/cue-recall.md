@@ -12,7 +12,7 @@ tags:
 - memory-recall
 generated:
   by: agent:ycoding
-  at: '2026-12-10T09:11:51Z'
+  at: '2026-12-11T07:40:15Z'
 verified: []
 sources:
 - id: cue-doc
@@ -43,8 +43,11 @@ sources:
   resource: repo:///apps/client/src/recall.rs
 - id: web
   resource: repo:///apps/web/src/remote/presentation/cue-recall.ts
+- id: recall-metrics
+  resource: repo:///apps/store/src/analytics/operations/recall.rs
+- id: rank-metrics
+  resource: repo:///apps/core/src/observability/retrieval.rs
 ---
-
 
 ## Flow
 
@@ -93,6 +96,12 @@ YCoding stores identities and reconstructs bodies: a private selection row keeps
 On later Steps, after a reopen and after a restart, the runner re-reads each source and keeps it only while its bytes still match the recorded digest, and a changed, missing, stale or unauthorized source is dropped silently without a new receipt.[^cue-doc][^replay]
 A child Session restores the references its parent selected before the child's first completed assistant message, under the child's own permissions.[^cue-doc][^recall]
 
+## Operational Measurements and Ranking Evidence
+
+Fresh memory outcomes and historical replay are separate sampled cohorts: a successful lookup with no match is neither a failed retrieval nor a replay opportunity. The operational sink records estimated message tokens by automatic context source, and rank latency, candidate count and top scores by retrieval route and semantic state. It keeps no prompt, reference, source identity or digest.[^cue-doc][^recall-metrics][^rank-metrics]
+
+Labeled synthetic fixtures measure ranking and abstention separately from operational samples. Top-candidate activation precision counts a relevant first match among nonempty results; a rate with no qualifying queries is unreported. The candidate-token estimate is a text-size proxy, not injected or billed tokens. Neither set of observations establishes task-quality improvement.[^cue-doc]
+
 ## Clients Render Receipts
 
 The TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the event feed and from the paged `session.log.read` history. They do not fall back to the full log or retrieve, rank, or generate recall text.[^client][^web][^arch-doc][^cue-doc]
@@ -123,6 +132,8 @@ The Meeting extension and the web documentation search score text with their own
 [^semantic]: repo:///apps/core/src/resources/recall/semantic.rs
 [^hybrid]: repo:///apps/core/src/resources/recall/hybrid.rs
 [^replay]: repo:///apps/core/src/session/recall/replay.rs
+[^recall-metrics]: repo:///apps/store/src/analytics/operations/recall.rs
+[^rank-metrics]: repo:///apps/core/src/observability/retrieval.rs
 [^client]: repo:///apps/client/src/recall.rs
 [^web]: repo:///apps/web/src/remote/presentation/cue-recall.ts
 [^arch-doc]: repo:///docs/architecture.md

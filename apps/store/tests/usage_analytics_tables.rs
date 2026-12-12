@@ -51,6 +51,7 @@ fn fact(id: &str, session: &str, time: i64) -> resources::UsageAnalyticsRequest 
         continuation: "full".into(),
         invalidation: "first-request".into(),
         prompt_cache_key: "abcdefgh".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":1,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#)
@@ -391,6 +392,7 @@ fn session_request_task_and_compaction_rows_keep_an_optional_anchor_and_sessions
                     attempts: 1,
                     invalidation: "first-request".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     timing: None,
                     cost: None,
@@ -634,6 +636,7 @@ fn deleting_a_session_removes_its_ledger_rows_and_keeps_its_facts() {
                     attempts: 1,
                     invalidation: "first-request".into(),
                     continuation: "full".into(),
+                    usage_reported: Some(1),
                     cache_read_reported: None,
                     timing: None,
                     cost: None,

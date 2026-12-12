@@ -165,13 +165,7 @@ impl UsageStageFence {
     pub(super) fn source_current(&self, store: &Client) -> bool {
         !store.is_fenced()
             && store.snapshot().is_ok_and(|snapshot| {
-                self.source_versions.current(&snapshot)
-                    && Self::capture_delivery(&snapshot, store).is_ok_and(|delivery| {
-                        delivery.is_some_and(|current| {
-                            current.order == self.delivery.order
-                                && current.privacy == self.delivery.privacy
-                        })
-                    })
+                self.source_versions.current(&snapshot) && self.privacy_current_in(&snapshot, store)
             })
     }
 
@@ -668,6 +662,55 @@ mod tests {
         stage.failed();
         assert!(stage.is_failed());
         assert_eq!(stage.published().unwrap().revision, published_rev);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stage_fence_survives_unrelated_analytics_record_and_fences_source_and_privacy_changes() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([73; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let snapshot = client.snapshot().unwrap();
+        let versions =
+            UsageStageFence::versions(&snapshot, &[crate::session::SessionTable::NAME]).unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: versions,
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        assert!(fence.source_current(&client));
+
+        client
+            .submit(|tx| {
+                super::super::record(
+                    tx,
+                    super::super::Change {
+                        source: "provider_quota_snapshot",
+                        identity: b"openai/unbound/provider_internal_api".to_vec(),
+                        delete: false,
+                    },
+                )
+                .map(|_| ())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(fence.source_current(&client));
+
+        client
+            .submit(|tx| super::super::privacy_changed(tx, Vec::new(), false))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!fence.source_current(&client));
         store.shutdown().unwrap();
     }
 }

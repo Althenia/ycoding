@@ -656,6 +656,7 @@ async fn helper_request_does_not_pollute_step_default_invalidation() {
                 invalidation: pending.default_invalidation,
                 continuation: "full",
                 attempts: 1,
+                usage_reported: true,
                 cache_read_reported: None,
                 timing: None,
                 cost: None,

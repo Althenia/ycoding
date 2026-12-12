@@ -30,6 +30,7 @@ pub struct ShellInfo {
 pub struct EnvironmentCapabilities {
     pub network_proxy_launch: Option<bool>,
     pub network_proxy_review_domains: Option<bool>,
+    pub network_proxy_transparent_tcp: Option<bool>,
     pub credential_masking: Option<bool>,
     pub credential_masking_custom_providers: Option<bool>,
     pub capability_discovery_sandbox: Option<bool>,

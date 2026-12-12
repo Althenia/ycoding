@@ -9,6 +9,7 @@ use std::{
 };
 use ycoding_ai::llm;
 use ycoding_schema::{DomainDecode, LosslessString, session, session_message};
+use ycoding_store::analytics::operations::{self, Metric, Outcome, recall::Opportunity};
 
 pub(crate) mod replay;
 
@@ -22,15 +23,35 @@ pub fn message_tokens(message: &llm::Message) -> usize {
     context_pressure::estimate_json(&context_pressure::message_value(message)) as usize + 8
 }
 
+#[derive(Default)]
+pub(super) struct ContextTokens {
+    pub automatic_skill: usize,
+    pub replay: usize,
+    pub delegated: usize,
+    pub fresh_memory: usize,
+}
+
+impl ContextTokens {
+    pub fn record(self) {
+        use operations::recall::Context as MetricContext;
+
+        MetricContext::AutomaticSkill.record(self.automatic_skill);
+        MetricContext::Replay.record(self.replay);
+        MetricContext::Delegated.record(self.delegated);
+        MetricContext::FreshMemory.record(self.fresh_memory);
+    }
+}
+
 pub(super) fn fit_automatic(
     request: &mut llm::Request,
     automatic_skills: &BTreeSet<LosslessString>,
     replayed: &mut BTreeMap<usize, Vec<(String, String)>>,
     input_limit: i64,
-) -> (usize, BTreeSet<LosslessString>) {
+) -> (usize, BTreeSet<LosslessString>, ContextTokens) {
     let mut omitted = BTreeSet::new();
+    let mut tokens = ContextTokens::default();
     if automatic_skills.is_empty() && replayed.is_empty() {
-        return (AUTOMATIC_TOKEN_LIMIT, omitted);
+        return (AUTOMATIC_TOKEN_LIMIT, omitted, tokens);
     }
     let mut optional = Vec::new();
     for (index, message) in std::mem::take(&mut request.messages)
@@ -66,16 +87,23 @@ pub(super) fn fit_automatic(
             }
         } else {
             remaining -= cost;
+            if replayed.contains_key(&position) {
+                tokens.replay += cost;
+            } else {
+                tokens.automatic_skill += cost;
+            }
             request.messages.push(message);
         }
     }
     request.messages.extend(mandatory);
-    (remaining, omitted)
+    (remaining, omitted, tokens)
 }
 
 pub struct Appended {
     pub injected: bool,
     pub items: Vec<ycoding_schema::recall::Item>,
+    pub(super) opportunity: Option<Opportunity>,
+    pub(super) context_tokens: usize,
     selection: Option<replay::Block>,
 }
 
@@ -84,7 +112,16 @@ impl Appended {
         Self {
             injected: false,
             items: Vec::new(),
+            opportunity: None,
+            context_tokens: 0,
             selection: None,
+        }
+    }
+
+    fn skipped(opportunity: Opportunity) -> Self {
+        Self {
+            opportunity: Some(opportunity),
+            ..Self::none()
         }
     }
 }
@@ -332,9 +369,8 @@ impl Context {
         }
         if values.is_empty() {
             return Ok(Appended {
-                injected: false,
                 items,
-                selection: None,
+                ..Appended::none()
             });
         }
         let memory_recheck_failed = if let Some(state) = state {
@@ -359,10 +395,14 @@ impl Context {
         {
             return Ok(Appended::none());
         }
-        request.messages.push(replay::message(true, &values));
+        let message = replay::message(true, &values);
+        let context_tokens = message_tokens(&message);
+        request.messages.push(message);
         Ok(Appended {
             injected: true,
             items,
+            opportunity: None,
+            context_tokens,
             selection: Some(replay::Block::capture(true, values)),
         })
     }
@@ -385,34 +425,39 @@ impl Context {
             .iter()
             .any(|tool| tool.name.as_str() == Some("memory"))
         {
-            return Appended::none();
+            return Appended::skipped(Opportunity::Ineligible);
         }
         let Some(user) = history.iter().rev().find_map(|message| match message {
             session_message::Info::User(user) => Some(user),
             _ => None,
         }) else {
-            return Appended::none();
+            return Appended::skipped(Opportunity::Ineligible);
         };
         let Ok(query) = shared_context::task_text(&user.text, user.metadata.as_ref()).to_utf8()
         else {
-            return Appended::none();
+            return Appended::skipped(Opportunity::Ineligible);
         };
         if query.trim().is_empty() || query.encode_utf16().count() > 1024 {
-            return Appended::none();
+            return Appended::skipped(Opportunity::Ineligible);
         }
         let remaining = input_limit
             .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
             .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
         let remaining = remaining.min(automatic_budget);
         if remaining == 0 {
-            return Appended::none();
+            return Appended::skipped(Opportunity::OutOfBudget);
         }
         let memory_for_status = self.memory.clone();
-        let Ok(Ok(state)) =
-            crate::exec::spawn_blocking(move || memory_for_status.status(Scope::Repository)).await
-        else {
-            return Appended::none();
-        };
+        let state =
+            match crate::exec::spawn_blocking(move || memory_for_status.status(Scope::Repository))
+                .await
+            {
+                Ok(Ok(state)) => state,
+                Ok(Err(memory::Error::NotFound | memory::Error::Disabled)) => {
+                    return Appended::skipped(Opportunity::Ineligible);
+                }
+                _ => return Appended::skipped(Opportunity::Failed),
+            };
         let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
         let allowed = || {
             ["memory", "memory_read"]
@@ -420,41 +465,61 @@ impl Context {
                 .all(|action| self.allowed(session, agent, action, &resource))
         };
         if !state.enabled || !allowed() {
-            return Appended::none();
+            return Appended::skipped(Opportunity::Ineligible);
         }
         let memory = self.memory.clone();
         let approved = state.clone();
         let delivered = delivered.to_vec();
+        let started = std::time::Instant::now();
         let gathered =
             crate::exec::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
                 .await;
-        let Ok(Some((items, candidates))) = gathered else {
-            return Appended::none();
+        operations::record(
+            Metric::RecallMicros,
+            started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+            if matches!(&gathered, Ok(Ok(_))) {
+                Outcome::Ok
+            } else {
+                Outcome::Failed
+            },
+        );
+        let Ok(Ok((items, candidates, empty))) = gathered else {
+            return Appended::skipped(Opportunity::Failed);
         };
         let memory_recheck = self.memory.clone();
         let state_recheck = state.clone();
-        let state_unchanged = crate::exec::spawn_blocking(move || {
-            memory_recheck
-                .status(Scope::Repository)
-                .is_ok_and(|current| current == state_recheck)
-        })
-        .await
-        .unwrap_or(false);
-        if !allowed() || !state_unchanged {
-            return Appended::none();
+        let current =
+            crate::exec::spawn_blocking(move || memory_recheck.status(Scope::Repository)).await;
+        match current {
+            Ok(Ok(current)) if current == state_recheck && allowed() => (),
+            Ok(Ok(_) | Err(memory::Error::NotFound | memory::Error::Disabled)) => {
+                return Appended::skipped(Opportunity::Ineligible);
+            }
+            _ => return Appended::skipped(Opportunity::Failed),
         }
         let (selection, items) = suffix(items, candidates, remaining);
         if selection.is_empty() {
+            let opportunity = if items
+                .iter()
+                .any(|item| item.rejection == Some(ycoding_schema::recall::Rejection::OverBudget))
+            {
+                Opportunity::OutOfBudget
+            } else {
+                empty
+            };
             return Appended {
-                injected: false,
                 items,
-                selection: None,
+                ..Appended::skipped(opportunity)
             };
         }
-        request.messages.push(replay::message(false, &selection));
+        let message = replay::message(false, &selection);
+        let context_tokens = message_tokens(&message);
+        request.messages.push(message);
         Appended {
             injected: true,
             items,
+            opportunity: Some(Opportunity::Injected),
+            context_tokens,
             selection: Some(replay::Block::capture(false, selection)),
         }
     }
@@ -463,6 +528,7 @@ impl Context {
 type Gathered = (
     Vec<serde_json::Value>,
     Vec<(usize, ycoding_schema::recall::Item)>,
+    Opportunity,
 );
 
 fn gather(
@@ -470,19 +536,22 @@ fn gather(
     state: &memory::State,
     query: &str,
     delivered: &[(String, String)],
-) -> Option<Gathered> {
-    let origin = &state.repository.as_ref()?.id;
-    let result = memory
-        .search_at(
-            state,
-            memory::Search {
-                query,
-                limit: Some(5),
-                type_: None,
-                tag: None,
-            },
-        )
-        .ok()?;
+) -> Result<Gathered, memory::Error> {
+    let origin = &state.repository.as_ref().ok_or(memory::Error::NotFound)?.id;
+    let result = memory.search_at(
+        state,
+        memory::Search {
+            query,
+            limit: Some(5),
+            type_: None,
+            tag: None,
+        },
+    )?;
+    let mut empty = if result.hits.is_empty() {
+        Opportunity::NoMatch
+    } else {
+        Opportunity::BelowThreshold
+    };
     let mut groups = BTreeMap::<String, (Vec<serde_json::Value>, String)>::new();
     let mut order = Vec::new();
     let mut hits = Vec::new();
@@ -490,6 +559,7 @@ fn gather(
         let Some(candidate) = hit.automatic.as_ref() else {
             continue;
         };
+        empty = Opportunity::Rejected;
         let reason = candidate.reason.as_str();
         if result.warnings.iter().any(|w| w.id == hit.summary.id) {
             continue;
@@ -556,7 +626,7 @@ fn gather(
             }
         })
         .collect();
-    Some((items, candidates))
+    Ok((items, candidates, empty))
 }
 
 fn memory_item(
@@ -788,7 +858,7 @@ mod tests {
             .collect();
         for (headroom, fits) in [(cost, true), (cost - 1, false)] {
             request.messages = vec![oversized.clone(), explicit.clone(), fitting.clone()];
-            let (_, omitted) = fit_automatic(
+            let (_, omitted, tokens) = fit_automatic(
                 &mut request,
                 &ids,
                 &mut BTreeMap::new(),
@@ -801,6 +871,8 @@ mod tests {
             );
             assert_eq!(request.messages.first(), Some(&explicit));
             assert_eq!(request.messages.contains(&fitting), fits);
+            assert_eq!(tokens.automatic_skill, if fits { cost } else { 0 });
+            assert_eq!(tokens.replay, 0);
         }
     }
 
@@ -826,7 +898,7 @@ mod tests {
             )]
             .into_iter()
             .collect();
-            let (remaining, omitted) = fit_automatic(
+            let (remaining, omitted, tokens) = fit_automatic(
                 &mut request,
                 &BTreeSet::new(),
                 &mut replayed,
@@ -837,6 +909,8 @@ mod tests {
             assert_eq!(request.messages.last(), Some(&prompt));
             assert_eq!(request.messages.contains(&reference), fits);
             assert_eq!(remaining, if fits { 0 } else { headroom });
+            assert_eq!(tokens.replay, if fits { cost } else { 0 });
+            assert_eq!(tokens.automatic_skill, 0);
         }
     }
 

@@ -225,6 +225,11 @@ impl Local {
             )
             .read;
         }
+        let usage_reported = !finishes.is_empty()
+            && finishes
+                .iter()
+                .all(|finish| usage::reported(finish.usage.as_ref()));
+        let cost = cost.filter(|_| usage_reported);
         let tokens = ObjectEncoder::new()
             .field("input", &totals[0])
             .field("output", &totals[1])
@@ -271,6 +276,7 @@ impl Local {
                 continuation: "full",
                 attempts: 1,
                 cache_read_reported: (!finishes.is_empty()).then_some(cache_read_reported),
+                usage_reported,
                 timing: meter.recorded_timing(services.store.telemetry_enabled().ok()?),
                 cost,
                 tokens: &tokens,

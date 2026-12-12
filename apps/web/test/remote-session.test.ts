@@ -268,6 +268,7 @@ async function fakeConnectionHarness(options: {
             }
           }
           if (operation === "notice.subscribe") return { status: "ok", value: { notices: [], total: 0, unavailable: false } }
+          if (operation === "session.log.read") return { status: "ok", value: { data: { items: [], watermark: 0 } } }
           if (operation === "workspace.list") return { status: "ok", value: { data: [] } }
           if (operation === "session.list") return { status: "ok", value: { data: { data: [], cursor: {} } } }
           if (operation === "session.status") return { status: "ok", value: { running: [], attention: [] } }
@@ -2185,7 +2186,7 @@ describe("remote store integration", () => {
       const selecting = test.store.selectSession("ses_a")
       await waitFor(() => reads === 1)
       for (let part = 0; part < 130; part++) test.sockets[0]!.event("ses_a", {
-        type: "session.text.delta", data: { assistantMessageID: "msg_stream", ordinal: part, delta: "a" },
+        type: "session.text.delta", sourceEpoch: "epoch_1", data: { assistantMessageID: "msg_stream", ordinal: part, delta: "a" },
       })
       await test.flush()
       const live = test.store.state().view?.messages.at(-1)
@@ -4480,7 +4481,7 @@ describe("remote store integration", () => {
     }
   })
 
-  test("re-reads the snapshot when a durable gap is detected", async () => {
+  test("sparse durable positions do not reload history, but an explicit loss signal does", async () => {
     let watermark = 5
     const test = await harness({ handler: (request) => request.operation === "session.snapshot"
       ? { ok: true, value: { sourceEpoch: "epoch_1", session: { id: request.sessionID }, messages: [],
@@ -4498,8 +4499,12 @@ describe("remote store integration", () => {
         data: {},
       })
       await test.flush()
-      await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.snapshot").length >= 2)
-      await waitFor(() => test.store.state().view?.watermark === 9)
+      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot")).toHaveLength(1)
+      expect(test.store.state().view?.watermark).toBe(9)
+      watermark = 10
+      test.relay.pushResync("ses_a")
+      await test.runUntil(() => test.store.state().view?.watermark === 10)
+      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot")).toHaveLength(2)
       expect(test.store.state().notice).toBeUndefined()
     } finally {
       await test.stop()
@@ -4510,7 +4515,7 @@ describe("remote store integration", () => {
 describe("prompt receipt after missed execution events", () => {
   const child = { id: "ses_child", parentID: "ses_a", title: "Child task", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
   const user = { id: "msg_user", type: "user", text: "do it", time: { created: 1 } }
-  const executionEvent = (type: string, sessionID: string, seq: number) => ({ type, durable: { aggregateID: sessionID, seq, version: 1 }, data: { sessionID, ...(type === "session.execution.failed" ? { error: { type: "interrupted_by_restart", message: "Execution interrupted by restart" } } : type === "session.execution.interrupted" ? { reason: "shutdown" } : {}) } })
+  const executionEvent = (type: string, sessionID: string, seq: number) => ({ type, sourceEpoch: "epoch_1", durable: { aggregateID: sessionID, seq, version: 1 }, data: { sessionID, ...(type === "session.execution.failed" ? { error: { type: "interrupted_by_restart", message: "Execution interrupted by restart" } } : type === "session.execution.interrupted" ? { reason: "shutdown" } : {}) } })
   const receiptOf = (store: RemoteStore) => {
     const view = store.state().view!
     const message = view.messages.findLast((item) => item.kind === "user")!

@@ -220,14 +220,14 @@ pub(crate) fn ranked_implicit(
             .or_insert_with(|| Arc::new(Retriever::open(None, semantic, Calibration::default())))
             .clone()
     };
-    if retriever
-        .sync(
-            &manifest,
-            |entry| by_id.get(entry.id.as_str()).map(|d| (*d).clone()),
-            Instant::now() + Duration::from_secs(60),
-        )
-        .is_err()
-    {
+    let started = Instant::now();
+    let sync = retriever.sync(
+        &manifest,
+        |entry| by_id.get(entry.id.as_str()).map(|d| (*d).clone()),
+        Instant::now() + Duration::from_secs(60),
+    );
+    crate::observability::retrieval::sync(started, true, sync.is_ok());
+    if sync.is_err() {
         return Vec::new();
     }
     let ids: HashMap<&str, usize> = documents
@@ -235,14 +235,20 @@ pub(crate) fn ranked_implicit(
         .enumerate()
         .map(|(i, d)| (d.id.as_str(), i))
         .collect();
-    retriever
-        .search(&Query {
-            text: query.to_owned(),
-            kinds: vec![Kind::Skill],
-            implicit: true,
-            limit: documents.len(),
-            ..Query::default()
-        })
+    let started = Instant::now();
+    let ranked = retriever.search(&Query {
+        text: query.to_owned(),
+        kinds: vec![Kind::Skill],
+        implicit: true,
+        limit: documents.len(),
+        ..Query::default()
+    });
+    crate::observability::retrieval::ranked(
+        started,
+        crate::observability::retrieval::Route::Skills,
+        &ranked,
+    );
+    ranked
         .candidates
         .iter()
         .filter_map(|c| {

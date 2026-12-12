@@ -90,6 +90,7 @@ pub const DURABLE: &[&str] = &[
     "session.compaction.failed.1",
     "session.usage.recorded.1",
     "session.provider.request.recorded.1",
+    "session.provider.request.recorded.2",
     "session.harness.before.1",
     "session.harness.after.1",
     "session.profile.bound.1",

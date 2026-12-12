@@ -101,6 +101,13 @@ pub enum Semantic {
     Used,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticCoverage {
+    pub eligible_documents: usize,
+    pub scored_documents: usize,
+    pub scoring_micros: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Signals {
     pub query_terms: usize,
@@ -109,6 +116,8 @@ pub struct Signals {
     pub second_bm25: f64,
     pub top_cosine: Option<f32>,
     pub semantic: Semantic,
+    pub query_embedding_micros: Option<u64>,
+    pub semantic_coverage: Option<SemanticCoverage>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

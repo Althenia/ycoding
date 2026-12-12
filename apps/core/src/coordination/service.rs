@@ -10,7 +10,6 @@ use crate::{
         projector::random_event_id,
     },
 };
-use futures_util::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -114,6 +113,15 @@ impl Service {
     pub(crate) fn client(&self) -> &Client {
         &self.client
     }
+    async fn off_reactor<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let service = self.clone();
+        crate::exec::spawn_blocking(move || read(&service))
+            .await
+            .map_err(|_| Error::Store(ycoding_store::Error::Closed))?
+    }
     async fn inherit_master_autonomy(
         &self,
         master: &session::Id,
@@ -123,7 +131,14 @@ impl Service {
             return Ok(());
         }
         let service = autonomy::Service::new(self.client.clone());
-        let effective = service.effective(master).map_err(autonomy_error)?;
+        let owner = master.clone();
+        let effective = self
+            .off_reactor(move |this| {
+                autonomy::Service::new(this.client.clone())
+                    .effective(&owner)
+                    .map_err(autonomy_error)
+            })
+            .await?;
         let change = DecisionChange::new(
             Some(effective.permissions),
             Some(effective.guardrails),
@@ -275,7 +290,8 @@ impl Service {
             .await?;
         self.inherit_master_autonomy(&master, &members).await?;
         self.announce(announcement, &commit.updated, master);
-        self.group(commit.row, commit.members)
+        self.off_reactor(move |service| service.group(commit.row, commit.members))
+            .await
     }
     pub async fn add_member(
         &self,
@@ -355,7 +371,8 @@ impl Service {
             &commit.updated,
             session::Id::new(commit.row.master_session_id.clone())?,
         );
-        self.group(commit.row, commit.members)
+        self.off_reactor(move |service| service.group(commit.row, commit.members))
+            .await
     }
     pub async fn remove_member(
         &self,
@@ -393,14 +410,19 @@ impl Service {
                 change(row, members, None, false, true)
             })
             .await?;
-        self.group(commit.row, commit.members)
+        self.off_reactor(move |service| service.group(commit.row, commit.members))
+            .await
     }
     pub async fn update(&self, id: &c::GroupId, input: c::UpdateInput) -> Result<Group, Error> {
         self.with_ownership(id, self.update_inner(id, input)).await
     }
     async fn update_inner(&self, id: &c::GroupId, input: c::UpdateInput) -> Result<Group, Error> {
         let input = c::UpdateInput::decode(&input.encode())?;
-        let previous = self.get(id)?.member_session_ids;
+        let group_id = id.clone();
+        let previous = self
+            .off_reactor(move |service| service.get(&group_id))
+            .await?
+            .member_session_ids;
         let id = id.clone();
         let event = random_event_id()?;
         let announcement = random_event_id()?.into_lossless();
@@ -484,7 +506,9 @@ impl Service {
             })
             .await?;
         let updated = commit.updated.clone();
-        let group = self.group(commit.row, commit.members)?;
+        let group = self
+            .off_reactor(move |service| service.group(commit.row, commit.members))
+            .await?;
         let added = group
             .member_session_ids
             .iter()
@@ -572,7 +596,7 @@ impl Service {
         self.live_blocking(id, Live::Active)
     }
     pub async fn activate_async(&self, id: &c::GroupId) -> Result<(), Error> {
-        self.live(id, Live::Active, false).await
+        self.live(id, Live::Active).await
     }
     pub(crate) fn invalidate(&self, id: &c::GroupId) -> Result<(), Error> {
         let group = self.get(id)?;
@@ -599,25 +623,38 @@ impl Service {
         Ok(())
     }
     pub async fn pause_master_async(&self, id: &session::Id) -> Result<(), Error> {
+        let owner = id.clone();
         if let Some(scope) = self
-            .scope_of(id)?
+            .off_reactor(move |service| service.scope_of(&owner))
+            .await?
             .filter(|scope| scope.master_session_id == *id)
         {
-            self.live(&scope.group_id, Live::Interrupted, false).await?;
+            self.live(&scope.group_id, Live::Interrupted).await?;
         }
         Ok(())
     }
     fn live_blocking(&self, id: &c::GroupId, value: Live) -> Result<(), Error> {
-        self.live(id, value, true)
-            .now_or_never()
-            .expect("blocking pause write completes without suspending")
-    }
-    async fn live(&self, id: &c::GroupId, value: Live, blocking: bool) -> Result<(), Error> {
         let group = self.get(id)?;
+        self.live_receipt(id, value)?.wait()?;
+        self.finish_live(id, value, group)
+    }
+    async fn live(&self, id: &c::GroupId, value: Live) -> Result<(), Error> {
+        let group_id = id.clone();
+        let group = self
+            .off_reactor(move |service| service.get(&group_id))
+            .await?;
+        self.live_receipt(id, value)?.await?;
+        self.finish_live(id, value, group)
+    }
+    fn live_receipt(
+        &self,
+        id: &c::GroupId,
+        value: Live,
+    ) -> Result<ycoding_store::Receipt<()>, Error> {
         let key = pause_key(id);
         let name = pause_name(id);
         let paused = value == Live::Interrupted;
-        let receipt = self.client.submit(move |tx| {
+        Ok(self.client.submit(move |tx| {
             if paused {
                 let time = chrono::Utc::now().timestamp_millis();
                 KvTable::put(
@@ -633,12 +670,9 @@ impl Service {
                 tx.delete::<KvTable>(&key)?;
                 Ok(())
             }
-        })?;
-        if blocking {
-            receipt.wait()?;
-        } else {
-            receipt.await?;
-        }
+        })?)
+    }
+    fn finish_live(&self, id: &c::GroupId, value: Live, group: Group) -> Result<(), Error> {
         let event = random_event_id()?;
         {
             let mut live = self

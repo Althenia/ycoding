@@ -22,7 +22,7 @@ Not here: the Session hooks that call the engine (`apps/core/src/session/runner/
 | `store.rs` | `FileVersions`: one JSON file per version, the `current` pointer, the publish lock |
 | `memory.rs`, `experience.rs` | `MemoryExperiences` over the memory service; the `Experience` shape |
 | `evidence.rs` | Observation references built from settled tool calls and Goal status |
-| `probe.rs`, `comparison.rs` | Dry-run types; paired-measurement reports, written only when the engine is given a comparison directory |
+| `probe.rs`, `comparison.rs` | Evaluation types; repository-local paired measurements, read expiry and managed retention |
 | `approvals.rs` | Reader for `<state>/harness/approvals.json` |
 | `resources.rs` | Linux-only canonical-resource transactions (`#[cfg(target_os = "linux")]`) |
 | `settings.rs`, `event.rs` | `Settings` defaults; `Event` and `Detail` |
@@ -33,9 +33,10 @@ Not here: the Session hooks that call the engine (`apps/core/src/session/runner/
 - Version identity is `hv_` plus 32 hex characters over the parent id and the canonical harness (`rules::identify`). Changing the canonical form or the hash input changes every id; the store rejects a stored version that does not reproduce its id.
 - Publishing is a compare-and-swap against the head read at the start of the run (`FileVersions::advance`). A conflict leaves the run on its starting harness; never overwrite `current` directly.
 - `rules::authorize` is the only edit gate. A guardrail item can be added but never replaced or removed, every edit needs a rationale, and sized limits come from the `Ceiling`. Keep `screen` and `judge` in `engine.rs` calling it.
-- Evidence comes from the runtime, not the model. `settled_citations` keeps only references that `Observation::references` produced; an uncited experience is `Basis::Assumed` with confidence capped at 0.5.
+- Evidence comes from the runtime, not the model. `settled_citations` requires a matching settled fact; observation, Session or Step identity alone leaves an experience `Basis::Assumed` with confidence capped at 0.5.
 - The approvals file is read-only here. Nothing in this folder writes it. `resources.rs` and `approvals.rs` must keep the ownership and mode checks (`operator_owned`).
-- A probe must stay a dry run: the helper agent has every permission denied and no tool executes.
+- A native probe stays a dry run: the helper agent has every permission denied, no tool executes, and an advisory verdict never publishes a revision. Fixture publication uses an independently checked matched outcome in an isolated store.
+- Comparison retention covers only owned native receipts under the managed repository tree. It must not require Session identifiers to purge old analytics or treat operator reports, repository knowledge or guidance revisions as disposable.
 - Dependencies: `crate::resources` (memory service, config roots) and `crate::platform`. No dependency on `crate::session`; the session layer implements the traits in `service.rs`.
 - Experiences are OKF concepts written through `resources::memory`; they follow its write rules ([memory guide](../resources/memory/AGENTS.md)).
 

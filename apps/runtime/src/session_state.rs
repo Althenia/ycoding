@@ -87,9 +87,9 @@ pub async fn todo_list(
 ) -> Result<v5::SessionTodoListResult, Failure> {
     let sessions = invocation.core()?.sessions.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let items = ycoding_core::exec::spawn_blocking(move || sessions.todos(&id))
+    let items = sessions
+        .todos_staged_async(&id)
         .await
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .iter()
         .map(|todo| {
@@ -197,7 +197,7 @@ pub async fn diagnostics(
 ) -> Result<v5::SessionDiagnosticsResult, Failure> {
     let core = invocation.core()?.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let diagnostics = ycoding_core::exec::spawn_blocking(move || {
+    let diagnostics = ycoding_core::exec::spawn_read_blocking(move || {
         core.sessions.current_diagnostics(&id, &core.generation)
     })
     .await

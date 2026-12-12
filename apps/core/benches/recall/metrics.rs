@@ -18,7 +18,7 @@ pub struct Tally {
     pub relevant_covered: usize,
     pub negatives: usize,
     pub abstained: usize,
-    pub activation_correct: usize,
+    pub correct_top_match: usize,
 }
 
 pub fn score(tally: &mut Tally, query: &Query, returned: &[String]) {
@@ -26,7 +26,6 @@ pub fn score(tally: &mut Tally, query: &Query, returned: &[String]) {
     if query.relevant.is_empty() {
         tally.negatives += 1;
         tally.abstained += usize::from(returned.is_empty());
-        tally.activation_correct += usize::from(returned.is_empty());
         return;
     }
     tally.positives += 1;
@@ -73,7 +72,7 @@ pub fn score(tally: &mut Tally, query: &Query, returned: &[String]) {
         .map(|(i, g)| gain(i, *g))
         .sum();
     tally.ndcg += dcg / best;
-    tally.activation_correct += usize::from(
+    tally.correct_top_match += usize::from(
         returned
             .first()
             .is_some_and(|id| query.relevant.contains_key(id)),
@@ -82,34 +81,29 @@ pub fn score(tally: &mut Tally, query: &Query, returned: &[String]) {
 
 impl Tally {
     pub fn json(&self) -> Value {
-        let positives = self.positives.max(1) as f64;
-        let negatives = self.negatives.max(1) as f64;
-        let fp_rate = if self.negatives == 0 {
-            0.0
-        } else {
-            (self.negatives - self.abstained) as f64 / negatives
-        };
-        let rejection_rate = if self.negatives == 0 {
-            0.0
-        } else {
-            self.abstained as f64 / negatives
-        };
+        let mean = |sum: f64, n: usize| (n != 0).then(|| round(sum / n as f64));
+        let rate = |count: usize, n: usize| mean(count as f64, n);
+        let false_positives = self.negatives - self.abstained;
+        let fired = self.covered + false_positives;
         json!({
             "queries": self.queries,
             "positives": self.positives,
-            "recall_at_5": round(self.recall / positives),
-            "precision_at_1": round(self.precision_at_1 / positives),
-            "precision_at_3": round(self.precision_at_3 / positives),
-            "precision_at_5": round(self.precision / positives),
-            "mrr": round(self.reciprocal_rank / positives),
-            "ndcg_at_5": round(self.ndcg / positives),
-            "retrieval_coverage": round(self.covered as f64 / positives),
-            "relevant_coverage": round(self.relevant_covered as f64 / positives),
+            "recall_at_5": mean(self.recall, self.positives),
+            "precision_at_1": mean(self.precision_at_1, self.positives),
+            "precision_at_3": mean(self.precision_at_3, self.positives),
+            "precision_at_5": mean(self.precision, self.positives),
+            "mrr": mean(self.reciprocal_rank, self.positives),
+            "ndcg_at_5": mean(self.ndcg, self.positives),
+            "retrieval_coverage": rate(self.covered, self.positives),
+            "relevant_coverage": rate(self.relevant_covered, self.positives),
             "negatives": self.negatives,
             "abstention": [self.abstained, self.negatives],
-            "false_positive_rate": round(fp_rate),
-            "correct_rejection_rate": round(rejection_rate),
-            "activation_accuracy": round(self.activation_correct as f64 / self.queries.max(1) as f64),
+            "false_positive_rate": rate(false_positives, self.negatives),
+            "correct_rejection_rate": rate(self.abstained, self.negatives),
+            "positive_abstention_rate": rate(self.positives - self.covered, self.positives),
+            "activation_coverage": rate(fired, self.queries),
+            "activation_precision": rate(self.correct_top_match, fired),
+            "activation_accuracy": rate(self.correct_top_match + self.abstained, self.queries),
         })
     }
 }
@@ -121,26 +115,19 @@ fn round(value: f64) -> f64 {
 pub fn summarize<'a>(rows: impl Iterator<Item = (&'a Query, &'a Vec<String>)>) -> Value {
     let mut groups: BTreeMap<String, Tally> = BTreeMap::new();
     for (query, returned) in rows {
+        let kind = if query.skill { "skill" } else { "concept" };
+        let split = if query.holdout {
+            "holdout"
+        } else {
+            "development"
+        };
         for key in [
             "all".to_owned(),
-            format!(
-                "{}/{}",
-                if query.skill { "skill" } else { "concept" },
-                "all"
-            ),
-            format!(
-                "{}/{}",
-                if query.skill { "skill" } else { "concept" },
-                query.category
-            ),
-            format!(
-                "split/{}",
-                if query.holdout {
-                    "holdout"
-                } else {
-                    "development"
-                }
-            ),
+            format!("{kind}/all"),
+            format!("{kind}/{}", query.category),
+            format!("split/{split}"),
+            format!("split/{split}/{kind}/all"),
+            format!("split/{split}/{kind}/{}", query.category),
         ] {
             score(groups.entry(key).or_default(), query, returned);
         }
@@ -183,6 +170,34 @@ pub fn directory_bytes(path: &std::path::Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn labelled_activation_metrics_distinguish_wrong_matches_from_abstention() {
+        use super::*;
+        let mut query = Query {
+            id: "query".into(),
+            skill: true,
+            category: "fixture".into(),
+            text: "query".into(),
+            holdout: true,
+            relevant: [("match".into(), 1)].into_iter().collect(),
+        };
+        let mut tally = Tally::default();
+        score(&mut tally, &query, &["match".into()]);
+        score(&mut tally, &query, &["wrong".into(), "match".into()]);
+        score(&mut tally, &query, &[]);
+        let positive_only = tally.json();
+        assert_eq!(positive_only["false_positive_rate"], Value::Null);
+        assert_eq!(positive_only["positive_abstention_rate"], 0.3333);
+        query.relevant.clear();
+        score(&mut tally, &query, &["wrong".into()]);
+        score(&mut tally, &query, &[]);
+        let result = tally.json();
+        assert_eq!(result["activation_coverage"], 0.6);
+        assert_eq!(result["activation_precision"], 0.3333);
+        assert_eq!(result["false_positive_rate"], 0.5);
+        assert_eq!(result["activation_accuracy"], 0.4);
+    }
+
     #[test]
     fn audit_metrics_precision_uses_five_slots() {
         use super::*;

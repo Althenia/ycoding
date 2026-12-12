@@ -39,7 +39,7 @@ const detail = `document.getElementById('machine-awake-status').textContent`
 const help = `document.querySelector('button[aria-controls="machine-awake-safety"]')`
 const caution = `(document.getElementById('machine-awake-summary') ?? document.getElementById('machine-awake-caveat'))`
 const count = (operation: "get" | "set") =>
-  `window.keepAwakeFixture.calls.filter(call => call.operation === 'machine.keepAwake.${operation}').length`
+  `window.keepAwakeFixture.calls.filter(call => call.operation === 'keepAwake.${operation}').length`
 
 async function until(page: Pick<Page, "evaluate">, expression: string) {
   for (let attempt = 0; attempt < 80; attempt += 1) {
@@ -49,16 +49,32 @@ async function until(page: Pick<Page, "evaluate">, expression: string) {
   throw new Error(`Timed out waiting for ${expression}`)
 }
 
-async function open(read = "held", theme = "light", width = 1440, height = 900) {
+async function open(read = "held", theme = "light", width = 1440, height = 900, monitoring = "unsupported") {
   if (!browser) throw new Error("Browser not started")
   const page = await browser.openPage()
   await page.setViewport(width, height)
   await page.setCoarsePointer(width < 768)
   await page.setReducedMotion(true)
-  await page.navigate(`http://127.0.0.1:${port}/verify/keep-awake-settings-fixture.html?read=${read}&theme=${theme}`)
+  await page.navigate(`http://127.0.0.1:${port}/verify/keep-awake-settings-fixture.html?read=${read}&theme=${theme}&monitoring=${monitoring}`)
   await until(page, `${control} !== null`)
   return page
 }
+
+test("machine monitoring settles without moving Settings and wraps a long build on phones", async () => {
+  const page = await open("off", "light", 320, 800, "held")
+  try {
+    await until(page, `window.keepAwakeFixture.calls.some(call => call.operation === 'monitoring.get')`)
+    const following = () => page.evaluate(`document.getElementById('following-settings').getBoundingClientRect().top`, decodeNumber)
+    const before = await following()
+    await page.evaluate(`window.keepAwakeFixture.releaseMonitoring()`)
+    await until(page, `document.querySelector('.machine-monitoring')?.textContent.includes('800 retained samples')`)
+    expect(await following()).toBe(before)
+    expect(await page.evaluate(`(() => {
+      const row = document.querySelector('.machine-monitoring'), region = row.querySelector('[aria-label="Monitoring report"]');
+      return { live: row.textContent.includes('healthy'), stale: row.textContent.includes('Historical · stale'), provider: row.textContent.includes('Provider aggregate · unavailable'), fits: document.documentElement.scrollWidth <= innerWidth && region.scrollWidth <= region.clientWidth, keyboard: region.tabIndex === 0, evidence: ['Last observed', 'Cohort warm', 'Cohort cold', '17', 'window loss unknown', 'Regression hypothesis', '25.0%', '5 retained tasks created in window', 'Recorded completed: 2', 'Recorded lost: 0'].every(text => row.textContent.includes(text)) };
+    })()`, decodeRecord)).toEqual({ live: true, stale: true, provider: true, fits: true, keyboard: true, evidence: true })
+  } finally { await page.close() }
+}, 20_000)
 
 describe("Settings Keep machine awake", () => {
   test("phone safety help exposes the whole desktop explanation without changing the switch", async () => {
@@ -183,7 +199,7 @@ describe("Settings Keep machine awake", () => {
           expect(await page.evaluate(`${control}.checked`)).toBe(true)
           expect(
             await page.evaluate(
-              `window.keepAwakeFixture.calls.find(call => call.operation === 'machine.keepAwake.set').request.input`,
+              `window.keepAwakeFixture.calls.find(call => call.operation === 'keepAwake.set').request.input`,
             ),
           ).toEqual({ enabled: true })
           expect(await page.evaluate(`JSON.stringify(localStorage)`)).toBe(before)

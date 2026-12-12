@@ -101,7 +101,7 @@ pub async fn read(
     request: v5::SessionFileReadRequest,
 ) -> Result<v5::SessionFileReadResult, Failure> {
     invocation.session(&request.params.session_id)?;
-    let (info, _) = target::session_async(&invocation).await?;
+    let info = target::session_recorded_async(&invocation).await?;
     let path = convert::domain(&request.params.path)?
         .to_utf8()
         .map_err(|_| target::error(1, "Invalid file path"))?;
@@ -111,7 +111,7 @@ pub async fn read(
         .as_lossless()
         .to_utf8()
         .map_err(|_| target::error(1, "Invalid Session directory"))?;
-    let data = ycoding_core::exec::spawn_blocking(move || {
+    let data = ycoding_core::exec::spawn_read_blocking(move || {
         read_file(Path::new(&directory), Path::new(&path))
     })
     .await

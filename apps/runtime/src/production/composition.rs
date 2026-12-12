@@ -119,6 +119,7 @@ struct Reports {
     client: ycoding_core::ycoding_store::Client,
     directory: std::path::PathBuf,
     ready: Option<watch::Receiver<bool>>,
+    operational_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -175,6 +176,8 @@ fn is_mirror_table(table: &str) -> bool {
             | resources::UsageTable::NAME
             | resources::ConsentTable::NAME
             | resources::LatencyTable::NAME
+            | resources::ProviderQuotaSnapshotTable::NAME
+            | resources::ProviderQuotaSampleTable::NAME
             | usage_cells::CellTable::NAME
             | usage_cells::LeafTable::NAME
             | usage_cells::SampleTable::NAME
@@ -197,10 +200,22 @@ fn is_usage_table(table: &str) -> bool {
         )
 }
 
+const QUOTA_SCHEDULE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn until_next_hour(now_ms: i64) -> std::time::Duration {
     let elapsed = now_ms.rem_euclid(3_600_000) as u64;
     let remaining = 3_600_000_u64.saturating_sub(elapsed).max(1_000);
     std::time::Duration::from_millis(remaining)
+}
+
+fn next_usage_wait(now_ms: i64, needs_retry: bool, has_locations: bool) -> std::time::Duration {
+    if needs_retry {
+        std::time::Duration::from_secs(30)
+    } else if has_locations {
+        until_next_hour(now_ms).min(QUOTA_SCHEDULE_INTERVAL)
+    } else {
+        until_next_hour(now_ms)
+    }
 }
 
 #[derive(Clone)]
@@ -215,15 +230,25 @@ impl Composition {
     pub fn start() -> Result<Self, Failure> {
         Self::build(None)
     }
+    #[cfg(test)]
     pub fn start_reports(
         client: ycoding_core::ycoding_store::Client,
         directory: std::path::PathBuf,
         ready: Option<watch::Receiver<bool>>,
     ) -> Result<Self, Failure> {
+        Self::start_reports_for_version(client, directory, ready, None)
+    }
+    pub fn start_reports_for_version(
+        client: ycoding_core::ycoding_store::Client,
+        directory: std::path::PathBuf,
+        ready: Option<watch::Receiver<bool>>,
+        operational_version: Option<String>,
+    ) -> Result<Self, Failure> {
         Self::build(Some(Reports {
             client,
             directory,
             ready,
+            operational_version,
         }))
     }
     fn build(reports: Option<Reports>) -> Result<Self, Failure> {
@@ -465,7 +490,6 @@ impl Composition {
 struct Maintainer {
     wake: Wake,
     task: Option<JoinHandle<()>>,
-    _probe: crate::liveness::ProbeGuard,
 }
 
 /// Runs one unit of report-worker work, logging a panic as a failed attempt so the worker
@@ -511,8 +535,6 @@ fn start_analytics(
     runtime: CompositionHandle,
 ) -> Option<Maintainer> {
     let signal = wake.clone();
-    let exited = crate::liveness::Tripwire::new();
-    let failed = exited.clone();
     match std::thread::Builder::new()
         .name("ycoding-analytics-rebuild".into())
         .spawn(move || {
@@ -521,16 +543,12 @@ fn start_analytics(
             }));
             if outcome.is_err() {
                 tracing::error!("analytics maintainer panicked; report reads remain unavailable");
-                failed.trip();
+                crate::monitoring_provider::clear();
             }
         }) {
         Ok(task) => Some(Maintainer {
             wake,
             task: Some(task),
-            _probe: crate::liveness::register_probe(
-                "analytics_maintainer",
-                Arc::new(move |bound| exited.tripped(bound).then_some("worker_exited")),
-            ),
         }),
         Err(error) => {
             tracing::error!(
@@ -552,6 +570,7 @@ fn maintain(
         client,
         directory,
         ready,
+        operational_version,
     } = reports;
     if let Some(mut ready) = ready {
         let admitted = runtime
@@ -576,15 +595,26 @@ fn maintain(
             return;
         }
     }
+    let build = operational_version
+        .as_ref()
+        .and_then(|_| ycoding_core::observability::executable_build_digest());
     let engine = loop {
         if wake.stopped.load(Ordering::Acquire) {
             return;
         }
         let started = std::time::Instant::now();
-        match ycoding_core::ycoding_store::analytics::reports::start(
-            client.clone(),
-            directory.clone(),
-        ) {
+        use ycoding_core::ycoding_store::analytics::{Engine, reports};
+        let opened = match operational_version.as_deref() {
+            Some(version) => Engine::start_with_operations(
+                client.clone(),
+                &directory,
+                reports::SOURCES,
+                version,
+                build.as_deref().unwrap_or_default(),
+            ),
+            None => reports::start(client.clone(), &directory),
+        };
+        match opened {
             Ok(engine) => {
                 crate::launch::startup_stage("analytics_open", started);
                 break engine;
@@ -601,7 +631,10 @@ fn maintain(
     };
     let handle = engine.handle();
     use ycoding_core::ycoding_store::{
-        analytics::{Maintenance, PresentationChange},
+        analytics::{
+            Maintenance, PresentationChange,
+            operations::{self, Metric, Outcome},
+        },
         usage_cells,
     };
     let signal = wake.clone();
@@ -637,7 +670,9 @@ fn maintain(
         if let Err(error) = usage {
             tracing::error!("Usage preparation failed to start ({error})");
         }
+        let mut provider_due = std::time::Instant::now();
         while !wake.stopped.load(Ordering::Acquire) {
+            let maintenance_started = std::time::Instant::now();
             let mut needs_retry = false;
             let result = contained("analytics maintenance", || {
                 if !usage_cells::ready(&client.snapshot()?)? {
@@ -650,7 +685,32 @@ fn maintain(
                     .maintain()
                     .map(|maintenance| (Some(maintenance), false))
             });
+            if matches!(&result, Some(Ok((Some(Maintenance::Pending), _))))
+                || !matches!(&result, Some(Ok(_)))
+            {
+                operations::record(
+                    Metric::AnalyticsRebuild,
+                    maintenance_started.elapsed().as_micros() as u64,
+                    if matches!(&result, Some(Ok(_))) {
+                        Outcome::Ok
+                    } else {
+                        Outcome::Failed
+                    },
+                );
+            }
             match result {
+                Some(Ok((Some(Maintenance::Complete), _)))
+                    if operational_version.is_some()
+                        && std::time::Instant::now() >= provider_due =>
+                {
+                    provider_due = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    if let Some(bytes) = client.physical_storage_bytes() {
+                        operations::record(Metric::StoreBytes, bytes, Outcome::Ok);
+                    }
+                    if crate::monitoring_provider::refresh(&client, &handle).is_err() {
+                        tracing::debug!("provider monitoring preparation unavailable");
+                    }
+                }
                 Some(Ok((Some(Maintenance::Pending), _))) => {
                     std::thread::yield_now();
                     continue;
@@ -662,7 +722,7 @@ fn maintain(
                 }
                 None => needs_retry = true,
             }
-            let wait = if needs_retry {
+            let wait = if needs_retry || operational_version.is_some() {
                 mirror_incoming.recv_timeout(std::time::Duration::from_secs(30))
             } else {
                 mirror_incoming
@@ -674,6 +734,9 @@ fn maintain(
             }
         }
     });
+    if operational_version.is_some() {
+        crate::monitoring_provider::clear();
+    }
     if let Err(error) = engine.shutdown() {
         tracing::error!("analytics shutdown failed ({error:?})");
     }
@@ -777,6 +840,7 @@ fn maintain_usage(
             continue;
         }
         let mut needs_retry = false;
+        let mut has_locations = false;
         use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
         match contained("usage fact backfill", || facts::seed_batch(client)) {
             Some(Ok(Maintenance::Pending)) => {
@@ -847,6 +911,7 @@ fn maintain_usage(
                     .and_then(|locations| locations.upgrade())
                 {
                     let sets = locations.current_sets();
+                    has_locations = sets.iter().any(|set| set.production.is_some());
                     source.quota.retain_publications(
                         &sets
                             .iter()
@@ -963,11 +1028,7 @@ fn maintain_usage(
                 }
             }
         }
-        let wait_timeout = if needs_retry {
-            std::time::Duration::from_secs(30)
-        } else {
-            until_next_hour(crate::ids::now_millis())
-        };
+        let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, has_locations);
         if matches!(
             incoming.recv_timeout(wait_timeout),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
@@ -1136,6 +1197,22 @@ mod tests {
         assert_eq!(
             until_next_hour(1_800_000),
             std::time::Duration::from_millis(1_800_000)
+        );
+        assert_eq!(
+            next_usage_wait(1_800_000, false, false),
+            std::time::Duration::from_millis(1_800_000)
+        );
+        assert_eq!(
+            next_usage_wait(1_800_000, false, true),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_usage_wait(3_590_000, false, true),
+            std::time::Duration::from_millis(10_000)
+        );
+        assert_eq!(
+            next_usage_wait(1_800_000, true, true),
+            std::time::Duration::from_secs(30)
         );
     }
 }

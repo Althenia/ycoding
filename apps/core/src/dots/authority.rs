@@ -273,7 +273,8 @@ impl Admission {
         store: &crate::session::store::Service,
         mut request: crate::session::pending::Request,
     ) -> Result<crate::session::pending::Admitted, ycoding_store::Error> {
-        self.validate(store, Some(&request.session_id))?;
+        self.validation_receipt(store, Some(&request.session_id))?
+            .await?;
         if let ycoding_schema::session_pending::Message::User(user) = &mut request.input {
             let previous = user.data.metadata.take().unwrap_or_default();
             let mut metadata = ycoding_schema::JsonObject::new();
@@ -304,12 +305,18 @@ impl Admission {
         store: &crate::session::store::Service,
         owner: Option<&session::Id>,
     ) -> Result<(), ycoding_store::Error> {
+        self.validation_receipt(store, owner)?.wait()
+    }
+    pub(super) fn validation_receipt(
+        &self,
+        store: &crate::session::store::Service,
+        owner: Option<&session::Id>,
+    ) -> Result<ycoding_store::Receipt<()>, ycoding_store::Error> {
         let admission = self.clone();
         let owner = owner.cloned();
         store
             .client
-            .submit(move |tx| admission.validate_in(tx, owner.as_ref()))?
-            .wait()
+            .submit(move |tx| admission.validate_in(tx, owner.as_ref()))
     }
     pub fn validate_in(
         &self,

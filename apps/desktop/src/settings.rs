@@ -569,10 +569,14 @@ pub(crate) async fn backend(
             .await
             .map(|(_, rules)| rules)
     };
-    let (keep_awake, telemetry, saved_permissions) = futures_util::join!(
+    let (keep_awake, telemetry, saved_permissions, monitoring) = futures_util::join!(
         workspace.read(&lease, "keepAwake.get", machine(), json!({})),
         workspace.read(&lease, "telemetry.consent.get", machine(), json!({})),
-        permissions
+        permissions,
+        crate::runtime::timeout(
+            TELEMETRY_READ_TIMEOUT,
+            workspace.read(&lease, "monitoring.get", machine(), json!({}))
+        )
     );
     let keep_awake = keep_awake.and_then(|reply| awake(field(&reply, "data")?));
     let telemetry = telemetry.and_then(|reply| consent(field(&reply, "data")?));
@@ -603,6 +607,12 @@ pub(crate) async fn backend(
             keep_awake: read(keep_awake),
             telemetry: read(telemetry),
             samples,
+            monitoring: read(
+                monitoring
+                    .map_err(|_| WorkspaceError::Read("Operational monitoring timed out."))
+                    .and_then(|result| result)
+                    .and_then(|reply| field(&reply, "data").map(ycoding_client::monitoring::lines)),
+            ),
             saved_permissions: read(saved_permissions),
         },
     })
@@ -683,4 +693,55 @@ pub(crate) async fn apply_backend_change(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod monitoring_presentation_tests {
+    use serde_json::json;
+    use ycoding_client::monitoring::lines;
+
+    #[test]
+    fn reports_live_history_and_missing_optional_values() {
+        let lines = lines(&json!({"scope":"machine", "live":{"state":"stalled", "observedAtMs":12}, "historical":{"availability":"stale", "rows":[{"metric":"queue", "samples":3, "mean":2.0, "unit":"ms"}]}, "provider":{"availability":"fresh", "completed":2}})).join("\n");
+        assert!(lines.contains("state: stalled"));
+        assert!(lines.contains("availability: stale"));
+        assert!(lines.contains("retained samples: 3"));
+        assert!(lines.contains("unit: ms"));
+        assert!(lines.contains("completed: 2"));
+        assert!(!lines.contains("failed:"));
+        assert!(lines.contains("Incident count: 0"));
+        assert!(!lines.contains("p95:"));
+        assert!(!lines.contains("non-OK samples:"));
+    }
+
+    #[test]
+    fn displays_recorded_task_states_and_partial_capture_separately() {
+        let lines = lines(&json!({
+            "scope": "machine", "live": {"state": "healthy", "observedAtMs": 30},
+            "historical": {"availability": "fresh", "droppedSamples": 7, "regressions": [{
+                "metric": "snapshot_lookup", "baselineVersion": "1", "matchedHours": 2,
+                "baselineSamples": 42, "currentSamples": 38, "changeFraction": 0.27
+            }]},
+            "tasks": {"availability": "stale", "samples": 5, "completed": 2, "lost": 0},
+        }))
+        .join(
+            "
+",
+        );
+        assert!(lines.contains("generation-wide dropped samples: 7"));
+        assert!(lines.contains("Partial generation capture; window loss unknown"));
+        assert!(lines.contains("Regression hypothesis: metric: snapshot_lookup"));
+        assert!(lines.contains("Change: 27.0% · Not a causal finding"));
+        assert!(lines.contains("retained tasks created in window: 5"));
+        assert!(lines.contains("recorded completed: 2 · recorded lost: 0"));
+        assert!(!lines.contains("unknown state:"));
+    }
+
+    #[test]
+    fn unavailable_history_does_not_invent_counts() {
+        let lines = lines(&json!({"scope":"machine", "live":{"state":"healthy", "observedAtMs":1}, "historical":{"availability":"unavailable"}})).join("\n");
+        assert!(lines.contains("state: healthy"));
+        assert!(lines.contains("availability: unavailable"));
+        assert!(!lines.contains("count:"));
+    }
 }

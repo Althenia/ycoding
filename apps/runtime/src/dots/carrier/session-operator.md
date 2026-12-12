@@ -24,7 +24,7 @@ Use the built-in `ycoding_app` MCP server (`mcp__ycoding_app__*` tools, provisio
 
 1. Call `mcp__ycoding_app__project_list`, `mcp__ycoding_app__project_inventory`, or `mcp__ycoding_app__workspace_list`, then `mcp__ycoding_app__session_list`, `mcp__ycoding_app__session_active`, or `mcp__ycoding_app__session_outstanding`.
 2. Call `mcp__ycoding_app__session_get` on the selected Session and verify its title and directory.
-3. Call `mcp__ycoding_app__session_tools_list` with `sessionID` to discover current model tools; invoke them through `mcp__ycoding_app__session_tool_call` with the exact tool name, input, Session ID, and a fresh `requestID`. `subagent_control` is available only when the Session exposes it.
+3. Call `mcp__ycoding_app__session_tools_list` with `sessionID` to discover all Session built-in and MCP tools (`shell`, `read`, `write`, `edit`, `patch`, `grep`, `glob`, `lsp`, `memory`, `worktree`, `webfetch`, `websearch`, `browser`, `computer`, `interaction`, `project`, `todowrite`, `subagent`, `subagent_control`, `execute`); invoke them through `mcp__ycoding_app__session_tool_call` with `name`, `input`, `sessionID`, and a fresh `requestID`.
 
 ## Session lifecycle, Dot Sessions, and Projects
 

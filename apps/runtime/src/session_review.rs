@@ -83,10 +83,7 @@ pub async fn list(
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     let reviews = core.reviews.clone();
-    let items = ycoding_core::exec::spawn_blocking(move || reviews.list(&id))
-        .await
-        .map_err(|_| Failure::Unavailable("Session review unavailable".into()))?
-        .map_err(failure)?;
+    let items = reviews.list_staged_async(&id).await.map_err(failure)?;
     Ok(v5::SessionReviewListResult {
         data: v5::SessionReviewListResultData {
             items: items.iter().map(item_wire).collect::<Result<_, _>>()?,

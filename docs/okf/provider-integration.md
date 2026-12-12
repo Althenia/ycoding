@@ -25,12 +25,15 @@ sources:
   resource: repo:///docs/acp-agent-backends-plan.md
 - id: acp-lang
   resource: repo:///apps/core/src/resources/acp/language.rs
+- id: fallback-doc
+  resource: repo:///docs/runtime.md#model-fallback
+- id: monitoring-spec
+  resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-11T00:39:15Z'
+  at: '2026-12-11T07:40:16Z'
 verified: []
 ---
-
 
 ## Provider Request Lowering
 
@@ -115,6 +118,8 @@ A cache optimization is incomplete if it lowers correctness or hides provider er
 
 Provider usage diagnostics must not block model execution or expose credentials.[^product-dir]
 
+Operational `model_fallback` counts a committed reroute incident, not a skipped candidate or proof that the replacement answered. Machine-wide prepared provider rows use existing request observations without returning provider or request identifiers; latency and throughput carry their own sample counts. These operational counts do not change routing or replace Session request diagnostics.[^fallback-doc][^monitoring-spec]
+
 ## Related Concepts
 
 - [Component Architecture and Ownership](./architecture.md)
@@ -130,3 +135,5 @@ Provider usage diagnostics must not block model execution or expose credentials.
 [^acp-lang]: repo:///apps/core/src/resources/acp/language.rs
 [^config-doc]: repo:///docs/configuration.md
 [^product-dir]: repo:///docs/product-direction.md
+[^fallback-doc]: repo:///docs/runtime.md#model-fallback
+[^monitoring-spec]: repo:///specs/operational-monitoring.md

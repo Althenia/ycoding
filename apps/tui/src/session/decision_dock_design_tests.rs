@@ -1996,6 +1996,7 @@ fn decision_gallery_capture() {
         &["Pending decisions", "echo preview-target", "Target branch"],
     );
     b1.decisions.clear();
+    b1.settle_location_forms(Ok(Vec::new()));
     let c = modal_crop(&b1, (100, 28));
     record(
         "B1.2",

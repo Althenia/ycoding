@@ -47,6 +47,7 @@ pub enum Predecessor {
     BeforeArtifactRemoval,
     BeforeUsageFacts,
     UsageFacts,
+    ProviderQuota,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,8 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "consumer_cursor",
     "workspace_view",
     "workspace_view_source",
+    "provider_quota_snapshot",
+    "provider_quota_sample",
 ];
 
 type Convert = fn(&[u8]) -> Result<Vec<u8>, Error>;
@@ -142,12 +145,12 @@ fn upgrade_open(
     let predecessor = Predecessor::identify(&manifest)?;
     let metadata = inspect(&read, predecessor.catalog()?)?;
     let mut budget = decimal::Budget::default();
-    let decimals = if predecessor == Predecessor::UsageFacts && decimal::current_layout(&read)? {
+    let decimals = if predecessor == Predecessor::ProviderQuota && decimal::current_layout(&read)? {
         None
     } else {
         decimal::prepare(&read, predecessor.catalog()?, &mut budget)?
     };
-    let outcome = if predecessor == Predecessor::UsageFacts
+    let outcome = if predecessor == Predecessor::ProviderQuota
         || (predecessor == Predecessor::BeforeUsageFacts && decimals.is_some())
     {
         Predecessor::BeforeNonnegativeUsageCost
@@ -421,13 +424,22 @@ impl Pruned {
 
 impl Predecessor {
     fn backup_path(self, database: &Path) -> std::path::PathBuf {
-        if self == Self::BeforeUsageFacts {
-            return backup::catalog_upgrade_path(
-                database,
-                native::catalog(DatabaseKind::Core).version,
-            );
+        match self {
+            Self::BeforeUsageFacts | Self::UsageFacts => {
+                backup::catalog_upgrade_path(database, native::catalog(DatabaseKind::Core).version)
+            }
+            Self::BeforeAnalytics
+            | Self::BeforeIncidents
+            | Self::BeforeMcpEvents
+            | Self::BeforeUsage
+            | Self::BeforeSessionOrigin
+            | Self::BeforeSessionScope
+            | Self::BeforeUsageDecimal
+            | Self::BeforeNonnegativeUsageCost
+            | Self::BeforeArtifactRemoval
+            | Self::BeforeExternalInvocation
+            | Self::ProviderQuota => backup::upgrade_path(database),
         }
-        backup::upgrade_path(database)
     }
 
     fn identify(manifest: &[u8]) -> Result<Self, Error> {
@@ -437,10 +449,12 @@ impl Predecessor {
     fn pinned(manifest: &[u8]) -> Option<Self> {
         let target = native::catalog(DatabaseKind::Core);
         if manifest == target.manifest() {
+            return Some(Self::ProviderQuota);
+        }
+        if manifest == Catalog::new(6, before_provider_quota_tables()).manifest() {
             return Some(Self::UsageFacts);
         }
-        if manifest == Catalog::new(target.version, before_external_invocation_tables()).manifest()
-        {
+        if manifest == Catalog::new(6, before_external_invocation_tables()).manifest() {
             return Some(Self::BeforeExternalInvocation);
         }
         if manifest == Catalog::new(5, legacy_analytics_tables()).manifest() {
@@ -466,7 +480,7 @@ impl Predecessor {
     }
 
     fn catalog(self) -> Result<Catalog, Error> {
-        if self == Self::UsageFacts {
+        if self == Self::ProviderQuota {
             return Ok(native::catalog(DatabaseKind::Core));
         }
         static BEFORE_ANALYTICS_TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
@@ -494,11 +508,11 @@ impl Predecessor {
             "mcp_event_outbox",
         ];
         let (tables, removed, version) = match self {
+            Self::UsageFacts => {
+                return Ok(Catalog::new(6, before_provider_quota_tables()));
+            }
             Self::BeforeExternalInvocation => {
-                return Ok(Catalog::new(
-                    native::catalog(DatabaseKind::Core).version,
-                    before_external_invocation_tables(),
-                ));
+                return Ok(Catalog::new(6, before_external_invocation_tables()));
             }
             Self::BeforeAnalytics => (&BEFORE_ANALYTICS_TABLES, ANALYTICS, 1),
             Self::BeforeIncidents => (&BEFORE_INCIDENTS_TABLES, INCIDENTS, 1),
@@ -511,7 +525,7 @@ impl Predecessor {
                 (&BEFORE_NONNEGATIVE_USAGE_COST_TABLES, &[] as &[&str], 5)
             }
             Self::BeforeArtifactRemoval => (&BEFORE_ARTIFACT_REMOVAL_TABLES, &[] as &[&str], 5),
-            Self::UsageFacts => unreachable!(),
+            Self::ProviderQuota => unreachable!(),
         };
         let artifacts = !matches!(
             self,
@@ -553,46 +567,79 @@ impl Predecessor {
     }
 
     fn converter(self, table: &str) -> Option<Convert> {
-        match (self, table) {
-            (Self::BeforeAnalytics, "session_task") => Some(task_without_usage),
-            (_, "session_task") => Some(task),
-            (
-                Self::BeforeUsageDecimal
-                | Self::BeforeNonnegativeUsageCost
-                | Self::BeforeArtifactRemoval
-                | Self::BeforeUsageFacts
-                | Self::UsageFacts,
-                _,
-            ) => None,
-            (Self::BeforeExternalInvocation, _) => None,
-            (Self::BeforeAnalytics, "session") => Some(session),
-            (Self::BeforeAnalytics, "session_compaction_job") => Some(job),
-            (Self::BeforeAnalytics, "session_provider_request") => Some(request),
-            (Self::BeforeSessionScope, "session") => Some(session_without_scope),
-            (_, "session") => Some(session_without_origin),
-            _ => None,
+        match self {
+            Self::ProviderQuota | Self::UsageFacts => None,
+            Self::BeforeExternalInvocation
+            | Self::BeforeUsageFacts
+            | Self::BeforeArtifactRemoval
+            | Self::BeforeNonnegativeUsageCost
+            | Self::BeforeUsageDecimal => match table {
+                "session_task" => Some(task),
+                _ => None,
+            },
+            Self::BeforeSessionScope => match table {
+                "session_task" => Some(task),
+                "session" => Some(session_without_scope),
+                _ => None,
+            },
+            Self::BeforeSessionOrigin
+            | Self::BeforeUsage
+            | Self::BeforeMcpEvents
+            | Self::BeforeIncidents => match table {
+                "session_task" => Some(task),
+                "session" => Some(session_without_origin),
+                _ => None,
+            },
+            Self::BeforeAnalytics => match table {
+                "session_task" => Some(task_without_usage),
+                "session" => Some(session),
+                "session_compaction_job" => Some(job),
+                "session_provider_request" => Some(request),
+                _ => None,
+            },
         }
     }
 
     fn backfills_origins(self) -> bool {
-        !matches!(
-            self,
-            Self::BeforeExternalInvocation
-                | Self::BeforeSessionScope
-                | Self::BeforeUsageDecimal
-                | Self::BeforeNonnegativeUsageCost
-                | Self::BeforeArtifactRemoval
-                | Self::BeforeUsageFacts
-                | Self::UsageFacts
-        )
+        match self {
+            Self::BeforeAnalytics
+            | Self::BeforeIncidents
+            | Self::BeforeMcpEvents
+            | Self::BeforeUsage
+            | Self::BeforeSessionOrigin => true,
+            Self::BeforeSessionScope
+            | Self::BeforeUsageDecimal
+            | Self::BeforeNonnegativeUsageCost
+            | Self::BeforeArtifactRemoval
+            | Self::BeforeUsageFacts
+            | Self::BeforeExternalInvocation
+            | Self::UsageFacts
+            | Self::ProviderQuota => false,
+        }
     }
+}
+
+fn before_provider_quota_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        native::catalog(DatabaseKind::Core)
+            .tables()
+            .iter()
+            .copied()
+            .filter(|table| {
+                !matches!(
+                    table.name,
+                    "provider_quota_snapshot" | "provider_quota_sample"
+                )
+            })
+            .collect()
+    })
 }
 
 fn before_external_invocation_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
-        native::catalog(DatabaseKind::Core)
-            .tables()
+        before_provider_quota_tables()
             .iter()
             .copied()
             .filter(|table| table.name != "external_invocation")
@@ -628,6 +675,8 @@ fn legacy_analytics_tables() -> &'static [TableDeclaration] {
                     "external_invocation",
                     crate::session::AdmissionReceiptTable::NAME,
                     crate::session::AttachmentRetirementTable::NAME,
+                    "provider_quota_snapshot",
+                    "provider_quota_sample",
                 ]
                 .contains(&table.name)
             })
@@ -887,6 +936,7 @@ fn derive(
         prompt_cache_key: LosslessString::from_utf16(
             request.prompt_cache_key.code_units().take(8).collect(),
         ),
+        usage_reported: request.usage_reported,
         cache_read_reported: request.cache_read_reported,
         tokens: request.tokens.clone(),
         cost: request.cost,
@@ -1177,7 +1227,7 @@ frozen!(job, JobTable, Job, { usage_anchor: None }, {
     manifest_digest: Option<LosslessString>, error_code: Option<LosslessString>, error_message: Option<LosslessString>, time_created: i64, time_started: Option<i64>, time_ended: Option<i64>
 });
 
-frozen!(request, RequestTable, Request, { usage_anchor: None, outcome: None }, {
+frozen!(request, RequestTable, Request, { usage_anchor: None, outcome: None, usage_reported: None }, {
     id: LosslessString, session_id: LosslessString, input_id: Option<LosslessString>, assistant_message_id: Option<LosslessString>,
     connection_identity_digest: Option<LosslessString>, source: LosslessString, agent: LosslessString, model: Document<model::Ref>,
     route_id: LosslessString, prompt_cache_key: LosslessString, system_digest: LosslessString, tool_digest: LosslessString,
@@ -1359,6 +1409,7 @@ mod mcp_events_tests {
             attempts: 2,
             invalidation: s("first-request"),
             continuation: s("full"),
+            usage_reported: Some(1),
             cache_read_reported: Some(1),
             timing: None,
             cost: Some(0.25),
@@ -1519,7 +1570,16 @@ mod mcp_events_tests {
             if name == SessionTable::NAME {
                 let current = records
                     .iter()
-                    .map(|(key, value)| (key.clone(), [value.as_slice(), &[0], BOUND].concat()))
+                    .map(|(key, value)| {
+                        let (version, body) = crate::compression::decode_framed(value).unwrap();
+                        (
+                            key.clone(),
+                            crate::compression::encode_framed(
+                                version,
+                                &[body.as_ref(), &[0], BOUND].concat(),
+                            ),
+                        )
+                    })
                     .collect::<Vec<_>>();
                 assert_eq!(&after[name], &current, "{name}");
                 continue;
@@ -1567,11 +1627,158 @@ mod mcp_events_tests {
 
     #[test]
     fn immediate_pre_external_catalog_has_a_pinned_upgrade() {
-        let catalog = Catalog::new(target().version, super::before_external_invocation_tables());
+        let catalog = Catalog::new(6, super::before_external_invocation_tables());
         assert_eq!(
             Predecessor::identify(&catalog.manifest()).unwrap(),
             Predecessor::BeforeExternalInvocation
         );
+    }
+
+    #[test]
+    fn immediate_pre_provider_quota_catalog_upgrades_to_current_with_new_tables() {
+        let predecessor = Catalog::new(6, super::before_provider_quota_tables());
+        assert_eq!(
+            Predecessor::identify(&predecessor.manifest()).unwrap(),
+            Predecessor::UsageFacts
+        );
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let store = Store::initialize(&path, Options::core(), predecessor, identity()).unwrap();
+        let task = super::Task {
+            session_id: s("ses_child"),
+            parent_id: s("ses_parent"),
+            parent_assistant_message_id: Some(s("msg_parent")),
+            tool_call_id: Some(s("call_child")),
+            source: Some(
+                Document::from_domain(&ycoding_schema::tool_invocation::Source::Assistant(
+                    ycoding_schema::tool_invocation::AssistantSource {
+                        message_id: ycoding_schema::session_message::Id::new("msg_parent").unwrap(),
+                        call_id: s("call_child"),
+                    },
+                ))
+                .unwrap(),
+            ),
+            invocation_id: Some(s("call_child")),
+            input_id: s("input_child"),
+            description: s("Child task"),
+            agent: s("build"),
+            model: Document::new(
+                ycoding_schema::parse_json(r#"{"providerID":"test","id":"test"}"#).unwrap(),
+            )
+            .unwrap(),
+            prompt_digest: s("digest"),
+            background: 1,
+            delivery: s("steer"),
+            state: s("running"),
+            progress: None,
+            progress_time: None,
+            question_id: None,
+            question: None,
+            question_data: None,
+            question_time: None,
+            attempt_started: 1,
+            owner_pid: None,
+            owner_started: None,
+            revision: 1,
+            time_created: 1,
+            time_updated: 1,
+            usage_anchor: None,
+        };
+        let seeded_task = task.clone();
+        store
+            .submit(move |tx| {
+                crate::project::ProjectTable::insert(
+                    tx,
+                    &crate::project::Project {
+                        id: s("prj_synthetic"),
+                        worktree: s("/synthetic-project"),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        commands: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: Vec::new(),
+                    },
+                )?;
+                let make_session = |id: &str, parent_id: Option<&str>| Session {
+                    id: s(id),
+                    project_id: s("prj_synthetic"),
+                    workspace_id: None,
+                    parent_id: parent_id.map(s),
+                    fork_session_id: None,
+                    fork_message_id: None,
+                    fork_seq: None,
+                    directory: s("/synthetic-project"),
+                    path: None,
+                    title: s(id),
+                    cost: 0.0,
+                    tokens_input: 0,
+                    tokens_output: 0,
+                    tokens_reasoning: 0,
+                    tokens_cache_read: 0,
+                    tokens_cache_write: 0,
+                    revert: None,
+                    permission: None,
+                    autonomy: None,
+                    autonomy_revision: 0,
+                    orchestration_revision: 0,
+                    agent: Some(s("build")),
+                    model: None,
+                    profile_binding: None,
+                    daybreak: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_archived: None,
+                    time_active: None,
+                    time_pinned: None,
+                    time_suspended: None,
+                    usage_pruned_through: None,
+                    origin: None,
+                    scope: super::bound(),
+                };
+                SessionTable::insert(tx, &make_session("ses_parent", None))?;
+                SessionTable::insert(tx, &make_session("ses_child", Some("ses_parent")))?;
+                TaskTable::insert(tx, &seeded_task)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store.shutdown().unwrap();
+        assert!(Store::open(&path, Options::core(), target()).is_err());
+        assert_eq!(
+            run(&path).unwrap(),
+            Outcome::Upgraded(Predecessor::UsageFacts)
+        );
+        let store = Store::open(&path, Options::core(), target()).unwrap();
+        assert_eq!(store.metadata(), &identity());
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .get::<TaskTable>(&TaskTable::primary_key(&task))
+                .unwrap(),
+            Some(task)
+        );
+        store.shutdown().unwrap();
+        assert_eq!(run(&path).unwrap(), Outcome::Current);
+    }
+
+    #[test]
+    fn current_and_additive_predecessors_attach_no_legacy_row_converters() {
+        for predecessor in [Predecessor::UsageFacts, Predecessor::ProviderQuota] {
+            for table in target().tables() {
+                assert!(
+                    predecessor.converter(table.name).is_none(),
+                    "{predecessor:?} must not apply a legacy row converter to {}",
+                    table.name
+                );
+            }
+            assert!(!predecessor.backfills_origins());
+        }
     }
 
     #[test]

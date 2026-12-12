@@ -122,6 +122,8 @@ const USAGE_VIEWS: &[&str] = &[
     "external_invocation",
     "session_admission_receipt",
     "session_attachment_retirement",
+    "provider_quota_snapshot",
+    "provider_quota_sample",
 ];
 
 pub fn predecessor_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {

@@ -104,6 +104,7 @@ async fn first_usage_read_returns_the_persisted_totals_from_the_proactively_prep
         attempts: 1,
         invalidation: "first-request".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         timing: None,
         cost: None,

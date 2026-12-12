@@ -226,7 +226,8 @@ pub(crate) struct App {
     pub changes_status: String,
     pub pending_target: Option<String>,
     pub decisions: Vec<decision::Pending>,
-    forms_fresh: bool,
+    pub(crate) forms_fresh: bool,
+    pub(crate) forms_error: Option<String>,
     decision_order: BTreeMap<decision::Identity, u64>,
     decision_arrivals: u64,
     pub decision_draft: Option<DecisionDraft>,
@@ -334,6 +335,7 @@ pub(crate) enum DecisionState {
     Active,
     Submitting,
     Syncing,
+    StaleLocationForm,
     Uncertain,
     Settled,
 }
@@ -378,6 +380,10 @@ enum Identity {
     Agent(String, String),
     Autonomy(String, String),
     AutonomyDefault(&'static str, &'static str),
+}
+
+fn is_location_form_decision(identity: &Identity) -> bool {
+    matches!(identity, Identity::Decision(id) if id.kind == decision::Kind::Form && id.owner_session().is_none())
 }
 
 struct AutonomyFence {
@@ -884,7 +890,7 @@ enum Reply {
     Shells(u64, io::Result<Vec<shell::Shell>>),
     Output(u64, u64, io::Result<shell::Output>),
     VerifyKill(u64, u64, shell::Shell, io::Result<Value>),
-    Write(u64, Mutation, Result<Value, Settlement>),
+    Write(u64, Mutation, Option<Location>, Result<Value, Settlement>),
     Chrome(u64, Chrome),
     Completion(
         Location,
@@ -949,6 +955,7 @@ enum Reply {
     ),
     Navigate(u64, crate::navigate::Outcome),
     System(crate::system::Outcome),
+    RenderTelemetry,
     Skills(u64, crate::skills::Outcome),
     Switcher(u64, crate::switcher::Outcome),
     DotThread(crate::dot_thread::Outcome),
@@ -1232,6 +1239,7 @@ enum Action {
     Changes,
     Older,
     Refresh,
+    RefreshForms,
     Create(Option<Prompt>),
     Send(#[cfg_attr(not(test), allow(dead_code))] Prompt),
     RetrySend,
@@ -2376,6 +2384,7 @@ impl App {
             pending_target: None,
             decisions: Vec::new(),
             forms_fresh: false,
+            forms_error: None,
             decision_order: BTreeMap::new(),
             decision_arrivals: 0,
             decision_draft: None,
@@ -2854,6 +2863,7 @@ impl App {
         if self.location == location {
             return;
         }
+        self.retire_location_forms();
         self.location = location;
         self.branch = None;
         self.list.clear();
@@ -3144,8 +3154,9 @@ impl App {
         self.usage_tree = None;
         self.pending_target = None;
         self.modal = Modal::None;
-        self.decisions.clear();
-        self.decision_order.clear();
+        self.decisions.retain(|request| request.location.is_some());
+        self.decision_order
+            .retain(|id, _| self.decisions.iter().any(|request| request.identity == *id));
         self.decision_draft = None;
         self.collapsed_decision = None;
         self.review_drafts.clear();
@@ -3227,7 +3238,6 @@ impl App {
     fn resubscribed(&mut self) {
         self.fresh = false;
         self.receipt_refreshed = false;
-        self.forms_fresh = false;
         self.transcript.reset_execution_observation();
         self.composer.dirty = true;
         if let Some(swarm) = &mut self.rail_swarm {
@@ -3325,7 +3335,7 @@ impl App {
                     && self.busy.is_none()
                     && (self.decision_draft.as_ref().is_some_and(|draft| {
                         draft.request.identity == *id
-                            && self.decisions.iter().any(|current| draft.matches(current))
+                            && self.decision_state(draft) == DecisionState::Active
                     }) || self
                         .review_delete_target(id)
                         .and_then(|request| request.delete_review().ok())
@@ -5509,6 +5519,9 @@ impl App {
                             self.open_decision(request);
                         }
                     }
+                    Key::Ctrl('r') if self.online && !self.forms_fresh => {
+                        return Action::RefreshForms;
+                    }
                     Key::Ctrl('r') => return Action::Refresh,
                     _ => {}
                 }
@@ -6685,6 +6698,14 @@ impl App {
         if self.uncertain.contains(&identity) {
             return DecisionState::Uncertain;
         }
+        if draft
+            .request
+            .location
+            .as_ref()
+            .is_some_and(|location| !self.online || !self.forms_fresh || location != &self.location)
+        {
+            return DecisionState::StaleLocationForm;
+        }
         if !self.online {
             return DecisionState::Syncing;
         }
@@ -6701,9 +6722,19 @@ impl App {
         )
     }
 
-    pub(crate) fn review_feedback<'a>(&self, draft: &'a DecisionDraft) -> Option<(&'a str, bool)> {
+    pub(crate) fn review_feedback<'a>(
+        &'a self,
+        draft: &'a DecisionDraft,
+    ) -> Option<(&'a str, bool)> {
         match self.decision_state(draft) {
             DecisionState::Submitting => return Some(("Submitting decision…", false)),
+            DecisionState::StaleLocationForm => {
+                return if self.online {
+                    self.forms_error.as_deref().map(|error| (error, true))
+                } else {
+                    None
+                };
+            }
             DecisionState::Uncertain => {
                 return Some((
                     "Decision outcome uncertain. This request will not be repeated.",
@@ -6871,6 +6902,16 @@ impl App {
             self.modal = Modal::None;
             return Action::None;
         };
+        if state == DecisionState::StaleLocationForm {
+            return match key {
+                Key::Escape => {
+                    self.modal = Modal::Decisions(0);
+                    Action::None
+                }
+                Key::Ctrl('r') if self.online => Action::RefreshForms,
+                _ => Action::None,
+            };
+        }
         if matches!(
             state,
             DecisionState::Settled | DecisionState::Uncertain | DecisionState::Submitting
@@ -6925,7 +6966,6 @@ impl App {
             Key::Ctrl('o') => {
                 let current = self.decisions.iter().any(|current| draft.matches(current));
                 if current
-                    && (draft.request.location.is_none() || self.forms_fresh)
                     && let Some(url) = draft
                         .structured
                         .as_ref()
@@ -6960,13 +7000,6 @@ impl App {
                     self.decision_notice("That request is not pending in the current view", true);
                     return Action::None;
                 };
-                if current.location.is_some() && !self.forms_fresh {
-                    self.decision_notice(
-                        "Waiting for fresh Location Forms; nothing was sent",
-                        false,
-                    );
-                    return Action::None;
-                }
                 if !draft.matches(current) {
                     self.decision_notice("The request changed; reopen it before answering", true);
                     return Action::None;
@@ -7307,6 +7340,7 @@ impl App {
             .filter_map(|identity| match identity {
                 Identity::Decision(id)
                     if id.kind == kind
+                        && id.owner_session().is_some()
                         && (open.contains(id)
                             || !self.decisions.iter().any(|request| request.identity == *id)) =>
                 {
@@ -7337,6 +7371,46 @@ impl App {
         {
             self.notice.clear();
             self.danger = false;
+        }
+    }
+
+    fn retire_location_forms(&mut self) {
+        self.forms_fresh = false;
+        self.forms_error = None;
+        self.replace_decisions(|request| request.location.is_some(), Vec::new());
+        self.uncertain
+            .retain(|identity| !is_location_form_decision(identity));
+        if matches!(&self.busy, Some(Mutation::Control(identity, _)) if is_location_form_decision(identity))
+        {
+            self.busy = None;
+        }
+    }
+
+    fn settle_location_forms(&mut self, result: io::Result<Vec<decision::Pending>>) {
+        match result {
+            Ok(forms) => {
+                self.replace_decisions(|request| request.location.is_some(), forms);
+                self.forms_fresh = true;
+                self.forms_error = None;
+                if let Some(draft) = &mut self.decision_draft
+                    && draft.request.location.is_some()
+                    && self
+                        .uncertain
+                        .contains(&Identity::Decision(draft.request.identity.clone()))
+                {
+                    draft.selected = None;
+                    draft.feedback = Some((
+                        "The earlier decision was not recorded. Choose again.".into(),
+                        false,
+                    ));
+                }
+                self.uncertain
+                    .retain(|identity| !is_location_form_decision(identity));
+            }
+            Err(error) => {
+                self.forms_fresh = false;
+                self.forms_error = Some(error.to_string());
+            }
         }
     }
 
@@ -7529,6 +7603,7 @@ impl App {
 
     pub(crate) fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
+            self.retire_location_forms();
             self.views.clear();
             self.inline_projects = None;
             crate::browse::settle_owner(self, None);
@@ -7968,7 +8043,7 @@ async fn while_waiting<F: Future>(
                         _=>{}
                     }
                 }
-                present(terminal,app,dimensions)?;
+                present(terminal,app,dimensions,false)?;
             }
         }
     }
@@ -8036,16 +8111,55 @@ fn fetch_pictures(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client) {
     }
 }
 
-fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::Result<()> {
+#[derive(Default)]
+struct RenderTelemetry {
+    next: Option<Instant>,
+    pending: bool,
+}
+
+impl RenderTelemetry {
+    fn ready(&self, enabled: bool, now: Instant) -> bool {
+        enabled && !self.pending && self.next.is_none_or(|next| now >= next)
+    }
+
+    fn send(
+        &mut self,
+        jobs: &mut JoinSet<Reply>,
+        client: &Client,
+        duration: Duration,
+        now: Instant,
+    ) {
+        self.pending = true;
+        self.next = Some(now + Duration::from_secs(60));
+        let client = client.clone();
+        let at = crate::services::iso(epoch_millis());
+        let duration_ms = duration.as_millis().min(600_000) as u64;
+        jobs.spawn(async move {
+            let _ = crate::services::call(&client, "telemetry.append", Scope::Machine,
+                json!({"payload":{"samples":[{"kind":"client", "at":at, "surface":"tui", "metric":"terminal.render", "durationMs":duration_ms}]}}),
+                Duration::from_secs(5)).await;
+            Reply::RenderTelemetry
+        });
+    }
+}
+
+fn present(
+    terminal: &mut Terminal,
+    app: &mut App,
+    size: (usize, usize),
+    measure: bool,
+) -> io::Result<Option<Duration>> {
     let geometry = terminal.geometry();
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
     if terminal.paint_due() {
+        let started = measure.then(Instant::now);
         terminal.draw(view::frame(app, size))?;
         app.presentation_time = None;
+        return Ok(started.map(|started| started.elapsed()));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn resolve_session_location(client: &Client, id: &str) -> io::Result<(Location, Value)> {
@@ -8209,9 +8323,21 @@ async fn captured_changes(client: &Client, id: &str) -> io::Result<Vec<Value>> {
 }
 
 async fn snapshot(client: &Client, id: &str, before: Option<&str>) -> io::Result<Value> {
+    read_snapshot(client, id, before, None).await
+}
+
+async fn read_snapshot(
+    client: &Client,
+    id: &str,
+    before: Option<&str>,
+    known_head: Option<&str>,
+) -> io::Result<Value> {
     let mut query = json!({"limit":PAGE});
     if let Some(before) = before {
         query["before"] = json!(before);
+    }
+    if let Some(known_head) = known_head {
+        query["knownHead"] = json!(known_head);
     }
     let mut result = wire::read(
         client,
@@ -8220,7 +8346,15 @@ async fn snapshot(client: &Client, id: &str, before: Option<&str>) -> io::Result
         json!({"params":{"sessionID":id},"query":query}),
     )
     .await?;
-    Ok(result["data"].take())
+    let data = result["data"].take();
+    if data["headUnchanged"] == true
+        && !known_head.is_some_and(|head| wire::field(&data, "headToken") == Some(head))
+    {
+        return Err(io::Error::other(
+            "The unchanged snapshot did not match the requested head",
+        ));
+    }
+    Ok(data)
 }
 
 async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
@@ -8338,6 +8472,10 @@ fn write(
 ) {
     let client = client.clone();
     jobs.spawn(async move {
+        let form_location = match &call.scope {
+            Scope::GlobalForm(location) => Some(location.clone()),
+            _ => None,
+        };
         let result = match timeout(
             Duration::from_secs(5),
             client.call(call.operation, call.scope, wire::encode(call.request)),
@@ -8379,7 +8517,7 @@ fn write(
             )) => Err(Settlement::Unsent),
             _ => Err(Settlement::Unknown),
         };
-        Reply::Write(session_gen, mutation, result)
+        Reply::Write(session_gen, mutation, form_location, result)
     });
 }
 
@@ -8960,19 +9098,11 @@ fn on_location_changed(
     }
     app.location = state.bound_location.clone();
     app.review_drafts.clear();
-    app.decisions.retain(|request| request.location.is_none());
-    if let Some(draft) = app.decision_draft.as_ref()
-        && draft.request.location.is_some()
-    {
-        let identity = draft.request.identity.clone();
-        app.decision_settled(&identity);
-    }
     app.bind_location(backend.clone());
     state.bound_location = backend;
     crate::skills::reset(app);
     app.frontend_route = None;
     app.frontend_manifests.clear();
-    app.forms_fresh = false;
     if crate::model::pending_provider(&app.modal).is_some()
         || matches!(&app.modal, Modal::Service(dialog)
             if matches!(dialog.as_ref(), crate::services::Dialog::Connect(connect) if connect.model_origin.is_some()))
@@ -9193,6 +9323,8 @@ async fn connected(
     mut feed: EventFeed,
 ) -> io::Result<Flow> {
     let mut jobs = JoinSet::new();
+    let mut render_telemetry = RenderTelemetry::default();
+    app.services.telemetry = false;
     app.frontend_route = None;
     app.frontend_manifests.clear();
     app.forms_fresh = false;
@@ -9461,26 +9593,7 @@ async fn connected(
                                 .as_str()
                                 .map(str::to_owned),
                         };
-                        let mut place = json!({"directory":location.directory});
-                        if let Some(workspace) = &location.workspace_id {
-                            place["workspace"] = json!(workspace);
-                        }
-                        let result = wire::read(
-                            &client,
-                            "form.request.list",
-                            Scope::Location(location.clone()),
-                            json!({"query":{"location":place}}),
-                        )
-                        .await
-                        .and_then(|value| {
-                            if value["location"]["directory"] != location.directory
-                                || value["location"]["workspaceID"].as_str()
-                                    != location.workspace_id.as_deref()
-                            {
-                                return Err(io::Error::other("Location Form list mismatch"));
-                            }
-                            Ok(value)
-                        });
+                        let result = decision::read_location(&client, &location).await;
                         return Reply::Attention(
                             id, epoch, category, request, event, serial, result,
                         );
@@ -9631,15 +9744,15 @@ async fn connected(
             let client = client.clone();
             jobs.spawn(async move { Reply::Shells(generation, shell::list(&client, &id).await) });
         }
-        if state.needs_forms && !state.reading_forms {
+        if state.needs_forms && !state.reading_forms && feed.covers_index() {
             let client = client.clone();
-            let location = app.location.clone();
+            let location = state.bound_location.clone();
             let location_gen = state.location_gen;
             jobs.spawn(async move {
-                Reply::Forms(
-                    location_gen,
-                    decision::read_location(&client, &location).await,
-                )
+                let result = decision::read_location(&client, &location)
+                    .await
+                    .and_then(|value| decision::location_forms(&location, &value));
+                Reply::Forms(location_gen, result)
             });
             state.reading_forms = true;
             state.needs_forms = false;
@@ -9672,8 +9785,13 @@ async fn connected(
             {
                 let client = client.clone();
                 let id = id.clone();
+                let head = app.transcript.known_head(client.origin(), &id, &app.epoch);
+                let head = client.has_matching_contract().then(|| head.to_owned());
                 jobs.spawn(async move {
-                    Reply::SyncSnapshot(serial, snapshot(&client, &id, None).await)
+                    Reply::SyncSnapshot(
+                        serial,
+                        read_snapshot(&client, &id, None, head.as_deref()).await,
+                    )
                 });
             }
             {
@@ -9806,7 +9924,11 @@ async fn connected(
         if let Some(dimensions) = paint_pending.take()
             && !matches!(app.busy, Some(Mutation::Woken))
         {
-            present(terminal, app, dimensions)?;
+            let now = Instant::now();
+            let measure = render_telemetry.ready(app.services.telemetry, now);
+            if let Some(duration) = present(terminal, app, dimensions, measure)? {
+                render_telemetry.send(&mut jobs, client, duration, now);
+            }
             fetch_pictures(app, &mut jobs, client);
         }
         let mut transition: Option<Transition> = None;
@@ -9850,6 +9972,10 @@ async fn connected(
                 match event {
                     Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
                     Feed::Refused(reason) => return Ok(Flow::Refused(reason)),
+                    Feed::IndexGap => {
+                        app.forms_fresh = false;
+                        state.needs_forms = true;
+                    }
                     Feed::IndexResubscribed => {
                         crate::switcher::disconnected(app);
                         if matches!(app.modal, Modal::Sessions(_)) {
@@ -9938,9 +10064,7 @@ async fn connected(
                         } else {
                             (raw, None, None)
                         };
-                        if notice_kind.as_deref() == Some("INDEX_NOTICE_GLOBAL_FORM")
-                            || decision::location_form_changed(&event)
-                        {
+                        if decision::location_form_changed(&event, &state.bound_location) {
                             app.forms_fresh = false;
                             state.needs_forms = true;
                         }
@@ -10029,7 +10153,7 @@ async fn connected(
                         if wire::field(&event, "type") == Some("server.connected") {
                             continue;
                         }
-                        if decision::location_form_changed(&event) {
+                        if decision::location_form_changed(&event, &state.bound_location) {
                             app.forms_fresh = false;
                             state.needs_forms = true;
                         }
@@ -10471,16 +10595,8 @@ async fn connected(
                     Reply::Forms(location_gen,result)=>{
                         if location_gen != state.location_gen { continue; }
                         state.reading_forms=false;
-                        match result {
-                            Ok(forms) if !state.needs_forms=>{
-                                app.replace_decisions(|request| request.location.is_some(), forms);
-                                app.forms_fresh = true;
-                            }
-                            Ok(_) => {},
-                            Err(error)=>{
-                                app.forms_fresh=false;
-                                app.status(format!("Could not refresh Location Forms: {error}"),true);
-                            }
+                        if !state.needs_forms {
+                            app.settle_location_forms(result);
                         }
                     }
                     Reply::Older(session_gen,cursor,result)=>{
@@ -10525,6 +10641,7 @@ async fn connected(
                         );
                     }
                     Reply::System(outcome)=>state.needs_chrome|=crate::system::apply(app,outcome),
+                    Reply::RenderTelemetry => render_telemetry.pending = false,
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
                         if location_gen != state.location_gen { continue; }
@@ -10591,18 +10708,19 @@ async fn connected(
                         state.listing=false;
                         match result {Ok(items)=>crate::switcher::reload(app,items),Err(error)=>app.status(error.to_string(),true)}
                     }
-                    Reply::Write(session_gen,Mutation::ChildAnswer { owner, revision, text }, result)=>{
+                    Reply::Write(session_gen,Mutation::ChildAnswer { owner, revision, text }, _, result)=>{
                         if session_gen != state.session_gen { continue; }
                         state.needs_sync |= app.settle_child_answer(&owner, revision, &text, result);
                     }
-                    Reply::Write(session_gen,mutation,result)=>{
-                        if session_gen != state.session_gen { continue; }
-                        app.busy=None;
-                        if app.id.is_some() {state.needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
-                        if matches!(&mutation,Mutation::Control(Identity::Decision(_),_)) {
+                    Reply::Write(session_gen,mutation,form_location,result)=>{
+                        if let Some(location) = &form_location {
+                            if location != &state.bound_location { continue; }
                             app.forms_fresh=false;
                             state.needs_forms=true;
                         }
+                        if session_gen != state.session_gen { continue; }
+                        app.busy=None;
+                        if form_location.is_none() && app.id.is_some() {state.needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
                         match (mutation,result) {
                             (Mutation::Create(_),Ok(result))=>{
                                 if matches_location(&result["data"],&app.location) && let Some(id)=wire::field(&result["data"],"id") {
@@ -10663,7 +10781,7 @@ async fn connected(
                                 }
                                 if let Identity::Model(session,model)=&identity {settled_model(app,session,model);}
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
-                                app.status(format!("{label} accepted"),false);
+                                if form_location.is_none() {app.status(format!("{label} accepted"),false);}
                             }
                             (Mutation::Control(identity,label),Err(error))=>{
                                 app.settle_pending_edit(&identity,false);
@@ -10682,7 +10800,8 @@ async fn connected(
                                 }
                                 if matches!(error,Settlement::Unknown) {
                                     app.mark_autonomy_uncertain(&identity);
-                                    if let Identity::Decision(id) = &identity
+                                    if form_location.is_none()
+                                        && let Identity::Decision(id) = &identity
                                         && let Some((_, read)) = state.decision_reads.iter_mut().find(|(kind, _)| *kind == id.kind)
                                     {
                                         read.invalidate();
@@ -10696,8 +10815,10 @@ async fn connected(
                                 } else {
                                     app.autonomy_writes.remove(&identity);
                                 }
-                                state.needs_sync|=app.id.is_some();
-                                app.status(format!("{label} {}",error.description()),true);
+                                if form_location.is_none() {
+                                    state.needs_sync|=app.id.is_some();
+                                    app.status(format!("{label} {}",error.description()),true);
+                                }
                             }
                             (Mutation::ChildAnswer { .. } | Mutation::EditorContext(_), _) => unreachable!(),
                         }
@@ -10859,6 +10980,10 @@ async fn connected(
                             state.needs_forms=true;
                             app.forms_fresh=false;
                         }
+                        Action::RefreshForms=>{
+                            state.needs_forms=true;
+                            app.forms_fresh=false;
+                        }
                         Action::Older if !app.paging && state.sync.is_none() && app.fresh=>{
                             if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
@@ -10946,6 +11071,7 @@ async fn connected(
                             jobs.spawn(async move {Reply::Navigate(session_gen,crate::navigate::perform(&client,op).await)});
                         }
                         Action::System(op)=>{
+                            if matches!(op, crate::system::Op::Telemetry(true)) { app.services.telemetry = false; }
                             let client=client.clone();
                             jobs.spawn(async move {Reply::System(crate::system::perform(&client,op).await)});
                         }
@@ -10981,7 +11107,11 @@ async fn connected(
             paint_pending = Some(terminal.size()?);
         }
         if let Some(dimensions) = paint_after {
-            present(terminal, app, dimensions)?;
+            let now = Instant::now();
+            let measure = render_telemetry.ready(app.services.telemetry, now);
+            if let Some(duration) = present(terminal, app, dimensions, measure)? {
+                render_telemetry.send(&mut jobs, client, duration, now);
+            }
             fetch_pictures(app, &mut jobs, client);
         }
     }
@@ -21496,7 +21626,13 @@ mod tests {
         });
         assert!(is_index_notice(&global_form));
         let normalized_form = normalize_index_notice(&global_form, "epoch_1");
-        assert!(decision::location_form_changed(&normalized_form));
+        assert!(decision::location_form_changed(
+            &normalized_form,
+            &Location {
+                directory: "/synthetic".into(),
+                workspace_id: Some("wrk_1".into()),
+            }
+        ));
         assert_eq!(normalized_form["data"]["form"]["id"], "frm_global");
         assert_eq!(normalized_form["location"]["directory"], "/synthetic");
         assert_eq!(normalized_form["location"]["workspaceID"], "wrk_1");
@@ -22179,5 +22315,26 @@ mod tests {
             .expect("ephemeral deltas must not trigger a backlog gap");
         assert_eq!(released.len(), EVENT_LIMIT + 1);
         assert_eq!(released.last(), Some(&durable));
+    }
+}
+
+#[cfg(test)]
+mod render_telemetry_tests {
+    use super::RenderTelemetry;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn requires_consent_and_a_free_rate_limited_slot() {
+        let now = Instant::now();
+        let mut telemetry = RenderTelemetry::default();
+        assert!(!telemetry.ready(false, now));
+        assert!(telemetry.ready(true, now));
+        telemetry.pending = true;
+        assert!(!telemetry.ready(true, now));
+        telemetry.pending = false;
+        telemetry.next = Some(now + Duration::from_secs(60));
+        assert!(!telemetry.ready(true, now + Duration::from_secs(59)));
+        assert!(telemetry.ready(true, now + Duration::from_secs(60)));
+        assert!(!telemetry.ready(false, now + Duration::from_secs(60)));
     }
 }

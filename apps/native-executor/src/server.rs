@@ -329,7 +329,10 @@ async fn dispatch(
         }
         _ => {}
     }
-    let mut response = lifecycle::handle(native, workspace, method, params).await?;
+    let resident_turns =
+        method == "thread/resume" || (method == "thread/read" && feeds.subscribed(thread()?));
+    let mut response =
+        lifecycle::handle_with_resident(native, workspace, method, params, resident_turns).await?;
     let mut notices = Vec::new();
     if matches!(method, "thread/start" | "thread/resume") {
         let id = response["thread"]["id"]
@@ -347,7 +350,7 @@ async fn dispatch(
             }
         }
         if params["excludeTurns"] != true {
-            response["thread"]["turns"] = json!(feeds.projection.turns(&id));
+            lifecycle::set_turns(&mut response["thread"], feeds.projection.turns(&id));
         }
         if method == "thread/start" {
             notices.insert(
@@ -357,7 +360,7 @@ async fn dispatch(
         }
     }
     if method == "thread/read" && params["includeTurns"] == true && feeds.subscribed(thread()?) {
-        response["thread"]["turns"] = json!(feeds.projection.turns(thread()?));
+        lifecycle::set_turns(&mut response["thread"], feeds.projection.turns(thread()?));
     }
     if method == "thread/archive" {
         feeds.close(thread()?);

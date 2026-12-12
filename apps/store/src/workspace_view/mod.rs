@@ -265,7 +265,7 @@ fn apply(tx: &mut Write<'_>, fact: &Fact) -> Result<bool, Error> {
 
 pub fn consume(client: &Client) -> Result<facts::Consumed, Error> {
     client
-        .submit(|tx| {
+        .submit_background(|tx| {
             let state = match tx.get::<facts::BackfillTable>(CONSUMER.as_bytes())? {
                 Some(state) => state,
                 None if facts::needs_rebuild(tx, CONSUMER)? => begin_reset(tx)?,
@@ -422,10 +422,12 @@ pub fn get(snapshot: &Snapshot, id: &LosslessString) -> Result<Option<View>, Err
 }
 
 pub fn reset(client: &Client) -> Result<(), Error> {
-    client.submit(|tx| begin_reset(tx).map(drop))?.wait()?;
+    client
+        .submit_background(|tx| begin_reset(tx).map(drop))?
+        .wait()?;
     loop {
         let cleared = client
-            .submit(|tx| {
+            .submit_background(|tx| {
                 let Some(mut state) = tx.get::<facts::BackfillTable>(CONSUMER.as_bytes())? else {
                     return Ok(true);
                 };

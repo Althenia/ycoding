@@ -2275,46 +2275,26 @@ async fn fail_deterministically(service: &Service, message: &str, seq: i64) {
 }
 
 async fn complete_compaction(
-    store: &ycoding_store::Store,
     service: &Service,
     message: &str,
     seq: i64,
-) {
+) -> ycoding_schema::LosslessString {
     use ycoding_core::session::compaction_job::EndInput;
+    use ycoding_core::session::context_manifest::parse_manifest;
     use ycoding_schema::schema::NonNegativeInt;
-    use ycoding_store::session::{Document, Manifest};
     let job = service
         .compaction_admit(through(message, seq), 1)
         .await
         .unwrap();
     claim_running(service).await;
-    let digest = "d".repeat(64);
-    let stored = digest.clone();
     let content = format!(
         r#"{{"schemaVersion":1,"baseContextRevision":0,"coveredThrough":{{"messageID":"{message}","seq":{seq}}},"protectedState":[],"exclusions":[],"inputTokens":10,"retainedTokens":5}}"#
     );
-    store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: stored.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(parse_json(&content).unwrap())?,
-                    input_tokens: 10,
-                    retained_tokens: 5,
-                    time_created: 3,
-                },
-            )
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
     service
         .compaction_end(EndInput {
             id: session_compaction::Id::decode(&JsonValue::String(job.id.clone())).unwrap(),
             owner: "owner-a".into(),
-            manifest_digest: digest.as_str().into(),
+            manifest: parse_manifest(&parse_json(&content).unwrap()).unwrap(),
             revision: 1,
             boundary: session_compaction::Boundary {
                 message_id: session_message::Id::new(message).unwrap(),
@@ -2329,7 +2309,9 @@ async fn complete_compaction(
             now: 40,
         })
         .await
-        .unwrap();
+        .unwrap()
+        .manifest_digest
+        .unwrap()
 }
 
 #[compio::test]
@@ -2378,12 +2360,12 @@ async fn input_budget_regression_rejects_a_mismatched_restored_manifest() {
     let id = session::Id::new("ses_one").unwrap();
     seed_context(&store);
     seed_history(&store, "earlier answer".into());
-    complete_compaction(&store, &service, "msg_old_assistant", 2).await;
-    store.submit(|tx| {
+    let digest = complete_compaction(&service, "msg_old_assistant", 2).await;
+    store.submit(move |tx| {
         tx.delete::<ContextStateTable>(&ycoding_store::tuple_key(&[
             ycoding_store::KeyPart::String(&"ses_one".into()),
         ]))?;
-        let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"d".repeat(64).as_str().into())]);
+        let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&digest)]);
         let mut blob = tx.get::<ManifestTable>(&key)?.unwrap();
         blob.content = Document::new(parse_json(r#"{"schemaVersion":1,"baseContextRevision":0,"coveredThrough":{"messageID":"msg_old_user","seq":1},"protectedState":[],"exclusions":[],"inputTokens":10,"retainedTokens":5}"#).unwrap())?;
         ManifestTable::put(tx, &blob)
@@ -2409,14 +2391,14 @@ async fn input_budget_regression_does_not_restore_a_revision_without_its_manifes
     let id = session::Id::new("ses_one").unwrap();
     seed_context(&store);
     seed_history(&store, "earlier answer".into());
-    complete_compaction(&store, &service, "msg_old_assistant", 2).await;
+    let digest = complete_compaction(&service, "msg_old_assistant", 2).await;
     store
-        .submit(|tx| {
+        .submit(move |tx| {
             tx.delete::<ContextStateTable>(&ycoding_store::tuple_key(&[
                 ycoding_store::KeyPart::String(&"ses_one".into()),
             ]))?;
             tx.delete::<ManifestTable>(&ycoding_store::tuple_key(&[
-                ycoding_store::KeyPart::String(&"d".repeat(64).as_str().into()),
+                ycoding_store::KeyPart::String(&digest),
             ]))?;
             Ok(())
         })
@@ -2611,7 +2593,7 @@ async fn w48_r3_a_completed_compaction_marker_remains_the_latest_boundary() {
     seed_context(&store);
     seed_history(&store, "short earlier answer".into());
     select_current(&service, "gpt-reasoning").await;
-    complete_compaction(&store, &service, "msg_old_assistant", 2).await;
+    complete_compaction(&service, "msg_old_assistant", 2).await;
     let _ = within(
         local(&store, "http://127.0.0.1:1").compact(&session::Id::new("ses_one").unwrap(), None),
     )

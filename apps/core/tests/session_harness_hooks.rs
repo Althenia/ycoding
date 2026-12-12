@@ -103,7 +103,7 @@ async fn prepared_version_extends_the_system_prompt_and_reflection_reports_the_r
     assert_eq!(reflected.len(), 1);
     assert_eq!(reflected[0].version, VersionId("v1".into()));
     assert_eq!(reflected[0].execution.steps, 2);
-    assert_eq!(reflected[0].execution.tokens, 120);
+    assert_eq!(reflected[0].execution.tokens, None);
     assert_eq!(reflected[0].execution.outcome, Outcome::Completed);
     assert_eq!(reflected[0].reached, Stage::Adopt);
     assert_eq!(reflected[0].observation.step, 2);

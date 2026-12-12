@@ -179,13 +179,14 @@ pub(super) fn terminal(kind: &str) -> bool {
     )
 }
 
-pub(super) type Read = (String, Result<Option<Value>>, Subscription);
+pub(super) type Read = (String, Result<Option<Value>>, Box<Subscription>);
 type Pending = (String, LocalBoxFuture<'static, Read>);
 #[derive(Default)]
 pub(super) struct Readers(VecDeque<Pending>);
 
 impl Readers {
-    pub fn add(&mut self, id: String, mut stream: Subscription) {
+    pub fn add(&mut self, id: String, stream: impl Into<Box<Subscription>>) {
+        let mut stream = stream.into();
         self.0.push_back((
             id.clone(),
             Box::pin(async move {

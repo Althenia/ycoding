@@ -52,6 +52,8 @@ pub(super) struct GateInput<'a> {
 }
 
 struct MandatoryBudget {
+    force: bool,
+    context_window: i64,
     cap: i64,
     target: i64,
     estimate: i64,
@@ -91,7 +93,9 @@ impl Local {
             return Ok(Gate::Exceeded(budget_error(0, cap)));
         }
         let estimate = compaction_gate::estimated_provider_input_tokens(input.request);
-        let pressure = self.latest_provider_input_pressure(&input, estimate)?;
+        let pressure = self
+            .latest_provider_input_pressure(&input, estimate)
+            .await?;
         let blocked = || {
             Ok(if pressure < cap {
                 Gate::Proceed
@@ -113,7 +117,12 @@ impl Local {
                     if restored {
                         return Ok(Gate::Restart);
                     }
-                    if let Some((boundary, seq)) = self.advisory_boundary(&input)? {
+                    let owner = input.session.id.clone();
+                    let history = input.history.to_vec();
+                    if let Some((boundary, seq)) = self
+                        .off_reactor(move |local| local.advisory_boundary(&owner, &history))
+                        .await?
+                    {
                         let trigger = if level == Level::Consider {
                             session_compaction::Trigger::Consider
                         } else {
@@ -221,16 +230,29 @@ impl Local {
         let target = compaction_gate::target_input_tokens(input.context_window, policy)
             .min(cap)
             .max(1);
-        let boundaries = self.mandatory_boundaries(
-            &input,
-            MandatoryBudget {
-                cap,
-                target,
-                estimate,
-                pressure,
-                revision,
-            },
-        )?;
+        let owner = input.session.id.clone();
+        let history = input.history.to_vec();
+        let request = input.request.clone();
+        let force = input.force;
+        let context_window = input.context_window;
+        let boundaries = self
+            .off_reactor(move |local| {
+                local.mandatory_boundaries(
+                    &owner,
+                    &history,
+                    &request,
+                    MandatoryBudget {
+                        cap,
+                        target,
+                        estimate,
+                        pressure,
+                        revision,
+                        force,
+                        context_window,
+                    },
+                )
+            })
+            .await?;
         if boundaries.is_empty() {
             return blocked();
         }
@@ -286,7 +308,7 @@ impl Local {
         Ok(Gate::Restart)
     }
 
-    fn latest_provider_input_pressure(
+    async fn latest_provider_input_pressure(
         &self,
         input: &GateInput<'_>,
         estimate: i64,
@@ -319,14 +341,19 @@ impl Local {
         else {
             return Ok(estimate);
         };
-        let snapshot = self.0.services.store.client.snapshot()?;
-        let Some(row) =
-            snapshot.get::<MessageTable>(&crate::session::key(assistant.id.as_lossless()))?
-        else {
-            return Ok(estimate);
-        };
-        let floor = compaction_floor(&snapshot, &input.session.id)?;
-        if floor.is_some_and(|floor| row.seq <= floor) {
+        let message = assistant.id.clone();
+        let covered = self
+            .read_session(&input.session.id, move |store, owner| {
+                let snapshot = store.client.snapshot()?;
+                let Some(row) =
+                    snapshot.get::<MessageTable>(&crate::session::key(message.as_lossless()))?
+                else {
+                    return Ok(false);
+                };
+                Ok(compaction_floor(&snapshot, owner)?.is_none_or(|floor| row.seq > floor))
+            })
+            .await?;
+        if !covered {
             return Ok(estimate);
         }
         let is_subscription =
@@ -399,28 +426,28 @@ impl Local {
 
     fn advisory_boundary(
         &self,
-        input: &GateInput<'_>,
+        owner: &session::Id,
+        history: &[session_message::Info],
     ) -> Result<Option<(session_message::Id, i64)>, Error> {
-        let last_user = input
-            .history
+        let last_user = history
             .iter()
             .rposition(|message| matches!(message, session_message::Info::User(_)));
         let current_user = last_user.filter(|index| {
-            let later = &input.history[index + 1..];
+            let later = &history[index + 1..];
             !later.iter().any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_some()))
                 || later.iter().any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_none()))
         });
         let snapshot = self.0.services.store.client.snapshot()?;
         let active_summary_seq = match snapshot
-            .get::<ContextStateTable>(&crate::session::key(input.session.id.as_lossless()))?
+            .get::<ContextStateTable>(&crate::session::key(owner.as_lossless()))?
             .filter(|state| state.status.as_str() == Some("active"))
         {
-            Some(state) => model_history::prepared_summary(&snapshot, &input.session.id, &state)?
+            Some(state) => model_history::prepared_summary(&snapshot, owner, &state)?
                 .map(|summary| summary.sequence),
             None => None,
         };
         let mut latest = None;
-        for (index, message) in input.history.iter().enumerate() {
+        for (index, message) in history.iter().enumerate() {
             if Some(index) == current_user
                 || matches!(message, session_message::Info::Assistant(assistant) if assistant.time.completed.is_none())
             {
@@ -468,16 +495,17 @@ impl Local {
 
     fn mandatory_boundaries(
         &self,
-        input: &GateInput<'_>,
+        owner: &session::Id,
+        history: &[session_message::Info],
+        request: &llm::Request,
         budget: MandatoryBudget,
     ) -> Result<Vec<(session_message::Id, i64)>, Error> {
-        let last_user = input
-            .history
+        let last_user = history
             .iter()
             .rposition(|message| matches!(message, session_message::Info::User(_)));
         let (has_completed_after_last_user, has_unfinished_after_last_user) =
             last_user.map_or((false, false), |index| {
-                let later = &input.history[index + 1..];
+                let later = &history[index + 1..];
                 (
                     later.iter().any(|message| {
                         matches!(
@@ -499,10 +527,10 @@ impl Local {
             last_user.filter(|_| !has_completed_after_last_user || has_unfinished_after_last_user);
         let snapshot = self.0.services.store.client.snapshot()?;
         let active_state = snapshot
-            .get::<ContextStateTable>(&crate::session::key(input.session.id.as_lossless()))?
+            .get::<ContextStateTable>(&crate::session::key(owner.as_lossless()))?
             .filter(|state| state.status.as_str() == Some("active"));
         let active_summary_seq = match active_state.as_ref() {
-            Some(state) => model_history::prepared_summary(&snapshot, &input.session.id, state)?
+            Some(state) => model_history::prepared_summary(&snapshot, owner, state)?
                 .map(|summary| summary.sequence),
             None => None,
         };
@@ -513,7 +541,7 @@ impl Local {
         let collect_candidates = |stop_at: Option<usize>| -> Result<CollectedBoundaries, Error> {
             let mut candidates = Vec::new();
             let mut failed = Vec::new();
-            for (index, message) in input.history.iter().enumerate() {
+            for (index, message) in history.iter().enumerate() {
                 if Some(index) == stop_at
                     || matches!(
                         message,
@@ -554,6 +582,7 @@ impl Local {
                             | session_message::Compaction::Pending(_)
                             | session_message::Compaction::Running(_)
                             | session_message::Compaction::RunningV1(_)
+                            | session_message::Compaction::Completed(_)
                     )
                 ) || matches!(
                     message,
@@ -593,6 +622,12 @@ impl Local {
             failed = collected.failed;
         }
         if candidates.is_empty() {
+            if let Some(anchor) = model_history::checkpoint_source(&snapshot, owner)? {
+                return Ok(vec![(
+                    anchor.covered_through.message_id,
+                    anchor.covered_through.seq.get(),
+                )]);
+            }
             if let Some(state) = active_state
                 && let (Some(boundary_id), Some(boundary_seq)) = (
                     state.covered_through_message_id.as_ref(),
@@ -605,8 +640,8 @@ impl Local {
             }
             return Ok(Vec::new());
         }
-        let effective_pressure = if input.force {
-            budget.pressure.max(input.context_window)
+        let effective_pressure = if budget.force {
+            budget.pressure.max(budget.context_window)
         } else {
             budget.pressure
         };
@@ -620,8 +655,8 @@ impl Local {
         while lower < upper {
             let middle = (lower + upper) / 2;
             let fits = compaction_gate::reduced_provider_input_tokens(
-                input.request,
-                input.history,
+                request,
+                history,
                 candidates[middle].0 + 1,
             )
             .is_some_and(|reduced| {
@@ -640,7 +675,7 @@ impl Local {
         let mut start = lower.min(candidates.len() - 1);
         while start + 1 < candidates.len()
             && !matches!(
-                input.history[candidates[start + 1].0],
+                history[candidates[start + 1].0],
                 session_message::Info::User(_)
             )
         {
@@ -699,8 +734,22 @@ impl Local {
                 {
                     return Ok(settled);
                 }
-                let settled =
-                    Box::pin(runner.execute_compaction(&owner, &selection, &job, &id)).await?;
+                let started = std::time::Instant::now();
+                let result =
+                    Box::pin(runner.execute_compaction(&owner, &selection, &job, &id)).await;
+                ycoding_store::analytics::operations::record(
+                    ycoding_store::analytics::operations::Metric::CompactionMicros,
+                    started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                    if result
+                        .as_ref()
+                        .is_ok_and(|job| job.status.as_str() == Some("ended"))
+                    {
+                        ycoding_store::analytics::operations::Outcome::Ok
+                    } else {
+                        ycoding_store::analytics::operations::Outcome::Failed
+                    },
+                );
+                let settled = result?;
                 if settled.status.as_str() == Some("ended") {
                     store
                         .clear_continuation(&owner.id, runner.0.services.clock.now())
@@ -812,12 +861,24 @@ impl Local {
             .helpers
             .select(Role::Compaction, scope, pinned, owner.model.as_ref())
             .unwrap_or(selection);
-        let saved = services.credentials.all().ok()?;
+        let saved = self
+            .off_reactor(|local| {
+                local
+                    .0
+                    .services
+                    .credentials
+                    .all()
+                    .map_err(|_| error("provider.auth", "Credentials could not be read"))
+            })
+            .await
+            .ok()?;
         let binding = if self.0.standalone.is_some()
             && owner.model.as_ref().is_some_and(|model| {
                 model.provider_id == selected.provider_id && model.profile == selected.profile
             }) {
-            services.store.profile_binding(&owner.id).ok()?
+            self.read_session(&owner.id, |store, id| Ok(store.profile_binding(id)?))
+                .await
+                .ok()?
         } else {
             None
         };

@@ -49,6 +49,7 @@ fn two_candidates(fake: &Fake) {
         ("tool-guidance", "read", "Read before editing."),
     ]);
     fake.verdict(kept_pair());
+    fake.verdict(kept_pair());
 }
 
 fn position(events: &[(String, JsonValue)], kind: &str) -> usize {
@@ -63,16 +64,20 @@ fn position(events: &[(String, JsonValue)], kind: &str) -> usize {
         })
 }
 
-fn assert_five_stages(events: &[(String, JsonValue)]) {
+fn assert_advisory_stages(events: &[(String, JsonValue)]) {
     let order = [
         "session.harness.evaluated.1",
         "session.harness.proposed.1",
         "session.harness.probed.1",
         "session.harness.composed.1",
-        "session.harness.adopted.1",
     ]
     .map(|kind| position(events, kind));
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|(kind, _)| kind == "session.harness.adopted.1")
+    );
     let payload = |kind: &str| &events[position(events, kind)].1;
     assert_eq!(
         number(payload("session.harness.proposed.1"), "candidates"),
@@ -81,19 +86,19 @@ fn assert_five_stages(events: &[(String, JsonValue)]) {
     let composed = payload("session.harness.composed.1");
     assert_eq!(
         (number(composed, "kept"), number(composed, "dropped")),
-        (Some(1.0), Some(1.0))
+        (Some(0.0), Some(2.0))
     );
     assert_eq!(
         events
             .iter()
             .filter(|(kind, _)| kind == "session.harness.probed.1")
             .count(),
-        2
+        3
     );
 }
 
 #[compio::test]
-async fn goal_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
+async fn goal_run_records_advisory_evaluation_without_adoption() {
     bounded(async {
         let fake = Fake::new();
         two_candidates(&fake);
@@ -111,20 +116,22 @@ async fn goal_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
             .await
             .unwrap();
         rig.run("ses_one", "start", "Ship it").await;
-        assert_five_stages(&rig.settled_events("ses_one").await);
+        assert_advisory_stages(&rig.settled_events("ses_one").await);
+        assert_eq!(rig.current_version().await, rules::genesis());
     })
     .await;
 }
 
 #[compio::test]
-async fn supervisor_run_emits_the_five_harness_stages_and_adopts_a_kept_edit() {
+async fn supervisor_run_records_advisory_evaluation_without_adoption() {
     bounded(async {
         let fake = Fake::new();
         two_candidates(&fake);
         let rig = Rig::new(fake, vec![TEXT, TEXT], |_, _| registry()).await;
         rig.supervise().await;
         rig.run("ses_one", "start", "Coordinate the members").await;
-        assert_five_stages(&rig.settled_events("ses_one").await);
+        assert_advisory_stages(&rig.settled_events("ses_one").await);
+        assert_eq!(rig.current_version().await, rules::genesis());
     })
     .await;
 }
@@ -206,7 +213,7 @@ async fn probes_are_dry_no_tool_runs_and_nothing_is_written_outside_the_store() 
                 .iter()
                 .filter(|source| **source == "harness-probe")
                 .count(),
-            1 + 3
+            1 + 4
         );
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -237,8 +244,11 @@ async fn proposal_receipts_distinguish_empty_unavailable_and_invalid_replies() {
             let rig = Rig::new(fake, vec![TEXT], |_, _| registry()).await;
             rig.run("ses_one", "proposal", "Read the fixture").await;
 
-            let mut reports = std::fs::read_dir(rig.scratch.0.join("comparisons")).unwrap();
-            let path = reports.next().unwrap().unwrap().path();
+            let mut reports = std::fs::read_dir(rig.scratch.0.join("comparisons"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"));
+            let path = reports.next().unwrap();
             assert!(reports.next().is_none());
             let report: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -250,6 +260,7 @@ async fn proposal_receipts_distinguish_empty_unavailable_and_invalid_replies() {
             let events = rig.events("ses_one");
             let before = &events[position(&events, "session.harness.before.1")].1;
             let after = &events[position(&events, "session.harness.after.1")].1;
+            assert!(!report.to_string().contains(&text(before, "runID").unwrap()));
             assert_eq!(text(after, "outcome").as_deref(), Some(outcome));
             assert_eq!(text(before, "runID"), text(after, "runID"));
             assert_eq!(rig.current_version().await, rules::genesis());
@@ -346,7 +357,7 @@ async fn a_settled_observation_is_stored_as_okf_with_a_durable_id_and_recalled_i
 }
 
 #[compio::test]
-async fn evidence_backed_lessons_reach_later_sessions_across_all_components() {
+async fn advisory_component_edits_never_scope_settled_lessons_or_enter_guidance() {
     bounded(async {
         let mut failures = Vec::new();
         for component in Component::ALL {
@@ -368,13 +379,20 @@ async fn evidence_backed_lessons_reach_later_sessions_across_all_components() {
             let requests = first.rig.provider_requests();
             let system = requests.last().map(system_text).unwrap_or_default();
             let item = format!("## Harness {name}\n### item\n{content}");
-            let experience = format!("## Harness {name} experience\n### {cue}\n{lesson}");
-            if system.contains(&item) != (component == Component::Guardrails) {
+            let experience = format!("## Harness system-prompt experience\n### {cue}\n{lesson}");
+            if system.contains(&item) {
                 failures.push(format!("{component:?}: unexpected carryover for {item:?}"));
             }
             if !system.contains(&experience) {
                 failures.push(format!(
                     "{component:?}: the later session lacks {experience:?}"
+                ));
+            }
+            if component != Component::SystemPrompt
+                && system.contains(&format!("## Harness {name} experience\n### {cue}"))
+            {
+                failures.push(format!(
+                    "{component:?}: an advisory edit scoped the experience"
                 ));
             }
         }

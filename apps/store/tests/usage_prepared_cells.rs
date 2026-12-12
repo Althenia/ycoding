@@ -44,6 +44,7 @@ fn fact(id: &str, time: i64) -> UsageAnalyticsRequest {
         continuation: "full".into(),
         invalidation: "none".into(),
         prompt_cache_key: "synthetic-only".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":10,"output":20,"reasoning":5,"cache":{"read":3,"write":4}}"#)
@@ -170,7 +171,7 @@ fn native_decimal_aggregates_keep_exact_typed_values_nulls_and_group_states_with
 #[test]
 fn the_native_catalog_declares_five_rebuildable_tables_and_mirror_sources() {
     let catalog = native::catalog(DatabaseKind::Core);
-    assert_eq!(catalog.version, 6);
+    assert_eq!(catalog.version, 7);
     for name in TABLES {
         assert!(
             catalog.tables().iter().any(|table| table.name == *name),
@@ -299,7 +300,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
     use std::ops::Bound;
     use ycoding_store::usage_cells::{AMOUNTS, COUNTS, CellTable};
     let fixture = Fixture::new();
-    assert_eq!((COUNTS.len(), AMOUNTS.len()), (17, 11));
+    assert_eq!((COUNTS.len(), AMOUNTS.len()), (18, 11));
     assert_eq!(COUNTS[16], "cost_nonnegative_requests");
     assert_eq!(AMOUNTS[10], "cost_nonnegative");
     assert_eq!(AMOUNTS[0], "cost");
@@ -322,7 +323,7 @@ fn nonnegative_recorded_cost_appends_measures_without_replacing_signed_cost() {
         .unwrap()
     {
         assert_eq!(CellTable::encode(&cell).unwrap()[0] & !0x80, 3);
-        assert_eq!((cell.counts.len(), cell.amounts.len()), (17, 11));
+        assert_eq!((cell.counts.len(), cell.amounts.len()), (18, 11));
     }
     drop(snapshot);
     positive.cost = Some(-3.0);
@@ -578,6 +579,7 @@ fn family_identity_and_retention_are_independent_even_when_source_ids_match() {
                     attempts: source.attempts,
                     invalidation: source.invalidation.clone(),
                     continuation: source.continuation.clone(),
+                    usage_reported: Some(1),
                     cache_read_reported: source.cache_read_reported,
                     timing: source.timing.clone(),
                     cost: source.cost,
@@ -749,6 +751,8 @@ fn legacy_backfill_is_bounded_resumable_and_handles_writes_behind_its_cursor() {
                             "external_invocation",
                             "session_admission_receipt",
                             "session_attachment_retirement",
+                            "provider_quota_snapshot",
+                            "provider_quota_sample",
                         ]
                         .contains(&table.name)
                 })
@@ -886,6 +890,8 @@ fn seed_legacy_backend_facts(fixture: &mut Fixture, identity: u8, count: i64) ->
                             "external_invocation",
                             "session_admission_receipt",
                             "session_attachment_retirement",
+                            "provider_quota_snapshot",
+                            "provider_quota_sample",
                         ]
                         .contains(&table.name)
                 })
@@ -1386,6 +1392,7 @@ fn session_request(
         attempts: 1 + time % 2,
         invalidation: "none".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         timing: None,
         cost,

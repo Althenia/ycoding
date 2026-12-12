@@ -8,6 +8,7 @@ use crate::resources::{config::Roots, tool_output_store};
 use futures_util::FutureExt;
 use std::{
     io,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,8 +22,9 @@ use ycoding_store::{
     model_incident,
     session::{
         CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, cleanup_batch, cleanup_sessions,
-        delete_expired_external_invocations, delete_expired_facts, has_cleanup_rows,
-        has_expired_external_invocations, has_expired_facts,
+        delete_expired_external_invocations, delete_expired_facts, delete_expired_quota_samples,
+        has_cleanup_rows, has_expired_external_invocations, has_expired_facts,
+        has_expired_quota_samples,
     },
 };
 
@@ -36,6 +38,7 @@ pub enum Error {
     Analytics(analytics::Error),
     Io(io::Error),
     Worker(crate::exec::TaskError),
+    HarnessComparisons,
     AlreadyStarted,
 }
 impl std::fmt::Display for Error {
@@ -57,6 +60,7 @@ pub struct Cleanups {
     clock: Arc<dyn Clock>,
     active: Arc<dyn Fn() -> Vec<session::Id> + Send + Sync>,
     settings: Arc<dyn Fn() -> Settings + Send + Sync>,
+    comparison_data: Option<PathBuf>,
 }
 impl Cleanups {
     pub fn new(
@@ -72,6 +76,7 @@ impl Cleanups {
             clock,
             active,
             settings,
+            comparison_data: None,
         }
     }
     pub fn process(
@@ -79,13 +84,15 @@ impl Cleanups {
         roots: &Roots,
         settings: Arc<dyn Fn() -> Settings + Send + Sync>,
     ) -> Self {
-        Self::new(
+        let mut cleanups = Self::new(
             client,
             Arc::new(tool_output_store::Store::new(roots)),
             Arc::new(WallClock),
             Arc::new(|| Execution::global().map_or_else(Vec::new, Execution::active)),
             settings,
-        )
+        );
+        cleanups.comparison_data = Some(roots.data.clone());
+        cleanups
     }
     pub async fn context_exclusions(&self) -> Result<usize, Error> {
         self.projections(Projection::Exclusions).await
@@ -98,14 +105,26 @@ impl Cleanups {
         self.purge_pending().await?;
         Ok(deleted)
     }
+    async fn has_expired(
+        &self,
+        cutoff: i64,
+        probe: fn(&ycoding_store::Snapshot, i64) -> Result<bool, ycoding_store::Error>,
+    ) -> Result<bool, Error> {
+        let client = self.client.clone();
+        Ok(
+            crate::exec::spawn_blocking(move || probe(&client.snapshot()?, cutoff))
+                .await
+                .map_err(Error::Worker)??,
+        )
+    }
     pub async fn usage_facts(&self) -> Result<usize, Error> {
         let cutoff = self.cutoff((self.settings)().usage_days);
         let mut deleted = 0;
-        if has_expired_facts(&self.client.snapshot()?, cutoff)? && self.backup_ready().await? {
+        if self.has_expired(cutoff, has_expired_facts).await? && self.backup_ready().await? {
             loop {
                 let removed = self
                     .client
-                    .submit(move |tx| delete_expired_facts(tx, cutoff))?
+                    .submit_background(move |tx| delete_expired_facts(tx, cutoff))?
                     .await?;
                 deleted += removed;
                 if removed < CLEANUP_ROWS {
@@ -122,13 +141,15 @@ impl Cleanups {
     pub async fn incidents(&self) -> Result<usize, Error> {
         let cutoff = self.cutoff((self.settings)().incident_days);
         let mut deleted = 0;
-        if model_incident::has_expired(&self.client.snapshot()?, cutoff)?
+        if self
+            .has_expired(cutoff, model_incident::has_expired)
+            .await?
             && self.backup_ready().await?
         {
             loop {
                 let removed = self
                     .client
-                    .submit(move |tx| model_incident::delete_expired(tx, cutoff))?
+                    .submit_background(move |tx| model_incident::delete_expired(tx, cutoff))?
                     .await?;
                 deleted += removed;
                 if removed < model_incident::CLEANUP_ROWS {
@@ -142,13 +163,15 @@ impl Cleanups {
     pub async fn external_invocations(&self) -> Result<usize, Error> {
         let cutoff = self.cutoff((self.settings)().records_days);
         let mut deleted = 0;
-        if has_expired_external_invocations(&self.client.snapshot()?, cutoff)?
+        if self
+            .has_expired(cutoff, has_expired_external_invocations)
+            .await?
             && self.backup_ready().await?
         {
             loop {
                 let removed = self
                     .client
-                    .submit(move |tx| delete_expired_external_invocations(tx, cutoff))?
+                    .submit_background(move |tx| delete_expired_external_invocations(tx, cutoff))?
                     .await?;
                 deleted += removed;
                 if removed < CLEANUP_ROWS {
@@ -156,6 +179,28 @@ impl Cleanups {
                 }
                 crate::exec::yield_now().await;
             }
+        }
+        Ok(deleted)
+    }
+    pub async fn quota_samples(&self) -> Result<usize, Error> {
+        let cutoff = self.cutoff((self.settings)().usage_days);
+        let mut deleted = 0;
+        if self.has_expired(cutoff, has_expired_quota_samples).await? && self.backup_ready().await?
+        {
+            loop {
+                let removed = self
+                    .client
+                    .submit_background(move |tx| delete_expired_quota_samples(tx, cutoff))?
+                    .await?;
+                deleted += removed;
+                if removed < CLEANUP_ROWS {
+                    break;
+                }
+                crate::exec::yield_now().await;
+            }
+        }
+        if deleted > 0 {
+            self.purge_pending().await?;
         }
         Ok(deleted)
     }
@@ -179,13 +224,25 @@ impl Cleanups {
         .map_err(Error::Worker)?
     }
     pub async fn tool_outputs(&self) -> Result<(), Error> {
+        self.outputs.cleanup(self.now()).await.map_err(Error::Io)
+    }
+    async fn harness_comparisons(&self) -> Result<usize, Error> {
+        let Some(data) = self.comparison_data.clone() else {
+            return Ok(0);
+        };
+        let now = self.now();
+        crate::exec::spawn_blocking(move || crate::harness::prune_comparisons(&data, now))
+            .await
+            .map_err(|_| Error::HarnessComparisons)?
+            .map_err(|_| Error::HarnessComparisons)
+    }
+    fn now(&self) -> SystemTime {
         let now = self.clock.now();
-        let now = if now >= 0 {
+        if now >= 0 {
             SystemTime::UNIX_EPOCH + Duration::from_millis(now as u64)
         } else {
             SystemTime::UNIX_EPOCH - Duration::from_millis(now.unsigned_abs())
-        };
-        self.outputs.cleanup(now).await.map_err(Error::Io)
+        }
     }
     fn cutoff(&self, days: i64) -> i64 {
         self.clock.now().saturating_sub(days.saturating_mul(DAY_MS))
@@ -222,8 +279,9 @@ impl Cleanups {
         let mut after = None;
         let mut deleted = 0;
         loop {
-            let (len, last, candidates) = {
-                let snapshot = self.client.snapshot()?;
+            let client = self.client.clone();
+            let (len, last, candidates) = crate::exec::spawn_blocking(move || {
+                let snapshot = client.snapshot()?;
                 let sessions = cleanup_sessions(&snapshot, cutoff, after.as_ref())?;
                 let len = sessions.len();
                 let last = sessions.last().cloned();
@@ -233,8 +291,10 @@ impl Cleanups {
                         candidates.push(session);
                     }
                 }
-                (len, last, candidates)
-            };
+                Ok::<_, ycoding_store::Error>((len, last, candidates))
+            })
+            .await
+            .map_err(Error::Worker)??;
             for session in &candidates {
                 if !backup {
                     if !self.backup_ready().await? {
@@ -244,13 +304,16 @@ impl Cleanups {
                 }
                 let mut cursor = CleanupCursor::default();
                 loop {
-                    let snapshot = self.client.snapshot()?;
+                    let client = self.client.clone();
+                    let snapshot = crate::exec::spawn_blocking(move || client.snapshot())
+                        .await
+                        .map_err(Error::Worker)??;
                     let initial = initial.clone();
                     let active = self.active.clone();
                     let target = session.clone();
                     let (batch, next) = self
                         .client
-                        .submit(move |tx| {
+                        .submit_background(move |tx| {
                             let mut exempt = initial;
                             exempt.extend(active().into_iter().map(|id| id.as_lossless().clone()));
                             let batch = cleanup_batch(
@@ -292,9 +355,11 @@ impl Cleanups {
             (Kind::FileChanges, self.file_changes().await),
             (Kind::Usage, self.usage().await),
             (Kind::UsageFacts, self.usage_facts().await),
+            (Kind::QuotaSamples, self.quota_samples().await),
             (Kind::Incidents, self.incidents().await),
             (Kind::ExternalInvocations, self.external_invocations().await),
             (Kind::ToolOutputs, self.tool_outputs().await.map(|()| 0)),
+            (Kind::HarnessComparisons, self.harness_comparisons().await),
         ] {
             match result {
                 Ok(count) => match kind {
@@ -302,8 +367,10 @@ impl Cleanups {
                     Kind::FileChanges => sweep.file_changes = count,
                     Kind::Usage => sweep.requests = count,
                     Kind::UsageFacts => sweep.facts = count,
+                    Kind::QuotaSamples => sweep.quota_samples = count,
                     Kind::Incidents => sweep.incidents = count,
                     Kind::ExternalInvocations => sweep.external_invocations = count,
+                    Kind::HarnessComparisons => sweep.harness_comparisons = count,
                     Kind::ToolOutputs => {}
                 },
                 Err(error) => {
@@ -320,9 +387,11 @@ impl Cleanups {
             Kind::FileChanges => self.file_changes().await,
             Kind::Usage => self.usage().await,
             Kind::UsageFacts => self.usage_facts().await,
+            Kind::QuotaSamples => self.quota_samples().await,
             Kind::Incidents => self.incidents().await,
             Kind::ExternalInvocations => self.external_invocations().await,
             Kind::ToolOutputs => self.tool_outputs().await.map(|()| 0),
+            Kind::HarnessComparisons => self.harness_comparisons().await,
         }
     }
 }
@@ -333,9 +402,11 @@ pub enum Kind {
     FileChanges,
     Usage,
     UsageFacts,
+    QuotaSamples,
     Incidents,
     ExternalInvocations,
     ToolOutputs,
+    HarnessComparisons,
 }
 #[derive(Debug, Default)]
 pub struct Sweep {
@@ -343,8 +414,10 @@ pub struct Sweep {
     pub file_changes: usize,
     pub requests: usize,
     pub facts: usize,
+    pub quota_samples: usize,
     pub incidents: usize,
     pub external_invocations: usize,
+    pub harness_comparisons: usize,
     pub failures: Vec<(Kind, Error)>,
 }
 
@@ -379,9 +452,11 @@ impl Maintenance {
                 Kind::FileChanges,
                 Kind::Usage,
                 Kind::UsageFacts,
+                Kind::QuotaSamples,
                 Kind::Incidents,
                 Kind::ExternalInvocations,
                 Kind::ToolOutputs,
+                Kind::HarnessComparisons,
             ] {
                 let cleanups = cleanups.clone();
                 let stopped = stopped.clone();

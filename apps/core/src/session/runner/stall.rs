@@ -26,33 +26,35 @@ pub(super) struct Stall {
 }
 
 impl Stall {
-    pub fn new(
-        client: &Client,
+    pub async fn new(
+        store: &crate::session::store::Service,
         session: &session::Id,
         seconds: u64,
     ) -> Result<Option<Self>, Error> {
-        if client
-            .snapshot()
-            .and_then(|snapshot| {
-                snapshot.get::<ycoding_store::session::SessionTable>(&crate::session::key(
-                    session.as_lossless(),
-                ))
-            })
+        if store
+            .get_async(session)
+            .await
             .map_err(|cause| error("goal.state", &cause.to_string()))?
-            .is_some_and(|session| session.scope.as_str() == Some("standalone"))
+            .is_some_and(|session| session.scope == ycoding_schema::session::Scope::Standalone)
         {
             return Ok(None);
         }
-        let autonomy = Service::new(client.clone());
-        Ok(autonomy
-            .goal_owner(session)
-            .map_err(|cause| error("goal.state", &cause.to_string()))?
-            .map(|owner| Self {
-                seconds,
-                owner,
-                session: session.clone(),
-                autonomy,
-            }))
+        let client = store.client.clone();
+        let session = session.clone();
+        crate::exec::spawn_read_blocking(move || {
+            let autonomy = Service::new(client);
+            Ok(autonomy
+                .goal_owner(&session)
+                .map_err(|cause| error("goal.state", &cause.to_string()))?
+                .map(|owner| Self {
+                    seconds,
+                    owner,
+                    session,
+                    autonomy,
+                }))
+        })
+        .await
+        .map_err(|cause| error("goal.state", &cause.to_string()))?
     }
 
     pub async fn record(&self, class: &str, unit: &str) -> Result<(), Error> {
@@ -96,20 +98,17 @@ impl Activity {
         self.last.store(self.clock.now(), Ordering::Release);
         self.progress.wake_all();
     }
-    pub async fn watch<T>(
+    pub async fn watch<T, W: Future<Output = Result<bool, Error>> + Send>(
         &self,
         future: impl Future<Output = T>,
         millis: u64,
-        mut waiting: impl FnMut() -> Result<bool, Error>,
+        mut waiting: impl FnMut() -> W,
         wake: Option<&WaitQueue>,
     ) -> Result<Option<T>, Error> {
         let mut future = std::pin::pin!(future.fuse());
         loop {
-            let elapsed = self
-                .clock
-                .now()
-                .saturating_sub(self.last.load(Ordering::Acquire))
-                .max(0) as u64;
+            let last = self.last.load(Ordering::Acquire);
+            let elapsed = self.clock.now().saturating_sub(last).max(0) as u64;
             if elapsed >= millis {
                 if let Some(wake) = wake {
                     let mut suspended = false;
@@ -118,8 +117,16 @@ impl Activity {
                         let _ = notified.as_mut().subscribe();
                         let mut progressed = std::pin::pin!(self.progress.wait());
                         let _ = progressed.as_mut().subscribe();
-                        if !waiting()? {
+                        let mut check = std::pin::pin!(waiting().fuse());
+                        let waiting = futures_util::select_biased! {
+                            result = future => return Ok(Some(result)),
+                            waiting = check => waiting?,
+                        };
+                        if !waiting {
                             if !suspended {
+                                if self.last.load(Ordering::Acquire) != last {
+                                    break;
+                                }
                                 return Ok(None);
                             }
                             let now = self.clock.now();
@@ -151,7 +158,15 @@ impl Activity {
                         }
                     }
                 } else {
-                    if !waiting()? {
+                    let mut check = std::pin::pin!(waiting().fuse());
+                    let waiting = futures_util::select_biased! {
+                        result = future => return Ok(Some(result)),
+                        waiting = check => waiting?,
+                    };
+                    if !waiting {
+                        if self.last.load(Ordering::Acquire) != last {
+                            continue;
+                        }
                         return Ok(None);
                     }
                     self.last.store(self.clock.now(), Ordering::Release);
@@ -218,7 +233,30 @@ impl Requests {
             session,
         })))
     }
-    pub fn waiting(&mut self) -> Result<bool, Error> {
+    pub async fn waiting(requests: &Mutex<Self>) -> Result<bool, Error> {
+        let (client, session) = {
+            let mut requests = requests.lock().unwrap_or_else(|error| error.into_inner());
+            requests.drain()?;
+            if !requests.open.is_empty() {
+                return Ok(true);
+            }
+            (requests.client.clone(), requests.session.clone())
+        };
+        let waiting = crate::exec::spawn_read_blocking(move || {
+            Ok::<_, ycoding_store::Error>(
+                client
+                    .snapshot()?
+                    .get::<TaskTable>(&crate::session::key(session.as_lossless()))?
+                    .is_some_and(|task| task.state.as_str() == Some("waiting")),
+            )
+        })
+        .await
+        .map_err(|cause| error("goal.state", &cause.to_string()))??;
+        let mut requests = requests.lock().unwrap_or_else(|error| error.into_inner());
+        requests.drain()?;
+        Ok(waiting || !requests.open.is_empty())
+    }
+    fn drain(&mut self) -> Result<(), Error> {
         while let Some(item) = self
             .subscriber
             .next()
@@ -237,12 +275,7 @@ impl Requests {
             };
             self.observe(name, &data);
         }
-        Ok(!self.open.is_empty()
-            || self
-                .client
-                .snapshot()?
-                .get::<TaskTable>(&crate::session::key(self.session.as_lossless()))?
-                .is_some_and(|task| task.state.as_str() == Some("waiting")))
+        Ok(())
     }
     fn observe(&mut self, name: &str, data: &JsonValue) {
         let field = crate::session::autonomy::verification::field;
@@ -361,11 +394,15 @@ mod tests {
                             std::future::pending::<()>(),
                             100,
                             || {
-                                let waiting = requests.lock().unwrap().waiting()?;
-                                if waiting {
-                                    let _ = entered.try_send(());
+                                let requests = requests.clone();
+                                let entered = entered.clone();
+                                async move {
+                                    let waiting = Requests::waiting(&requests).await?;
+                                    if waiting {
+                                        let _ = entered.try_send(());
+                                    }
+                                    Ok(waiting)
                                 }
-                                Ok(waiting)
                             },
                             Some(&wake),
                         )
@@ -457,11 +494,15 @@ mod tests {
                     future,
                     100,
                     || {
-                        let waiting = requests.lock().unwrap().waiting()?;
-                        if waiting {
-                            let _ = entered.try_send(());
+                        let requests = requests.clone();
+                        let entered = entered.clone();
+                        async move {
+                            let waiting = Requests::waiting(&requests).await?;
+                            if waiting {
+                                let _ = entered.try_send(());
+                            }
+                            Ok(waiting)
                         }
-                        Ok(waiting)
                     },
                     Some(&wake),
                 )
@@ -509,11 +550,15 @@ mod tests {
                         std::future::pending::<()>(),
                         100,
                         || {
-                            let open = waiting.load(Ordering::Acquire);
-                            if open {
-                                let _ = entered.try_send(());
+                            let entered = entered.clone();
+                            let waiting = waiting.clone();
+                            async move {
+                                let open = waiting.load(Ordering::Acquire);
+                                if open {
+                                    let _ = entered.try_send(());
+                                }
+                                Ok(open)
                             }
-                            Ok(open)
                         },
                         Some(&wake),
                     )
@@ -592,11 +637,15 @@ mod tests {
                         std::future::pending::<()>(),
                         100,
                         || {
-                            let waiting = requests.lock().unwrap().waiting()?;
-                            if waiting {
-                                let _ = entered.try_send(());
+                            let requests = requests.clone();
+                            let entered = entered.clone();
+                            async move {
+                                let waiting = Requests::waiting(&requests).await?;
+                                if waiting {
+                                    let _ = entered.try_send(());
+                                }
+                                Ok(waiting)
                             }
-                            Ok(waiting)
                         },
                         Some(&wake),
                     )
@@ -709,12 +758,17 @@ mod tests {
                         std::future::pending::<()>(),
                         50,
                         || {
-                            checks.fetch_add(1, Ordering::Relaxed);
-                            let waiting = requests.lock().unwrap().waiting()?;
-                            if !waiting {
-                                let _ = closed.try_send(());
+                            let requests = requests.clone();
+                            let checks = checks.clone();
+                            let closed = closed.clone();
+                            async move {
+                                checks.fetch_add(1, Ordering::Relaxed);
+                                let waiting = Requests::waiting(&requests).await?;
+                                if !waiting {
+                                    let _ = closed.try_send(());
+                                }
+                                Ok(waiting)
                             }
-                            Ok(waiting)
                         },
                         Some(&wake),
                     )
@@ -746,8 +800,8 @@ mod tests {
         assert!(run.await.unwrap().unwrap().is_none());
     }
 
-    #[test]
-    fn native_wait_events_hold_the_clock_until_the_request_settles() {
+    #[compio::test]
+    async fn native_wait_events_hold_the_clock_until_the_request_settles() {
         let store = ycoding_store::Store::disposable(
             ycoding_store::Options::core(),
             ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
@@ -788,13 +842,13 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert!(requests.lock().unwrap().waiting().unwrap(), "{opened}");
+            assert!(Requests::waiting(&requests).await.unwrap(), "{opened}");
             feed.emit(
                 event_feed::Data::decode(closed, &parse_json(closing).unwrap()).unwrap(),
                 None,
             )
             .unwrap();
-            assert!(!requests.lock().unwrap().waiting().unwrap(), "{closed}");
+            assert!(!Requests::waiting(&requests).await.unwrap(), "{closed}");
         }
     }
 }

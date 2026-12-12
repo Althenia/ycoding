@@ -17,7 +17,18 @@ pub struct Todo {
 
 impl Service {
     pub fn todos(&self, id: &session::Id) -> Result<Vec<Todo>, Error> {
-        let mut rows = self.client.snapshot()?.index::<TodoTable>(
+        Self::todos_in(&self.client.snapshot()?, id)
+    }
+
+    pub async fn todos_staged_async(&self, id: &session::Id) -> Result<Vec<Todo>, Error> {
+        Ok(self.pipeline.todos(id).await?.as_ref().clone())
+    }
+
+    pub(super) fn todos_in(
+        snapshot: &ycoding_store::Snapshot,
+        id: &session::Id,
+    ) -> Result<Vec<Todo>, Error> {
+        let mut rows = snapshot.index::<TodoTable>(
             "session_todo_session_idx",
             &key(id.as_lossless()),
             None,

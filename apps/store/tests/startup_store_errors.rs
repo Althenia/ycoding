@@ -160,6 +160,8 @@ fn startup_backup_distinguishes_filesystem_headroom_from_store_budget() {
         "external_invocation",
         "session_admission_receipt",
         "session_attachment_retirement",
+        "provider_quota_snapshot",
+        "provider_quota_sample",
     ];
     let tables = core_catalog()
         .tables()

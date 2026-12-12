@@ -65,6 +65,8 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "external_invocation",
     "session_admission_receipt",
     "session_attachment_retirement",
+    "provider_quota_snapshot",
+    "provider_quota_sample",
 ];
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -330,6 +332,7 @@ fn request() -> resources::Request {
         attempts: 1,
         invalidation: s("first-request"),
         continuation: s("full"),
+        usage_reported: None,
         cache_read_reported: None,
         timing: None,
         cost: Some(0.25),
@@ -578,8 +581,8 @@ fn strip_origin(path: &Path) {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 6);
-    assert_eq!(current.tables().len(), 60);
+    assert_eq!(current.version, 7);
+    assert_eq!(current.tables().len(), 62);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -652,9 +655,10 @@ fn to_predecessor_layout(path: &Path) {
             let mut value = common::unwrap_framed(&value);
             assert_eq!(value.last(), Some(&0), "{name}");
             if name == "session_provider_request" {
-                assert_eq!(value[0], 2);
+                assert_eq!(value[0], 3);
                 value[0] = 1;
-                value.pop();
+                assert_eq!(value.pop(), Some(0));
+                assert_eq!(value.pop(), Some(0));
             }
             table
                 .insert(key.as_slice(), &value[..value.len() - 1])
@@ -681,6 +685,8 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
                 .unwrap();
             let row = request();
             let mut bytes = common::unwrap_framed(&resources::RequestTable::encode(&row).unwrap());
+            assert_eq!(bytes[0], 3);
+            assert_eq!(bytes.pop(), Some(0));
             assert_eq!(bytes.pop(), Some(0));
             bytes[0] = 1;
             table
@@ -756,6 +762,7 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
         .unwrap()
         .unwrap();
     assert!(retained.outcome.is_none());
+    assert!(retained.usage_reported.is_none());
     assert_eq!(retained.cost, Some(0.25));
     assert_eq!(
         store
@@ -842,9 +849,9 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
             continue;
         }
         if rewritten.contains(&name.as_str()) || name == "session" {
-            let appended: &[u8] = if (rewritten.contains(&name.as_str()) && name == "session")
-                || name == "session_provider_request"
-            {
+            let appended: &[u8] = if name == "session_provider_request" {
+                &[0, 0, 0]
+            } else if rewritten.contains(&name.as_str()) && name == "session" {
                 &[0, 0]
             } else {
                 &[0]
@@ -854,7 +861,7 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
                 .map(|(key, value)| {
                     let mut current = value.clone();
                     if name == "session_provider_request" {
-                        current[0] = 2;
+                        current[0] = 3;
                     }
                     current.extend_from_slice(appended);
                     if name == "session" {
@@ -899,6 +906,8 @@ fn v5_usage_fact_backfill_resumes_without_changing_exact_request_totals() {
                         "external_invocation",
                         "session_admission_receipt",
                         "session_attachment_retirement",
+                        "provider_quota_snapshot",
+                        "provider_quota_sample",
                     ]
                     .contains(&table.name)
                 })
@@ -2253,7 +2262,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 60);
+    assert_eq!(names.len(), 62);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);
@@ -2379,6 +2388,7 @@ fn fact(
         continuation: request.continuation,
         invalidation: request.invalidation,
         prompt_cache_key: s(prompt_cache_key),
+        usage_reported: None,
         cache_read_reported: request.cache_read_reported,
         tokens: request.tokens,
         cost: request.cost,

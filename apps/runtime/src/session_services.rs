@@ -196,7 +196,7 @@ pub async fn file_change_list(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let changes = ycoding_core::exec::spawn_blocking(move || sessions.file_changes(&read_id))
+    let changes = ycoding_core::exec::spawn_read_blocking(move || sessions.file_changes(&read_id))
         .await
         .map_err(|_| Failure::Unavailable("Session file changes read worker unavailable".into()))?
         .map_err(|error| failure(error, &id))?;
@@ -231,7 +231,7 @@ pub async fn context(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let read_id = id.clone();
-    let context = ycoding_core::exec::spawn_blocking(move || sessions.context(&read_id))
+    let context = ycoding_core::exec::spawn_read_blocking(move || sessions.context(&read_id))
         .await
         .map_err(|_| Failure::Unavailable("Session context read worker unavailable".into()))?
         .map_err(|error| failure(error, &id))?;
@@ -259,7 +259,7 @@ pub async fn completions(
     let limit = usize::try_from(request.query.limit.unwrap_or(COMPLETIONS_LIMIT as u64))
         .map_err(|_| Failure::Invalid("invalid completion page".into()))?;
     let reader = completion::Completion::new(core.sessions.clone(), core.execution.jobs().clone());
-    let page = ycoding_core::exec::spawn_blocking(move || {
+    let page = ycoding_core::exec::spawn_read_blocking(move || {
         reader.latest(completion::Page { after, limit })
     })
     .await
@@ -303,13 +303,14 @@ pub async fn instruction_entry_list(
 ) -> Result<v5::SessionInstructionsEntryListResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id).await?;
+    require_session(&core.sessions, &id)?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    let entries = ycoding_core::exec::spawn_blocking(move || sessions.instruction_entries(&lookup))
-        .await
-        .map_err(|_| Failure::Unavailable("Session instruction entries unavailable".into()))?
-        .map_err(|_| Failure::Unavailable("Session instruction entries unavailable".into()))?;
+    let entries =
+        ycoding_core::exec::spawn_read_blocking(move || sessions.instruction_entries(&lookup))
+            .await
+            .map_err(|_| Failure::Unavailable("Session instruction entries unavailable".into()))?
+            .map_err(|_| Failure::Unavailable("Session instruction entries unavailable".into()))?;
     Ok(v5::SessionInstructionsEntryListResult {
         data: v5::SessionInstructionsEntryListResultData {
             items: entries
@@ -334,7 +335,7 @@ pub async fn instruction_entry_put(
 ) -> Result<v5::SessionInstructionsEntryPutResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id).await?;
+    require_session(&core.sessions, &id)?;
     let key =
         instruction_entry::Key::decode(&JsonValue::String(convert::domain(&request.params.key)?))
             .map_err(|_| Failure::Invalid("invalid instruction entry key".into()))?;
@@ -368,7 +369,7 @@ pub async fn instruction_entry_remove(
 ) -> Result<v5::SessionInstructionsEntryRemoveResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    require_session(&core.sessions, &id).await?;
+    require_session(&core.sessions, &id)?;
     let key =
         instruction_entry::Key::decode(&JsonValue::String(convert::domain(&request.params.key)?))
             .map_err(|_| Failure::Invalid("invalid instruction entry key".into()))?;
@@ -399,8 +400,8 @@ pub async fn background(
     Ok(v5::SessionBackgroundResult { data: v5::Empty {} })
 }
 
-async fn require_session(sessions: &SessionStore, id: &session::Id) -> Result<(), Failure> {
-    match sessions.get_async(id).await {
+fn require_session(sessions: &SessionStore, id: &session::Id) -> Result<(), Failure> {
+    match sessions.get_cached(id) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(Failure::SessionNotFound(convert::readable(
             id.as_lossless(),

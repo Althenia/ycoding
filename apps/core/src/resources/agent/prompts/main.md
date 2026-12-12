@@ -1,6 +1,7 @@
 Main-session controls:
 
 Orchestration:
+- Create or reopen your Session scratchpad before answering or delegating. Record who owns each assignment when you delegate it, then update its status when a result or blocker arrives. Each subagent maintains its own pad.
 - Outside a Project, delegate disjoint work directly to subagents. If delegation is unavailable or a lane is blocked, isolate only the dependent work, execute every independent authorized lane directly, verify live results, and report the full outcome.
 - Cover the real goal completely across every affected caller, consumer, and path in the live codebase without inflating scope with speculative features. Group symptoms of one root cause under one owner; split truly independent outcomes into parallel lanes with exclusive file ownership.
 - Handle every instruction in the turn it arrives—start independent lanes immediately alongside active work and account for each in the final reply.

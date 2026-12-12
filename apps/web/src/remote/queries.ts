@@ -19,6 +19,7 @@ import { readCentralPolicy, readProject, readProjects, readSessionCandidates, ty
 import { readUsageForecast } from "./usage-read"
 import { keepAwakeAnswer, readKeepAwakeStatus, type KeepAwakeState } from "./keep-awake"
 import { describeOutcome } from "./outcome"
+import { readMonitoring, type Monitoring } from "./monitoring"
 import { readSnapshot } from "./projection"
 import { readTeamChildren } from "./team-read"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
@@ -59,6 +60,7 @@ export const remoteKeys = {
     [...remoteKeys.incident(scope), "guidance", input.provider, input.model] as const,
   incidentGuidance: (scope: QueryScope, input: IncidentGuidanceQueryInput) =>
     [...remoteKeys.incidentGuidanceModel(scope, input), input.sessionID ?? ""] as const,
+  monitoring: (scope: QueryScope) => [...remoteKeys.scope(scope), "monitoring"] as const,
   keepAwake: (scope: QueryScope) => [...remoteKeys.scope(scope), "keepAwake"] as const,
   dots: (scope: QueryScope) => [...remoteKeys.scope(scope), "dots"] as const,
   workspaces: (scope: QueryScope) => [...remoteKeys.scope(scope), "workspaces"] as const,
@@ -372,6 +374,22 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   const retryIncidentRecent = (scope: QueryScope, input: RemoteIncidentRecentInput) => refetchFresh([remoteKeys.incidentRecent(scope, input)])
   const retryIncidentGuidance = (scope: QueryScope, input: IncidentGuidanceQueryInput) => refetchFresh([remoteKeys.incidentGuidance(scope, input)])
 
+  const monitoring = (scope: QueryScope | undefined, enabled: boolean) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: remoteKeys.monitoring(current), enabled: scope !== undefined && enabled,
+      staleTime: 60_000, refetchOnMount: "always", retry: false,
+      queryFn: async (): Promise<UsageResult<Monitoring>> => {
+        const outcome = await link.request(current, "monitoring.get", { timeoutMs: 5_000 })
+        if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return { status: "unsupported" }
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Monitoring"))
+        const data = readMonitoring(typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined)
+        if (data === undefined) throw new Error("The machine returned unreadable monitoring data.")
+        return { status: "ready", data }
+      },
+    })
+  }
+
   const keepAwake = (scope: QueryScope | undefined, enabled: boolean) => {
     const current = scope ?? idleScope
     const queryKey = remoteKeys.keepAwake(current)
@@ -612,7 +630,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     coordination, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
     usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, loadUsageDashboard, refreshUsage, retryUsageReport,
     incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
-    keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces,
+    monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces,
   }
 }
 

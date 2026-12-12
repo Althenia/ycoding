@@ -1,5 +1,7 @@
 use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, lock, quota};
-use crate::dispatch::{ReadFailure, availability_read_deadline, run_read};
+use crate::dispatch::{
+    CompletionReceivers, ReadFailure, availability_read_deadline, run_read, spawn_read_stream,
+};
 use crate::{Bulk, Dispatcher, Environment, Settled, ids, wire_trace::Trace};
 use axum::http::header::AUTHORIZATION;
 use futures_util::FutureExt as _;
@@ -13,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use ycoding_core::exec::{CancellationToken, DispatchError, TaskError, TaskHandle};
+use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 use ycoding_core::{
     event_feed::{Payload, Scope, Subscriber},
     ycoding_schema::session,
@@ -126,7 +129,8 @@ async fn supervise(
     let mut lease = None;
     let mut tasks = DispatchTasks {
         jobs: Vec::new(),
-        permits: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
         lanes: BTreeMap::new(),
         pacing: Pacing {
             quota: quota::Quota::default(),
@@ -233,6 +237,26 @@ async fn supervise(
             .map(|duration| duration.as_millis() as u64);
         if established_ms.is_some() {
             lost = Some(Instant::now());
+        }
+        if !matches!(result, Err(Error::Shutdown)) {
+            let outcome = match &result {
+                Ok(()) => Outcome::Ok,
+                Err(Error::Connection(
+                    ConnectionFailure::UpgradeTimedOut | ConnectionFailure::HandshakeTimedOut,
+                )) => Outcome::Timeout,
+                Err(Error::Conflict) => Outcome::Busy,
+                Err(_) => Outcome::Failed,
+            };
+            if let Some(connection) = lifetime.connection() {
+                operations::record_keyed(
+                    Metric::RemoteConnection,
+                    1,
+                    outcome,
+                    crate::wire_trace::connection_key(&connection),
+                );
+            } else {
+                operations::record(Metric::RemoteConnection, 1, outcome);
+            }
         }
         tracing::info!(
             attempt,
@@ -400,7 +424,8 @@ impl Pacing {
 
 struct DispatchTasks {
     jobs: Vec<TaskHandle<()>>,
-    permits: Arc<Semaphore>,
+    read_slots: Arc<Semaphore>,
+    write_slots: Arc<Semaphore>,
     lanes: BTreeMap<String, Weak<Mutex<()>>>,
     pacing: Pacing,
 }
@@ -759,8 +784,11 @@ async fn connect(
     let _view_progress = core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
     let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
-    let (completed, results) =
+    let (read_completions, reads) =
         async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
+    let (write_completions, writes) =
+        async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
+    let mut results = CompletionReceivers::new(reads, writes);
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
     let mut woken = false;
@@ -1124,362 +1152,394 @@ async fn connect(
                 }
             }
             Event::Incoming(incoming) => {
-                let bytes = match incoming {
-                    Incoming::Frame(bytes) => bytes,
-                    Incoming::Closed { code: None, .. } => {
-                        tracing::debug!(
-                            established = driver.established,
-                            "remote session ended without a close code"
-                        );
-                        return Err(ConnectionFailure::EndedWithoutClose {
-                            established: driver.established,
+                let mut next = Some(incoming);
+                let mut processed = 0usize;
+                while let Some(incoming) = next {
+                    let bytes = match incoming {
+                        Incoming::Frame(bytes) => bytes,
+                        Incoming::Closed { code: None, .. } => {
+                            tracing::debug!(
+                                established = driver.established,
+                                "remote session ended without a close code"
+                            );
+                            return Err(ConnectionFailure::EndedWithoutClose {
+                                established: driver.established,
+                            }
+                            .into());
                         }
-                        .into());
-                    }
-                    Incoming::Closed { code, .. } => {
-                        tracing::debug!(
-                            ?code,
-                            established = driver.established,
-                            "remote session closed by peer"
-                        );
-                        return Err(closed(code, driver.established));
-                    }
-                    Incoming::Oversized(length) => {
-                        tracing::debug!(length, "remote frame exceeds the frame cap");
-                        return Err(Error::Incompatible);
-                    }
-                    Incoming::Failed => {
-                        tracing::debug!(
-                            established = driver.established,
-                            "remote MoQ carrier failed without a close"
-                        );
-                        return Err(ConnectionFailure::EndedWithoutClose {
-                            established: driver.established,
+                        Incoming::Closed { code, .. } => {
+                            tracing::debug!(
+                                ?code,
+                                established = driver.established,
+                                "remote session closed by peer"
+                            );
+                            return Err(closed(code, driver.established));
                         }
-                        .into());
-                    }
-                };
-                let token = driver
-                    .machine
-                    .admit_incoming(bytes.len() as u64)
-                    .ok_or_else(|| {
-                        tracing::debug!("remote frame admission failed");
+                        Incoming::Oversized(length) => {
+                            operations::record_keyed(
+                                Metric::MoqTransport,
+                                1,
+                                Outcome::Busy,
+                                crate::wire_trace::connection_key(&driver.epoch),
+                            );
+                            tracing::debug!(length, "remote frame exceeds the frame cap");
+                            return Err(Error::Incompatible);
+                        }
+                        Incoming::Failed => {
+                            tracing::debug!(
+                                established = driver.established,
+                                "remote MoQ carrier failed without a close"
+                            );
+                            return Err(ConnectionFailure::EndedWithoutClose {
+                                established: driver.established,
+                            }
+                            .into());
+                        }
+                    };
+                    let token = driver
+                        .machine
+                        .admit_incoming(bytes.len() as u64)
+                        .ok_or_else(|| {
+                            tracing::debug!("remote frame admission failed");
+                            Error::Incompatible
+                        })?;
+                    let frame = decode_compatible::<v5::Frame>(&bytes).map_err(|_| {
+                        tracing::debug!("remote frame failed decoding");
                         Error::Incompatible
                     })?;
-                let frame = decode_compatible::<v5::Frame>(&bytes).map_err(|_| {
-                    tracing::debug!("remote frame failed decoding");
-                    Error::Incompatible
-                })?;
-                let peer_digest = if let Some(v5::frame::Body::Ready(ready)) = &frame.body {
-                    driver.epoch = ready.connection_epoch.clone();
-                    Some(
-                        ready
-                            .contract_digest
-                            .iter()
-                            .map(|byte| format!("{byte:02x}"))
-                            .collect::<String>(),
-                    )
-                } else {
-                    None
-                };
-                let peer_contract = peer_digest
-                    .as_deref()
-                    .map(|digest| &digest[..digest.len().min(12)]);
-                let ordinal = frame.delivery_ordinal;
-                let decisions = driver
-                    .machine
-                    .accept_incoming(&token, frame, driver.now())
-                    .map_err(protocol_error)?;
-                for decision in decisions {
-                    match decision {
-                        Decision::Established => {
-                            if let Some(peer_digest) = peer_digest
-                                .as_deref()
-                                .filter(|digest| *digest != CONTRACT_DIGEST)
-                            {
-                                tracing::warn!(
-                                    local_digest = CONTRACT_DIGEST,
-                                    peer_digest,
-                                    "Contract digest differs"
+                    let peer_digest = if let Some(v5::frame::Body::Ready(ready)) = &frame.body {
+                        driver.epoch = ready.connection_epoch.clone();
+                        Some(
+                            ready
+                                .contract_digest
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>(),
+                        )
+                    } else {
+                        None
+                    };
+                    let peer_contract = peer_digest
+                        .as_deref()
+                        .map(|digest| &digest[..digest.len().min(12)]);
+                    let ordinal = frame.delivery_ordinal;
+                    let decisions = driver
+                        .machine
+                        .accept_incoming(&token, frame, driver.now())
+                        .map_err(protocol_error)?;
+                    for decision in decisions {
+                        match decision {
+                            Decision::Established => {
+                                if let Some(peer_digest) = peer_digest
+                                    .as_deref()
+                                    .filter(|digest| *digest != CONTRACT_DIGEST)
+                                {
+                                    tracing::warn!(
+                                        local_digest = CONTRACT_DIGEST,
+                                        peer_digest,
+                                        "Contract digest differs"
+                                    );
+                                }
+                                lifetime.established(
+                                    &driver.epoch,
+                                    &environment.services.identity.version,
+                                    peer_contract,
                                 );
-                            }
-                            lifetime.established(
-                                &driver.epoch,
-                                &environment.services.identity.version,
-                                peer_contract,
-                            );
-                            if let Some(quota_published) = &mut quota_published {
-                                let _ = quota_published.borrow_and_update();
-                            }
-                            driver.established = true;
-                            control.publish(intent.generation, State::On, None);
-                            let body = v5::frame::Body::Control(v5::Control {
-                                kind: Some(v5::control::Kind::InventoryInvalidated(
-                                    v5::InventoryInvalidated {},
-                                )),
-                            });
-                            driver
-                                .machine
-                                .enqueue(
-                                    body.clone(),
-                                    driver.reserve(v5::LedgerClass::Normal, body),
-                                    driver.now(),
-                                )
-                                .map_err(protocol_error)?;
-                            invalidation_pending = !core.sessions.views_current().unwrap_or(false);
-                        }
-                        Decision::Request(request) => {
-                            driver.consume(ordinal)?;
-                            let descriptor = dispatcher
-                                .descriptor(request.operation_id)
-                                .ok_or(Error::Incompatible)?;
-                            // The relay frees a request slot as soon as it cancels, while a cancelled
-                            // mutation may still be running here, so capacity can run out without any
-                            // peer fault. Refuse only this request; it never started.
-                            let Ok(permit) = tasks.permits.try_acquire_owned(1) else {
-                                tracing::warn!(
-                                    operation = %descriptor.diagnostic_name,
-                                    "remote request refused because handler capacity is full"
-                                );
-                                driver.queue_result(v5::Result {
-                                    request_id: request.request_id,
-                                    operation_id: request.operation_id,
-                                    settlement: descriptor.settlement,
-                                    outcome: Some(v5::result::Outcome::Error(
-                                        crate::Failure::Unavailable(
-                                            "remote request capacity is full".into(),
-                                        )
-                                        .payload(descriptor),
+                                if let Some(quota_published) = &mut quota_published {
+                                    let _ = quota_published.borrow_and_update();
+                                }
+                                driver.established = true;
+                                control.publish(intent.generation, State::On, None);
+                                let body = v5::frame::Body::Control(v5::Control {
+                                    kind: Some(v5::control::Kind::InventoryInvalidated(
+                                        v5::InventoryInvalidated {},
                                     )),
                                 });
-                                continue;
-                            };
-                            let trace = Trace::start(descriptor);
-                            driver.stash_log(&request, &descriptor.diagnostic_name)?;
-                            let mutation =
-                                descriptor.mutation == v5::MutationClass::Mutation as i32;
-                            let cancel = CancellationToken::new();
-                            let cancellation = cancel.clone();
-                            let id = request.request_id.clone();
-                            let request_id = id.clone();
-                            let scope = request.scope.clone();
-                            let peer = driver.peer.clone();
-                            let connection_id = driver.epoch.clone();
-                            let environment = environment.clone();
-                            let dispatcher = dispatcher.clone();
-                            let completed = completed.clone();
-                            let refusals = completed.clone();
-                            let control = control.clone();
-                            tasks.lanes.retain(|_, lane| lane.strong_count() > 0);
-                            let lane = if mutation {
-                                let key = match &request.scope.target {
-                                    Some(
-                                        v5::scope::Target::Session(id)
-                                        | v5::scope::Target::Form(id),
-                                    ) => id.clone(),
-                                    _ => String::new(),
-                                };
-                                let lock = tasks
-                                    .lanes
-                                    .get(&key)
-                                    .and_then(Weak::upgrade)
-                                    .unwrap_or_else(|| Arc::new(Mutex::new(())));
-                                tasks.lanes.insert(key, Arc::downgrade(&lock));
-                                Some(lock)
-                            } else {
-                                None
-                            };
-                            let job = async move {
-                                let _permit = permit;
-                                let _lane = match &lane {
-                                    Some(lane) => {
-                                        let cancelled = std::pin::pin!(cancellation.cancelled());
-                                        let locked = std::pin::pin!(lane.lock());
-                                        match futures_util::future::select(cancelled, locked).await
-                                        {
-                                            futures_util::future::Either::Left(_) => return,
-                                            futures_util::future::Either::Right((guard, _)) => {
-                                                Some(guard)
-                                            }
-                                        }
-                                    }
-                                    None => None,
-                                };
-                                if cancellation.is_cancelled()
-                                    || !control.current(intent.generation)
-                                {
-                                    return;
-                                }
-                                let invoke = dispatcher.invoke_remote(
-                                    environment,
-                                    connection_id,
-                                    &peer,
-                                    request,
-                                );
-                                let settled = if mutation {
-                                    invoke.await
+                                driver
+                                    .machine
+                                    .enqueue(
+                                        body.clone(),
+                                        driver.reserve(v5::LedgerClass::Normal, body),
+                                        driver.now(),
+                                    )
+                                    .map_err(protocol_error)?;
+                                invalidation_pending =
+                                    !core.sessions.views_current().unwrap_or(false);
+                            }
+                            Decision::Request(request) => {
+                                driver.consume(ordinal)?;
+                                let descriptor = dispatcher
+                                    .descriptor(request.operation_id)
+                                    .ok_or(Error::Incompatible)?;
+                                // The relay frees a request slot as soon as it cancels, while a cancelled
+                                // mutation may still be running here, so capacity can run out without any
+                                // peer fault. Refuse only this request; it never started.
+                                let mutation =
+                                    descriptor.mutation == v5::MutationClass::Mutation as i32;
+                                let (slots, completed) = if mutation {
+                                    (&tasks.write_slots, &write_completions)
                                 } else {
-                                    let cancelled = std::pin::pin!(cancellation.cancelled());
-                                    let invoke = std::pin::pin!(invoke);
-                                    match futures_util::future::select(cancelled, invoke).await {
-                                        futures_util::future::Either::Left(_) => return,
-                                        futures_util::future::Either::Right((settled, _)) => {
-                                            settled
-                                        }
-                                    }
+                                    (&tasks.read_slots, &read_completions)
                                 };
-                                let _ = completed.send((Done::Request(id), settled)).await;
-                            };
-                            let spawned = if mutation {
-                                try_spawn_work(job)
-                            } else {
-                                Ok(spawn_read(
-                                    job,
-                                    settings.read_bound,
-                                    descriptor.clone(),
-                                    request_id.clone(),
-                                    refusals,
-                                ))
-                            };
-                            let job = match spawned {
-                                Ok(job) => job,
-                                Err(error) => {
+                                let Ok(permit) = slots.try_acquire_owned(1) else {
                                     tracing::warn!(
                                         operation = %descriptor.diagnostic_name,
-                                        ?error,
-                                        "remote request refused because the core pool cannot accept it"
+                                        "remote request refused because handler capacity is full"
                                     );
-                                    if let Some(trace) = trace {
-                                        trace.abandoned(
-                                            "remote",
-                                            &driver.epoch,
-                                            &request_id,
-                                            "refused",
-                                        );
-                                    }
-                                    driver.forget_deferred(&request_id);
                                     driver.queue_result(v5::Result {
-                                        request_id,
-                                        operation_id: descriptor.operation_id,
+                                        request_id: request.request_id,
+                                        operation_id: request.operation_id,
                                         settlement: descriptor.settlement,
                                         outcome: Some(v5::result::Outcome::Error(
                                             crate::Failure::Unavailable(
-                                                match error {
-                                                    DispatchError::Full => {
-                                                        "remote request capacity is full"
-                                                    }
-                                                    DispatchError::Closed => {
-                                                        "remote request worker is unavailable"
-                                                    }
-                                                }
-                                                .into(),
+                                                "remote request capacity is full".into(),
                                             )
                                             .payload(descriptor),
                                         )),
                                     });
                                     continue;
-                                }
-                            };
-                            driver.work.insert(
-                                request_id,
-                                Work {
-                                    cancel,
-                                    scope,
-                                    trace,
-                                },
-                            );
-                            tasks.jobs.push(job);
-                        }
-                        Decision::Control(received) => {
-                            match received.kind {
-                                Some(v5::control::Kind::Priority(_)) => {}
-                                Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => {
-                                    let operation_id = dispatcher
-                                        .operation_id("event.subscribe")
-                                        .ok_or(Error::Setup)?;
-                                    for start in driver.snapshot(snapshot, operation_id)? {
-                                        let peer = driver.peer.clone();
-                                        let connection_id = driver.epoch.clone();
-                                        let environment = environment.clone();
-                                        let dispatcher = dispatcher.clone();
-                                        let completed = completed.clone();
-                                        let control = control.clone();
-                                        tasks.jobs.push(spawn_work(async move {
-                                            if !control.current(intent.generation) {
-                                                return;
+                                };
+                                let trace = Trace::start(descriptor);
+                                driver.stash_log(&request, &descriptor.diagnostic_name)?;
+                                let cancel = CancellationToken::new();
+                                let cancellation = cancel.clone();
+                                let id = request.request_id.clone();
+                                let request_id = id.clone();
+                                let scope = request.scope.clone();
+                                let peer = driver.peer.clone();
+                                let connection_id = driver.epoch.clone();
+                                let environment = environment.clone();
+                                let dispatcher = dispatcher.clone();
+                                let completed = completed.clone();
+                                let refusals = completed.clone();
+                                let control = control.clone();
+                                let lane = if mutation
+                                    && descriptor.diagnostic_name != "native.mcp.call"
+                                {
+                                    tasks.lanes.retain(|_, lane| lane.strong_count() > 0);
+                                    let key = match &request.scope.target {
+                                        Some(
+                                            v5::scope::Target::Session(id)
+                                            | v5::scope::Target::Form(id),
+                                        ) => id.clone(),
+                                        _ => String::new(),
+                                    };
+                                    let lock = tasks
+                                        .lanes
+                                        .get(&key)
+                                        .and_then(Weak::upgrade)
+                                        .unwrap_or_else(|| Arc::new(Mutex::new(())));
+                                    tasks.lanes.insert(key, Arc::downgrade(&lock));
+                                    Some(lock)
+                                } else {
+                                    None
+                                };
+                                let job = async move {
+                                    let _permit = permit;
+                                    let _lane = match &lane {
+                                        Some(lane) => {
+                                            let cancelled =
+                                                std::pin::pin!(cancellation.cancelled());
+                                            let locked = std::pin::pin!(lane.lock());
+                                            match futures_util::future::select(cancelled, locked)
+                                                .await
+                                            {
+                                                futures_util::future::Either::Left(_) => return,
+                                                futures_util::future::Either::Right((guard, _)) => {
+                                                    Some(guard)
+                                                }
                                             }
-                                            let settled = dispatcher
-                                                .invoke_remote(
-                                                    environment,
-                                                    connection_id,
-                                                    &peer,
-                                                    start.request,
+                                        }
+                                        None => None,
+                                    };
+                                    if cancellation.is_cancelled()
+                                        || !control.current(intent.generation)
+                                    {
+                                        return;
+                                    }
+                                    let invoke = dispatcher.invoke_remote(
+                                        environment,
+                                        connection_id,
+                                        &peer,
+                                        request,
+                                    );
+                                    let settled = if mutation {
+                                        invoke.await
+                                    } else {
+                                        let cancelled = std::pin::pin!(cancellation.cancelled());
+                                        let invoke = std::pin::pin!(invoke);
+                                        match futures_util::future::select(cancelled, invoke).await
+                                        {
+                                            futures_util::future::Either::Left(_) => return,
+                                            futures_util::future::Either::Right((settled, _)) => {
+                                                settled
+                                            }
+                                        }
+                                    };
+                                    let _ = completed.send((Done::Request(id), settled)).await;
+                                };
+                                let spawned = if mutation {
+                                    try_spawn_work(job)
+                                } else {
+                                    Ok(spawn_read(
+                                        job,
+                                        settings.read_bound,
+                                        descriptor.clone(),
+                                        request_id.clone(),
+                                        refusals,
+                                    ))
+                                };
+                                let job = match spawned {
+                                    Ok(job) => job,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            operation = %descriptor.diagnostic_name,
+                                            ?error,
+                                            "remote request refused because the core pool cannot accept it"
+                                        );
+                                        if let Some(trace) = trace {
+                                            trace.abandoned(
+                                                "remote",
+                                                &driver.epoch,
+                                                &request_id,
+                                                "refused",
+                                            );
+                                        }
+                                        driver.forget_deferred(&request_id);
+                                        driver.queue_result(v5::Result {
+                                            request_id,
+                                            operation_id: descriptor.operation_id,
+                                            settlement: descriptor.settlement,
+                                            outcome: Some(v5::result::Outcome::Error(
+                                                crate::Failure::Unavailable(
+                                                    match error {
+                                                        DispatchError::Full => {
+                                                            "remote request capacity is full"
+                                                        }
+                                                        DispatchError::Closed => {
+                                                            "remote request worker is unavailable"
+                                                        }
+                                                    }
+                                                    .into(),
                                                 )
-                                                .await;
-                                            let _ = completed
-                                                .send((
-                                                    Done::Interest {
-                                                        session: start.session,
-                                                        token: start.token,
-                                                    },
-                                                    settled,
-                                                ))
-                                                .await;
-                                        }));
+                                                .payload(descriptor),
+                                            )),
+                                        });
+                                        continue;
+                                    }
+                                };
+                                driver.work.insert(
+                                    request_id,
+                                    Work {
+                                        cancel,
+                                        scope,
+                                        trace,
+                                    },
+                                );
+                                tasks.jobs.push(job);
+                            }
+                            Decision::Control(received) => {
+                                match received.kind {
+                                    Some(v5::control::Kind::Priority(_)) => {}
+                                    Some(v5::control::Kind::SubscriptionSnapshot(snapshot)) => {
+                                        let operation_id = dispatcher
+                                            .operation_id("event.subscribe")
+                                            .ok_or(Error::Setup)?;
+                                        for start in driver.snapshot(snapshot, operation_id)? {
+                                            let Ok(permit) = tasks.read_slots.try_acquire_owned(1)
+                                            else {
+                                                driver.interest_settled(
+                                                    start.session,
+                                                    start.token,
+                                                    None,
+                                                )?;
+                                                continue;
+                                            };
+                                            let peer = driver.peer.clone();
+                                            let connection_id = driver.epoch.clone();
+                                            let environment = environment.clone();
+                                            let dispatcher = dispatcher.clone();
+                                            let completed = read_completions.clone();
+                                            let control = control.clone();
+                                            let bound = settings.read_bound;
+                                            tasks.jobs.push(ycoding_core::exec::spawn_local(
+                                                async move {
+                                                    let _permit = permit;
+                                                    let settled = run_read(
+                                                        ycoding_core::exec::CorePool::global(),
+                                                        None,
+                                                        bound,
+                                                        None,
+                                                        async move {
+                                                            if !control.current(intent.generation) {
+                                                                return None;
+                                                            }
+                                                            dispatcher
+                                                                .invoke_remote(
+                                                                    environment,
+                                                                    connection_id,
+                                                                    &peer,
+                                                                    start.request,
+                                                                )
+                                                                .await
+                                                        },
+                                                    )
+                                                    .await
+                                                    .ok()
+                                                    .flatten();
+                                                    let _ = completed
+                                                        .send((
+                                                            Done::Interest {
+                                                                session: start.session,
+                                                                token: start.token,
+                                                            },
+                                                            settled,
+                                                        ))
+                                                        .await;
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    Some(v5::control::Kind::QuotaPaceResult(result)) => {
+                                        tasks.pacing.quota.settle(&result)
+                                    }
+                                    _ => {
+                                        tracing::debug!("remote control has no connector handler");
+                                        return Err(Error::Incompatible);
                                     }
                                 }
-                                Some(v5::control::Kind::QuotaPaceResult(result)) => {
-                                    tasks.pacing.quota.settle(&result)
-                                }
-                                _ => {
-                                    tracing::debug!("remote control has no connector handler");
-                                    return Err(Error::Incompatible);
-                                }
+                                driver.consume(ordinal)?;
                             }
-                            driver.consume(ordinal)?;
-                        }
-                        Decision::CancelWork {
-                            target,
-                            mutation: _,
-                        } => driver.cancel(&target),
-                        Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
-                        Decision::EventBatchReleased { .. } => {}
-                        Decision::Closed(close) => {
-                            let reason = close.reason();
-                            tracing::info!(
-                                connection = %driver.epoch,
-                                initiator = "local",
-                                category = ?close.category,
-                                code = close.code,
-                                "remote connection closed while receiving"
-                            );
-                            carrier.close(close.code, reason.as_ref()).await;
-                            return Err(driver.protocol_close(close.category));
-                        }
-                        Decision::Send(_) => {}
-                        _ => {
-                            tracing::debug!("remote decision has no connector handler");
-                            return Err(Error::Incompatible);
+                            Decision::CancelWork {
+                                target,
+                                mutation: _,
+                            } => driver.cancel(&target),
+                            Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
+                            Decision::EventBatchReleased { .. } => {}
+                            Decision::Closed(close) => {
+                                let reason = close.reason();
+                                tracing::info!(
+                                    connection = %driver.epoch,
+                                    initiator = "local",
+                                    category = ?close.category,
+                                    code = close.code,
+                                    "remote connection closed while receiving"
+                                );
+                                carrier.close(close.code, reason.as_ref()).await;
+                                return Err(driver.protocol_close(close.category));
+                            }
+                            Decision::Send(_) => {}
+                            _ => {
+                                tracing::debug!("remote decision has no connector handler");
+                                return Err(Error::Incompatible);
+                            }
                         }
                     }
+                    processed += 1;
+                    next = (processed < 16).then(|| carrier.try_recv()).flatten();
                 }
             }
         }
-    }
-}
-
-/// Starts request handlers and track publishers on the shared `CorePool`. The connector thread drives the
-/// carrier, the v5 heartbeat and credits for the whole relay connection, so handler work, including any
-/// synchronous store read or Location boot, must never hold it. Without an installed pool (embedded use) the
-/// task stays on this thread.
-fn spawn_work<F>(future: F) -> TaskHandle<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    match ycoding_core::exec::CorePool::global() {
-        Some(pool) => pool.spawn_round_robin(future),
-        None => ycoding_core::exec::spawn(future),
     }
 }
 
@@ -1519,11 +1579,11 @@ where
             "remote read did not complete"
         );
         let message = match error {
-            ReadFailure::Worker(TaskError::Overloaded) => "remote request capacity is full",
+            ReadFailure::Worker(TaskError::Overloaded) => crate::wire_trace::REMOTE_OVERLOAD,
             ReadFailure::Worker(TaskError::Cancelled | TaskError::Panicked) => {
                 "remote request worker is unavailable"
             }
-            ReadFailure::Deadline => "The runtime could not complete the read in time",
+            ReadFailure::Deadline => crate::wire_trace::READ_TIMEOUT,
         };
         let failure = if descriptor
             .error_types
@@ -1785,6 +1845,18 @@ impl Driver {
     }
 
     fn stall_track(&mut self, track_id: &str) -> Result<(), Error> {
+        operations::record_keyed(
+            Metric::MoqTrackBackpressure,
+            1,
+            Outcome::Timeout,
+            crate::wire_trace::connection_key(&self.epoch),
+        );
+        operations::record_keyed(
+            Metric::MoqTransport,
+            1,
+            Outcome::Timeout,
+            crate::wire_trace::connection_key(&self.epoch),
+        );
         if let Some(publisher) = self.bound_tracks.remove(track_id) {
             publisher.end(PublishDoneCode::TooFarBehind, "track stalled");
         }
@@ -1823,7 +1895,7 @@ impl Driver {
         match track {
             crate::tracks::TrackName::Index => {
                 let publisher = request.accept(1);
-                spawn_work(crate::tracks::run_index_track(
+                spawn_read_stream(crate::tracks::run_index_track(
                     publisher,
                     core,
                     epoch,
@@ -1838,7 +1910,7 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
                     return;
                 };
-                spawn_work(async move {
+                spawn_read_stream(async move {
                     match verify_track_owner(&core, &id).await {
                         Ok(owner) => {
                             crate::tracks::run_session_live_track(
@@ -1866,7 +1938,7 @@ impl Driver {
                     .events
                     .take_log_for_track(&id, &sub_id, &self.epoch)
                     .unwrap_or((None, false));
-                spawn_work(async move {
+                spawn_read_stream(async move {
                     match verify_track_owner(&core, &id).await {
                         Ok(owner) => {
                             crate::tracks::run_session_log_track(
@@ -1974,18 +2046,7 @@ impl Driver {
     }
 }
 
-/// Verifies a remote track's Session placement off the reactor: the check can boot the Session's Location.
 async fn verify_track_owner(
-    core: &crate::Core,
-    id: &session::Id,
-) -> Result<session::Info, (u64, &'static str)> {
-    let (core, id) = (core.clone(), id.clone());
-    ycoding_core::exec::spawn_blocking(move || verify_remote_track_session(&core, &id))
-        .await
-        .unwrap_or(Err((REQUEST_ERROR_DOES_NOT_EXIST, "session not found")))
-}
-
-fn verify_remote_track_session(
     core: &crate::Core,
     id: &session::Id,
 ) -> Result<session::Info, (u64, &'static str)> {
@@ -1997,9 +2058,13 @@ fn verify_remote_track_session(
         }
         _ => (REQUEST_ERROR_DOES_NOT_EXIST, "session not found"),
     };
-    let (owner, _) = crate::remote_derived::target::verify(core, id).map_err(map_failure)?;
+    let owner = crate::remote_derived::target::verify_recorded_async(core, id)
+        .await
+        .map_err(map_failure)?;
     if let Some(parent) = &owner.parent_id {
-        crate::remote_derived::target::verify(core, parent).map_err(map_failure)?;
+        crate::remote_derived::target::verify_recorded_async(core, parent)
+            .await
+            .map_err(map_failure)?;
     }
     Ok(owner)
 }

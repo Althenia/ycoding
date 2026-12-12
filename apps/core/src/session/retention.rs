@@ -6,7 +6,8 @@ use std::{
 };
 use ycoding_schema::{JsonValue, LosslessString, session};
 use ycoding_store::{
-    Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write, resources,
+    Client, Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    resources,
     session::{
         ContextStateTable, EventTable, ExclusionTable, InstructionBlobTable, InstructionStateTable,
         JobTable, ManifestTable, PendingTable, RevisionTable, SequenceTable, SessionTable,
@@ -103,7 +104,11 @@ impl Service {
         let cutoff = now.saturating_sub(days.saturating_mul(DAY));
         let mut sweep = Sweep::default();
         let mut instructions = BTreeSet::new();
-        let (roots, children, mut forks) = self.sweep_candidates(cutoff)?;
+        let client = self.client.clone();
+        let (roots, children, mut forks) =
+            crate::exec::spawn_blocking(move || sweep_candidates(&client, cutoff))
+                .await
+                .map_err(|_| Error::WriterPanicked)??;
         for root in roots {
             if has_external_fork(root.as_lossless(), &children, &forks) {
                 continue;
@@ -125,41 +130,6 @@ impl Service {
             self.remove_unreferenced_instructions(instructions).await?;
         }
         Ok(sweep)
-    }
-
-    fn sweep_candidates(&self, cutoff: i64) -> Result<SweepCandidates, Error> {
-        let snapshot = self.client.snapshot()?;
-        let mut roots = Vec::new();
-        let mut children: BTreeMap<LosslessString, Vec<LosslessString>> = BTreeMap::new();
-        let mut forks: BTreeMap<LosslessString, BTreeSet<LosslessString>> = BTreeMap::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let page = snapshot.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = Some(SessionTable::primary_key(last));
-            for row in page {
-                if let Some(parent_id) = row.parent_id {
-                    children.entry(parent_id).or_default().push(row.id.clone());
-                } else if row.time_updated < cutoff {
-                    roots.push((row.time_updated, row.id.clone()));
-                }
-                if let Some(source) = row.fork_session_id {
-                    forks.entry(source).or_default().insert(row.id);
-                }
-            }
-        }
-        roots.sort();
-        let roots = roots
-            .into_iter()
-            .map(|(_, id)| session::Id::new(id).map_err(|error| Error::Record(Box::new(error))))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((roots, children, forks))
     }
 
     pub fn idle_roots(&self, cutoff: i64) -> Result<Vec<session::Id>, Error> {
@@ -214,7 +184,7 @@ impl Service {
         }
         let (family, instructions) = self
             .client
-            .submit(move |tx| {
+            .submit_background(move |tx| {
                 let Some(family) = eligible_family(tx, &root, cutoff, &active)? else {
                     return Ok((Vec::new(), BTreeSet::new()));
                 };
@@ -257,7 +227,7 @@ impl Service {
         for chunk in hashes.chunks(INSTRUCTION_CHUNK) {
             let chunk = chunk.to_vec();
             self.client
-                .submit(move |tx| {
+                .submit_background(move |tx| {
                     let referenced = referenced_instructions(tx)?;
                     for hash in chunk.iter().filter(|hash| !referenced.contains(*hash)) {
                         tx.delete::<InstructionBlobTable>(&key(hash))?;
@@ -338,6 +308,41 @@ impl ReadStore for Snapshot {
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
         removal::family_in_snapshot(self, root)
     }
+}
+
+fn sweep_candidates(client: &Client, cutoff: i64) -> Result<SweepCandidates, Error> {
+    let snapshot = client.snapshot()?;
+    let mut roots = Vec::new();
+    let mut children: BTreeMap<LosslessString, Vec<LosslessString>> = BTreeMap::new();
+    let mut forks: BTreeMap<LosslessString, BTreeSet<LosslessString>> = BTreeMap::new();
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = snapshot.scan::<SessionTable>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            PAGE,
+        )?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(SessionTable::primary_key(last));
+        for row in page {
+            if let Some(parent_id) = row.parent_id {
+                children.entry(parent_id).or_default().push(row.id.clone());
+            } else if row.time_updated < cutoff {
+                roots.push((row.time_updated, row.id.clone()));
+            }
+            if let Some(source) = row.fork_session_id {
+                forks.entry(source).or_default().insert(row.id);
+            }
+        }
+    }
+    roots.sort();
+    let roots = roots
+        .into_iter()
+        .map(|(_, id)| session::Id::new(id).map_err(|error| Error::Record(Box::new(error))))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((roots, children, forks))
 }
 
 fn eligible_family<R: ReadStore + ?Sized>(

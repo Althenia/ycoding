@@ -1,5 +1,56 @@
 use std::{fs, process::Command};
 
+fn now_ms() -> u128 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()
+}
+
+#[test]
+fn comparison_retention_refuses_undated_expired_and_linkable_native_receipts() {
+    let path = std::env::temp_dir().join(format!(
+        "ycoding-harness-comparison-retention-{}.json",
+        std::process::id()
+    ));
+    let native = r#"{"source":"recorded","measurement":"native-dry-run","task":"harness-task-fixture","round":1,"phase":"candidate","baseline":{"outcome":"completed","tokens":20,"latencyMs":15},"pairs":[],"unpaired":[{"reason":"mismatched-execution"}]}"#;
+    let with = |fields: &str| format!("{{{fields},{}", &native[1..]);
+    let now = now_ms();
+    for (input, error) in [
+        (native.to_owned(), Some("no trusted retention timestamp")),
+        (
+            with(&format!(r#""recordedAtMs":{}"#, now - 8 * 86_400_000)),
+            Some("expired"),
+        ),
+        (
+            with(&format!(r#""recordedAtMs":{now},"runID":"evt_fixture""#)),
+            Some("legacy identifier"),
+        ),
+        (
+            with(&format!(r#""recordedAtMs":{now},"runRef":"fixture""#)),
+            Some("legacy identifier"),
+        ),
+        (with(&format!(r#""recordedAtMs":{now}"#)), None),
+    ] {
+        fs::write(&path, &input).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+            .args(["harness", "report"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        if let Some(error) = error {
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(error));
+        } else {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    }
+    fs::remove_file(path).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_operator_adoption_commits_only_exact_approved_bytes() {
@@ -238,6 +289,13 @@ fn native_report_distinguishes_fixture_pipeline_from_improvement() {
     assert!(report.contains(r#""improvementEstablished":false"#));
     assert!(report.contains(r#""tokenDelta":10"#));
     assert!(report.contains(r#""latencyMsDelta":-3"#));
+    fs::write(&path, fixture.replace(r#""tokens":20"#, r#""tokens":null"#)).unwrap();
+    let result = run();
+    assert!(result.status.success());
+    let partial = String::from_utf8(result.stdout).unwrap();
+    assert!(partial.contains(r#""tokens":null"#));
+    assert!(!partial.contains("tokenDelta"));
+    assert!(partial.contains(r#""latencyMsDelta":-3"#));
     fs::write(&path, fixture.replace("synthetic", "recorded")).unwrap();
     let result = run();
     assert!(result.status.success());
@@ -248,8 +306,11 @@ fn native_report_distinguishes_fixture_pipeline_from_improvement() {
     );
     fs::write(&path, fixture.replace(r#""tokens":20"#, r#""tokens":-1"#)).unwrap();
     assert!(!run().status.success());
-    let unmatched = r#"{"source":"recorded","measurement":"native-dry-run","task":"harness-task-fixture","round":1,"phase":"candidate","baseline":{"outcome":"completed","tokens":20,"latencyMs":15},"pairs":[],"unpaired":[{"reason":"mismatched-execution"}]}"#;
-    fs::write(&path, unmatched).unwrap();
+    let unmatched = format!(
+        r#"{{"source":"recorded","measurement":"native-dry-run","recordedAtMs":{},"task":"harness-task-fixture","round":1,"phase":"candidate","baseline":{{"outcome":"completed","tokens":20,"latencyMs":15}},"pairs":[],"unpaired":[{{"reason":"mismatched-execution"}}]}}"#,
+        now_ms()
+    );
+    fs::write(&path, &unmatched).unwrap();
     let result = run();
     assert!(
         result.status.success(),
@@ -272,8 +333,74 @@ fn native_report_distinguishes_fixture_pipeline_from_improvement() {
         assert!(!report.contains("tokenDelta"));
     }
     let wrong_pair = fixture
-        .replace(r#""source":"synthetic""#, r#""source":"recorded","measurement":"native-dry-run","task":"harness-task-other","round":1,"phase":"candidate","baseline":{"outcome":"failed","tokens":20,"latencyMs":15}"#);
+        .replace(r#""source":"synthetic""#, &format!(r#""source":"recorded","measurement":"native-dry-run","recordedAtMs":{},"task":"harness-task-other","round":1,"phase":"candidate","baseline":{{"outcome":"failed","tokens":20,"latencyMs":15}}"#, now_ms()))
+        .replace(r#""task":"fixture""#, &format!(r#""task":"harness-task-fixture","candidateID":"{}""#, "c".repeat(64)));
     fs::write(&path, wrong_pair).unwrap();
-    assert!(!run().status.success());
+    let result = run();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("does not match its task and baseline")
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn paired_report_refuses_dry_run_verification_and_keeps_actual_cost_separate() {
+    let path = std::env::temp_dir().join(format!(
+        "ycoding-harness-lineage-{}.json",
+        std::process::id()
+    ));
+    let run = |input: &str| {
+        fs::write(&path, input).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ycoding-runtime"))
+            .args(["harness", "report"])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let metrics = |tokens, cost| {
+        format!(
+            r#"{{"outcome":"completed","tokens":{tokens},"latencyMs":12,"tokenBasis":"measured","costMicrousd":{cost}}}"#
+        )
+    };
+    let recorded = format!(
+        r#"{{"source":"recorded","pairs":[{{"task":"opaque","baseline":{},"candidate":{}}}]}}"#,
+        metrics(20, 8),
+        metrics(22, 11)
+    );
+    let output = run(&recorded);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains(r#""costMicrousdDelta":3"#));
+    assert!(report.contains(r#""improvementEstablished":false"#));
+    let finding = "a".repeat(64);
+    let candidate = "b".repeat(64);
+    let version = "a".repeat(32);
+    let baseline = r#"{"outcome":"completed","tokens":30,"latencyMs":20,"tokenBasis":"estimated","costMicrousd":null}"#;
+    let dry = format!(
+        r#"{{
+        "source":"recorded","measurement":"native-dry-run","recordedAtMs":{},"task":"harness-task-fixture","round":1,"phase":"verification",
+        "finding": {{"id":"{finding}","kind":"baseline-screening","baseVersion":"hv_{version}","evidenceIDs":[]}},
+        "result":"fixture-verified","parentCandidateIDs":["{candidate}"], "baseline":{baseline},
+        "pairs":[{{"task":"harness-task-fixture","candidateID":"{candidate}","findingID":"{finding}","baseline":{baseline},"candidate":{baseline},"eligibility":"eligible"}}],"unpaired":[]
+    }}"#,
+        now_ms()
+    );
+    assert!(!run(&dry).status.success());
+    let dry = dry.replace("fixture-verified", "advisory-only");
+    let output = run(&dry);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains(r#""reportedFixtureVerification":false"#));
+    assert!(!report.contains("costMicrousdDelta"));
+    let mismatched = dry.replace(
+        &format!(r#""findingID":"{finding}""#),
+        &format!(r#""findingID":"{}""#, "c".repeat(64)),
+    );
+    assert!(!run(&mismatched).status.success());
     fs::remove_file(path).unwrap();
 }

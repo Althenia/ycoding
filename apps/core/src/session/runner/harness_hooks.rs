@@ -5,6 +5,7 @@ use crate::harness::{
 use std::{sync::Arc, time::Instant};
 use ycoding_ai::llm;
 use ycoding_schema::session;
+use ycoding_store::analytics::operations::{Metric, Outcome, record};
 
 #[derive(Clone)]
 pub struct Hooks {
@@ -17,7 +18,7 @@ pub struct Run {
     pub lessons: Vec<Experience>,
     started: Instant,
     steps: u32,
-    tokens: u64,
+    tokens: Option<u64>,
 }
 
 impl Run {
@@ -25,7 +26,8 @@ impl Run {
         self.steps += 1;
         self.tokens = self
             .tokens
-            .saturating_add(tokens.map_or(0, |tokens| tokens.max(0.0) as u64));
+            .zip(tokens.filter(|tokens| tokens.is_finite() && *tokens >= 0.0))
+            .map(|(total, tokens)| total.saturating_add(tokens as u64));
     }
 }
 
@@ -39,13 +41,24 @@ pub fn task(session: &session::Id, agent: &str, text: &str) -> Task {
 }
 
 pub async fn prepare(hooks: &Hooks, task: Task) -> Option<Run> {
-    match hooks.controller.prepare(task, hooks.ceiling.clone()).await {
+    let started = Instant::now();
+    let prepared = hooks.controller.prepare(task, hooks.ceiling.clone()).await;
+    record(
+        Metric::HarnessPrepareMicros,
+        started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        if prepared.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        },
+    );
+    match prepared {
         Ok(prepared) => Some(Run {
             version: prepared.version,
             lessons: prepared.lessons,
             started: Instant::now(),
             steps: 0,
-            tokens: 0,
+            tokens: Some(0),
         }),
         Err(error) => {
             tracing::warn!(%error, "harness preparation failed; running without harness guidance");
@@ -67,7 +80,7 @@ pub fn apply(
     version: &Version,
     lessons: &[Experience],
 ) -> Vec<llm::TextPart> {
-    system
+    let parts: Vec<_> = system
         .iter()
         .cloned()
         .chain(Component::ALL.into_iter().flat_map(|component| {
@@ -102,7 +115,13 @@ pub fn apply(
                 });
             items.chain(learned)
         }))
-        .collect()
+        .collect();
+    let bytes = parts[system.len()..]
+        .iter()
+        .filter_map(|part| part.text.as_str())
+        .fold(0u64, |bytes, text| bytes.saturating_add(text.len() as u64));
+    record(Metric::HarnessGuidanceBytes, bytes, Outcome::Ok);
+    parts
 }
 
 pub async fn reflect(
@@ -118,7 +137,7 @@ pub async fn reflect(
         execution: Execution {
             candidate: run.version.id.0.clone(),
             outcome: evidence.outcome(ran),
-            tokens: run.tokens,
+            tokens: run.tokens.filter(|_| run.steps != 0),
             latency_ms: run.started.elapsed().as_millis() as u64,
             steps: run.steps,
             signals: evidence.signals(),

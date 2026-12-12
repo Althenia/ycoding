@@ -129,12 +129,24 @@ pub(super) async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> 
         ));
     }
     let id = echoable(&message);
-    let method = get(&message, "method").and_then(text).unwrap_or("");
-    let params = get(&message, "params");
     if !tools.authorize().await {
         return Some(stdio_error(id, -32001, "MCP is unavailable"));
     }
-    let reply = match method {
+    let reply = serve_direct_standard(tools, &message, id.clone()).await.0;
+    if !tools.authorize().await {
+        return Some(stdio_error(id, -32001, "MCP is unavailable"));
+    }
+    Some(reply)
+}
+
+async fn serve_direct_standard(
+    tools: &dyn DirectTools,
+    message: &JsonValue,
+    id: JsonValue,
+) -> (String, bool) {
+    let method = get(message, "method").and_then(text).unwrap_or("");
+    let params = get(message, "params");
+    match method {
         "initialize" => {
             let requested = params
                 .and_then(|params| get(params, "protocolVersion"))
@@ -154,23 +166,29 @@ pub(super) async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> 
             } else {
                 capabilities
             };
-            stdio_result(
-                id.clone(),
-                object([
-                    ("protocolVersion", string(negotiated)),
-                    ("capabilities", capabilities),
-                    (
-                        "serverInfo",
-                        object([
-                            ("name", string(STDIO_NAME)),
-                            ("version", string(SERVER_VERSION)),
-                        ]),
-                    ),
-                    ("instructions", string(STDIO_INSTRUCTIONS)),
-                ]),
+            (
+                stdio_result(
+                    id,
+                    object([
+                        ("protocolVersion", string(negotiated)),
+                        ("capabilities", capabilities),
+                        (
+                            "serverInfo",
+                            object([
+                                ("name", string(STDIO_NAME)),
+                                ("version", string(SERVER_VERSION)),
+                            ]),
+                        ),
+                        ("instructions", string(STDIO_INSTRUCTIONS)),
+                    ]),
+                ),
+                false,
             )
         }
-        "ping" => stdio_result(id.clone(), JsonValue::Object(Default::default())),
+        "ping" => (
+            stdio_result(id, JsonValue::Object(Default::default())),
+            false,
+        ),
         "logging/setLevel" => {
             let level = params
                 .and_then(|params| get(params, "level"))
@@ -189,13 +207,15 @@ pub(super) async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> 
                 )
             });
             if !valid {
-                return Some(stdio_error(
-                    id,
-                    -32602,
-                    "Invalid params for logging/setLevel",
-                ));
+                return (
+                    stdio_error(id, -32602, "Invalid params for logging/setLevel"),
+                    false,
+                );
             }
-            stdio_result(id.clone(), JsonValue::Object(Default::default()))
+            (
+                stdio_result(id, JsonValue::Object(Default::default())),
+                false,
+            )
         }
         "server/discover" => {
             let capabilities = object([("tools", JsonValue::Object(Default::default()))]);
@@ -207,17 +227,20 @@ pub(super) async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> 
             } else {
                 capabilities
             };
-            stdio_result(
-                id.clone(),
-                object([
-                    ("supportedVersions", JsonValue::Array(vec![string(VERSION)])),
-                    ("capabilities", capabilities),
-                ]),
+            (
+                stdio_result(
+                    id,
+                    object([
+                        ("supportedVersions", JsonValue::Array(vec![string(VERSION)])),
+                        ("capabilities", capabilities),
+                    ]),
+                ),
+                false,
             )
         }
         "tools/list" => match tools.list().await {
-            Ok(listed) => stdio_result(id.clone(), object([("tools", listed)])),
-            Err(()) => stdio_error(id.clone(), -32001, "MCP catalog is unavailable"),
+            Ok(listed) => (stdio_result(id, object([("tools", listed)])), false),
+            Err(()) => (stdio_error(id, -32001, "MCP catalog is unavailable"), false),
         },
         "tools/call" => {
             let name = params.and_then(|params| get(params, "name")).and_then(text);
@@ -226,30 +249,35 @@ pub(super) async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> 
                 name,
                 arguments.is_none_or(|arguments| matches!(arguments, JsonValue::Object(_))),
             ) else {
-                return Some(stdio_error(id, -32602, "Invalid params for tools/call"));
+                return (
+                    stdio_error(id, -32602, "Invalid params for tools/call"),
+                    false,
+                );
             };
-            let (result, _) = tools.call(&id, name, &arguments_of(arguments)).await;
-            stdio_result(id.clone(), result)
+            let (result, unknown) = tools.call(&id, name, &arguments_of(arguments)).await;
+            (stdio_result(id, result), unknown)
         }
-        "resources/list" => stdio_result(
-            id.clone(),
-            object([("resources", JsonValue::Array(vec![]))]),
+        "resources/list" => (
+            stdio_result(id, object([("resources", JsonValue::Array(vec![]))])),
+            false,
         ),
-        "resources/templates/list" => stdio_result(
-            id.clone(),
-            object([("resourceTemplates", JsonValue::Array(vec![]))]),
+        "resources/templates/list" => (
+            stdio_result(
+                id,
+                object([("resourceTemplates", JsonValue::Array(vec![]))]),
+            ),
+            false,
         ),
-        "prompts/list" => stdio_result(id.clone(), object([("prompts", JsonValue::Array(vec![]))])),
+        "prompts/list" => (
+            stdio_result(id, object([("prompts", JsonValue::Array(vec![]))])),
+            false,
+        ),
         "events/list" | "events/subscribe" | "events/unsubscribe" => {
-            let response = serve(Application::Direct(tools), &message, id.clone()).await;
-            response.body
+            let response = serve(Application::Direct(tools), message, id).await;
+            (response.body, response.unknown)
         }
-        _ => stdio_error(id.clone(), -32601, "Method not found"),
-    };
-    if !tools.authorize().await {
-        return Some(stdio_error(id, -32001, "MCP is unavailable"));
+        _ => (stdio_error(id, -32601, "Method not found"), false),
     }
-    Some(reply)
 }
 
 fn stdio_result(id: JsonValue, result: JsonValue) -> String {
@@ -328,13 +356,55 @@ async fn handle_application(application: Application<'_>, request: Request) -> R
     };
     let id = echoable(&message);
     match classify(&headers, &message) {
-        Err(rejection) => reject(rejection, id),
-        Ok(Route::Legacy(reason)) => match match application {
-            Application::Relay(_) => strict(reason),
-            Application::Direct(_) => strict_direct(reason),
-        } {
-            Some(rejection) => reject(rejection, id),
-            None => accepted(),
+        Err(rejection) => {
+            if let Application::Direct(tools) = application
+                && is_request(&message)
+                && get(&message, "method").and_then(text) == Some("server/discover")
+                && headers.version.as_deref() == Some(VERSION)
+                && claimed(get(&message, "params")).is_none()
+                && headers
+                    .method
+                    .as_deref()
+                    .is_none_or(|method| method == "server/discover")
+            {
+                return serve(Application::Direct(tools), &message, id).await;
+            }
+            reject(rejection, id)
+        }
+        Ok(Route::Legacy(reason)) => match application {
+            Application::Relay(_) => match strict(reason) {
+                Some(rejection) => reject(rejection, id),
+                None => accepted(),
+            },
+            Application::Direct(tools) => match reason {
+                Legacy::Batch => reject(strict(Legacy::Batch).unwrap(), id),
+                Legacy::Response => reject(strict(Legacy::Response).unwrap(), id),
+                Legacy::Notification => {
+                    if get(&message, "method").and_then(text) == Some("notifications/cancelled")
+                        && let Some(request_id) =
+                            get(&message, "params").and_then(|params| get(params, "requestId"))
+                    {
+                        tools.cancel(request_id).await;
+                    }
+                    accepted()
+                }
+                Legacy::Unversioned(requested) => {
+                    let method = get(&message, "method").and_then(text).unwrap_or("");
+                    if method != "initialize"
+                        && let Some(ver) = requested.as_deref()
+                        && !STDIO_VERSIONS.contains(&ver)
+                    {
+                        return reject(unsupported(Some(ver)), id);
+                    }
+                    let (body, unknown) = serve_direct_standard(tools, &message, id).await;
+                    Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body,
+                        unknown,
+                    }
+                }
+            },
         },
         Ok(Route::Notification { revision }) => match supported(revision.as_deref()) {
             Some(rejection) => reject(rejection, id),
@@ -1049,15 +1119,6 @@ fn strict(reason: Legacy) -> Option<Rejection> {
         )),
         Legacy::Unversioned(requested) => Some(unsupported(requested.as_deref())),
         Legacy::Notification => None,
-    }
-}
-
-fn strict_direct(reason: Legacy) -> Option<Rejection> {
-    match reason {
-        Legacy::Batch => strict(Legacy::Batch),
-        Legacy::Response => strict(Legacy::Response),
-        Legacy::Notification => Some(unsupported(None)),
-        Legacy::Unversioned(requested) => Some(unsupported(requested.as_deref())),
     }
 }
 

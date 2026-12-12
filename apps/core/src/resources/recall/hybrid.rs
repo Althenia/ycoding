@@ -1,6 +1,7 @@
 use super::{
     candidate::{
-        Budget, Candidate, Method, MethodScore, Query, Reason, Retrieval, Semantic as Used, Signals,
+        Budget, Candidate, Method, MethodScore, Query, Reason, Retrieval, Semantic as Used,
+        SemanticCoverage, Signals,
     },
     document::{Document, Kind, Scope},
     error::Error,
@@ -214,41 +215,58 @@ impl Retriever {
             query.implicit && gated && (lexical.exact.is_empty() || has_unverified_bm25);
         let sufficient = !need_semantic_verify
             && (!lexical.exact.is_empty() || top >= calibration.lexical_sufficient);
-        let mut state = Used::NotNeeded;
+        let mut state = if sufficient {
+            Used::NotNeeded
+        } else {
+            Used::Unavailable
+        };
         let mut semantic_hits: Vec<(String, f32)> = Vec::new();
         let mut top_cosine = None;
-        if !sufficient && let Some(semantic) = &self.semantic {
-            state = Used::Unavailable;
-            if semantic.status() == Status::Ready
-                && let Some(vector) = semantic.query_vector(&query.text)
-            {
-                let candidates = meta
-                    .iter()
-                    .filter(|(_, m)| eligible(m, &filter))
-                    .map(|(key, m)| (key.as_str(), m.hash.as_str(), m.chunk_hashes.as_slice()));
-                let all_scores = semantic.score_chunks(&vector, candidates);
-                top_cosine = all_scores.values().copied().max_by(|a, b| a.total_cmp(b));
-                if gated {
-                    bm25.retain(|hit| {
-                        exact_keys.contains(hit.key.as_str())
-                            || all_scores
-                                .get(&hit.key)
-                                .is_none_or(|&cos| cos >= confirm_floor)
-                    });
-                }
-                let bm25_keys: HashSet<&str> = bm25.iter().map(|h| h.key.as_str()).collect();
-                let mut scored: Vec<(String, f32)> = all_scores
-                    .into_iter()
-                    .filter(|(key, cos)| {
-                        *cos >= calibration.cosine_floor
-                            || (bm25_keys.contains(key.as_str()) && *cos >= confirm_floor)
-                    })
-                    .collect();
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                scored.truncate(calibration.pool);
-                semantic_hits = scored;
-                state = Used::Used;
+        let mut query_embedding_micros = None;
+        let mut semantic_coverage = None;
+        if !sufficient
+            && let Some(semantic) = &self.semantic
+            && semantic.status() == Status::Ready
+            && let Some(vector) = {
+                let started = Instant::now();
+                let vector = semantic.query_vector(&query.text);
+                query_embedding_micros =
+                    Some(started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+                vector
             }
+        {
+            let candidates = meta
+                .iter()
+                .filter(|(_, m)| eligible(m, &filter))
+                .map(|(key, m)| (key.as_str(), m.hash.as_str(), m.chunk_hashes.as_slice()));
+            let started = Instant::now();
+            let (all_scores, eligible_documents) = semantic.score_chunks(&vector, candidates);
+            semantic_coverage = Some(SemanticCoverage {
+                eligible_documents,
+                scored_documents: all_scores.len(),
+                scoring_micros: started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+            });
+            top_cosine = all_scores.values().copied().max_by(|a, b| a.total_cmp(b));
+            if gated {
+                bm25.retain(|hit| {
+                    exact_keys.contains(hit.key.as_str())
+                        || all_scores
+                            .get(&hit.key)
+                            .is_none_or(|&cos| cos >= confirm_floor)
+                });
+            }
+            let bm25_keys: HashSet<&str> = bm25.iter().map(|h| h.key.as_str()).collect();
+            let mut scored: Vec<(String, f32)> = all_scores
+                .into_iter()
+                .filter(|(key, cos)| {
+                    *cos >= calibration.cosine_floor
+                        || (bm25_keys.contains(key.as_str()) && *cos >= confirm_floor)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(calibration.pool);
+            semantic_hits = scored;
+            state = Used::Used;
         }
 
         let mut by_key: BTreeMap<String, Candidate> = BTreeMap::new();
@@ -362,6 +380,8 @@ impl Retriever {
                 second_bm25: second,
                 top_cosine,
                 semantic: state,
+                query_embedding_micros,
+                semantic_coverage,
             },
         }
     }

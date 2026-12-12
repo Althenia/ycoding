@@ -6,8 +6,11 @@ mod endpoint;
 pub mod executor;
 pub mod lifecycle;
 pub mod live_deltas;
+pub mod monitoring;
+pub mod quota;
 pub mod recall;
 pub mod terminal;
+pub mod usage;
 mod wire;
 
 use futures_channel::oneshot;

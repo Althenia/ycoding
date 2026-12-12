@@ -16,12 +16,15 @@ sources:
   resource: repo:///specs/provider-usage.md
 - id: runtime-doc
   resource: repo:///docs/runtime.md
+- id: refresh-source
+  resource: repo:///apps/core/src/resources/model/quota/service.rs
+- id: monitoring-spec
+  resource: repo:///specs/operational-monitoring.md
 generated:
-  by: ycoding/0.16.1
-  at: '2026-12-10T00:04:22Z'
+  by: agent:ycoding
+  at: '2026-12-11T07:40:16Z'
 verified: []
 ---
-
 
 ## Operations
 
@@ -67,7 +70,11 @@ On the `acp` route the refresh worker reads Antigravity quota by running the sig
 
 Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret.[^spec-v2]
 
+Published quota snapshots (`provider_quota_snapshot`) and available window samples (`provider_quota_sample`, excluding `local_spend`, `unsupported`, and email-shaped profiles) are persisted in redb and staged into the DuckDB analytics mirror; startup hydrates the trailing one-hour forecast window (bounded to 2048 recent samples), scheduled background inquiries refresh active Locations every 60 seconds, and expired samples are pruned under `analytics_retention.usage_days`.[^spec-v2][^runtime-doc]
+
 Credentials, credential IDs, account emails, key fragments, OAuth tokens, and raw provider response bodies are not returned through Protocol or rendered in the Usage screen.[^guardrail-ops]
+
+The machine monitoring row `provider_quota_refresh` samples worker outcomes when a refresh returns an available snapshot, times out, or fails. It is separate from quota balances and does not identify an account or provider. A standard prepared quota read starts no refresh; a missing refresh sample says nothing about the account's balance.[^refresh-source][^monitoring-spec][^guardrail-ops]
 
 ## Terminal Presentation
 
@@ -79,7 +86,11 @@ Percentage windows render ten-cell progress bars with warning styling from 70 to
 
 The quota view hides unsupported snapshots, while unauthorized and failed providers remain visible with their status and safe message.[^guardrail-ops]
 
+`usageReportedRequests` counts logical requests with recorded non-cached input and output counters. Reported zero is evidence; missing or legacy counters do not establish zero consumption or qualify a request for new catalog pricing. Grouping by source separates the four Harness helper purposes from ordinary Steps.[^spec-v2]
+
 Displayed report costs are estimates and not provider bills, and missing prices remain unreported; a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced, never a bare `$0.00`.[^spec-v2][^guardrail-ops]
+
+Report rows and totals count requests with provider-reported input and output counters, including zero. Older records without that evidence remain unknown and cannot be newly catalog-priced, but existing recorded estimates remain historical data.[^spec-v2][^runtime-doc]
 
 Every usage summary and report names what it aggregates in `scope` (`session`, `family`, `subtree` or `backend`); a Session read covers its own requests by default, and the recursive family or subtree total is an explicit selection, and the terminal labels cumulative cost and cache totals with that scope while latest-Step cache values carry a separate `Step` label.[^spec-v2][^runtime-doc]
 
@@ -98,3 +109,5 @@ Usage reads never register, queue, or refresh a prepared presentation: the publi
 [^spec-v2]: repo:///specs/provider-usage.md
 [^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md
 [^runtime-doc]: repo:///docs/runtime.md
+[^refresh-source]: repo:///apps/core/src/resources/model/quota/service.rs
+[^monitoring-spec]: repo:///specs/operational-monitoring.md

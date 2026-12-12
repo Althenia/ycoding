@@ -13,6 +13,26 @@ fn sdk() -> Sdk {
     }
 }
 
+#[test]
+fn claude_acp_prompt_errors_classify_typed_limit_failures_without_exposing_details() {
+    use agent_client_protocol::{Error as AcpError, ErrorCode};
+    use ycoding_ai::provider_error::Reason;
+
+    for (kind, expected) in [
+        ("rate_limit", Reason::RateLimit),
+        ("billing_error", Reason::QuotaExceeded),
+        ("account_on_hold", Reason::QuotaExceeded),
+        ("future_kind", Reason::InvalidProviderOutput),
+    ] {
+        let failure = prompt_error(AcpError::new(ErrorCode::INTERNAL_ERROR, "private diagnostic")
+            .data(json!({"errorKind":kind,"rateLimit":{"status":"rejected","private":"raw provider sample"}})));
+        assert_eq!(failure.reason, expected);
+        assert!(!failure.message.contains("private diagnostic"));
+        assert!(failure.provider_metadata.is_none());
+        assert!(failure.rate_limit.is_none());
+    }
+}
+
 #[cfg(unix)]
 #[compio::test]
 async fn cancellation_retires_the_slot_and_waits_for_its_active_owner() {

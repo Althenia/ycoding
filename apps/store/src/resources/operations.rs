@@ -1,9 +1,9 @@
 use super::codec::key;
 use super::{
     ConsentTable, Continuation, ContinuationGeneration, ContinuationGenerationTable,
-    ContinuationTable, Kv, KvTable, Latency, LatencyTable, Request, RequestTable, Sequence,
-    SequenceTable, StateBlob, StateBlobTable, StateLink, StateLinkTable,
-    UsageAnalyticsRequestTable, UsageTable,
+    ContinuationTable, Kv, KvTable, Latency, LatencyTable, ProviderQuotaSampleTable,
+    ProviderQuotaSnapshotTable, Request, RequestTable, Sequence, SequenceTable, StateBlob,
+    StateBlobTable, StateLink, StateLinkTable, UsageAnalyticsRequestTable, UsageTable,
 };
 use crate::{
     Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write, analytics,
@@ -466,6 +466,16 @@ impl UsageTable {
 impl LatencyTable {
     pub fn delete(tx: &mut Write<'_>, identity: &[u8]) -> Result<bool, Error> {
         delete_source::<Self>(tx, "web_latency", identity)
+    }
+}
+impl ProviderQuotaSnapshotTable {
+    pub fn delete(tx: &mut Write<'_>, identity: &[u8]) -> Result<bool, Error> {
+        delete_source::<Self>(tx, "provider_quota_snapshot", identity)
+    }
+}
+impl ProviderQuotaSampleTable {
+    pub fn delete(tx: &mut Write<'_>, identity: &[u8]) -> Result<bool, Error> {
+        delete_source::<Self>(tx, "provider_quota_sample", identity)
     }
 }
 impl ConsentTable {

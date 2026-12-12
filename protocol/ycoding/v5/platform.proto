@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 3000 last: 3057 };
+option (ycoding.v5.operation_range) = { first: 3000 last: 3058 };
 
 enum AutonomyDefaults_Mode {
   AUTONOMYDEFAULTS_MODE_MANUAL = 1 [(ycoding.v5.domain_label) = "manual"];
@@ -598,6 +598,7 @@ enum Telemetry_ClientSample_metric {
   TELEMETRY_CLIENTSAMPLE_METRIC_PROMPT_ADMIT = 1 [(ycoding.v5.domain_label) = "prompt.admit"];
   TELEMETRY_CLIENTSAMPLE_METRIC_STREAM_DELAY = 2 [(ycoding.v5.domain_label) = "stream.delay"];
   TELEMETRY_CLIENTSAMPLE_METRIC_TRANSCRIPT_LOAD = 3 [(ycoding.v5.domain_label) = "transcript.load"];
+  TELEMETRY_CLIENTSAMPLE_METRIC_TERMINAL_RENDER = 4 [(ycoding.v5.domain_label) = "terminal.render"];
 }
 
 enum TelemetryDisabled__tag {
@@ -2308,6 +2309,108 @@ message telemetry_consent_set_Result {
   required Telemetry_Consent data = 1;
 }
 
+
+enum Monitoring_Scope { MONITORING_SCOPE_MACHINE = 1 [(ycoding.v5.domain_label) = "machine"]; }
+enum Monitoring_State { MONITORING_STATE_HEALTHY = 1 [(ycoding.v5.domain_label) = "healthy"]; MONITORING_STATE_STALLED = 2 [(ycoding.v5.domain_label) = "stalled"]; }
+enum Monitoring_Availability { MONITORING_AVAILABILITY_UNAVAILABLE = 1 [(ycoding.v5.domain_label) = "unavailable"]; MONITORING_AVAILABILITY_FRESH = 2 [(ycoding.v5.domain_label) = "fresh"]; MONITORING_AVAILABILITY_STALE = 3 [(ycoding.v5.domain_label) = "stale"]; }
+
+message Monitoring_Live {
+  required Monitoring_State state = 1;
+  required uint64 observedAtMs = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message Monitoring_Row {
+  required LosslessString metric = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString unit = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required uint64 samples = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 failures = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required double mean = 5;
+  optional double p50 = 6;
+  optional double p95 = 7;
+  optional uint64 generatedAtMs = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 windowStartMs = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 lastObservedAtMs = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString cohort = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message Monitoring_Incident {
+  required LosslessString metric = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString outcome = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required uint64 atMs = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 precedingSamples = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString class = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required uint64 keyMatches = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 occurrences = 7 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message Monitoring_Regression {
+  required LosslessString metric = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString baselineVersion = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString baselineBuild = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required uint64 baselineSamples = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 currentSamples = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required double changeFraction = 6;
+  optional uint64 workload = 7 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "8192" }];
+  required uint64 matchedHours = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message Monitoring_Historical {
+  required Monitoring_Availability availability = 1;
+  optional uint64 generatedAtMs = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 windowStartMs = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 runtimeGeneration = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString version = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString build = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional uint64 droppedSamples = 7 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  repeated Monitoring_Row rows = 8 [(ycoding.v5.constraints) = { count_max: 4096 }];
+  repeated Monitoring_Incident incidents = 9 [(ycoding.v5.constraints) = { count_max: 4096 }];
+  repeated Monitoring_Regression regressions = 10 [(ycoding.v5.constraints) = { count_max: 4096 }];
+}
+
+message Monitoring_Provider {
+  required Monitoring_Availability availability = 1;
+  optional uint64 generatedAtMs = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 windowStartMs = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 samples = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 completed = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 failed = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 cancelled = 7 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 firstTokenSamples = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional double firstTokenP95Ms = 9;
+  optional uint64 totalSamples = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional double totalP95Ms = 11;
+  optional uint64 generationSamples = 12 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional double generationTokensPerSecond = 13;
+}
+
+message Monitoring_Tasks {
+  required Monitoring_Availability availability = 1;
+  optional uint64 generatedAtMs = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 windowStartMs = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 samples = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 nonterminal = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 completed = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 failed = 7 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 cancelled = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 lost = 9 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 unknown = 10 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message Monitoring_Data {
+  required Monitoring_Scope scope = 1;
+  required Monitoring_Live live = 2;
+  required Monitoring_Historical historical = 3;
+  optional Monitoring_Provider provider = 4;
+  optional Monitoring_Tasks tasks = 5;
+}
+
+message monitoring_get_Request {
+}
+
+message monitoring_get_Result {
+  required Monitoring_Data data = 1;
+}
+
 message telemetry_list_Request_query {
   optional uint64 limit = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/server.ts#ServerGroup" integer_min: "1" integer_max: "200" }];
   optional LosslessString before = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/server.ts#ServerGroup" utf16_min: 1 utf16_max: 256 }];
@@ -3194,6 +3297,23 @@ service server_server {
       roles: RELAY
       scope: MACHINE
       mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc monitoring_get(monitoring_get_Request) returns (monitoring_get_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 3058
+      diagnostic_name: "monitoring.get"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: READ
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

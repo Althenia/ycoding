@@ -197,6 +197,7 @@ fn request_row(id: &str, session: &str, input: Option<&str>, cost: Option<f64>) 
         invalidation: "none".into(),
         continuation: "full".into(),
         cache_read_reported: None,
+        usage_reported: None,
         timing: None,
         cost,
         tokens: Document::new(
@@ -338,6 +339,7 @@ async fn pruning_preserves_required_rows_events_usage_and_request_ledger() {
                     invalidation: "none".into(),
                     continuation: "full".into(),
                     cache_read_reported: None,
+                    usage_reported: None,
                     timing: None,
                     cost: Some(0.5),
                     tokens: Document::new(
@@ -952,7 +954,11 @@ fn usage_pricing_releases_its_source_snapshot_and_rejects_stale_publication() {
     let store = support::store();
     let client = store.client();
     client
-        .submit(|tx| RequestTable::insert(tx, &request_row("preq_unpriced", "ses_one", None, None)))
+        .submit(|tx| {
+            let mut request = request_row("preq_unpriced", "ses_one", None, None);
+            request.usage_reported = Some(1);
+            RequestTable::insert(tx, &request)
+        })
         .unwrap()
         .wait()
         .unwrap();
@@ -1506,6 +1512,226 @@ async fn every_batch_rechecks_checkpoint_and_session_fences() {
         );
         assert_eq!(events(&store, "ses_bulk").len(), before.1, "{fence}");
     }
+}
+
+#[compio::test]
+async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen() {
+    use ycoding_core::session::{
+        compaction::{self, Input, LiveState},
+        compaction_job::{EndInput, Lease, Target},
+        compaction_policy::Resolved,
+        compaction_summary::checkpoint_memory,
+        context_manifest::{CoveredThrough, Manifest, RollingSummary, payload_digest},
+        summary_toon::{self, Confidence, Fact, Memory},
+    };
+    use ycoding_schema::schema::NonNegativeInt;
+    let directory =
+        std::env::temp_dir().join(format!("ycoding-core-recompact-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("core.redb");
+    let store = file_store(&path, 46);
+    let catalog = store.catalog();
+    let client = store.client();
+    let service = Service::new(client.clone());
+    let name = "ses_recompact";
+    let session = checkpoint::id(name);
+    checkpoint::session(&client, name);
+    checkpoint::user(&service, name, "Keep release verification in view", 1).await;
+    let message = checkpoint::run(
+        &service,
+        name,
+        "Release plan",
+        checkpoint::Outcome::Succeeded,
+        2,
+    )
+    .await;
+    let message_id = checkpoint::message_id(&message);
+    let row = client
+        .snapshot()
+        .unwrap()
+        .get::<MessageTable>(&checkpoint::key(&message))
+        .unwrap()
+        .unwrap();
+    let admit = |revision| AdmitInput {
+        id: None,
+        session: session.clone(),
+        trigger: session_compaction::Trigger::Mandatory,
+        requested_through_message: message_id.clone(),
+        requested_through_seq: row.seq,
+        base_context_revision: revision,
+        target_max_input_tokens: 4000,
+        config_digest: "d".repeat(64),
+        pressure: None,
+    };
+    let number = |value| NonNegativeInt::new(value).unwrap();
+    let boundary = CoveredThrough {
+        message_id: message_id.clone(),
+        seq: number(row.seq),
+    };
+    let memory = Memory {
+        through_sequence: row.seq,
+        objective: "Release verification".into(),
+        in_progress: vec![],
+        pending: vec![],
+        blocked: vec![],
+        decision: vec![],
+        skill: vec![],
+        requirements: vec![],
+        acceptance_criteria: vec![],
+        current_state: "Release verification is pending".into(),
+        facts: (0..16)
+            .map(|index| Fact {
+                text: format!(
+                    "Superseded trace {index}: {}",
+                    "redundant status detail ".repeat(80)
+                ),
+                confidence: Confidence::Confirmed,
+            })
+            .collect(),
+        preferences: vec![],
+        constraints: vec![],
+        completed: vec![],
+        unresolved: vec![],
+        important_identifiers: vec![],
+        continuation: "Verify the release".into(),
+    };
+    let first = Manifest {
+        base_context_revision: number(0),
+        covered_through: boundary.clone(),
+        protected_state: vec![],
+        exclusions: vec![],
+        summary: Some(RollingSummary {
+            text: summary_toon::encode(&memory).into(),
+            covered_through: boundary.clone(),
+            digest: payload_digest(&row.data).into(),
+        }),
+        remote: None,
+        remote_item: None,
+        input_tokens: 20_000,
+        retained_tokens: 8_000,
+    };
+    let lease = |now| Lease {
+        owner: "owner".into(),
+        now,
+        expires_at: now + 10,
+    };
+    let settlement =
+        |job: &ycoding_store::session::Job, revision, manifest: Manifest, now| EndInput {
+            id: session_compaction::Id::decode(&JsonValue::String(job.id.clone())).unwrap(),
+            owner: "owner".into(),
+            revision,
+            boundary: session_compaction::Boundary {
+                message_id: boundary.message_id.clone(),
+                seq: boundary.seq,
+            },
+            metrics: session_compaction::Metrics {
+                excluded_messages: number(0),
+                excluded_parts: number(0),
+                input_tokens: number(manifest.input_tokens),
+                retained_tokens: number(manifest.retained_tokens),
+            },
+            manifest,
+            now,
+        };
+    service.compaction_admit(admit(0), 3).await.unwrap();
+    let job = service
+        .compaction_claim(Target::Session(session.clone()), lease(4))
+        .await
+        .unwrap()
+        .unwrap();
+    let ended = service
+        .compaction_end(settlement(&job, 1, first, 5))
+        .await
+        .unwrap();
+    let fork = service.fork(&session, None).await.unwrap();
+    let inherited = service.model_history(&fork.id).unwrap();
+    assert_eq!(
+        checkpoint_memory(row.seq, &inherited[0].message),
+        Some(memory)
+    );
+    let policy = Resolved {
+        max_manifest_bytes: 4096,
+        ..Resolved::default()
+    };
+    let anticipated = ycoding_store::session::Job {
+        base_context_revision: 1,
+        ..ended
+    };
+    let expected = compaction::manifest(Input {
+        store: &service,
+        job: &anticipated,
+        policy: &policy,
+        helper_context_window: None,
+        generate: None,
+        live_state: Arc::new(|_| Ok(LiveState::default())),
+    })
+    .await
+    .unwrap();
+    assert!(
+        service
+            .prune_compacted(&session, 6, none)
+            .await
+            .unwrap()
+            .messages
+            > 0
+    );
+    assert!(
+        client
+            .snapshot()
+            .unwrap()
+            .get::<MessageTable>(&checkpoint::key(&message))
+            .unwrap()
+            .is_none()
+    );
+    drop(service);
+    store.shutdown().unwrap();
+    assert_eq!(
+        client.active_snapshots(),
+        0,
+        "shutdown must release snapshots"
+    );
+    drop(client);
+    let reopened = Store::open(&path, Options::core(), catalog).unwrap();
+    let service = Service::new(reopened.client());
+    service.compaction_admit(admit(1), 7).await.unwrap();
+    let job = service
+        .compaction_claim(Target::Session(session.clone()), lease(8))
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest = compaction::manifest(Input {
+        store: &service,
+        job: &job,
+        policy: &policy,
+        helper_context_window: None,
+        generate: None,
+        live_state: Arc::new(|_| Ok(LiveState::default())),
+    })
+    .await
+    .unwrap();
+    assert_eq!(manifest, expected);
+    assert!(manifest.retained_tokens < manifest.input_tokens);
+    let ended = service
+        .compaction_end(settlement(&job, 2, manifest.clone(), 9))
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .compaction_end(settlement(&job, 2, manifest, 9))
+            .await
+            .unwrap(),
+        ended
+    );
+    let snapshot = reopened.snapshot().unwrap();
+    let current = history_pruning::checkpoint(&snapshot, &session)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state.revision, 2);
+    assert_eq!(current.through, row.seq);
+    drop(snapshot);
+    drop(service);
+    reopened.shutdown().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[compio::test]

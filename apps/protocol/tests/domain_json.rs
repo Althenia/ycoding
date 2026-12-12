@@ -141,6 +141,69 @@ fn metadata_exposes_protobuf_field_constraints() {
 }
 
 #[test]
+fn conditional_snapshot_fields_are_additive_and_bounded() {
+    let query = domain_json::message("ycoding.v5.SessionSnapshotQuery").unwrap();
+    let known = query
+        .fields
+        .iter()
+        .find(|field| field.name == "knownHead")
+        .unwrap();
+    assert_eq!(
+        (known.tag, known.required, known.repeated),
+        (3, false, false)
+    );
+    assert_eq!(
+        known.constraints,
+        Some(ycoding_protocol::Constraints {
+            utf16_max: Some(256),
+            ..Default::default()
+        })
+    );
+    let projection = domain_json::message("ycoding.v5.SessionProjection").unwrap();
+    let token = projection
+        .fields
+        .iter()
+        .find(|field| field.name == "headToken")
+        .unwrap();
+    assert_eq!(
+        (token.tag, token.required, token.repeated),
+        (8, false, false)
+    );
+    assert_eq!(
+        token.constraints,
+        Some(ycoding_protocol::Constraints {
+            utf16_min: Some(1),
+            utf16_max: Some(256),
+            ..Default::default()
+        })
+    );
+    let unchanged = projection
+        .fields
+        .iter()
+        .find(|field| field.name == "headUnchanged")
+        .unwrap();
+    assert_eq!(
+        (unchanged.tag, unchanged.required, unchanged.repeated),
+        (9, false, false)
+    );
+    for value in ["", "token"] {
+        let query = object(&[("knownHead", text(value))]);
+        let bytes = encode("ycoding.v5.SessionSnapshotQuery", &query).unwrap();
+        assert_eq!(
+            domain_json::decode("ycoding.v5.SessionSnapshotQuery", &bytes).unwrap(),
+            query
+        );
+    }
+    assert!(
+        encode(
+            "ycoding.v5.SessionSnapshotQuery",
+            &object(&[("knownHead", text(&"x".repeat(257)))])
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn enumerations_carry_canonical_domain_labels() {
     let reply = domain_json::enumeration("ycoding.v5.Permission_Reply").unwrap();
     let values = reply

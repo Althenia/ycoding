@@ -578,7 +578,7 @@ fn fold_decoded(
         Some("session.shell.started.1" | "session.shell.ended.1") => {
             super::shell::apply(tx, event, &decoded.0)?
         }
-        Some("session.provider.request.recorded.1") => {
+        Some("session.provider.request.recorded.1" | "session.provider.request.recorded.2") => {
             super::provider_request::apply(tx, &object, &event.aggregate_id)?
         }
         Some("session.usage.recorded.1") => super::usage::apply(tx, &object, &event.aggregate_id)?,

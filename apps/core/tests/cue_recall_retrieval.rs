@@ -376,7 +376,15 @@ fn signals_report_the_lexical_evidence() {
     assert_eq!(result.signals.query_terms, 2);
     assert!(result.signals.top_bm25 >= result.signals.second_bm25);
     assert!(result.signals.matched_terms >= 1);
-    assert_eq!(result.signals.semantic, Used::NotNeeded);
+    assert_eq!(
+        retriever.search(&query("build/linker")).signals.semantic,
+        Used::NotNeeded
+    );
+    let empty = retriever.search(&query("xyzzyunmatched"));
+    assert!(empty.candidates.is_empty());
+    assert_eq!(empty.signals.semantic, Used::Unavailable);
+    assert_eq!(empty.signals.query_embedding_micros, None);
+    assert_eq!(empty.signals.semantic_coverage, None);
 }
 
 fn experiences() -> Vec<Document> {
@@ -571,6 +579,10 @@ fn fixture_embedder_fuses_lexical_and_semantic_results() {
     sync(&retriever, &docs);
     let result = retriever.search(&query("mutations concurrent"));
     assert_eq!(result.signals.semantic, Used::Used);
+    assert!(result.signals.query_embedding_micros.is_some());
+    let coverage = result.signals.semantic_coverage.unwrap();
+    assert_eq!(coverage.eligible_documents, docs.len());
+    assert_eq!(coverage.scored_documents, docs.len());
     assert!(
         result
             .candidates

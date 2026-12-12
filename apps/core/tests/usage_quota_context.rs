@@ -73,6 +73,9 @@ impl Endpoint {
                         assert!(bytes.len() <= 8192);
                     }
                     assert!(bytes.starts_with(b"GET /wham/usage HTTP/1.1\r\n"));
+                    let headers = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                    assert!(headers.contains("oai-product-sku: codex\r\n"), "{headers}");
+                    assert!(headers.contains("originator: codex desktop\r\n"), "{headers}");
                     observed.fetch_add(1, Ordering::SeqCst);
                     connections.fetch_add(1, Ordering::SeqCst);
                     let (respond, response) = oneshot::channel();

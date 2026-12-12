@@ -3,6 +3,7 @@ import { QueryObserver } from "@tanstack/solid-query"
 import type { RemoteUsageDashboard, RemoteUsageGroup } from "@ycoding-ai/remote"
 import { createRemoteQueries, createRemoteQueryClient, keepAwakeState, remoteKeys, usageRead, type QueryScope, type RemoteLink } from "./queries"
 import { usageStageReportKey } from "./ui/usage-model"
+import { readMonitoring } from "./monitoring"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
 
 type View<T> = { status: "pending" | "error" | "success"; fetchStatus: "fetching" | "paused" | "idle"; data: T | undefined; error: Error | null }
@@ -613,4 +614,27 @@ describe("usage dashboard staging", () => {
     expect(snapshot()).toBeUndefined()
     expect(snapshot(other)?.reports[daily]?.asOf).toBe(15)
   })
+})
+
+test("monitoring preserves reported metric cohorts, absent sections, and recorded zeros", () => {
+  const header = { scope: "machine", live: { state: "healthy", observedAtMs: 100 } }
+  const older = readMonitoring({ ...header, historical: { availability: "unavailable" } })
+  expect(older?.tasks).toBeUndefined()
+  expect(older?.historical.rows).toEqual([])
+  const metric = { metric: "store_snapshot_lookup", unit: "microseconds", samples: 3, failures: 0, mean: 14 }
+  const rows = [{ ...metric, cohort: "warm", lastObservedAtMs: 30 }, { ...metric, cohort: "cold" }]
+  const historical = { availability: "stale", rows }
+  const report = readMonitoring({ ...header, historical, tasks: { availability: "fresh", samples: 0, lost: 0 } })
+  expect(report?.historical.rows).toEqual(rows)
+  expect(report?.tasks).toEqual({ availability: "fresh", samples: 0, lost: 0 })
+  expect(readMonitoring({ ...header, historical: { ...historical, rows: [{ ...metric, lastObservedAtMs: -1 }] } })).toBeUndefined()
+  expect(readMonitoring({ ...header, historical, tasks: { availability: "fresh", lost: Number.MAX_SAFE_INTEGER + 1 } })).toBeUndefined()
+})
+
+test("monitoring reads are scoped and unsupported operations settle without retry", async () => {
+  const fixture = incidents(() => ({ status: "failed", error: { code: "unknown_operation", message: "Unavailable" } }))
+  expect(await fixture.client.fetchQuery(fixture.queries.monitoring(scope, true))).toEqual({ status: "unsupported" })
+  expect(fixture.calls).toHaveLength(1)
+  expect(fixture.calls[0]?.operation).toBe("monitoring.get")
+  expect(remoteKeys.monitoring(scope)).not.toEqual(remoteKeys.monitoring({ ...scope, generation: 2 }))
 })

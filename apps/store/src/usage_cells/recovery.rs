@@ -118,7 +118,7 @@ impl Validation {
                         return Ok(false);
                     }
                     drop(snapshot);
-                    client.submit(start)?.wait()?;
+                    client.submit_background(start)?.wait()?;
                 }
             }
         }
@@ -151,7 +151,7 @@ impl Validation {
         }
         drop(snapshot);
         client
-            .submit(|tx| {
+            .submit_background(|tx| {
                 if analytics::facts::needs_rebuild(tx, CONSUMER)? {
                     start(tx)?;
                 }
@@ -416,7 +416,7 @@ mod tests {
             let chunk = chunk.to_vec();
             let base = sample.clone();
             store
-                .submit(move |tx| {
+                .submit_background(move |tx| {
                     for index in chunk {
                         let mut cell = base.clone();
                         cell.bucket = index as i64;

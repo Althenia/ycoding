@@ -276,6 +276,7 @@ impl Spec {
             attempts: 1,
             invalidation: "first-request".into(),
             continuation: "full".into(),
+            usage_reported: Some(1),
             cache_read_reported: Some(1),
             timing: self
                 .timing
@@ -351,6 +352,7 @@ fn insert_raw(store: &Store, specs: Vec<Spec>) {
                         prompt_cache_key: LosslessString::from_utf16(
                             row.prompt_cache_key.code_units().take(8).collect(),
                         ),
+                        usage_reported: Some(1),
                         cache_read_reported: row.cache_read_reported,
                         tokens: row.tokens.clone(),
                         cost: row.cost,
@@ -2119,4 +2121,115 @@ fn prompt_hints_reject_unrepresentable_input_ids_without_aliasing_replacement_ch
         same(&served, &family),
         "the read keeps serving the last good revision without the unrepresentable request: {served:?}"
     );
+}
+
+#[compio::test]
+async fn harness_requests_flow_from_durable_events_to_source_report() {
+    let (store, service) = setup();
+    for (index, source) in [
+        "harness-probe",
+        "harness-propose",
+        "harness-compose",
+        "harness-reflect",
+        "step",
+        "harness-probe",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (version, evidence, input) = match index {
+            0 => (2, r#""usageReported":true,"#, 0),
+            1 => (2, r#""usageReported":false,"#, 0),
+            2 => (1, r#""cost":0.5,"#, 10),
+            5 => (1, "", 0),
+            _ => (2, r#""usageReported":true,"#, 10),
+        };
+        service.publish(ycoding_store::session::NewEvent {
+            id: format!("evt_harness_{index}").as_str().into(),
+            aggregate_id: "ses_one".into(),
+            type_: format!("session.provider.request.recorded.{version}").as_str().into(),
+            created: 5000,
+            data: json(&format!(r#"{{"sessionID":"ses_one","id":"prq_harness_{index}","source":"{source}","agent":"build","model":{{"providerID":"openai","id":"gpt"}},"routeID":"test","promptCacheKey":"abcdefghijkl","systemDigest":"{}","toolDigest":"{}","request":{},"attempts":1,"invalidation":"first-request","continuation":"full",{evidence}"timing":{{"totalMs":40}},"tokens":{{"input":{input},"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":5000}}"#, "b".repeat(64), "c".repeat(64), index + 1)),
+        }).await.unwrap();
+    }
+    store.price(Arc::new(|_| {
+        Ok(Some(Pricing {
+            provider: vec![
+                model::Cost::decode(&json(
+                    r#"{"input":0,"output":0,"cache":{"read":0,"write":0}}"#,
+                ))
+                .unwrap(),
+            ],
+            router: vec![],
+        }))
+    }));
+    for report in [
+        all(&store, &service, r#"{"group":"source"}"#),
+        scoped(&store, &service, "ses_one", r#"{"group":"source"}"#),
+    ] {
+        assert_eq!(
+            keys(&report),
+            vec![
+                "harness-compose",
+                "harness-probe",
+                "harness-propose",
+                "harness-reflect",
+                "step"
+            ]
+        );
+        for source in [
+            "harness-probe",
+            "harness-propose",
+            "harness-compose",
+            "harness-reflect",
+        ] {
+            let row = row_of(&report, source);
+            assert_eq!(
+                number(&report, &format!("rows.{row}.logical")),
+                if source == "harness-probe" { 2.0 } else { 1.0 }
+            );
+            assert_eq!(
+                number(&report, &format!("rows.{row}.tokens.input")),
+                if matches!(source, "harness-probe" | "harness-propose") {
+                    0.0
+                } else {
+                    10.0
+                }
+            );
+            assert_eq!(
+                number(&report, &format!("rows.{row}.usageReportedRequests")),
+                if matches!(source, "harness-probe" | "harness-reflect") {
+                    1.0
+                } else {
+                    0.0
+                }
+            );
+            assert_eq!(
+                number(&report, &format!("rows.{row}.speed.totalP50Ms")),
+                40.0
+            );
+            assert_eq!(
+                number(
+                    &report,
+                    &format!("rows.{row}.costCoverage.unpricedRequests")
+                ),
+                if matches!(source, "harness-probe" | "harness-propose") {
+                    1.0
+                } else {
+                    0.0
+                }
+            );
+        }
+        assert_eq!(number(&report, "total.usageReportedRequests"), 3.0);
+        let zero = row_of(&report, "harness-probe");
+        let absent = row_of(&report, "harness-propose");
+        let historical = row_of(&report, "harness-compose");
+        assert_eq!(number(&report, &format!("rows.{zero}.cost")), 0.0);
+        assert!(!has(&report, &format!("rows.{absent}.cost")));
+        assert_eq!(number(&report, &format!("rows.{historical}.cost")), 0.5);
+        assert_eq!(
+            string(&report, &format!("rows.{historical}.costProvenance")),
+            "recorded"
+        );
+    }
 }

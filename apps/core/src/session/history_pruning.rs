@@ -53,7 +53,15 @@ pub fn checkpoint(snapshot: &Snapshot, id: &session::Id) -> Result<Option<Checkp
     let Some(summary) = model_history::prepared_summary(snapshot, id, &state)? else {
         return Ok(None);
     };
-    let Some((job, ended)) = ended_job(snapshot, id, &summary.digest)? else {
+    let Some((job, ended)) = ended_job(id, |after| {
+        snapshot.index::<JobTable>(
+            "session_compaction_job_manifest_idx",
+            &key(&summary.digest),
+            after,
+            128,
+        )
+    })?
+    else {
         return Ok(None);
     };
     Ok(Some(Checkpoint {
@@ -103,27 +111,14 @@ pub(crate) fn checkpoint_in(
     else {
         return Ok(None);
     };
-    let mut after = None;
-    let mut ended = None;
-    loop {
-        let jobs = tx.index::<JobTable>(
+    let ended = ended_job(id, |after| {
+        tx.index::<JobTable>(
             "session_compaction_job_manifest_idx",
             &key(&summary.digest),
-            after.as_deref(),
+            after,
             128,
-        )?;
-        let Some(last) = jobs.last() else { break };
-        after = Some(JobTable::primary_key(last));
-        for job in jobs.into_iter().filter(|job| {
-            job.session_id == *id.as_lossless() && job.status.as_str() == Some("ended")
-        }) {
-            if let Some(time) = job.time_ended
-                && ended.as_ref().is_none_or(|(_, previous)| time > *previous)
-            {
-                ended = Some((job.id, time));
-            }
-        }
-    }
+        )
+    })?;
     Ok(ended.map(|(job, ended)| Checkpoint {
         through: summary.sequence,
         manifest_digest: summary.digest,
@@ -167,28 +162,36 @@ pub(crate) fn validate_target(
 
 /// First sequence of retained canonical history: past the completed legacy checkpoint and the qualifying summary checkpoint.
 pub(crate) fn retained_floor(snapshot: &Snapshot, id: &session::Id) -> Result<Floor, Error> {
-    let legacy = super::history::latest_compaction(snapshot, id)?;
     let checkpoint = checkpoint(snapshot, id)?;
-    Ok(Floor {
-        lower: checkpoint
-            .as_ref()
-            .map(|checkpoint| checkpoint.through.saturating_add(1))
-            .or(legacy)
-            .map_or(Bound::Unbounded, Bound::Included),
-        checkpoint,
-    })
+    let lower = match &checkpoint {
+        Some(checkpoint) => Some(checkpoint.through.saturating_add(1)),
+        None => super::history::latest_compaction(snapshot, id)?,
+    }
+    .map_or(Bound::Unbounded, Bound::Included);
+    Ok(Floor { lower, checkpoint })
 }
 
 fn ended_job(
-    snapshot: &Snapshot,
     id: &session::Id,
-    digest: &LosslessString,
+    mut page: impl FnMut(Option<&[u8]>) -> Result<Vec<Job>, Error>,
 ) -> Result<Option<(LosslessString, i64)>, Error> {
-    Ok(ended_jobs(snapshot, id)?
-        .into_iter()
-        .filter(|(job, _)| job.manifest_digest.as_ref() == Some(digest))
-        .max_by_key(|(_, ended)| *ended)
-        .map(|(job, ended)| (job.id, ended)))
+    let mut after = None;
+    let mut ended = None;
+    loop {
+        let jobs = page(after.as_deref())?;
+        let Some(last) = jobs.last() else { break };
+        after = Some(JobTable::primary_key(last));
+        for job in jobs.into_iter().filter(|job| {
+            job.session_id == *id.as_lossless() && job.status.as_str() == Some("ended")
+        }) {
+            if let Some(time) = job.time_ended
+                && ended.as_ref().is_none_or(|(_, previous)| time > *previous)
+            {
+                ended = Some((job.id, time));
+            }
+        }
+    }
+    Ok(ended)
 }
 
 fn ended_jobs(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<(Job, i64)>, Error> {
@@ -364,11 +367,17 @@ impl Service {
         let mut sweep = Sweep::default();
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let page = self.client.snapshot()?.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                SESSION_PAGE,
-            )?;
+            let client = self.client.clone();
+            let cursor = after.clone();
+            let page = crate::exec::spawn_blocking(move || {
+                client.snapshot()?.scan::<SessionTable>(
+                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    SESSION_PAGE,
+                )
+            })
+            .await
+            .map_err(|_| Error::WriterPanicked)??;
             let Some(last) = page.last() else {
                 return Ok(sweep);
             };
@@ -403,11 +412,17 @@ impl Service {
     where
         F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
     {
-        let snapshot = self.client.snapshot()?;
-        let Some(checkpoint) = checkpoint(&snapshot, id)? else {
+        let client = self.client.clone();
+        let session_id = id.clone();
+        let Some(checkpoint) = crate::exec::spawn_blocking(move || {
+            let snapshot = client.snapshot()?;
+            checkpoint(&snapshot, &session_id)
+        })
+        .await
+        .map_err(|_| Error::WriterPanicked)??
+        else {
             return Ok(Pruned::default());
         };
-        drop(snapshot);
         let target = Arc::new(Target {
             session: id.as_lossless().clone(),
             digest: checkpoint.manifest_digest,
@@ -462,7 +477,18 @@ impl Service {
         else {
             return Ok(Pruned::default());
         };
-        let plan = Arc::new(event_plan(&self.client.snapshot()?, id, &target, now)?);
+        let plan = {
+            let client = self.client.clone();
+            let session_id = id.clone();
+            let target = target.clone();
+            Arc::new(
+                crate::exec::spawn_blocking(move || {
+                    event_plan(&client.snapshot()?, &session_id, &target, now)
+                })
+                .await
+                .map_err(|_| Error::WriterPanicked)??,
+            )
+        };
         let events = self
             .batches(
                 target,
@@ -533,7 +559,7 @@ impl Service {
             let ready = *backup_ready;
             let batch = self
                 .client
-                .submit(move |tx| {
+                .submit_background(move |tx| {
                     if !eligible(tx, &target, &active())? {
                         return Ok(None);
                     }
@@ -570,11 +596,17 @@ impl Service {
     where
         F: Fn() -> Vec<session::Id> + Clone + Send + 'static,
     {
-        if self
-            .client
-            .snapshot()?
-            .get::<MigrationTable>(&key(&ADMISSION_MIGRATION.into()))?
-            .is_some()
+        let client = self.client.clone();
+        if crate::exec::spawn_blocking(move || {
+            Ok::<_, Error>(
+                client
+                    .snapshot()?
+                    .get::<MigrationTable>(&key(&ADMISSION_MIGRATION.into()))?
+                    .is_some(),
+            )
+        })
+        .await
+        .map_err(|_| Error::WriterPanicked)??
         {
             return Ok(());
         }
@@ -591,7 +623,7 @@ impl Service {
             );
             let page = self
                 .client
-                .submit(move |tx| {
+                .submit_background(move |tx| {
                     let target = Target {
                         session: target_session,
                         digest: target_digest,
@@ -626,21 +658,33 @@ impl Service {
     }
 
     pub async fn backfill_admissions(&self) -> Result<(), Error> {
-        if self
-            .client
-            .snapshot()?
-            .get::<MigrationTable>(&key(&ADMISSION_MIGRATION.into()))?
-            .is_some()
+        let client = self.client.clone();
+        if crate::exec::spawn_blocking(move || {
+            Ok::<_, Error>(
+                client
+                    .snapshot()?
+                    .get::<MigrationTable>(&key(&ADMISSION_MIGRATION.into()))?
+                    .is_some(),
+            )
+        })
+        .await
+        .map_err(|_| Error::WriterPanicked)??
         {
             return Ok(());
         }
         let mut after = None;
         loop {
-            let page = self.client.snapshot()?.scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                SESSION_PAGE,
-            )?;
+            let client = self.client.clone();
+            let cursor = after.clone();
+            let page = crate::exec::spawn_blocking(move || {
+                client.snapshot()?.scan::<SessionTable>(
+                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    SESSION_PAGE,
+                )
+            })
+            .await
+            .map_err(|_| Error::WriterPanicked)??;
             let Some(last) = page.last() else {
                 break;
             };
@@ -652,7 +696,7 @@ impl Service {
                     let start = cursor.clone();
                     let next = self
                         .client
-                        .submit(move |tx| {
+                        .submit_background(move |tx| {
                             backfill_admission_page(tx, &id, i64::MAX, start.as_ref())
                         })?
                         .await?;
@@ -665,7 +709,7 @@ impl Service {
             }
         }
         self.client
-            .submit(|tx| {
+            .submit_background(|tx| {
                 if tx
                     .get::<MigrationTable>(&key(&ADMISSION_MIGRATION.into()))?
                     .is_none()
@@ -1208,7 +1252,7 @@ pub async fn sweep_retired_attachments(
     for chunk in unlinked.chunks(RETIREMENT_DELETE_CHUNK) {
         let chunk = chunk.to_vec();
         client
-            .submit(move |tx| {
+            .submit_background(move |tx| {
                 for digest in chunk {
                     tx.delete::<AttachmentRetirementTable>(&key(&digest.into()))?;
                 }
@@ -1219,7 +1263,7 @@ pub async fn sweep_retired_attachments(
     for chunk in live.chunks(RETIREMENT_DELETE_CHUNK) {
         let chunk = chunk.to_vec();
         client
-            .submit(move |tx| {
+            .submit_background(move |tx| {
                 for (digest, witness) in chunk {
                     if witness_still_references(tx, &witness, &digest)? {
                         tx.delete::<AttachmentRetirementTable>(&key(&digest.into()))?;

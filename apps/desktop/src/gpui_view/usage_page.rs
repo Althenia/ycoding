@@ -324,7 +324,10 @@ fn activity_grid(days: &[ActivityDay], window: &Window) -> impl IntoElement {
                         .id(day.date.clone())
                         .size(px(6.))
                         .role(Role::Group)
-                        .aria_label(format!("{} UTC, {} tokens", day.date, day.tokens))
+                        .aria_label(day.token_label.as_ref().map_or_else(
+                            || format!("{} UTC", day.date),
+                            |tokens| format!("{} UTC, {tokens}", day.date),
+                        ))
                         .bg(rgb(colors[day.level as usize]))
                 }))
         })))

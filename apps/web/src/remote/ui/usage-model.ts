@@ -44,13 +44,20 @@ export function retainFailedQuotas(previous: UsageQuota | undefined, quota: Usag
   if (previous === undefined) return quota
   return { ...quota, providers: quota.providers.map((provider) => {
     if (provider.status !== "error" || provider.windows.length > 0) return provider
-    const staged = previous.providers.find((item) => usageProviderKey(item) === usageProviderKey(provider))
+    const key = usageProviderKey(provider)
+    const matches = previous.providers.filter((item) => usageProviderKey(item) === key)
+    const staged = matches.length === 1 && quota.providers.filter((item) => usageProviderKey(item) === key).length === 1 ? matches[0] : undefined
     return staged === undefined ? provider : { ...provider, windows: staged.windows }
   }) }
 }
 
-export function matchingQuotaForecast(provider: UsageProvider, window: UsageWindow, forecasts: RemoteUsageForecast["quotas"] | undefined) {
-  return forecasts?.find((quota) => quota.providerID === provider.providerID && quota.profile === provider.profile && quota.windowID === window.id && quota.unit === window.unit && quota.updatedAt === provider.updatedAt)
+export function matchingQuotaForecast(provider: UsageProvider, window: UsageWindow, providers: readonly UsageProvider[], forecasts: RemoteUsageForecast["quotas"] | undefined) {
+  if ((provider.status !== "available" && provider.status !== "stale") || provider.source === "local_session") return undefined
+  const sameProvider = (value: Pick<UsageProvider, "providerID" | "profile">) => value.providerID === provider.providerID && value.profile === provider.profile
+  const windows = providers.filter((candidate) => candidate.source !== "local_session" && sameProvider(candidate)).flatMap((candidate) => candidate.windows)
+  if (windows.filter((candidate) => candidate.id === window.id && candidate.unit === window.unit).length !== 1) return undefined
+  const matches = forecasts?.filter((quota) => sameProvider(quota) && quota.windowID === window.id && quota.unit === window.unit)
+  return matches?.length === 1 ? matches[0] : undefined
 }
 
 const legacyReportGroups: readonly UsageReportInput["group"][] = ["model", "hour", "day", "month", "session", "project", "agent"]
@@ -231,7 +238,9 @@ export function quotaWindow(window: UsageWindow, now: number) {
   return { used, limit, remaining, fill, pace, reset, exhausted }
 }
 
-export type Spend = { readonly cost: number; readonly tokens: number; readonly requests: number; readonly provenance?: "estimate"; readonly costReported?: boolean; readonly costCoverage?: { readonly pricedRequests: number; readonly unpricedRequests: number } }
+type RequestUsageCoverage = Pick<UsageReportRow, "logical" | "usageReportedRequests">
+
+export type Spend = RequestUsageCoverage & { readonly cost: number; readonly tokens: number; readonly requests: number; readonly provenance?: "estimate"; readonly costReported?: boolean; readonly costCoverage?: { readonly pricedRequests: number; readonly unpricedRequests: number } }
 export type SpendDay = Spend & { readonly key: string; readonly label: string }
 
 function localDate(time: number, formatter: Intl.DateTimeFormat) {
@@ -292,14 +301,27 @@ export function usageReportInputs(now: number, timeZone: string | undefined, bre
   }
 }
 
+export function usageCoverage(value: RequestUsageCoverage) {
+  const reported = value.usageReportedRequests
+  if (reported === undefined || value.logical === 0 || reported >= value.logical) return undefined
+  return reported === 0 ? "No requests reported token usage" : `Token usage partial: ${reported.toLocaleString("en-US")}/${value.logical.toLocaleString("en-US")} requests reported`
+}
+
+export function tokenFigure(coverage: RequestUsageCoverage, tokens: number) {
+  if (coverage.logical > 0 && coverage.usageReportedRequests === 0) return undefined
+  const partial = coverage.usageReportedRequests !== undefined && coverage.usageReportedRequests < coverage.logical
+  return `${partial ? "≥" : ""}${tokens.toLocaleString("en-US")}`
+}
+
 export function reportCost(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance">): CostPresentation | undefined {
   if (!value.costCoverage) return undefined
   return { ...value.costCoverage, known: value.cost, provenance: value.costProvenance,
     ...(value.costCoverage.unpricedRequests === 0 && value.cost !== undefined ? { total: value.cost } : {}) }
 }
 
-export function reportCostText(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance">) {
-  return value.costCoverage === undefined && value.cost !== undefined ? money(value.cost) : costText(reportCost(value))
+export function reportCostText(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance" | "usageReportedRequests">) {
+  const cost = value.costCoverage === undefined && value.cost !== undefined ? money(value.cost) : costText(reportCost(value))
+  return value.usageReportedRequests !== undefined && (value.costCoverage?.unpricedRequests ?? 0) > 0 ? `${cost || money(0)} · incomplete` : cost
 }
 
 
@@ -324,6 +346,7 @@ export function dailySpend(report: UsageReport | undefined, now: number, timeZon
     return {
       key, label: index === 29 ? "Today" : index === 28 ? "Yesterday" : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(`${key}T00:00:00Z`)),
       cost: row?.cost ?? 0, tokens: row ? tokenCount(row.tokens) : 0, requests: row?.physical ?? 0,
+      logical: row?.logical ?? 0, usageReportedRequests: row?.usageReportedRequests,
       costReported: row?.cost !== undefined,
       costCoverage: row === undefined ? { pricedRequests: 0, unpricedRequests: 0 } : row.costCoverage,
       provenance: row?.costProvenance === "current_catalog" ? "estimate" as const : undefined,
@@ -336,6 +359,9 @@ export function spendMetrics(days: readonly Spend[]): Spend {
     cost: days.reduce((sum, day) => sum + day.cost, 0),
     tokens: days.reduce((sum, day) => sum + day.tokens, 0),
     requests: days.reduce((sum, day) => sum + day.requests, 0),
+    logical: days.reduce((sum, day) => sum + day.logical, 0),
+    usageReportedRequests: days.every((day) => day.logical === 0 || day.usageReportedRequests !== undefined)
+      ? days.reduce((sum, day) => sum + (day.usageReportedRequests ?? 0), 0) : undefined,
     provenance: days.some((day) => day.provenance === "estimate") ? "estimate" : undefined,
     costReported: days.some((day) => day.requests > 0 && day.costReported !== false),
     costCoverage: days.every((day) => day.costCoverage !== undefined) ? { pricedRequests: days.reduce((sum, day) => sum + day.costCoverage!.pricedRequests, 0), unpricedRequests: days.reduce((sum, day) => sum + day.costCoverage!.unpricedRequests, 0) } : undefined,

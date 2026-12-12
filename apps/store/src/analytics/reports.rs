@@ -1,4 +1,6 @@
-use super::{Column, ColumnType, Engine, Source, SourceRow, Value};
+use super::{
+    Column, ColumnType, Engine, Error as AnalyticsError, Handle, Query, Source, SourceRow, Value,
+};
 use crate::{Client, Error, Snapshot, TableSpec, project, resources, session};
 use std::{ops::Bound, path::Path};
 use ycoding_schema::{
@@ -107,6 +109,18 @@ source!(
 source!(load_usage, page_usage, resources::UsageTable, usage);
 source!(load_consent, page_consent, resources::ConsentTable, consent);
 source!(load_latency, page_latency, resources::LatencyTable, latency);
+source!(
+    load_provider_quota_snapshot,
+    page_provider_quota_snapshot,
+    resources::ProviderQuotaSnapshotTable,
+    provider_quota_snapshot
+);
+source!(
+    load_provider_quota_sample,
+    page_provider_quota_sample,
+    resources::ProviderQuotaSampleTable,
+    provider_quota_sample
+);
 source!(
     load_cell,
     page_cell,
@@ -420,14 +434,15 @@ fn request(row: resources::Request) -> Result<SourceRow, Error> {
 }
 
 fn task(row: session::Task) -> Result<SourceRow, Error> {
+    let state = match row.state.as_str() {
+        Some("starting" | "running" | "waiting" | "supervising" | "cancelling") => "nonterminal",
+        Some(state @ ("completed" | "failed" | "cancelled" | "lost")) => state,
+        _ => "unknown",
+    };
     Ok(SourceRow {
         identity: session::TaskTable::primary_key(&row),
         scope: Vec::new(),
-        values: vec![
-            text(&row.session_id),
-            text(&row.parent_id),
-            Value::Text(task_entry(&row.session_id)),
-        ],
+        values: vec![Value::Text(state.into()), Value::BigInt(row.time_created)],
     })
 }
 
@@ -678,6 +693,7 @@ fn consent(row: resources::Consent) -> Result<SourceRow, Error> {
         values: vec![
             Value::Boolean(row.enabled == 1),
             Value::BigInt(row.notice_version),
+            Value::BigInt(row.decided_at),
         ],
     })
 }
@@ -703,6 +719,51 @@ fn latency(row: resources::Latency) -> Result<SourceRow, Error> {
             values,
         ]
         .concat(),
+    })
+}
+
+fn provider_quota_snapshot(row: resources::ProviderQuotaSnapshot) -> Result<SourceRow, Error> {
+    Ok(SourceRow {
+        identity: resources::ProviderQuotaSnapshotTable::primary_key(&row),
+        scope: Vec::new(),
+        values: vec![
+            text(&row.provider_id),
+            text(&row.account_key),
+            text(&row.source),
+            optional_text(row.profile.as_ref()),
+            text(&row.label),
+            text(&row.status),
+            text(&row.stability),
+            Value::BigInt(row.updated_at),
+            optional_text(row.message.as_ref()),
+            Value::Text(ycoding_schema::stringify_json(row.windows.value())),
+        ],
+    })
+}
+
+fn provider_quota_sample(row: resources::ProviderQuotaSample) -> Result<SourceRow, Error> {
+    Ok(SourceRow {
+        identity: resources::ProviderQuotaSampleTable::primary_key(&row),
+        scope: Vec::new(),
+        values: vec![
+            text(&row.account_key),
+            text(&row.provider_id),
+            text(&row.window_id),
+            text(&row.source),
+            Value::BigInt(row.observed_at),
+            text(&row.stability),
+            text(&row.unit),
+            row.used.map(Value::Double).unwrap_or(Value::Null),
+            row.limit.map(Value::Double).unwrap_or(Value::Null),
+            row.remaining.map(Value::Double).unwrap_or(Value::Null),
+            row.unlimited
+                .map(|value| Value::Boolean(value == 1))
+                .unwrap_or(Value::Null),
+            integer(row.reset_at),
+            integer(row.period_seconds),
+            optional_text(row.group_name.as_ref()),
+            text(&row.label),
+        ],
     })
 }
 
@@ -759,11 +820,11 @@ pub const SOURCES: &[Source] = &[
     },
     Source {
         name: "task",
-        version: 1,
+        version: 2,
         allowed: retained,
         load: load_task,
         page: page_task,
-        columns: columns!["session_id":Text, "parent_id":Text, "path_entry":Text],
+        columns: columns!["state":Text, "time_created":Integer],
     },
     Source {
         name: "session_provider_request",
@@ -817,11 +878,11 @@ pub const SOURCES: &[Source] = &[
     },
     Source {
         name: "telemetry_consent",
-        version: 1,
-        allowed: retained,
+        version: 2,
+        allowed: resources::telemetry_allowed,
         load: load_consent,
         page: page_consent,
-        columns: columns!["enabled":Boolean, "notice_version":Integer],
+        columns: columns!["enabled":Boolean, "notice_version":Integer, "decided_at":Integer],
     },
     Source {
         name: "web_latency",
@@ -832,7 +893,217 @@ pub const SOURCES: &[Source] = &[
         columns: columns!["id":Integer, "received_at":Integer, "kind":Text, "sampled_at":Text, "operation":Text, "outcome":Text, "reason":Text,
             "queue_ms":Integer, "settlement_ms":Integer, "total_ms":Integer, "surface":Text, "metric":Text, "duration_ms":Integer],
     },
+    Source {
+        name: "provider_quota_snapshot",
+        version: 1,
+        allowed: retained,
+        load: load_provider_quota_snapshot,
+        page: page_provider_quota_snapshot,
+        columns: columns!["provider_id":Text, "account_key":Text, "source":Text, "profile":Text, "label":Text, "status":Text, "stability":Text,
+            "updated_at":Integer, "message":Text, "windows_json":Text],
+    },
+    Source {
+        name: "provider_quota_sample",
+        version: 1,
+        allowed: retained,
+        load: load_provider_quota_sample,
+        page: page_provider_quota_sample,
+        columns: columns!["account_key":Text, "provider_id":Text, "window_id":Text, "source":Text, "observed_at":Integer, "stability":Text, "unit":Text,
+            "used":Double, "quota_limit":Double, "remaining":Double, "unlimited":Boolean, "reset_at":Integer, "period_seconds":Integer, "group_name":Text, "label":Text],
+    },
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskReport {
+    pub generated_at_ms: u64,
+    pub window_start_ms: u64,
+    pub samples: u64,
+    pub nonterminal: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub lost: u64,
+    pub unknown: u64,
+}
+
+pub fn task_states(analytics: &Handle, start: u64, end: u64) -> Result<TaskReport, AnalyticsError> {
+    let [
+        samples,
+        nonterminal,
+        completed,
+        failed,
+        cancelled,
+        lost,
+        unknown,
+    ] = window_report(
+        analytics,
+        "SELECT count(*),
+            count(*) FILTER (WHERE state = 'nonterminal'),
+            count(*) FILTER (WHERE state = 'completed'),
+            count(*) FILTER (WHERE state = 'failed'),
+            count(*) FILTER (WHERE state = 'cancelled'),
+            count(*) FILTER (WHERE state = 'lost'),
+            count(*) FILTER (WHERE state = 'unknown')
+         FROM task WHERE time_created BETWEEN ? AND ?",
+        start,
+        end,
+    )?;
+    Ok(TaskReport {
+        generated_at_ms: end,
+        window_start_ms: start,
+        samples: report_count(samples)?,
+        nonterminal: report_count(nonterminal)?,
+        completed: report_count(completed)?,
+        failed: report_count(failed)?,
+        cancelled: report_count(cancelled)?,
+        lost: report_count(lost)?,
+        unknown: report_count(unknown)?,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderReport {
+    pub generated_at_ms: u64,
+    pub window_start_ms: u64,
+    pub samples: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub first_token_samples: u64,
+    pub first_token_p95_ms: Option<f64>,
+    pub total_samples: u64,
+    pub total_p95_ms: Option<f64>,
+    pub generation_samples: u64,
+    pub generation_tokens_per_second: Option<f64>,
+}
+
+pub fn provider_summary(
+    analytics: &Handle,
+    start: u64,
+    end: u64,
+) -> Result<ProviderReport, AnalyticsError> {
+    let [samples, completed, failed, cancelled, first_count, first_p95, total_count, total_p95, generation_count, speed] = window_report(
+        analytics,
+        "WITH requests AS (
+            SELECT outcome, first_ms, total_ms, generated_tokens, generation_ns,
+                time_created >= (SELECT decided_at FROM telemetry_consent WHERE enabled) AS consented,
+                provider_timed AND generated_tokens > 0 AND generation_ns > 0 AS measured
+            FROM session_provider_request WHERE time_created BETWEEN ? AND ?
+         )
+         SELECT count(*),
+            count(*) FILTER (WHERE outcome = 'completed'),
+            count(*) FILTER (WHERE outcome = 'failed'),
+            count(*) FILTER (WHERE outcome = 'cancelled'),
+            count(first_ms) FILTER (WHERE consented), quantile_cont(first_ms, 0.95) FILTER (WHERE consented),
+            count(total_ms) FILTER (WHERE consented), quantile_cont(total_ms, 0.95) FILTER (WHERE consented),
+            count(*) FILTER (WHERE consented AND measured),
+            sum(generated_tokens) FILTER (WHERE consented AND measured) * 1e9
+                / nullif(sum(generation_ns) FILTER (WHERE consented AND measured), 0)
+         FROM requests",
+        start,
+        end,
+    )?;
+    let optional = |value: Value| match value {
+        Value::Null => Ok(None),
+        other => report_number(other).map(Some),
+    };
+    Ok(ProviderReport {
+        generated_at_ms: end,
+        window_start_ms: start,
+        samples: report_count(samples)?,
+        completed: report_count(completed)?,
+        failed: report_count(failed)?,
+        cancelled: report_count(cancelled)?,
+        first_token_samples: report_count(first_count)?,
+        first_token_p95_ms: optional(first_p95)?,
+        total_samples: report_count(total_count)?,
+        total_p95_ms: optional(total_p95)?,
+        generation_samples: report_count(generation_count)?,
+        generation_tokens_per_second: optional(speed)?,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub struct TerminalRender {
+    pub samples: u64,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub generated_at_ms: u64,
+    pub window_start_ms: u64,
+}
+
+pub fn terminal_render(
+    analytics: &Handle,
+    start: u64,
+    end: u64,
+) -> Result<Option<TerminalRender>, AnalyticsError> {
+    let [count, mean, p50, p95] = window_report(
+        analytics,
+        "SELECT count(duration_ms), avg(duration_ms),
+            quantile_cont(duration_ms, 0.50), quantile_cont(duration_ms, 0.95)
+         FROM web_latency
+         WHERE received_at BETWEEN ? AND ? AND surface = 'tui' AND metric = 'terminal.render'
+           AND received_at >= (SELECT decided_at FROM telemetry_consent WHERE enabled)",
+        start,
+        end,
+    )?;
+    let samples = report_count(count)?;
+    if samples == 0 {
+        return Ok(None);
+    }
+    Ok(Some(TerminalRender {
+        samples,
+        mean_ms: report_number(mean)?,
+        p50_ms: report_number(p50)?,
+        p95_ms: report_number(p95)?,
+        generated_at_ms: end,
+        window_start_ms: start,
+    }))
+}
+
+fn window_report<const N: usize>(
+    analytics: &Handle,
+    sql: &'static str,
+    start: u64,
+    end: u64,
+) -> Result<[Value; N], AnalyticsError> {
+    if start > end {
+        return Err(AnalyticsError::Configuration);
+    }
+    let convert = |value| {
+        i64::try_from(value)
+            .map(Value::BigInt)
+            .map_err(|_| AnalyticsError::Configuration)
+    };
+    let [rows]: [Vec<Vec<Value>>; 1] = analytics
+        .report(vec![Query {
+            sql,
+            parameters: vec![convert(start)?, convert(end)?],
+            max_rows: 1,
+        }])?
+        .try_into()
+        .map_err(|_| AnalyticsError::Unavailable)?;
+    let [row]: [Vec<Value>; 1] = rows.try_into().map_err(|_| AnalyticsError::Unavailable)?;
+    row.try_into().map_err(|_| AnalyticsError::Unavailable)
+}
+
+fn report_count(value: Value) -> Result<u64, AnalyticsError> {
+    match value {
+        Value::BigInt(value) => u64::try_from(value).map_err(|_| AnalyticsError::Unavailable),
+        Value::UBigInt(value) => Ok(value),
+        _ => Err(AnalyticsError::Unavailable),
+    }
+}
+
+fn report_number(value: Value) -> Result<f64, AnalyticsError> {
+    let number = value_number(&value)?;
+    if number.is_finite() && number >= 0.0 {
+        Ok(number)
+    } else {
+        Err(AnalyticsError::Unavailable)
+    }
+}
 
 pub fn value_number(value: &Value) -> Result<f64, Error> {
     match value {
@@ -870,6 +1141,10 @@ pub fn metrics(row: &[Value]) -> Result<ycoding_schema::JsonValue, Error> {
     };
     Ok(ObjectEncoder::new()
         .optional("outcomes", &outcomes)
+        .optional(
+            "usageReportedRequests",
+            &row.get(17).map(value_number).transpose()?,
+        )
         .field(
             "costCoverage",
             &ObjectEncoder::new()

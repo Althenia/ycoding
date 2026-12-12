@@ -2629,3 +2629,174 @@ fn maintenance_abandons_a_stale_slice_after_privacy_purge() {
     engine.shutdown().unwrap();
     assert_eq!(derived_files(&root).len(), 1);
 }
+
+#[test]
+fn prepared_privacy_fence_allows_ingestion_and_invalidates_on_delete_or_revocation() {
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    let client = store.client();
+    let fence = client
+        .snapshot()
+        .unwrap()
+        .analytics_privacy_fence()
+        .unwrap();
+    put(&store, 7, 20);
+    assert!(client.analytics_privacy_current(&fence));
+    store
+        .submit(|tx| {
+            tx.delete::<Facts>(&7_u64.to_be_bytes())?;
+            analytics::record(
+                tx,
+                Change {
+                    source: Facts::NAME,
+                    identity: 7_u64.to_be_bytes().to_vec(),
+                    delete: true,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!client.analytics_privacy_current(&fence));
+    let post_delete = client
+        .snapshot()
+        .unwrap()
+        .analytics_privacy_fence()
+        .unwrap();
+    store
+        .submit(|tx| {
+            tx.put::<Consent>(&false)?;
+            analytics::privacy_changed(tx, Vec::new(), true)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(!client.analytics_privacy_current(&post_delete));
+}
+
+#[test]
+fn provider_quota_snapshot_and_sample_stage_into_duckdb_and_prune_cleanly() {
+    use ycoding_schema::{DomainEncode, provider, provider_usage, schema::NonNegativeInt};
+    use ycoding_store::{
+        native::{self, DatabaseKind},
+        resources::{
+            ProviderQuotaSample, ProviderQuotaSampleTable, ProviderQuotaSnapshot,
+            ProviderQuotaSnapshotTable,
+        },
+        session::{Document, delete_expired_quota_samples, has_expired_quota_samples},
+    };
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = Store::initialize(
+        root.0.join("core.redb"),
+        Options::core(),
+        native::catalog(DatabaseKind::Core),
+        Metadata::new([41; 16], 1),
+    )
+    .unwrap();
+    let directory = root.0.join("duckdb");
+    let engine = analytics::reports::start(store.client(), &directory).unwrap();
+    let window = provider_usage::Window {
+        group: None,
+        id: "five-hour".into(),
+        label: "Session".into(),
+        unit: "percent".into(),
+        used: Some(42.0),
+        limit: Some(100.0),
+        remaining: Some(58.0),
+        unlimited: None,
+        reset_at: Some(NonNegativeInt::new(1_800_018_000_000).unwrap()),
+        period_seconds: Some(NonNegativeInt::new(18_000).unwrap()),
+    };
+    let snapshot = ProviderQuotaSnapshot {
+        provider_id: provider::Id("anthropic".into()).0,
+        account_key: "acct-hash-1".into(),
+        source: "provider_internal_api".into(),
+        profile: Some("Work".into()),
+        label: "Claude Pro".into(),
+        status: "available".into(),
+        stability: "best_effort".into(),
+        updated_at: 1_800_000_000_000,
+        message: None,
+        windows: Document::new(vec![window.clone()].encode()).unwrap(),
+    };
+    let old_sample = ProviderQuotaSample {
+        account_key: "acct-hash-1".into(),
+        provider_id: "anthropic".into(),
+        window_id: "five-hour".into(),
+        source: "provider_internal_api".into(),
+        observed_at: 1_799_000_000_000,
+        stability: "best_effort".into(),
+        unit: "percent".into(),
+        used: Some(10.0),
+        limit: Some(100.0),
+        remaining: Some(90.0),
+        unlimited: None,
+        reset_at: Some(1_799_018_000_000),
+        period_seconds: Some(18_000),
+        group_name: None,
+        label: "Session".into(),
+    };
+    let fresh_sample = ProviderQuotaSample {
+        observed_at: 1_800_000_000_000,
+        used: Some(42.0),
+        remaining: Some(58.0),
+        reset_at: Some(1_800_018_000_000),
+        ..old_sample.clone()
+    };
+    store
+        .submit(move |tx| {
+            ProviderQuotaSnapshotTable::put(tx, &snapshot)?;
+            ProviderQuotaSampleTable::put(tx, &old_sample)?;
+            ProviderQuotaSampleTable::put(tx, &fresh_sample)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    while matches!(engine.maintain().unwrap(), analytics::Maintenance::Pending) {}
+
+    let rows = engine
+        .report(vec![
+            Query {
+                sql: "SELECT provider_id, account_key, label, status, updated_at, windows_json FROM provider_quota_snapshot",
+                parameters: Vec::new(),
+                max_rows: 10,
+            },
+            Query {
+                sql: "SELECT account_key, provider_id, window_id, observed_at, used FROM provider_quota_sample ORDER BY observed_at ASC",
+                parameters: Vec::new(),
+                max_rows: 10,
+            },
+        ])
+        .unwrap();
+    assert_eq!(rows[0].len(), 1);
+    assert_eq!(rows[0][0][0], Value::Text("anthropic".into()));
+    assert_eq!(rows[0][0][3], Value::Text("available".into()));
+    assert_eq!(rows[1].len(), 2);
+    assert_eq!(rows[1][0][4], Value::Double(10.0));
+    assert_eq!(rows[1][1][4], Value::Double(42.0));
+
+    assert!(has_expired_quota_samples(&store.snapshot().unwrap(), 1_799_500_000_000).unwrap());
+    let removed = store
+        .submit(|tx| delete_expired_quota_samples(tx, 1_799_500_000_000))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(removed, 1);
+    while matches!(engine.maintain().unwrap(), analytics::Maintenance::Pending) {}
+    let remaining = engine
+        .report(vec![Query {
+            sql: "SELECT observed_at, used FROM provider_quota_sample",
+            parameters: Vec::new(),
+            max_rows: 10,
+        }])
+        .unwrap();
+    assert_eq!(
+        remaining[0],
+        vec![vec![Value::BigInt(1_800_000_000_000), Value::Double(42.0)]]
+    );
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+}

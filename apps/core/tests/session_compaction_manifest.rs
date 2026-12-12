@@ -346,6 +346,36 @@ async fn a_helper_provider_failure_stops_later_batches_and_completes_from_the_lo
 }
 
 #[compio::test]
+async fn invalid_later_batch_keeps_accepted_memory_and_stops_provider_calls() {
+    let texts = long("invalid later batch", 10);
+    let (_store, service) = prepared(&texts);
+    let job = admit(
+        &service,
+        texts.len(),
+        session_compaction::Trigger::Mandatory,
+        4_096,
+    )
+    .await;
+    let recorder = recorder();
+    let respond = |call: usize, through: i64| {
+        Some(if call == 1 {
+            summary_toon::encode(&Memory {
+                requirements: vec!["Carry the accepted checkpoint forward".into()],
+                ..memory(through)
+            })
+        } else {
+            summary_toon::encode(&memory(through - 1))
+        })
+    };
+    let manifest = build(&service, &job, &policy(0, 8), &recorder, Some(&respond))
+        .await
+        .unwrap();
+    assert_eq!(recorder.calls.load(Ordering::SeqCst), 2);
+    assert_strict_summary(&manifest, texts.len() as i64);
+    assert!(summary_text(&manifest).contains("Carry the accepted checkpoint forward"));
+}
+
+#[compio::test]
 async fn without_a_helper_model_no_provider_request_is_made_and_the_checkpoint_still_reduces() {
     let texts = long("local checkpoint", 2);
     let (_store, service) = prepared(&texts);
@@ -623,7 +653,7 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
     let mut policy = policy(1, 8);
     policy.timeout_seconds = 1;
     let calls = AtomicUsize::new(0);
-    let generate = |_: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
+    let generate = |prompt: String| -> Pin<Box<dyn Future<Output = Option<String>> + Send>> {
         assert_eq!(
             service
                 .compaction_job(&id)
@@ -633,7 +663,15 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
                 .as_str(),
             Some("running")
         );
-        calls.fetch_add(1, Ordering::SeqCst);
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let through = through(&prompt);
+            return Box::pin(async move {
+                Some(summary_toon::encode(&Memory {
+                    requirements: vec!["Keep accepted evidence on timeout".into()],
+                    ..memory(through)
+                }))
+            });
+        }
         Box::pin(std::future::pending())
     };
     let builder = |job: Job| -> compaction_execution::ManifestFuture<'_> {
@@ -659,9 +697,24 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(ended.status.as_str(), Some("ended"));
     assert!(ended.manifest_digest.is_some());
+    let history = service
+        .model_history(&session::Id::new("ses_one").unwrap())
+        .unwrap();
+    let Some(session_message::Info::Synthetic(checkpoint)) =
+        history.first().map(|entry| &entry.message)
+    else {
+        panic!("expected the activated checkpoint");
+    };
+    assert!(
+        checkpoint
+            .text
+            .to_utf8()
+            .unwrap()
+            .contains("Keep accepted evidence on timeout")
+    );
     assert!(
         service
             .compaction_pending(&session::Id::new("ses_one").unwrap())

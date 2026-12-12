@@ -520,6 +520,7 @@ pub struct BackendSettings {
     pub keep_awake: Read<KeepAwake>,
     pub telemetry: Read<Option<bool>>,
     pub samples: Read<Vec<LatencySample>>,
+    pub monitoring: Read<Vec<String>>,
     pub saved_permissions: Read<Vec<SavedPermission>>,
 }
 

@@ -1711,7 +1711,7 @@ impl SessionIndex {
 
     fn attach_projection_observer(self: &Arc<Self>, client: &Client) {
         let weak = Arc::downgrade(self);
-        client.observe_projections(move |_changed, changed_keys, events| {
+        client.observe_projections(move |_changed, changed_keys, events, _position| {
             let Some(index) = weak.upgrade() else {
                 return false;
             };
@@ -1725,8 +1725,11 @@ impl SessionIndex {
                     return true;
                 }
             }
+            let has_indexed_key = changed_keys
+                .iter()
+                .any(|(table, _)| PROJECTED_TABLES.contains(table));
             let has_indexed_event = events.iter().any(is_indexed_event);
-            if changed_keys.is_empty() && !has_indexed_event {
+            if !has_indexed_key && !has_indexed_event {
                 return true;
             }
             let Some(client) = index.client.upgrade() else {
@@ -2113,7 +2116,12 @@ impl SessionIndex {
             }
         }
 
-        let db_snap = if !changed_keys.is_empty() {
+        let has_key_updates = !session_keys.is_empty()
+            || !task_keys.is_empty()
+            || !pending_keys.is_empty()
+            || !notification_keys.is_empty()
+            || !shell_keys.is_empty();
+        let db_snap = if has_key_updates {
             Some(client.snapshot()?)
         } else {
             None
@@ -3647,6 +3655,7 @@ mod tests {
                 .unwrap()
         };
 
+        service.pipeline.sync().await.unwrap();
         // Holding the only snapshot makes applying the next commit fail.
         let held = store.snapshot().unwrap();
         retitle("During", 200).await.unwrap();
@@ -3670,6 +3679,7 @@ mod tests {
 
         // Commits while degraded stay durable and survive recovery.
         retitle("Again", 300).await.unwrap();
+        service.pipeline.sync().await.unwrap();
         assert!(service.index_is_degraded());
         assert!(service.recover_index_if_needed().unwrap());
         assert!(!service.index_is_degraded());
@@ -3725,6 +3735,7 @@ mod tests {
                 .unwrap()
         };
 
+        service.pipeline.sync().await.unwrap();
         let held = store.snapshot().unwrap();
         retitle("During", 200).await.unwrap();
         assert_eq!(
@@ -3736,6 +3747,7 @@ mod tests {
         assert!(matches!(service.list(&Query::default()), Err(error) if is_recovering(&error)));
         drop(held);
         retitle("Degraded", 300).await.unwrap();
+        service.pipeline.sync().await.unwrap();
         assert_eq!(wakes.load(AtomicOrdering::Relaxed), 1);
 
         // Recovery rebuilds from a snapshot; a commit lands before it publishes.

@@ -8,7 +8,8 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use ycoding_core::exec::CorePool;
+use ycoding_core::exec::{self, CorePool, ReadPool};
+use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
 
 pub(crate) const STALL_BOUND: Duration = Duration::from_secs(15);
 pub(crate) const CRITICAL_STALL: Duration = Duration::from_secs(60);
@@ -162,7 +163,9 @@ impl Tripwire {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stall {
     Cores(Vec<usize>),
+    ReadCores(Vec<usize>),
     BlockingPool,
+    ReadBlockingPool,
     Probe {
         component: &'static str,
         reason: &'static str,
@@ -173,15 +176,17 @@ impl Stall {
     fn component(&self) -> &'static str {
         match self {
             Self::Cores(_) => "core_reactor",
+            Self::ReadCores(_) => "read_reactor",
             Self::BlockingPool => "blocking_pool",
+            Self::ReadBlockingPool => "read_blocking_pool",
             Self::Probe { component, .. } => component,
         }
     }
 
     fn reason(&self) -> &'static str {
         match self {
-            Self::Cores(_) => "heartbeat_stopped",
-            Self::BlockingPool => "queued_job_waiting",
+            Self::Cores(_) | Self::ReadCores(_) => "heartbeat_stopped",
+            Self::BlockingPool | Self::ReadBlockingPool => "queued_job_waiting",
             Self::Probe { reason, .. } => reason,
         }
     }
@@ -197,10 +202,15 @@ fn stalls(pool: Option<&CorePool>, bound: Duration) -> Vec<Stall> {
     let cores = pool
         .map(|pool| pool.stalled_cores(bound))
         .unwrap_or_default();
+    let read_cores = ReadPool::global()
+        .map(|pool| pool.stalled_cores(bound))
+        .unwrap_or_default();
     (!cores.is_empty())
         .then_some(Stall::Cores(cores))
         .into_iter()
-        .chain(ycoding_core::exec::blocking_pool_stalled(bound).then_some(Stall::BlockingPool))
+        .chain((!read_cores.is_empty()).then_some(Stall::ReadCores(read_cores)))
+        .chain(exec::blocking_pool_stalled(bound).then_some(Stall::BlockingPool))
+        .chain(exec::read_blocking_pool_stalled(bound).then_some(Stall::ReadBlockingPool))
         .chain(probes.into_iter().filter_map(|(component, check)| {
             check(bound).map(|reason| Stall::Probe { component, reason })
         }))
@@ -287,7 +297,7 @@ impl Deadline {
     }
 }
 
-/// Watches core reactor heartbeats, the blocking pool and every registered probe from a plain
+/// Watches core reactor heartbeats, blocking pools and every registered probe from a plain
 /// thread, so it keeps running when every reactor is wedged. A stall past `critical`, seen on two
 /// consecutive on-schedule samples, requests the managed stop once and arms the shutdown
 /// deadline; recovery never depends on memory size.
@@ -359,9 +369,11 @@ impl Supervisor {
                     let confirmed = std::mem::replace(&mut suspected, !wedged.is_empty());
                     if stalled != reported {
                         if stalled.is_empty() {
+                            operations::record(Metric::RuntimeStall, 1, Outcome::Ok);
                             tracing::info!("runtime components recovered");
                         }
                         for stall in stalled.iter().filter(|stall| !reported.contains(stall)) {
+                            operations::record(Metric::RuntimeStall, 1, Outcome::Timeout);
                             tracing::warn!(
                                 component = stall.component(),
                                 reason = stall.reason(),

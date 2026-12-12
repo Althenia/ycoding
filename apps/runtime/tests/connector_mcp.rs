@@ -216,6 +216,7 @@ const EXCLUDED: &[&str] = &[
     "usage.dashboard",
     "autonomyDefaults.get",
     "autonomyDefaults.set",
+    "monitoring.get",
     // Incoming Relay MCP has no active ingress, so these later browser relay
     // operations receive no tool binding.
     "coordination.attach",
@@ -391,6 +392,115 @@ async fn direct_tools_use_modern_stateless_wire_and_wire_id_cancellation() {
 }
 
 #[compio::test]
+async fn direct_tools_support_streamable_http_handshake_and_plain_server_discover() {
+    let direct = DirectFixture {
+        calls: AtomicUsize::new(0),
+        cancellations: AtomicUsize::new(0),
+    };
+    let plain_headers = || vec![("content-type".into(), "application/json".into())];
+    let discover = mcp::handle_direct(
+        &direct,
+        Request {
+            body: r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#.into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("mcp-protocol-version".into(), VERSION.into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(discover.status, 200, "{}", discover.body);
+    let discover = parse_json(&discover.body).unwrap();
+    assert_eq!(
+        at(&discover, &["result", "supportedVersions"]),
+        Some(&JsonValue::Array(vec![JsonValue::String(VERSION.into())]))
+    );
+
+    let init = mcp::handle_direct(
+        &direct,
+        Request {
+            body: r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"codex","version":"1.0"}}}"#.into(),
+            headers: plain_headers(),
+        },
+    )
+    .await;
+    assert_eq!(init.status, 200, "{}", init.body);
+    let init = parse_json(&init.body).unwrap();
+    assert_eq!(
+        string(&init, &["result", "protocolVersion"]).as_deref(),
+        Some("2025-11-25")
+    );
+    assert_eq!(
+        string(&init, &["result", "serverInfo", "name"]).as_deref(),
+        Some("ycoding_app")
+    );
+
+    let initialized = mcp::handle_direct(
+        &direct,
+        Request {
+            body: r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("mcp-protocol-version".into(), "2025-11-25".into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(initialized.status, 202, "{}", initialized.body);
+
+    let listed = mcp::handle_direct(
+        &direct,
+        Request {
+            body: r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#.into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("mcp-protocol-version".into(), "2025-11-25".into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed = parse_json(&listed.body).unwrap();
+    let Some(JsonValue::Array(tools)) = at(&listed, &["result", "tools"]) else {
+        panic!("missing tools list")
+    };
+    assert_eq!(
+        string(&tools[0], &["name"]).as_deref(),
+        Some("session_list")
+    );
+
+    let called = mcp::handle_direct(
+        &direct,
+        Request {
+            body: r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_list","arguments":{}}}"#.into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("mcp-protocol-version".into(), "2025-11-25".into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(called.status, 200, "{}", called.body);
+    assert_eq!(direct.calls.load(Ordering::Relaxed), 1);
+
+    let cancelled = mcp::handle_direct(
+        &direct,
+        Request {
+            body:
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}"#
+                    .into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("mcp-protocol-version".into(), "2025-11-25".into()),
+            ],
+        },
+    )
+    .await;
+    assert_eq!(cancelled.status, 202, "{}", cancelled.body);
+    assert_eq!(direct.cancellations.load(Ordering::Relaxed), 1);
+}
+
+#[compio::test]
 async fn direct_tools_recheck_authority_after_discovery_and_cancellation() {
     let discovery = FenceFixture {
         authorizations: AtomicUsize::new(0),
@@ -512,14 +622,14 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     assert!(bound.is_disjoint(&excluded));
     assert_eq!(bound.len(), 68);
     let partition = bound.union(&excluded).copied().collect::<BTreeSet<_>>();
-    assert_eq!(relay.len(), 110);
+    assert_eq!(relay.len(), 111);
     assert_eq!(partition, relay);
     let remote = OPERATION_IDS_BY_ROLE
         .iter()
         .find(|(role, _)| *role == v5::PeerRole::RemoteClient as i32)
         .unwrap()
         .1;
-    assert_eq!(remote.len(), 114);
+    assert_eq!(remote.len(), 115);
     for (name, id) in [
         ("remote.mcp.get", 3054),
         ("remote.mcp.set", 3055),

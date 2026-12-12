@@ -25,9 +25,11 @@ sources:
   resource: repo:///docs/harness.md
 - id: runtime-remote
   resource: repo:///docs/runtime.md#remote-relay-agent
+- id: runtime-forms
+  resource: repo:///docs/runtime.md#question-and-form-lifetime
 generated:
   by: agent:ycoding
-  at: '2026-12-11T02:52:36Z'
+  at: '2026-12-11T12:46:01Z'
 verified: []
 ---
 
@@ -57,14 +59,18 @@ A YCoding `session.snapshot` defaults to up to 100 projected messages and caps a
 
 ## Gaps and Reconnect
 
-A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, a lost connection, or, in the Web client, a durable sequence above the watermark plus one, and after a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items.[^arch-doc]
+A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, or a lost connection. After a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items; a sequence skip alone does not prove loss.[^arch-doc]
 A YCoding client applies a snapshot and then only the durable events whose sequence is above its watermark, and sequence numbers can skip legitimately after a fork or retention pruning.[^arch-doc]
+
+A refreshed head retains paged history only on the same Session and source epoch with an overlapping message and no invalidating compaction checkpoint; otherwise clients use the fresh head and cursor. A newest-head request of at most 100 rows can opt in with `knownHead`: empty or mismatched input receives the requested head and only a complete resident head receives `headToken`. Nonresident, wire-shortened and omission-preview replies have no token; a match receives `headUnchanged` without messages or `before` and retains the client’s canonical rows and cursor. Ordinary, older and larger requests use full snapshots.[^spec-session][^arch-doc]
 
 The TUI and Desktop wait for selected-Session coverage before recovery reads. Web recovery accepts only a head snapshot fenced to the current connection, selection, and live subscription; inventory signals trigger coalesced watermark probes, not automatic head reloads.[^arch-doc]
 
 The terminal Session picker coalesces pending ancestor reads in one refresh and retains the last confirmed rows for any activity group that cannot be confirmed.[^runtime-picker]
 
 The Web client keeps confirmed workspace and Session rows when an inventory read fails; an inventory service failure does not mark the connected machine offline.[^runtime-remote]
+
+The TUI reads Location Forms by directory and workspace independently of Session decisions. A failed read preserves the last confirmed list read-only, and a successful refresh clears the Forms error without changing Session status.[^runtime-forms]
 
 ## Review Box
 
@@ -91,5 +97,6 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 [^harness-doc]: repo:///docs/harness.md
 [^runtime-picker]: repo:///docs/runtime.md#pin-and-unpin
 [^runtime-remote]: repo:///docs/runtime.md#remote-relay-agent
+[^runtime-forms]: repo:///docs/runtime.md#question-and-form-lifetime
 [^spec-restart]: repo:///specs/session-restart-continuation.md
 [^spec-instructions]: repo:///specs/instruction-sync-proposal.md

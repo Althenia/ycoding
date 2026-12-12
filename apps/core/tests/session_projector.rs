@@ -564,16 +564,16 @@ async fn a_rerouted_step_records_each_abandoned_model_and_restarts_the_assistant
         .publish(start("evt_start", 10, "msg_reroute"))
         .await
         .unwrap();
+    service.publish(event("session.retry.scheduled", "evt_retry", 11, r#", "assistantMessageID":"msg_reroute","attempt":2,"at":2000,"error":{"type":"provider.transport","message":"Disconnected"}"#)).await.unwrap();
     service
         .publish(event(
             "session.text.started",
             "evt_text",
-            11,
+            12,
             r#", "assistantMessageID":"msg_reroute","ordinal":0"#,
         ))
         .await
         .unwrap();
-    service.publish(event("session.retry.scheduled", "evt_retry", 12, r#", "assistantMessageID":"msg_reroute","attempt":2,"at":2000,"error":{"type":"provider.transport","message":"Disconnected"}"#)).await.unwrap();
     let before = assistant(&service, "msg_reroute");
     assert_eq!(before.content.len(), 1);
     assert!(before.retry.is_some());

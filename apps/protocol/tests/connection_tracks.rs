@@ -1238,3 +1238,294 @@ fn legacy_tracks_false_preserves_shared_ledger_and_stall_close() {
         )
     );
 }
+
+#[test]
+fn max_bulk_transfer_coalesces_credits_without_rate_stall() {
+    let fs_read = OPERATIONS
+        .iter()
+        .find(|op| op.diagnostic_name == "fs.read")
+        .expect("fs.read descriptor");
+    let piece_bytes = ycoding_protocol::limits::BULK_PIECE_BYTES as usize;
+    let total_pieces = ycoding_protocol::limits::BULK_PIECES as usize;
+    let total_bytes = (total_pieces * piece_bytes) as u64;
+    let payload_chunk = vec![b'x'; piece_bytes];
+
+    for tracks in [true, false] {
+        let (mut client, mut server) = establish_pair(Budgets::default(), tracks);
+        drain_controls(&mut client, &mut server, 45);
+
+        let now = 50;
+        let req_id = client
+            .request(
+                fs_read.operation_id,
+                v5::Scope {
+                    target: Some(v5::scope::Target::Location(text("/project"))),
+                },
+                v5::FsReadRequest {
+                    params: v5::PlatformAssetPath {
+                        path: text("large.bin"),
+                    },
+                    query: Default::default(),
+                }
+                .encode_to_vec(),
+                1024,
+                now,
+            )
+            .unwrap();
+        let (req_frame, _, _) = handoff_one(&mut client, now).unwrap();
+        let req_ord = req_frame.delivery_ordinal.unwrap();
+        deliver(&mut server, req_frame, now);
+        server
+            .consume(v5::LedgerClass::Normal, req_ord, now)
+            .unwrap();
+
+        let metadata = v5::Result {
+            request_id: req_id.clone(),
+            operation_id: fs_read.operation_id,
+            settlement: fs_read.settlement,
+            outcome: Some(v5::result::Outcome::AssetMetadata(
+                v5::AssetMetadataResult {
+                    mime: text("application/octet-stream"),
+                    byte_count: total_bytes,
+                    metadata: v5::TypedPayload {
+                        type_name: fs_read.result_type.clone(),
+                        payload: v5::FsReadResult {
+                            data: v5::PlatformAssetMetadata {
+                                mime: text("application/octet-stream"),
+                                byte_count: total_bytes,
+                            },
+                        }
+                        .encode_to_vec(),
+                    },
+                },
+            )),
+        };
+        let meta_bytes = metadata.encoded_len() as u64 + 64;
+        server.respond(metadata, meta_bytes, now).unwrap();
+        let (meta_frame, _, _) = handoff_one(&mut server, now).unwrap();
+        deliver(&mut client, meta_frame, now);
+
+        let start = v5::frame::Body::BulkStart(v5::BulkStart {
+            request_id: req_id.clone(),
+            transfer_id: "t1".into(),
+            operation_id: fs_read.operation_id,
+            type_name: fs_read.result_type.clone(),
+            content_kind: v5::ContentKind::Asset as i32,
+            byte_count: total_bytes,
+            chunk_count: total_pieces as u32,
+        });
+        server.enqueue(start, 256, now).unwrap();
+
+        let mut next_piece = 0usize;
+        let mut end_enqueued = false;
+        let mut settled = false;
+        let mut bulk_credits = 0usize;
+
+        while !settled {
+            while next_piece < total_pieces {
+                let body = v5::frame::Body::BulkPiece(v5::BulkPiece {
+                    transfer_id: "t1".into(),
+                    index: next_piece as u32,
+                    offset: (next_piece * piece_bytes) as u64,
+                    data: payload_chunk.clone(),
+                });
+                let reserved = v5::Frame {
+                    revision: 5,
+                    connection_epoch: Some("epoch".into()),
+                    ledger: Some(v5::LedgerClass::Bulk as i32),
+                    delivery_ordinal: Some(u64::MAX),
+                    tiny_consumed_through: Some(u64::MAX),
+                    body: Some(body.clone()),
+                }
+                .encoded_len() as u64;
+                match server.enqueue(body, reserved, now) {
+                    Ok(()) => next_piece += 1,
+                    Err(ProtocolError::Limit) => break,
+                    Err(other) => panic!("tracks={tracks} enqueue piece {next_piece}: {other:?}"),
+                }
+            }
+            if next_piece == total_pieces && !end_enqueued {
+                let end = v5::frame::Body::BulkEnd(v5::BulkEnd {
+                    transfer_id: "t1".into(),
+                    byte_count: total_bytes,
+                    outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+                });
+                if server.enqueue(end, 256, now).is_ok() {
+                    end_enqueued = true;
+                }
+            }
+
+            let mut progressed = false;
+            if let Some((frame, _, _)) = handoff_one(&mut server, now) {
+                progressed = true;
+                for decision in deliver(&mut client, frame, now) {
+                    if matches!(
+                        decision,
+                        Decision::Settled {
+                            outcome: Outcome::AssetSuccess { .. },
+                            ..
+                        }
+                    ) {
+                        settled = true;
+                    }
+                }
+            }
+            while let Some((frame, _, _)) = handoff_one(&mut client, now) {
+                progressed = true;
+                if matches!(
+                    frame.body,
+                    Some(v5::frame::Body::Control(v5::Control {
+                        kind: Some(v5::control::Kind::Credit(v5::Credit { ledger, .. })),
+                    })) if ledger == v5::LedgerClass::Bulk as i32
+                ) {
+                    bulk_credits += 1;
+                }
+                deliver(&mut server, frame, now);
+            }
+            assert!(
+                progressed,
+                "tracks={tracks} bulk transfer stalled at piece {next_piece}/{total_pieces} after {bulk_credits} bulk credits (next_deadline={:?})",
+                client.next_deadline()
+            );
+        }
+
+        assert!(
+            bulk_credits < Budgets::default().tiny_rate * 3 / 4,
+            "tracks={tracks} emitted {bulk_credits} bulk credits for 64 MiB"
+        );
+    }
+
+    for tracks in [true, false] {
+        let small = Budgets {
+            bulk_window_bytes: 128 * 1024,
+            track_bulk_window_bytes: 128 * 1024,
+            ..Budgets::default()
+        };
+        let (mut client, mut server) = establish_pair(small, tracks);
+        drain_controls(&mut client, &mut server, 45);
+        let now = 50;
+        let small_pieces = 8usize;
+        let small_bytes = (small_pieces * piece_bytes) as u64;
+        let req_id = client
+            .request(
+                fs_read.operation_id,
+                v5::Scope {
+                    target: Some(v5::scope::Target::Location(text("/project"))),
+                },
+                v5::FsReadRequest {
+                    params: v5::PlatformAssetPath {
+                        path: text("small-window.bin"),
+                    },
+                    query: Default::default(),
+                }
+                .encode_to_vec(),
+                1024,
+                now,
+            )
+            .unwrap();
+        let (req_frame, _, _) = handoff_one(&mut client, now).unwrap();
+        let req_ord = req_frame.delivery_ordinal.unwrap();
+        deliver(&mut server, req_frame, now);
+        server
+            .consume(v5::LedgerClass::Normal, req_ord, now)
+            .unwrap();
+
+        let metadata = v5::Result {
+            request_id: req_id.clone(),
+            operation_id: fs_read.operation_id,
+            settlement: fs_read.settlement,
+            outcome: Some(v5::result::Outcome::AssetMetadata(
+                v5::AssetMetadataResult {
+                    mime: text("application/octet-stream"),
+                    byte_count: small_bytes,
+                    metadata: v5::TypedPayload {
+                        type_name: fs_read.result_type.clone(),
+                        payload: v5::FsReadResult {
+                            data: v5::PlatformAssetMetadata {
+                                mime: text("application/octet-stream"),
+                                byte_count: small_bytes,
+                            },
+                        }
+                        .encode_to_vec(),
+                    },
+                },
+            )),
+        };
+        let meta_bytes = metadata.encoded_len() as u64 + 64;
+        server.respond(metadata, meta_bytes, now).unwrap();
+        let (meta_frame, _, _) = handoff_one(&mut server, now).unwrap();
+        deliver(&mut client, meta_frame, now);
+
+        let start = v5::frame::Body::BulkStart(v5::BulkStart {
+            request_id: req_id.clone(),
+            transfer_id: "t-small".into(),
+            operation_id: fs_read.operation_id,
+            type_name: fs_read.result_type.clone(),
+            content_kind: v5::ContentKind::Asset as i32,
+            byte_count: small_bytes,
+            chunk_count: small_pieces as u32,
+        });
+        server.enqueue(start, 256, now).unwrap();
+
+        let mut next_piece = 0usize;
+        let mut end_enqueued = false;
+        let mut settled = false;
+        while !settled {
+            while next_piece < small_pieces {
+                let body = v5::frame::Body::BulkPiece(v5::BulkPiece {
+                    transfer_id: "t-small".into(),
+                    index: next_piece as u32,
+                    offset: (next_piece * piece_bytes) as u64,
+                    data: payload_chunk.clone(),
+                });
+                let reserved = v5::Frame {
+                    revision: 5,
+                    connection_epoch: Some("epoch".into()),
+                    ledger: Some(v5::LedgerClass::Bulk as i32),
+                    delivery_ordinal: Some(u64::MAX),
+                    tiny_consumed_through: Some(u64::MAX),
+                    body: Some(body.clone()),
+                }
+                .encoded_len() as u64;
+                match server.enqueue(body, reserved, now) {
+                    Ok(()) => next_piece += 1,
+                    Err(ProtocolError::Limit) => break,
+                    Err(other) => panic!("tracks={tracks} small window enqueue: {other:?}"),
+                }
+            }
+            if next_piece == small_pieces && !end_enqueued {
+                let end = v5::frame::Body::BulkEnd(v5::BulkEnd {
+                    transfer_id: "t-small".into(),
+                    byte_count: small_bytes,
+                    outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+                });
+                if server.enqueue(end, 256, now).is_ok() {
+                    end_enqueued = true;
+                }
+            }
+            let mut progressed = false;
+            if let Some((frame, _, _)) = handoff_one(&mut server, now) {
+                progressed = true;
+                for decision in deliver(&mut client, frame, now) {
+                    if matches!(
+                        decision,
+                        Decision::Settled {
+                            outcome: Outcome::AssetSuccess { .. },
+                            ..
+                        }
+                    ) {
+                        settled = true;
+                    }
+                }
+            }
+            while let Some((frame, _, _)) = handoff_one(&mut client, now) {
+                progressed = true;
+                deliver(&mut server, frame, now);
+            }
+            assert!(
+                progressed,
+                "tracks={tracks} small 128 KiB window stalled at piece {next_piece}/{small_pieces}"
+            );
+        }
+    }
+}

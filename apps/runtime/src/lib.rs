@@ -42,6 +42,8 @@ mod log;
 mod mcp;
 mod mcp_convert;
 mod message;
+mod monitoring;
+mod monitoring_provider;
 mod permission;
 mod platform_services;
 mod production;

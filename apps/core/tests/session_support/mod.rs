@@ -47,6 +47,8 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<ycoding_store::resources::SequenceTable>(),
         TableDeclaration::of::<session::FileChangeTable>(),
         TableDeclaration::of::<ycoding_store::resources::UsageTable>(),
+        TableDeclaration::of::<ycoding_store::resources::ProviderQuotaSnapshotTable>(),
+        TableDeclaration::of::<ycoding_store::resources::ProviderQuotaSampleTable>(),
         TableDeclaration::of::<ycoding_store::resources::ContinuationGenerationTable>(),
         TableDeclaration::of::<ycoding_store::resources::ContinuationTable>(),
         TableDeclaration::of::<ycoding_store::resources::StateBlobTable>(),

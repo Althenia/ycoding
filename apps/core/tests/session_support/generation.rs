@@ -80,6 +80,7 @@ pub struct Options {
 pub enum Reply {
     Text(String),
     Finish(String, &'static str),
+    Usage(String, Option<(u64, u64)>),
     Rejected,
     Unsettled(String),
     Missing,
@@ -197,8 +198,9 @@ async fn serve(mut stream: TcpStream, state: Arc<State>) {
         }
     }
     let (status, kind, body) = match &*state.reply.lock().unwrap() {
-        Reply::Text(text) => (200, "text/event-stream", sse(text, "stop")),
-        Reply::Finish(text, reason) => (200, "text/event-stream", sse(text, reason)),
+        Reply::Text(text) => (200, "text/event-stream", sse(text, "stop", Some((10, 5)))),
+        Reply::Finish(text, reason) => (200, "text/event-stream", sse(text, reason, Some((10, 5)))),
+        Reply::Usage(text, usage) => (200, "text/event-stream", sse(text, "stop", *usage)),
         Reply::Rejected => (
             400,
             "application/json",
@@ -221,9 +223,14 @@ async fn serve(mut stream: TcpStream, state: Arc<State>) {
     let _ = stream.write_all(response.into_bytes()).await;
 }
 
-fn sse(text: &str, reason: &str) -> String {
+fn sse(text: &str, reason: &str, usage: Option<(u64, u64)>) -> String {
+    let usage = usage
+        .map(|(input, output)| {
+            format!(r#","usage":{{"prompt_tokens":{input},"completion_tokens":{output}}}"#)
+        })
+        .unwrap_or_default();
     format!(
-        "data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n",
+        "data: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"reply\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]{usage}}}\n\ndata: [DONE]\n\n",
         ycoding_schema::stringify_json(&JsonValue::String(text.into()))
     )
 }

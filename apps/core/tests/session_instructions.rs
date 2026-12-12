@@ -324,36 +324,28 @@ async fn backward_windows_keep_notices_with_their_projected_message_span() {
             .await
             .unwrap();
     }
-    let newest = service
-        .snapshot(
-            &id(),
-            1,
-            None,
-            &ycoding_core::generation_activity::Service::new(0, 0),
-        )
-        .unwrap();
-    assert_eq!(newest.messages.len(), 2);
-    let middle = service
-        .snapshot(
-            &id(),
-            1,
-            newest.before.as_deref(),
-            &ycoding_core::generation_activity::Service::new(0, 0),
-        )
-        .unwrap();
-    assert_eq!(middle.messages.len(), 2);
-    let oldest = service
-        .snapshot(
-            &id(),
-            1,
-            middle.before.as_deref(),
-            &ycoding_core::generation_activity::Service::new(0, 0),
-        )
-        .unwrap();
-    assert_eq!(oldest.messages.len(), 2);
-    assert!(oldest.before.is_none());
-    assert_ne!(newest.messages, middle.messages);
-    assert_ne!(middle.messages, oldest.messages);
+    let expected = service.transcript(&id()).unwrap();
+    assert_eq!(expected.len(), 6);
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let mut before = None;
+    let mut pages = Vec::new();
+    loop {
+        let page = service
+            .snapshot(&id(), 1, before.as_deref(), &activity)
+            .unwrap();
+        assert_eq!(page.messages.len(), 1);
+        pages.push(page.messages.into_iter().next().unwrap());
+        match page.before {
+            Some(cursor) => {
+                assert_ne!(before.as_deref(), Some(cursor.as_str()));
+                before = Some(cursor);
+                assert!(pages.len() < 7);
+            }
+            None => break,
+        }
+    }
+    pages.reverse();
+    assert_eq!(pages, expected);
 }
 
 #[compio::test]
@@ -445,13 +437,9 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
         .unwrap();
     assert_eq!(
         newest.messages.iter().map(label).collect::<Vec<_>>(),
-        [
-            "msg_assistant",
-            "msg_later",
-            "Instructions updated: core/instructions"
-        ]
+        ["msg_later", "Instructions updated: core/instructions"]
     );
-    let older = service
+    let middle = service
         .snapshot(
             &id(),
             2,
@@ -460,10 +448,30 @@ async fn notices_sit_at_their_update_position_in_the_transcript_and_in_backward_
         )
         .unwrap();
     assert_eq!(
-        older.messages.iter().map(label).collect::<Vec<_>>(),
-        ["msg_prompt", "Instructions updated: core/date"]
+        middle.messages.iter().map(label).collect::<Vec<_>>(),
+        ["Instructions updated: core/date", "msg_assistant"]
     );
-    assert!(older.before.is_none());
+    let oldest = service
+        .snapshot(
+            &id(),
+            2,
+            middle.before.as_deref(),
+            &ycoding_core::generation_activity::Service::new(0, 0),
+        )
+        .unwrap();
+    assert_eq!(
+        oldest.messages.iter().map(label).collect::<Vec<_>>(),
+        ["msg_prompt"]
+    );
+    assert!(oldest.before.is_none());
+    let paged = oldest
+        .messages
+        .iter()
+        .chain(&middle.messages)
+        .chain(&newest.messages)
+        .map(label)
+        .collect::<Vec<_>>();
+    assert_eq!(paged, full);
 }
 
 #[compio::test]
@@ -473,16 +481,16 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
         instructions,
         session::{
             compaction_job::{AdmitInput, EndInput, Lease, Target},
+            context_manifest::parse_manifest,
             history_pruning,
-            prompt_cache::sha256,
         },
     };
     use ycoding_schema::{
         DomainDecode, ObjectEncoder, schema::NonNegativeInt, session_compaction, session_message,
     };
     use ycoding_store::session::{
-        ContextState, ContextStateTable, Document, Manifest, ManifestTable, MessageTable, Revision,
-        RevisionTable, SessionTable, reserve_sequence,
+        ContextState, ContextStateTable, MessageTable, Revision, RevisionTable, SessionTable,
+        reserve_sequence,
     };
 
     let store = support::store();
@@ -644,23 +652,8 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
                 .finish(),
         )
         .finish();
-    let digest = sha256("ses_one:compaction_10");
-    let stored_digest = digest.clone();
     store
-        .submit(move |tx| {
-            ManifestTable::insert(
-                tx,
-                &Manifest {
-                    digest: stored_digest.as_str().into(),
-                    schema_version: 1,
-                    content: Document::new(manifest)?,
-                    input_tokens: 1_000,
-                    retained_tokens: 100,
-                    time_created: 18,
-                },
-            )?;
-            reserve_sequence(tx, &"ses_one".into(), 19)
-        })
+        .submit(move |tx| reserve_sequence(tx, &"ses_one".into(), 19))
         .unwrap()
         .await
         .unwrap();
@@ -669,7 +662,7 @@ async fn forked_session_does_not_leak_pre_compaction_parent_instruction_updates_
         .compaction_end(EndInput {
             id: job_id,
             owner: "owner".into(),
-            manifest_digest: digest,
+            manifest: parse_manifest(&manifest).unwrap(),
             revision: 1,
             boundary: session_compaction::Boundary {
                 message_id: covered_id,

@@ -231,7 +231,7 @@ impl LegacyCell {
                 self.counts
                     .iter()
                     .copied()
-                    .chain([i64::from(qualifies)])
+                    .chain([i64::from(qualifies), 0])
                     .collect()
             },
             amounts: if empty {
@@ -288,7 +288,7 @@ fn prior_cell(mut cell: Cell, empty: bool) -> Result<Cell, Error> {
     if cell.counts.len() != 16 || cell.amounts.len() != 10 {
         return Err(unproven());
     }
-    cell.counts.push(0);
+    cell.counts.extend([0, 0]);
     cell.amounts.push(Decimal::default());
     CellTable::encode(&cell)?;
     if empty {
@@ -528,7 +528,7 @@ fn prior_decimal_shape(read: &ReadTransaction) -> Result<bool, Error> {
                     prior_cell(cell, false)?;
                     prior = true;
                 }
-                (cells::CODEC_V2 | cells::CODEC_V3, 17, 11) if !prior => {
+                (cells::CODEC_V2 | cells::CODEC_V3, 18, 11) if !prior => {
                     validate_current_decimal(read)?;
                     return Ok(false);
                 }
@@ -1990,6 +1990,7 @@ mod tests {
             continuation: "initial".into(),
             invalidation: "none".into(),
             prompt_cache_key: "cache_v2".into(),
+            usage_reported: None,
             cache_read_reported: Some(1),
             tokens: Document::new(
                 parse_json(
@@ -2034,22 +2035,26 @@ mod tests {
                     let mut v2_bytes = vec![cells::CODEC_V2];
                     let v2_key = match name {
                         CellTable::NAME => {
-                            let row = CellTable::decode(&value).unwrap();
+                            let mut row = CellTable::decode(&value).unwrap();
+                            row.counts.truncate(cells::USAGE_REPORTED);
                             row.encode(&mut v2_bytes).unwrap();
                             row.legacy_v2_key()
                         }
                         LeafTable::NAME => {
-                            let row = LeafTable::decode(&value).unwrap();
+                            let mut row = LeafTable::decode(&value).unwrap();
+                            row.contribution.counts.truncate(cells::USAGE_REPORTED);
                             row.encode(&mut v2_bytes).unwrap();
                             cells::legacy_v2_leaf_key(&row.family, &row.source_id, row.span)
                         }
                         SampleTable::NAME => {
-                            let row = SampleTable::decode(&value).unwrap();
+                            let mut row = SampleTable::decode(&value).unwrap();
+                            row.cell.counts.truncate(cells::USAGE_REPORTED);
                             row.encode(&mut v2_bytes).unwrap();
                             row.legacy_v2_key_for_cell(&row.cell.legacy_v2_key())
                         }
                         UnpricedTable::NAME => {
-                            let row = UnpricedTable::decode(&value).unwrap();
+                            let mut row = UnpricedTable::decode(&value).unwrap();
+                            row.cell.counts.truncate(cells::USAGE_REPORTED);
                             row.encode(&mut v2_bytes).unwrap();
                             row.legacy_v2_key()
                         }
@@ -2109,6 +2114,7 @@ mod tests {
         assert!(v3_cell_key_len < 200);
         assert!(v3_cell_key_len * 3 < v2_cell_key_len);
         assert_eq!(cells_after[0].counts[0], 1);
+        assert_eq!(cells_after[0].counts[cells::USAGE_REPORTED], 0);
         assert_eq!(cells_after[0].amounts[0], Decimal::from_f64(0.125).unwrap());
         drop(snapshot);
         store.shutdown().unwrap();

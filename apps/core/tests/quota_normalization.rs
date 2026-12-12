@@ -370,3 +370,46 @@ fn antigravity_cli_groups_preserve_reported_quota_and_resets() {
         );
     }
 }
+
+#[test]
+fn claude_promotional_and_currency_plus_codex_reset_after_seconds_normalize() {
+    let claude = normalize_claude(
+        provider::Id("anthropic".into()),
+        "Claude",
+        10_000,
+        &parse_json(
+            r#"{"omelette_promotional":{"utilization":35,"resets_at":1767225600},"extra_usage":{"is_enabled":true,"used_credits":250,"monthly_limit":1000,"currency":"EUR"}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claude.windows.len(), 2);
+    let promo = claude
+        .windows
+        .iter()
+        .find(|w| w.id == "omelette-promotional".into())
+        .unwrap();
+    assert_eq!(promo.label, "Promotional".into());
+    assert_eq!(promo.used, Some(35.0));
+    assert_eq!(promo.period_seconds, None);
+    let extra = claude
+        .windows
+        .iter()
+        .find(|w| w.id == "extra-usage".into())
+        .unwrap();
+    assert_eq!(extra.unit, "eur".into());
+
+    let codex = normalize_codex(
+        provider::Id("openai".into()),
+        "Codex",
+        10_000,
+        &parse_json(
+            r#"{"rate_limits":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_after_seconds":120}}}"#,
+        )
+        .unwrap(),
+        "provider_internal_api",
+        "best_effort",
+    )
+    .unwrap();
+    assert_eq!(codex.windows[0].reset_at.unwrap().get(), 130_000);
+}

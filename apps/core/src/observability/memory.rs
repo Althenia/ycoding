@@ -3,7 +3,7 @@ use std::{
     io,
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const INTERVAL: Duration = Duration::from_secs(30);
@@ -57,6 +57,8 @@ impl Scalar {
 pub struct Telemetry {
     high_water_rss: Option<u64>,
     last_info_rss: Option<u64>,
+    last_transition_rss: Option<u64>,
+    last_cpu: Option<(Instant, u64)>,
     sampled: bool,
 }
 
@@ -84,6 +86,31 @@ impl Telemetry {
         let (bound_locations, standalone_locations, full_locations) = locations;
         let footprint = phys_footprint();
         let memory = Scalar::from_readings(sample.rss, sample.resources.peak_rss, footprint);
+        use ycoding_store::analytics::operations::{Metric, Outcome, record, record_workload};
+        let workload = memory_workload(full_locations, active_generations);
+        if let Some(rss) = memory.rss_bytes {
+            record_workload(Metric::RuntimeRssBytes, rss, Outcome::Ok, workload, 0);
+            match self.last_transition_rss {
+                None => self.last_transition_rss = Some(rss),
+                Some(last) if rss.abs_diff(last) >= 64 * 1024 * 1024 => {
+                    record(Metric::MemoryTransition, 1, Outcome::Ok);
+                    self.last_transition_rss = Some(rss);
+                }
+                _ => {}
+            }
+        }
+        let now = Instant::now();
+        if let Reading::Available(cpu) = sample.resources.cpu_micros {
+            if let Some((previous_time, previous_cpu)) = self.last_cpu
+                && let Some(rate) =
+                    cpu_micros_per_minute(previous_cpu, cpu, now.duration_since(previous_time))
+            {
+                record_workload(Metric::RuntimeCpuMicros, rate, Outcome::Ok, workload, 0);
+            }
+            self.last_cpu = Some((now, cpu));
+        } else {
+            self.last_cpu = None;
+        }
         let timestamp_ms = sample.timestamp_ms;
         let mut runtime_memory = sample.value();
         if let Some(metric) = footprint_metric(footprint) {
@@ -125,6 +152,19 @@ impl Telemetry {
                 loaded_locations = bound_locations + standalone_locations, "runtime memory telemetry");
         }
     }
+}
+
+fn memory_workload(full_locations: usize, active_generations: usize) -> u16 {
+    1 + full_locations.min(6) as u16 + 7 * active_generations.min(3) as u16
+}
+
+fn cpu_micros_per_minute(previous: u64, current: u64, elapsed: Duration) -> Option<u64> {
+    if !(Duration::from_secs(45)..=Duration::from_secs(90)).contains(&elapsed) {
+        return None;
+    }
+    let delta = current.checked_sub(previous)?;
+    let normalized = u128::from(delta).checked_mul(60_000_000)? / elapsed.as_micros();
+    u64::try_from(normalized).ok()
 }
 
 pub struct Sampler {
@@ -250,6 +290,7 @@ struct ResourceSummary {
     peak_rss: Reading,
     minor_faults: Reading,
     major_faults: Reading,
+    cpu_micros: Reading,
 }
 
 impl ResourceSummary {
@@ -263,6 +304,7 @@ impl ResourceSummary {
             peak_rss: peak_bytes(peak_rss),
             minor_faults: counter(minor_faults),
             major_faults: counter(major_faults),
+            cpu_micros: Reading::Unsupported,
         }
     }
 
@@ -271,6 +313,7 @@ impl ResourceSummary {
             peak_rss: reading,
             minor_faults: reading,
             major_faults: reading,
+            cpu_micros: reading,
         }
     }
 }
@@ -449,7 +492,20 @@ fn peak_bytes(value: std::ffi::c_long) -> Reading {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn resource_summary() -> ResourceSummary {
     match read_usage() {
-        Ok(usage) => ResourceSummary::from_raw(usage.ru_maxrss, usage.ru_minflt, usage.ru_majflt),
+        Ok(usage) => {
+            let mut summary =
+                ResourceSummary::from_raw(usage.ru_maxrss, usage.ru_minflt, usage.ru_majflt);
+            let micros = |time: libc::timeval| {
+                u64::try_from(time.tv_sec)
+                    .ok()?
+                    .checked_mul(1_000_000)?
+                    .checked_add(u64::try_from(time.tv_usec).ok()?)
+            };
+            summary.cpu_micros = micros(usage.ru_utime)
+                .and_then(|user| micros(usage.ru_stime).and_then(|system| user.checked_add(system)))
+                .map_or(Reading::Error("invalid-reading"), Reading::Available);
+            summary
+        }
         Err(reading) => ResourceSummary::unavailable(reading),
     }
 }

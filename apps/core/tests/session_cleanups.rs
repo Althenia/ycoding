@@ -247,6 +247,7 @@ fn request(id: &str, suffix: &str, number: i64) -> resources::Request {
         attempts: 1,
         invalidation: "first-request".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         timing: None,
         cost: Some(1.0),
@@ -730,11 +731,11 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .await
             .is_err()
     );
-    fixture.clock.sleeping.acquire(7).await.unwrap().forget();
+    fixture.clock.sleeping.acquire(8).await.unwrap().forget();
     seed(&store, "ses_hourly", OLD);
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
-    fixture.clock.sleeping.acquire(7).await.unwrap().forget();
+    fixture.clock.sleeping.acquire(8).await.unwrap().forget();
     assert_eq!(count::<tables::FileChangeTable>(&store), 0);
     assert!(
         store
@@ -810,4 +811,58 @@ async fn tool_output_preserves_held_paths_boundary_and_unmanaged_files() {
         .await
         .unwrap();
     assert!(!directory.join("tool_held").exists());
+}
+
+#[compio::test]
+async fn quota_samples_retention_prunes_expired_rows_and_purges_analytics() {
+    let store = store();
+    let reports = report_support::start_sources(
+        store.client(),
+        ycoding_store::analytics::reports::SOURCES,
+        false,
+    );
+    let expired = resources::ProviderQuotaSample {
+        account_key: "acct-hash".into(),
+        provider_id: "openai".into(),
+        window_id: "codex-primary".into(),
+        source: "provider_internal_api".into(),
+        observed_at: OLD,
+        stability: "best_effort".into(),
+        unit: "percent".into(),
+        used: Some(25.0),
+        limit: None,
+        remaining: None,
+        unlimited: None,
+        reset_at: Some(OLD + 18_000_000),
+        period_seconds: Some(18_000),
+        group_name: None,
+        label: "5-hour".into(),
+    };
+    let boundary = resources::ProviderQuotaSample {
+        observed_at: BOUNDARY,
+        used: Some(50.0),
+        ..expired.clone()
+    };
+    store
+        .submit(move |tx| {
+            resources::ProviderQuotaSampleTable::put(tx, &expired)?;
+            resources::ProviderQuotaSampleTable::put(tx, &boundary)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let fixture = Fixture::new();
+    let cleanup = fixture.cleanup(store.client());
+    let sweep = cleanup.sweep().await;
+    assert_eq!(sweep.quota_samples, 1);
+    assert!(sweep.failures.is_empty());
+    assert_eq!(count::<resources::ProviderQuotaSampleTable>(&store), 1);
+    let remaining = store
+        .snapshot()
+        .unwrap()
+        .scan::<resources::ProviderQuotaSampleTable>(Bound::Unbounded, Bound::Unbounded, 10)
+        .unwrap();
+    assert_eq!(remaining[0].observed_at, BOUNDARY);
+    drop(reports);
+    store.shutdown().unwrap();
 }

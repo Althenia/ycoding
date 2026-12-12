@@ -231,6 +231,11 @@ impl ExecutorHandler for SupervisedHandler {
     delegate!(read_file, FsReadFileParams, FsReadFileResult);
     delegate!(write_file, FsWriteFileParams, ());
     delegate!(get_metadata, FsGetMetadataParams, FsGetMetadataResult);
+    delegate!(
+        get_metadata_batch,
+        FsGetMetadataBatchParams,
+        FsGetMetadataBatchResult
+    );
     delegate!(read_directory, FsReadDirectoryParams, FsReadDirectoryResult);
     delegate!(canonicalize, FsCanonicalizeParams, FsCanonicalizeResult);
 
@@ -324,6 +329,7 @@ async fn serve_channel(factory: SessionFactory, opened: Opened) -> Result<(), Se
                 let mut info = info.await?;
                 info.capabilities.network_proxy_launch = None;
                 info.capabilities.network_proxy_review_domains = None;
+                info.capabilities.network_proxy_transparent_tcp = None;
                 info.capabilities.credential_masking = None;
                 info.capabilities.credential_masking_custom_providers = None;
                 Ok(info)

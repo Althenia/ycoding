@@ -9,9 +9,11 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, LazyLock},
+    time::Instant,
 };
 use ycoding_ai::llm;
 use ycoding_schema::{JsonValue, session_compaction::FailureCode as Failure, session_message};
+use ycoding_store::analytics::operations::{Metric, Outcome, record};
 
 pub const SUMMARY_TEMPLATE: &str = "Output exactly one TOON document, and nothing else, rooted at conversation_memory.\n\nUse this exact field schema and order:\n\nconversation_memory:\n  version: 2\n  through_sequence: 0\n  objective: \"\"\n  in_progress: []\n  pending: []\n  blocked: []\n  decision: []\n  skill: []\n  requirements: []\n  acceptance_criteria: []\n  current_state: \"\"\n  facts: []\n  preferences: []\n  constraints: []\n  completed: []\n  unresolved: []\n  important_identifiers: []\n  continuation: \"\"\n\nReplace through_sequence with the exact supplied sequence. decision rows have { text, status }, where status is accepted, rejected, or superseded. facts rows have { text, confidence }, where confidence is confirmed, likely, or uncertain. Every other collection is a string array; use [] when there is no value. in_progress contains work actively underway, pending contains not-started next work, blocked contains work that cannot proceed and why, and skill contains active skill names plus any practices that must continue.\n\nKeep the memory terse and factual. Recover the objective from user requests and the prior checkpoint. Synthetic observations, tool output and assistant plans are evidence of progress, not new user requests. Preserve still-true goals, constraints, decisions, exact facts, identifiers, paths, commands, errors, validation state, and remaining risks. Merge a supplied conversation_memory document with newer material and remove only details superseded by newer evidence. Emit no Markdown fences, prose, or commentary.\n\nMake no mistakes. :)\nYou own the memory: check every field and fact against the supplied material before you return it.";
 
@@ -41,7 +43,6 @@ mod tests {
     fn checkpoints_keep_user_requests_across_internal_updates_and_recompaction() {
         let request = "Repair the nightly report and keep pending approvals intact.";
         let mut settings = Settings {
-            max_calls: 0,
             max_bytes: 3000,
             max_input_tokens: 8000,
             accepts: &|_, _| true,
@@ -220,7 +221,6 @@ impl Source {
 }
 
 pub struct Settings<'a> {
-    pub max_calls: i64,
     pub max_bytes: usize,
     pub max_input_tokens: i64,
     pub accepts: &'a (dyn Fn(&str, i64) -> bool + Sync),
@@ -249,7 +249,6 @@ pub struct Plan {
 impl Plan {
     pub fn settings(&self, required_texts: Vec<String>) -> Settings<'_> {
         Settings {
-            max_calls: self.max_calls,
             max_bytes: self.max_bytes,
             max_input_tokens: self.max_input_tokens,
             accepts: &*self.accepts,
@@ -260,15 +259,13 @@ impl Plan {
     }
 }
 
-struct Pending {
-    fallback: String,
-    through: i64,
-    count: usize,
-}
-
-pub enum Advance {
+enum Advance {
     Done(Option<String>),
-    Prompt(String),
+    Prompt {
+        text: String,
+        through: i64,
+        count: usize,
+    },
 }
 
 pub struct Run {
@@ -277,9 +274,7 @@ pub struct Run {
     cursor: usize,
     memory: Option<Memory>,
     summary: Option<String>,
-    calls: i64,
     last: i64,
-    pending: Option<Pending>,
 }
 
 impl Run {
@@ -293,13 +288,11 @@ impl Run {
             cursor: 0,
             memory,
             summary,
-            calls: 0,
             last,
-            pending: None,
         })
     }
 
-    pub fn advance(&mut self, remote: bool) -> Advance {
+    fn advance(&mut self, remote: bool) -> Advance {
         let source = self.source.clone();
         let source = source.sources();
         let plan = self.plan.clone();
@@ -320,19 +313,16 @@ impl Run {
                 );
                 return Advance::Done(finalize(source, &settings, &candidate));
             }
+            if remote {
+                return Advance::Prompt {
+                    text: summary_prompt(self.summary.as_deref(), &prefix.text, prefix.through),
+                    through: prefix.through,
+                    count: prefix.count,
+                };
+            }
             let batch = &source[self.cursor..self.cursor + prefix.count];
             let fallback =
                 fallback_checkpoint(batch, prefix.through, &settings, self.memory.as_ref());
-            if remote && self.calls < settings.max_calls {
-                self.calls += 1;
-                let prompt = summary_prompt(self.summary.as_deref(), &prefix.text, prefix.through);
-                self.pending = Some(Pending {
-                    fallback,
-                    through: prefix.through,
-                    count: prefix.count,
-                });
-                return Advance::Prompt(prompt);
-            }
             self.memory = parsed_memory(&fallback, prefix.through).or(self.memory.take());
             self.summary = Some(self.memory.as_ref().map_or(fallback, summary_toon::encode));
             self.cursor += prefix.count;
@@ -343,60 +333,97 @@ impl Run {
         Advance::Done(finalize(source, &settings, &candidate))
     }
 
-    pub fn absorb(&mut self, generated: &str) {
-        let Some(pending) = self.pending.take() else {
-            return;
+    fn absorb(&mut self, generated: &str, through: i64, count: usize) -> bool {
+        let Some(next) = parsed_memory(generated, through) else {
+            return false;
         };
-        let next = parsed_memory(generated, pending.through)
-            .or_else(|| parsed_memory(&pending.fallback, pending.through));
-        self.memory = match next {
-            Some(next) => Some(merge_memory(self.memory.as_ref(), next, pending.through)),
-            None => self.memory.take(),
-        };
-        self.summary = Some(
-            self.memory
-                .as_ref()
-                .map_or(pending.fallback, summary_toon::encode),
-        );
-        self.cursor += pending.count;
-    }
-
-    pub fn abandon(self) -> Option<String> {
-        let settings = self.plan.settings(Vec::new());
-        local(self.source.sources(), &settings, self.memory.as_ref())
+        let memory = merge_memory(self.memory.as_ref(), next, through);
+        let summary = summary_toon::encode(&memory);
+        if !within_budget(summary.len(), self.plan.max_bytes) {
+            return false;
+        }
+        self.memory = Some(memory);
+        self.summary = Some(summary);
+        self.cursor += count;
+        true
     }
 }
 
 pub fn generate_local(mut run: Run) -> Option<String> {
     match run.advance(false) {
         Advance::Done(candidate) => candidate,
-        Advance::Prompt(_) => None,
+        Advance::Prompt { .. } => unreachable!(),
     }
 }
 
-pub async fn generate(run: Run, attempt: Generate<'_>) -> Result<Option<String>, Failure> {
-    let (mut run, mut step) = offload(move || {
-        let mut run = run;
-        let step = run.advance(true);
-        (run, step)
-    })
-    .await?;
-    loop {
-        let prompt = match step {
-            Advance::Done(candidate) => return Ok(candidate),
-            Advance::Prompt(prompt) => prompt,
-        };
-        let Some(generated) = attempt(prompt).await else {
-            return offload(move || run.abandon()).await;
-        };
-        (run, step) = offload(move || {
-            let mut run = run;
-            run.absorb(&generated);
-            let step = run.advance(true);
-            (run, step)
-        })
-        .await?;
+pub async fn generate(
+    mut run: Run,
+    attempt: Generate<'_>,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, Failure> {
+    let mut passes = 0;
+    let mut fallback = None;
+    let result = async {
+        loop {
+            let remote = passes < run.plan.max_calls.max(0) as u64;
+            let (next, step) = offload(move || {
+                let step = run.advance(remote);
+                (run, step)
+            })
+            .await?;
+            run = next;
+            let (text, through, count) = match step {
+                Advance::Done(candidate) => return Ok(candidate),
+                Advance::Prompt {
+                    text,
+                    through,
+                    count,
+                } => (text, through, count),
+            };
+            let generated = match deadline {
+                Some(deadline) if Instant::now() >= deadline => Err(crate::exec::Elapsed),
+                Some(deadline) => {
+                    passes += 1;
+                    crate::exec::timeout_at(deadline, attempt(text)).await
+                }
+                None => {
+                    passes += 1;
+                    Ok(attempt(text).await)
+                }
+            };
+            match generated {
+                Ok(Some(generated)) => {
+                    let (next, accepted) = offload(move || {
+                        let accepted = run.absorb(&generated, through, count);
+                        (run, accepted)
+                    })
+                    .await?;
+                    run = next;
+                    if accepted {
+                        continue;
+                    }
+                    fallback = Some(Outcome::Failed);
+                }
+                Ok(None) => fallback = Some(Outcome::Failed),
+                Err(_) => fallback = Some(Outcome::Timeout),
+            }
+            return offload(move || generate_local(run)).await;
+        }
     }
+    .await;
+    record(
+        Metric::CompactionHelperPasses,
+        passes,
+        if result.as_ref().is_ok_and(Option::is_some) {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        },
+    );
+    if let Some(outcome) = fallback {
+        record(Metric::CompactionLocalFallback, 1, outcome);
+    }
+    result
 }
 
 async fn offload<T: Send + 'static>(
@@ -407,11 +434,8 @@ async fn offload<T: Send + 'static>(
         .map_err(|_| Failure::MigrationFailed)
 }
 
-pub fn local(
-    source: &[Source],
-    settings: &Settings<'_>,
-    memory: Option<&Memory>,
-) -> Option<String> {
+#[cfg(test)]
+fn local(source: &[Source], settings: &Settings<'_>, memory: Option<&Memory>) -> Option<String> {
     let last = source.last()?.terminal_seq;
     let candidate = fallback_checkpoint(source, last, settings, memory);
     finalize(source, settings, &candidate)
@@ -432,15 +456,21 @@ pub fn finalize(source: &[Source], settings: &Settings<'_>, candidate: &str) -> 
 }
 
 pub fn checkpoint_memory(seq: i64, message: &session_message::Info) -> Option<Memory> {
+    if !super::model_history::is_checkpoint(message) {
+        return None;
+    }
     let session_message::Info::Synthetic(synthetic) = message else {
         return None;
     };
-    if !synthetic
-        .id
-        .as_lossless()
-        .to_utf8()
-        .unwrap_or_default()
-        .starts_with("msg_compaction_")
+    let JsonValue::Object(marker) = synthetic
+        .metadata
+        .as_ref()?
+        .get(&"compactionCheckpoint".into())?
+    else {
+        return None;
+    };
+    if marker.get(&"through".into()) != Some(&JsonValue::Number(seq as f64))
+        || !matches!(marker.get(&"manifestDigest".into()), Some(JsonValue::String(digest)) if digest.as_str().is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())))
     {
         return None;
     }

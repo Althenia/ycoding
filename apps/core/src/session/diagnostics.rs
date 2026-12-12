@@ -290,19 +290,30 @@ pub fn generation_speed(
     super::cache_diagnostics::generation_speed(records)
 }
 
-pub(crate) fn has_measured_assistant(
-    messages: &[session_message::Info],
+pub(super) fn measured_assistant<'a>(
+    messages: impl DoubleEndedIterator<Item = &'a session_message::Info>,
     boundary: Option<&session_message::Id>,
-) -> Result<bool, Error> {
-    let end = match boundary {
-        Some(boundary) => match messages.iter().position(|message| message.id() == boundary) {
-            Some(index) => index,
-            None => return Ok(false),
-        },
-        None => messages.len(),
-    };
-    Ok(messages[..end].iter().rev().take_while(|message| !matches!(message, session_message::Info::Compaction(session_message::Compaction::Completed(_) | session_message::Compaction::CompletedV1(_))))
-        .any(|message| matches!(message, session_message::Info::Assistant(assistant) if assistant.tokens.is_some())))
+) -> Option<&'a session_message::Assistant> {
+    let mut newest = messages.rev();
+    if let Some(boundary) = boundary {
+        newest.find(|message| message.id() == boundary)?;
+    }
+    newest
+        .take_while(|message| {
+            !matches!(
+                message,
+                session_message::Info::Compaction(
+                    session_message::Compaction::Completed(_)
+                        | session_message::Compaction::CompletedV1(_)
+                )
+            )
+        })
+        .find_map(|message| match message {
+            session_message::Info::Assistant(assistant) if assistant.tokens.is_some() => {
+                Some(assistant.as_ref())
+            }
+            _ => None,
+        })
 }
 
 pub(crate) struct Calculation {

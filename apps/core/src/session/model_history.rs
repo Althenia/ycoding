@@ -1,5 +1,7 @@
 use super::{
+    context_manifest::{RollingSummary, parse_manifest, payload_digest},
     history::{self, Entry},
+    history_pruning::Checkpoint,
     key,
     projector::record_error,
     store::Service,
@@ -116,6 +118,36 @@ pub fn select(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<Entry>, Error
 pub(crate) fn is_checkpoint(message: &session_message::Info) -> bool {
     matches!(message, session_message::Info::Synthetic(checkpoint) if checkpoint.metadata.as_ref().is_some_and(|metadata| {
         matches!(metadata.get(&"compactionCheckpoint".into()), Some(JsonValue::Object(_)))
+    }))
+}
+
+pub(crate) fn checkpoint_source(
+    snapshot: &Snapshot,
+    id: &session::Id,
+) -> Result<Option<RollingSummary>, Error> {
+    let Some(checkpoint) = super::history_pruning::checkpoint(snapshot, id)? else {
+        return Ok(None);
+    };
+    checkpoint_anchor(&checkpoint, |digest| {
+        snapshot.get::<ManifestTable>(&key(digest))
+    })
+}
+
+pub(crate) fn checkpoint_anchor(
+    checkpoint: &Checkpoint,
+    load: impl FnOnce(
+        &ycoding_schema::LosslessString,
+    ) -> Result<Option<ycoding_store::session::Manifest>, Error>,
+) -> Result<Option<RollingSummary>, Error> {
+    Ok(load(&checkpoint.manifest_digest)?.and_then(|blob| {
+        if checkpoint.manifest_digest.as_str()? != payload_digest(blob.content.value()) {
+            return None;
+        }
+        let manifest = parse_manifest(blob.content.value()).ok()?;
+        if manifest.remote.is_some() || !manifest.exclusions.is_empty() {
+            return None;
+        }
+        manifest.summary
     }))
 }
 

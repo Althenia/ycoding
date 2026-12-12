@@ -7,12 +7,15 @@ use crate::{
     session_state, session_subagent, usage, usage_accounting,
 };
 use crate::{integration, mcp};
-use ycoding_core::session::{pending, run_coordinator};
+use ycoding_core::session::{history::SnapshotHeadRequest, pending, run_coordinator};
 use ycoding_core::ycoding_schema::{
     DecodeError, DomainDecode, JsonValue, prompt, session, session_delivery, session_message,
     session_pending,
 };
-use ycoding_core::ycoding_store::Error;
+use ycoding_core::ycoding_store::{
+    Error,
+    analytics::operations::{self, Metric, Outcome},
+};
 use ycoding_protocol::{OPERATIONS, v5};
 
 pub fn standard() -> Result<Dispatcher, RegistrationError> {
@@ -45,6 +48,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     crate::coordination::register(&mut dispatcher)?;
     crate::interaction::register(&mut dispatcher)?;
     dispatcher.handle("telemetry.append", crate::telemetry::append)?;
+    dispatcher.handle("monitoring.get", crate::monitoring::get)?;
     dispatcher.handle("telemetry.list", crate::telemetry::list)?;
     dispatcher.handle("telemetry.consent.get", crate::telemetry::consent_get)?;
     dispatcher.handle("telemetry.consent.set", crate::telemetry::consent_set)?;
@@ -169,7 +173,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.turn.interrupt", native_turn::interrupt)?;
     dispatcher.handle("session.prediction", session_helpers::prediction)?;
     dispatcher.handle("session.promptGenerate", session_helpers::prompt_generate)?;
-    dispatcher.handle("session.snapshot", session_snapshot)?;
+    dispatcher.handle_encoded("session.snapshot", session_snapshot)?;
     dispatcher.handle("session.messages", session_messages)?;
     dispatcher.handle("session.message", session_message)?;
     dispatcher.handle("session.deleteMessage", session_delete_message)?;
@@ -262,12 +266,11 @@ async fn session_get(
     let id = invocation.session(&request.params.session_id)?;
     let info = core
         .sessions
-        .get_async(&id)
-        .await
+        .get_cached(&id)
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(String::from_utf16_lossy(&units(&id))))?;
     Ok(v5::SessionGetResult {
-        data: convert::session_info(&info)
+        data: convert::session_info(&info.info)
             .map_err(|_| Failure::Unavailable("stored Session is not representable".into()))?,
     })
 }
@@ -397,7 +400,7 @@ const SNAPSHOT_WINDOW: u64 = 100;
 async fn session_snapshot(
     invocation: Invocation,
     request: v5::SessionSnapshotRequest,
-) -> Result<v5::SessionSnapshotResult, Failure> {
+) -> Result<crate::dispatch::Encoded<v5::SessionSnapshotResult>, Failure> {
     let core = invocation.core()?.clone();
     let id = invocation.session(&request.params.session_id)?;
     if request.query.before.is_some() && request.query.limit.is_none() {
@@ -422,11 +425,38 @@ async fn session_snapshot(
         .source_epoch
         .clone();
     let limit = request.query.limit.unwrap_or(SNAPSHOT_WINDOW) as usize;
-    ycoding_core::exec::spawn_blocking(move || {
-        let mut snapshot = core
-            .sessions
-            .snapshot(&id, limit, before.as_deref(), &core.generation)
-            .map_err(|error| store_failure(error, &id))?;
+    let known_head = request
+        .query
+        .known_head
+        .as_ref()
+        .map(convert::domain)
+        .transpose()?;
+    let head_request = known_head.as_ref().map(|known| SnapshotHeadRequest {
+        known,
+        source_epoch: &source_epoch,
+    });
+    let started = std::time::Instant::now();
+    let snapshot = core
+        .sessions
+        .snapshot_conditional_async(
+            &id,
+            limit,
+            before.as_deref(),
+            &core.generation,
+            head_request,
+        )
+        .await;
+    operations::record(
+        Metric::TranscriptSnapshotReadMicros,
+        started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+        if snapshot.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        },
+    );
+    let (mut snapshot, head) = snapshot.map_err(|error| store_failure(error, &id))?;
+    let result = ycoding_core::exec::spawn_read_blocking(move || {
         let prediction = if before.is_none() {
             core.locations
                 .cached_prediction(&snapshot.session)
@@ -457,12 +487,15 @@ async fn session_snapshot(
                     .map_err(unrepresentable_info)?,
                 before: snapshot.before.as_deref().map(convert::text),
                 prediction,
+                head_token: head.as_ref().map(|head| convert::text(&head.token)),
+                head_unchanged: head.as_ref().filter(|head| head.unchanged).map(|_| true),
             },
         };
         loop {
-            match snapshot_validation(&result) {
-                Ok(()) => return Ok(result),
+            match crate::dispatch::Encoded::validate(&result) {
+                Ok(encoded) => return Ok(encoded),
                 Err("byte limit" | "field count limit") if snapshot.messages.len() > 1 => {
+                    result.data.head_token = None;
                     let keep = (snapshot.messages.len() / 2).max(1);
                     let drop_count = snapshot.messages.len() - keep;
                     snapshot.retain_newest(keep);
@@ -480,8 +513,9 @@ async fn session_snapshot(
                             "Session snapshot exceeds the typed message bound".into(),
                         ));
                     }
+                    result.data.head_token = None;
                     result.data.messages.items.clear();
-                    if snapshot_validation(&result).is_err() {
+                    if crate::dispatch::Encoded::validate(&result).is_err() {
                         return Err(Failure::Unavailable(
                             "Session snapshot is not representable on the wire".into(),
                         ));
@@ -491,8 +525,8 @@ async fn session_snapshot(
                         .messages
                         .items
                         .push(preview_oversized_message(original));
-                    return match snapshot_validation(&result) {
-                        Ok(()) => Ok(result),
+                    return match crate::dispatch::Encoded::validate(&result) {
+                        Ok(encoded) => Ok(encoded),
                         Err(_) => Err(Failure::Unavailable(
                             "Session snapshot is not representable on the wire".into(),
                         )),
@@ -507,15 +541,15 @@ async fn session_snapshot(
         }
     })
     .await
-    .map_err(|_| Failure::Unavailable("Session snapshot worker failed".into()))?
-}
-
-fn snapshot_validation(result: &v5::SessionSnapshotResult) -> Result<(), &'static str> {
-    ycoding_protocol::validate_binary(
-        &<v5::SessionSnapshotResult as prost::Name>::full_name(),
-        &prost::Message::encode_to_vec(result),
-    )
-    .map_err(|error| error.0)
+    .map_err(|_| Failure::Unavailable("Session snapshot worker failed".into()))?;
+    if let Ok(snapshot) = &result {
+        operations::record(
+            Metric::TranscriptSnapshotBytes,
+            snapshot.byte_len().try_into().unwrap_or(u64::MAX),
+            Outcome::Ok,
+        );
+    }
+    result
 }
 
 fn preview_oversized_message(original: &session_message::Info) -> v5::SessionMessageInfo {
@@ -567,7 +601,7 @@ async fn session_messages(
     let id = invocation.session(&request.params.session_id)?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    let transcript = ycoding_core::exec::spawn_blocking(move || sessions.transcript(&lookup))
+    let transcript = ycoding_core::exec::spawn_read_blocking(move || sessions.transcript(&lookup))
         .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
@@ -592,7 +626,7 @@ async fn session_message(
     .map_err(|_| Failure::Invalid("invalid message ID".into()))?;
     let sessions = core.sessions.clone();
     let lookup = message_id.clone();
-    let found = ycoding_core::exec::spawn_blocking(move || sessions.message(&lookup))
+    let found = ycoding_core::exec::spawn_read_blocking(move || sessions.message(&lookup))
         .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
@@ -657,10 +691,9 @@ async fn session_pending_list(
 ) -> Result<v5::SessionPendingListResult, Failure> {
     let sessions = invocation.core()?.sessions.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let lookup = id.clone();
-    let records = ycoding_core::exec::spawn_blocking(move || sessions.pending_list(&lookup))
+    let records = sessions
+        .pending_list_staged_async(&id)
         .await
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
     Ok(v5::SessionPendingListResult {
         data: v5::SessionPendingListResultData {
@@ -756,7 +789,7 @@ async fn session_log(
         .transpose()?;
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    ycoding_core::exec::spawn_blocking(move || sessions.log(&lookup, after, 1))
+    ycoding_core::exec::spawn_read_blocking(move || sessions.log(&lookup, after, 1))
         .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
@@ -832,7 +865,7 @@ async fn session_log_read(
     );
     let sessions = core.sessions.clone();
     let lookup = id.clone();
-    let selection = ycoding_core::exec::spawn_blocking(move || {
+    let selection = ycoding_core::exec::spawn_read_blocking(move || {
         sessions.log_selected(&lookup, &types, after, limit)
     })
     .await

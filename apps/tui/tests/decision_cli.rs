@@ -40,6 +40,7 @@ const ROOT: &str = "ses_root";
 const CHILD: &str = "ses_child";
 const SOURCE: &str = "synthetic-source";
 const EPOCH: &str = "synthetic-connection";
+const FORM_WORKSPACE: &str = "wrk_terminal";
 const CHECKPOINT: &str = "eyJ2ZXJzaW9uIjoxLCJyb290U2Vzc2lvbklEIjoic2VzX3Jvb3QiLCJzb3VyY2VFcG9jaCI6InN5bnRoZXRpYy1zb3VyY2UiLCJjdXJzb3JzIjpbeyJzZXNzaW9uSUQiOiJzZXNfcm9vdCIsImFmdGVyIjowfSx7InNlc3Npb25JRCI6InNlc19jaGlsZCIsImFmdGVyIjowfV19";
 
 fn payload(name: &str, data: &Value) -> v5::TypedPayload {
@@ -280,11 +281,12 @@ impl Fixture {
         }
         if self.review_form {
             let directory = &request["query"]["location"]["directory"];
-            let location =
-                json!({"directory":directory, "project":{"id":"global","directory":directory}});
             return Some(Ok(match name {
-                "location.get" => json!({"data":location}),
-                "form.request.list" => json!({"location":location, "data":[{
+                "location.get" => {
+                    json!({"data":{"directory":directory,"workspaceID":FORM_WORKSPACE,
+                    "project":{"id":"global","directory":directory}}})
+                }
+                "session.form.list" => json!({"data":[{
                     "id":"frm_terminal","sessionID":"global","title":"Choose a label",
                     "fields":[{"key":"label","title":"Label","type":"string","required":true}]
                 }]}),
@@ -832,6 +834,34 @@ async fn run(
                     ))
                     .unwrap();
                     requests.borrow_mut().push((name.to_owned(), value.clone()));
+                    if fixture.review_form
+                        && matches!(name, "session.form.list" | "session.form.reply")
+                    {
+                        let Some(v5::scope::Target::GlobalForm(scope)) = &request.scope.target
+                        else {
+                            panic!("Location Form operation requires GlobalForm scope");
+                        };
+                        assert_eq!(value["params"]["sessionID"], "global");
+                        assert_eq!(
+                            scope.directory.encoding,
+                            Some(v5::lossless_string::Encoding::Utf8(
+                                std::env::current_dir()
+                                    .unwrap()
+                                    .canonicalize()
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .into()
+                            ))
+                        );
+                        assert_eq!(
+                            scope
+                                .workspace_id
+                                .as_ref()
+                                .and_then(|id| id.encoding.as_ref()),
+                            Some(&v5::lossless_string::Encoding::Utf8(FORM_WORKSPACE.into()))
+                        );
+                    }
                     if matches!(name, "event.subscribe" | "session.log") {
                         peer.stream(&request, operation, &value, &fixture);
                     } else if name == "event.unsubscribe" {
@@ -840,7 +870,10 @@ async fn run(
                         if peer.open.remove(id) {
                             peer.end(id.into());
                         }
-                    } else if fixture.live_session_form && name == "session.form.list" {
+                    } else if fixture.live_session_form
+                        && name == "session.form.list"
+                        && value["params"]["sessionID"] == ROOT
+                    {
                         assert_eq!(value, json!({"params":{"sessionID":ROOT}}));
                         let data = if form_open {
                             vec![form.clone()]

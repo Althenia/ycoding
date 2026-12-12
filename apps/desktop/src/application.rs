@@ -558,14 +558,14 @@ async fn run(
     loop {
         let retry_deadline = workspace.revision().and_then(|_| next_outbox_retry(&view));
         enum LoopEvent {
-            Intent(Result<Intent, async_channel::RecvError>),
+            Intent(Box<Result<Intent, async_channel::RecvError>>),
             Notice(
                 Result<
                     (Notice, Option<maitake_sync::semaphore::OwnedPermit>),
                     async_channel::RecvError,
                 >,
             ),
-            Job(Option<Result<Job, crate::runtime::TaskError>>),
+            Job(Box<Option<Result<Job, crate::runtime::TaskError>>>),
             Retry,
         }
         let event = {
@@ -593,15 +593,15 @@ async fn run(
                 .fuse()
             );
             futures_util::select_biased! {
-                intent = intent_fut => LoopEvent::Intent(intent),
+                intent = intent_fut => LoopEvent::Intent(Box::new(intent)),
                 notice = notice_fut => LoopEvent::Notice(notice),
-                completion = job_fut => LoopEvent::Job(completion),
+                completion = job_fut => LoopEvent::Job(Box::new(completion)),
                 _ = retry_fut => LoopEvent::Retry,
             }
         };
         match event {
             LoopEvent::Intent(intent) => {
-                let Ok(intent) = intent else {
+                let Ok(intent) = *intent else {
                     break;
                 };
                 if matches!(
@@ -2515,6 +2515,31 @@ async fn run(
                                 if let Some(ref event_value) = value {
                                     let overlay_changed = lock(&view.live_overlay)
                                         .observe_event(event_value, view.selected.as_deref());
+                                    let durable = event_value
+                                        .get("durable")
+                                        .or_else(|| event_value["event"].get("durable"));
+                                    if let Some(id) = view.selected.as_deref()
+                                        && (overlay_changed
+                                            || durable.is_some_and(|position| {
+                                                position
+                                                    .get("aggregateID")
+                                                    .or_else(|| position.get("aggregate_id"))
+                                                    .and_then(Value::as_str)
+                                                    == Some(id)
+                                            }))
+                                    {
+                                        publish(&workspace, &snapshot, revision, |state| {
+                                            if let Some(history) = &mut state.chat.transcript_pages
+                                                && history.page.session == id
+                                                && (overlay_changed
+                                                    || durable.and_then(|position| {
+                                                        position["seq"].as_u64()
+                                                    }) > history.page.watermark)
+                                            {
+                                                history.page.head = None;
+                                            }
+                                        });
+                                    }
                                     if overlay_changed
                                         && let Some(selected_id) = view.selected.as_deref()
                                     {
@@ -2649,7 +2674,7 @@ async fn run(
                     _ => {}
                 }
             }
-            LoopEvent::Job(completion) => match completion {
+            LoopEvent::Job(completion) => match *completion {
                 Some(Ok(Job::Companion(token, request, data))) => {
                     finish_companion(&workspace, &snapshot, &mut view, token, request, data);
                 }
@@ -5336,7 +5361,26 @@ async fn refresh_with_overlay(
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.session_at(&lease, id).await
             },
-            workspace.transcript(id),
+            async {
+                let lease = workspace.lease(Some(request.revision), false)?;
+                let head = lease.client.snapshot_head_source().map(|(origin, epoch)| {
+                    let state = lock(&snapshot);
+                    resident_head(&state, id)
+                        .and_then(|history| history.page.known_head(id, origin, epoch))
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+                let result = workspace
+                    .transcript_head(&lease, id, head.as_deref())
+                    .await?;
+                if result.1.is_unchanged()
+                    && !resident_head(&lock(&snapshot), id)
+                        .is_some_and(|history| history.page.accepts_head(&result.1))
+                {
+                    return workspace.transcript_head(&lease, id, None).await;
+                }
+                Ok(result)
+            },
             async {
                 if !request.reads.chat {
                     return None;
@@ -5363,6 +5407,19 @@ async fn refresh_with_overlay(
             {
                 return;
             }
+            let matched = transcript
+                .as_ref()
+                .is_ok_and(|(_, page)| page.is_unchanged());
+            if matched
+                && !transcript
+                    .as_ref()
+                    .is_ok_and(|(_, page)| revalidate_transcript(state, id, request.revision, page))
+            {
+                return;
+            }
+            let session = transcript
+                .as_ref()
+                .map_or(session, |(header, _)| Ok(header.clone()));
             let model = session
                 .as_ref()
                 .ok()
@@ -5394,32 +5451,48 @@ async fn refresh_with_overlay(
                 state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
                 state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
                 state.chat.files = to_read(files, |files| files.data);
-            }
-            let transcript = transcript.and_then(|mut transcript| {
-                if transcript.revision != request.revision || transcript.value.session_id != id {
-                    return Err(INVALID_DATA);
+            } else if matched && let Ok(session) = session {
+                state.chat.tool_session = Some(session_tools::Session::from(&session));
+                state.chat.revert = ui::Read::Ready(ui::AtRevision {
+                    revision: request.revision,
+                    value: session.item.revert.clone(),
+                });
+                let mut row = session_row(session.item);
+                if let Some(previous) = &state.chat.session {
+                    row.status_known = previous.status_known;
+                    row.running = previous.running;
+                    row.waiting = previous.waiting;
                 }
-                let generation = state.connection.generation;
+                state.chat.session = Some(row);
+            }
+            if matched {
+                if let ui::Read::Ready(context) = &mut state.chat.context
+                    && let Some(report) = &mut context.value
+                    && report.stale.is_none()
+                    && model.is_some_and(|model| {
+                        model.id != report.model || model.provider_id != report.provider
+                    })
+                {
+                    report.stale = Some("The model changed after the last report.");
+                }
+                return;
+            }
+            let generation = state.connection.generation;
+            let transcript = transcript.and_then(|(_, page)| {
                 let resident = state.chat.transcript_pages.as_ref().filter(|history| {
                     history.revision == request.revision && history.generation == generation
                 });
                 let prepend = resident.map_or(0, |history| history.prepend);
                 let page = workspace::transcript_paging::Page::refresh(
                     resident.map(|history| &history.page),
-                    transcript.value.data.page,
-                )?;
-                transcript.value.data = Workspace::project_transcript(page.clone())?;
-                state.chat.transcript_pages = Some(ui::TranscriptPages {
-                    revision: request.revision,
-                    generation,
                     page,
-                    loading: false,
-                    error: None,
-                    prepend,
-                });
-                Ok(transcript)
+                )?;
+                Ok(AtRevision {
+                    revision: request.revision,
+                    value: (Workspace::project_transcript(page)?, prepend),
+                })
             });
-            state.chat.transcript = to_read(transcript, |transcript| {
+            state.chat.transcript = to_read(transcript, |(mut transcript, prepend)| {
                 let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
                     revision: request.revision,
                     value: Vec::new(),
@@ -5432,7 +5505,6 @@ async fn refresh_with_overlay(
                 crate::model_picker::record_usage(
                     &mut recent.value,
                     transcript
-                        .data
                         .model_usage
                         .into_iter()
                         .map(|(at, choice)| (at, ui_model_choice(choice))),
@@ -5440,7 +5512,7 @@ async fn refresh_with_overlay(
                 if recent.value != prior && recent_models_path.is_some() {
                     changed_recent = Some(recent.value.clone());
                 }
-                state.chat.context = match transcript.data.context {
+                state.chat.context = match transcript.context {
                     Ok(report) => ui::Read::Ready(ui::AtRevision {
                         revision: request.revision,
                         value: report.map(|mut report| {
@@ -5458,19 +5530,27 @@ async fn refresh_with_overlay(
                 };
                 state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
                     revision: request.revision,
-                    value: transcript.data.context_transcript,
+                    value: transcript.context_transcript,
                 });
                 let mut messages: Vec<ui::Message> = transcript
-                    .data
                     .messages
                     .into_iter()
                     .map(ui_transcript_message)
                     .collect();
                 let mut overlay = lock(&live_overlay);
-                if let Some(pages) = &state.chat.transcript_pages {
-                    overlay.reconcile_snapshot(id, &pages.page.messages);
+                overlay.reconcile_snapshot(id, &transcript.page.messages);
+                if overlay.has_live_messages(id) {
+                    transcript.page.head = None;
                 }
                 overlay.apply_to_messages(id, &mut messages);
+                state.chat.transcript_pages = Some(ui::TranscriptPages {
+                    revision: request.revision,
+                    generation,
+                    page: transcript.page,
+                    loading: false,
+                    error: None,
+                    prepend,
+                });
                 messages
             });
             if let ui::Read::Failed(error) = &state.chat.transcript {
@@ -5735,6 +5815,44 @@ fn claim_transcript_page(
     history.loading = true;
     history.error = None;
     Some(generation)
+}
+
+fn resident_head<'a>(state: &'a ui::State, id: &str) -> Option<&'a ui::TranscriptPages> {
+    let history = state.chat.transcript_pages.as_ref()?;
+    (state.chat.selected_session.as_deref() == Some(id)
+        && history.page.session == id
+        && !history.loading
+        && matches!(&state.chat.transcript, ui::Read::Ready(rendered) if rendered.revision == history.revision))
+    .then_some(history)
+}
+
+fn revalidate_transcript(
+    state: &mut ui::State,
+    id: &str,
+    revision: u64,
+    page: &workspace::transcript_paging::Page,
+) -> bool {
+    if resident_head(state, id).is_none_or(|history| !history.page.accepts_head(page)) {
+        return false;
+    }
+    let Some(history) = &mut state.chat.transcript_pages else {
+        return false;
+    };
+    if history.page.apply_head(page).is_err() {
+        return false;
+    }
+    history.revision = revision;
+    history.generation = state.connection.generation;
+    if let ui::Read::Ready(rendered) = &mut state.chat.transcript {
+        rendered.revision = revision;
+    }
+    if let ui::Read::Ready(context) = &mut state.chat.context {
+        context.revision = revision;
+    }
+    if let ui::Read::Ready(context) = &mut state.chat.context_transcript {
+        context.revision = revision;
+    }
+    true
 }
 
 fn settle_transcript_page(
@@ -8469,6 +8587,7 @@ mod workspace_page_tests {
                 epoch: "ep_1".into(),
                 watermark: Some(1),
                 messages: vec![],
+                head: None,
                 before: Some("cur_1".into()),
             },
             loading: false,
@@ -11246,6 +11365,115 @@ mod workspace_page_tests {
     }
 
     #[test]
+    fn unchanged_transcript_rebinds_the_resident_window_without_replacing_rows_or_cursor() {
+        use workspace::transcript_paging::Page;
+        let origin = url::Url::parse("https://example.test").unwrap();
+        let projection = |messages, before, watermark, unchanged| {
+            let mut envelope = transcript_snapshot(messages, before);
+            envelope["data"]["headToken"] = json!("opaque-token");
+            envelope["data"]["watermark"]["seq"] = json!(watermark);
+            envelope["data"]["headUnchanged"] = json!(unchanged);
+            let mut page = Page::parse(&envelope["data"], "ses_example").unwrap();
+            page.head.as_mut().unwrap().origin = Some(origin.clone());
+            page
+        };
+        let current = projection(
+            json!([{"id":"msg_new","type":"user","text":"new","time":{"created":2}}]),
+            Some("cursor"),
+            10,
+            false,
+        );
+        let older = projection(
+            json!([{"id":"msg_old","type":"user","text":"old","time":{"created":1}}]),
+            Some("older-cursor"),
+            10,
+            false,
+        );
+        let transcript = Workspace::project_transcript(current.older(older).unwrap()).unwrap();
+        let mut state = ui::State::default();
+        state.connection.generation = 2;
+        state.chat.selected_session = Some("ses_example".into());
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: transcript
+                .messages
+                .into_iter()
+                .map(ui_transcript_message)
+                .collect(),
+        });
+        state.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 1,
+            generation: 1,
+            loading: false,
+            error: None,
+            prepend: 1,
+            page: transcript.page,
+        });
+        let head = resident_head(&state, "ses_example").unwrap();
+        assert_eq!(
+            head.page.known_head("ses_example", &origin, "epoch"),
+            Some("opaque-token")
+        );
+        assert_eq!(
+            head.page.known_head("ses_example", &origin, "next-epoch"),
+            None
+        );
+        let rows = head.page.messages.as_ptr();
+        let mut matched = projection(json!([]), None, 12, true);
+        assert!(revalidate_transcript(
+            &mut state,
+            "ses_example",
+            2,
+            &matched
+        ));
+        let head = resident_head(&state, "ses_example").unwrap();
+        assert_eq!(head.page.messages.as_ptr(), rows);
+        assert_eq!(head.page.before.as_deref(), Some("older-cursor"));
+        assert_eq!(head.page.watermark, Some(12));
+        assert_eq!(head.generation, 2);
+        assert_eq!(head.prepend, 1);
+        let ui::Read::Ready(rendered) = &state.chat.transcript else {
+            panic!()
+        };
+        assert_eq!(rendered.revision, 2);
+        assert_eq!(
+            rendered
+                .value
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "new"]
+        );
+        matched.epoch = "next-epoch".into();
+        assert!(!revalidate_transcript(
+            &mut state,
+            "ses_example",
+            3,
+            &matched
+        ));
+        matched.epoch = "epoch".into();
+        state.chat.transcript_pages.as_mut().unwrap().page.head = None;
+        assert!(!revalidate_transcript(
+            &mut state,
+            "ses_example",
+            3,
+            &matched
+        ));
+        let mut full = projection(
+            json!([{"id":"msg_replaced","type":"user","text":"replacement","time":{"created":3}}]),
+            Some("fresh-cursor"),
+            1,
+            false,
+        );
+        full.epoch = "next-epoch".into();
+        let current = &state.chat.transcript_pages.as_ref().unwrap().page;
+        let replaced = Page::refresh(Some(current), full).unwrap();
+        assert_eq!(replaced.before.as_deref(), Some("fresh-cursor"));
+        assert_eq!(replaced.messages.len(), 1);
+        assert_eq!(replaced.messages[0]["id"], "msg_replaced");
+    }
+
+    #[test]
     fn transcript_paging_rejects_duplicate_and_stale_results_and_allows_retry() {
         let page = workspace::transcript_paging::Page::parse(
             &transcript_snapshot(json!([]), Some("cursor"))["data"],
@@ -11494,6 +11722,10 @@ mod workspace_page_tests {
                     workspace_support::operation(&request).diagnostic_name,
                     "session.snapshot"
                 );
+                workspace_support::assert_request_data(
+                    &request,
+                    json!({"params":{"sessionID":"ses_example"},"query":{"limit":100}}),
+                );
                 Ok(workspace_support::success(
                     request,
                     transcript_snapshot(json!([]), Some("older")),
@@ -11502,8 +11734,15 @@ mod workspace_page_tests {
         });
         let workspace = Workspace::default();
         workspace.connect(1, client).unwrap();
-        let transcript = workspace.transcript("ses_example").await.unwrap();
-        assert!(transcript.value.data.messages.is_empty());
+        let lease = workspace.lease(Some(1), false).unwrap();
+        assert!(lease.client.snapshot_head_source().is_none());
+        let (session, page) = workspace
+            .transcript_head(&lease, "ses_example", None)
+            .await
+            .unwrap();
+        assert_eq!(session.item.id, "ses_example");
+        assert!(page.messages.is_empty());
+        assert_eq!(page.before.as_deref(), Some("older"));
     }
 
     #[compio::test]

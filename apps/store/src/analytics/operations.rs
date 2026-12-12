@@ -1,0 +1,825 @@
+use super::{Cancellation, Error, Phase, worker::Watchdog};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod history;
+pub mod ranking;
+pub mod recall;
+#[cfg(test)]
+mod tests;
+
+pub(super) const FILENAME: &str = "operations.duckdb";
+pub(super) const SPILL_DIRECTORY: &str = "operations";
+const QUEUE_LIMIT: usize = 2048;
+const BATCH_LIMIT: usize = 512;
+const INCIDENT_LIMIT: usize = 64;
+const EVIDENCE_LIMIT: usize = 2048;
+const MINUTE_MS: u64 = 60_000;
+const HOUR_MS: u64 = 60 * MINUTE_MS;
+const DAY_MS: u64 = 24 * HOUR_MS;
+const PERIOD: Duration = Duration::from_secs(1);
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const TICK_DEADLINE: Duration = Duration::from_secs(2);
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+macro_rules! labels {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self { $( Self::$variant => $label ),+ }
+            }
+
+            fn parse(value: &str) -> Result<Self, Error> {
+                match value { $( $label => Ok(Self::$variant), )+ _ => Err(Error::Configuration) }
+            }
+        }
+    };
+}
+
+labels!(Metric {
+    RuntimeRssBytes => "runtime_rss_bytes",
+    RuntimeCpuMicros => "runtime_cpu_micros",
+    CoreQueueWaitMicros => "core_queue_wait_micros",
+    BlockingQueueWaitMicros => "blocking_queue_wait_micros",
+    RpcReadMicros => "rpc_read_micros",
+    RpcWriteMicros => "rpc_write_micros",
+    MoqTransport => "moq_transport",
+    RemoteConnection => "remote_connection",
+    TranscriptCacheHit => "transcript_cache_hit",
+    TranscriptProjectionMicros => "transcript_projection_micros",
+    TranscriptRowsDecoded => "transcript_rows_decoded",
+    TranscriptSnapshotReadMicros => "transcript_snapshot_read_micros",
+    TranscriptSnapshotBytes => "transcript_snapshot_bytes",
+    TranscriptSessionBytes => "transcript_session_bytes",
+    TranscriptResidentBytes => "transcript_resident_bytes",
+    TranscriptDirtyKeys => "transcript_dirty_keys",
+    TranscriptProjectionLagMicros => "transcript_projection_lag_micros",
+    TranscriptColdWindow => "transcript_cold_window",
+    TranscriptReplacementReclaimedBytes => "transcript_replacement_reclaimed_bytes",
+    TranscriptConditionalMatch => "transcript_conditional_match",
+    ProjectionLag => "projection_lag",
+    ProjectionWorkMicros => "projection_work_micros",
+    StoreReadMicros => "store_read_micros",
+    StoreWriteMicros => "store_write_micros",
+    StoreBytes => "store_bytes",
+    AgentTask => "agent_task",
+    ToolMicros => "tool_micros",
+    AutonomyDecision => "autonomy_decision",
+    MoqEventFragmented => "moq_event_fragmented",
+    MoqTrackBackpressure => "moq_track_backpressure",
+    RemoteReconciliation => "remote_reconciliation",
+    RecallRankMicros => "recall_rank_micros",
+    RecallIndexSyncMicros => "recall_index_sync_micros",
+    RecallRankedCandidates => "recall_ranked_candidates",
+    RecallTopBm25Milliscore => "recall_top_bm25_milliscore",
+    RecallTopCosineMilliscore => "recall_top_cosine_milliscore",
+    HarnessPrepareMicros => "harness_prepare_micros",
+    HarnessGuidanceBytes => "harness_guidance_bytes",
+    RecallQueryEmbeddingMicros => "recall_query_embedding_micros",
+    RecallSemanticScoringMicros => "recall_semantic_scoring_micros",
+    RecallSemanticEligibleDocuments => "recall_semantic_eligible_documents",
+    RecallSemanticScoredDocuments => "recall_semantic_scored_documents",
+    RecallOpportunity => "recall_opportunity",
+    RecallContextTokens => "recall_context_tokens",
+    CompactionHelperPasses => "compaction_helper_passes",
+    CompactionLocalFallback => "compaction_local_fallback",
+    HarnessEvaluation => "harness_evaluation",
+    ProviderQuotaRefresh => "provider_quota_refresh",
+    QuotaModelFallback => "quota_model_fallback",
+    ModelFallback => "model_fallback",
+    RecallMicros => "recall_micros",
+    CompactionMicros => "compaction_micros",
+    PredictionMicros => "prediction_micros",
+    TuiRenderMicros => "tui_render_micros",
+    RuntimeStall => "runtime_stall",
+    MemoryTransition => "memory_transition",
+    AnalyticsQueryMicros => "analytics_query_micros",
+    AnalyticsRebuild => "analytics_rebuild",
+    AnalyticsDatabaseBytes => "analytics_database_bytes",
+    AnalyticsWalBytes => "analytics_wal_bytes",
+    AnalyticsMemoryBytes => "analytics_memory_bytes",
+    AnalyticsSpillBytes => "analytics_spill_bytes",
+    AnalyticsQueueLagMicros => "analytics_queue_lag_micros",
+    AnalyticsQueueDepth => "analytics_queue_depth",
+    AnalyticsQueueDrops => "analytics_queue_drops",
+    AnalyticsExecutionMicros => "analytics_execution_micros",
+});
+
+labels!(Outcome {
+    Ok => "ok",
+    Failed => "failed",
+    Cancelled => "cancelled",
+    Busy => "busy",
+    Timeout => "timeout",
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum TranscriptColdReason {
+    Cold = 1,
+    Overflow = 2,
+    Fence = 3,
+}
+
+impl TranscriptColdReason {
+    pub fn record(self) {
+        record_workload(Metric::TranscriptColdWindow, 1, Outcome::Ok, self as u16, 0);
+    }
+
+    fn label(workload: u16) -> Option<&'static str> {
+        match workload {
+            1 => Some("cold"),
+            2 => Some("overflow"),
+            3 => Some("fence"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncidentClass {
+    Resource,
+    Provider,
+    Runtime,
+    Queue,
+    Rpc,
+    Transport,
+    Projection,
+    Store,
+    Agent,
+    Rendering,
+    Analytics,
+}
+
+impl IncidentClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Resource => "resource",
+            Self::Provider => "provider",
+            Self::Runtime => "runtime",
+            Self::Queue => "queue",
+            Self::Rpc => "rpc",
+            Self::Transport => "transport",
+            Self::Projection => "projection",
+            Self::Store => "store",
+            Self::Agent => "agent",
+            Self::Rendering => "rendering",
+            Self::Analytics => "analytics",
+        }
+    }
+}
+
+impl Metric {
+    const COUNT: usize = Self::AnalyticsExecutionMicros as usize + 1;
+
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::TranscriptReplacementReclaimedBytes
+            | Self::TranscriptSessionBytes
+            | Self::TranscriptResidentBytes
+            | Self::TranscriptSnapshotBytes
+            | Self::HarnessGuidanceBytes
+            | Self::RuntimeRssBytes
+            | Self::StoreBytes
+            | Self::AnalyticsDatabaseBytes
+            | Self::AnalyticsWalBytes
+            | Self::AnalyticsMemoryBytes
+            | Self::AnalyticsSpillBytes => "bytes",
+            Self::TranscriptProjectionLagMicros
+            | Self::TranscriptProjectionMicros
+            | Self::TranscriptSnapshotReadMicros
+            | Self::RecallQueryEmbeddingMicros
+            | Self::RecallSemanticScoringMicros
+            | Self::RecallRankMicros
+            | Self::RecallIndexSyncMicros
+            | Self::HarnessPrepareMicros
+            | Self::RuntimeCpuMicros
+            | Self::CoreQueueWaitMicros
+            | Self::BlockingQueueWaitMicros
+            | Self::RpcReadMicros
+            | Self::RpcWriteMicros
+            | Self::ProjectionWorkMicros
+            | Self::StoreReadMicros
+            | Self::StoreWriteMicros
+            | Self::ToolMicros
+            | Self::RecallMicros
+            | Self::CompactionMicros
+            | Self::PredictionMicros
+            | Self::TuiRenderMicros
+            | Self::AnalyticsQueryMicros
+            | Self::AnalyticsRebuild
+            | Self::AnalyticsQueueLagMicros
+            | Self::AnalyticsExecutionMicros => "microseconds",
+            Self::RecallContextTokens => "tokens",
+            Self::RecallTopBm25Milliscore => "bm25_x1000",
+            Self::RecallTopCosineMilliscore => "cosine_plus_one_x1000",
+            Self::TranscriptCacheHit
+            | Self::TranscriptConditionalMatch
+            | Self::TranscriptDirtyKeys
+            | Self::TranscriptColdWindow
+            | Self::TranscriptRowsDecoded
+            | Self::RecallSemanticEligibleDocuments
+            | Self::RecallSemanticScoredDocuments
+            | Self::RecallRankedCandidates
+            | Self::MoqEventFragmented
+            | Self::MoqTrackBackpressure
+            | Self::RemoteReconciliation
+            | Self::RecallOpportunity
+            | Self::CompactionHelperPasses
+            | Self::CompactionLocalFallback
+            | Self::HarnessEvaluation
+            | Self::ProviderQuotaRefresh
+            | Self::QuotaModelFallback
+            | Self::ModelFallback
+            | Self::MoqTransport
+            | Self::RemoteConnection
+            | Self::ProjectionLag
+            | Self::AgentTask
+            | Self::AutonomyDecision
+            | Self::RuntimeStall
+            | Self::MemoryTransition
+            | Self::AnalyticsQueueDrops
+            | Self::AnalyticsQueueDepth => "count",
+        }
+    }
+
+    const fn incident_class(self) -> IncidentClass {
+        match self {
+            Self::RuntimeRssBytes | Self::RuntimeCpuMicros | Self::MemoryTransition => {
+                IncidentClass::Resource
+            }
+            Self::RuntimeStall => IncidentClass::Runtime,
+            Self::QuotaModelFallback | Self::ProviderQuotaRefresh | Self::ModelFallback => {
+                IncidentClass::Provider
+            }
+            Self::CoreQueueWaitMicros | Self::BlockingQueueWaitMicros => IncidentClass::Queue,
+            Self::RpcReadMicros | Self::RpcWriteMicros => IncidentClass::Rpc,
+            Self::MoqEventFragmented
+            | Self::MoqTrackBackpressure
+            | Self::RemoteReconciliation
+            | Self::MoqTransport
+            | Self::RemoteConnection => IncidentClass::Transport,
+            Self::TranscriptCacheHit
+            | Self::TranscriptConditionalMatch
+            | Self::TranscriptReplacementReclaimedBytes
+            | Self::TranscriptSessionBytes
+            | Self::TranscriptResidentBytes
+            | Self::TranscriptDirtyKeys
+            | Self::TranscriptProjectionLagMicros
+            | Self::TranscriptColdWindow
+            | Self::TranscriptProjectionMicros
+            | Self::TranscriptRowsDecoded
+            | Self::TranscriptSnapshotReadMicros
+            | Self::TranscriptSnapshotBytes
+            | Self::ProjectionLag
+            | Self::ProjectionWorkMicros => IncidentClass::Projection,
+            Self::StoreReadMicros | Self::StoreWriteMicros | Self::StoreBytes => {
+                IncidentClass::Store
+            }
+            Self::RecallQueryEmbeddingMicros
+            | Self::RecallSemanticScoringMicros
+            | Self::RecallSemanticEligibleDocuments
+            | Self::RecallSemanticScoredDocuments
+            | Self::RecallRankMicros
+            | Self::RecallIndexSyncMicros
+            | Self::RecallRankedCandidates
+            | Self::RecallTopBm25Milliscore
+            | Self::RecallTopCosineMilliscore
+            | Self::HarnessPrepareMicros
+            | Self::HarnessGuidanceBytes
+            | Self::RecallOpportunity
+            | Self::RecallContextTokens
+            | Self::CompactionHelperPasses
+            | Self::CompactionLocalFallback
+            | Self::HarnessEvaluation
+            | Self::AgentTask
+            | Self::ToolMicros
+            | Self::AutonomyDecision
+            | Self::RecallMicros
+            | Self::CompactionMicros
+            | Self::PredictionMicros => IncidentClass::Agent,
+            Self::TuiRenderMicros => IncidentClass::Rendering,
+            Self::AnalyticsQueryMicros
+            | Self::AnalyticsRebuild
+            | Self::AnalyticsDatabaseBytes
+            | Self::AnalyticsWalBytes
+            | Self::AnalyticsMemoryBytes
+            | Self::AnalyticsSpillBytes
+            | Self::AnalyticsQueueLagMicros
+            | Self::AnalyticsQueueDrops
+            | Self::AnalyticsQueueDepth
+            | Self::AnalyticsExecutionMicros => IncidentClass::Analytics,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Report {
+    pub generated_at_ms: u64,
+    pub window_start_ms: u64,
+    pub runtime_generation: u64,
+    pub version: String,
+    pub build: String,
+    pub dropped_samples: u64,
+    pub rows: Vec<MetricSummary>,
+    pub incidents: Vec<Incident>,
+    pub regressions: Vec<Regression>,
+}
+
+#[derive(Debug)]
+pub struct MetricSummary {
+    pub last_observed_at_ms: u64,
+    pub cohort: Option<&'static str>,
+    pub metric: Metric,
+    pub samples: u64,
+    pub failures: u64,
+    pub mean: f64,
+    pub p50: Option<f64>,
+    pub p95: Option<f64>,
+    pub p99: Option<f64>,
+}
+
+#[derive(Debug)]
+pub struct Incident {
+    pub metric: Metric,
+    pub outcome: Outcome,
+    pub class: IncidentClass,
+    pub at_ms: u64,
+    pub preceding_samples: u64,
+    pub key_matches: u64,
+    pub occurrences: u64,
+}
+
+#[derive(Debug)]
+pub struct Regression {
+    pub metric: Metric,
+    pub workload: Option<u16>,
+    pub baseline_version: String,
+    pub baseline_build: String,
+    pub baseline_samples: u64,
+    pub current_samples: u64,
+    pub matched_hours: u64,
+    pub change_fraction: f64,
+}
+
+static CAPTURE: RwLock<Option<Arc<Capture>>> = RwLock::new(None);
+
+pub fn latest() -> Option<Arc<Report>> {
+    let capture = CAPTURE.try_read().ok()?.as_ref()?.clone();
+    capture.report.try_read().ok()?.clone()
+}
+
+pub fn record(metric: Metric, value: u64, outcome: Outcome) {
+    record_workload(metric, value, outcome, 0, 0);
+}
+
+pub fn record_keyed(metric: Metric, value: u64, outcome: Outcome, key: u64) {
+    record_workload(metric, value, outcome, 0, key);
+}
+
+pub fn record_workload(metric: Metric, value: u64, outcome: Outcome, workload: u16, key: u64) {
+    if let Ok(guard) = CAPTURE.try_read()
+        && let Some(capture) = guard.as_ref()
+    {
+        capture.enqueue(Sample {
+            at_ms: wall_ms(),
+            captured: Instant::now(),
+            metric,
+            value,
+            outcome,
+            workload: if workload <= 8192
+                && (metric != Metric::TranscriptColdWindow || (1..=3).contains(&workload))
+            {
+                workload
+            } else {
+                0
+            },
+            key,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    at_ms: u64,
+    captured: Instant,
+    metric: Metric,
+    value: u64,
+    outcome: Outcome,
+    workload: u16,
+    key: u64,
+}
+
+struct Capture {
+    sender: mpsc::SyncSender<Sample>,
+    depth: AtomicUsize,
+    dropped: AtomicU64,
+    report: RwLock<Option<Arc<Report>>>,
+}
+
+impl Capture {
+    fn new() -> (Arc<Self>, mpsc::Receiver<Sample>) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
+        (
+            Arc::new(Self {
+                sender,
+                depth: AtomicUsize::new(0),
+                dropped: AtomicU64::new(0),
+                report: RwLock::new(None),
+            }),
+            receiver,
+        )
+    }
+
+    fn enqueue(&self, sample: Sample) {
+        self.depth.fetch_add(1, Ordering::Relaxed);
+        if self.sender.try_send(sample).is_err() {
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Identity {
+    version: String,
+    build: String,
+}
+
+impl Identity {
+    pub(super) fn new(version: &str, build: &str) -> Option<Self> {
+        let valid = |s: &str| {
+            s.len() <= 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+        };
+        (valid(version) && !version.is_empty() && valid(build)).then(|| Self {
+            version: version.to_owned(),
+            build: build.to_owned(),
+        })
+    }
+}
+
+struct RateLimit {
+    slots: [(u64, [u8; 2]); Metric::COUNT],
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self {
+            slots: [(0, [0; 2]); Metric::COUNT],
+        }
+    }
+}
+
+impl RateLimit {
+    fn admit(&mut self, sample: &Sample) -> bool {
+        let minute = sample.at_ms / MINUTE_MS;
+        let (active, counts) = &mut self.slots[sample.metric as usize];
+        if minute < *active {
+            return false;
+        }
+        if minute > *active {
+            (*active, *counts) = (minute, [0; 2]);
+        }
+        let failed = usize::from(sample.outcome != Outcome::Ok);
+        if counts[failed] >= [8, 4][failed] {
+            return false;
+        }
+        counts[failed] += 1;
+        true
+    }
+}
+
+struct StoredSample {
+    at_ms: u64,
+    metric: Metric,
+    outcome: Outcome,
+    value: u64,
+    workload: u16,
+    preceding_samples: u64,
+    key_matches: u64,
+}
+
+#[derive(Default)]
+struct Evidence(VecDeque<Sample>);
+
+impl Evidence {
+    fn observe(&mut self, sample: Sample) -> StoredSample {
+        let minute = Duration::from_secs(60);
+        while self.0.len() >= EVIDENCE_LIMIT
+            || self.0.front().is_some_and(|first| {
+                sample.captured.saturating_duration_since(first.captured) > minute
+            })
+        {
+            self.0.pop_front();
+        }
+        let (mut preceding_samples, mut key_matches) = (0, 0);
+        if sample.outcome != Outcome::Ok || sample.metric == Metric::MemoryTransition {
+            for earlier in &self.0 {
+                if earlier.captured > sample.captured
+                    || sample.captured.duration_since(earlier.captured) > minute
+                {
+                    continue;
+                }
+                let same_key = sample.key != 0 && sample.key == earlier.key;
+                key_matches += u64::from(same_key);
+                preceding_samples += u64::from(
+                    same_key || earlier.metric.incident_class() == sample.metric.incident_class(),
+                );
+            }
+        }
+        self.0.push_back(sample);
+        StoredSample {
+            at_ms: sample.at_ms,
+            metric: sample.metric,
+            outcome: sample.outcome,
+            value: sample.value,
+            workload: sample.workload,
+            preceding_samples,
+            key_matches,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stop {
+    requested: AtomicBool,
+    active: Mutex<Option<Cancellation>>,
+}
+
+pub(super) struct Worker {
+    capture: Arc<Capture>,
+    stop: Arc<Stop>,
+    done: mpsc::Receiver<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(super) fn start(
+        root: PathBuf,
+        lease: Arc<std::fs::File>,
+        bytes: u64,
+        identity: Identity,
+        watchdog: Arc<Watchdog>,
+    ) -> Result<Self, Error> {
+        let (capture, samples) = Capture::new();
+        let stop = Arc::new(Stop::default());
+        let runner_stop = stop.clone();
+        let runner_capture = capture.clone();
+        let (ended, done) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("ycoding-analytics-operations".into())
+            .stack_size(super::REPORT_STACK_BYTES)
+            .spawn(move || {
+                let _lease = lease;
+                run(
+                    &root,
+                    bytes,
+                    identity,
+                    &watchdog,
+                    &runner_stop,
+                    &runner_capture,
+                    samples,
+                );
+                let _ = ended.send(());
+            })?;
+        *CAPTURE.write().unwrap_or_else(|error| error.into_inner()) = Some(capture.clone());
+        Ok(Self {
+            capture,
+            stop,
+            done,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let mut active = CAPTURE.write().unwrap_or_else(|error| error.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|capture| Arc::ptr_eq(capture, &self.capture))
+        {
+            active.take();
+        }
+        drop(active);
+        self.stop.requested.store(true, Ordering::Release);
+        if let Some(cancellation) = self
+            .stop
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            cancellation.cancel();
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            if !matches!(
+                self.done.recv_timeout(Duration::from_millis(200)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+fn run(
+    root: &Path,
+    bytes: u64,
+    identity: Identity,
+    watchdog: &Watchdog,
+    stop: &Stop,
+    capture: &Capture,
+    samples: mpsc::Receiver<Sample>,
+) {
+    let boot_ms = wall_ms();
+    let mut history = None;
+    let mut rate = RateLimit::default();
+    let mut evidence = Evidence::default();
+    let mut next_open = Instant::now();
+    let mut next_report = next_open;
+    let mut next_prune = next_open;
+    let mut diagnostic = Vec::new();
+    let mut previous_drops = 0;
+    let mut history_drops = 0_u64;
+    let mut previous_issue = None;
+    let mut queue_lag = None::<u64>;
+    while !stop.requested.load(Ordering::Acquire) {
+        let began = Instant::now();
+        let now = wall_ms();
+        let depth = capture.depth.load(Ordering::Relaxed).min(QUEUE_LIMIT);
+        let pending = std::mem::take(&mut diagnostic);
+        let mut batch = Vec::with_capacity(BATCH_LIMIT);
+        let mut lost = 0;
+        for (sample, queued) in pending
+            .into_iter()
+            .map(|sample| (sample, false))
+            .chain(samples.try_iter().map(|sample| (sample, true)))
+            .take(BATCH_LIMIT)
+        {
+            if queued {
+                capture.depth.fetch_sub(1, Ordering::Relaxed);
+                queue_lag = Some(
+                    queue_lag
+                        .unwrap_or(0)
+                        .max(micros(sample.captured.elapsed())),
+                );
+            }
+            if sample.at_ms < now.saturating_sub(DAY_MS) || !rate.admit(&sample) {
+                lost += 1;
+                continue;
+            }
+            batch.push(evidence.observe(sample));
+        }
+        let cancellation = Cancellation::default();
+        {
+            let mut active = stop
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if stop.requested.load(Ordering::Acquire) {
+                break;
+            }
+            *active = Some(cancellation.clone());
+        }
+        let deadline = began + TICK_DEADLINE;
+        let guard = watchdog.arm(cancellation.clone(), deadline);
+        let report_due = began >= next_report;
+        let mut recorded = false;
+        let result = (|| -> Result<(), Error> {
+            cancellation.enter(Phase::Operations, None, deadline)?;
+            if history.is_none() && began >= next_open {
+                next_open = began + RETRY_INTERVAL;
+                history = Some(history::History::open(root, bytes, &identity, boot_ms)?);
+                next_report = began;
+            }
+            let db = history.as_mut().ok_or(Error::Unavailable)?;
+            cancellation.attach(&db.connection);
+            cancellation.check(deadline)?;
+            if began >= next_prune {
+                next_prune = began + REPORT_INTERVAL;
+                next_prune = began
+                    + if db.prune(now)? {
+                        PERIOD
+                    } else {
+                        Duration::from_secs(60)
+                    };
+            }
+            cancellation.check(deadline)?;
+            let accepted = db.append(&batch)?;
+            recorded = true;
+            lost += (batch.len() - accepted) as u64;
+            if accepted < batch.len() {
+                evidence.0.clear();
+            }
+            cancellation.check(deadline)?;
+            if began >= next_report {
+                let queue_dropped = capture.dropped.load(Ordering::Relaxed);
+                let dropped = queue_dropped
+                    .saturating_add(history_drops)
+                    .saturating_add(lost);
+                let report = db.report(now, dropped)?;
+                cancellation.check(deadline)?;
+                *capture
+                    .report
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(report));
+                let mut observe = |metric, value| {
+                    diagnostic.push(Sample {
+                        at_ms: now,
+                        captured: began,
+                        metric,
+                        value,
+                        outcome: Outcome::Ok,
+                        workload: 0,
+                        key: 0,
+                    })
+                };
+                observe(
+                    Metric::AnalyticsQueueDrops,
+                    queue_dropped.saturating_sub(previous_drops),
+                );
+                observe(Metric::AnalyticsQueueDepth, depth as u64);
+                previous_drops = queue_dropped;
+                if let Some(value) = queue_lag.take() {
+                    observe(Metric::AnalyticsQueueLagMicros, value);
+                }
+                if let Ok(sizes) = db.sizes(root) {
+                    for (metric, value) in sizes {
+                        observe(metric, value);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let result = cancellation.check(deadline).and(result);
+        let issue = match result.as_ref() {
+            Ok(()) => None,
+            Err(Error::Unavailable) => Some("unavailable"),
+            Err(Error::StorageBudgetExceeded) => Some("storage_budget"),
+            Err(Error::Deadline) => Some("deadline"),
+            Err(Error::Cancelled) => Some("cancelled"),
+            Err(_) => Some("native_failure"),
+        };
+        if let Some(reason) = issue
+            && issue != previous_issue
+            && !stop.requested.load(Ordering::Acquire)
+        {
+            tracing::warn!(reason, "Operational analytics tick failed");
+        }
+        let publication_due = report_due || began >= next_report;
+        if publication_due {
+            next_report = began + REPORT_INTERVAL;
+        }
+        if publication_due || issue != previous_issue {
+            diagnostic.push(Sample {
+                at_ms: now,
+                captured: began,
+                metric: Metric::AnalyticsExecutionMicros,
+                value: micros(began.elapsed()),
+                outcome: match result {
+                    Ok(()) => Outcome::Ok,
+                    Err(Error::Deadline) => Outcome::Timeout,
+                    Err(Error::Cancelled) => Outcome::Cancelled,
+                    Err(Error::StorageBudgetExceeded | Error::Busy) => Outcome::Busy,
+                    Err(_) => Outcome::Failed,
+                },
+                workload: 0,
+                key: 0,
+            });
+        }
+        previous_issue = issue;
+        drop(guard);
+        cancellation.finish();
+        stop.active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if !recorded {
+            lost += batch.len() as u64;
+            evidence.0.clear();
+        }
+        history_drops = history_drops.saturating_add(lost);
+        thread::park_timeout(PERIOD.saturating_sub(began.elapsed()));
+    }
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |value| value.as_millis() as u64)
+}
+
+fn micros(duration: Duration) -> u64 {
+    duration.as_micros().try_into().unwrap_or(u64::MAX)
+}

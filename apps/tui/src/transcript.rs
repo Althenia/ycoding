@@ -31,6 +31,8 @@ pub(crate) struct Transcript {
     session: String,
     epoch: String,
     through: Option<u64>,
+    source: Option<url::Url>,
+    head_token: Option<String>,
     execution: ExecutionObservation,
     older: BTreeSet<String>,
     promoted: BTreeSet<String>,
@@ -67,6 +69,19 @@ pub(crate) fn belongs_to(session: &str, event: &Value) -> bool {
 }
 
 impl Transcript {
+    pub fn known_head(&mut self, source: &url::Url, session: &str, epoch: &str) -> &str {
+        if self.source.as_ref() != Some(source) {
+            self.source = Some(source.clone());
+            self.head_token = None;
+            self.epoch.clear();
+        }
+        if self.session == session && self.epoch == epoch {
+            self.head_token.as_deref().unwrap_or_default()
+        } else {
+            ""
+        }
+    }
+
     pub fn observed_execution(&self) -> Option<u64> {
         match self.execution {
             ExecutionObservation::Durable(seq) => Some(seq),
@@ -81,6 +96,7 @@ impl Transcript {
     /// Drops live-only state that cannot stay current while the Session is not selected; the
     /// resident rows stay so a later switch back can show them until the next snapshot.
     pub fn park(&mut self) {
+        self.head_token = None;
         if !self.session.is_empty() {
             self.overlay.clear_session(&self.session);
         }
@@ -103,6 +119,16 @@ impl Transcript {
             return Err(io::Error::other(
                 "the Session snapshot is older than the current view",
             ));
+        }
+        if page.head_unchanged {
+            if !same_source || !same_session || self.head_token.as_deref() != page.head_token {
+                return Err(io::Error::other(
+                    "The unchanged snapshot has no matching resident head",
+                ));
+            }
+            self.info = snapshot["session"].clone();
+            self.through = page.through;
+            return Ok(());
         }
         if !same_source {
             self.older.clear();
@@ -128,6 +154,47 @@ impl Transcript {
                 .anchor
                 .as_ref()
                 .is_some_and(|anchor| self.find(&anchor.id).is_some());
+        let checkpoint = page.messages.iter().any(|message| {
+            (message["type"] == "compaction" && message["status"] == "completed")
+                || (message["type"] == "synthetic"
+                    && message["metadata"].get("compactionCheckpoint").is_some())
+        });
+        let resident: Vec<_> = self
+            .messages
+            .iter()
+            .filter_map(|message| {
+                let id = field(message, "id")?;
+                (!self.promoted.contains(id)).then_some(id)
+            })
+            .collect();
+        let incoming_ids: Vec<_> = page
+            .messages
+            .iter()
+            .filter_map(|message| field(message, "id"))
+            .collect();
+        let overlap = if !self.older.is_empty()
+            && same_source
+            && same_session
+            && page.before.is_some()
+            && !checkpoint
+        {
+            incoming_ids
+                .first()
+                .and_then(|first| resident.iter().position(|id| id == first))
+                .filter(|&index| {
+                    resident.len() - index <= incoming_ids.len()
+                        && resident[index..] == incoming_ids[..resident.len() - index]
+                })
+        } else {
+            None
+        };
+        let preserve_cursor = overlap.is_some();
+        if let Some(index) = overlap {
+            self.older
+                .extend(resident[..index].iter().map(|id| (*id).to_owned()));
+        } else {
+            self.older.clear();
+        }
         let incoming = page
             .messages
             .iter()
@@ -183,10 +250,16 @@ impl Transcript {
         self.info = snapshot["session"].clone();
         self.epoch = epoch.to_owned();
         self.through = page.through;
-        if self.older.is_empty() {
+        if !preserve_cursor {
             self.before = page.before.map(str::to_owned);
         }
+        let count = self.messages.len();
         self.compaction_boundary();
+        self.head_token = (self.messages.len() == count
+            && self.promoted.is_empty()
+            && self.overlay_messages.is_empty())
+        .then(|| page.head_token.map(str::to_owned))
+        .flatten();
         if anchored
             && self.before.is_some()
             && !self.checkpoint
@@ -214,6 +287,11 @@ impl Transcript {
             return Ok(false);
         }
         let page = Page::parse(&snapshot, session, epoch)?;
+        if page.head_unchanged {
+            return Err(io::Error::other(
+                "An older snapshot cannot revalidate the head",
+            ));
+        }
         if page.before == Some(cursor) {
             return Err(io::Error::other("the history cursor did not advance"));
         }
@@ -242,6 +320,9 @@ impl Transcript {
         earlier.append(&mut self.messages);
         self.messages = earlier;
         self.before = page.before.map(str::to_owned);
+        if page.through != self.through {
+            self.head_token = None;
+        }
         self.compaction_boundary();
         Ok(true)
     }
@@ -264,6 +345,7 @@ impl Transcript {
                     .position(|message| field(message, "id") == Some(id))
             });
         if let Some(boundary) = boundary {
+            self.head_token = None;
             let mut position = 0;
             self.messages.retain(|message| {
                 let keep = position > boundary || message["type"] == "compaction";
@@ -368,6 +450,7 @@ impl Transcript {
             }
             self.through = Some(seq);
         }
+        self.head_token = None;
         let input = field(data, "inputID");
         match kind {
             "session.text.delta"
@@ -996,6 +1079,8 @@ struct Page<'a> {
     messages: &'a [Value],
     before: Option<&'a str>,
     through: Option<u64>,
+    head_token: Option<&'a str>,
+    head_unchanged: bool,
 }
 
 impl<'a> Page<'a> {
@@ -1009,6 +1094,13 @@ impl<'a> Page<'a> {
             return Err(invalid());
         }
         let messages = snapshot["messages"].as_array().ok_or_else(invalid)?;
+        let head_unchanged = snapshot["headUnchanged"].as_bool() == Some(true);
+        let head_token = field(snapshot, "headToken");
+        if head_unchanged
+            && (!messages.is_empty() || snapshot.get("before").is_some() || head_token.is_none())
+        {
+            return Err(invalid());
+        }
         let mut ids = BTreeSet::new();
         if !messages
             .iter()
@@ -1024,6 +1116,8 @@ impl<'a> Page<'a> {
             messages,
             before: field(snapshot, "before"),
             through,
+            head_token,
+            head_unchanged,
         })
     }
 }
@@ -1393,6 +1487,65 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_head_preserves_the_paged_transcript_and_advances_the_watermark() {
+        let mut view = Transcript::default();
+        let origin = url::Url::parse("https://example.test").unwrap();
+        assert_eq!(view.known_head(&origin, "ses_a", "epoch_a"), "");
+        let mut first = snapshot("epoch_a", 10, Some("older"), &["msg_new"]);
+        first["headToken"] = json!("opaque-token");
+        view.latest("ses_a", "epoch_a", first).unwrap();
+        assert!(
+            view.older(
+                "ses_a",
+                "epoch_a",
+                "older",
+                snapshot("epoch_a", 10, Some("earliest"), &["msg_old"])
+            )
+            .unwrap()
+        );
+        assert_eq!(view.known_head(&origin, "ses_a", "epoch_a"), "opaque-token");
+
+        let mut matched = snapshot("epoch_a", 13, None, &[]);
+        matched["session"]["title"] = json!("Renamed");
+        matched["headToken"] = json!("opaque-token");
+        matched["headUnchanged"] = json!(true);
+        let rows = view.messages.as_ptr();
+        view.latest("ses_a", "epoch_a", matched.clone()).unwrap();
+        assert_eq!(view.info["title"], "Renamed");
+        assert_eq!(view.before.as_deref(), Some("earliest"));
+        assert_eq!(view.messages.as_ptr(), rows);
+        assert_eq!(
+            view.messages
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["msg_old", "msg_new"]
+        );
+        let event = |seq| json!({"type":"session.revert.committed","sourceEpoch":"epoch_a","durable":{"aggregateID":"ses_a","seq":seq},"data":{"sessionID":"ses_a"}});
+        assert_eq!(view.event("ses_a", "epoch_a", &event(13)), Event::Ignored);
+        assert_eq!(
+            view.event("ses_a", "epoch_a", &event(14)),
+            Event::Resnapshot
+        );
+        assert_eq!(view.known_head(&origin, "ses_a", "epoch_a"), "");
+        matched["watermark"]["seq"] = json!(15);
+        assert!(view.latest("ses_a", "epoch_a", matched.clone()).is_err());
+
+        assert_eq!(view.known_head(&origin, "ses_a", "epoch_b"), "");
+        matched["sourceEpoch"] = json!("epoch_b");
+        assert!(view.latest("ses_a", "epoch_b", matched).is_err());
+        view.latest(
+            "ses_a",
+            "epoch_b",
+            snapshot("epoch_b", 1, None, &["msg_other"]),
+        )
+        .unwrap();
+        assert!(view.before.is_none());
+        assert!(view.find("msg_other").is_some());
+        assert!(view.find("msg_new").is_none());
+    }
+
+    #[test]
     fn snapshot_fences_sequences_and_accepts_sparse_new_events() {
         let mut view = Transcript::default();
         view.latest(
@@ -1479,6 +1632,94 @@ mod tests {
             ["msg_1", "msg_2", "msg_3", "msg_4"]
         );
         assert_eq!(view.before.as_deref(), Some("p2"));
+    }
+
+    #[test]
+    fn refresh_preserves_contiguous_resident_prefix_and_resets_on_gap() {
+        let mut view = Transcript::default();
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 1, Some("c1"), &["msg_2", "msg_3", "msg_4"]),
+        )
+        .unwrap();
+        view.older(
+            "ses_a",
+            "epoch_a",
+            "c1",
+            snapshot("epoch_a", 1, None, &["msg_1"]),
+        )
+        .unwrap();
+        let mut next = snapshot("epoch_a", 2, Some("c2"), &["msg_4", "msg_5"]);
+        next["messages"][0]["text"] = json!("updated");
+        view.latest("ses_a", "epoch_a", next).unwrap();
+        assert_eq!(
+            view.messages
+                .iter()
+                .filter_map(|m| field(m, "id"))
+                .collect::<Vec<_>>(),
+            ["msg_1", "msg_2", "msg_3", "msg_4", "msg_5"]
+        );
+        assert_eq!(view.find("msg_4").unwrap()["text"], "updated");
+        assert_eq!(view.before, None);
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 3, Some("c3"), &["msg_5", "msg_7"]),
+        )
+        .unwrap();
+        assert!(view.find("msg_3").is_some());
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 4, Some("c4"), &["msg_9"]),
+        )
+        .unwrap();
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.before.as_deref(), Some("c4"));
+        assert!(!view.loaded_older());
+    }
+
+    #[test]
+    fn refresh_without_paging_replaces_the_head_instead_of_growing_history() {
+        let mut view = Transcript::default();
+        for n in 0..30 {
+            let ids = [format!("msg_{n}"), format!("msg_{}", n + 1)];
+            view.latest(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", n, Some("cursor"), &[&ids[0], &ids[1]]),
+            )
+            .unwrap();
+            assert_eq!(view.messages.len(), 2);
+            assert!(!view.loaded_older());
+        }
+    }
+
+    #[test]
+    fn refresh_resets_resident_history_on_invalidated_overlap_and_checkpoint() {
+        let mut view = Transcript::default();
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 1, Some("c1"), &["msg_1", "msg_2", "msg_3"]),
+        )
+        .unwrap();
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 2, Some("c2"), &["msg_2", "msg_4"]),
+        )
+        .unwrap();
+        assert!(view.find("msg_1").is_none());
+        assert_eq!(view.before.as_deref(), Some("c2"));
+        let mut page = snapshot("epoch_a", 3, Some("c3"), &["msg_4", "msg_5"]);
+        page["messages"][0] =
+            json!({"id":"msg_4","type":"synthetic","metadata":{"compactionCheckpoint":{}}});
+        view.latest("ses_a", "epoch_a", page).unwrap();
+        assert!(view.find("msg_2").is_none());
+        assert!(view.checkpoint);
+        assert!(view.before.is_none());
     }
 
     #[test]

@@ -2675,6 +2675,7 @@ mod conversation_layout_tests {
                 watermark: Some(3),
                 before: Some("cursor".into()),
                 messages: vec![],
+                head: None,
             },
         });
         let actions = Rc::new(std::cell::RefCell::new(Vec::new()));

@@ -140,13 +140,17 @@ impl Service {
         sources: &[Source],
     ) -> Result<Observation, Error> {
         let observed = instructions::read(sources).await?;
-        let (state, cached) = {
-            let snapshot = self.client.snapshot()?;
-            (
-                instruction_state::read(&snapshot, id)?,
-                snapshot.get::<InstructionStateTable>(&key(id.as_lossless()))?,
-            )
-        };
+        let client = self.client.clone();
+        let session_id = id.clone();
+        let (state, cached) = crate::exec::spawn_read_blocking(move || {
+            let snapshot = client.snapshot()?;
+            Ok::<_, Error>((
+                instruction_state::read(&snapshot, &session_id)?,
+                snapshot.get::<InstructionStateTable>(&key(session_id.as_lossless()))?,
+            ))
+        })
+        .await
+        .map_err(|_| ycoding_store::Error::WriterPanicked)??;
         if state != cached {
             self.rebuild_instruction_state(id).await?;
         }
@@ -242,7 +246,14 @@ impl Service {
         sources: &[Source],
     ) -> Result<Preview, Error> {
         let observed = instructions::read(sources).await?;
-        preview(&self.client.snapshot()?, id, sources, observed)
+        let client = self.client.clone();
+        let session_id = id.clone();
+        let sources = sources.to_vec();
+        crate::exec::spawn_read_blocking(move || {
+            preview(&client.snapshot()?, &session_id, &sources, observed)
+        })
+        .await
+        .map_err(|_| ycoding_store::Error::WriterPanicked)?
     }
 }
 

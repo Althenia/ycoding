@@ -1,6 +1,6 @@
 use super::{
     compaction_job::{CompactionError, EndInput, FailInput, Lease, Target},
-    context_manifest::{self, Manifest},
+    context_manifest::Manifest,
     projector,
     runner::Clock,
     store::Service,
@@ -8,13 +8,10 @@ use super::{
 use futures_util::FutureExt;
 use std::{future::Future, ops::Bound, pin::Pin};
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, LosslessString, parse_json, schema::NonNegativeInt,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, schema::NonNegativeInt, session,
     session_compaction,
 };
-use ycoding_store::{
-    IndexOrder,
-    session::{Document, Job, Manifest as ManifestRow, ManifestTable},
-};
+use ycoding_store::{IndexOrder, session::Job};
 
 const LEASE_MILLISECONDS: i64 = 30_000;
 const HEARTBEAT_MILLISECONDS: u64 = 10_000;
@@ -118,7 +115,7 @@ async fn execute(
         loop {
             remaining -= 1;
             let outcome = match builder(claimed.clone()).await {
-                Ok(manifest) => activate(store, clock, &claimed, owner, &manifest).await,
+                Ok(manifest) => activate(store, clock, &claimed, owner, manifest).await,
                 Err(code) => Outcome::Failed(code),
             };
             match outcome {
@@ -175,10 +172,13 @@ async fn activate(
     clock: &dyn Clock,
     job: &Job,
     owner: &str,
-    manifest: &Manifest,
+    manifest: Manifest,
 ) -> Outcome {
     match settle(store, clock, job, owner, manifest).await {
         Ok(()) => Outcome::Ended,
+        Err(CompactionError::Conflict { message, .. }) if message.contains("revert is staged") => {
+            Outcome::Failed(Failure::Superseded)
+        }
         Err(CompactionError::Conflict { message, .. })
             if message.contains("active context revision")
                 || message.contains("canonical Session history") =>
@@ -195,15 +195,8 @@ async fn settle(
     clock: &dyn Clock,
     job: &Job,
     owner: &str,
-    manifest: &Manifest,
+    manifest: Manifest,
 ) -> Result<(), CompactionError> {
-    let digest = context_manifest::manifest_digest(manifest);
-    let content = parse_json(&context_manifest::manifest_json(manifest)).map_err(|_| {
-        CompactionError::Conflict {
-            id: Some(job.id.clone()),
-            message: "Manifest content is not JSON".into(),
-        }
-    })?;
     let summary_messages = match &manifest.summary {
         Some(summary) => {
             let store = store.clone();
@@ -228,60 +221,48 @@ async fn settle(
             .count() as i64
     };
     let now = clock.now();
-    let row = ManifestRow {
-        digest: digest.as_str().into(),
-        schema_version: 1,
-        content: Document::new(content).map_err(CompactionError::Store)?,
-        input_tokens: manifest.input_tokens,
-        retained_tokens: manifest.retained_tokens,
-        time_created: now,
-    };
-    store
-        .client
-        .submit(move |tx| {
-            if tx.get::<ManifestTable>(&super::key(&row.digest))?.is_none() {
-                ManifestTable::insert(tx, &row)?;
-            }
-            Ok(())
-        })?
-        .await?;
     let number = |value: i64| {
         NonNegativeInt::new(value).map_err(|_| CompactionError::Conflict {
             id: Some(job.id.clone()),
             message: "Compaction settlement values are invalid".into(),
         })
     };
-    store
-        .compaction_end(EndInput {
-            id: job_id(&job.id)?,
-            owner: owner.to_string(),
-            manifest_digest: digest,
-            revision: job.base_context_revision + 1,
-            boundary: session_compaction::Boundary {
-                message_id: manifest.covered_through.message_id.clone(),
-                seq: manifest.covered_through.seq,
-            },
-            metrics: session_compaction::Metrics {
-                excluded_messages: number(summary_messages + counted("message"))?,
-                excluded_parts: number(counted("part"))?,
-                input_tokens: number(manifest.input_tokens)?,
-                retained_tokens: number(manifest.retained_tokens)?,
-            },
-            now,
-        })
-        .await?;
+    let input = EndInput {
+        id: job_id(&job.id)?,
+        owner: owner.to_string(),
+        revision: job.base_context_revision + 1,
+        boundary: session_compaction::Boundary {
+            message_id: manifest.covered_through.message_id.clone(),
+            seq: manifest.covered_through.seq,
+        },
+        metrics: session_compaction::Metrics {
+            excluded_messages: number(summary_messages + counted("message"))?,
+            excluded_parts: number(counted("part"))?,
+            input_tokens: number(manifest.input_tokens)?,
+            retained_tokens: number(manifest.retained_tokens)?,
+        },
+        manifest,
+        now,
+    };
+    store.compaction_end(input).await?;
     Ok(())
 }
 
 fn covered_messages(store: &Service, job: &Job, seq: i64) -> Result<i64, CompactionError> {
     let snapshot = store.client.snapshot()?;
+    let id = session::Id::new(job.session_id.clone()).map_err(projector::record_error)?;
+    let lower = match super::history_pruning::checkpoint(&snapshot, &id)? {
+        Some(previous) if seq <= previous.through => return Ok(0),
+        Some(previous) => Bound::Excluded(previous.through),
+        None => Bound::Unbounded,
+    };
     let mut count = 0;
     let mut after = None;
     loop {
         let page = ycoding_store::session::messages(
             &snapshot,
             &job.session_id,
-            Bound::Unbounded,
+            lower,
             Bound::Included(seq),
             IndexOrder::Ascending,
             after.as_ref(),

@@ -737,6 +737,10 @@ enum UsageAccounting_Helper_source {
   USAGEACCOUNTING_HELPER_SOURCE_DECISION = 5 [(ycoding.v5.domain_label) = "decision"];
   USAGEACCOUNTING_HELPER_SOURCE_PREDICTION = 6 [(ycoding.v5.domain_label) = "prediction"];
   USAGEACCOUNTING_HELPER_SOURCE_PROMPT = 7 [(ycoding.v5.domain_label) = "prompt"];
+  USAGEACCOUNTING_HELPER_SOURCE_HARNESS_PROBE = 8 [(ycoding.v5.domain_label) = "harness-probe"];
+  USAGEACCOUNTING_HELPER_SOURCE_HARNESS_PROPOSE = 9 [(ycoding.v5.domain_label) = "harness-propose"];
+  USAGEACCOUNTING_HELPER_SOURCE_HARNESS_COMPOSE = 10 [(ycoding.v5.domain_label) = "harness-compose"];
+  USAGEACCOUNTING_HELPER_SOURCE_HARNESS_REFLECT = 11 [(ycoding.v5.domain_label) = "harness-reflect"];
 }
 
 enum UsageAccounting_PromptCosts_history {
@@ -5681,6 +5685,7 @@ message session_snapshot_Request_params {
 message SessionSnapshotQuery {
   optional uint64 limit = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "200" }];
   optional LosslessString before = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString knownHead = 3 [(ycoding.v5.constraints) = { utf16_max: 256 }];
 }
 
 message session_snapshot_Request {
@@ -5696,6 +5701,8 @@ message SessionProjection {
   optional Session_GenerationSpeedHistory generationSpeed = 5;
   optional LosslessString before = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 utf16_max: 256 }];
   optional SessionProjection_prediction prediction = 7;
+  optional LosslessString headToken = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional bool headUnchanged = 9;
 }
 
 message SessionProjection_prediction {

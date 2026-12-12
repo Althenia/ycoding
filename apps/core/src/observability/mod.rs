@@ -3,6 +3,7 @@ mod format;
 mod layer;
 pub mod memory;
 mod otlp;
+pub(crate) mod retrieval;
 pub mod rotation;
 pub use rotation::Rotation;
 
@@ -27,6 +28,44 @@ use std::{
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
 use ycoding_schema::DomainEncode;
+
+pub fn executable_build_digest() -> Option<String> {
+    use ring::digest::{Context, SHA256};
+    use std::io::Read;
+
+    const LIMIT: u64 = 512 * 1024 * 1024;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut executable = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+    let metadata = executable.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut digest = Context::new(&SHA256);
+    let mut bytes = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = executable.read(&mut buffer).ok()?;
+        bytes += count as u64;
+        if bytes > metadata.len() || Instant::now() >= deadline {
+            return None;
+        }
+        if count == 0 {
+            let end = executable.metadata().ok()?;
+            return (bytes == metadata.len()
+                && end.len() == bytes
+                && end.modified().ok()? == metadata.modified().ok()?)
+            .then(|| {
+                digest
+                    .finish()
+                    .as_ref()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect()
+            });
+        }
+        digest.update(&buffer[..count]);
+    }
+}
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 

@@ -10,6 +10,14 @@ pub(crate) struct Page {
     pub watermark: Option<u64>,
     pub before: Option<String>,
     pub messages: Vec<Value>,
+    pub head: Option<Head>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Head {
+    pub token: String,
+    pub origin: Option<url::Url>,
+    pub unchanged: bool,
 }
 
 impl Page {
@@ -48,13 +56,57 @@ impl Page {
                 messages.push(message.clone());
             }
         }
+        let unchanged = value["headUnchanged"].as_bool() == Some(true);
+        let head = value["headToken"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .map(|token| Head {
+                token: token.into(),
+                origin: None,
+                unchanged,
+            });
+        if unchanged && (head.is_none() || before.is_some() || !messages.is_empty()) {
+            return Err(INVALID_DATA);
+        }
         Ok(Self {
             session: session.into(),
             epoch: epoch.into(),
             watermark,
             before,
             messages,
+            head,
         })
+    }
+
+    pub fn known_head(&self, session: &str, origin: &url::Url, epoch: &str) -> Option<&str> {
+        let head = self.head.as_ref()?;
+        (self.session == session
+            && self.epoch == epoch
+            && head.origin.as_ref() == Some(origin)
+            && !head.unchanged)
+            .then_some(head.token.as_str())
+    }
+
+    pub fn is_unchanged(&self) -> bool {
+        self.head.as_ref().is_some_and(|head| head.unchanged)
+    }
+
+    pub fn accepts_head(&self, next: &Self) -> bool {
+        next.head.as_ref().is_some_and(|head| {
+            head.unchanged
+                && next.watermark >= self.watermark
+                && head.origin.as_ref().is_some_and(|origin| {
+                    self.known_head(&next.session, origin, &next.epoch) == Some(head.token.as_str())
+                })
+        })
+    }
+
+    pub fn apply_head(&mut self, next: &Self) -> Result<(), WorkspaceError> {
+        if !self.accepts_head(next) {
+            return Err(INVALID_DATA);
+        }
+        self.watermark = next.watermark;
+        Ok(())
     }
 
     fn settle(&mut self) {
@@ -66,6 +118,7 @@ impl Page {
             .filter_map(|id| self.messages.iter().position(|message| message["id"] == id))
             .max();
         if let Some(boundary) = boundary {
+            self.head = None;
             self.messages = self
                 .messages
                 .drain(..)
@@ -85,6 +138,9 @@ impl Page {
     }
 
     pub fn refresh(current: Option<&Self>, mut next: Self) -> Result<Self, WorkspaceError> {
+        if next.is_unchanged() {
+            return Err(INVALID_DATA);
+        }
         if let Some(current) =
             current.filter(|current| current.session == next.session && current.epoch == next.epoch)
         {
@@ -127,7 +183,11 @@ impl Page {
     }
 
     pub fn older(&self, mut older: Self) -> Result<Self, WorkspaceError> {
-        if self.session != older.session || self.epoch != older.epoch || self.before.is_none() {
+        if self.session != older.session
+            || self.epoch != older.epoch
+            || self.before.is_none()
+            || older.is_unchanged()
+        {
             return Err(WorkspaceError::Read(
                 "The older history page does not belong to the resident Session. Refresh history.",
             ));
@@ -158,6 +218,9 @@ impl Page {
                 .filter(|message| message["id"].as_str().is_some_and(|id| !ids.contains(id)))
                 .cloned(),
         );
+        older.head = (older.watermark == self.watermark)
+            .then(|| self.head.clone())
+            .flatten();
         older.watermark = self.watermark;
         older.settle();
         Ok(older)
@@ -179,6 +242,7 @@ mod tests {
                 .iter()
                 .map(|id| json!({"id":id,"type":"user","text":id}))
                 .collect(),
+            head: None,
         }
     }
 

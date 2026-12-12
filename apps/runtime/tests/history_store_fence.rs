@@ -34,6 +34,7 @@ fn request(id: &str) -> Vec<u8> {
         query: v5::SessionSnapshotQuery {
             limit: Some(100),
             before: None,
+            known_head: None,
         },
     }
     .encode_to_vec()

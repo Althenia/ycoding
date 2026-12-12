@@ -55,6 +55,132 @@ fn ids(messages: &[session_message::Info]) -> Vec<String> {
 }
 
 #[test]
+fn snapshot_lookahead_does_not_materialize_the_older_tool_result() {
+    use ycoding_core::session::history::{cursor, window};
+    use ycoding_store::{TableSpec, resources::KvTable};
+
+    let store = support::store();
+    let text = (0..3000u64)
+        .map(|number| format!("{:016x}", number.wrapping_mul(0x9e3779b97f4a7c15)))
+        .collect::<String>();
+    let tool = format!(
+        r#"{{"type":"tool","id":"call_lookahead","name":"read","time":{{"created":1}},"state":{{"status":"completed","input":{{}},"structured":{{}},"content":[{{"type":"text","text":"{text}"}}],"result":"{text}"}}}}"#
+    );
+    insert(
+        &store,
+        vec![
+            row("msg_older_tool", "assistant", 1, &assistant(&[tool])),
+            row(
+                "msg_newest",
+                "synthetic",
+                2,
+                r#"{"text":"Newest","time":{"created":2}}"#,
+            ),
+        ],
+    );
+
+    let id = id();
+    let mut read = store.read_statement(100);
+    let newest = window(&read.client().snapshot().unwrap(), &id, 1, None).unwrap();
+    assert_eq!(ids(&newest.messages), ["msg_newest"]);
+    assert_eq!(read.usage().tables.get(KvTable::NAME), None);
+
+    read.reset();
+    let before = cursor(&id, newest.before.as_deref().unwrap()).unwrap();
+    let older = window(&read.client().snapshot().unwrap(), &id, 1, Some(before)).unwrap();
+    assert_eq!(ids(&older.messages), ["msg_older_tool"]);
+    assert_eq!(read.usage().tables.get(KvTable::NAME), Some(&1));
+    assert!(older.before.is_none());
+}
+
+#[compio::test]
+async fn staged_snapshot_updates_the_newest_window_and_backfills_a_deleted_row() {
+    use ycoding_core::generation_activity;
+    use ycoding_store::session::{SessionTable, reserve_sequence};
+
+    let store = support::store();
+    let service = Service::new(store.client());
+    let activity = generation_activity::Service::new(0, 0);
+    let session = id();
+    let message = |seq: i64, text: &str| {
+        row(
+            &format!("msg_staged_{seq}"),
+            "synthetic",
+            seq,
+            &format!(r#"{{"text":"{text}","time":{{"created":{seq}}}}}"#),
+        )
+    };
+    insert(
+        &store,
+        (1..=101)
+            .map(|seq| message(seq, &format!("Message {seq}")))
+            .collect(),
+    );
+    let initial = service
+        .snapshot_staged_async(&session, 100, None, &activity)
+        .await
+        .unwrap();
+    assert_eq!(message_id(&initial.messages[0]), "msg_staged_2");
+    assert_eq!(initial.messages.len(), 100);
+    assert_eq!(initial.before.as_ref(), initial.cursors.first());
+
+    let changed = message(101, "Changed in place");
+    store
+        .submit(move |tx| {
+            let owner = ycoding_schema::LosslessString::from("ses_one");
+            let mut session = tx
+                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&owner)]))?
+                .unwrap();
+            session.title = "Renamed".into();
+            SessionTable::put(tx, &session)?;
+            reserve_sequence(tx, &owner, 102)?;
+            MessageTable::put(tx, &changed)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let edited = service
+        .snapshot_staged_async(&session, 100, None, &activity)
+        .await
+        .unwrap();
+    assert_eq!(edited.messages[..99], initial.messages[..99]);
+    assert!(
+        matches!(&edited.messages[99], session_message::Info::Synthetic(message)
+        if message.text.as_str() == Some("Changed in place"))
+    );
+    assert_eq!(edited.before, initial.before);
+    assert_eq!(edited.cursors, initial.cursors);
+    assert_eq!(edited.session.title.as_str(), Some("Renamed"));
+    assert_eq!(edited.watermark, Some(102));
+
+    store
+        .submit(|tx| {
+            tx.delete::<MessageTable>(&tuple_key(&[KeyPart::String(&"msg_staged_101".into())]))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let backfilled = service
+        .snapshot_staged_async(&session, 100, None, &activity)
+        .await
+        .unwrap();
+    assert_eq!(message_id(&backfilled.messages[0]), "msg_staged_1");
+    assert_eq!(backfilled.messages[1..], initial.messages[..99]);
+    assert!(backfilled.before.is_none());
+    let newest = service
+        .snapshot_staged_async(&session, 1, None, &activity)
+        .await
+        .unwrap();
+    assert_eq!(newest.messages, backfilled.messages[99..]);
+    let older = service
+        .snapshot_staged_async(&session, 100, newest.before.as_deref(), &activity)
+        .await
+        .unwrap();
+    assert_eq!(older.messages, backfilled.messages[..99]);
+    assert!(older.before.is_none());
+}
+
+#[test]
 fn snapshot_notices_bound_local_and_inherited_payloads_before_decoding() {
     use ycoding_schema::{JsonObject, instruction};
     use ycoding_store::session::{
@@ -244,6 +370,129 @@ fn snapshot_notices_rebuild_missing_or_stale_instruction_state() {
         assert!(
             matches!(&page.messages[0], session_message::Info::System(system) if system.text.as_str() == Some("Instructions updated: core/cache"))
         );
+    }
+}
+
+#[test]
+fn snapshot_notices_skip_out_of_window_payloads_within_a_small_read_budget() {
+    use ycoding_core::session::history::window;
+    use ycoding_schema::{JsonObject, instruction};
+    use ycoding_store::session::{
+        Document, Event, InstructionState, InstructionStateTable, reserve_sequence,
+    };
+
+    for (cached, in_window) in [(false, false), (true, false), (true, true)] {
+        let store = support::store();
+        store
+            .submit(move |tx| {
+                reserve_sequence(tx, &"ses_one".into(), 201)?;
+                EventTable::insert(
+                    tx,
+                    &Event {
+                        id: "evt_old_bad_update".into(),
+                        aggregate_id: "ses_one".into(),
+                        seq: 2,
+                        created: 1,
+                        type_: "session.instructions.updated.2".into(),
+                        data: JsonValue::Null,
+                    },
+                )?;
+                for seq in 3..=150 {
+                    MessageTable::insert(
+                        tx,
+                        &row(
+                            &format!("msg_outside_window_{seq}"),
+                            "synthetic",
+                            seq,
+                            "null",
+                        ),
+                    )?;
+                }
+                for (seq, primary) in [
+                    (197, "msg_window_earlier"),
+                    (198, "msg_window_first"),
+                    (201, "msg_window_last"),
+                ] {
+                    MessageTable::insert(
+                        tx,
+                        &row(
+                            primary,
+                            "synthetic",
+                            seq,
+                            r#"{"text":"In range","time":{"created":1}}"#,
+                        ),
+                    )?;
+                }
+                if cached {
+                    let values = Document::from_domain(&instruction::Values(JsonObject::new()))?;
+                    InstructionStateTable::insert(
+                        tx,
+                        &InstructionState {
+                            session_id: "ses_one".into(),
+                            epoch_start: 1,
+                            through_seq: if in_window { 200 } else { 1 },
+                            initial_values: values.clone(),
+                            current_values: values,
+                        },
+                    )?;
+                }
+                if in_window {
+                    EventTable::insert(
+                        tx,
+                        &Event {
+                            id: "evt_window_empty".into(),
+                            aggregate_id: "ses_one".into(),
+                            seq: 199,
+                            created: 199,
+                            type_: "session.instructions.updated.2".into(),
+                            data: parse_json(r#"{"sessionID":"ses_one","delta":{}}"#).unwrap(),
+                        },
+                    )?;
+                    EventTable::insert(
+                        tx,
+                        &Event {
+                            id: "evt_window_notice".into(),
+                            aggregate_id: "ses_one".into(),
+                            seq: 200,
+                            created: 200,
+                            type_: "session.instructions.updated.2".into(),
+                            data: parse_json(&format!(
+                                r#"{{"sessionID":"ses_one","delta":{{"core/window":"{}"}}}}"#,
+                                "a".repeat(64)
+                            ))
+                            .unwrap(),
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let read = store.read_statement(48);
+        let limit = if in_window { 3 } else { 2 };
+        let page = window(&read.client().snapshot().unwrap(), &id(), limit, None).unwrap();
+        assert_eq!(page.messages.len(), limit);
+        assert_eq!(message_id(&page.messages[0]), "msg_window_first");
+        assert_eq!(message_id(page.messages.last().unwrap()), "msg_window_last");
+        if in_window {
+            assert!(
+                matches!(&page.messages[1], session_message::Info::System(system)
+                if system.text.as_str() == Some("Instructions updated: core/window"))
+            );
+        } else {
+            assert!(!read.usage().tables.contains_key("event"));
+        }
+        assert!(page.before.is_some());
+        assert!(
+            !read
+                .usage()
+                .tables
+                .contains_key("session_message_session_type_seq_idx")
+        );
+        let snapshot = store.snapshot().unwrap();
+        assert!(window(&snapshot, &id(), 2, Some(3)).is_err());
     }
 }
 
@@ -646,10 +895,13 @@ async fn ended_local_checkpoint_defines_canonical_retained_floor() {
         assert!(!retained.contains(covered));
     }
     assert!(service.unsettled_tool_messages(session).unwrap().is_empty());
+    let context = service.context(session).unwrap();
     assert_eq!(
-        message_id(&service.context(session).unwrap()[0]),
-        scenario.ids.first_user
+        context.first(),
+        Some(&history_pruning::checkpoint_message(&found).unwrap().message)
     );
+    assert_eq!(ids(&context[1..]), retained);
+    assert!(!ids(&context).contains(&scenario.ids.first_user));
 }
 
 #[compio::test]
@@ -852,6 +1104,16 @@ async fn checkpoint_cursors_limits_and_instruction_notices_do_not_leak_covered_r
         "Instructions updated: core/after"
     );
     assert_eq!(paged(&service, session, 2), transcript);
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let staged = service
+        .snapshot_staged_async(session, 100, None, &activity)
+        .await
+        .unwrap();
+    assert_eq!(staged.messages, transcript);
+    assert_eq!(
+        staged,
+        service.snapshot(session, 100, None, &activity).unwrap()
+    );
 
     let at_floor = service
         .snapshot(

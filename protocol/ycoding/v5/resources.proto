@@ -400,6 +400,7 @@ enum ProviderRequest_ReportInput_group {
   PROVIDERREQUEST_REPORTINPUT_GROUP_PROFILE = 12 [(ycoding.v5.domain_label) = "profile"];
   PROVIDERREQUEST_REPORTINPUT_GROUP_PROMPT = 13 [(ycoding.v5.domain_label) = "prompt"];
   PROVIDERREQUEST_REPORTINPUT_GROUP_TASK = 14 [(ycoding.v5.domain_label) = "task"];
+  PROVIDERREQUEST_REPORTINPUT_GROUP_SOURCE = 15 [(ycoding.v5.domain_label) = "source"];
 }
 
 enum ProviderRequest_ReportInput_sort {

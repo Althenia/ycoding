@@ -153,6 +153,7 @@ export type UsageMetricsView = {
   readonly cost?: number
   readonly costProvenance?: "recorded" | "current_catalog"
   readonly costCoverage?: UsageCostCoverageView
+  readonly usageReportedRequests?: number
   readonly cacheReadReported?: boolean
 }
 export type UsageCostView = UsageCostCoverageView & {
@@ -166,7 +167,7 @@ export type UsageBreakdownView = {
   readonly cost: UsageCostView
 }
 export type UsageHelperView = UsageBreakdownView & {
-  readonly source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt"
+  readonly source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt" | "harness-probe" | "harness-propose" | "harness-compose" | "harness-reflect"
 }
 type UsageUnitCostView = {
   readonly status: "settled" | "so-far"
@@ -270,6 +271,7 @@ export type UsageGroupView =
   | "profile"
   | "prompt"
   | "task"
+  | "source"
 export type UsageReportDimensionsView =
   | { readonly group: "provider"; readonly providerID: string }
   | {

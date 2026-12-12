@@ -245,10 +245,10 @@ macro_rules! table {
     ($table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* $(,)? }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
         table!(@codec 1, 1, $table, $record, $name, { $($field:$ty),* }, {}, $r, $primary, $indexes, $index, $index_key, $validate, $tx, $references);
     };
-    (versioned, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* $(,)? }, $added:ident: $added_ty:ty, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
-        table!(@codec 2, 1 | 2, $table, $record, $name, { $($field:$ty),* }, { $added:$added_ty }, $r, $primary, $indexes, $index, $index_key, $validate, $tx, $references);
+    (versioned $current:literal, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* $(,)? }, { $($since:literal => $added:ident: $added_ty:ty),* $(,)? }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
+        table!(@codec $current, 1..=$current, $table, $record, $name, { $($field:$ty),* }, { $($since => $added:$added_ty),* }, $r, $primary, $indexes, $index, $index_key, $validate, $tx, $references);
     };
-    (@codec $version:literal, $accepted:pat, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* }, { $($added:ident: $added_ty:ty),* }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
+    (@codec $version:literal, $accepted:pat, $table:ident, $record:ident, $name:literal, { $($field:ident: $ty:ty),* }, { $($since:literal => $added:ident: $added_ty:ty),* }, $r:ident, $primary:expr, $indexes:expr, $index:ident, $index_key:expr, $validate:expr, $tx:ident, $references:block) => {
         #[derive(Clone, Debug, PartialEq)]
         pub struct $record { $(pub $field: $ty,)* $(pub $added: $added_ty),* }
         pub struct $table;
@@ -269,7 +269,7 @@ macro_rules! table {
                     .map_err(|_| crate::Error::Incompatible("domain record version"))?;
                 if !matches!(version, $accepted) { return Err(crate::Error::Incompatible("domain record version")); }
                 let mut input: &[u8] = &body;
-                let record = $record { $($field: <$ty as crate::session::codec::Field>::decode(&mut input)?,)* $($added: if version == 1 { None } else { <$added_ty as crate::session::codec::Field>::decode(&mut input)? }),* };
+                let record = $record { $($field: <$ty as crate::session::codec::Field>::decode(&mut input)?,)* $($added: if version < $since { None } else { <$added_ty as crate::session::codec::Field>::decode(&mut input)? }),* };
                 if !input.is_empty() { return Err(crate::Error::Incompatible("trailing domain record bytes")); }
                 Self::validate(&record)?;
                 Ok(record)
@@ -305,12 +305,12 @@ mod tests {
     mod inner {
         use ycoding_schema::LosslessString;
         table!(
-            versioned,
+            versioned 2,
             SampleTable,
             SampleRow,
             "test_codec_sample",
             { id: LosslessString, body: LosslessString },
-            extra: Option<LosslessString>,
+            { 2 => extra: Option<LosslessString> },
             r,
             super::key(&r.id),
             &[],

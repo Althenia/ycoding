@@ -59,6 +59,7 @@ fn fact(
         continuation: "full".into(),
         invalidation: "first-request".into(),
         prompt_cache_key: "synthetic".into(),
+        usage_reported: Some(1),
         cache_read_reported: None,
         tokens: Document::new(
             parse_json(r#"{"input":10,"output":20,"reasoning":5,"cache":{"read":3,"write":4}}"#)

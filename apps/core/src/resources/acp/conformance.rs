@@ -1046,6 +1046,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
             ("thought_level".into(), "low".into()),
         ];
         let agent = async {
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","used":-1,"size":42}}})).await;
             peer.send(usage_update(1_048_576)).await;
             peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"unknown_future_update","x":1}}})).await;
             peer.send(config_update("gemini-4-neon", "low")).await;

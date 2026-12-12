@@ -1761,12 +1761,14 @@ async fn finish_prompt(
     finish(sender, reason, prompt_usage(&response.usage), context).await
 }
 
-#[cfg(unix)]
 const MAX_TOKEN_COUNT: u64 = (1 << 53) - 1;
 
-#[cfg(unix)]
 fn token_count(value: &Value) -> Option<u64> {
     value.as_u64().filter(|&value| value <= MAX_TOKEN_COUNT)
+}
+
+pub(super) fn context_counts(update: &Value) -> Option<(u64, u64)> {
+    token_count(&update["used"]).zip(token_count(&update["size"]))
 }
 
 #[cfg(unix)]
@@ -2422,9 +2424,8 @@ async fn handle_session_update(
         return Ok(());
     };
     if kind == "usage_update" {
-        let update = &message.params["update"];
-        if let Some(sample) =
-            token_count(&update["used"]).zip(token_count(&update["size"]).filter(|&size| size > 0))
+        if let Some(sample) = context_counts(&message.params["update"])
+            && sample.1 > 0
         {
             state.context = Some(sample);
         }

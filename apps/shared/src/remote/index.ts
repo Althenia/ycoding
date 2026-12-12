@@ -996,7 +996,7 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
 }
 
 function validUsageReportInput(input: unknown, sessionScoped = false): boolean {
-  if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(input.group) ||
+  if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task", "source"].includes(input.group) ||
     Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort", ...(sessionScoped ? ["scope"] : [])].includes(key))) return false
   if (input.scope !== undefined && input.scope !== "session" && input.scope !== "subtree") return false
   const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
@@ -1777,6 +1777,7 @@ export type RemoteUsageProvidersValue = { readonly data: readonly RemoteUsagePro
 export type RemoteUsageMetrics = { readonly logical: number; readonly physical: number; readonly helpers: number;
   readonly continued: number; readonly fallback: number; readonly tokens: RemoteUsageTokens;
   readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean;
+  readonly usageReportedRequests?: number;
   readonly costCoverage?: RemoteUsageCostCoverage;
   readonly outcomes?: { readonly completed: number; readonly failed: number; readonly cancelled: number } }
 export type RemoteUsageCostCoverage = { readonly pricedRequests: number; readonly unpricedRequests: number }
@@ -1789,7 +1790,7 @@ export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
   readonly latestInvalidation?: string; readonly latestNamespace?: string;
   readonly latestTiming?: { readonly promptEvalDurationNs?: number; readonly generationDurationNs?: number; readonly loadDurationNs?: number } } }
 export type RemoteUsageGroup = "model" | "hour" | "day" | "month" | "session" | "project" | "agent" |
-  "provider" | "provider-profile-model" | "provider-model" | "model-id" | "profile" | "prompt" | "task"
+  "provider" | "provider-profile-model" | "provider-model" | "model-id" | "profile" | "prompt" | "task" | "source"
 export type RemoteUsageReportInput = { readonly group: RemoteUsageGroup; readonly timeZone?: string; readonly from?: number; readonly to?: number;
   readonly providerID?: string; readonly profile?: string; readonly modelID?: string; readonly selectedEffort?: string;
   readonly offset?: number; readonly limit?: number;
@@ -1820,7 +1821,7 @@ export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUs
 
 export type RemoteUsageCost = RemoteUsageCostCoverage & { readonly total?: number; readonly known?: number; readonly provenance?: "recorded" | "current_catalog" }
 export type RemoteUsageBreakdown = { readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cost: RemoteUsageCost }
-export type RemoteUsageHelper = RemoteUsageBreakdown & { readonly source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt" }
+export type RemoteUsageHelper = RemoteUsageBreakdown & { readonly source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt" | "harness-probe" | "harness-propose" | "harness-compose" | "harness-reflect" }
 export type RemoteUsagePromptInput = { readonly inputIDs: readonly string[] }
 export type RemoteUsageTaskInput = { readonly sessionIDs: readonly string[] }
 export type RemoteUsagePromptCost = { readonly anchor: RemoteUsageAnchor; readonly status: "settled" | "so-far";

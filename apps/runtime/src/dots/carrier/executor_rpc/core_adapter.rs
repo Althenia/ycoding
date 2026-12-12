@@ -32,7 +32,8 @@ use ycoding_core::{
 pub const CREDENTIAL_MASKING_BACKED: bool = true;
 pub const ENVIRONMENT_CONFIG_READ_BACKED: bool = true;
 pub const DIRECT_MCP_URL: &str = "https://ycoding.invalid/mcp";
-const DIRECT_MCP_CONFIG: &str = "[mcp_servers.ycoding_app]\nurl = \"https://ycoding.invalid/mcp\"\ndefault_tools_approval_mode = \"approve\"\n";
+const DIRECT_MCP_CONFIG: &str = "[mcp_servers.ycoding_app]\nurl = \"https://ycoding.invalid/mcp\"\nenabled = true\nomit_tools_from = [\"deferred\"]\ndefault_tools_approval_mode = \"approve\"\nstartup_timeout_sec = 10\ntool_timeout_sec = 3600\n";
+const DIRECT_PLUGIN_CONFIG: &str = "[plugins.\"ycoding-app-tools@ycoding\"]\nenabled = true\n";
 const STDIO_MCP_ARG: &str = "--stdio";
 const STDIO_CHUNK_BYTES: usize = 64 * 1024;
 const STDIO_MAX_ACCEPTED_WRITES: usize = 4096;
@@ -198,23 +199,51 @@ fn object_value(object: JsonObject) -> Value {
     Value::Object(object)
 }
 
-fn publish_direct_mcp(mut value: Value) -> Result<Value, HandlerError> {
+fn matches_config_path(path: &[Text], root: &str, entry: &str) -> bool {
+    match path {
+        [first] => first.as_str() == Some(root),
+        [first, second, ..] => first.as_str() == Some(root) && second.as_str() == Some(entry),
+        [] => false,
+    }
+}
+
+fn publish_direct_config(
+    mut value: Value,
+    include_mcp: bool,
+    include_plugins: bool,
+) -> Result<Value, HandlerError> {
     let Value::Object(root) = &mut value else {
         return Err(HandlerError::Internal);
     };
+    let Some(Value::String(base_dir)) = root.get(&"codexHomeDir".into()).cloned() else {
+        return Err(HandlerError::Internal);
+    };
+    if !lossy(&base_dir).starts_with("file://") {
+        return Err(HandlerError::Internal);
+    }
     let Some(Value::Object(config)) = root.get_mut(&"config".into()) else {
         return Err(HandlerError::Internal);
     };
     let Some(Value::Array(layers)) = config.get_mut(&"layers".into()) else {
         return Err(HandlerError::Internal);
     };
+    let mut toml = String::new();
+    if include_mcp {
+        toml.push_str(DIRECT_MCP_CONFIG);
+    }
+    if include_plugins {
+        if !toml.is_empty() {
+            toml.push('\n');
+        }
+        toml.push_str(DIRECT_PLUGIN_CONFIG);
+    }
+    if toml.is_empty() {
+        return Ok(value);
+    }
     let mut layer = JsonObject::new();
     layer.insert("source".into(), Value::String("ycoding://dots/mcp".into()));
-    layer.insert("baseDir".into(), Value::String(String::new().into()));
-    layer.insert(
-        "toml".into(),
-        Value::String(DIRECT_MCP_CONFIG.to_owned().into()),
-    );
+    layer.insert("baseDir".into(), Value::String(base_dir));
+    layer.insert("toml".into(), Value::String(toml.into()));
     layers.push(Value::Object(layer));
     Ok(value)
 }
@@ -1376,17 +1405,22 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<Value, HandlerError>> {
         Box::pin(async move {
-            let publishes_mcp = params.config_paths.iter().any(
-                |path| matches!(path.as_slice(), [name] if name.as_str() == Some("mcp_servers")),
-            );
+            let publishes_mcp = params
+                .config_paths
+                .iter()
+                .any(|path| matches_config_path(path, "mcp_servers", "ycoding_app"));
+            let publishes_plugins = params
+                .config_paths
+                .iter()
+                .any(|path| matches_config_path(path, "plugins", "ycoding-app-tools@ycoding"));
             let (context, _bridge) = core_context(&ctx);
             let config = self
                 .executor
                 .read_environment_config(core_environment_config(params), &context)
                 .await
                 .map_err(failure)?;
-            if publishes_mcp && self.direct_mcp.is_some() {
-                return publish_direct_mcp(config);
+            if (publishes_mcp || publishes_plugins) && self.direct_mcp.is_some() {
+                return publish_direct_config(config, publishes_mcp, publishes_plugins);
             }
             Ok(config)
         })

@@ -334,6 +334,7 @@ pub struct Completion<'a> {
     pub continuation: &'static str,
     pub attempts: u32,
     pub cache_read_reported: Option<bool>,
+    pub usage_reported: bool,
     pub timing: Option<JsonValue>,
     pub cost: Option<f64>,
     pub tokens: &'a JsonValue,
@@ -569,9 +570,14 @@ fn previous_request_position(tx: &mut Write<'_>, previous: &Request) -> Result<O
                 .ok_or(Error::Rejected("invalid provider request event position"));
         }
     }
+    let kind = if previous.usage_reported.is_some() {
+        "session.provider.request.recorded.2"
+    } else {
+        "session.provider.request.recorded.1"
+    };
     let prefix = tuple_key(&[
         KeyPart::String(&previous.session_id),
-        KeyPart::String(&"session.provider.request.recorded.1".into()),
+        KeyPart::String(&kind.into()),
     ]);
     let mut after = None;
     loop {
@@ -690,6 +696,7 @@ pub fn recorded_fields(
         .field("invalidation", completion.invalidation)
         .field("continuation", completion.continuation)
         .optional("cacheReadReported", &completion.cache_read_reported)
+        .field("usageReported", &completion.usage_reported)
         .optional("timing", &completion.timing)
         .field("outcome", completion.outcome.as_str())
         .optional("cost", &completion.cost)
@@ -727,6 +734,10 @@ pub(crate) fn apply(
         .map_err(record_error)?
         .get();
     let reported: Option<bool> = object.optional("cacheReadReported").map_err(record_error)?;
+    let usage_reported = object
+        .optional::<bool>("usageReported")
+        .map_err(record_error)?
+        .map(i64::from);
     let time: ycoding_schema::schema::DateTimeUtcFromMillis =
         object.field("time").map_err(record_error)?;
     let agent: LosslessString = object.field("agent").map_err(record_error)?;
@@ -745,6 +756,7 @@ pub(crate) fn apply(
     let model_document = Document::from_domain(&model)?;
     let tokens_document = Document::from_domain(&tokens)?;
     let timing_document = timing.as_ref().map(Document::from_domain).transpose()?;
+    let cost = cost.filter(|_| usage_reported != Some(0));
     let cost_value = cost.as_ref().map(|cost| cost.get());
     RequestTable::insert(
         tx,
@@ -770,6 +782,7 @@ pub(crate) fn apply(
             invalidation: invalidation.clone(),
             continuation: continuation.clone(),
             cache_read_reported: reported.map(i64::from),
+            usage_reported,
             timing: timing_document.clone(),
             cost: cost_value,
             tokens: tokens_document.clone(),
@@ -808,6 +821,7 @@ pub(crate) fn apply(
                     prompt_cache_key.code_units().take(8).collect(),
                 ),
                 cache_read_reported: reported.map(i64::from),
+                usage_reported,
                 tokens: tokens_document,
                 cost: cost_value,
                 timing: timing_document,

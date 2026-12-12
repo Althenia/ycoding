@@ -328,6 +328,7 @@ fn request(id: &str, session: &str, order: i64, cost: f64) -> Request {
         attempts: 1,
         invalidation: "first-request".into(),
         continuation: "full".into(),
+        usage_reported: Some(1),
         cache_read_reported: Some(1),
         timing: None,
         cost: Some(cost),
@@ -389,6 +390,7 @@ async fn insert_usage(usage: &mut Usage, from: usize, to: usize, sessions: &[&st
                             prompt_cache_key: LosslessString::from_utf16(
                                 ledger.prompt_cache_key.code_units().take(8).collect(),
                             ),
+                            usage_reported: Some(1),
                             cache_read_reported: ledger.cache_read_reported,
                             tokens: ledger.tokens,
                             cost: ledger.cost,
@@ -523,6 +525,7 @@ fn snapshot_request(session: &str) -> Vec<u8> {
         query: v5::SessionSnapshotQuery {
             limit: Some(100),
             before: None,
+            known_head: None,
         },
     }
     .encode_to_vec()
@@ -1060,6 +1063,7 @@ fn page_request(session: &str, before: Option<&str>) -> Vec<u8> {
         query: v5::SessionSnapshotQuery {
             limit: Some(PAGE),
             before: before.map(text),
+            known_head: None,
         },
     }
     .encode_to_vec()

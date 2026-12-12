@@ -24,7 +24,7 @@ pub async fn get(
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     Ok(v5::SessionAutonomyGetResult {
-        data: view(core, &id).await?,
+        data: view(core, &id, false).await?,
     })
 }
 
@@ -125,7 +125,7 @@ pub async fn set(
     }
     .map_err(failure)?;
     Ok(v5::SessionAutonomySetResult {
-        data: view(core, &id).await?,
+        data: view(core, &id, true).await?,
     })
 }
 
@@ -212,18 +212,52 @@ async fn accept(
 async fn view(
     core: &crate::Core,
     id: &ycoding_core::ycoding_schema::session::Id,
+    mutation: bool,
 ) -> Result<v5::SessionAutonomyView, Failure> {
     let autonomy = core.autonomy.clone();
     let lookup = id.clone();
-    let (state, revision, resolved) =
-        ycoding_core::exec::spawn_blocking(move || autonomy.view(&lookup))
-            .await
+    let work = move || autonomy.view(&lookup);
+    let view = if mutation {
+        ycoding_core::exec::spawn_blocking(work)
+    } else {
+        ycoding_core::exec::spawn_read_blocking(work)
+    };
+    let (state, revision, resolved) = view
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+        .map_err(failure)?;
+    let guardrails_enabled = if mutation {
+        core.locations
+            .session_async(id)
+            .await?
+            .1
+            .guardrails
+            .enabled()
+    } else {
+        let entry = core
+            .sessions
+            .get_cached(id)
             .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-            .map_err(failure)?;
-    let (_, services) = core.locations.session_async(id).await?;
+            .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
+        let locations = core.locations.clone();
+        let configuration = core.configuration.clone();
+        ycoding_core::exec::spawn_read_blocking(move || {
+            if let Some(services) = locations.cached_session_services(&entry.info)? {
+                return Ok(services.guardrails.enabled());
+            }
+            let unavailable = || Failure::Unavailable("Session guardrail configuration unavailable".into());
+            let configuration = configuration.ok_or_else(unavailable)?;
+            let location = &entry.info.location;
+            let info = locations.info(location.directory.as_lossless(), location.workspace_id.as_ref().map(|id| id.as_lossless()))?;
+            let configuration = configuration(&info).map_err(|_| unavailable())?;
+            Ok(!matches!(configuration.latest("guardrails"),
+                Some(ycoding_core::ycoding_schema::JsonValue::Object(settings))
+                    if settings.get(&"enabled".into()) == Some(&ycoding_core::ycoding_schema::JsonValue::Bool(false))))
+        }).await.map_err(|_| Failure::Unavailable("Session guardrail configuration unavailable".into()))??
+    };
     let mut view = convert::autonomy_view(
         &state,
-        convert::autonomy_effective(&resolved, services.guardrails.enabled()),
+        convert::autonomy_effective(&resolved, guardrails_enabled),
     );
     view.revision = Some(revision as u64);
     Ok(view)

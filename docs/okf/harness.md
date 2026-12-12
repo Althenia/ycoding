@@ -11,8 +11,8 @@ tags:
 - guidance-not-permission
 - worktree-sharing
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:01:42Z'
+  by: agent:ycoding
+  at: '2026-12-11T07:53:25Z'
 verified: []
 sources:
 - id: harness-doc
@@ -45,6 +45,12 @@ sources:
   resource: repo:///apps/runtime/src/production.rs
 - id: launch
   resource: repo:///apps/runtime/src/launch.rs
+- id: comparison
+  resource: repo:///apps/core/src/harness/comparison.rs
+- id: session-removal
+  resource: repo:///apps/core/src/session/removal.rs
+- id: session-cleanups
+  resource: repo:///apps/core/src/session/cleanups.rs
 ---
 
 ## Relationship to the Research
@@ -66,8 +72,8 @@ The baseline dry-runs the task text under the starting harness, and the proposer
 Authorization checks every edit against the ceiling, and a candidate with any rejected edit is dropped whole.[^engine][^rules]
 Each remaining candidate is probed in chunks of up to `max_concurrency`, and `sequential` mode probes one at a time.[^engine]
 Composition keeps an edit only when a probed candidate contains it and a contrast with non-empty `better` evidence and a non-empty observation supports it, and it authorizes the edit again.[^engine]
-The production runtime then probes the composed revision again and drops the edits when that verification fails.[^engine][^production]
-Adoption publishes the verified edits as a child version against the head read at the start, and a conflict leaves the run on its starting harness.[^engine]
+The production runtime probes the exact composition again and records an advisory verdict; a dry run cannot publish a version or install proposed guidance.[^engine][^production][^harness-doc]
+An independent fixture oracle can exercise adoption against an isolated version store; publication still compares against the head read at the start.[^engine][^harness-doc]
 After the run settles, the runner reflects, and the engine records experiences whose cues, lessons and evidence it normalizes.[^hooks][^engine]
 
 ## Components
@@ -77,7 +83,7 @@ Every item renders as a part headed `## Harness <component>` followed by `### <k
 
 ## Modes
 
-YCoding's `adaptive` mode optimizes only when the baseline outcome is not completed or its signal count reaches `min_signals`, `parallel` always optimizes in one round, `sequential` runs up to `max_depth` rounds with one probe at a time and publishes only the final result, and `disabled` runs nothing.[^engine][^harness-doc]
+YCoding requires a completed native baseline to compare. Adaptive mode screens it using the signal threshold or recalled, settled failure evidence; parallel mode evaluates one round; sequential mode runs one probe at a time and needs a verified revision to start another round. Disabled mode runs nothing.[^engine][^harness-doc]
 A configured `harness` object defaults to mode `sequential`, 1 candidate per round, 2 concurrent probes, 1 round, 200,000 tokens, 600,000 ms of latency, `min_signals` 2 and `recall_limit` 5.[^settings][^config]
 YCoding installs harness hooks only for a Location in a Git repository whose `harness` object is present, enabled and not in `disabled` mode.[^harness-doc][^production]
 
@@ -91,8 +97,17 @@ The YCoding runtime stores versions under `<data>/repositories/<repo_id>/harness
 
 The YCoding ceiling lists the skill, agent, plugin and script keys that an edit may set or remove, limits one item to 4,096 bytes and a harness to 64 items by default, requires a rationale on every edit, and lets a guardrail item be added but never replaced or removed.[^rules][^config]
 Reflection evidence comes from the runtime and not from the model: the runner builds references from settled tool calls and Goal status, and the model can cite only those exact references.[^harness-doc][^engine]
-An experience with no matching citation is stored as assumed with its confidence capped at 0.5, and only observed experiences with stored evidence reach later guidance.[^engine][^hooks]
+An experience must cite a settled fact, not just an observation, Session or Step identifier. Without a matching fact it is assumed, capped at 0.5, and excluded from later guidance.[^engine][^hooks]
+Local paired reports link opaque finding, candidate and composition IDs and distinguish missing evidence, advisory dry runs and fixture verification. They neither attest to imported claims nor approve an edit.[^harness-doc]
 The harness reads the operator approval file `approvals.json` and has no code path that writes it.[^harness-doc]
+
+## Paired Dry-Run Evidence
+
+A native comparison records the measured baseline and candidate outcomes, estimated tokens and elapsed time for a matched dry run. Unavailable or unmeasured pairs do not produce a delta. Composition verification records which eligible candidates supplied its edits. Comparison receipts contain no Session or run identifiers. Managed cleanup runs at startup, hourly and before comparison writes; it removes owned legacy receipts that carry a Session or run link, expires receipts after seven days, and keeps at most 256 completed receipts per repository. This sweep does not depend on Session deletion or alter independent operator knowledge.[^harness-doc][^comparison][^session-cleanups][^session-removal]
+
+`harness report` refuses native receipts that lack a current recording time or contain a legacy Session or run identifier. It does not modify the input file.[^harness-doc][^comparison]
+
+`harness report` separates synthetic fixtures from observed pairs, reports no measured monetary cost for native estimates, and never establishes task-quality improvement or authorizes an adoption. Operational preparation timing, round counts and guidance byte counts describe activity rather than quality.[^harness-doc]
 
 ## Guidance Is Not Permission
 
@@ -120,4 +135,7 @@ Canonical resource adoption and Rust plugin initialization run only through the 
 [^config]: repo:///apps/core/src/session/harness_config.rs
 [^store]: repo:///apps/core/src/harness/store.rs
 [^worktree]: repo:///apps/core/src/platform/worktree/mod.rs
+[^comparison]: repo:///apps/core/src/harness/comparison.rs
+[^session-cleanups]: repo:///apps/core/src/session/cleanups.rs
+[^session-removal]: repo:///apps/core/src/session/removal.rs
 [^launch]: repo:///apps/runtime/src/launch.rs

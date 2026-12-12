@@ -5,7 +5,7 @@ use ycoding_schema::{
     session_message,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
+    Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     session::{
         Document, Event, EventTable, InstructionState, InstructionStateTable, MessageTable,
         Session, SessionTable,
@@ -14,6 +14,7 @@ use ycoding_store::{
 };
 
 const UPDATE: &str = "session.instructions.updated.2";
+const EVENT_TYPE_INDEX: &str = "event_aggregate_type_seq_idx";
 const RELEVANT: &[&str] = &[
     UPDATE,
     "session.compaction.ended.1",
@@ -25,6 +26,68 @@ const RELEVANT: &[&str] = &[
 enum Reader<'a, 'b> {
     Snapshot(&'a Snapshot),
     Transaction(&'a mut Write<'b>),
+}
+
+struct EventBounds {
+    prefix: Vec<u8>,
+    lower: Bound<Vec<u8>>,
+    upper: Bound<Vec<u8>>,
+}
+
+impl EventBounds {
+    fn new(id: &session::Id, type_: &str, lower: Bound<i64>, upper: Bound<i64>) -> Self {
+        let type_ = type_.into();
+        let prefix = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::String(&type_)]);
+        let bound = |seq| {
+            tuple_key(&[
+                KeyPart::String(id.as_lossless()),
+                KeyPart::String(&type_),
+                KeyPart::I64(seq),
+            ])
+        };
+        Self {
+            prefix,
+            lower: lower.map(bound),
+            upper: upper.map(bound),
+        }
+    }
+
+    fn query<'a>(
+        &'a self,
+        order: IndexOrder,
+        after: Option<&'a IndexCursor>,
+        limit: usize,
+    ) -> IndexQuery<'a> {
+        IndexQuery {
+            lower: self.lower.as_ref().map(Vec::as_slice),
+            upper: self.upper.as_ref().map(Vec::as_slice),
+            prefix: Some(&self.prefix),
+            order,
+            after,
+            limit,
+        }
+    }
+
+    fn has_event(&self, snapshot: &Snapshot) -> Result<bool, Error> {
+        let cursors = snapshot.index_cursors::<EventTable>(
+            EVENT_TYPE_INDEX,
+            self.query(IndexOrder::Descending, None, 1),
+        )?;
+        let Some(cursor) = cursors.first() else {
+            return Ok(false);
+        };
+        if !cursor
+            .logical_key
+            .strip_prefix(self.prefix.as_slice())
+            .and_then(|key| key.strip_prefix(&[2]))
+            .is_some_and(|seq| seq.len() == size_of::<i64>())
+        {
+            return Err(Error::Incompatible(
+                "invalid instruction event sequence index",
+            ));
+        }
+        Ok(true)
+    }
 }
 
 impl Reader<'_, '_> {
@@ -42,35 +105,16 @@ impl Reader<'_, '_> {
         lower: Bound<i64>,
         upper: Bound<i64>,
     ) -> Result<Vec<Event>, Error> {
-        let type_ = type_.into();
-        let prefix = tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::String(&type_)]);
-        let bound = |seq| {
-            tuple_key(&[
-                KeyPart::String(id.as_lossless()),
-                KeyPart::String(&type_),
-                KeyPart::I64(seq),
-            ])
-        };
-        let lower = lower.map(bound);
-        let upper = upper.map(bound);
+        let bounds = EventBounds::new(id, type_, lower, upper);
         let mut after = None;
         let mut events = Vec::new();
         loop {
-            let query = IndexQuery {
-                lower: lower.as_ref().map(Vec::as_slice),
-                upper: upper.as_ref().map(Vec::as_slice),
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            };
+            let query = bounds.query(IndexOrder::Ascending, after.as_ref(), 128);
             let rows = match self {
                 Self::Snapshot(snapshot) => {
-                    snapshot.index_range::<EventTable>("event_aggregate_type_seq_idx", query)?
+                    snapshot.index_range::<EventTable>(EVENT_TYPE_INDEX, query)?
                 }
-                Self::Transaction(tx) => {
-                    tx.index_range::<EventTable>("event_aggregate_type_seq_idx", query)?
-                }
+                Self::Transaction(tx) => tx.index_range::<EventTable>(EVENT_TYPE_INDEX, query)?,
             };
             if rows.is_empty() {
                 return Ok(events);
@@ -121,12 +165,14 @@ impl Reader<'_, '_> {
     }
 }
 
+type Segment = (session::Id, Option<i64>);
+
 fn lineage(
     reader: &mut Reader<'_, '_>,
     id: &session::Id,
     through: Option<i64>,
     visited: &mut Vec<session::Id>,
-) -> Result<Vec<(session::Id, Option<i64>)>, Error> {
+) -> Result<Vec<Segment>, Error> {
     if visited.contains(id) {
         return Err(Error::Rejected("cyclic Session instruction lineage"));
     }
@@ -145,9 +191,18 @@ fn lineage(
     Ok(segments)
 }
 
+fn upper_bound(through: Option<i64>, before: Option<i64>) -> Bound<i64> {
+    match (through, before) {
+        (Some(through), Some(before)) if through < before => Bound::Included(through),
+        (_, Some(before)) => Bound::Excluded(before),
+        (Some(through), None) => Bound::Included(through),
+        (None, None) => Bound::Unbounded,
+    }
+}
+
 fn events(
     reader: &mut Reader<'_, '_>,
-    id: &session::Id,
+    segments: &[Segment],
     types: &[&str],
     after: Option<i64>,
     lower: Bound<i64>,
@@ -160,16 +215,11 @@ fn events(
         (lower, None) => lower,
     };
     let mut events = Vec::new();
-    for (id, through) in lineage(reader, id, None, &mut Vec::new())? {
-        let upper = match (through, before) {
-            (Some(through), Some(before)) if through < before => Bound::Included(through),
-            (_, Some(before)) => Bound::Excluded(before),
-            (Some(through), None) => Bound::Included(through),
-            (None, None) => Bound::Unbounded,
-        };
+    for (id, through) in segments {
+        let upper = upper_bound(*through, before);
         let mut rows = Vec::new();
         for type_ in types {
-            rows.extend(reader.events(&id, type_, lower, upper)?);
+            rows.extend(reader.events(id, type_, lower, upper)?);
         }
         rows.sort_by_key(|event| event.seq);
         events.extend(rows);
@@ -252,59 +302,46 @@ fn fold(
 }
 
 pub fn read(snapshot: &Snapshot, id: &session::Id) -> Result<Option<InstructionState>, Error> {
-    let checkpoints = Reader::Snapshot(snapshot).copied_checkpoints(id)?;
-    let cached = snapshot.get::<InstructionStateTable>(&key(id.as_lossless()))?;
-    if let Some(cached) = cached {
-        let mut stale = checkpoints
-            .last()
+    let segments = lineage(&mut Reader::Snapshot(snapshot), id, None, &mut Vec::new())?;
+    read_in(snapshot, id, &segments)
+}
+
+fn read_in(
+    snapshot: &Snapshot,
+    id: &session::Id,
+    segments: &[Segment],
+) -> Result<Option<InstructionState>, Error> {
+    let mut reader = Reader::Snapshot(snapshot);
+    let copied = (segments.len() > 1)
+        .then(|| reader.copied_checkpoints(id))
+        .transpose()?;
+    if let Some(cached) = snapshot.get::<InstructionStateTable>(&key(id.as_lossless()))? {
+        let mut stale = copied
+            .as_ref()
+            .and_then(|rows| rows.last())
             .is_some_and(|&seq| cached.epoch_start < seq);
-        for (owner, through) in lineage(&mut Reader::Snapshot(snapshot), id, None, &mut Vec::new())?
-        {
+        for (owner, through) in segments {
             for type_ in RELEVANT {
-                let type_ = (*type_).into();
-                let prefix = tuple_key(&[
-                    KeyPart::String(owner.as_lossless()),
-                    KeyPart::String(&type_),
-                ]);
-                let through = through.map(|seq| {
-                    tuple_key(&[
-                        KeyPart::String(owner.as_lossless()),
-                        KeyPart::String(&type_),
-                        KeyPart::I64(seq),
-                    ])
-                });
-                let newest = snapshot.index_cursors::<EventTable>(
-                    "event_aggregate_type_seq_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: through.as_deref().map_or(Bound::Unbounded, Bound::Included),
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Descending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?;
-                if let Some(newest) = newest.first() {
-                    let sequence = newest
-                        .logical_key
-                        .strip_prefix(prefix.as_slice())
-                        .and_then(|bytes| bytes.strip_prefix(&[2]))
-                        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                        .ok_or(Error::Incompatible(
-                            "invalid instruction event sequence index",
-                        ))?;
-                    stale |=
-                        ((u64::from_be_bytes(sequence) ^ (1 << 63)) as i64) > cached.through_seq;
-                }
+                stale |= EventBounds::new(
+                    owner,
+                    type_,
+                    Bound::Excluded(cached.through_seq),
+                    upper_bound(*through, None),
+                )
+                .has_event(snapshot)?;
             }
         }
         if !stale {
             return Ok(Some(cached));
         }
     }
+    let checkpoints = match copied {
+        Some(checkpoints) => checkpoints,
+        None => reader.copied_checkpoints(id)?,
+    };
     let rows = events(
-        &mut Reader::Snapshot(snapshot),
-        id,
+        &mut reader,
+        segments,
         RELEVANT,
         None,
         Bound::Unbounded,
@@ -319,12 +356,26 @@ pub fn notices(
     lower: Bound<i64>,
     before: Option<i64>,
 ) -> Result<Vec<Entry>, Error> {
-    let Some(state) = read(snapshot, id)? else {
+    let mut reader = Reader::Snapshot(snapshot);
+    let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
+    let candidate = segments
+        .iter()
+        .rev()
+        .map(|(owner, through)| {
+            EventBounds::new(owner, UPDATE, lower, upper_bound(*through, before))
+                .has_event(snapshot)
+        })
+        .find(|present| !matches!(present, Ok(false)))
+        .transpose()?;
+    if candidate.is_none() {
+        return Ok(Vec::new());
+    }
+    let Some(state) = read_in(snapshot, id, &segments)? else {
         return Ok(Vec::new());
     };
     events(
-        &mut Reader::Snapshot(snapshot),
-        id,
+        &mut reader,
+        &segments,
         &[UPDATE],
         Some(state.epoch_start),
         lower,
@@ -373,9 +424,11 @@ pub(crate) fn updates(
     id: &session::Id,
     after: i64,
 ) -> Result<Vec<Event>, Error> {
+    let mut reader = Reader::Snapshot(snapshot);
+    let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
     events(
-        &mut Reader::Snapshot(snapshot),
-        id,
+        &mut reader,
+        &segments,
         &[UPDATE],
         Some(after),
         Bound::Unbounded,
@@ -397,7 +450,15 @@ pub(crate) fn current(
 ) -> Result<Option<InstructionState>, Error> {
     let mut reader = Reader::Transaction(tx);
     let checkpoints = reader.copied_checkpoints(id)?;
-    let rows = events(&mut reader, id, RELEVANT, None, Bound::Unbounded, None)?;
+    let segments = lineage(&mut reader, id, None, &mut Vec::new())?;
+    let rows = events(
+        &mut reader,
+        &segments,
+        RELEVANT,
+        None,
+        Bound::Unbounded,
+        None,
+    )?;
     fold(id, &rows, &checkpoints)
 }
 

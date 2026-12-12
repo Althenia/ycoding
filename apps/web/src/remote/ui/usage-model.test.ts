@@ -1,21 +1,32 @@
 import { expect, test } from "bun:test"
-import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, usageBounds, settleUsageSection, usageReportInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
   key: label, label, logical: 2, physical: 3, helpers: 0, continued: 0, fallback: 0, tokens, cost, costProvenance,
 })
 
-test("a quota forecast belongs only to the matching provider, profile, window, native unit and observation", () => {
+test("request coverage distinguishes unavailable, partial, and reported zero", () => {
+  const empty = { ...row("helper"), tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }
+  expect(usageCoverage({ ...empty, usageReportedRequests: 0 })).toBe("No requests reported token usage")
+  expect(usageCoverage({ ...empty, usageReportedRequests: 1 })).toBe("Token usage partial: 1/2 requests reported")
+  expect(usageCoverage({ ...empty, usageReportedRequests: 2 })).toBeUndefined()
+  expect(reportCostText({ usageReportedRequests: 0, costCoverage: { pricedRequests: 0, unpricedRequests: 2 } })).toBe("$0.00 · incomplete")
+})
+
+test("a quota forecast uses its own observation in a uniquely paired dashboard window", () => {
   const window = { id: "week", label: "Weekly", unit: "percent" as const, used: 50 }
-  const provider: UsageProvider = { providerID: "openai", profile: "Work", label: "OpenAI", status: "available", source: "provider_api", stability: "stable", updatedAt: 600_000, windows: [window] }
+  const provider: UsageProvider = { providerID: "openai", profile: "Work", label: "OpenAI", status: "available", source: "provider_api", stability: "stable", updatedAt: 600_001, windows: [window] }
   const quota = { providerID: "openai", profile: "Work", windowID: "week", unit: "percent" as const, source: "provider_api" as const, stability: "stable" as const, updatedAt: 600_000, state: "estimated" as const, evidence: "medium" as const, method: "quota-delta-ema" as const, observedFrom: 0, observedTo: 600_000, ratePerHour: 10 }
-  expect(matchingQuotaForecast(provider, window, [quota])).toBe(quota)
-  expect(matchingQuotaForecast({ ...provider, providerID: "anthropic" }, window, [quota])).toBeUndefined()
-  expect(matchingQuotaForecast({ ...provider, profile: "Personal" }, window, [quota])).toBeUndefined()
-  expect(matchingQuotaForecast(provider, { ...window, id: "month" }, [quota])).toBeUndefined()
-  expect(matchingQuotaForecast(provider, { ...window, unit: "usd" }, [quota])).toBeUndefined()
-  expect(matchingQuotaForecast({ ...provider, updatedAt: 600_001 }, window, [quota])).toBeUndefined()
+  const match = (current: UsageProvider, candidate = window) => matchingQuotaForecast(current, candidate, [current], [quota])
+  expect(match(provider)).toBe(quota)
+  expect(match({ ...provider, providerID: "anthropic" })).toBeUndefined()
+  expect(match({ ...provider, profile: "Personal" })).toBeUndefined()
+  expect(match(provider, { ...window, id: "month" })).toBeUndefined()
+  expect(matchingQuotaForecast(provider, { ...window, unit: "usd" }, [provider], [quota])).toBeUndefined()
+  expect(match({ ...provider, status: "error" })).toBeUndefined()
+  expect(matchingQuotaForecast(provider, window, [provider, { ...provider, updatedAt: 600_000 }], [quota])).toBeUndefined()
+  expect(matchingQuotaForecast(provider, window, [provider], [quota, { ...quota, updatedAt: 599_000 }])).toBeUndefined()
 })
 
 test("quota omits unknown values and calculates pace against the elapsed period", () => {
@@ -61,6 +72,25 @@ test("provider token distributions preserve free, unpriced, partial and unpaged 
   const paged = providerDistribution({ ...report, rows: [rows[0], rows[2]], nextOffset: 2 }, [], "tokens")
   expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("")
   expect(paged.total).toBe(4080)
+})
+
+test("daily token subtotals keep request coverage without treating omitted coverage as complete", () => {
+  const now = Date.UTC(2026, 8, 27, 14)
+  const empty = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+  const report = { group: "day" as const, rows: [
+    { ...row("2026-09-25"), tokens: empty, usageReportedRequests: 0 },
+    { ...row("2026-09-26"), tokens: empty, usageReportedRequests: 2 },
+    row("2026-09-27"),
+  ], total: row("total"), rowCount: 3 }
+  const days = dailySpend(report, now)
+  expect(days.at(-3)).toMatchObject({ logical: 2, usageReportedRequests: 0 })
+  expect(days.at(-2)).toMatchObject({ logical: 2, usageReportedRequests: 2 })
+  expect(spendMetrics(days.slice(0, -1))).toMatchObject({ logical: 4, usageReportedRequests: 2 })
+  expect(spendMetrics(days).usageReportedRequests).toBeUndefined()
+  expect(tokenFigure(days.at(-3)!, 0)).toBeUndefined()
+  expect(tokenFigure(days.at(-2)!, 0)).toBe("0")
+  expect(tokenFigure(spendMetrics(days.slice(0, -1)), 0)).toBe("≥0")
+  expect(tokenFigure(days.at(-1)!, 0)).toBe("0")
 })
 
 test("daily spend uses UTC days, all token buckets, zeroes unknown cost, and labels only catalog estimates", () => {

@@ -36,6 +36,8 @@ pub const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<resources::RequestTable>(),
         TableDeclaration::of::<resources::UsageAnalyticsRequestTable>(),
         TableDeclaration::of::<resources::UsageTable>(),
+        TableDeclaration::of::<resources::ProviderQuotaSnapshotTable>(),
+        TableDeclaration::of::<resources::ProviderQuotaSampleTable>(),
         TableDeclaration::of::<resources::ContinuationGenerationTable>(),
         TableDeclaration::of::<resources::ContinuationTable>(),
         TableDeclaration::of::<resources::StateBlobTable>(),

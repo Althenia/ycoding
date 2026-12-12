@@ -29,7 +29,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
         return Catalog::new(1, BOOTSTRAP);
     }
     Catalog::new(
-        6,
+        7,
         CORE.get_or_init(|| {
             project::TABLES
                 .iter()

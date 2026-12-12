@@ -177,6 +177,7 @@ impl<'a> Spec<'a> {
             attempts: self.attempts,
             invalidation: "first-request".into(),
             continuation: self.continuation.into(),
+            usage_reported: Some(1),
             cache_read_reported: self.reported,
             timing: self
                 .timing
@@ -236,6 +237,7 @@ fn write_rows(store: &ycoding_store::Client, rows: Vec<Request>) {
                             prompt_cache_key: LosslessString::from_utf16(
                                 row.prompt_cache_key.code_units().take(8).collect(),
                             ),
+                            usage_reported: Some(1),
                             cache_read_reported: row.cache_read_reported,
                             tokens: row.tokens.clone(),
                             cost: row.cost,
