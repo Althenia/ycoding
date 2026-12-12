@@ -28,8 +28,10 @@ import { Global } from "@ycoding-ai/core/global"
 import { InstructionDiscovery } from "@ycoding-ai/core/instruction-discovery"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
 import { ModelsDev } from "@ycoding-ai/core/models-dev"
+import { ModelIncident } from "@ycoding-ai/core/model-incident/index"
 import { SessionRestart } from "@ycoding-ai/core/session/execution/restart"
 import { SessionOrchestration } from "@ycoding-ai/core/session/orchestration"
+import { SessionReview } from "@ycoding-ai/core/session/review"
 import { SessionOrchestrationNotifier } from "@ycoding-ai/core/session/orchestration-notifier"
 import { SessionRetention } from "@ycoding-ai/core/session/retention"
 import { PluginRuntime } from "@ycoding-ai/core/plugin/runtime"
@@ -56,11 +58,15 @@ import { processIdentityLayer } from "./process-identity"
 import { ServiceStatus } from "@ycoding-ai/protocol/groups/health"
 import { RemoteConnection } from "./remote-connection"
 import { TelemetryConsent } from "@ycoding-ai/core/telemetry-consent"
+import { RetentionSettings } from "@ycoding-ai/core/retention-settings"
+import { SessionMcpEvents } from "@ycoding-ai/core/mcp-events/index"
+import { McpEventsAuthorization } from "./mcp-events-authorization"
 
 const applicationServices = LayerNode.group([
   Database.node,
   EventRuntime.node,
   EventLogger.node,
+  SessionMcpEvents.node,
   httpClient,
   ToolOutputStore.cleanupNode,
   SessionRetention.node,
@@ -80,9 +86,12 @@ const applicationServices = LayerNode.group([
   LocationServiceMap.node,
   SessionRestart.node,
   SessionOrchestration.node,
+  SessionReview.node,
   SessionOrchestrationNotifier.node,
   KeepAwake.node,
   TelemetryConsent.node,
+  RetentionSettings.node,
+  ModelIncident.node,
 ])
 
 export function createRoutes(
@@ -118,11 +127,13 @@ function makeRoutes<AuthError, AuthServices>(
 ) {
   const pluginRuntimeCell = PluginRuntime.makeCell()
   const replacements: LayerNode.Replacements = [
+    [SessionMcpEvents.Authorization.node, McpEventsAuthorization.layer(remote)],
     [Database.node, Database.configured(options.database)],
     [ModelsDev.node, ModelsDev.configured({ ...options.models, client: options.client })],
     [Watcher.node, Watcher.configured({ enabled: options.fs?.filewatcher })],
     [FileSystemSearch.node, FileSystemSearch.configured({ fff: options.fs?.fff })],
     [Global.node, Global.layerWith(options.config?.directory ? { config: options.config.directory } : {})],
+    [RetentionSettings.node, RetentionSettings.configured({ file: options.config?.file, content: options.config?.content })],
     [
       Config.node,
       Config.configured({

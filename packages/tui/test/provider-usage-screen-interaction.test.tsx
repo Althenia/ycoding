@@ -206,7 +206,6 @@ async function route(url: URL, request: Request) {
       `/api/session/${sessionID}/permission`,
       `/api/session/${sessionID}/todo`,
       `/api/session/${sessionID}/skills`,
-      `/api/session/${sessionID}/subagent`,
       "/api/shell",
       "/api/mcp",
       "/api/integration",
@@ -235,6 +234,37 @@ async function waitFor(screen: Awaited<ReturnType<typeof renderScreen>>, text: s
   await until(() => screen.frame().includes(text))
   expect(screen.frame()).toContain(text)
 }
+
+test("backend, report, and recorded-consumption sections settle before a quota refresh", async () => {
+  const quotaGate = Promise.withResolvers<void>()
+  let quotaPending = false
+  let forecastReads = 0
+  const screen = await renderScreen({ width: 189, height: 69, args: { sessionID }, settle: "Message YCoding…", route: async (url, request) => {
+    if (url.pathname === "/api/provider/usage") { quotaPending = true; await quotaGate.promise; quotaPending = false }
+    if (url.pathname === "/api/provider/usage/forecast") {
+      forecastReads++
+      return json({ location, data: { asOf: Date.now(), localScope: "backend", quotas: [], localRates: [{ providerID: "openai", modelID: "independent-consumption", observedFrom: 1, observedTo: 60_001, tokensPerMinute: 456, coverage: { pricedRequests: 0, unpricedRequests: 1 } }] } })
+    }
+    return route(url, request)
+  } })
+  try {
+    await screen.input.pressKey("x", { ctrl: true })
+    await screen.input.pressKey("u", { shift: true })
+    await waitFor(screen, "Backend-wide model")
+    await until(() => quotaPending)
+    await screen.input.pressKey("ARROW_RIGHT")
+    await waitFor(screen, "independent-consumption")
+    expect(forecastReads).toBeGreaterThan(0)
+    expect(screen.frame()).not.toContain("Recorded consumption unreported")
+    expect(quotaPending).toBe(true)
+    await screen.input.pressKey("ARROW_RIGHT")
+    await waitFor(screen, "Keyboard Model 01")
+    expect(quotaPending).toBe(true)
+  } finally {
+    quotaGate.resolve()
+    await screen.dispose()
+  }
+}, 30_000)
 
 test("opens provider usage without submitting a draft and returns by keyboard or mouse", async () => {
   const screen = await renderScreen({ width: 120, height: 40, args: { sessionID }, route, settle: "Message YCoding…" })
@@ -322,11 +352,33 @@ test.each([80, 189])(
   "uses Tokscale-style keyboard navigation through the real Usage route at %i columns",
   async (width) => {
     reportCalls.length = 0
+    const releaseStats = Promise.withResolvers<void>()
+    const statsRecorded = Promise.withResolvers<void>()
+    let statsVisits = 0
+    let statsPending = false
     const screen = await renderScreen({
       width,
       height: width === 80 ? 24 : 69,
       args: { sessionID },
-      route,
+      route: async (url, request) => {
+        if (url.pathname !== "/api/usage/report") return route(url, request)
+        const group = url.searchParams.get("group")
+        // On the return to Stats, deliver its daily request after the next Projects request.
+        // Concurrent requests from the previous view need not reach the fixture in view order.
+        if (group === "day" && url.searchParams.get("limit") === "200" && ++statsVisits === 2) {
+          statsPending = true
+          await releaseStats.promise
+          const response = await route(url, request)
+          statsRecorded.resolve()
+          return response
+        }
+        const response = await route(url, request)
+        if (group === "project" && statsPending) {
+          releaseStats.resolve()
+          await statsRecorded.promise
+        }
+        return response
+      },
       settle: "Message YCoding…",
     })
     const waitForGroup = async (group: string) => {
@@ -384,8 +436,14 @@ test.each([80, 189])(
       await waitFor(screen, "Keyboard agent")
       await screen.input.pressKey("TAB", { shift: true })
       await waitFor(screen, "Activity graph")
+      await until(() => statsPending)
+      const projectStart = reportCalls.length
       await screen.input.pressKey("ARROW_LEFT")
-      await waitForGroup("project")
+      await until(() => reportCalls.slice(projectStart).some((query) => query.get("group") === "project"))
+      expect(reportCalls.slice(projectStart).some((query) => query.get("group") === "project")).toBe(true)
+      await waitFor(screen, "Keyboard project")
+      const delivered = reportCalls.slice(projectStart).map((query) => query.get("group"))
+      expect(delivered.indexOf("day")).toBeGreaterThan(delivered.indexOf("project"))
       const reads = reportCalls.length
       await screen.input.pressKey("r")
       await until(() => reportCalls.length > reads)
@@ -395,8 +453,84 @@ test.each([80, 189])(
       await waitFor(screen, "retain keyboard draft")
       expect(prompts).toEqual([])
     } finally {
+      releaseStats.resolve()
       await screen.dispose()
     }
   },
   60_000,
 )
+
+const incidentCalls = { report: [] as URLSearchParams[], recent: [] as URLSearchParams[], guidance: [] as URLSearchParams[], clear: [] as URLSearchParams[] }
+
+function incidentRoute(guidance: { text?: string }) {
+  return (url: URL, request: Request) => {
+    if (url.pathname === "/api/incident/report") {
+      incidentCalls.report.push(new URLSearchParams(url.searchParams))
+      return json({
+        data: {
+          rows: [{ providerID: "openai", modelID: "gpt-5.6", fallbacks: 3, escalated: 2, rejected: 1, last: Date.UTC(2026, 8, 22, 11, 30) }],
+          groups: 1,
+        },
+      })
+    }
+    if (url.pathname === "/api/incident/recent") {
+      incidentCalls.recent.push(new URLSearchParams(url.searchParams))
+      return json({
+        data: {
+          items: [{ id: "inc_1", time: Date.UTC(2026, 8, 22, 11, 30), kind: "fallback", category: "rate_limit", ruleIDs: [], agent: "build" }],
+        },
+      })
+    }
+    if (url.pathname === "/api/incident/guidance" && request.method === "DELETE") {
+      incidentCalls.clear.push(new URLSearchParams(url.searchParams))
+      delete guidance.text
+      return json({ data: { clearedAt: Date.UTC(2026, 8, 22, 12), enabled: true } })
+    }
+    if (url.pathname === "/api/incident/guidance") {
+      incidentCalls.guidance.push(new URLSearchParams(url.searchParams))
+      return json({ data: { ...(guidance.text ? { text: guidance.text } : {}), enabled: true } })
+    }
+    return route(url, request)
+  }
+}
+
+test("reaches Incidents in the real Usage route and clears guidance on a second ctrl+d without exiting the app", async () => {
+  for (const calls of Object.values(incidentCalls)) calls.length = 0
+  const guidance = { text: "Prefer a smaller model after repeated rate limits." }
+  const screen = await renderScreen({ width: 160, height: 60, args: { sessionID }, route: incidentRoute(guidance), settle: "Message YCoding…" })
+  try {
+    await screen.waitForEventStream()
+    await screen.input.pressKey("x", { ctrl: true })
+    await screen.input.pressKey("u", { shift: true })
+    await waitFor(screen, "Overview")
+    await screen.input.pressKey("ARROW_LEFT")
+    await waitFor(screen, "FALLBACKS")
+    await waitFor(screen, "Prefer a smaller model after repeated rate limits.")
+    expect(incidentCalls.report[0]?.get("group")).toBe("model")
+    expect(incidentCalls.recent[0]?.get("provider")).toBe("openai")
+    expect(incidentCalls.recent[0]?.get("model")).toBe("gpt-5.6")
+    expect(incidentCalls.recent[0]?.get("limit")).toBe("20")
+    expect(incidentCalls.guidance[0]?.get("provider")).toBe("openai")
+
+    await screen.input.pressKey("d", { ctrl: true })
+    await waitFor(screen, "Press ctrl+d again to clear guidance for openai/gpt-5.6")
+    expect(screen.renderer.isDestroyed).toBe(false)
+    expect(incidentCalls.clear).toHaveLength(0)
+
+    await screen.input.pressKey("d", { ctrl: true })
+    await waitFor(screen, "No guidance for this model")
+    expect(screen.renderer.isDestroyed).toBe(false)
+    expect(incidentCalls.clear).toHaveLength(1)
+    expect(incidentCalls.clear[0]?.get("provider")).toBe("openai")
+    expect(incidentCalls.clear[0]?.get("model")).toBe("gpt-5.6")
+    expect(screen.frame()).toContain("Incidents · All sessions")
+
+    await screen.input.pressKey("d", { ctrl: true })
+    await screen.renderer.idle()
+    expect(screen.renderer.isDestroyed).toBe(false)
+    expect(screen.frame()).not.toContain("Press ctrl+d again")
+    expect(incidentCalls.clear).toHaveLength(1)
+  } finally {
+    await screen.dispose()
+  }
+}, 30_000)

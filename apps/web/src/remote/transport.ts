@@ -36,7 +36,7 @@ export type RemoteRequestTiming = {
 export type RemoteTransportHandlers = {
   readonly onStatus?: (status: RemoteTransportStatus) => void
   readonly onSessions?: () => void
-  readonly onSessionStatus?: (status: { readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[] }) => void
+  readonly onSessionStatus?: (status: { readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[]; readonly lost?: readonly string[] }) => void
   readonly onEvents?: (sessionID: string, events: readonly unknown[]) => void
   readonly onNotices?: (frame: RemoteNoticeFrame) => void
   readonly onRequestTiming?: (timing: RemoteRequestTiming) => void
@@ -347,7 +347,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       handlers.onEvents?.(frame.sessionID, frame.events)
       return
     }
-    if (frame.type === "notice.added" || frame.type === "notice.removed" || frame.type === "notice.cleared" || frame.type === "notice.unavailable" || frame.type === "notice.offline" || frame.type === "notice.present") {
+    if (frame.type === "notice.added" || frame.type === "notice.removed" || frame.type === "notice.cleared" || frame.type === "notice.unavailable" || frame.type === "notice.offline" || frame.type === "notice.present" || frame.type === "notice.quota") {
       handlers.onNotices?.(frame)
       return
     }

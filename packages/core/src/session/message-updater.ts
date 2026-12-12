@@ -1,5 +1,6 @@
 import { castDraft, produce, type WritableDraft } from "immer"
 import { DateTime, Effect } from "effect"
+import { Guardrail } from "@ycoding-ai/schema/guardrail"
 import { SessionEvent } from "./event"
 import { SessionMessage } from "./message"
 
@@ -273,6 +274,20 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
       "session.created": () => Effect.void,
       "session.profile.bound": () => Effect.void,
       "session.guardrail.approved": () => Effect.void,
+      "session.guardrail.decided": () => Effect.void,
+      "session.decision.audited": () => Effect.void,
+      "session.permission.assessed": () => Effect.void,
+      "session.review.deferred": () => Effect.void,
+      "session.review.decided": () => Effect.void,
+      "session.review.withdrawn": (event) => adapter.appendMessage(SessionMessage.System.make({
+        id: SessionMessage.ID.fromEvent(event.id), type: "system",
+        text: `Review item ${event.data.itemID} withdrawn: ${event.data.reason === "reverted" ? "its originating message was reverted" : "the request was superseded or its owning task closed"}. Any unused approval from this item is invalid.`,
+        time: { created: event.created },
+      })),
+      "session.review.consumed": () => Effect.void,
+      "session.guardrail.escalated": (event) => adapter.appendMessage(SessionMessage.System.make({
+        id: SessionMessage.ID.fromEvent(event.id), type: "system", text: Guardrail.escalationText(event.data), time: { created: event.created },
+      })),
       "session.work.completed": () => Effect.void,
       "session.usage.updated": () => Effect.void,
       "session.diagnostics.updated": () => Effect.void,
@@ -681,6 +696,17 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
           }
         })
       },
+      "session.step.rerouted": (event) => {
+        return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
+          draft.reroutes = [
+            ...(draft.reroutes ?? []),
+            castDraft({ from: { ...draft.model }, model: event.data.model, error: event.data.error }),
+          ]
+          draft.model = castDraft(event.data.model)
+          draft.content = []
+          draft.retry = undefined
+        })
+      },
       "session.retry.scheduled": (event) => {
         return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
           draft.retry = {
@@ -690,6 +716,7 @@ export function update(adapter: Adapter, event: UpdaterEvent) {
           }
         })
       },
+      "session.guardrail.dismissed": () => Effect.void,
       "session.compaction.admitted": () => Effect.void,
       "session.compaction.started": () => Effect.void,
       "session.compaction.delta": () => Effect.void,

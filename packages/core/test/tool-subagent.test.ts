@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Context, DateTime, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
+import { Context, DateTime, Deferred, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
 import * as TestClock from "effect/testing/TestClock"
 import path from "path"
 import { Message, SystemPart } from "@ycoding-ai/ai"
@@ -10,6 +10,7 @@ import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { makeGlobalNode } from "@ycoding-ai/core/effect/app-node"
 import { Database } from "@ycoding-ai/core/database/database"
 import { AppProcess } from "@ycoding-ai/core/process"
+import { KeepAwake } from "@ycoding-ai/core/keep-awake"
 import { EventRuntime } from "@ycoding-ai/core/event"
 import { Form } from "@ycoding-ai/core/form"
 import { Location } from "@ycoding-ai/core/location"
@@ -22,6 +23,9 @@ import { Job } from "@ycoding-ai/core/job"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
 import { Session } from "@ycoding-ai/core/session"
 import { SessionEvent } from "@ycoding-ai/core/session/event"
+import { SessionReview } from "@ycoding-ai/core/session/review"
+import { SessionReviewFold } from "@ycoding-ai/core/session/review-fold"
+import type { LocationServices } from "@ycoding-ai/core/location-services"
 import { SessionExecution } from "@ycoding-ai/core/session/execution"
 import { SessionPending } from "@ycoding-ai/core/session/pending"
 import { SessionOrchestrationNotifier } from "@ycoding-ai/core/session/orchestration-notifier"
@@ -36,9 +40,11 @@ import { SessionRunner } from "@ycoding-ai/core/session/runner"
 import { SessionCompactionExecution } from "@ycoding-ai/core/session/compaction-execution"
 import { SessionGoal } from "@ycoding-ai/core/session/goal"
 import { Shell } from "@ycoding-ai/core/shell"
+import { ShellLedger } from "@ycoding-ai/core/shell/ledger"
+import { ChildProcess } from "effect/unstable/process"
 import { ProjectTable } from "@ycoding-ai/core/project/sql"
 import { EventTable } from "@ycoding-ai/core/event/sql"
-import { SessionPendingTable, SessionTable, SessionTaskNotificationTable, SessionTaskTable } from "@ycoding-ai/core/session/sql"
+import { SessionMessageTable, SessionPendingTable, SessionTable, SessionTaskNotificationTable, SessionTaskTable } from "@ycoding-ai/core/session/sql"
 import { PluginRegistry } from "@ycoding-ai/core/plugin"
 import { PluginHooks } from "@ycoding-ai/core/plugin/hooks"
 import { PluginHost } from "@ycoding-ai/core/plugin/host"
@@ -140,6 +146,7 @@ const executionNode = makeGlobalNode({
 const subagentLayer = (database = Database.node) => AppNodeBuilder.build(
   LayerNode.group([
     AppProcess.node,
+    KeepAwake.node,
     Database.node,
     EventRuntime.node,
     SessionAutonomy.node,
@@ -148,6 +155,8 @@ const subagentLayer = (database = Database.node) => AppNodeBuilder.build(
     ToolOutputStore.cleanupNode,
     Session.node,
     SessionExecution.node,
+    SessionOrchestration.node,
+    SessionReview.node,
     SessionOrchestrationNotifier.node,
     PluginHooks.node,
     ToolHooks.node,
@@ -155,11 +164,177 @@ const subagentLayer = (database = Database.node) => AppNodeBuilder.build(
     PluginRuntime.providerNode,
     LocationServiceMap.node,
   ]),
-  [[Database.node, database], [SessionExecution.node, executionNode], fixtureModels],
+  [
+    [Database.node, database],
+    [SessionExecution.node, executionNode],
+    [KeepAwake.node, Layer.effect(KeepAwake.Service, Effect.gen(function* () {
+      return yield* KeepAwake.make({ spawner: yield* AppProcess.Service, platform: "linux", pid: process.pid, clamshell: { set: () => "unsupported" }, systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") } })
+    })).pipe(Layer.provide(LayerNode.compile(AppProcess.node)))],
+    fixtureModels,
+  ],
 )
 
 const layer = subagentLayer()
 const it = testEffect(layer)
+
+it.live("agent delegation while asleep preserves family sleep and its hold", () =>
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+  ).pipe(
+    Effect.flatMap((directory) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const parent = yield* sessions.create({
+          location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }),
+          model: parentModel,
+        })
+        yield* withSubagent(parent.location)
+        yield* sessions.autonomy.set({ sessionID: parent.id, sleep: true })
+        const locations = yield* LocationServiceMap.Service
+        const prepared = yield* SessionOrchestration.preflight(parent, {
+          agent: Agent.ID.make("reviewer"),
+          caller: toolIdentity.agent,
+        }).pipe(Effect.provide(locations.get(parent.location)))
+        const runtime = yield* PluginRuntime.Service
+        const child = yield* runtime.orchestration.launch({
+          parentID: parent.id,
+          parentAssistantMessageID: SessionMessage.ID.make("msg_sleep_launch"),
+          toolCallID: "call_sleep_launch",
+          agent: Agent.ID.make("reviewer"),
+          description: "hold sleeping child",
+          prompt: "Continue independently",
+          background: true,
+          prepared,
+        })
+        expect((yield* sessions.autonomy.get(parent.id)).sleep).toEqual({})
+        expect((yield* sessions.autonomy.get(child.sessionID)).sleep).toEqual({})
+        const awake = yield* KeepAwake.Service
+        expect((yield* awake.get).sleepHold).toBe(true)
+      }),
+    ),
+  ),
+)
+
+it.live("rejects missing, foreign, and oversized shared-context sources before creating a child", () =>
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+  ).pipe(
+    Effect.flatMap((directory) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const parent = yield* sessions.create({
+          location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }),
+          model: parentModel,
+        })
+        yield* withSubagent(parent.location)
+        const foreign = yield* sessions.create({ location: parent.location, model: parentModel })
+        const foreignMessageID = SessionMessage.ID.make("msg_foreign_shared_source")
+        yield* sessions.prompt({ id: foreignMessageID, sessionID: foreign.id, text: "Other Session evidence.", resume: false })
+        const database = yield* Database.Service
+        const events = yield* EventRuntime.Service
+        yield* SessionPending.promoteSteers(database.db, events, foreign.id)
+        const oversizedMessageID = SessionMessage.ID.make("msg_oversized_shared_source")
+        yield* sessions.prompt({ id: oversizedMessageID, sessionID: parent.id, text: "é".repeat(17 * 1024), resume: false })
+        yield* SessionPending.promoteSteers(database.db, events, parent.id)
+        const prepared = yield* SessionOrchestration.preflight(parent, {
+          agent: Agent.ID.make("reviewer"),
+          caller: toolIdentity.agent,
+        }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+        const orchestration = (yield* PluginRuntime.Service).orchestration
+        for (const [messageID, suffix] of [
+          [SessionMessage.ID.make("msg_missing_shared_source"), "missing"],
+          [foreignMessageID, "foreign"],
+          [oversizedMessageID, "oversized"],
+        ] as const) {
+          const result = yield* Effect.exit(orchestration.launch({
+            parentID: parent.id,
+            parentAssistantMessageID: SessionMessage.ID.make(`msg_${suffix}_shared_parent`),
+            toolCallID: `call_${suffix}_shared`,
+            agent: Agent.ID.make("reviewer"),
+            description: "invalid shared context",
+            prompt: "Complete the task",
+            background: true,
+            prepared,
+            sharedContext: { messageIDs: [messageID] },
+          }))
+          expect(result).toMatchObject({ _tag: "Failure" })
+        }
+        expect((yield* sessions.list({ parentID: parent.id })).data).toEqual([])
+        expect(yield* orchestration.list(parent.id)).toEqual([])
+      }),
+    ),
+  ),
+)
+
+it.live("reuses admitted shared context after its parent source is unavailable and sends without repeating it", () =>
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+  ).pipe(
+    Effect.flatMap((directory) =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const parent = yield* sessions.create({
+          location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }),
+          model: parentModel,
+        })
+        yield* withSubagent(parent.location)
+        const sourceID = SessionMessage.ID.make("msg_frozen_context_source")
+        yield* sessions.prompt({ id: sourceID, sessionID: parent.id, text: "$audit appears here as historical evidence.", resume: false })
+        const database = yield* Database.Service
+        const events = yield* EventRuntime.Service
+        yield* SessionPending.promoteSteers(database.db, events, parent.id)
+        expect(yield* sessions.message({ sessionID: parent.id, messageID: sourceID })).toBeDefined()
+
+        const prepared = yield* SessionOrchestration.preflight(parent, {
+          agent: Agent.ID.make("reviewer"),
+          caller: toolIdentity.agent,
+        }).pipe(Effect.provide((yield* LocationServiceMap.Service).get(parent.location)))
+        const orchestration = (yield* PluginRuntime.Service).orchestration
+        const launch = {
+          parentID: parent.id,
+          parentAssistantMessageID: SessionMessage.ID.make("msg_frozen_context_launch"),
+          toolCallID: "call_frozen_context_launch",
+          agent: Agent.ID.make("reviewer"),
+          description: "review frozen context",
+          prompt: "Review the selected evidence.",
+          background: true,
+          prepared,
+          sharedContext: { messageIDs: [sourceID] },
+        }
+        const child = yield* orchestration.launch(launch)
+        const inputID = SessionOrchestrationIdentity.launch(parent.id, launch.parentAssistantMessageID, launch.toolCallID).inputID
+        const admitted = (yield* sessions.pending(child.sessionID)).find((item) => item.id === inputID)
+        expect(admitted?.type).toBe("user")
+        if (admitted?.type !== "user") throw new Error("Initial child prompt was not admitted")
+        const initialText = admitted.data.text
+        expect(initialText).toContain("<shared-context>")
+        expect(initialText).toContain("$audit appears here as historical evidence.")
+        expect(admitted.data.metadata?.sharedContext).toMatchObject({ version: 1, messageIDs: [sourceID] })
+
+        yield* SessionPending.promoteSteers(database.db, events, child.sessionID)
+        const originalMessage = yield* sessions.message({ sessionID: child.sessionID, messageID: inputID })
+        expect(originalMessage?.type).toBe("user")
+        yield* database.db.delete(SessionMessageTable).where(eq(SessionMessageTable.id, sourceID)).run().pipe(Effect.orDie)
+        expect(yield* sessions.message({ sessionID: parent.id, messageID: sourceID })).toBeUndefined()
+
+        const retry = yield* orchestration.launch(launch)
+        expect(retry.sessionID).toBe(child.sessionID)
+        expect((yield* sessions.message({ sessionID: child.sessionID, messageID: inputID }))?.type).toBe("user")
+        const sentID = SessionMessage.ID.make("msg_frozen_context_incremental")
+        yield* orchestration.send({ parentID: parent.id, childID: child.sessionID, messageID: sentID, text: "Incremental direction.", delivery: "steer" })
+        yield* SessionPending.promoteSteers(database.db, events, child.sessionID)
+        const history = yield* sessions.context(child.sessionID)
+        const tagged = history.filter((message) => message.type === "user" && message.metadata?.sharedContext !== undefined)
+        expect(tagged).toHaveLength(1)
+        expect(history.find((message) => message.id === inputID)).toMatchObject({ type: "user", text: initialText })
+        expect(history.find((message) => message.id === sentID)).toMatchObject({ type: "synthetic", text: expect.stringContaining("Incremental direction.") })
+      }),
+    ),
+  ),
+)
 
 const jobStartupFailureNode = makeGlobalNode({
   service: Job.Service,
@@ -230,6 +405,37 @@ const withSubagent = (location: Location.Ref) =>
   })
 
 describe("SubagentTool", () => {
+  for (const timeout of [undefined, 1000]) it.live(`binds a launch approval to its prompt, model, and effective timeout ${timeout}`, () =>
+    Effect.acquireRelease(Effect.promise(() => tmpdir()), (directory) => Effect.promise(() => directory[Symbol.asyncDispose]())).pipe(
+      Effect.flatMap((directory) => Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const parent = yield* sessions.create({ location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }), model: parentModel })
+        yield* withSubagent(parent.location)
+        const locations = yield* LocationServiceMap.Service
+        const located = locations.get(parent.location)
+        const agents = yield* Agent.Service.pipe(Effect.provide(located))
+        yield* agents.transform((draft) => draft.update(toolIdentity.agent, (agent) => { agent.permissions = [
+          { action: "*", resource: "*", effect: "allow" }, { action: "subagent", resource: "*", effect: "ask" },
+        ] }))
+        const registry = yield* ToolRegistry.Service.pipe(Effect.provide(located))
+        const input = { agent: "reviewer", description: "Approved child", prompt: "Approved task", model: childModel, timeout }
+        const call = (id: string, value: typeof input) => executeTool(registry, { sessionID: parent.id, ...toolIdentity,
+          call: { type: "tool-call", id, name: "subagent", input: value } }).pipe(Effect.exit)
+        yield* sessions.autonomy.set({ sessionID: parent.id, sleep: true })
+        expect((yield* call("approval-first", input))._tag).toBe("Failure")
+        const reviews = yield* SessionReview.Service
+        const item = (yield* reviews.list(parent.id))[0]
+        yield* reviews.decide({ sessionID: parent.id, itemID: item.itemID, decision: { kind: "permission", reply: "once" } })
+        expect((yield* call("approval-changed", { ...input, prompt: "Changed task" }))._tag).toBe("Failure")
+        expect((yield* call("approval-model", { ...input, model: parentModel }))._tag).toBe("Failure")
+        expect((yield* call("approval-timeout", { ...input, timeout: SubagentTool.MAX_TIMEOUT_MS }))._tag).toBe("Failure")
+        const orchestration = yield* SessionOrchestration.Service
+        expect(yield* orchestration.list(parent.id)).toEqual([])
+        expect((yield* call("approval-identical", { ...input, timeout: timeout ?? SubagentTool.DEFAULT_TIMEOUT_MS }))._tag).toBe("Success")
+        expect(yield* orchestration.list(parent.id)).toHaveLength(1)
+      })),
+    ),
+  )
   it.live("preserves restart loss, queue reactivation, new launches, completion notices, and durable replay", () =>
     Effect.acquireRelease(Effect.promise(() => tmpdir()), (dir) => Effect.promise(() => dir[Symbol.asyncDispose]())).pipe(
       Effect.flatMap((dir) => Effect.gen(function* () {
@@ -255,6 +461,8 @@ describe("SubagentTool", () => {
           const db = (yield* Database.Service).db
           const events = yield* EventRuntime.Service
           const orchestration = (yield* PluginRuntime.Service).orchestration
+          expect((yield* orchestration.get(child.parentID, child.sessionID)).state).toBe("running")
+          yield* SessionTask.reconcileStaleTasks(db, yield* AppProcess.Service)
           expect((yield* orchestration.get(child.parentID, child.sessionID)).state).toBe("lost")
           const notifier = yield* SessionOrchestrationNotifier.Service
           yield* notifier.dispatch
@@ -862,6 +1070,11 @@ describe("SubagentTool", () => {
           })
           expect(launched[0]?.sessionID).toBe(launched[1]?.sessionID)
           expect(yield* orchestration.list(parent.id)).toHaveLength(1)
+          const selectionMismatch = yield* orchestration.launch({
+            ...input,
+            sharedContext: { messageIDs: [SessionMessage.ID.make("msg_retry_context")] },
+          }).pipe(Effect.catchTag("SessionOrchestration.ConflictError", (error) => Effect.succeed(error._tag)))
+          expect(selectionMismatch).toBe("SessionOrchestration.ConflictError")
           expect(yield* Effect.exit(orchestration.launch({ ...input, prompt: "different prompt" }))).toMatchObject({
             _tag: "Failure",
           })
@@ -1491,13 +1704,14 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("auto handles child permissions and questions for yolo and goal roots without notifications", () =>
+  it.live("child permissions follow YOLO while unsettled child questions stay manual with the child toggle", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
       (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
     ).pipe(
       Effect.flatMap((dir) =>
         Effect.gen(function* () {
+          yield* Effect.promise(() => Bun.write(`${dir.path}/ycoding.json`, JSON.stringify({})))
           const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
           const sessions = yield* Session.Service
           const parent = yield* sessions.create({
@@ -1536,19 +1750,20 @@ describe("SubagentTool", () => {
           const db = (yield* Database.Service).db
 
           const autonomy = yield* SessionAutonomy.Service.pipe(Effect.provide(locations.get(parent.location)))
-          for (const yolo of [0, 1, 2, 3]) {
+          for (const yolo of [false, true]) {
             yield* autonomy.setYolo({ sessionID: parent.id, yolo })
-            expect(yield* autonomy.canAutoPermission(child.sessionID)).toBe(yolo >= 1)
-            expect(yield* autonomy.canAutoGuardrail(child.sessionID)).toBe(yolo >= 1)
-            expect(yield* autonomy.canAutoAnswer(child.sessionID)).toBe(yolo >= 2)
-            if (yolo >= 2) continue
+            expect(yield* autonomy.canAutoPermission(child.sessionID)).toBe(false)
+            expect(yield* autonomy.canAutoGuardrail(child.sessionID)).toBe(false)
+            expect(yield* autonomy.canAutoAnswer(child.sessionID)).toBe(false)
             const question = yield* orchestration.question(child.sessionID, `Manual question at YOLO ${yolo}`)
             expect(question.autoAnswered).toBe(false)
             expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({ state: "waiting", question: { id: question.question.id } })
             yield* orchestration.answer({ parentID: parent.id, childID: child.sessionID, questionID: question.question.id, text: "Human answer" })
           }
+          yield* autonomy.setYolo({ sessionID: parent.id, yolo: false })
 
-          for (const mode of [2, 3, "goal"] as const) {
+          yield* autonomy.set({ sessionID: child.sessionID, autoAnswer: true })
+          for (const mode of ["permission", "goal"] as const) {
             yield* db
               .update(SessionTable)
               .set({
@@ -1556,7 +1771,7 @@ describe("SubagentTool", () => {
                   mode === "goal"
                     ? {
                         mode: "normal",
-                        yolo: 0,
+                        yolo: false,
                         goal: {
                           text: "Finish the parent goal",
                           status: "active",
@@ -1565,21 +1780,21 @@ describe("SubagentTool", () => {
                           maxNoProgress: 3,
                         },
                       }
-                    : { mode: "normal", yolo: mode },
+                    : { mode: "normal", yolo: false, autoPermission: true },
               })
               .where(eq(SessionTable.id, parent.id))
               .run()
               .pipe(Effect.orDie)
 
-            expect(
-              yield* permission.ask({
-                id: Permission.ID.create(`per_child_${mode}`),
-                sessionID: child.sessionID,
-                agent: Agent.ID.make("reviewer"),
-                action: "edit",
-                resources: ["src/index.ts"],
-              }),
-            ).toMatchObject({ effect: "allow" })
+            const childPermission = yield* permission.ask({
+              id: Permission.ID.create(`per_child_${mode}`),
+              sessionID: child.sessionID,
+              agent: Agent.ID.make("reviewer"),
+              action: "edit",
+              resources: ["src/index.ts"],
+            })
+            expect(childPermission).toMatchObject({ effect: mode === "goal" ? "ask" : "allow" })
+            if (mode === "goal") yield* permission.reply({ requestID: childPermission.id, reply: "once" })
             expect(
               yield* permission.ask({
                 id: Permission.ID.create(`per_child_deny_${mode}`),
@@ -1589,18 +1804,33 @@ describe("SubagentTool", () => {
                 resources: ["src/index.ts"],
               }),
             ).toMatchObject({ effect: "deny" })
-            expect(
-              yield* questions.ask({
-                sessionID: child.sessionID,
-                questions: [
-                  {
-                    question: "Which option?",
-                    header: "Option",
-                    options: [{ label: "Safest", description: "Use the safest option" }],
-                  },
-                ],
-              }),
-            ).toEqual([["Safest"]])
+            const events = yield* EventRuntime.Service
+            const asked = yield* Deferred.make<Question.Request>()
+            const unsubscribeAsked = yield* events.listen((event) =>
+              event.type === Question.Event.Asked.type
+                ? Deferred.succeed(asked, event.data as Question.Request).pipe(Effect.asVoid)
+                : Effect.void,
+            )
+            yield* Effect.addFinalizer(() => unsubscribeAsked)
+            const questionFiber = yield* questions.ask({
+              sessionID: child.sessionID,
+              questions: [
+                {
+                  question: "Which option?",
+                  header: "Option",
+                  options: [{ label: "Safest", description: "Use the safest option" }],
+                },
+              ],
+            }).pipe(Effect.forkScoped)
+            const pendingQuestion = yield* Deferred.await(asked)
+            yield* questions.reply({ requestID: pendingQuestion.id, answers: [["Safest"]] })
+            expect(yield* Fiber.join(questionFiber)).toEqual({ status: "answered", answers: [["Safest"]] })
+            const unsubscribeForms = yield* events.listen((event) =>
+              event.type === Form.Event.Created.type
+                ? forms.reply({ id: (event.data as { form: Form.Info }).form.id, answer: { choice: "safe" } }).pipe(Effect.ignore)
+                : Effect.void,
+            )
+            yield* Effect.addFinalizer(() => unsubscribeForms)
             expect(
               yield* forms.ask({
                 sessionID: child.sessionID,
@@ -1629,6 +1859,16 @@ describe("SubagentTool", () => {
                 },
               }),
             ).toMatchObject({ type: "text" })
+            const waiting = yield* orchestration.get(parent.id, child.sessionID)
+            expect(waiting).toMatchObject({ state: "waiting" })
+            const childQuestionID = waiting.question?.id
+            if (!childQuestionID) return yield* Effect.die(new Error("Child question was not recorded"))
+            yield* orchestration.answer({
+              parentID: parent.id,
+              childID: child.sessionID,
+              questionID: childQuestionID,
+              text: "Continue safely",
+            })
             expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({
               state: "running",
               question: undefined,
@@ -1646,7 +1886,7 @@ describe("SubagentTool", () => {
               .all()
               .pipe(Effect.orDie))
               .filter((item) => item.type === "question"),
-          ).toHaveLength(2)
+          ).toHaveLength(4)
         }),
       ),
     ),
@@ -1970,5 +2210,747 @@ describe("SubagentTool", () => {
         }),
       ),
     ),
+  )
+
+  describe("parent question lifetime", () => {
+    const waitingChild = Effect.fn("SubagentTest.waitingChild")(function* () {
+      const dir = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+      )
+      const sessions = yield* Session.Service
+      const parent = yield* sessions.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+        model: parentModel,
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      const orchestration = (yield* PluginRuntime.Service).orchestration
+      const prepared = yield* SessionOrchestration.preflight(parent, {
+        agent: Agent.ID.make("reviewer"),
+        caller: toolIdentity.agent,
+      }).pipe(Effect.provide(locations.get(parent.location)))
+      const child = yield* orchestration.launch({
+        parentID: parent.id,
+        parentAssistantMessageID: SessionMessage.ID.make("msg_question_timeout_parent"),
+        toolCallID: "call_question_timeout_child",
+        agent: Agent.ID.make("reviewer"),
+        description: "ask the parent",
+        prompt: "ask then continue",
+        background: true,
+        prepared,
+      })
+      const asked = yield* orchestration.question(child.sessionID, "Which scope?")
+      expect(asked.autoAnswered).toBe(false)
+      const synthetic = (kind: string) =>
+        sessions
+          .pending(child.sessionID)
+          .pipe(
+            Effect.map((items) =>
+              items.filter((item) => item.type === "synthetic" && item.data.metadata?.kind === kind),
+            ),
+          )
+      return { parent, child, orchestration, questionID: asked.question.id, synthetic }
+    })
+
+    it.effect("keeps an unanswered child question pending after a day and accepts the exact late answer", () =>
+      Effect.gen(function* () {
+        const { parent, child, orchestration, questionID, synthetic } = yield* waitingChild()
+        const wakes = executionWakes.filter((id) => id === child.sessionID).length
+
+        yield* TestClock.adjust("24 hours")
+        expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({ state: "waiting", question: { id: questionID } })
+        expect(yield* synthetic("timeout")).toEqual([])
+        expect(yield* synthetic("answer")).toEqual([])
+        expect(executionWakes.filter((id) => id === child.sessionID)).toHaveLength(wakes)
+        yield* orchestration.answer({ parentID: parent.id, childID: child.sessionID, questionID, text: "Focused tests" })
+        expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({ state: "running", question: undefined })
+        expect(yield* synthetic("answer")).toHaveLength(1)
+        expect(executionWakes.filter((id) => id === child.sessionID)).toHaveLength(wakes + 1)
+        expect(
+          yield* Effect.exit(orchestration.answer({ parentID: parent.id, childID: child.sessionID, questionID, text: "late" })),
+        ).toMatchObject({ _tag: "Failure" })
+        expect(yield* synthetic("answer")).toHaveLength(1)
+      }),
+    )
+
+    it.effect("an answered question cannot resume a second time as time advances", () =>
+      Effect.gen(function* () {
+        const { parent, child, orchestration, questionID, synthetic } = yield* waitingChild()
+        yield* orchestration.answer({ parentID: parent.id, childID: child.sessionID, questionID, text: "Focused tests" })
+        const wakes = executionWakes.filter((id) => id === child.sessionID).length
+        yield* TestClock.adjust("24 hours")
+        expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({ state: "running" })
+        expect(yield* synthetic("timeout")).toEqual([])
+        expect(yield* synthetic("answer")).toHaveLength(1)
+        expect(executionWakes.filter((id) => id === child.sessionID)).toHaveLength(wakes)
+      }),
+    )
+
+    it.effect("cancelling the child keeps it cancelled and rejects a late answer", () =>
+      Effect.gen(function* () {
+        const { parent, child, orchestration, questionID, synthetic } = yield* waitingChild()
+        yield* orchestration.cancel({ parentID: parent.id, childID: child.sessionID })
+        const wakes = executionWakes.filter((id) => id === child.sessionID).length
+        yield* TestClock.adjust("24 hours")
+        expect(yield* orchestration.get(parent.id, child.sessionID)).toMatchObject({ state: "cancelled" })
+        expect(yield* synthetic("timeout")).toEqual([])
+        expect(yield* Effect.exit(orchestration.answer({ parentID: parent.id, childID: child.sessionID, questionID, text: "late" }))).toMatchObject({ _tag: "Failure" })
+        expect(executionWakes.filter((id) => id === child.sessionID)).toHaveLength(wakes)
+      }),
+    )
+
+    it.effect("a fresh layer preserves an old dead-owner question until its exact parent answer", () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.acquireRelease(
+          Effect.promise(() => tmpdir()),
+          (directory) => Effect.promise(() => directory[Symbol.asyncDispose]()),
+        )
+        const appProcess = yield* AppProcess.Service
+        const exitedOwner = yield* appProcess.run(ChildProcess.make(process.execPath, ["-e", [
+          'const { execFileSync } = require("node:child_process");',
+          'const started = execFileSync("ps", ["-o", "lstart=", "-p", String(process.pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).toString().trim().replace(/\\s+/g, " ");',
+          'console.log(JSON.stringify({ pid: process.pid, started }));',
+        ].join("\n")])).pipe(Effect.flatMap(AppProcess.requireSuccess))
+        const owner = JSON.parse(exitedOwner.stdout.toString()) as { pid: number; started: string }
+        expect(ShellLedger.alive(yield* ShellLedger.processes(appProcess), owner.pid, owner.started)).toBe(false)
+        const database = () => Database.configured({ path: path.join(dir.path, "startup.db") })
+        const seeded = yield* Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const parent = yield* sessions.create({
+            location: Location.Ref.make({ directory: AbsolutePath.make(dir.path) }),
+            model: parentModel,
+          })
+          yield* withSubagent(parent.location)
+          const locations = yield* LocationServiceMap.Service
+          const prepared = yield* SessionOrchestration.preflight(parent, {
+            agent: Agent.ID.make("reviewer"),
+            caller: toolIdentity.agent,
+          }).pipe(Effect.provide(locations.get(parent.location)))
+          const orchestration = (yield* PluginRuntime.Service).orchestration
+          const child = yield* orchestration.launch({
+            parentID: parent.id,
+            parentAssistantMessageID: SessionMessage.ID.make("msg_startup_timeout_parent"),
+            toolCallID: "call_startup_timeout_child",
+            agent: Agent.ID.make("reviewer"),
+            description: "ask the parent",
+            prompt: "ask then continue",
+            background: true,
+            prepared,
+          })
+          const asked = yield* orchestration.question(child.sessionID, "Which scope?")
+          const { db } = yield* Database.Service
+          yield* db
+            .update(SessionTaskTable)
+            .set({
+              question_time: Date.now() - 86_400_000,
+              owner_pid: owner.pid,
+              owner_started: owner.started,
+            })
+            .where(eq(SessionTaskTable.session_id, child.sessionID))
+            .run()
+            .pipe(Effect.orDie)
+          return { parentID: parent.id, childID: child.sessionID, questionID: asked.question.id }
+        }).pipe(Effect.provide(subagentLayer(database()).pipe(Layer.fresh)), Effect.scoped)
+
+        yield* Effect.gen(function* () {
+          const orchestration = (yield* PluginRuntime.Service).orchestration
+          const initial = yield* orchestration.get(seeded.parentID, seeded.childID)
+          expect(initial).toMatchObject({ state: "waiting", question: { id: seeded.questionID } })
+          const childWakes = executionWakes.filter((id) => id === seeded.childID).length
+          const continueParent = Effect.gen(function* () {
+            const before = executionWakes.filter((id) => id === seeded.parentID).length
+            yield* orchestration.settle(seeded.childID, { type: "completed", excerpt: "Finished after the parent question" })
+            const notifier = yield* SessionOrchestrationNotifier.Service
+            yield* notifier.dispatch
+            const sessions = yield* Session.Service
+            expect((yield* sessions.pending(seeded.parentID)).filter((item) =>
+              item.type === "synthetic" && item.data.metadata?.childID === seeded.childID && item.data.metadata?.type === "completed",
+            )).toHaveLength(1)
+            expect(executionWakes.filter((id) => id === seeded.parentID).length).toBeGreaterThan(before)
+          })
+          yield* TestClock.adjust("24 hours")
+          expect(yield* orchestration.get(seeded.parentID, seeded.childID)).toMatchObject({ state: "waiting", question: { id: seeded.questionID } })
+          expect(executionWakes.filter((id) => id === seeded.childID)).toHaveLength(childWakes)
+          yield* orchestration.answer({ parentID: seeded.parentID, childID: seeded.childID, questionID: seeded.questionID, text: "Focused tests" })
+          expect(yield* orchestration.get(seeded.parentID, seeded.childID)).toMatchObject({ state: "running", question: undefined })
+          expect(executionWakes.filter((id) => id === seeded.childID)).toHaveLength(childWakes + 1)
+          const sessions = yield* Session.Service
+          expect((yield* sessions.pending(seeded.childID)).filter((item) => item.type === "synthetic" && item.data.metadata?.kind === "timeout")).toEqual([])
+          expect((yield* sessions.pending(seeded.childID)).filter((item) => item.type === "synthetic" && item.data.metadata?.kind === "answer")).toHaveLength(1)
+          yield* continueParent
+        }).pipe(Effect.provide(subagentLayer(database()).pipe(Layer.fresh)), Effect.scoped)
+      }),
+    )
+  })
+})
+
+const noticeDrains: Session.ID[] = []
+const noticeRuns: Session.ID[] = []
+const noticeHolds = new Map<Session.ID, Deferred.Deferred<void>>()
+let wakeGate: { sessionID: Session.ID; entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | undefined
+let settleBarrier: { sessionID: Session.ID; entered: Deferred.Deferred<void>; release: Deferred.Deferred<void> } | undefined
+
+const noticeExecutionNode = makeGlobalNode({
+  service: SessionExecution.Service,
+  layer: Layer.unwrap(
+    Effect.gen(function* () {
+      const events = yield* EventRuntime.Service
+      const db = (yield* Database.Service).db
+      const runner = Layer.succeed(
+        SessionRunner.Service,
+        SessionRunner.Service.of({
+          drain: ({ sessionID, force }) =>
+            Effect.gen(function* () {
+              noticeDrains.push(sessionID)
+              const promoted = yield* SessionPending.promoteSteers(db, events, sessionID)
+              const hold = noticeHolds.get(sessionID)
+              if (hold) yield* Deferred.await(hold)
+              if (promoted === 0 && !force) return
+              noticeRuns.push(sessionID)
+              const assistantMessageID = SessionMessage.ID.create()
+              yield* events.publish(SessionEvent.Step.Started, {
+                sessionID,
+                assistantMessageID,
+                agent: Agent.ID.make("reviewer"),
+                model: childModel,
+              })
+              yield* events.publish(SessionEvent.Text.Started, { sessionID, assistantMessageID, ordinal: 0 })
+              yield* events.publish(SessionEvent.Text.Ended, {
+                sessionID,
+                assistantMessageID,
+                ordinal: 0,
+                text: `reply ${noticeDrains.length}`,
+              })
+              yield* events.publish(SessionEvent.Step.Ended, {
+                sessionID,
+                assistantMessageID,
+                finish: "stop",
+                cost: Money.USD.zero,
+                tokens,
+              })
+            }),
+        }),
+      )
+      const shell = Layer.mock(Shell.Service, { list: () => Effect.succeed([]) })
+      const goals = Layer.succeed(
+        SessionGoal.Service,
+        SessionGoal.Service.of({
+          synthesize: () => Effect.die("unused"),
+          steer: () => Effect.die("unused"),
+          continuation: () => Effect.die("unused"),
+        }),
+      )
+      const locations = Layer.effect(
+        LocationServiceMap.Service,
+        // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+        LayerMap.make(() => Layer.mergeAll(runner, shell, goals) as unknown as Layer.Layer<LocationServices>),
+      )
+      const barriered = EventRuntime.Service.of({
+        ...events,
+        publish: (definition, data, options) =>
+          events.publish(definition, data, options).pipe(
+            Effect.tap(() =>
+              Effect.suspend(() => {
+                const barrier = settleBarrier
+                if (
+                  !barrier ||
+                  definition.type !== SessionEvent.Execution.Succeeded.type ||
+                  (data as { sessionID?: unknown }).sessionID !== barrier.sessionID
+                )
+                  return Effect.void
+                return Deferred.succeed(barrier.entered, undefined).pipe(Effect.andThen(Deferred.await(barrier.release)))
+              }),
+            ),
+          ),
+      })
+      return Layer.effect(
+        SessionExecution.Service,
+        Effect.gen(function* () {
+          const context = yield* Layer.build(
+            SessionExecution.layer.pipe(
+              Layer.provide(locations),
+              Layer.provide(Layer.succeed(EventRuntime.Service, barriered)),
+            ),
+          )
+          const real = Context.get(context, SessionExecution.Service)
+          return SessionExecution.Service.of({
+            ...real,
+            wake: (sessionID) =>
+              Effect.suspend(() => {
+                const gate = wakeGate
+                if (!gate || gate.sessionID !== sessionID) return real.wake(sessionID)
+                return Deferred.succeed(gate.entered, undefined).pipe(
+                  Effect.andThen(Deferred.await(gate.release)),
+                  Effect.andThen(real.wake(sessionID)),
+                )
+              }),
+          })
+        }),
+      )
+    }),
+  ),
+  deps: [
+    AppProcess.node,
+    Database.node,
+    SessionAutonomy.node,
+    SessionCompactionExecution.node,
+    SessionStore.node,
+    EventRuntime.node,
+    Job.node,
+  ],
+})
+
+const noticeIt = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([
+      AppProcess.node,
+      KeepAwake.node,
+      Database.node,
+      EventRuntime.node,
+      SessionAutonomy.node,
+      SessionStore.node,
+      Job.node,
+      ToolOutputStore.cleanupNode,
+      Session.node,
+      SessionExecution.node,
+      SessionOrchestration.node,
+      SessionOrchestrationNotifier.node,
+      PluginHooks.node,
+      ToolHooks.node,
+      PluginRuntime.node,
+      PluginRuntime.providerNode,
+      LocationServiceMap.node,
+    ]),
+    [
+      [SessionExecution.node, noticeExecutionNode],
+      [
+        KeepAwake.node,
+        Layer.effect(
+          KeepAwake.Service,
+          Effect.gen(function* () {
+            return yield* KeepAwake.make({
+              spawner: yield* AppProcess.Service,
+              platform: "linux",
+              pid: process.pid,
+              clamshell: { set: () => "unsupported" },
+              systemSleep: { permitted: Effect.succeed(false), set: () => Effect.succeed("off") },
+            })
+          }),
+        ).pipe(Layer.provide(LayerNode.compile(AppProcess.node))),
+      ],
+      fixtureModels,
+    ],
+  ),
+)
+
+const noticeText = '<shell id="call_shell" state="completed" command="true">\n\n</shell>'
+let noticeSequence = 0
+
+const noticeSetup = (options: { hold?: boolean; barrier?: boolean } = {}) =>
+  Effect.gen(function* () {
+    const directory = yield* Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (value) => Effect.promise(() => value[Symbol.asyncDispose]()),
+    )
+    const sessions = yield* Session.Service
+    const parent = yield* sessions.create({
+      location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }),
+      model: parentModel,
+    })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    const prepared = yield* SessionOrchestration.preflight(parent, {
+      agent: Agent.ID.make("reviewer"),
+      caller: toolIdentity.agent,
+    }).pipe(Effect.provide(locations.get(parent.location)))
+    const runtime = yield* PluginRuntime.Service
+    const sequence = noticeSequence++
+    const assistantID = SessionMessage.ID.make(`msg_notice_launch_${sequence}`)
+    const callID = `call_notice_launch_${sequence}`
+    const childID = SessionOrchestrationIdentity.launch(parent.id, assistantID, callID).childID
+    const release = yield* Deferred.make<void>()
+    if (options.hold) noticeHolds.set(childID, release)
+    const barrier = { sessionID: childID, entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+    if (options.barrier) settleBarrier = barrier
+    const gate = { sessionID: childID, entered: yield* Deferred.make<void>(), release: yield* Deferred.make<void>() }
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (settleBarrier === barrier) settleBarrier = undefined
+        if (wakeGate === gate) wakeGate = undefined
+      }),
+    )
+    yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined).pipe(Effect.andThen(Effect.sync(() => void noticeHolds.delete(childID)))))
+    const child = yield* runtime.orchestration.launch({
+      parentID: parent.id,
+      parentAssistantMessageID: assistantID,
+      toolCallID: callID,
+      agent: Agent.ID.make("reviewer"),
+      description: "background shell child",
+      prompt: "Run a background shell command",
+      background: true,
+      prepared,
+    })
+    const execution = yield* SessionExecution.Service
+    const orchestration = yield* SessionOrchestration.Service
+    const notifier = yield* SessionOrchestrationNotifier.Service
+    const db = (yield* Database.Service).db
+    const events = yield* EventRuntime.Service
+    if (!options.hold && !options.barrier) yield* execution.awaitIdle(child.sessionID)
+    const observe = Effect.gen(function* () {
+      const notices = yield* db
+        .select({ id: SessionTaskNotificationTable.id })
+        .from(SessionTaskNotificationTable)
+        .where(eq(SessionTaskNotificationTable.task_session_id, child.sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      const pending = yield* db
+        .select({ id: SessionPendingTable.id })
+        .from(SessionPendingTable)
+        .where(eq(SessionPendingTable.session_id, child.sessionID))
+        .all()
+        .pipe(Effect.orDie)
+      const history = yield* db.select({ type: EventTable.type, data: EventTable.data }).from(EventTable).all().pipe(Effect.orDie)
+      return {
+        state: (yield* orchestration.get(parent.id, child.sessionID)).state,
+        childDrains: noticeDrains.filter((id) => id === child.sessionID).length,
+        childRuns: noticeRuns.filter((id) => id === child.sessionID).length,
+        parentDrains: noticeDrains.filter((id) => id === parent.id).length,
+        notices: notices.map((row) => row.id),
+        pending: pending.length,
+        executions: history.filter(
+          (row) => row.type.startsWith(SessionEvent.Execution.Started.type) && row.data.sessionID === child.sessionID,
+        ).length,
+        started: history.filter(
+          (row) =>
+            row.type.startsWith(SessionEvent.Task.Updated.type) &&
+            row.data.sessionID === child.sessionID &&
+            (row.data.change as { type?: string }).type === "started",
+        ).length,
+      }
+    })
+    const notice = (shellID: string, resume = true, sessionID: Session.ID = child.sessionID) =>
+      runtime.orchestration.notice({
+        sessionID,
+        shellID,
+        text: noticeText,
+        description: "true",
+        metadata: { source: "shell", state: "completed" },
+        resume,
+      })
+    const settleParent = notifier.dispatch.pipe(Effect.andThen(execution.awaitIdle(parent.id)))
+    return { sessions, parent, child, execution, orchestration, runtime, events, db, release, barrier, gate, observe, notice, settleParent }
+  })
+
+describe("shell completion notice for managed children", () => {
+  noticeIt.live("wakes a completed child once and tells the parent about the new completion exactly once", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* setup.settleParent
+      const before = yield* setup.observe
+      expect(before).toMatchObject({ state: "completed", childDrains: 1, started: 1, pending: 0 })
+      expect(before.notices).toHaveLength(1)
+      yield* setup.notice("sh_notice_one")
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", childDrains: 2, started: 2, pending: 0 })
+      expect(after.notices).toHaveLength(2)
+      expect(after.parentDrains).toBe(before.parentDrains + 1)
+    }),
+  )
+
+  noticeIt.live("a duplicate after the notice was consumed neither revives the child nor notifies again", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* setup.notice("sh_notice_dup")
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      const first = yield* setup.observe
+      yield* setup.notice("sh_notice_dup")
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      expect(yield* setup.observe).toEqual(first)
+    }),
+  )
+
+  noticeIt.live("a duplicate before consumption and concurrent deliveries reactivate the child once", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* setup.notice("sh_notice_race", false)
+      const admitted = yield* setup.observe
+      expect(admitted).toMatchObject({ state: "completed", childDrains: 1, started: 1, pending: 1 })
+      yield* Effect.all([setup.notice("sh_notice_race"), setup.notice("sh_notice_race")], { concurrency: "unbounded" })
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", started: 2, pending: 0, childRuns: 2 })
+      expect(after.childDrains).toBeGreaterThanOrEqual(2)
+      expect(after.notices).toHaveLength(2)
+    }),
+  )
+
+  noticeIt.live("leaves a running child's task state alone", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ hold: true })
+      expect((yield* setup.observe).state).toBe("running")
+      yield* setup.notice("sh_notice_running")
+      expect(yield* setup.observe).toMatchObject({ state: "running", started: 1, pending: 1 })
+    }),
+  )
+
+  for (const terminal of ["failed", "cancelled", "lost"] as const) {
+    noticeIt.live(`admits a ${terminal} child's notice without reviving it`, () =>
+      Effect.gen(function* () {
+        noticeDrains.length = 0
+      noticeRuns.length = 0
+        const setup = yield* noticeSetup({ hold: true })
+        if (terminal === "cancelled")
+          yield* setup.orchestration.cancel({ parentID: setup.parent.id, childID: setup.child.sessionID })
+        else
+          yield* setup.orchestration.settle(
+            setup.child.sessionID,
+            terminal === "failed" ? { type: "failed", error: "failed" } : { type: "lost" },
+          )
+        const before = yield* setup.observe
+        expect(before.state).toBe(terminal)
+        yield* setup.notice(`sh_notice_${terminal}`)
+        const after = yield* setup.observe
+        expect(after).toMatchObject({ state: terminal, started: before.started, childDrains: before.childDrains })
+        expect(after.pending).toBe(before.pending + 1)
+      }),
+    )
+  }
+
+  noticeIt.live("a quiet notice for a completed child is admitted without waking it", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* setup.notice("sh_notice_quiet", false)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      expect(yield* setup.observe).toMatchObject({ state: "completed", childDrains: 1, started: 1, pending: 1 })
+    }),
+  )
+
+  noticeIt.live("a parent send racing a notice reactivates the child once", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* Effect.all(
+        [
+          setup.orchestration.send({
+            parentID: setup.parent.id,
+            childID: setup.child.sessionID,
+            messageID: SessionMessage.ID.make("msg_notice_race_send"),
+            text: "continue",
+            delivery: "steer",
+          }),
+          setup.notice("sh_notice_send_race"),
+        ],
+        { concurrency: "unbounded" },
+      )
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", pending: 0 })
+      expect(after.started).toBe(after.notices.length)
+      expect(after.notices.length).toBeGreaterThan(1)
+    }),
+  )
+
+  noticeIt.live("a cancel racing a notice leaves the child cancelled and unrevived", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ hold: true })
+      yield* Effect.all(
+        [
+          setup.orchestration.cancel({ parentID: setup.parent.id, childID: setup.child.sessionID }),
+          setup.notice("sh_notice_cancel_race"),
+        ],
+        { concurrency: "unbounded" },
+      )
+      expect(yield* setup.observe).toMatchObject({ state: "cancelled", started: 1 })
+    }),
+  )
+
+  noticeIt.live("a notice delivered between execution success and task completion is consumed by a second run", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ barrier: true })
+      yield* Deferred.await(setup.barrier.entered)
+      expect(yield* setup.observe).toMatchObject({ state: "running", childRuns: 1, pending: 0 })
+      yield* setup.notice("sh_notice_boundary")
+      yield* Deferred.succeed(setup.barrier.release, undefined)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", pending: 0, childRuns: 2, started: 1, executions: 2 })
+      expect(after.notices).toHaveLength(1)
+    }),
+  )
+
+  noticeIt.live("a completion committed between a notice's admission and its wake does not strand it", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ barrier: true })
+      yield* Deferred.await(setup.barrier.entered)
+      wakeGate = setup.gate
+      const completed = yield* setup.events.subscribe(SessionEvent.Task.Updated).pipe(
+        Stream.filter((event) => event.data.sessionID === setup.child.sessionID && event.data.change.type === "completed"),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const delivery = yield* setup.notice("sh_notice_after_admission").pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(setup.gate.entered)
+      yield* Deferred.succeed(setup.barrier.release, undefined)
+      yield* Fiber.join(completed)
+      yield* Deferred.succeed(setup.gate.release, undefined)
+      yield* Fiber.join(delivery)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", pending: 0, childRuns: 2, started: 2 })
+      expect(after.notices).toHaveLength(2)
+    }),
+  )
+
+  noticeIt.live("a quiet notice delivered while the child execution closes neither wakes nor blocks completion", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ barrier: true })
+      yield* Deferred.await(setup.barrier.entered)
+      yield* setup.notice("sh_notice_quiet_closing", false)
+      yield* Deferred.succeed(setup.barrier.release, undefined)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", childRuns: 1, started: 1, pending: 1, childDrains: 1, executions: 1 })
+      expect(after.notices).toHaveLength(1)
+    }),
+  )
+
+  noticeIt.live("a cancel while the child execution closes wins over its completion without deadlock", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ barrier: true })
+      yield* Deferred.await(setup.barrier.entered)
+      yield* setup.orchestration.cancel({ parentID: setup.parent.id, childID: setup.child.sessionID })
+      yield* Deferred.succeed(setup.barrier.release, undefined)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "cancelled", childRuns: 1, started: 1 })
+      expect(after.notices.filter((id) => id.endsWith("_completed"))).toEqual([])
+    }),
+  )
+
+  noticeIt.live("a parent send delivered while the child execution closes is consumed by a second run", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ barrier: true })
+      yield* Deferred.await(setup.barrier.entered)
+      yield* setup.orchestration.send({
+        parentID: setup.parent.id,
+        childID: setup.child.sessionID,
+        messageID: SessionMessage.ID.make("msg_notice_closing_send"),
+        text: "continue",
+        delivery: "steer",
+      })
+      yield* Deferred.succeed(setup.barrier.release, undefined)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", pending: 0, childRuns: 2, started: 1 })
+      expect(after.notices).toHaveLength(1)
+    }),
+  )
+
+  noticeIt.live("a completion committed between a parent send's admission and its wake does not strand it", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup({ barrier: true })
+      yield* Deferred.await(setup.barrier.entered)
+      wakeGate = setup.gate
+      const completed = yield* setup.events.subscribe(SessionEvent.Task.Updated).pipe(
+        Stream.filter((event) => event.data.sessionID === setup.child.sessionID && event.data.change.type === "completed"),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const delivery = yield* setup.orchestration
+        .send({
+          parentID: setup.parent.id,
+          childID: setup.child.sessionID,
+          messageID: SessionMessage.ID.make("msg_notice_gate_send"),
+          text: "continue",
+          delivery: "steer",
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.await(setup.gate.entered)
+      yield* Deferred.succeed(setup.barrier.release, undefined)
+      yield* Fiber.join(completed)
+      yield* Deferred.succeed(setup.gate.release, undefined)
+      yield* Fiber.join(delivery)
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      yield* setup.settleParent
+      const after = yield* setup.observe
+      expect(after).toMatchObject({ state: "completed", pending: 0, childRuns: 2, started: 2 })
+      expect(after.notices).toHaveLength(2)
+    }),
+  )
+
+  noticeIt.live("a Session without a task wakes as before", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* setup.settleParent
+      const before = yield* setup.observe
+      yield* setup.notice("sh_notice_root", true, setup.parent.id)
+      yield* setup.execution.awaitIdle(setup.parent.id)
+      const after = yield* setup.observe
+      expect(after.parentDrains).toBe(before.parentDrains + 1)
+      expect(after.started).toBe(before.started)
+    }),
+  )
+
+  noticeIt.live("an unknown Session fails with not found", () =>
+    Effect.gen(function* () {
+      const setup = yield* noticeSetup()
+      const exit = yield* Effect.exit(setup.notice("sh_notice_missing", true, Session.ID.make("ses_notice_missing")))
+      expect(exit).toMatchObject({ _tag: "Failure" })
+      expect(JSON.stringify(exit)).toContain("Session.NotFoundError")
+    }),
+  )
+
+  noticeIt.live("a child with an open review stays idle", () =>
+    Effect.gen(function* () {
+      noticeDrains.length = 0
+      noticeRuns.length = 0
+      const setup = yield* noticeSetup()
+      yield* SessionReviewFold.open(setup.db, setup.events, {
+        sessionID: setup.child.sessionID,
+        kind: "question",
+        reason: "free_text",
+        limit: 16,
+        origin: { requestID: "frm_notice_review" },
+        payload: { type: "form", title: "Evidence", fields: [{ key: "text", type: "string", required: true }] },
+      })
+      yield* setup.notice("sh_notice_review")
+      yield* setup.execution.awaitIdle(setup.child.sessionID)
+      expect(yield* setup.observe).toMatchObject({ state: "completed", childDrains: 1, started: 1, pending: 1 })
+    }),
   )
 })

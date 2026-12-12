@@ -18,6 +18,7 @@ const handlers = Runtime.handlers(Commands, {
     login: () => import("./commands/handlers/console/login"),
   },
   mcp: {
+    serve: () => import("./commands/handlers/mcp/serve"),
     list: () => import("./commands/handlers/mcp/list"),
     add: () => import("./commands/handlers/mcp/add"),
     auth: () => import("./commands/handlers/mcp/auth"),
@@ -36,7 +37,15 @@ const handlers = Runtime.handlers(Commands, {
     connect: () => import("./commands/handlers/remote/connect"),
     disconnect: () => import("./commands/handlers/remote/disconnect"),
     status: () => import("./commands/handlers/remote/status"),
+    mcp: {
+      on: () => import("./commands/handlers/remote/mcp/on"),
+      off: () => import("./commands/handlers/remote/mcp/off"),
+      status: () => import("./commands/handlers/remote/mcp/status"),
+    },
     sessions: () => import("./commands/handlers/remote/sessions"),
+  },
+  "keep-awake": {
+    setup: () => import("./commands/handlers/keep-awake/setup"),
   },
   service: {
     start: () => import("./commands/handlers/service/start"),

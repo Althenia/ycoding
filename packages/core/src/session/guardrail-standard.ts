@@ -7,6 +7,11 @@ export interface Match {
   readonly decision: "ask" | "deny"
   readonly reason: string
   readonly hardReview: boolean
+  readonly evidence?: {
+    readonly matchedSegment: string
+    readonly resolvedTargets: ReadonlyArray<string>
+    readonly confirmed: boolean
+  }
 }
 
 export interface Paths {
@@ -35,7 +40,7 @@ const catastrophic: ReadonlyArray<{ readonly id: string; readonly pattern: RegEx
   },
 ]
 
-const reviews: ReadonlyArray<{ readonly id: string; readonly pattern: RegExp; readonly reason: string }> = [
+const segmentReviews: ReadonlyArray<{ readonly id: string; readonly pattern: RegExp; readonly reason: string }> = [
   {
     id: "standard.review.git-destructive",
     pattern: /(?:^|\s)git\s+(?:reset\s+--hard|clean\s+-[^\s]*f|checkout\s+--\s+\.|restore\s+[^\n]*--worktree|branch\s+-[^\s]*D)/,
@@ -46,33 +51,94 @@ const reviews: ReadonlyArray<{ readonly id: string; readonly pattern: RegExp; re
     pattern: /(?:^|\s)git\s+push\s+[^\n]*(?:--force(?:-with-lease)?|-f)(?:\s|$)/i,
     reason: "Force push",
   },
-  {
-    id: "standard.review.database-destructive",
-    pattern: /\b(?:drop\s+(?:database|schema|table)|truncate\s+table|delete\s+from\s+[^\s;]+\s*;?\s*$)/i,
-    reason: "Destructive database operation",
-  },
 ]
 
-export function match(action: string, resource: string, paths?: Paths): Match | undefined {
-  const outside = paths && outsidePaths(action, resource, paths).length > 0
+const databaseReview = {
+  id: "standard.review.database-destructive",
+  pattern: /\b(?:drop\s+(?:database|schema|table)|truncate\s+table|delete\s+from\s+[^\s;]+\s*;?\s*$)/i,
+  reason: "Destructive database operation",
+}
+
+export function match(action: string, resource: string, paths?: Paths, dismissed?: ReadonlySet<string>): Match | undefined {
+  const outside = !dismissed?.has("standard.review.outside-repo") && paths && outsidePaths(action, resource, paths).length > 0
     ? { id: "standard.review.outside-repo", decision: "ask" as const,
-        reason: "Work outside the repository requires ordinary guardrail review.", hardReview: false } : undefined
+        reason: "Work outside the repository requires ordinary guardrail review.", hardReview: false,
+        evidence: {
+          matchedSegment: action === "shell" ? shellWorkdirs(resource, paths).find(({ segment, workdir }) => outsidePaths(action, segment.rawTokens.join(" "), { ...paths, workdir }).length > 0)?.segment.rawTokens.join(" ") ?? resource : resource,
+          resolvedTargets: outsidePaths(action, resource, paths),
+          confirmed: false,
+        } } : undefined
   if (action !== "shell") return outside
   const command = resource.replace(/\s+/g, " ").trim()
   const denied = catastrophic.find((rule) => rule.pattern.test(command))
-  const deletion = deletionMatch(resource, paths)
+  const deletion = deletionMatch(resource, paths, dismissed)
   if (denied) return { ...denied, decision: "deny", hardReview: false }
   if (deletion?.decision === "deny") return deletion
   if (deletion) return deletion
-  const review = reviews.find((rule) => rule.pattern.test(command))
-  return review ? { ...review, decision: "ask", hardReview: true } : outside
+  const segments = shellSegments(resource).map((segment) => segment.rawTokens.join(" "))
+  const review = segmentReviews.find((rule) => !dismissed?.has(rule.id) && segments.some((segment) => rule.pattern.test(segment)))
+  if (review) {
+    const matchedSegment = segments.find((segment) => review.pattern.test(segment)) ?? command
+    return { ...review, decision: "ask", hardReview: true, evidence: { matchedSegment, resolvedTargets: [], confirmed: !inertGitOperation(matchedSegment) } }
+  }
+  const database = dismissed?.has(databaseReview.id) ? undefined : executableDatabaseMention(resource)
+  if (database === undefined) return outside
+  return { ...databaseReview, decision: "ask", hardReview: true, evidence: { matchedSegment: database.segment, resolvedTargets: [], confirmed: database.confirmed } }
 }
 
-function deletionMatch(command: string, paths?: Paths): Match | undefined {
+const databaseClients = new Set([
+  "psql", "pgcli", "mysql", "mycli", "mariadb", "sqlite", "sqlite3", "litecli", "sqlcmd", "sqlplus", "isql", "usql",
+  "duckdb", "clickhouse-client", "mongosh", "cockroach",
+])
+const inertCarriers = new Set(["echo", "printf", "tee", "cat", "git"])
+
+function inertGitOperation(segment: string) {
+  const tokens = segment.split(" ")
+  if (tokens.some((token) => token === "--help" || token === "-h" || token === "--dry-run")) return true
+  return /(?:^|\s)git\s+clean\s/.test(segment) && tokens.some((token) => /^-[a-z]*n[a-z]*$/.test(token))
+}
+
+function tokenName(token: string) {
+  return token.replace(/^["']|["']$/g, "").split("/").at(-1) ?? token
+}
+
+const chainedSeparators = new Set(["; ", "\n ", " && ", " || "])
+
+function executableDatabaseMention(resource: string) {
+  const { segments, comments } = shellScan(resource)
+  const pipelines = segments.reduce<ShellSegment[][]>((groups, segment, index) => {
+    if (index === 0 || chainedSeparators.has(segment.separator)) groups.push([segment])
+    else groups.at(-1)!.push(segment)
+    return groups
+  }, [])
+  const inert = [
+    ...comments,
+    ...pipelines.flatMap((group) =>
+      group.every((segment) => readOnlyShell(resource.slice(segment.start, segment.end)))
+        ? group.map((segment) => [segment.start, segment.end] as const)
+        : [],
+    ),
+  ]
+  const mention = [...resource.matchAll(new RegExp(databaseReview.pattern.source, "gi"))].find(
+    (found) => !inert.some(([start, end]) => found.index >= start && found.index + found[0].length <= end),
+  )
+  if (!mention) return undefined
+  const segment = segments.find((item) => mention.index >= item.start && mention.index < item.end)
+  const group = pipelines.find((items) => segment !== undefined && items.includes(segment))
+  const client = group?.some((item) => item.rawTokens.some((token) => databaseClients.has(tokenName(token)))) === true
+  const carrier = segment !== undefined && inertCarriers.has(tokenName(segment.rawTokens[0] ?? ""))
+  return {
+    segment: segment ? segment.rawTokens.join(" ") : resource.replace(/\s+/g, " ").trim(),
+    confirmed: client || !carrier,
+  }
+}
+
+function deletionMatch(command: string, paths?: Paths, dismissed?: ReadonlySet<string>): Match | undefined {
   const matches = rmOperations(command, paths).flatMap((operation): ReadonlyArray<Match> => {
     if (!operation.recursive) return []
     const operands = operation.targets.filter((target) => !isTemporary(target, operation.workdir, paths))
     const targets = operands.map((target) => classifyTarget(target, operation.workdir, paths))
+    const evidence = { matchedSegment: operation.matchedSegment, resolvedTargets: operands.map((target) => resolveTarget(wholeTarget(target), operation.workdir, paths)), confirmed: true }
     if (targets.includes("root"))
       return [
         {
@@ -100,10 +166,11 @@ function deletionMatch(command: string, paths?: Paths): Match | undefined {
           hardReview: false,
         },
       ]
-    if (targets.includes("project"))
+    if (targets.includes("project") && !dismissed?.has("standard.review.project-deletion"))
       return [
         {
           id: "standard.review.project-deletion",
+          evidence,
           decision: "ask",
           reason: "Recursive deletion of the current project or one of its ancestors",
           hardReview: true,
@@ -113,6 +180,7 @@ function deletionMatch(command: string, paths?: Paths): Match | undefined {
       return [
         {
           id: "standard.review.home-child",
+          evidence,
           decision: "ask",
           reason: "Recursive deletion of a direct child of the home directory",
           hardReview: true,
@@ -120,7 +188,7 @@ function deletionMatch(command: string, paths?: Paths): Match | undefined {
       ]
     return []
   })
-  return matches.find((match) => match.decision === "deny") ?? matches.find((match) => match.hardReview) ?? matches[0]
+  return matches.find((match) => match.decision === "deny") ?? matches.find((match) => match.hardReview && !dismissed?.has(match.id))
 }
 
 const temporaryRoots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders"]
@@ -435,6 +503,7 @@ function isHomeChild(target: string, workdir: string, paths?: Paths) {
 }
 
 interface RmOperation {
+  readonly matchedSegment: string
   readonly recursive: boolean
   readonly targets: ReadonlyArray<string>
   readonly workdir: string
@@ -455,6 +524,8 @@ interface ShellSegment {
   readonly connector: Connector
   readonly separator: string
   readonly ranges: ReadonlyArray<string>
+  readonly start: number
+  readonly end: number
 }
 
 function rmOperations(command: string, paths?: Paths): ReadonlyArray<RmOperation> {
@@ -468,7 +539,7 @@ function rmOperations(command: string, paths?: Paths): ReadonlyArray<RmOperation
       if (separator >= 0 && index > separator) return [index]
       return token !== "--" && !token.startsWith("-") && !/^[<>]/.test(token) ? [index] : []
     })
-    return [{ recursive, workdir, segment: segmentIndex,
+    return [{ recursive, workdir, segment: segmentIndex, matchedSegment: segment.rawTokens.join(" "),
       targets: targetIndexes.map((index) => invocation.args[index]),
       ranges: targetIndexes.map((index) => segment.ranges[segment.tokens.length - invocation.args.length + index]),
     }]
@@ -556,7 +627,13 @@ function executable(tokens: ReadonlyArray<string>) {
 }
 
 function shellSegments(command: string): ReadonlyArray<ShellSegment> {
+  return shellScan(command).segments
+}
+
+function shellScan(command: string) {
   const segments: ShellSegment[] = []
+  const comments: Array<readonly [number, number]> = []
+  let segmentStart = 0
   let tokens: string[] = []
   let rawTokens: string[] = []
   let connector: Connector = "always"
@@ -571,6 +648,7 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
   let linePiped = false
   const pushToken = (end: number) => {
     if (!token) return
+    if (tokens.length === 0) segmentStart = tokenStart
     const operator = tokens.at(-1)?.match(/^\d*<<(-?)$/)
     const attached = token.match(/^\d*<<(-?)([^<].*)$/s)
     tokens.push(token)
@@ -600,7 +678,7 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
   const pushSegment = (next: Connector, nextSeparator: string, end: number) => {
     pushToken(end)
     if (tokens.length > 0) {
-      segments.push({ tokens, rawTokens, connector, separator, ranges })
+      segments.push({ tokens, rawTokens, connector, separator, ranges, start: segmentStart, end })
       tokens = []
       rawTokens = []
       ranges = []
@@ -630,6 +708,12 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
       if (!token) tokenStart = index
       quote = character
       tokenQuoted = true
+      continue
+    }
+    if (character === "#" && !token) {
+      const newline = command.indexOf("\n", index)
+      comments.push([index, newline < 0 ? command.length : newline])
+      index = newline < 0 ? command.length : newline - 1
       continue
     }
     if (character === ";" || character === "\n") {
@@ -668,7 +752,7 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
     token += character
   }
   pushSegment("always", "", command.length)
-  return segments
+  return { segments, comments }
 }
 
 function classifyTarget(target: string, workdir: string, paths?: Paths) {

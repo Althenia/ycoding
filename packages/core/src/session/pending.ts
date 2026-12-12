@@ -22,6 +22,7 @@ import { SessionEvent } from "./event"
 import { SessionMessage } from "./message"
 import { SessionSchema } from "./schema"
 import { SessionMessageTable, SessionPendingTable } from "./sql"
+import type { UsageAnchor } from "@ycoding-ai/schema/usage-anchor"
 
 type DatabaseService = Database.Interface["db"]
 
@@ -45,6 +46,9 @@ const revertCommittedEventType = Event.versionedType(
   SessionEvent.RevertEvent.Committed.durable.version,
 )
 const inboxLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
+
+/** Holds promotion of the Session's pending inputs while `effect` runs. */
+export const withInboxLock = inboxLocks.withLock
 
 export class LifecycleConflict extends Schema.TaggedErrorClass<LifecycleConflict>()(
   "SessionPending.LifecycleConflict",
@@ -217,6 +221,7 @@ export const admit = Effect.fn("SessionPending.admit")(function* (
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly input: Message
+    readonly causedBy?: UsageAnchor.Ref
   },
 ) {
   const existing = yield* find(db, request.id)
@@ -231,6 +236,7 @@ export const admit = Effect.fn("SessionPending.admit")(function* (
       inputID: request.id,
       sessionID: request.sessionID,
       input: request.input,
+      causedBy: request.causedBy,
     })
     .pipe(
       Effect.flatMap((event) => {

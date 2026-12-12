@@ -40,8 +40,10 @@ import type {
   SessionMessageAssistantTool,
   SessionMessageUser,
   SessionInfo,
-  SessionAutonomyState,
+  SessionAutonomyView,
   SessionOrchestrationTask,
+  SessionReviewDecision,
+  SessionReviewItem,
 } from "@ycoding-ai/client"
 import { capturedChildSessionIDs, capturedPartPatches, capturedPatch, groupCapturedPatches, summarizeCapturedChanges } from "@ycoding-ai/client/file-change-summary"
 import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
@@ -98,6 +100,7 @@ import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
 import { GuardrailPrompt, activeGuardrail } from "./guardrail"
 import { FormPrompt } from "./form"
+import { ReviewBox, ReviewItemEditor } from "./review-box"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
 import { sessionEpilogue } from "../../util/presentation"
@@ -127,14 +130,16 @@ import { findMessageBoundary, messageNavigationSlack } from "./message-navigatio
 import { noticeSummary } from "./notice-summary"
 import { stringWidth } from "../../util/string-width"
 import {
-  autonomyLevelDescription,
   autonomyModeLabel,
+  autonomyToggleLabel,
+  autonomyToggleOn,
   createSessionAutonomyRefreshGuard,
   currentSessionAutonomy,
   goalToggleAction,
+  type AutonomyToggle,
   type SessionAutonomyResponse,
-  yoloLevel,
 } from "../../util/session-autonomy"
+import { useKeepAwake } from "../../keep-awake"
 import { daybreakPlan, daybreakSuccessLabel, daybreakTitle, modelDaybreak } from "../../util/session-daybreak"
 import { promptSkillsFromMetadata, segmentPromptSkills } from "../../prompt/skill"
 import { activeSkillIDs, sessionSkillContent } from "../../util/session-skills"
@@ -263,6 +268,35 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
       .concat(global)
   })
+  const reviewItems = createMemo(() => data.session.review.list(route.sessionID))
+  const [reviewFocused, setReviewFocused] = createSignal(false)
+  const [reviewActiveID, setReviewActiveID] = createSignal<string>()
+  const [reviewPendingID, setReviewPendingID] = createSignal<string>()
+  const [reviewFailed, setReviewFailed] = createStore<Record<string, string>>({})
+  const reviewActive = createMemo(() => reviewItems().find((item) => item.itemID === reviewActiveID()))
+  createEffect(() => {
+    if (reviewActiveID() && !reviewActive()) setReviewActiveID(undefined)
+  })
+  async function decideReview(item: SessionReviewItem, decision: SessionReviewDecision) {
+    if (reviewPendingID() !== undefined || reviewFailed[item.itemID] !== undefined)
+      throw new Error(reviewFailed[item.itemID] ?? "Decision already in flight")
+    setReviewPendingID(item.itemID)
+    try {
+      await client.api.review.decide({ sessionID: item.sessionID, itemID: item.itemID, decision })
+    } catch (error) {
+      setReviewFailed(item.itemID, errorMessage(error))
+      throw error
+    } finally {
+      setReviewPendingID(undefined)
+    }
+    if (reviewActiveID() === item.itemID) setReviewActiveID(undefined)
+    data.session.review.invalidate(route.sessionID)
+    void data.session.review.sync(route.sessionID).catch(() => undefined)
+  }
+  const dismissReview = (item: SessionReviewItem) => {
+    if (item.kind !== "question" && item.kind !== "subagent_question") return
+    void decideReview(item, { kind: item.kind, dismissed: true }).catch(() => undefined)
+  }
   const [composer, setComposer] = createStore({
     open: false,
     tab: undefined as string | undefined,
@@ -424,15 +458,35 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const autonomy = createMemo(() =>
     currentSessionAutonomy(route.sessionID, client.connection.status() === "connected", autonomyResponse()),
   )
-  const acceptAutonomy = (sessionID: string, state: SessionAutonomyState) => {
+  const acceptAutonomy = (sessionID: string, state: SessionAutonomyView) => {
     if (route.sessionID !== sessionID || client.connection.status() !== "connected") return false
     setAutonomyResponse({ sessionID, state })
     return true
   }
-  const updateAutonomy = (input: { yolo?: number; goal?: string | null; maxNoProgress?: number }) => {
+  const updateAutonomy = (input: {
+    yolo?: boolean
+    goal?: string | null
+    maxNoProgress?: number
+    autoPermission?: boolean
+    autoGuardrail?: boolean
+    autoAnswer?: boolean
+  }) => {
     const sessionID = route.sessionID
     autonomyRefresh.invalidate()
+    const toggled: AutonomyToggle | undefined =
+      input.autoAnswer !== undefined
+        ? "autoAnswer"
+        : input.autoPermission !== undefined
+          ? "autoPermission"
+          : input.autoGuardrail !== undefined
+            ? "autoGuardrail"
+            : input.yolo !== undefined && input.goal === undefined
+              ? "yolo"
+              : undefined
     const payload = (() => {
+      if (input.autoAnswer !== undefined) return { autoAnswer: input.autoAnswer } as const
+      if (input.autoPermission !== undefined) return { autoPermission: input.autoPermission } as const
+      if (input.autoGuardrail !== undefined) return { autoGuardrail: input.autoGuardrail } as const
       if (input.yolo !== undefined && input.goal !== undefined)
         return { yolo: input.yolo, goal: input.goal, ...(input.maxNoProgress !== undefined ? { maxNoProgress: input.maxNoProgress } : {}) } as const
       if (input.yolo !== undefined) return { yolo: input.yolo } as const
@@ -444,7 +498,14 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       .set({ sessionID, payload } as never)
       .then((state) => {
         if (!acceptAutonomy(sessionID, state)) return
-        toast.show({ message: `${autonomyModeLabel(state)} mode activated`, variant: "success", duration: 3000 })
+        toast.show({
+          message:
+            toggled !== undefined
+              ? `${autonomyToggleLabel(toggled)} ${autonomyToggleOn(state, toggled) ? "on" : "off"} for this Session`
+              : `${autonomyModeLabel(state)} mode activated`,
+          variant: "success",
+          duration: 3000,
+        })
         dialog.clear()
       })
       .catch((error) =>
@@ -486,8 +547,25 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     data.on("session.execution.succeeded", settledAutonomy),
     data.on("session.execution.failed", settledAutonomy),
     data.on("session.execution.interrupted", settledAutonomy),
+    data.on("session.context.observed", (event) => {
+      if (event.data.source === "session-state") settledAutonomy(event)
+    }),
   ]
   onCleanup(() => autonomySubscriptions.forEach((unsubscribe) => unsubscribe()))
+  createEffect(
+    on(
+      () => autonomy()?.effective?.asleep ?? false,
+      (asleep, previous) => {
+        if (previous !== true || asleep || reviewItems().length === 0) return
+        const count = reviewItems().length
+        toast.show({
+          message: `${count} item${count === 1 ? "" : "s"} waiting for your review`,
+          variant: "info",
+          duration: 5000,
+        })
+      },
+    ),
+  )
   const operationalHeaderState = createMemo<SessionHeaderOperationalState>(() => {
     const lastAssistant = messages().findLast((item): item is SessionMessageAssistant => item.type === "assistant")
     const retry = sessionRetryHeaderState(lastAssistant)
@@ -500,7 +578,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       return {
         type: "awaiting-input",
         count: 1,
-        elapsed: session() ? (Date.now() - session()!.time.created) / 1000 : undefined,
+        startedAt: child.question.time,
       } as const
     // Durable execution status is the only truth about a running Session. Deriving readiness from
     // messages alone reported "ready" while a drain worked between steps, with no open assistant
@@ -527,13 +605,21 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     if (waiting) return { type: "waiting", count: waiting } as const
     return { type: "ready" } as const
   })
+  const keepAwake = useKeepAwake()
   const headerState = createMemo<SessionHeaderState>(() => {
     const state = operationalHeaderState()
-    const raw = (autonomy() as unknown as { yolo?: unknown }).yolo
-    const level = typeof raw === "number" ? raw : raw === true ? 2 : 0
-    const goalActive = autonomy().goal?.status === "active"
-    if (level === 0 && !goalActive) return state
-    return { type: "autonomy", yolo: level, goalActive, state }
+    const current = autonomy()
+    return {
+      type: "autonomy",
+      elevated:
+        current?.effective?.yolo === true ||
+        current?.effective?.permissionsAuto === true ||
+        current?.effective?.ordinaryReviewsAuto === true,
+      asleep: current?.effective?.asleep ?? false,
+      machineAwake: keepAwake.status() === undefined ? undefined : keepAwake.status()?.state === "on",
+      review: reviewItems().length,
+      state,
+    }
   })
   const headerMessage = createMemo(() => {
     const message = messages().findLast((item) => item.type === "assistant")
@@ -756,6 +842,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
         data.session.message.sync(sessionID),
         data.session.permission.sync(sessionID),
         data.session.guardrail.sync(sessionID),
+        data.session.review.sync(sessionID),
         data.session.form.sync(sessionID),
       ])
       const info = data.session.get(sessionID)
@@ -805,7 +892,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     if (!props.viewports || !scroll || scroll.isDestroyed) return
     props.viewports.set(mountedSessionID, {
       scrollTop: scroll.scrollTop,
-      follow: !navigationMessage() && scroll.scrollTop >= Math.max(0, scroll.scrollHeight - scroll.viewport.height) - 1,
+      follow: !navigationMessage() && following(),
       navigationMessage: navigationMessage(),
       navigationSlack: navigationSlack(),
     })
@@ -858,7 +945,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
     const changed = observedScrollTop !== undefined && observedScrollTop !== position
     observedScrollTop = position
     const atBottom = position >= Math.max(0, scroll.scrollHeight - scroll.viewport.height) - 1
-    setFollowing(mountedEnd() === rows.length && atBottom)
+    if (changed) setFollowing(mountedEnd() === rows.length && atBottom)
     if (!changed || history()?.status === "loading" || history()?.status === "error") return
     if (position <= 8 && !atBottom && (mountedStart() > 0 || history()?.before)) void pageHistory()
     if (position >= Math.max(0, scroll.scrollHeight - scroll.viewport.height) - 8 && mountedEnd() < rows.length) void pageHistory("newer")
@@ -1241,26 +1328,6 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       },
     },
     {
-      title: (() => {
-        const lvl = yoloLevel(autonomy() as unknown as { yolo?: unknown })
-        return `YOLO ${lvl}: ${autonomyLevelDescription(lvl)} (cycle 0→1→2→3, /yolo 0|1|2|3)`
-      })(),
-      id: "session.autonomy.yolo.toggle",
-      group: "Session",
-      slash: { name: "yolo" },
-      run: (input?: string) => {
-        const token = input?.trim().split(/\s+/)[0]
-        const parsed = token !== undefined && token !== "" ? Number.parseInt(token, 10) : Number.NaN
-        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 3) {
-          updateAutonomy({ yolo: parsed as 0 | 1 | 2 | 3 })
-          return
-        }
-        const lvl = yoloLevel(autonomy() as unknown as { yolo?: unknown })
-        const next = ((lvl + 1) % 4) as 0 | 1 | 2 | 3
-        updateAutonomy({ yolo: next })
-      },
-    },
-    {
       title: daybreakTitle(session()?.daybreak),
       id: "session.daybreak.toggle",
       group: "Session",
@@ -1282,11 +1349,17 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       },
     },
     {
-      title: autonomy().goal?.status === "active" ? "Goal: on (toggle off)" : "Goal: off (toggle on)",
+      title: !autonomy() ? "Goal: unknown" : autonomy()?.goal?.status === "active" ? "Goal: on (toggle off)" : "Goal: off (toggle on)",
       id: "session.autonomy.goal.toggle",
       group: "Session",
       run: () => {
-        const action = goalToggleAction(autonomy())
+        const current = autonomy()
+        if (!current) {
+          refreshAutonomy(route.sessionID)
+          toast.show({ message: "Goal state unknown; reloading", variant: "info", duration: 3000 })
+          return
+        }
+        const action = goalToggleAction(current)
         if (action.type === "stop") {
           updateAutonomy({ goal: null })
           return
@@ -1758,6 +1831,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 viewportOptions={{
                   paddingRight: showScrollbar() ? 1 : 0,
                 }}
+                contentOptions={{ overflow: "scroll" }}
                 verticalScrollbarOptions={{
                   paddingLeft: 1,
                   visible: showScrollbar(),
@@ -1941,6 +2015,18 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                 onSubagentAnswer={!subagent() ? answerChild : undefined}
                 prompt={composer.open && !disabled() && !answeringChild() ? <SessionPrompt /> : undefined}
               /></Show>
+              <ReviewBox
+                items={reviewItems()}
+                currentSessionID={route.sessionID}
+                asleep={autonomy()?.effective?.asleep ?? false}
+                activeItemID={reviewActiveID()}
+                pendingItemID={reviewPendingID()}
+                failed={reviewFailed}
+                onOpen={(item) => setReviewActiveID(item.itemID)}
+                onJump={(sessionID) => navigate({ type: "session", sessionID })}
+                onDismiss={dismissReview}
+                onFocusChange={setReviewFocused}
+              />
               <Switch>
                 <Match when={activeGuardrailRequest()}>{(request) => <GuardrailPrompt request={request()} />}</Match>
                 <Match when={permissions().length > 0}>
@@ -1965,6 +2051,17 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
                   <Show when={currentTask()?.question?.id} keyed>
                     {(_) => <SubagentAnswerComposer task={currentTask()!} />}
                   </Show>
+                </Match>
+                <Match when={reviewActive()}>
+                  {(item) => (
+                    <ReviewItemEditor
+                      item={item()}
+                      disabled={reviewPendingID() !== undefined || reviewFailed[item().itemID] !== undefined}
+                      error={reviewFailed[item().itemID]}
+                      onDecide={decideReview}
+                      onClose={() => setReviewActiveID(undefined)}
+                    />
+                  )}
                 </Match>
                 <Match when={session()?.parentID && !btw()}>{null}</Match>
                 <Match when={!disabled() && !composer.open}>
@@ -2018,7 +2115,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
           {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} />}
         </Match>
         <Match when={subagent()}><SubagentFooter reviewing={disabled()} /></Match>
-        <Match when={true}><Footer branch={branch()} sessionID={route.sessionID} autonomy={autonomy()} /></Match>
+        <Match when={true}><Footer branch={branch()} sessionID={route.sessionID} /></Match>
       </Switch>
     </context.Provider>
   )
@@ -2036,6 +2133,7 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       >
         <Prompt
           visible={props.visible !== false}
+          focusBlocked={reviewFocused()}
           ref={bind}
           disabled={props.visible === false}
           submitDisabled={!sessionReady()}
@@ -2043,7 +2141,11 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
           sessionID={route.sessionID}
           branch={branch()}
           autonomy={autonomy()}
-          onAutonomyUpdated={acceptAutonomy}
+          onAutonomyUpdated={(sessionID, state) => {
+            if (sessionID !== route.sessionID) return
+            autonomyRefresh.invalidate()
+            acceptAutonomy(sessionID, state)
+          }}
           inset={{ left: 3, right: 4 }}
           placeholders={btw() ? { normal: ["Message BTW…"] } : undefined}
           right={<pluginRuntime.Slot name="session_prompt_right" session_id={route.sessionID} />}
@@ -2566,13 +2668,10 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   const ctx = use()
   const local = useLocal()
   const { theme } = useTheme().contextual("elevated")
-  const model = createMemo(
-    () =>
-      ctx
-        .models()
-        .find((model) => model.providerID === props.message.model.providerID && model.id === props.message.model.id)
-        ?.name ?? `${props.message.model.providerID}/${props.message.model.id}`,
-  )
+  const modelName = (ref: SessionMessageAssistant["model"]) =>
+    ctx.models().find((model) => model.providerID === ref.providerID && model.id === ref.id)?.name ??
+    `${ref.providerID}/${ref.id}`
+  const model = createMemo(() => modelName(props.message.model))
   const duration = createMemo(() =>
     props.message.time.completed ? props.message.time.completed - props.message.time.created : 0,
   )
@@ -2586,6 +2685,16 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
           <text fg={theme.text.feedback.error.default}>{safeProviderErrorMessage(props.message.error)}</text>
         </box>
       </Show>
+      <For each={props.message.reroutes ?? []}>
+        {(reroute) => (
+          <box paddingLeft={3} marginTop={1}>
+            <text fg={theme.text.feedback.warning.default}>
+              ↪ Switched from {modelName(reroute.from)} to {modelName(reroute.model)}:{" "}
+              {safeProviderErrorMessage(reroute.error)}
+            </text>
+          </box>
+        )}
+      </For>
       <AssistantRetry retry={props.message.retry} />
       <box paddingLeft={3} marginTop={providerError() ? 1 : 0}>
         <text>
@@ -2655,7 +2764,7 @@ function SessionNoticeMessage(props: { message: SessionMessageInfo }) {
   }
   const notificationStatus = () => {
     const type = stringValue(metadata()?.type)
-    if (type === "completed" || type === "failed" || type === "waiting") return type
+    if (type === "completed" || type === "failed" || type === "waiting" || type === "resumed") return type
     return "updated"
   }
   const heading = () => `${state() === "completed" ? "↳" : "!"} ${actor()} ${status()}`
@@ -3472,9 +3581,9 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean; 
     const commandFailed =
       command !== undefined && ("errors" in command.result ? command.result.errors > 0 : command.result.fail > 0)
     const shellID = stringValue(toolprops.metadata.shellID)
+    const liveShell = display() === "shell" && shellID !== undefined ? data.shell.get(shellID) : undefined
     const background =
-      (display() === "subagent" && isBackgroundSubagent(toolprops.metadata, state.status)) ||
-      (display() === "shell" && shellID !== undefined && data.shell.get(shellID) !== undefined)
+      (display() === "subagent" && isBackgroundSubagent(toolprops.metadata, state.status)) || liveShell !== undefined
     const tool =
       display() === "shell"
         ? (command?.command ?? safeToolDetailText(stringValue(input.command) ?? "shell"))
@@ -3510,7 +3619,11 @@ function ToolPart(props: { part: SessionMessageAssistantTool; nested?: boolean; 
       lifecycle: toolLifecycle(props.part, {
         status: background ? "running" : state.status,
         failed: commandFailed,
-        summary: background ? "background" : command ? commandStatus(command.result) : undefined,
+        summary: background
+          ? "background"
+          : command
+            ? commandStatus(command.result)
+            : undefined,
       }),
       details: {
         request: boundedToolDetailLines(state.input),
@@ -4244,6 +4357,10 @@ export function InlineToolRow(props: {
     if (props.failed && !props.complete) return props.failure ?? props.children
     return props.children
   }
+  const labelHeight = () => {
+    const value = label()
+    return typeof value === "string" ? value.split("\n").length : 1
+  }
   return (
     <box
       width={ctx?.width}
@@ -4265,6 +4382,7 @@ export function InlineToolRow(props: {
         <SessionActivitySpacer running={running()} color={markerColor()} />
         <text
           minWidth={0}
+          minHeight={labelHeight()}
           flexShrink={1}
           wrapMode="none"
           truncate={true}
@@ -4404,10 +4522,11 @@ function Shell(props: ToolProps) {
   })
   const color = createMemo(() => (permission() ? theme.text.feedback.warning.default : theme.text.default))
   const shellID = createMemo(() => stringValue(props.metadata.shellID))
-  const backgroundRunning = createMemo(() => {
+  const liveShell = createMemo(() => {
     const id = shellID()
-    return Boolean(id && data.shell.get(id))
+    return id ? data.shell.get(id) : undefined
   })
+  const backgroundRunning = createMemo(() => Boolean(liveShell()))
   const isRunning = createMemo(() => props.part.state.status === "running" || backgroundRunning())
   const command = createMemo(() => stringValue(props.input.command))
   const [expanded, setExpanded] = createSignal(false)
@@ -4884,9 +5003,11 @@ function Question(props: ToolProps) {
   const { theme } = useTheme()
   const questions = createMemo(() => parseQuestions(props.input.questions))
   const answers = createMemo(() => parseQuestionAnswers(props.metadata.answers))
+  const timedOut = createMemo(() => finiteNumber(props.metadata.timedOutAfterSeconds) !== undefined)
   const count = createMemo(() => questions().length)
 
   function format(answer?: ReadonlyArray<string>) {
+    if (timedOut()) return "(timed out)"
     if (!answer?.length) return "(no answer)"
     return answer.join(", ")
   }
@@ -4900,7 +5021,9 @@ function Question(props: ToolProps) {
               {(q, i) => (
                 <box flexDirection="column">
                   <text fg={theme.text.subdued}>{q.question}</text>
-                  <text fg={theme.text.default}>{format(answers()?.[i()])}</text>
+                  <text fg={timedOut() ? theme.text.feedback.warning.default : theme.text.default}>
+                    {format(answers()?.[i()])}
+                  </text>
                 </box>
               )}
             </For>

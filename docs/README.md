@@ -29,6 +29,7 @@ A plan, deleted package, or stale generated file does not override current code.
 | [`memory.md`](./memory.md)                                               | On-demand workspace knowledge, Markdown concepts, permissions, conflict-safe updates, and offline graph export.                              |
 | [`meeting-intelligence.md`](./meeting-intelligence.md)                   | Opt-in local speech capture, model management, bounded meeting analysis, and approval-gated MCP reconciliation. |
 | [`tui-redesign-backlog.md`](./tui-redesign-backlog.md)                   | Proposed post-rebuild design baseline, blocked-contract, diagnostics, provider-reproduction, and scoring backlog.                            |
+| [`windows-runtime-backlog.md`](./windows-runtime-backlog.md) | Deferred Windows process ownership, private storage, and guardrail contracts with Rust-first reuse. |
 | [`provider-efficiency.md`](./provider-efficiency.md)                     | Provider request amplification, prompt-cache capability matrix, OpenAI continuation, diagnostics, privacy, and reproducible benchmarks.      |
 | [`configuration.md`](./configuration.md)                                 | Canonical runtime, CLI/TUI, service, provider, MCP, permission, and environment configuration.                                               |
 | [`remote-deployment.md`](./remote-deployment.md)                         | Operator deployment inputs, logging surfaces and privacy limits, and D1 backup, migration, and recovery for the remote relay.                |
@@ -46,7 +47,7 @@ A plan, deleted package, or stale generated file does not override current code.
 
 Use `docs` for maintained product, contributor, and operator behavior. Use `specs` for detailed cross-module contracts and accepted architectural decisions that are difficult to recover from one source file.
 
-The public site at `https://ycoding.althenia.app` contains curated user documentation maintained in `apps/web`, not an automatic publication of this engineering documentation directory. Public content must exclude internal architecture, infrastructure topology, implementation plans, and private configuration. Build it with `bun run build:web`; Vite writes `apps/web/dist` including the generated `sitemap.xml`, then `script/build-web-assets.ts` adds the maintained installer, the runtime-generated configuration JSON Schema, the public configuration example, and the bundled font license at `/fonts/OFL.txt`.
+The public site at `https://ycoding.althenia.app` contains curated user documentation maintained in `apps/web`, not an automatic publication of this engineering documentation directory. Public content must exclude internal architecture, infrastructure topology, implementation plans, and private configuration. Build it with `bun run build:web`; Vite writes `apps/web/dist` including the generated `sitemap.xml`, then `script/build-web-assets.ts` adds the maintained installer, the runtime-generated configuration JSON Schema, the public configuration example, the bundled font license at `/fonts/OFL.txt`, and the provider-logo collection license at `/licenses/provider-logos.txt`.
 
 Temporary implementation plans belong under an explicitly temporary planning directory and must not be cited as current behavior.
 
@@ -85,3 +86,5 @@ Write product documentation as specifications of current behavior, configuration
 - Never present proposals, historical plans, or unverified behavior as current capabilities; keep proposals separate from current product guides.
 
 Documents that record history or proposals (`ycoding-migration.md`, `tui-redesign-backlog.md`, `specs/schema-changelog.md`, and the decision records under `specs`) are exempt and are not current product guides.
+
+- [Task MCP gateway](./task-mcp.md): single-owner OAuth, task tools, and Cloudflare Tunnel setup.

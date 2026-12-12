@@ -45,7 +45,7 @@ test("refreshes a resident subagent summary after reconnect and rejects the pre-
   function Fixture() {
     data = useData()
     onMount(() => void data.session.subagent.sync(parentID))
-    return <Footer sessionID={parentID} autonomy={{ mode: "normal", yolo: false }} />
+    return <Footer sessionID={parentID} />
   }
 
   const config = createTuiResolvedConfig()

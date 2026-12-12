@@ -3,9 +3,299 @@ import { RELEASES, changeTagCounts } from "./changelog"
 
 const TAGS = ["Added", "Changed", "Fixed"] as const
 
+const byVersion = (version: string) => RELEASES.find((item) => item.version === version)
+const after = (version: string) => RELEASES[RELEASES.findIndex((item) => item.version === version) + 1]
+
 describe("release entries", () => {
+  test("lists v0.10.25 guardrail history and Muse quota fixes first", () => {
+    const entry = RELEASES[0]
+    expect(entry).toMatchObject({ version: "0.10.25", date: "2026-10-22", tags: ["Fixed"] })
+    const text = entry?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["guardrail", "chronological", "compaction", "audit records", "pending reviews", "Muse", "provider quotas", "reported zero", "workspaces", "replacement accounts"])
+      expect(text).toContain(fragment)
+    expect(text).not.toContain("limited to macOS Apple Silicon")
+    expect(after("0.10.25")?.version).toBe("0.10.24")
+  })
+
+  test("retains v0.10.24 Events authorization budget", () => {
+    const entry = byVersion("0.10.24")
+    expect(entry).toMatchObject({ version: "0.10.24", date: "2026-10-22", tags: ["Fixed"] })
+    const text = entry?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["share one network address", "300", "failed authentications", "once per relay connection", "revocation", "rate_limited", "deferred", "agent_unavailable", "revoked or expired grant"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.24")?.version).toBe("0.10.23")
+  })
+
+  test("lists v0.10.23 shared decision context", () => {
+    const entry = byVersion("0.10.23")
+    expect(entry).toMatchObject({ version: "0.10.23", date: "2026-10-21", tags: ["Changed", "Fixed"] })
+    const text = entry?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["current goal", "retained summary", "managed ancestors", "review identities", "ordinary reversible choices", "denials", "explicit decision", "palette", "Inherited", "local-only", "applicable rules", "invalid guardrail", "Remote MCP", "model selections", "same prompt ID", "read-only", "five-minute", "authentication required", "another stored profile", "fresh sign-in"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.23")?.version).toBe("0.10.22")
+  })
+
+  test("lists v0.10.22 app preview and autonomy rail", () => {
+    const entry = byVersion("0.10.22")
+    expect(entry).toMatchObject({ date: "2026-10-21", tags: ["Added", "Changed"] })
+    const text = entry?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["ycoding-preview", "single-use origin", "local_app_open", "preview_exhausted", "appPreview", "disabled", "YOLO row", "review box", "production secrets"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.22")?.version).toBe("0.10.21")
+  })
+
+  test("lists v0.10.21 closed-lid keep-awake first", () => {
+    const release = byVersion("0.10.21")
+    expect(release).toMatchObject({
+      version: "0.10.21", date: "2026-10-21", title: "Closed-lid keep-awake and clearer autonomy deciders", tags: ["Added", "Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["ycoding keep-awake setup", "battery runs out", "restores system sleep", "needs setup", "manual, auto, and yolo", "auto, then yolo", "every second"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.21")?.version).toBe("0.10.20")
+  })
+
+  test("retains v0.10.20 sleep-state question routing", () => {
+    const release = byVersion("0.10.20")
+    expect(release).toMatchObject({
+      version: "0.10.20", date: "2026-10-20", title: "Reliable decisions and focused autonomy controls", tags: ["Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["Waking during", "questions, forms, and subagent questions", "stale automatic answers", "human replies", "duplicate reviews", "interruption"])
+      expect(text).toContain(fragment)
+    for (const fragment of ["purpose-specific", "bounded", "Codex HTTP", "revocation", "sidebar"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.20")?.version).toBe("0.10.19")
+  })
+
+  test("retains v0.10.19 independent autonomy controls", () => {
+    const release = byVersion("0.10.19")
+    expect(release).toMatchObject({
+      version: "0.10.19", date: "2026-10-20", title: "Independent automation and agentic decisions", tags: ["Added", "Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["on/off", "auto-permission", "auto-guardrail", "auto-answer", "independent", "hidden", "inspectable", "explicit denials", "hard reviews", "free text", "yes/no", "uncertainty", "phone composer"])
+      expect(text).toContain(fragment)
+    for (const fragment of ["credential-bearing", "validated local selections", "managed-ancestor", "revoked and restored"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.19")?.version).toBe("0.10.18")
+  })
+
+  test("retains v0.10.18 required-answer lifetime and subscription settlement", () => {
+    const release = byVersion("0.10.18")
+    expect(release).toMatchObject({
+      version: "0.10.18", date: "2026-10-19", title: "Required answers and reliable subscription retries", tags: ["Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["no elapsed-time expiry", "question_timeout_seconds", "after upgrading", "not restored after a server restart", "one subscription RPC", "disabled", "multi-RPC", "orphans"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.18")?.version).toBe("0.10.17")
+  })
+
+  test("retains v0.10.17 MCP presentation, Events, decisions, and existing fixes", () => {
+    const release = byVersion("0.10.17")
+    expect(release).toMatchObject({
+      version: "0.10.17",
+      date: "2026-10-18",
+      title: "MCP apps, Events, and reliable decisions",
+      tags: ["Added", "Fixed"],
+    })
+    expect(release?.changes.map((change) => change.tag)).toEqual(["Added", "Added", "Added", "Fixed", "Fixed", "Fixed", "Fixed"])
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of [
+      "`artifact_demo_preview`",
+      "`artifact_demo_export`",
+      "no Session, directory, file path, or generated HTML",
+      "SHA-256",
+      "15-minute expiry",
+      "refresh the client's tool catalog",
+      "general Session artifacts, PDF export, or complete proposal bundles",
+      "were not available in the tested client",
+      "`local_app_register`",
+      "isolated HTTPS",
+      "WebSocket",
+      "MCP Events",
+      "signed webhook",
+      "typed failures",
+      "strict structured output",
+      "Loading more sessions",
+      "rename dialog",
+      "other drives or UNC shares",
+      "short-name aliases",
+    ])
+      expect(text).toContain(fragment)
+    expect(text).not.toContain("native attachment support")
+    expect(after("0.10.17")?.version).toBe("0.10.16")
+  })
+
+  test("retains v0.10.16 Relay MCP validation", () => {
+    expect(byVersion("0.10.16")).toMatchObject({
+      version: "0.10.16",
+      date: "2026-10-18",
+      title: "Reliable Relay MCP validation",
+      tags: ["Fixed"],
+    })
+    const text = byVersion("0.10.16")?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["complete message, permission, and guardrail request IDs", "Bare prefixes", "conflict checks", "multiline", "refresh the client's tool catalog"])
+      expect(text).toContain(fragment)
+    expect(byVersion("0.10.16")?.changes).toHaveLength(2)
+  })
+
+  test("retains v0.10.15 Relay MCP and quota pace alerts", () => {
+    const release = byVersion("0.10.15")
+    expect(release).toMatchObject({
+      version: "0.10.15",
+      date: "2026-10-18",
+      title: "Relay MCP and quota pace alerts",
+      tags: ["Added", "Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of [
+      "relay-issued OAuth",
+      "explicit owner consent",
+      "strictly below home",
+      "`ycoding remote mcp on|off|status`",
+      "revokes client grants",
+      "Ahead, Cutting it close, and Will run out",
+      "less than 10% remaining",
+      "In app and System",
+      "Matching alerts collapse across machines",
+      "Status dialog",
+      "cached availability becomes stale",
+      "large retained usage histories",
+    ])
+      expect(text).toContain(fragment)
+    expect(release?.changes.length).toBe(7)
+    expect(after("0.10.15")?.version).toBe("0.10.14")
+  })
+
+  test("retains v0.10.14 Usage, shell simplification, and task MCP", () => {
+    const release = byVersion("0.10.14")
+    expect(release).toMatchObject({
+      version: "0.10.14",
+      date: "2026-10-17",
+      title: "Refreshed Usage, simpler shells, and task MCP",
+      tags: ["Added", "Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of [
+      "`ycoding mcp serve`",
+      "one approved owner",
+      "OAuth-protected",
+      "separate Git worktrees",
+      "`list_interactions`",
+      "`respond_interaction`",
+      "local attention",
+      "estimated spend",
+      "Transparent provider marks",
+      "Running and Archived",
+      "full command, working directory and PID",
+      "automatic attribution",
+      "Human replies",
+      "Per-message prompt-cost summaries",
+      "Usage reports, Session totals, and backend accounting remain available",
+      "shell queue channel and machine-wide scheduler",
+      "foreground and background execution, timeouts, and memory limits",
+      "Node executable",
+      "streaming responses",
+    ])
+      expect(text).toContain(fragment)
+    expect(release?.changes.length).toBe(8)
+    expect(after("0.10.14")?.version).toBe("0.10.13")
+  })
+
+  test("retains v0.10.13 selected subagent context, Usage details, and Meeting recovery", () => {
+    const release = byVersion("0.10.13")
+    expect(release).toMatchObject({
+      version: "0.10.13",
+      date: "2026-10-17",
+      tags: ["Added", "Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of [
+      "shared_context.message_ids",
+      "32 KiB",
+      "64 KiB",
+      "family_scope",
+      "family-experiment",
+      "Details",
+      "Recorded consumption",
+      "time bounds",
+      "Finalizing",
+      "Review retained transcript",
+      "TUI",
+      "Git HEAD",
+      "symlinked .git",
+      "deferred focus",
+      "destroyed input",
+    ])
+      expect(text).toContain(fragment)
+    expect(after("0.10.13")?.version).toBe("0.10.12")
+  })
+
+  test("retains v0.10.12 named autonomy levels, per-Session auto-answer, and Meeting owner settings", () => {
+    const release = byVersion("0.10.12")
+    expect(release).toMatchObject({
+      version: "0.10.12",
+      date: "2026-10-17",
+      tags: ["Added", "Changed", "Fixed"],
+    })
+    expect(release?.changes.at(-1)?.tag).toBe("Fixed")
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["Background result lost", "Ask first", "Allow tools", "Tools + reviews", "`/auto-answer`", "`auto_answer`", "Meeting owner", "future Ask AI questions", "Hard guardrail reviews"])
+      expect(text).toContain(fragment)
+    expect(after("0.10.12")?.version).toBe("0.10.11")
+  })
+
+  test("retains v0.10.11 fallback models, model incidents, restart recovery, and opt-in automation", () => {
+    const release = byVersion("0.10.11")
+    expect(release).toMatchObject({
+      version: "0.10.11",
+      date: "2026-10-17",
+      tags: ["Added", "Changed", "Fixed"],
+    })
+    const text = release?.changes.map((change) => change.text).join("\n") ?? ""
+    for (const fragment of ["`model_fallbacks`", "Model incidents", "Continue or Stop", "`auto_answer`", "`guardrails.decide_reviews`", "off by default"])
+      expect(text).toContain(fragment)
+    expect(release?.changes.length).toBe(53)
+  })
+
+  test("retains v0.10.10 shell command queue, self-contained commits, and waiting for another database writer", () => {
+    expect(byVersion("0.10.10")).toEqual({
+      version: "0.10.10",
+      date: "2026-10-15",
+      title: "Sleep mode, shell command queue, and faster web",
+      tags: ["Added", "Changed", "Fixed"],
+      changes: [
+        { tag: "Added", text: "The shell tool has a queue channel for expensive commands such as typechecks, builds, and package-wide test suites. Queued commands from every YCoding process on the machine share running limits (two at once and one per Session by default), wait for enough free memory and a low enough CPU load, and report completion like background commands. Set the limits under shell_queue; the TUI and the web Team view show queued commands and their position." },
+        { tag: "Added", text: "/sleep lets the agent keep working while you are away: the root Session family answers its own questions and forms, settles guardrail reviews with the decision model, and keeps the machine awake. /wake or any message you send in the family ends sleep and restores your earlier review setting." },
+        { tag: "Added", text: "/guardrail-decision toggles decision-model review for a root Session family. A review is approved once when the model approves with confidence 0.8 or higher and rejected otherwise; explicit denies still apply and YOLO levels are unchanged." },
+        { tag: "Added", text: "Before a standard guardrail review reaches you, the decision model checks whether the action really matches the rule, and a confident false match is dismissed without a review." },
+        { tag: "Added", text: "/keep-awake toggles keeping the machine awake, also from web Settings → Machine. On macOS it keeps the Mac awake with the lid closed where lid control is available. Sleep holds keep-awake on until the last sleeping Session family wakes." },
+        { tag: "Added", text: "Unanswered questions, forms, and subagent questions time out after question_timeout_seconds (default 300; 0 disables). The agent then proceeds on its own judgment, and a late answer is rejected." },
+        { tag: "Added", text: "Before history pruning first deletes anything, YCoding writes a one-time verified copy of the database beside it as <database>.pre-prune-backup, for example ycoding.db.pre-prune-backup. With less free space than the database size plus 1 GiB, it prunes nothing and shows a warning at most once an hour. To restore the copy, stop every YCoding process, replace the database file with it, and delete the database's -wal and -shm files; delete the copy with rm once you no longer need it." },
+        { tag: "Changed", text: "Built-in agents commit only complete, self-contained changes: each commit includes its code, tests, docs, and release-note entries, is made after its checks pass, and has a summary that states its intent and a body that states why it exists, what behavior changed, and how it was verified." },
+        { tag: "Changed", text: "Built-in agents reply and write documentation, instruction files, code comments, and commit messages as directives and facts from verified evidence in the reader's own terms, without unrequested explanations, copying the request's wording, or mentioning the request or its style instructions." },
+        { tag: "Changed", text: "The Usage page shows the monthly provider total and its unit inside the donut ring. A total too wide for the ring is shortened to one decimal with a k, m, or b suffix, such as $2.0k; the exact total stays available on hover, on keyboard focus, and to screen readers, and the legend keeps each provider's exact value." },
+        { tag: "Changed", text: "Primary built-in agents start every remaining task that does not depend on running background work instead of waiting for it, and name the dependency of each task they hold back; a queued typecheck, build, or test suite delays only other heavy checks, not code-writing or review work." },
+        { tag: "Changed", text: "Settled Session history takes much less disk space. About a minute after a Session's work ends, and at startup and every hour, YCoding deletes the stored events that repeat what its saved messages and records already hold; resume, transcripts, forks, reverts, snapshots, and usage keep working from what remains." },
+        { tag: "Changed", text: "In Sessions idle for 24 hours, images in tool results are replaced with a short placeholder giving the image type and size, which the model also sees if the Session resumes. Base64 data longer than tool_output.max_bytes (50 KiB by default) is omitted from stored tool metadata." },
+        { tag: "Changed", text: "Tool progress is shown live but no longer stored: session.tool.progress is a live-only event and no longer appears in session.log or among the durable event types of the API and its clients." },
+        { tag: "Changed", text: "Standard GPT-6 requests on the OpenAI API no longer turn on OpenAI's automatic context compaction by default; YCoding's own Session compaction handles long contexts, which lets effort changes keep the provider cache. Configured context management still applies." },
+        { tag: "Fixed", text: "A shell command that runs git push and later another command with -f, such as rm -f or grep -f, no longer asks for a force-push hard review. Destructive Git and force-push checks now read each command of a compound command separately." },
+        { tag: "Fixed", text: "The web client opens and refreshes Sessions with fewer requests. Selecting a Session reads its transcript without waiting for the subscription to be confirmed; a Session-list change rereads the open transcript only when it missed events; list refreshes keep the visible rows instead of showing loading and run at most once per 750 ms; captured changes for a Session with many subagents are read once and shared; and Usage reads only when its page opens." },
+        { tag: "Fixed", text: "Usage reports no longer stall other requests. Each report reads through a separate read-only database connection in steps of at most 10,000 requests, so the TUI, web, and running Sessions keep responding while it runs; on a 9 GB database the summary report dropped from about 7.8 seconds to under half a second. Startup adds three usage indexes once." },
+        { tag: "Fixed", text: "A subagent's \"awaiting input\" timer in the TUI header counts from when it asked its question and keeps counting while it waits, instead of showing the time since the subagent started." },
+        { tag: "Fixed", text: "The TUI no longer shows an UnexpectedStatus error while another YCoding process, such as ycoding run or a second TUI, writes to the same local database. Saving local telemetry samples now waits for the other writer to finish instead of failing at once." },
+        { tag: "Fixed", text: "Session speed no longer disappears when a provider's output token count is missing or unusable. YCoding then estimates tok/s from the output it streams, marked with ≈ in the TUI sidebar and the web composer; estimates never enter speed trends or Usage report throughput. A failed or interrupted step replaces the previous step's speed, a step retried after compaction shows its own speed, and a step without a usable sample shows unreported with its reason instead of an older rate." },
+        { tag: "Fixed", text: "Session speed and its trend match the selected provider, model, variant, and profile, and the web Usage page labels models whose identity includes a profile correctly." },
+        { tag: "Fixed", text: "Changing only a model's variant, such as its effort, no longer changes YCoding's prompt-cache key on any route. Where the provider documents a mid-conversation effort change, YCoding sends the new effort as an in-conversation update so the cached prompt prefix stays valid: GPT-6 on the OpenAI API, supported Claude models with adaptive thinking on the Anthropic API and Vertex, and GPT-6, Claude Fable 5.1, and Claude Opus 5 on OpenRouter. On Claude, an effort change made during a tool loop takes effect with your next message. Subscription routes (ChatGPT/Codex and Claude Code), the AI SDK OpenRouter and Vertex adapters, and other providers still change effort for the whole request and may rebuild the provider cache once." },
+      ],
+    })
+  })
+
   test("lists v0.10.9 Muse quota on the usage dashboard first", () => {
-    expect(RELEASES[0]).toEqual({
+    expect(byVersion("0.10.9")).toEqual({
       version: "0.10.9",
       date: "2026-10-14",
       title: "Muse quota on the usage dashboard",
@@ -17,7 +307,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.8 smaller database and eval run controls first", () => {
-    expect(RELEASES[1]).toEqual({
+    expect(byVersion("0.10.8")).toEqual({
       version: "0.10.8",
       date: "2026-10-14",
       title: "Smaller database and eval run controls",
@@ -35,7 +325,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.7 background Chrome and computer use first", () => {
-    expect(RELEASES[2]).toEqual({
+    expect(byVersion("0.10.7")).toEqual({
       version: "0.10.7",
       date: "2026-10-13",
       title: "Background Chrome and computer use",
@@ -50,7 +340,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.6 Muse (Meta) subscriptions, quota, and built-in agent updates first", () => {
-    expect(RELEASES[3]).toEqual({
+    expect(byVersion("0.10.6")).toEqual({
       version: "0.10.6",
       date: "2026-10-13",
       title: "Muse (Meta) subscriptions and quota",
@@ -66,7 +356,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.5 MCP protocol 2026-07-28, lasting MCP sign-ins, and quieter guardrails first", () => {
-    expect(RELEASES[4]).toEqual({
+    expect(byVersion("0.10.5")).toEqual({
       version: "0.10.5",
       date: "2026-10-13",
       title: "MCP protocol 2026-07-28, lasting MCP sign-ins, and quieter guardrails",
@@ -83,7 +373,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.4 Session retention, directory-wide guardrail approvals, and bounded reads first", () => {
-    expect(RELEASES[5]).toEqual({
+    expect(byVersion("0.10.4")).toEqual({
       version: "0.10.4",
       date: "2026-10-12",
       title: "Automatic Session retention and directory-wide guardrail approvals",
@@ -99,7 +389,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.3 bounded derived reads, output delivery, and parent-session question answers first", () => {
-    expect(RELEASES[6]).toEqual({
+    expect(byVersion("0.10.3")).toEqual({
       version: "0.10.3",
       date: "2026-10-12",
       title: "Bounded reads and parent-session subagent answers",
@@ -114,7 +404,7 @@ describe("release entries", () => {
   })
 
   test("lists v0.10.2 prompt drafts, guardrail exemptions, and mobile fixes first", () => {
-    expect(RELEASES[7]).toEqual({
+    expect(byVersion("0.10.2")).toEqual({
       version: "0.10.2",
       date: "2026-10-12",
       title: "Prompt drafts, quieter guardrails, and mobile fixes",
@@ -134,7 +424,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.10.1 on-demand suggestions and read receipts", () => {
-    expect(RELEASES[8]).toEqual({
+    expect(byVersion("0.10.1")).toEqual({
       version: "0.10.1",
       date: "2026-10-11",
       title: "On-demand suggestions and read receipts",
@@ -148,26 +438,26 @@ describe("release entries", () => {
   })
 
   test("retains v0.10.0 merged profiles, Meeting, prediction, and Focus workspace", () => {
-    expect(RELEASES[9]).toMatchObject({
+    expect(byVersion("0.10.0")).toMatchObject({
       version: "0.10.0",
       date: "2026-10-11",
       title: "Concurrent profiles, Meeting, prediction, and a Focus workspace",
       tags: ["Added", "Changed", "Fixed"],
     })
-    expect(RELEASES[9]?.changes).toContainEqual({
+    expect(byVersion("0.10.0")?.changes).toContainEqual({
       tag: "Fixed",
       text: "Remote web requests no longer wait on each other in the relay: independent requests are authorized without holding one another back. Reads, including several reads of one Session, proceed independently; mutations keep arrival order per Session; a cancel waits only for its own request; and agent responses are not held behind status or event processing. Every request is still authorized.",
     })
-    expect(RELEASES[9]?.changes).toContainEqual({
+    expect(byVersion("0.10.0")?.changes).toContainEqual({
       tag: "Changed",
       text: "Prompts show a receipt beneath the bubble. The web shows a static receipt: Sending until the prompt is admitted, Processing while the Session is running, Queued for queued input, and Sent or Read when the Session is idle. The TUI animates a dot trail while sending, shows ✓ once the prompt is admitted (✓ Queued for queued input), and ✓✓ once the model has read it, both while running and after the Session settles.",
     })
-    expect(RELEASES[9]?.changes.map((change) => change.text).join("\n")).not.toContain("Load earlier child changes")
-    expect(RELEASES[9]?.changes.map((change) => change.text).join("\n")).not.toContain("scope tool")
+    expect(byVersion("0.10.0")?.changes.map((change) => change.text).join("\n")).not.toContain("Load earlier child changes")
+    expect(byVersion("0.10.0")?.changes.map((change) => change.text).join("\n")).not.toContain("scope tool")
   })
 
   test("retains v0.9.5 model decisions and remote recovery", () => {
-    expect(RELEASES[10]).toEqual({
+    expect(byVersion("0.9.5")).toEqual({
       version: "0.9.5",
       date: "2026-10-08",
       title: "Model-powered decisions and resilient remote access",
@@ -183,7 +473,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.4 independent Claude profiles and native decisions", () => {
-    expect(RELEASES[11]).toEqual({
+    expect(byVersion("0.9.4")).toEqual({
       version: "0.9.4",
       date: "2026-10-07",
       title: "Independent Claude accounts and native decisions",
@@ -199,7 +489,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.3 remote navigation, attention refresh, transcript recovery, and terminal OAuth layout", () => {
-    expect(RELEASES[12]).toEqual({
+    expect(byVersion("0.9.3")).toEqual({
       version: "0.9.3",
       date: "2026-10-07",
       title: "Session navigation and attachment fixes",
@@ -217,7 +507,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.2 submitted prompt visibility", () => {
-    expect(RELEASES[13]).toEqual({
+    expect(byVersion("0.9.2")).toEqual({
       version: "0.9.2",
       date: "2026-10-06",
       title: "Keep submitted prompts visible",
@@ -229,7 +519,7 @@ describe("release entries", () => {
   })
 
   test("retains v0.9.1 Cursor models and machine-local Web diagnostics", () => {
-    expect(RELEASES[14]).toEqual({
+    expect(byVersion("0.9.1")).toEqual({
       version: "0.9.1",
       date: "2026-10-05",
       title: "Cursor models and machine-local Web diagnostics",
@@ -245,7 +535,7 @@ describe("release entries", () => {
   })
 
   test("retains the v0.9.0 runtime and remote cutover", () => {
-    expect(RELEASES[15]).toEqual({
+    expect(byVersion("0.9.0")).toEqual({
       version: "0.9.0",
       date: "2026-10-04",
       title: "Reliable shell recovery and remote protocol v4",
@@ -266,7 +556,7 @@ describe("release entries", () => {
   })
 
   test("retains the previous TUI release after v0.9.0", () => {
-    expect(RELEASES[16]).toEqual({
+    expect(byVersion("0.8.12")).toEqual({
       version: "0.8.12",
       date: "2026-10-03",
       title: "Large images and actionable input requests",
@@ -276,7 +566,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Improve agent guidance to request missing information, decisions, and required reviews through actionable questions, so pending requests use the existing attention alerts instead of ending with a text-only request. Permission and guardrail approvals keep their existing rules." },
       ],
     })
-    expect(RELEASES[17]).toEqual({
+    expect(byVersion("0.8.11")).toEqual({
       version: "0.8.11",
       date: "2026-10-02",
       title: "Specific and reliable System alerts",
@@ -296,7 +586,7 @@ describe("release entries", () => {
         { tag: "Fixed", text: "Show \"YCoding — alerts paused\" when the browser drops push alerts for this device and they cannot be renewed." },
       ],
     })
-    expect(RELEASES[18]).toEqual({
+    expect(byVersion("0.8.10")).toEqual({
       version: "0.8.10",
       date: "2026-10-02",
       title: "Keep working while background tasks run",
@@ -306,7 +596,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Always choose a model variant when starting a subagent if that model offers variants. Match the variant to the task, and use a stronger variant only when the task needs it." },
       ],
     })
-    expect(RELEASES[19]).toEqual({
+    expect(byVersion("0.8.9")).toEqual({
       version: "0.8.9",
       date: "2026-10-02",
       title: "Skills follow the prompt that invokes them",
@@ -317,7 +607,7 @@ describe("release entries", () => {
         { tag: "Fixed", text: "Show an invoked skill's Loaded row in the terminal transcript as soon as the skill activates." },
       ],
     })
-    expect(RELEASES[20]).toEqual({
+    expect(byVersion("0.8.8")).toEqual({
       version: "0.8.8",
       date: "2026-10-01",
       title: "Responsive prompts and reliable model selection",
@@ -332,7 +622,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Allow explicit shell timeouts up to one hour. The default remains ten minutes, and foreground commands still move to the background after five minutes." },
       ],
     })
-    expect(RELEASES[21]).toEqual({
+    expect(byVersion("0.8.7")).toEqual({
       version: "0.8.7",
       date: "2026-10-01",
       title: "Cursor cache reporting",
@@ -344,7 +634,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[22]).toEqual({
+    expect(byVersion("0.8.6")).toEqual({
       version: "0.8.6",
       date: "2026-10-01",
       title: "Quieter attention notifications",
@@ -356,7 +646,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[23]).toEqual({
+    expect(byVersion("0.8.5")).toEqual({
       version: "0.8.5",
       date: "2026-10-01",
       title: "Machine memory and steadier Session status",
@@ -372,7 +662,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[24]).toEqual({
+    expect(byVersion("0.8.4")).toEqual({
       version: "0.8.4",
       date: "2026-10-01",
       title: "Forced update restarts and steadier Session catalogs",
@@ -396,7 +686,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[25]).toEqual({
+    expect(byVersion("0.8.3")).toEqual({
       version: "0.8.3",
       date: "2026-10-01",
       title: "Cursor models and quotas",
@@ -420,7 +710,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[26]).toEqual({
+    expect(byVersion("0.8.2")).toEqual({
       version: "0.8.2",
       date: "2026-10-01",
       title: "Cursor provider",
@@ -440,7 +730,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[27]).toEqual({
+    expect(byVersion("0.8.1")).toEqual({
       version: "0.8.1",
       date: "2026-10-01",
       title: "Instant remote view transitions",
@@ -468,7 +758,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[28]).toEqual({
+    expect(byVersion("0.8.0")).toEqual({
       version: "0.8.0",
       date: "2026-10-01",
       title: "Multiplexed remote delivery and windowed transcripts",
@@ -1338,7 +1628,23 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 30)).toEqual([
+    expect(versions.slice(0, 44)).toEqual([
+      "0.10.25",
+      "0.10.24",
+      "0.10.23",
+      "0.10.22",
+      "0.10.21",
+      "0.10.20",
+      "0.10.19",
+      "0.10.18",
+      "0.10.17",
+      "0.10.16",
+      "0.10.15",
+      "0.10.14",
+      "0.10.13",
+      "0.10.12",
+      "0.10.11",
+      "0.10.10",
       "0.10.9",
       "0.10.8",
       "0.10.7",
@@ -1367,9 +1673,6 @@ describe("release entries", () => {
       "0.8.3",
       "0.8.2",
       "0.8.1",
-      "0.8.0",
-      "0.7.18",
-
     ])
     expect(new Set(versions).size).toBe(versions.length)
     const sorted = [...versions].sort((a, b) => compare(b, a))

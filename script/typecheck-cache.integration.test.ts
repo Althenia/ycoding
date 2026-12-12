@@ -5,9 +5,16 @@ import path from "node:path"
 
 const root = path.resolve(import.meta.dirname, "..")
 const turbo = path.join(root, "node_modules/.bin/turbo")
-const tsgo = path.join(root, "node_modules/.bin/tsgo")
+const bun = process.execPath
 const cli = "@ycoding-ai/cli#typecheck"
 const web = "@ycoding-ai/web#typecheck"
+
+test("Core checks its source roots in two single-threaded invocations", async () => {
+  const config = await Bun.file(path.join(root, "packages/core/package.json")).json()
+  expect(config.scripts.typecheck).toBe(
+    "bun check --threads=1 src test && bun check --threads=1 drizzle.config.ts script test-integration",
+  )
+})
 
 function run(command: string[], cwd: string) {
   const result = Bun.spawnSync(command, {
@@ -101,7 +108,7 @@ async function fixture() {
           type: "module",
           exports: "./src/index.ts",
           dependencies,
-          scripts: { typecheck: `${tsgo} --noEmit -p tsconfig.json` },
+          scripts: { typecheck: `${bun} check -p tsconfig.json` },
         }),
       )
       await write(

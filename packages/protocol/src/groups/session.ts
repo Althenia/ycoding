@@ -43,6 +43,7 @@ import { SessionTodo } from "@ycoding-ai/schema/session-todo"
 import { EventLog } from "@ycoding-ai/schema/event-log"
 import { SessionSkillStatus } from "@ycoding-ai/schema/session-skill-status"
 import { ProviderRequest } from "@ycoding-ai/schema/provider-request"
+import { UsageAccounting } from "@ycoding-ai/schema/usage-accounting"
 import { SourceEpoch } from "@ycoding-ai/schema/source-epoch"
 import { SessionWorkCompletion } from "@ycoding-ai/schema/session-work-completion"
 
@@ -175,38 +176,70 @@ export const SessionAutonomyGoal = Schema.Struct({
   maxNoProgress: PositiveInt,
   lastProgressDigest: Schema.String.pipe(Schema.optional),
 }).annotate({ identifier: "SessionAutonomyGoal" })
-export const SessionAutonomyYoloLevel = Schema.Union([
-  Schema.Literal(0),
-  Schema.Literal(1),
-  Schema.Literal(2),
-  Schema.Literal(3),
-]).annotate({
-  identifier: "SessionAutonomyYoloLevel",
-})
-export const SessionAutonomyYolo = Schema.Union([SessionAutonomyYoloLevel, Schema.Boolean])
-  .pipe(
-    Schema.decodeTo(SessionAutonomyYoloLevel, {
-      decode: SchemaGetter.transform((value: unknown) => {
-        if (typeof value === "boolean") return (value ? 2 : 0) as 0 | 1 | 2 | 3
-        if (value === 0 || value === 1 || value === 2 || value === 3) return value as 0 | 1 | 2 | 3
-        throw new Error(`Invalid yolo level: ${String(value)}`)
-      }),
-      encode: SchemaGetter.transform((value: 0 | 1 | 2 | 3) => value),
-    }),
-  )
-  .annotate({ identifier: "SessionAutonomyYolo" })
+export const SessionAutonomyYolo = Schema.Boolean.annotate({ identifier: "SessionAutonomyYolo" })
+export const SessionAutonomySleep = Schema.Struct({}).pipe(Schema.decodeTo(Schema.Struct({}), {
+  decode: SchemaGetter.transform(() => ({})),
+  encode: SchemaGetter.transform(() => ({})),
+})).annotate({ identifier: "SessionAutonomySleep" })
 export const SessionAutonomyState = Schema.Struct({
   mode: SessionAutonomyMode,
   yolo: SessionAutonomyYolo,
+  autoPermission: Schema.Boolean.pipe(Schema.optional),
+  autoGuardrail: Schema.Boolean.pipe(Schema.optional),
+  autoAnswer: Schema.Boolean.pipe(Schema.optional),
   goal: SessionAutonomyGoal.pipe(Schema.optional),
+  sleep: SessionAutonomySleep.pipe(Schema.optional),
 }).annotate({ identifier: "SessionAutonomyState" })
+export const SessionAutonomyEffective = Schema.Struct({
+  yolo: SessionAutonomyYolo,
+  permissionsAuto: Schema.Boolean,
+  permissionModelReviews: Schema.Boolean,
+  asleep: Schema.Boolean,
+  guardrailsEnabled: Schema.Boolean,
+  ordinaryReviewsAuto: Schema.Boolean,
+  modelReviews: Schema.Boolean,
+  hardModelReviews: Schema.Boolean,
+}).annotate({ identifier: "SessionAutonomyEffective" })
+export const SessionAutonomyView = Schema.Struct({
+  ...SessionAutonomyState.fields,
+  effective: SessionAutonomyEffective,
+}).annotate({ identifier: "SessionAutonomyView" })
+const AutonomyControlsAbsent = {
+  yolo: Schema.Never.pipe(Schema.optional),
+  autoPermission: Schema.Never.pipe(Schema.optional),
+  autoGuardrail: Schema.Never.pipe(Schema.optional),
+  autoAnswer: Schema.Never.pipe(Schema.optional),
+  sleep: Schema.Never.pipe(Schema.optional),
+  goal: Schema.Never.pipe(Schema.optional),
+  maxNoProgress: Schema.Never.pipe(Schema.optional),
+}
 export const SessionAutonomySet = Schema.Union([
   Schema.Struct({
+    ...AutonomyControlsAbsent,
     yolo: SessionAutonomyYolo.pipe(Schema.optional),
     goal: Schema.Union([Schema.Trim.pipe(Schema.check(Schema.isNonEmpty())), Schema.Literal(true), Schema.Null]),
     maxNoProgress: PositiveInt.pipe(Schema.optional),
   }),
-  Schema.Struct({ yolo: SessionAutonomyYolo, goal: Schema.Never.pipe(Schema.optional) }),
+  Schema.Struct({
+    ...AutonomyControlsAbsent,
+    yolo: SessionAutonomyYolo,
+  }),
+  Schema.Struct({
+    ...AutonomyControlsAbsent,
+    sleep: Schema.Boolean,
+  }),
+  Schema.Struct({
+    ...AutonomyControlsAbsent,
+    autoAnswer: Schema.Boolean,
+  }),
+  Schema.Struct({
+    ...AutonomyControlsAbsent,
+    autoPermission: Schema.Boolean,
+  }),
+  Schema.Struct({
+    ...AutonomyControlsAbsent,
+    autoGuardrail: Schema.Boolean,
+  }),
 ]).annotate({ identifier: "SessionAutonomySet" })
 
 export const SessionSubagentLaunch = Schema.Struct({
@@ -238,6 +271,10 @@ export const SessionSubagentListQuery = Schema.Struct({
 
 export const SessionUsageReportQuery = Schema.Struct({
   group: ProviderRequest.ReportGroup,
+  providerID: ProviderRequest.ReportInput.fields.providerID,
+  profile: ProviderRequest.ReportInput.fields.profile,
+  modelID: ProviderRequest.ReportInput.fields.modelID,
+  selectedEffort: ProviderRequest.ReportInput.fields.selectedEffort,
   timeZone: Schema.String.pipe(Schema.optional),
   from: Schema.NumberFromString.pipe(Schema.decodeTo(NonNegativeInt), Schema.optional),
   to: Schema.NumberFromString.pipe(Schema.decodeTo(NonNegativeInt), Schema.optional),
@@ -427,7 +464,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
     .add(
       HttpApiEndpoint.get("session.autonomy.get", "/api/session/:sessionID/autonomy", {
         params: { sessionID: Session.ID },
-        success: Schema.Struct({ data: SessionAutonomyState }),
+        success: Schema.Struct({ data: SessionAutonomyView }),
         error: SessionNotFoundError,
       })
         .middleware(sessionLocationMiddleware)
@@ -435,7 +472,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
           OpenApi.annotations({
             identifier: "session.autonomy.get",
             summary: "Get session autonomy",
-            description: "Retrieve the durable Normal, YOLO, or Goal execution mode for a session.",
+            description: "Retrieve Session approval, auto-answer, goal and sleep state with effective approval and review policy.",
           }),
         ),
     )
@@ -443,7 +480,7 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
       HttpApiEndpoint.put("session.autonomy.set", "/api/session/:sessionID/autonomy", {
         params: { sessionID: Session.ID },
         payload: SessionAutonomySet,
-        success: Schema.Struct({ data: SessionAutonomyState }),
+        success: Schema.Struct({ data: SessionAutonomyView }),
         error: [SessionNotFoundError, InvalidRequestError, ConflictError, UnknownError],
       })
         .middleware(sessionLocationMiddleware)
@@ -821,6 +858,26 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S>(sessionLo
               "Group and sort retained provider-request usage for a Session or root Session family before bounded pagination without exposing request routing, cache namespaces, digests, or raw provider payloads. Sorting defaults to ascending row key.",
           }),
         ),
+    )
+    .add(
+      HttpApiEndpoint.get("session.promptCosts", "/api/session/:sessionID/usage/prompts", {
+        params: { sessionID: Session.ID },
+        query: UsageAccounting.PromptInput,
+        success: Schema.Struct({ data: UsageAccounting.PromptCosts }),
+        error: [SessionNotFoundError, InvalidRequestError, ServiceUnavailableError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(OpenApi.annotations({ identifier: "session.promptCosts", summary: "Read retained prompt costs" })),
+    )
+    .add(
+      HttpApiEndpoint.get("session.taskCosts", "/api/session/:sessionID/usage/tasks", {
+        params: { sessionID: Session.ID },
+        query: UsageAccounting.TaskInput,
+        success: Schema.Struct({ data: UsageAccounting.TaskCosts }),
+        error: [SessionNotFoundError, InvalidRequestError, ServiceUnavailableError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(OpenApi.annotations({ identifier: "session.taskCosts", summary: "Read recursive retained task costs" })),
     )
     .add(
       HttpApiEndpoint.get("session.skills", "/api/session/:sessionID/skills", {

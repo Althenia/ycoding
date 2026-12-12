@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test"
 import { isRemoteLatencySample, type RemoteNoticeFrame } from "@ycoding-ai/remote"
-import { canReplyToRequest, hasCompactionCheckpoint, sessionStatusLabel, visibleTranscriptMessages } from "../src/remote/projection"
+import { canReplyToRequest, hasCompactionCheckpoint, sessionExecutionLabel, visibleTranscriptMessages } from "../src/remote/projection"
 import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport, type RemoteRequestTiming, type RemoteTransport, type RemoteTransportStatus } from "../src/remote/transport"
 import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
+
+const autonomyData = (state: Record<string, unknown>) => ({
+  ...state,
+  effective: { yolo: state.yolo === true, permissionsAuto: state.autoPermission === true, permissionModelReviews: false, asleep: state.sleep !== undefined, guardrailsEnabled: true, ordinaryReviewsAuto: state.autoGuardrail === true && state.sleep === undefined, modelReviews: false, hardModelReviews: false },
+})
 
 type Harness = {
   readonly store: RemoteStore
@@ -629,7 +634,7 @@ describe("remote store integration", () => {
     } finally { release(); await test.stop() }
   })
 
-  test("status-driven first-page refresh of an unchanged query never marks resident rows stale", async () => {
+  test("status-driven first-page refresh of an unchanged query keeps the list ready and never marks resident rows stale", async () => {
     let release: () => void = () => {}
     const gate = new Promise<void>((resolve) => { release = resolve })
     let workspaceReads = 0
@@ -645,13 +650,46 @@ describe("remote store integration", () => {
       expect(test.store.state().sessionRowsStale).toBe(false)
       test.relay.pushStatus(["ses_unlisted"], [])
       await test.runUntil(() => workspaceReads >= 2)
-      expect(test.store.state().sessionListStatus).toBe("loading")
+      expect(test.store.state().sessionListStatus).toBe("ready")
       expect(test.store.state().sessionRowsStale).toBe(false)
       expect(test.store.state().sessions).toHaveLength(2)
+      expect(test.store.state().sessionPageLoading).toBe(true)
+      expect(test.store.state().sessionPaginationLoading).toBe(false)
       release()
-      await test.runUntil(() => test.store.state().sessionListStatus === "ready")
+      await test.runUntil(() => !test.store.state().sessionPageLoading)
       expect(test.store.state().sessionRowsStale).toBe(false)
+      expect(test.store.state().sessionPaginationLoading).toBe(false)
     } finally { release(); await test.stop() }
+  })
+
+  test("shows pagination loading only while a cursor page is pending and clears it on success or failure", async () => {
+    for (const failed of [false, true]) {
+      const gate = Promise.withResolvers<void>()
+      const row = { id: "ses_a", title: "Alpha", time: { created: 1, updated: 1 } }
+      const test = await harness({ handler: async (request) => {
+        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
+        if (request.input.cursor === undefined) return { ok: true, value: { data: [row], cursor: { next: "next_page" } } }
+        await gate.promise
+        return failed ? { ok: false, code: "internal_error", message: "Session page unavailable" }
+          : { ok: true, value: { data: [{ ...row, id: "ses_b", title: "Beta" }], cursor: {} } }
+      } })
+      try {
+        await test.store.load()
+        await test.runUntil(() => test.store.state().sessionHasNext)
+        expect(test.store.state().sessionPaginationLoading).toBe(false)
+        const pending = test.store.nextSessionsPage()
+        await test.runUntil(() => test.relay.requests.some((request) => request.input?.cursor === "next_page"))
+        expect(test.store.state().sessionPageLoading).toBe(true)
+        expect(test.store.state().sessionPaginationLoading).toBe(true)
+        expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a"])
+        gate.resolve()
+        await pending
+        expect(test.store.state().sessionPageLoading).toBe(false)
+        expect(test.store.state().sessionPaginationLoading).toBe(false)
+        expect(test.store.state().sessionListStatus).toBe(failed ? "error" : "ready")
+        expect(test.store.state().sessions.map((session) => session.id)).toEqual(failed ? ["ses_a"] : ["ses_a", "ses_b"])
+      } finally { gate.resolve(); await test.stop() }
+    }
   })
 
   test("reads complete compaction totals only for a selected Session with a compaction row", async () => {
@@ -785,10 +823,11 @@ describe("remote store integration", () => {
     const test = await harness()
     try {
       await test.store.load()
+      await test.runUntil(() => test.store.state().owner?.id === "user_1")
       expect(test.store.state().owner?.id).toBe("user_1")
       expect(test.store.state().devices.map((device) => device.id)).toEqual(["dev_1"])
-      await waitFor(() => test.store.state().connection.kind === "connected")
-      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      await test.runUntil(() => test.store.state().sessions.length > 0)
       expect(test.store.state().advertised).toEqual(["ses_a", "ses_b"])
       const sessions = test.store.state().sessions
       expect(sessions.map((session) => session.id)).toEqual(["ses_a", "ses_b"])
@@ -821,7 +860,7 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessionStatus !== undefined)
       expect(test.store.state().view?.status).toBe("idle")
       expect(test.store.state().view?.executionStarted).toBeUndefined()
-      expect(sessionStatusLabel(test.store.state().view!, 2_000)).toBe("ready")
+      expect(sessionExecutionLabel(test.store.state().view!, 2_000)).toBe("ready")
     } finally { release(); await test.stop() }
   })
 
@@ -891,11 +930,11 @@ describe("remote store integration", () => {
         test.store.state().sessionStatus?.running.size === 0)
       expect(test.store.state().view?.status).toBe("idle")
       expect(test.store.state().view?.executionStarted).toBeUndefined()
-      expect(sessionStatusLabel(test.store.state().view!, now)).toBe("ready")
+      expect(sessionExecutionLabel(test.store.state().view!, now)).toBe("ready")
       test.relay.pushEvent("ses_a", { type: "session.execution.started", durable: { aggregateID: "ses_a", seq: 4, version: 1 }, data: { sessionID: "ses_a" } })
       await test.flush()
       expect(test.store.state().view?.executionStarted).toBe(11_000)
-      expect(sessionStatusLabel(test.store.state().view!, 12_000)).toBe("cooking · 1.0s")
+      expect(sessionExecutionLabel(test.store.state().view!, 12_000)).toBe("cooking · 1.0s")
     } finally { await test.stop() }
   })
 
@@ -2256,6 +2295,168 @@ describe("remote store integration", () => {
     }
   })
 
+  test("sleep and wake set the Session's autonomy and follow Session-state notices", async () => {
+    let autonomy: Record<string, unknown> = { mode: "normal", yolo: false }
+    const test = await harness({
+      handler: (request) => {
+        if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(autonomy) } }
+        if (request.operation !== "session.autonomy.set") return "default" as const
+        const input = request.input ?? {}
+        if (input.sleep === true) autonomy = { ...autonomy, sleep: {} }
+        if (input.sleep === false) autonomy = Object.fromEntries(Object.entries(autonomy).filter(([key]) => key !== "sleep"))
+        return { ok: true, value: { data: autonomyData(autonomy) } }
+      },
+    })
+    const sets = () => test.relay.requests.filter((request) => request.operation === "session.autonomy.set").map((request) => ({ sessionID: request.sessionID, input: request.input }))
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().view?.autonomy !== undefined)
+
+      expect(await test.store.setSleep(true)).toBe(true)
+      expect(test.store.state().view?.autonomy?.sleep).toEqual({})
+      expect(await test.store.setSleep(false)).toBe(true)
+      expect(test.store.state().view?.autonomy?.sleep).toBeUndefined()
+      expect(sets()).toEqual([
+        { sessionID: "ses_a", input: { sleep: true } },
+        { sessionID: "ses_a", input: { sleep: false } },
+      ])
+      expect(test.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
+
+      autonomy = { ...autonomy, sleep: {} }
+      const reads = test.relay.requests.filter((request) => request.operation === "session.autonomy.get").length
+      test.relay.pushEvent("ses_a", { id: "evt_team", type: "session.context.observed", created: 30, data: { sessionID: "ses_a", source: "team-view", text: "{}" } })
+      test.relay.pushEvent("ses_a", { id: "evt_sleep", type: "session.context.observed", created: 31, data: { sessionID: "ses_a", source: "session-state", text: "The user is asleep and cannot interact." } })
+      await test.runUntil(() => test.store.state().view?.autonomy?.sleep !== undefined)
+      expect(test.relay.requests.filter((request) => request.operation === "session.autonomy.get").length).toBe(reads + 1)
+    } finally {
+      await test.stop()
+    }
+  })
+
+  test("rehydrates graded guardrail outcomes over the relay and reconciles live settlements without duplication", async () => {
+    const grades = [{ choice: "approve_all", confidence: 0.934567, evidence: "Targets verified." }]
+    const decision = { sessionID: "ses_a", requestID: "grq_graded", created: 1, reply: "always" as const, choice: "approve_all", confidence: 0.934567, grades }
+    const test = await harness({ handler: (request) => request.operation === "session.guardrail.status"
+      ? { ok: true, value: { data: { decisions: [decision, { ...decision, sessionID: "ses_child", requestID: "grq_child" }] } } }
+      : "default" as const })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().view?.guardrailDecisions?.length === 1)
+      expect(test.store.state().view?.guardrailDecisions?.[0]).toEqual(decision)
+      test.relay.pushEvent("ses_a", { type: "session.guardrail.decided", created: 1, data: { ...decision, reviewSessionID: "ses_a" } })
+      test.relay.pushEvent("ses_a", { type: "session.guardrail.decided", created: 2, data: { ...decision, sessionID: "ses_a", reviewSessionID: "ses_a", requestID: "grq_new" } })
+      await test.runUntil(() => test.store.state().view?.guardrailDecisions?.length === 2)
+      expect(test.store.state().view?.guardrailDecisions?.map((item) => item.requestID)).toEqual(["grq_graded", "grq_new"])
+      expect(test.store.state().view?.guardrailDecisions?.every((item) => item.grades?.[0]?.evidence === "Targets verified.")).toBe(true)
+    } finally { await test.stop() }
+  })
+
+  test("a restart recovery accepts only a human Continue or Stop, sent once, never dismissed and never to another kind", async () => {
+    let items: Record<string, unknown>[] = [{ itemID: "rvw_recovery", sessionID: "ses_child", rootSessionID: "ses_a", sessionTitle: "Child", created: 1, reason: "restart", kind: "recovery",
+      origin: { messageID: "msg_1", callID: "call_1" }, child: { agent: "general", description: "Prepare" },
+      payload: { type: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] } }]
+    let releaseDecide: (() => void) | undefined
+    const test = await harness({
+      handler: async (request) => {
+        if (request.operation === "session.review.list") return { ok: true, value: { data: items } }
+        if (request.operation === "session.review.decide") {
+          await new Promise<void>((resolve) => { releaseDecide = resolve })
+          items = items.filter((item) => item.itemID !== request.input?.itemID)
+          return { ok: true, value: null }
+        }
+        return "default" as const
+      },
+    })
+    const count = (operation: string) => test.relay.requests.filter((request) => request.operation === operation).length
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().view?.review?.items.length === 1)
+      expect(test.store.state().view?.review?.items[0]).toMatchObject({ kind: "recovery", reason: "restart", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] })
+      expect(await test.store.decideReview("rvw_recovery", { kind: "guardrail", reply: "once" })).toBe(false)
+      expect(await test.store.decideReview("rvw_recovery", { kind: "question", dismissed: true })).toBe(false)
+      expect(count("session.review.decide")).toBe(0)
+
+      const deciding = test.store.decideReview("rvw_recovery", { kind: "recovery", choice: "stop" })
+      await test.runUntil(() => count("session.review.decide") === 1)
+      expect(await test.store.decideReview("rvw_recovery", { kind: "recovery", choice: "continue" })).toBe(false)
+      expect(test.store.state().mutations.find((mutation) => mutation.id === "review_rvw_recovery")?.state).toBe("sending")
+      releaseDecide?.()
+      expect(await deciding).toBe(true)
+      await test.runUntil(() => test.store.state().view?.review?.items.length === 0)
+      expect(test.relay.requests.find((request) => request.operation === "session.review.decide")).toMatchObject({ sessionID: "ses_a", input: { itemID: "rvw_recovery", decision: { kind: "recovery", choice: "stop" } } })
+      expect(count("session.prompt")).toBe(0)
+    } finally {
+      releaseDecide?.()
+      await test.stop()
+    }
+  })
+
+  test("lists the family's review items on selection, re-lists after review events, and decides each item once without waking", async () => {
+    let items: Record<string, unknown>[] = [
+      { itemID: "rvw_hard", sessionID: "ses_a", rootSessionID: "ses_a", sessionTitle: "A", created: 1, reason: "escalated", kind: "guardrail", origin: { requestID: "grq_1" },
+        payload: { type: "guardrail", action: "shell", resources: ["rm -rf x"], ruleIDs: ["r"], reason: "delete", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_1" } },
+    ]
+    let releaseDecide: (() => void) | undefined
+    const test = await harness({
+      handler: async (request) => {
+        if (request.operation === "session.review.list") return { ok: true, value: { data: items } }
+        if (request.operation === "session.review.decide") {
+          await new Promise<void>((resolve) => { releaseDecide = resolve })
+          items = items.filter((item) => item.itemID !== request.input?.itemID)
+          return { ok: true, value: null }
+        }
+        return "default" as const
+      },
+    })
+    const count = (operation: string) => test.relay.requests.filter((request) => request.operation === operation).length
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().view?.review?.items.length === 1)
+      expect(await test.store.decideReview("rvw_hard", { kind: "question", dismissed: true })).toBe(false)
+
+      const deciding = test.store.decideReview("rvw_hard", { kind: "guardrail", reply: "reject" })
+      await test.runUntil(() => count("session.review.decide") === 1)
+      expect(await test.store.decideReview("rvw_hard", { kind: "guardrail", reply: "reject" })).toBe(false)
+      expect(test.store.state().mutations.find((mutation) => mutation.id === "review_rvw_hard")?.state).toBe("sending")
+      releaseDecide?.()
+      expect(await deciding).toBe(true)
+      await test.runUntil(() => test.store.state().view?.review?.items.length === 0)
+      expect(test.relay.requests.find((request) => request.operation === "session.review.decide")).toMatchObject({ sessionID: "ses_a", input: { itemID: "rvw_hard", decision: { kind: "guardrail", reply: "reject" } } })
+      expect(count("session.prompt")).toBe(0)
+      expect(count("session.autonomy.set")).toBe(0)
+
+      items = [{ itemID: "rvw_child", sessionID: "ses_child", rootSessionID: "ses_a", sessionTitle: "Child", created: 2, reason: "free_text", kind: "subagent_question",
+        origin: { questionID: "qst_1" }, child: { agent: "general", description: "Prepare" }, payload: { type: "subagent_question", text: "Which?" } }]
+      const lists = count("session.review.list")
+      test.relay.pushEvent("ses_a", { id: "evt_step", type: "session.step.ended", created: 40, data: { sessionID: "ses_a" } })
+      test.relay.pushEvent("ses_a", { id: "evt_task", type: "session.task.updated", created: 41, data: { sessionID: "ses_a" } })
+      test.relay.pushEvent("ses_a", { id: "evt_deferred", type: "guardrail.deferred", created: 42, data: { rootSessionID: "ses_a", sessionID: "ses_a", requestID: "grq_2", itemID: "rvw_2" } })
+      await test.runUntil(() => test.store.state().view?.review?.items[0]?.itemID === "rvw_child")
+      expect(count("session.review.list") - lists).toBeLessThanOrEqual(2)
+
+      items = []
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().view?.review?.items.length === 0)
+
+      const beforeSwitch = count("session.review.list")
+      await test.store.selectSession("ses_b")
+      expect(test.store.state().view?.id).toBe("ses_b")
+      await test.runUntil(() => count("session.review.list") > beforeSwitch && test.store.state().view?.review !== undefined)
+      expect(test.relay.requests.filter((request) => request.operation === "session.review.list").at(-1)?.sessionID).toBe("ses_b")
+    } finally {
+      releaseDecide?.()
+      await test.stop()
+    }
+  })
+
   test("does not apply a superseded session's autonomy response to the current view", async () => {
     let releaseYolo: (() => void) | undefined
     const yolo = new Promise<void>((resolve) => {
@@ -2275,18 +2476,18 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
 
-      const pending = test.store.setYolo(3)
+      const pending = test.store.setYolo(true)
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set"))
 
       // The user moves to another session while the reply is still in flight.
       await test.store.selectSession("ses_b")
-      await waitFor(() => test.store.state().view?.id === "ses_b" && test.store.state().view?.autonomy?.yolo === 0)
+      await waitFor(() => test.store.state().view?.id === "ses_b" && test.store.state().view?.autonomy?.yolo === false)
 
       releaseYolo?.()
       await pending
 
       expect(test.store.state().view?.id).toBe("ses_b")
-      expect(test.store.state().view?.autonomy).toMatchObject({ yolo: 0 })
+      expect(test.store.state().view?.autonomy).toMatchObject({ yolo: false })
     } finally {
       await test.stop()
     }
@@ -2390,8 +2591,14 @@ describe("remote store integration", () => {
     const test = await harness()
     try {
       await test.store.load()
-      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.runUntil(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
+      let requestsSeen = -1
+      await test.runUntil(() => {
+        const settled = test.relay.requests.length === requestsSeen && test.store.state().carouselStatus === "ready"
+        requestsSeen = test.relay.requests.length
+        return settled
+      })
       let notifications = 0
       const unsubscribe = test.store.subscribe(() => (notifications += 1))
 
@@ -2731,10 +2938,10 @@ describe("remote store integration", () => {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
-      await test.store.setYolo(3)
+      await test.store.setYolo(true)
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.set"))
-      expect(test.relay.requests.find((request) => request.operation === "session.autonomy.set")?.input).toEqual({ yolo: 3 })
-      expect(test.store.state().view?.autonomy).toMatchObject({ yolo: 3 })
+      expect(test.relay.requests.find((request) => request.operation === "session.autonomy.set")?.input).toEqual({ yolo: true })
+      expect(test.store.state().view?.autonomy).toMatchObject({ yolo: true, effective: { yolo: true } })
 
       expect(await test.store.setGoal("Ship the remote workspace")).toBe(true)
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.set"))
@@ -2742,7 +2949,7 @@ describe("remote store integration", () => {
         goal: "Ship the remote workspace",
       })
       await waitFor(() => test.store.state().view?.autonomy?.goal?.text === "Ship the remote workspace")
-      expect(test.store.state().view?.autonomy).toMatchObject({ mode: "goal", goal: { text: "Ship the remote workspace" } })
+      expect(test.store.state().view?.autonomy).toMatchObject({ mode: "normal", goal: { text: "Ship the remote workspace" } })
 
       await test.store.stopGoal()
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.goal.stop"))
@@ -2752,12 +2959,119 @@ describe("remote store integration", () => {
     }
   })
 
+  test("sets auto-answer as a standalone Session-local autonomy payload", async () => {
+    const test = await harness()
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().view?.autonomy !== undefined)
+      expect(test.store.state().view?.autonomy).toMatchObject({ autoAnswer: false, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } })
+
+      expect(await test.store.setAutoAnswer(true)).toBe(true)
+      const sets = test.relay.requests.filter((request) => request.operation === "session.autonomy.set")
+      expect(sets).toHaveLength(1)
+      expect(sets[0]).toMatchObject({ sessionID: "ses_a", input: { autoAnswer: true } })
+      expect(Object.keys(sets[0]?.input ?? {})).toEqual(["autoAnswer"])
+      expect(test.store.state().view?.autonomy?.autoAnswer).toBe(true)
+      expect(test.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
+
+      await test.store.selectSession("ses_b")
+      await waitFor(() => test.store.state().view?.id === "ses_b" && test.store.state().view?.autonomy !== undefined)
+      expect(test.store.state().view?.autonomy?.autoAnswer).toBe(false)
+    } finally {
+      await test.stop()
+    }
+  })
+
+  test("sets YOLO, auto-permission, and auto-guardrail as independent single-field payloads that leave auto-answer unchanged", async () => {
+    const test = await harness()
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().view?.autonomy !== undefined)
+      const sets = () => test.relay.requests.filter((request) => request.operation === "session.autonomy.set")
+      const flags = () => {
+        const autonomy = test.store.state().view?.autonomy
+        return { yolo: autonomy?.yolo, autoPermission: autonomy?.autoPermission, autoGuardrail: autonomy?.autoGuardrail, autoAnswer: autonomy?.autoAnswer }
+      }
+      expect(flags()).toEqual({ yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
+
+      expect(await test.store.setAutoPermission(true)).toBe(true)
+      expect(sets().at(-1)).toMatchObject({ sessionID: "ses_a", input: { autoPermission: true } })
+      expect(Object.keys(sets().at(-1)?.input ?? {})).toEqual(["autoPermission"])
+      expect(flags()).toEqual({ yolo: false, autoPermission: true, autoGuardrail: false, autoAnswer: false })
+      expect(test.store.state().view?.autonomy?.effective).toMatchObject({ yolo: false, permissionsAuto: true, ordinaryReviewsAuto: false })
+
+      expect(await test.store.setYolo(true)).toBe(true)
+      expect(sets().at(-1)?.input).toEqual({ yolo: true })
+      expect(flags()).toEqual({ yolo: true, autoPermission: true, autoGuardrail: false, autoAnswer: false })
+
+      expect(await test.store.setAutoGuardrail(true)).toBe(true)
+      expect(sets().at(-1)?.input).toEqual({ autoGuardrail: true })
+      expect(flags()).toEqual({ yolo: true, autoPermission: true, autoGuardrail: true, autoAnswer: false })
+      expect(test.store.state().view?.autonomy?.effective).toMatchObject({ yolo: true, permissionsAuto: true, ordinaryReviewsAuto: true })
+
+      expect(await test.store.setYolo(false)).toBe(true)
+      expect(sets().at(-1)?.input).toEqual({ yolo: false })
+      expect(flags()).toEqual({ yolo: false, autoPermission: true, autoGuardrail: true, autoAnswer: false })
+
+      expect(await test.store.setAutoPermission(false)).toBe(true)
+      expect(await test.store.setAutoGuardrail(false)).toBe(true)
+      expect(flags()).toEqual({ yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
+      expect(sets()).toHaveLength(6)
+      expect(test.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
+
+      await test.store.selectSession("ses_b")
+      await waitFor(() => test.store.state().view?.id === "ses_b" && test.store.state().view?.autonomy !== undefined)
+      expect(flags()).toEqual({ yolo: false, autoPermission: false, autoGuardrail: false, autoAnswer: false })
+    } finally {
+      await test.stop()
+    }
+  })
+
+  test("a numeric YOLO answer or effective value leaves autonomy unreported", async () => {
+    for (const data of [
+      { mode: "normal", yolo: 2, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } },
+      { mode: "normal", yolo: false, effective: { yolo: 1, permissionsAuto: false, permissionModelReviews: false, asleep: false, guardrailsEnabled: true, ordinaryReviewsAuto: false, modelReviews: false, hardModelReviews: false } },
+    ]) {
+      const test = await harness({ handler: (request) => request.operation === "session.autonomy.get" ? { ok: true, value: { data } } : "default" as const })
+      try {
+        await test.store.load()
+        await waitFor(() => test.store.state().sessions.length > 0)
+        await test.store.selectSession("ses_a")
+        await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.get"))
+        await test.flush()
+        expect(test.store.state().view?.autonomy).toBeUndefined()
+      } finally {
+        await test.stop()
+      }
+    }
+  })
+
+  test("an autonomy answer without the required effective values stays unreported", async () => {
+    const test = await harness({ handler: (request) => request.operation === "session.autonomy.get"
+      ? { ok: true, value: { data: { mode: "normal", yolo: true, autoAnswer: true } } }
+      : "default" as const })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.autonomy.get"))
+      await test.flush()
+      expect(test.store.state().view?.autonomy).toBeUndefined()
+    } finally {
+      await test.stop()
+    }
+  })
+
   test("shows the goal an unknown outcome left active without claiming the request succeeded", async () => {
     let goal = false
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.goal.set") { goal = true; return { ok: false, code: "outcome_unknown", message: "Request timed out" } }
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: { mode: "normal", yolo: 0,
-        ...(goal ? { goal: { text: "Ship the workspace", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } : {}) } } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData({ mode: "normal", yolo: false,
+        ...(goal ? { goal: { text: "Ship the workspace", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } : {}) }) } }
       return "default"
     } })
     try {
@@ -2778,8 +3092,8 @@ describe("remote store integration", () => {
     const test = await harness({ requestTimeoutMs: 30, handler: async (request) => {
       if (request.operation !== "session.goal.set") return "default"
       await Bun.sleep(65)
-      return { ok: true, value: { data: { mode: "goal", yolo: 0,
-        goal: { text: "Ship the workspace", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } } }
+      return { ok: true, value: { data: autonomyData({ mode: "normal", yolo: false,
+        goal: { text: "Ship the workspace", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } }) } }
     } })
     try {
       await test.store.load()
@@ -2808,16 +3122,16 @@ describe("remote store integration", () => {
     } finally { await test.stop() }
   })
 
-  const activeGoal = (text: string) => ({ mode: "goal", yolo: 0, goal: { text, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } })
+  const activeGoal = (text: string) => ({ mode: "normal", yolo: false, goal: { text, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } })
   const goalSteerAdmitted = { type: "session.input.admitted", data: { sessionID: "ses_a", inputID: "msg_goal_start",
-    input: { type: "synthetic", data: { text: "Continue", description: "Goal · steer", metadata: { autonomy: { yolo: 0, goal: true, iteration: 0 } } }, delivery: "steer" } } }
+    input: { type: "synthetic", data: { text: "Continue", description: "Goal · steer", metadata: { autonomy: { yolo: false, goal: true, iteration: 0 } } }, delivery: "steer" } } }
 
   test("accepts a goal at once, keeps it in flight without blocking, and finishes it from the settled response", async () => {
     const calculation = Promise.withResolvers<void>()
     const test = await harness({ handler: async (request) => {
       if (request.operation !== "session.goal.set") return "default"
       await calculation.promise
-      return { ok: true, value: { data: activeGoal("Ship the workspace") } }
+      return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
     } })
     try {
       await test.store.load()
@@ -2838,7 +3152,7 @@ describe("remote store integration", () => {
     const test = await harness({ handler: async (request) => {
       if (request.operation !== "session.goal.set") return "default"
       await calculation.promise
-      return { ok: true, value: { data: activeGoal("First objective") } }
+      return { ok: true, value: { data: autonomyData(activeGoal("First objective")) } }
     } })
     try {
       await test.store.load()
@@ -2915,7 +3229,7 @@ describe("remote store integration", () => {
     let goal = false
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: goal ? activeGoal("Ship the workspace") : { mode: "normal", yolo: 0 } } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(goal ? activeGoal("Ship the workspace") : { mode: "normal", yolo: false }) } }
       return "default"
     } })
     try {
@@ -2938,7 +3252,7 @@ describe("remote store integration", () => {
     const test = await harness({ now: () => clock++, handler: (request) => {
       if (request.operation !== "session.goal.set") return "default"
       requests += 1
-      return requests === 1 ? { ok: false, code: "outcome_unknown", message: "Request timed out" } : { ok: true, value: { data: activeGoal("Second objective") } }
+      return requests === 1 ? { ok: false, code: "outcome_unknown", message: "Request timed out" } : { ok: true, value: { data: autonomyData(activeGoal("Second objective")) } }
     } })
     try {
       await test.store.load()
@@ -2957,7 +3271,7 @@ describe("remote store integration", () => {
     let goal = false
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.goal.set") { goal = true; return "silent" }
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: goal ? activeGoal("Ship the workspace") : { mode: "normal", yolo: 0 } } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(goal ? activeGoal("Ship the workspace") : { mode: "normal", yolo: false }) } }
       return "default"
     } })
     try {
@@ -2979,11 +3293,11 @@ describe("remote store integration", () => {
     const test = await harness({ handler: async (request) => {
       if (request.operation === "session.autonomy.get") {
         await autonomy.promise
-        return { ok: true, value: { data: activeGoal("Existing objective") } }
+        return { ok: true, value: { data: autonomyData(activeGoal("Existing objective")) } }
       }
       if (request.operation !== "session.goal.set") return "default"
       await calculation.promise
-      return { ok: true, value: { data: activeGoal("Replacement objective") } }
+      return { ok: true, value: { data: autonomyData(activeGoal("Replacement objective")) } }
     } })
     try {
       await test.store.load()
@@ -3007,10 +3321,10 @@ describe("remote store integration", () => {
     const calculation = Promise.withResolvers<void>()
     let other = false
     const test = await harness({ handler: async (request) => {
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: other ? activeGoal("Other writer objective") : { mode: "normal", yolo: 0 } } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(other ? activeGoal("Other writer objective") : { mode: "normal", yolo: false }) } }
       if (request.operation !== "session.goal.set") return "default"
       await calculation.promise
-      return { ok: true, value: { data: activeGoal("Requested objective") } }
+      return { ok: true, value: { data: autonomyData(activeGoal("Requested objective")) } }
     } })
     try {
       await test.store.load()
@@ -3036,7 +3350,7 @@ describe("remote store integration", () => {
     let other = false
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: other ? activeGoal("Other writer objective") : { mode: "normal", yolo: 0 } } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(other ? activeGoal("Other writer objective") : { mode: "normal", yolo: false }) } }
       return "default"
     } })
     try {
@@ -3055,8 +3369,8 @@ describe("remote store integration", () => {
 
   test("reports a replacement goal whose text equals the goal it replaced from its own response", async () => {
     const test = await harness({ handler: (request) => {
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: activeGoal("Ship the workspace") } }
-      if (request.operation === "session.goal.set") return { ok: true, value: { data: activeGoal("Ship the workspace") } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
+      if (request.operation === "session.goal.set") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
       return "default"
     } })
     try {
@@ -3073,7 +3387,7 @@ describe("remote store integration", () => {
 
   test("keeps a replacement goal unknown when its response is lost and the active goal has the replaced text", async () => {
     const test = await harness({ handler: (request) => {
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: activeGoal("Ship the workspace") } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
       if (request.operation === "session.goal.set") return { ok: false, code: "outcome_unknown", message: "Request timed out" }
       return "default"
     } })
@@ -3096,7 +3410,7 @@ describe("remote store integration", () => {
       if (request.operation !== "session.autonomy.get") return "default"
       reads += 1
       if (reads > 1) await read.promise
-      return { ok: true, value: { data: { mode: "normal", yolo: 0 } } }
+      return { ok: true, value: { data: autonomyData({ mode: "normal", yolo: false }) } }
     } })
     try {
       await test.store.load()
@@ -3120,7 +3434,7 @@ describe("remote store integration", () => {
     const test = await harness({ handler: async (request) => {
       if (request.operation !== "session.goal.set") return "default"
       await calculation.promise
-      return { ok: true, value: { data: activeGoal("Ship the workspace") } }
+      return { ok: true, value: { data: autonomyData(activeGoal("Ship the workspace")) } }
     } })
     try {
       await test.store.load()
@@ -3149,7 +3463,7 @@ describe("remote store integration", () => {
       goals += 1
       if (goals === 1) return "silent"
       await second.promise
-      return { ok: true, value: { data: activeGoal("New connection objective") } }
+      return { ok: true, value: { data: autonomyData(activeGoal("New connection objective")) } }
     } })
     try {
       await test.store.load()
@@ -3263,7 +3577,7 @@ describe("remote store integration", () => {
 
   test("seeds chips from the authoritative autonomy read and lists pending requests", async () => {
     const test = await harness({
-      autonomy: { mode: "normal", yolo: 2, goal: { text: "Ship it", status: "active", iteration: 4, noProgress: 0, maxNoProgress: 5 } },
+      autonomy: { mode: "normal", yolo: false, autoPermission: true, autoGuardrail: true, goal: { text: "Ship it", status: "active", iteration: 4, noProgress: 0, maxNoProgress: 5 } },
       permissions: [{ id: "per_1", action: "edit", resources: ["src/**"] }],
       guardrailRequests: [
         { id: "grq_mine", sessionID: "ses_a", rootSessionID: "ses_a", action: "rm -rf build", resources: ["build"], reason: "Deletion", hardReview: false },
@@ -3284,7 +3598,7 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
       const view = test.store.state().view
-      expect(view?.autonomy).toMatchObject({ mode: "goal", yolo: 2, goal: { iteration: 4 } })
+      expect(view?.autonomy).toMatchObject({ mode: "normal", yolo: false, autoPermission: true, autoGuardrail: true, goal: { iteration: 4 } })
       expect(view?.requests.map((request) => request.id)).toEqual(["per_1", "grq_mine", "grq_child", "frm_1"])
       const foreign = view?.requests.find((request) => request.id === "grq_child")
       expect(foreign && canReplyToRequest(foreign, "ses_a")).toBe(true)

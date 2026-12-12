@@ -8,14 +8,20 @@
 
 import { DurableObject } from "cloudflare:workers"
 import { randomToken } from "../auth/crypto"
-import { isSessionID, parseAgentMessage, type RemotePriorityMode } from "../../../../packages/remote/src/index"
+import { RemoteCloseCode, RemoteLimits, isSessionID, parseAgentMessage, parsePreviewInput, parsePreviewOrigins, type McpResponse, type RemotePriorityMode } from "../../../../packages/remote/src/index"
 import { createD1AuthStore } from "../auth/d1-store"
+import { createD1McpStore } from "../auth/mcp/d1-store"
 import { createAuthService } from "../auth/service"
 import type { WorkerEnv } from "../env"
 import { createD1PushStore } from "../push/d1-store"
-import { sendPushToOwner } from "../push/send"
+import { sendPush, sendPushToOwner } from "../push/send"
 import { createNoticeStore } from "./notice-store"
+import { createQuotaClaims, parseQuotaClaimRequest, parseQuotaReservation, type QuotaClaimRequest } from "./quota-claims"
 import { createRelay, type RelayAuthority, type RelayConnection } from "./core"
+import { McpRelayError, createMcpAuthority, createMcpRelay, mcpFailureStatus, parseMcpForward, readBoundedText, routeMcpFrame, type McpAttachment } from "./mcp"
+import { parseAuthorizationRequest } from "../../../../packages/remote/src/mcp-events"
+import { PreviewRelayError, createPreviewRelay } from "./preview"
+import { previewDirectoryName } from "../preview/directory-store"
 
 type Attachment = {
   readonly connectionID: string
@@ -28,6 +34,8 @@ type Attachment = {
   readonly noticesSubscribed: boolean
   readonly priority: RemotePriorityMode
   readonly pending: readonly { readonly relayID: string; readonly clientID: string }[]
+  readonly mcp?: McpAttachment
+  readonly preview?: boolean
 }
 
 const webSocketOpen = 1
@@ -36,6 +44,8 @@ const authorityTtlMs = 5_000
 const heartbeatRequest = '{"type":"ping"}'
 const heartbeatResponse = '{"type":"pong"}'
 const streamIdleTimeoutMs = 30_000
+const mcpMaxBodyBytes = RemoteLimits.maxClientMessageChars * 4
+const previewMaxBodyBytes = RemoteLimits.maxClientMessageChars
 
 type MessageStream = {
   readonly resolve: (response: Response) => void
@@ -50,10 +60,53 @@ type MessageStream = {
 export class DeviceRelay extends DurableObject<WorkerEnv> {
   readonly #service = createAuthService(createD1AuthStore(this.env.DB))
   readonly #messageStreams = new Map<string, MessageStream>()
+  readonly #quotaClaims = createQuotaClaims(this.ctx.storage.kv, Date.now)
   readonly #notices = createNoticeStore({
     sql: this.ctx.storage.sql,
     kv: this.ctx.storage.kv,
     transactionSync: (operation) => this.ctx.storage.transactionSync(operation),
+  })
+  readonly #mcpAuthority = createMcpAuthority({
+    store: createD1McpStore(this.env.DB),
+    authorizeDevice: (deviceID) => this.#service.authorizeAgentCommand(deviceID),
+  })
+  readonly #mcp = createMcpRelay({
+    send: (agentID, frame) => {
+      const socket = this.#socketFor(agentID)
+      if (!socket || socket.readyState !== webSocketOpen) throw new Error("Agent socket is not open")
+      socket.send(frame)
+    },
+    authorize: this.#mcpAuthority.authorize,
+    authorizeDevice: this.#mcpAuthority.authorizeDevice,
+    authorizeGrant: this.#mcpAuthority.authorizeGrant,
+    validateGate: this.#mcpAuthority.validateGate,
+    revokeGrants: this.#mcpAuthority.revokeGrants,
+    persistState: async (agentID, state) => {
+      const socket = this.#socketFor(agentID)
+      const attachment = socket ? readAttachment(socket) : undefined
+      if (!attachment) throw new Error("Agent connection is gone")
+      await this.#mcpAuthority.persistState(attachment.deviceID, state)
+      this.#patchAttachment(agentID, (current) => ({ ...current, mcp: { enabled: state.enabled, epoch: state.epoch } }))
+    },
+  })
+  #mcpTurn: Promise<void> = Promise.resolve()
+  readonly #preview = createPreviewRelay({
+    origins: parsePreviewOrigins(this.env.PREVIEW_ORIGINS),
+    directory: {
+      allocate: (input) => this.env.PREVIEW_DIRECTORY.getByName(previewDirectoryName).allocate(input),
+      register: (input) => this.env.PREVIEW_DIRECTORY.getByName(previewDirectoryName).register(input),
+      revoke: (input) => this.env.PREVIEW_DIRECTORY.getByName(previewDirectoryName).revoke(input),
+    },
+    send: (agentID, frame) => {
+      const socket = this.#socketFor(agentID)
+      if (!socket || socket.readyState !== webSocketOpen) throw new Error("Agent socket is not open")
+      socket.send(frame)
+    },
+    persist: (agentID, enabled) => this.#patchAttachment(agentID, (current) => ({ ...current, preview: enabled })),
+    authorizeDevice: async (agent) => {
+      const outcome = await this.#service.authorizeAgentCommand(agent.deviceID)
+      return outcome.ok && outcome.value.userID === agent.ownerID
+    },
   })
   readonly #relay = createRelay({
     now: () => Date.now(),
@@ -64,6 +117,8 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
       if (socket && socket.readyState === webSocketOpen) socket.send(message)
     },
     close: (connectionID, code, reason) => {
+      this.#mcp.clearAgent(connectionID)
+      this.#releasePreview(connectionID)
       if (this.#messageStreams.has(connectionID)) { this.#finishMessageStream(connectionID, code === 4401 ? 401 : code === 4403 ? 403 : 503); return }
       this.#socketFor(connectionID)?.close(code, reason)
     },
@@ -104,6 +159,20 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
         throw cause
       })
     },
+    quota: {
+      subscriptions: async (ownerID) => vapidKeys(this.env) === undefined ? [] : createD1PushStore(this.env.DB).list(ownerID),
+      reserve: async (ownerID, key, until, members) => {
+        const reservation = parseQuotaReservation(await this.#claimQuota(ownerID, { op: "reserve", key, until, members }))
+        if (reservation === undefined) throw new Error("Quota claim coordinator answered an invalid reservation")
+        return reservation
+      },
+      release: async (ownerID, key, members) => { await this.#claimQuota(ownerID, { op: "release", key, members }) },
+      push: async (_ownerID, event, subscriptions) => {
+        const keys = vapidKeys(this.env)
+        if (keys === undefined) return []
+        return sendPush({ store: createD1PushStore(this.env.DB), event, subscriptions, ...keys, now: Date.now, fetch: (input, init) => globalThis.fetch(input, init) })
+      },
+    },
   })
   readonly #attached = new Set<string>()
   #lastDeadline: number | undefined
@@ -117,6 +186,8 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
+    if (url.pathname === "/_ycoding/mcp") return this.#forwardMcp(request)
+    if (url.pathname === "/_ycoding/preview") return this.#forwardPreview(request)
     if (url.pathname.startsWith("/_ycoding/")) return this.#internal(url, request)
 
     const trusted = trustedConnection(request)
@@ -137,6 +208,10 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
     this.ctx.acceptWebSocket(pair[1], [attachment.role])
     this.#attached.add(attachment.connectionID)
     await this.#relay.attach(toConnection(attachment))
+    if (attachment.role === "agent" && pair[1].readyState === webSocketOpen && this.#relay.agentConnected()) {
+      this.#preview.setAgent({ agentID: attachment.connectionID, ownerID: attachment.ownerID, deviceID: attachment.deviceID })
+      await this.#mcp.setAgent({ agentID: attachment.connectionID, ownerID: attachment.ownerID, deviceID: attachment.deviceID })
+    }
     await this.#armAlarm()
     return new Response(null, { status: 101, webSocket: pair[0] })
   }
@@ -152,6 +227,18 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
       return
     }
     await this.#restoreConnections()
+    const preview = attachment.role === "agent" ? await this.#preview.route(attachment.connectionID, message) : "core"
+    if (preview === "invalid" || preview === "violation") {
+      socket.close(preview === "invalid" ? RemoteCloseCode.unsupported : RemoteCloseCode.policyViolation, "Frame is not valid for this connection")
+      return
+    }
+    if (preview === "handled") return
+    const route = attachment.role === "agent" ? await routeMcpFrame(this.#mcp, attachment.connectionID, message) : "core"
+    if (route === "invalid") {
+      socket.close(1003, "Frame is not valid for this connection")
+      return
+    }
+    if (route === "handled") return
     if (attachment.role === "agent") await this.#relay.handleAgentMessage(attachment.connectionID, message)
     else await this.#relay.handleClientMessage(attachment.connectionID, message)
     if (this.#attached.has(attachment.connectionID)) await this.#armAlarm()
@@ -162,6 +249,8 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
     const attachment = readAttachment(socket)
     if (!attachment) return
     this.#attached.delete(attachment.connectionID)
+    if (attachment.role === "agent") this.#mcp.clearAgent(attachment.connectionID)
+    if (attachment.role === "agent") await this.#releasePreview(attachment.connectionID)
     if (attachment.role === "agent") await this.#relay.agentClosed(toConnection(attachment))
     else this.#relay.detach(attachment.connectionID)
     await this.#armAlarm()
@@ -179,9 +268,67 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
     await this.#relay.settleDeliveries()
   }
 
+  async #forwardMcp(request: Request): Promise<Response> {
+    const previous = this.#mcpTurn
+    let release!: () => void
+    this.#mcpTurn = new Promise<void>((done) => { release = done })
+    const admitted = await this.#admitMcp(request, previous).finally(release)
+    if (admitted instanceof Response) return admitted
+    return admitted.pending.then(
+      (result) => new Response(result.body.length === 0 ? null : result.body, {
+        status: result.status,
+        headers: { "content-type": result.contentType, "cache-control": "no-store" },
+      }),
+      (error: unknown) => error instanceof McpRelayError
+        ? transportError(mcpFailureStatus(error.code), error.code, error.message)
+        : transportError(502, "internal_error", "MCP forwarding failed"),
+    )
+  }
+
+  async #forwardPreview(request: Request): Promise<Response> {
+    if (request.headers.get("x-ycoding-internal") !== "1") return new Response("Not found", { status: 404 })
+    if (request.method !== "POST") return transportError(405, "invalid_message", "Preview forwarding accepts POST only")
+    const ownerID = request.headers.get("x-ycoding-owner")
+    const deviceID = request.headers.get("x-ycoding-device")
+    if (!ownerID || !deviceID) return transportError(400, "invalid_message", "Trusted device headers are missing")
+    if (Number(request.headers.get("content-length") ?? 0) > previewMaxBodyBytes) return transportError(413, "message_too_large", "Request exceeds the frame bound")
+    const body = await readBoundedText(request.body, previewMaxBodyBytes).catch(() => null)
+    if (body === null || body === undefined) return transportError(400, "invalid_message", "Request body could not be read")
+    const input = parsePreviewForward(body)
+    if (input === undefined) return transportError(400, "invalid_message", "Request is not a valid preview forward")
+    await this.#restoreConnections()
+    return this.#preview.request({ ownerID, deviceID, input, signal: request.signal }).then(
+      (result) => new Response(JSON.stringify(result), { headers: { "content-type": "application/json", "cache-control": "no-store" } }),
+      (error: unknown) => error instanceof PreviewRelayError
+        ? transportError(error.status, "agent_unavailable", error.message)
+        : transportError(502, "internal_error", "Preview forwarding failed"),
+    )
+  }
+
+  #releasePreview(agentID: string): Promise<void> {
+    const agent = this.#preview.clearAgent(agentID)
+    return agent === undefined ? Promise.resolve() : this.#preview.purge(agent).catch(() => undefined)
+  }
+
+  async #admitMcp(request: Request, previous: Promise<void>): Promise<Response | { readonly pending: Promise<McpResponse> }> {
+    if (request.headers.get("x-ycoding-internal") !== "1") return new Response("Not found", { status: 404 })
+    if (request.method !== "POST") return transportError(405, "invalid_message", "MCP accepts POST only")
+    const forward = parseMcpForward(request.headers)
+    if (!forward) return transportError(400, "invalid_message", "Trusted MCP headers are missing")
+    if (Number(request.headers.get("content-length") ?? 0) > mcpMaxBodyBytes) return transportError(413, "message_too_large", "Request exceeds the frame bound")
+    const body = await readBoundedText(request.body, mcpMaxBodyBytes).catch(() => null)
+    await previous
+    if (body === null) return transportError(400, "invalid_message", "Request body could not be read")
+    if (body === undefined) return transportError(413, "message_too_large", "Request exceeds the frame bound")
+    await this.#restoreConnections()
+    return { pending: this.#mcp.request({ ...forward, body, signal: request.signal }) }
+  }
+
   async #internal(url: URL, request: Request): Promise<Response> {
     if (request.headers.get("x-ycoding-internal") !== "1") return new Response("Not found", { status: 404 })
+    if (url.pathname === "/_ycoding/quota") return this.#answerQuotaClaim(request)
     await this.#restoreConnections()
+    if (url.pathname === "/_ycoding/mcp-events/authorize") return this.#authorizeMcpEvent(request)
     if (url.pathname === "/_ycoding/stream-message" || url.pathname === "/_ycoding/stream-attachment")
       return this.#streamContent(request, url.pathname === "/_ycoding/stream-message")
     if (url.pathname === "/_ycoding/close-device") {
@@ -200,6 +347,44 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
     }
     await this.#armAlarm()
     return new Response(null, { status: 204 })
+  }
+
+  async #authorizeMcpEvent(request: Request): Promise<Response> {
+    if (request.method !== "POST") return transportError(405, "invalid_message", "MCP events authorization accepts POST only")
+    const ownerID = request.headers.get("x-ycoding-owner")
+    const deviceID = request.headers.get("x-ycoding-device")
+    const resource = request.headers.get("x-ycoding-mcp-resource")
+    if (!ownerID || !deviceID || !resource) return transportError(400, "invalid_message", "Trusted device headers are missing")
+    if (Number(request.headers.get("content-length") ?? 0) > mcpMaxBodyBytes) return transportError(413, "message_too_large", "Request exceeds the frame bound")
+    const body = await readBoundedText(request.body, mcpMaxBodyBytes).catch(() => null)
+    if (body === null || body === undefined) return transportError(400, "invalid_message", "Request body could not be read")
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(body)
+    } catch {
+      return transportError(400, "invalid_message", "Request body is not valid JSON")
+    }
+    const authorization = parseAuthorizationRequest(parsed)
+    if (authorization === undefined) return transportError(400, "invalid_message", "Request is not a valid MCP events authorization")
+    const result = await this.#mcp.authorizeEvent({ ownerID, deviceID, resource }, authorization)
+    return new Response(JSON.stringify(result), { headers: { "content-type": "application/json", "cache-control": "no-store" } })
+  }
+
+  async #answerQuotaClaim(request: Request): Promise<Response> {
+    const claim = parseQuotaClaimRequest(await request.json().catch(() => undefined))
+    if (claim === undefined) return new Response("Invalid quota claim", { status: 400 })
+    if (claim.op === "release") {
+      this.#quotaClaims.release(claim.key, claim.members)
+      return Response.json({})
+    }
+    return Response.json(this.#quotaClaims.reserve(claim.key, claim.until, claim.members))
+  }
+
+  async #claimQuota(ownerID: string, claim: QuotaClaimRequest): Promise<unknown> {
+    const response = await this.env.DEVICE_RELAY.getByName(`${ownerID}:quota`).fetch(new Request("https://relay.internal/_ycoding/quota", {
+      method: "POST", headers: { "x-ycoding-internal": "1", "content-type": "application/json" }, body: JSON.stringify(claim) }))
+    if (!response.ok) throw new Error("Quota claim coordinator is unavailable")
+    return response.json()
   }
 
   async #streamContent(request: Request, message: boolean): Promise<Response> {
@@ -279,13 +464,19 @@ export class DeviceRelay extends DurableObject<WorkerEnv> {
   }
 
   async #restoreConnections(): Promise<void> {
-    const connections = this.ctx.getWebSockets().flatMap((socket) => {
+    const restored = this.ctx.getWebSockets().flatMap((socket) => {
       const attachment = readAttachment(socket)
       if (!attachment || this.#attached.has(attachment.connectionID)) return []
       this.#attached.add(attachment.connectionID)
-      return [toConnection(attachment)]
+      return [{ socket, attachment }]
     })
-    await this.#relay.restore(connections)
+    await this.#relay.restore(restored.map((entry) => toConnection(entry.attachment)))
+    if (!this.#relay.agentConnected()) return
+    const agents = restored.filter((entry) => entry.attachment.role === "agent" && entry.socket.readyState === webSocketOpen)
+    for (const entry of agents) {
+      this.#preview.setAgent({ agentID: entry.attachment.connectionID, ownerID: entry.attachment.ownerID, deviceID: entry.attachment.deviceID }, entry.attachment.preview === true)
+      await this.#mcp.setAgent({ agentID: entry.attachment.connectionID, ownerID: entry.attachment.ownerID, deviceID: entry.attachment.deviceID }, entry.attachment.mcp)
+    }
   }
 
   #socketFor(connectionID: string): WebSocket | undefined {
@@ -357,6 +548,18 @@ function readAttachment(socket: WebSocket): Attachment | undefined {
     noticesSubscribed: record.noticesSubscribed === true,
     priority: record.priority === "background" ? "background" : "interactive",
     pending: Array.isArray(record.pending) ? record.pending.filter(isPending) : [],
+    ...(isRecord(record.mcp) && typeof record.mcp.enabled === "boolean" && typeof record.mcp.epoch === "string"
+      ? { mcp: { enabled: record.mcp.enabled, epoch: record.mcp.epoch } }
+      : {}),
+    ...(record.preview === true ? { preview: true } : {}),
+  }
+}
+
+function parsePreviewForward(body: string): ReturnType<typeof parsePreviewInput> {
+  try {
+    return parsePreviewInput(JSON.parse(body))
+  } catch {
+    return undefined
   }
 }
 
@@ -371,6 +574,20 @@ function isPending(value: unknown): value is { relayID: string; clientID: string
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function transportError(status: number, code: string, message: string): Response {
+  return new Response(JSON.stringify({ error: { code, message } }), {
+    status,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  })
+}
+
+function vapidKeys(env: WorkerEnv): { readonly publicKey: string; readonly privateKey: string; readonly subject: string } | undefined {
+  const publicKey = env.VAPID_PUBLIC_KEY
+  const privateKey = env.VAPID_PRIVATE_KEY
+  const subject = env.VAPID_SUBJECT
+  return publicKey && privateKey && subject ? { publicKey, privateKey, subject } : undefined
 }
 
 function toAuthority(outcome: { readonly ok: true } | { readonly ok: false; readonly reason: string }): RelayAuthority {

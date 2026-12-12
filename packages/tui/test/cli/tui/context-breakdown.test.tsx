@@ -127,7 +127,7 @@ test("palette command opens the context route for the current session", async ()
     palette = Keymap.useCommands()
     dispatch = (id) => keymap.dispatch(id)
     const route = useRoute()
-    return <box flexDirection="column"><Footer sessionID="ses_context" autonomy={{ mode: "normal", yolo: false }} />
+    return <box flexDirection="column"><Footer sessionID="ses_context" />
       <text>{route.data.type === "session-context" ? `${route.data.type}:${route.data.sessionID}` : route.data.type}</text>
     </box>
   }

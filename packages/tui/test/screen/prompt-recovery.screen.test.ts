@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { json, type FetchHandler, sessionSnapshot } from "../fixture/tui-client"
 import { renderScreen } from "./harness"
-import { TextareaRenderable, type Renderable } from "@opentui/core"
+import { InputRenderable, TextareaRenderable, type Renderable } from "@opentui/core"
 import { DOT_TRAIL_FRAMES, SPINNER_FRAMES } from "../../src/component/spinner"
 import { mkdtemp, rm } from "node:fs/promises"
 import path from "node:path"
@@ -255,6 +255,14 @@ async function waitFor(predicate: () => boolean, label: string) {
   throw new Error(`timed out waiting for ${label}; prompts=${JSON.stringify(promptRequests)}`)
 }
 
+async function searchPalette(screen: Awaited<ReturnType<typeof renderScreen>>, query: string) {
+  await waitFor(() => screen.renderer.currentFocusedEditor instanceof InputRenderable, "focused palette filter")
+  const filter = screen.renderer.currentFocusedEditor
+  if (!(filter instanceof InputRenderable)) throw new Error("Palette filter is not focused")
+  await screen.input.typeText(query)
+  expect(filter.value).toBe(query)
+}
+
 async function focusComposer(screen: Awaited<ReturnType<typeof renderScreen>>) {
   const promptRow = screen.lines().findIndex((line) => line.includes("Message YCoding…"))
   expect(promptRow).toBeGreaterThan(-1)
@@ -288,6 +296,7 @@ test("unavailable explicit Session variant retains the draft and starts no model
       const stale = { ...session, model: { ...session.model, variant: "removed" } }
       if (url.pathname === "/api/session") return json({ data: [stale], cursor: {} })
       if (url.pathname === `/api/session/${sessionID}`) return json({ data: stale })
+      if (url.pathname === `/api/session/${sessionID}/snapshot`) return sessionSnapshot(sessionID, [], { session: stale })
       if (url.pathname === `/api/session/${sessionID}/model`) {
         switches.push(url.pathname)
         return new Response(null, { status: 204 })
@@ -423,6 +432,7 @@ test("an unadmitted local send shows a dot-trail receipt beneath the bubble", as
     await still.input.typeText("static unadmitted send")
     still.input.pressEnter()
     await stillHold.started
+    await waitFor(() => bubbleReceipt(still.lines(), "static unadmitted send").receipt.includes("⋯"), "static sending receipt")
     await still.renderOnce()
     const current = bubbleReceipt(still.lines(), "static unadmitted send")
     expect(current.bubble).toContain("static unadmitted send")
@@ -480,7 +490,7 @@ test("route disposal does not cancel owned transport or attach its late failure 
   let release!: () => void
   firstRequestGate = new Promise<void>((resolve) => (release = resolve))
   const started = new Promise<void>((resolve) => (firstRequestStarted = resolve))
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     await focusComposer(screen)
     await screen.input.typeText("owned after navigation")
@@ -560,7 +570,7 @@ test("every space-separated skill mention reaches prompt admission from the comp
   resetFixture()
   failFirstPrompt = false
   catalogSkill = true
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     await focusComposer(screen)
     await screen.input.typeText("Use $review $plan $review now")
@@ -582,7 +592,7 @@ test("every space-separated skill mention reaches prompt admission from the comp
 
 test("a late admission failure retains the submitted input without erasing a new draft or queued send", async () => {
   resetFixture()
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     await focusComposer(screen)
     await screen.input.typeText("first draft admission")
@@ -723,11 +733,11 @@ test("shell rejection retains the draft and restores the local retry without dup
 
 test("discarding failed shell recovery does not replay the command or erase its draft", async () => {
   resetFixture()
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     screen.input.pressKey("p", { ctrl: true })
     await waitFor(() => screen.frame().includes("Commands"), "pristine recovery palette")
-    await screen.input.typeText("previous submission")
+    await searchPalette(screen, "previous submission")
     await waitFor(() => screen.frame().includes("No results") || screen.frame().includes("Retry previous submission"), "pristine recovery search")
     expect(screen.frame()).not.toContain("Retry previous submission")
     expect(screen.frame()).not.toContain("Discard previous submission recovery")
@@ -741,7 +751,7 @@ test("discarding failed shell recovery does not replay the command or erase its 
     await waitFor(() => screen.frame().includes("Shell submission failed"), "shell rejection")
     screen.input.pressKey("p", { ctrl: true })
     await waitFor(() => screen.frame().includes("Commands"), "recovery palette")
-    await screen.input.typeText("Discard previous submission recovery")
+    await searchPalette(screen, "Discard previous submission recovery")
     await waitFor(() => screen.frame().includes("Discard previous submission recovery"), "discard command")
     screen.input.pressEnter()
     await waitFor(() => screen.frame().includes("Previous submission recovery discarded"), "local discard")
@@ -749,7 +759,7 @@ test("discarding failed shell recovery does not replay the command or erase its 
     expect(composer(screen.renderer.root)?.plainText).toBe("echo discard")
     screen.input.pressKey("p", { ctrl: true })
     await waitFor(() => screen.frame().includes("Commands"), "discarded recovery palette")
-    await screen.input.typeText("previous submission")
+    await searchPalette(screen, "previous submission")
     await waitFor(() => screen.frame().includes("No results") || screen.frame().includes("Retry previous submission"), "discarded recovery search")
     expect(screen.frame()).not.toContain("Retry previous submission")
     expect(screen.frame()).not.toContain("Discard previous submission recovery")
@@ -790,7 +800,7 @@ test("configured command admission releases editing and queues the next prompt w
   let release!: () => void
   commandGate = new Promise<void>((resolve) => (release = resolve))
   const started = new Promise<void>((resolve) => (commandStarted = resolve))
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     await focusComposer(screen)
     await screen.input.typeText("/report first argument")
@@ -824,7 +834,7 @@ test("configured command admission releases editing and queues the next prompt w
 
 test("explicit local recovery discard releases a failed head without replaying it or erasing the new draft", async () => {
   resetFixture()
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     await focusComposer(screen)
     await screen.input.typeText("discard failed send")

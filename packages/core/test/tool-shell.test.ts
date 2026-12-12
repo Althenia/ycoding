@@ -4,7 +4,7 @@ import os from "os"
 import { realpathSync } from "node:fs"
 import path from "path"
 import { afterAll, describe, expect, test } from "bun:test"
-import { DateTime, Deferred, Duration, Effect, Fiber, Layer, Schema, Scope, Stream } from "effect"
+import { DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { ChildProcess } from "effect/unstable/process"
 import { Money } from "@ycoding-ai/schema/money"
@@ -18,7 +18,9 @@ import { Database } from "@ycoding-ai/core/database/database"
 import { EventRuntime } from "@ycoding-ai/core/event"
 import { FSUtil } from "@ycoding-ai/core/fs-util"
 import { Global } from "@ycoding-ai/core/global"
+import { Git } from "@ycoding-ai/core/git"
 import { Location } from "@ycoding-ai/core/location"
+import { LocationMutationPath } from "@ycoding-ai/core/location-mutation-path"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
 import { CatalogModel } from "@ycoding-ai/core/model"
 import { Provider } from "@ycoding-ai/core/provider"
@@ -29,10 +31,12 @@ import { Session } from "@ycoding-ai/core/session"
 import { SessionEvent } from "@ycoding-ai/core/session/event"
 import { SessionExecution } from "@ycoding-ai/core/session/execution"
 import { SessionMessage } from "@ycoding-ai/core/session/message"
-import { SessionPendingTable } from "@ycoding-ai/core/session/sql"
+import { SessionPendingTable, SessionTaskTable } from "@ycoding-ai/core/session/sql"
 import { SessionStore } from "@ycoding-ai/core/session/store"
+import { SessionGuardrail } from "@ycoding-ai/core/session/guardrail"
 import { Permission } from "@ycoding-ai/core/permission"
 import { PluginRuntime } from "@ycoding-ai/core/plugin/runtime"
+import { AppProcess } from "@ycoding-ai/core/process"
 import { Shell } from "@ycoding-ai/core/shell"
 import { ShellTable } from "@ycoding-ai/core/shell/sql"
 import { ShellSandbox } from "@ycoding-ai/core/shell-sandbox"
@@ -41,12 +45,15 @@ import { ShellTool } from "@ycoding-ai/core/tool/shell"
 import { ToolRegistry } from "@ycoding-ai/core/tool/registry"
 import { ToolOutputStore } from "@ycoding-ai/core/tool-output-store"
 import { tmpdir } from "./fixture/tmpdir"
+import { groupAlive } from "./fixture/shell-process"
 import { testEffect } from "./lib/effect"
+import { fixtureModels } from "./lib/models"
 import { toolIdentity, executeTool, settleTool, toolDefinitions, waitForTool } from "./lib/tool"
 
 const sessionID = Session.ID.make("ses_shell_tool_test")
 const sessionModel = CatalogModel.Ref.make({ id: CatalogModel.ID.make("test"), providerID: Provider.ID.make("test") })
-const testShell = process.platform === "win32" ? (process.env.COMSPEC ?? "cmd.exe") : "/bin/sh"
+// The Windows commands below use PowerShell syntax.
+const testShell = process.platform === "win32" ? "powershell.exe" : "/bin/sh"
 const configDocument = (shellSandbox?: "disabled" | "optional" | "required", shellMemoryLimitMb?: number) =>
   new Config.Document({
     type: "document",
@@ -57,9 +64,16 @@ const configDocument = (shellSandbox?: "disabled" | "optional" | "required", she
     }),
   })
 const assertions: Permission.AssertInput[] = []
+const wakes: string[] = []
+let onWake = (_id: string): Effect.Effect<void> => Effect.void
 const data = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-shell-worktree-data-"))
 let configEntries: Config.Entry[] = [configDocument()]
 let denyAction: string | undefined
+let correction: string | undefined
+const automatedDenial = Permission.deniedFeedback("permission", {
+  authority: "yolo",
+  grades: [{ choice: "deny", confidence: 0.92, evidence: "Runs a command the task does not need" }],
+})
 let afterPermission = (_input: Permission.AssertInput): Effect.Effect<void> => Effect.void
 let sandboxPrepare: ShellSandbox.Interface["prepare"] = () =>
   Effect.fail(new ShellSandbox.Unavailable({ message: "No enforceable shell sandbox backend" }))
@@ -79,28 +93,77 @@ const fakeShellState: {
   output: "partial output",
 }
 
+const memoryTrace: { enabled: boolean; pid?: number; samples: { time: string; rows: string[] }[] } = {
+  enabled: false,
+  samples: [],
+}
+const tracedProcess = Layer.effect(
+  AppProcess.Service,
+  Effect.gen(function* () {
+    const real = yield* AppProcess.Service
+    return AppProcess.Service.of({
+      ...real,
+      spawn: (command) =>
+        real.spawn(command).pipe(
+          Effect.tap((handle) =>
+            Effect.sync(() => {
+              if (memoryTrace.enabled) memoryTrace.pid = Number(handle.pid)
+            }),
+          ),
+        ),
+      run: (command, options) =>
+        real.run(command, options).pipe(
+          Effect.tap((result) =>
+            Effect.sync(() => {
+              if (
+                !memoryTrace.enabled ||
+                command._tag !== "StandardCommand" ||
+                !command.args.includes("pid=,ppid=,pgid=,rss=,lstart=")
+              )
+                return
+              memoryTrace.samples.push({
+                time: new Date().toISOString(),
+                rows: result.stdout
+                  .toString("utf8")
+                  .split("\n")
+                  .filter((line) => Number(line.trim().split(/\s+/)[2]) === memoryTrace.pid),
+              })
+            }),
+          ),
+        ),
+    })
+  }),
+).pipe(Layer.provide(AppNodeBuilder.build(AppProcess.node)))
+
 const config = Layer.succeed(
   Config.Service,
-  Config.Service.of({ diagnostics: () => Effect.succeed([]), reload: () => Effect.void, entries: () => Effect.succeed(configEntries) }),
+  Config.Service.of({
+    diagnostics: () => Effect.succeed([]),
+    reload: () => Effect.void,
+    entries: () => Effect.succeed(configEntries),
+  }),
 )
 
 const permission = Layer.succeed(
   Permission.Service,
   Permission.Service.of({
+    deferPending: () => Effect.void,
     evaluateEffective: () => Effect.die(new Error("unused Permission.evaluateEffective")),
     assert: (input) =>
       Effect.sync(() => assertions.push(input)).pipe(
         Effect.andThen(Effect.suspend(() => afterPermission(input))),
-        Effect.andThen(
-          input.action === denyAction
-            ? Effect.fail(
-                new Permission.BlockedError({
-                  rules: [],
-                  permission: input.action,
-                  resources: input.resources,
-                }),
-              )
-            : Effect.void,
+        Effect.andThen((): Effect.Effect<void, Permission.Error> =>
+          input.action !== denyAction
+            ? Effect.void
+            : correction === undefined
+              ? Effect.fail(
+                  new Permission.BlockedError({
+                    rules: [],
+                    permission: input.action,
+                    resources: input.resources,
+                  }),
+                )
+              : Effect.fail(new Permission.CorrectedError({ feedback: correction })),
         ),
       ),
     ask: () => Effect.die("unused"),
@@ -112,9 +175,14 @@ const permission = Layer.succeed(
 )
 
 const reset = () => {
+  memoryTrace.enabled = false
+  memoryTrace.pid = undefined
+  memoryTrace.samples.length = 0
   assertions.length = 0
   denyAction = undefined
+  correction = undefined
   afterPermission = () => Effect.void
+  onWake = () => Effect.void
   configEntries = [configDocument()]
   sandboxPrepare = () => Effect.fail(new ShellSandbox.Unavailable({ message: "No enforceable shell sandbox backend" }))
   fakeShellState.creates = 0
@@ -254,7 +322,7 @@ const fakeShellNode = makeLocationNode({
                   status: "killed",
                   time: { ...current.time, completed: 300_000 },
                 }
-                if (done) yield* Deferred.fail(done, new Shell.NotFoundError({ id })).pipe(Effect.ignore)
+                if (done) yield* Deferred.succeed(done, fakeShellState.info)
               }),
             ),
           ),
@@ -303,7 +371,7 @@ const executionNode = makeGlobalNode({
       return SessionExecution.Service.of({
         active: Effect.succeed(new Set()),
         resume: complete,
-        wake: () => Effect.void,
+        wake: (id) => Effect.sync(() => wakes.push(id)).pipe(Effect.andThen(Effect.suspend(() => onWake(id)))),
         interrupt: () => Effect.void,
         awaitIdle: (id) => complete(id).pipe(Effect.exit, Effect.asVoid),
         withTransition: (_sessionID, effect) => effect,
@@ -315,6 +383,8 @@ const executionNode = makeGlobalNode({
 
 const layer = AppNodeBuilder.build(
   LayerNode.group([
+    Git.node,
+    LocationMutationPath.node,
     Database.node,
     EventRuntime.node,
     Job.node,
@@ -330,10 +400,12 @@ const layer = AppNodeBuilder.build(
   ]),
   [
     [SessionExecution.node, executionNode],
+    fixtureModels,
+    [AppProcess.node, tracedProcess],
     [Config.node, config],
     [Permission.node, permission],
     [ShellSandbox.node, sandboxNode],
-    [Global.node, Global.layerWith({ data })],
+    [Global.node, Global.layerWith({ data, state: path.join(data, "state") })],
   ],
 )
 
@@ -354,6 +426,7 @@ const fakeLayer = AppNodeBuilder.build(
   ]),
   [
     [SessionExecution.node, executionNode],
+    fixtureModels,
     [Config.node, config],
     [Permission.node, permission],
     [Shell.node, fakeShellNode],
@@ -380,6 +453,41 @@ const mixedOutputCommand = isWindows
   ? "[Console]::Out.Write('stdout'); Start-Sleep -Milliseconds 50; [Console]::Error.Write('stderr'); Start-Sleep -Milliseconds 100"
   : "printf stdout; sleep 0.05; printf stderr >&2"
 const idleCommand = isWindows ? "Start-Sleep -Seconds 60" : "sleep 60"
+const counterCommand = (counter: string, nativePowerShell = isWindows) =>
+  nativePowerShell
+    ? `[System.IO.File]::AppendAllText('${counter.replaceAll("'", "''")}', 'x', [System.Text.UTF8Encoding]::new($false)); [Console]::Out.Write('done')`
+    : `printf x >> '${counter.replaceAll("'", "'\\''")}'; printf done`
+
+test("background child counter command preserves literal paths and BOM-free append semantics", () => {
+  expect(counterCommand("C:\\owner's folder\\[counter] $value", true)).toBe(
+    "[System.IO.File]::AppendAllText('C:\\owner''s folder\\[counter] $value', 'x', [System.Text.UTF8Encoding]::new($false)); [Console]::Out.Write('done')",
+  )
+  expect(counterCommand("/owner's folder/[counter] $value", false)).toBe(
+    "printf x >> '/owner'\\''s folder/[counter] $value'; printf done",
+  )
+})
+
+test("background child counter command appends one raw byte per execution", async () => {
+  await using tmp = await tmpdir()
+  const counter = path.join(tmp.path, "owner's counter [literal] $value")
+  for (const expected of [[120], [120, 120]]) {
+    const child = Bun.spawn([
+      testShell,
+      ...(isWindows ? ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"] : ["-c"]),
+      counterCommand(counter),
+    ], { stdout: "pipe", stderr: "pipe" })
+    const [exit, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    expect(exit).toBe(0)
+    expect(stderr).toBe("")
+    expect(stdout).toBe("done")
+    expect(Array.from(await fs.readFile(counter))).toEqual(expected)
+  }
+})
+
 const memoryHogCommand = [
   `"${process.execPath}" -e 'const retained = [Buffer.alloc(80 * 1024 * 1024, 1)]; setInterval(() => void retained.length, 1000)' &`,
   `"${process.execPath}" -e 'const retained = [Buffer.alloc(80 * 1024 * 1024, 1)]; setInterval(() => void retained.length, 1000)' &`,
@@ -429,7 +537,88 @@ const waitForJob = (jobs: Job.Interface, id: string): Effect.Effect<Job.Info> =>
       ),
     )
 
+const requiredShellID = (settled: { output?: { structured?: unknown } }) =>
+  Schema.decodeUnknownSync(Schema.Struct({ shellID: ShellSchema.ID }))(settled.output?.structured).shellID
+
 describe("ShellTool", () => {
+  it.live("counts background shell reservations while foreground commands complete", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const shell = yield* Shell.Service
+            const jobs = yield* Job.Service
+            const guardrail = yield* SessionGuardrail.Service
+            yield* Effect.addFinalizer(() =>
+              shell.list().pipe(
+                Effect.flatMap((items) =>
+                  Effect.forEach(items, (item) => shell.remove(item.id).pipe(Effect.ignore), { discard: true }),
+                ),
+              ),
+            )
+            const running = yield* Effect.forEach(["call-first", "call-second"], (id) =>
+              settleTool(registry, call({ command: idleCommand, background: true }, id)).pipe(
+                Effect.map((settled) => ({ callID: id, shellID: requiredShellID(settled) })),
+              ),
+            )
+            expect((yield* guardrail.status(sessionID)).counters.find((item) => item.id === "shells")?.current).toBe(2)
+            const foreground = yield* settleTool(registry, call({ command: helloCommand }, "call-foreground"))
+            expect(foreground.output?.content[0]).toEqual({ type: "text", text: "hello" })
+            expect((yield* guardrail.status(sessionID)).counters.find((item) => item.id === "shells")?.current).toBe(2)
+            yield* Effect.forEach(running, (item) =>
+              shell.remove(item.shellID).pipe(Effect.andThen(jobs.wait({ id: item.callID }))),
+            )
+            expect((yield* guardrail.status(sessionID)).counters.find((item) => item.id === "shells")?.current).toBe(0)
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
+
+  fakeIt.effect("starts a waiting foreground command when a background shell releases family capacity", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        configEntries = [
+          configDocument(),
+          new Config.Document({
+            type: "document",
+            info: new Config.Info({
+              guardrails: new ConfigGuardrail.Info({ max_concurrent_shells: 1, shell_wait_seconds: 2 }),
+            }),
+          }),
+        ]
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const guardrail = yield* SessionGuardrail.Service
+            yield* settleTool(registry, call({ command: "fake background command", background: true }, "call-holder"))
+            const approved = yield* Deferred.make<void>()
+            afterPermission = (input) =>
+              input.action === "shell" ? Deferred.succeed(approved, undefined).pipe(Effect.asVoid) : Effect.void
+            const waiting = yield* settleTool(registry, call({ command: "pwd" }, "call-waiting")).pipe(
+              Effect.forkChild({ startImmediately: true }),
+            )
+            yield* Deferred.await(approved)
+            yield* TestClock.adjust("1 second")
+            expect(fakeShellState.creates).toBe(1)
+            expect(waiting.pollUnsafe()).toBeUndefined()
+            expect((yield* guardrail.status(sessionID)).counters.find((item) => item.id === "shells")?.current).toBe(1)
+            yield* fakeShellState.complete!("background done")
+            while (fakeShellState.creates < 2) yield* Effect.yieldNow
+            expect((yield* guardrail.status(sessionID)).counters.find((item) => item.id === "shells")?.current).toBe(1)
+            yield* fakeShellState.complete!("foreground done")
+            expect((yield* Fiber.join(waiting)).output?.content[0]).toEqual({ type: "text", text: "foreground done" })
+            expect((yield* guardrail.status(sessionID)).counters.find((item) => item.id === "shells")?.current).toBe(0)
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ),
+  )
   afterAll(async () => fs.rm(data, { recursive: true, force: true }))
 
   test("accepts process timeouts through one hour and rejects invalid values", () => {
@@ -439,6 +628,15 @@ describe("ShellTool", () => {
     expect(() => decode({ command: "true", timeout: 3_600_001 })).toThrow()
     expect(() => decode({ command: "true", timeout: -1 })).toThrow()
     expect(() => decode({ command: "true", timeout: 1.5 })).toThrow()
+  })
+
+  test("supports foreground and background execution without scheduling channels", () => {
+    const decode = Schema.decodeUnknownSync(ShellTool.Input)
+    expect(ShellTool.Input.fields).not.toHaveProperty("channel")
+    expect(decode({ command: "true" }).background).toBeUndefined()
+    expect(decode({ command: "true", background: false }).background).toBe(false)
+    expect(decode({ command: "true", background: true }).background).toBe(true)
+    expect(() => decode({ command: "true", background: "queue" })).toThrow()
   })
 
   it.live("fails closed before approval or spawn when sandboxing is required but unavailable", () =>
@@ -612,7 +810,9 @@ describe("ShellTool", () => {
           configDocument(),
           new Config.Document({
             type: "document",
-            info: new Config.Info({ guardrails: new ConfigGuardrail.Info({ max_concurrent_shells: 1, shell_wait_seconds: 2 }) }),
+            info: new Config.Info({
+              guardrails: new ConfigGuardrail.Info({ max_concurrent_shells: 1, shell_wait_seconds: 2 }),
+            }),
           }),
         ]
         return withSession(tmp.path, (registry) =>
@@ -624,7 +824,9 @@ describe("ShellTool", () => {
             const waiting = yield* executeTool(registry, call({ command: "pwd" }, "call-waiting")).pipe(
               Effect.forkChild({ startImmediately: true }),
             )
-            const adjustUntilDone = (limit: number): Effect.Effect<ToolRegistry.Settlement["result"], ToolOutputStore.Error> =>
+            const adjustUntilDone = (
+              limit: number,
+            ): Effect.Effect<ToolRegistry.Settlement["result"], ToolOutputStore.Error> =>
               waiting.pollUnsafe() === undefined && limit > 0
                 ? TestClock.adjust("500 millis").pipe(Effect.andThen(Effect.suspend(() => adjustUntilDone(limit - 1))))
                 : Fiber.join(waiting)
@@ -665,7 +867,7 @@ describe("ShellTool", () => {
     ),
   )
 
-  it.live("applies the configured memory default and accepts an unlimited override", () =>
+  it.live("enforces platform memory-limit support and accepts an unlimited override", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
       (tmp) => {
@@ -674,10 +876,20 @@ describe("ShellTool", () => {
         return withSession(tmp.path, () =>
           Effect.gen(function* () {
             const shell = yield* Shell.Service
-            expect((yield* shell.prepare({ command: helloCommand, timeout: 0 })).memoryLimitMb).toBe(512)
             expect(
               (yield* shell.prepare({ command: helloCommand, timeout: 0, memoryLimitMb: 0 })).memoryLimitMb,
             ).toBeUndefined()
+            if (isWindows) {
+              for (const input of [
+                { command: helloCommand, timeout: 0 },
+                { command: helloCommand, timeout: 0, memoryLimitMb: 256 },
+              ]) expect(yield* shell.prepare(input).pipe(Effect.flip)).toMatchObject({
+                _tag: "Shell.MemoryLimitUnavailable",
+                message: "Shell process-tree memory limits are unavailable on Windows",
+              })
+              return
+            }
+            expect((yield* shell.prepare({ command: helloCommand, timeout: 0 })).memoryLimitMb).toBe(512)
             expect(
               (yield* shell.prepare({ command: helloCommand, timeout: 0, memoryLimitMb: 256 })).memoryLimitMb,
             ).toBe(256)
@@ -721,6 +933,7 @@ describe("ShellTool", () => {
           Effect.promise(() => tmpdir()),
           (tmp) => {
             reset()
+            memoryTrace.enabled = true
             return withSession(tmp.path, (registry) =>
               settleTool(
                 registry,
@@ -737,6 +950,19 @@ describe("ShellTool", () => {
                       type: "text",
                       text: expect.stringContaining("exceeded its memory limit"),
                     })
+                  }),
+                ),
+                Effect.onExit((exit) =>
+                  Exit.isFailure(exit)
+                    ? Effect.logError("Memory-limit regression samples", {
+                        pid: memoryTrace.pid,
+                        samples: memoryTrace.samples,
+                      })
+                    : Effect.void,
+                ),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    memoryTrace.enabled = false
                   }),
                 ),
               ),
@@ -855,10 +1081,11 @@ describe("ShellTool", () => {
       ([active, outside]) => {
         reset()
         return withSession(active.path, (registry) =>
-          executeTool(registry, call({ command: cwdCommand, workdir: outside.path })),
+          settleTool(registry, call({ command: "pwd", workdir: outside.path })),
         ).pipe(
-          Effect.andThen(
+          Effect.andThen((settled) =>
             Effect.sync(() => {
+              expect(settled.output?.structured).toMatchObject({ exit: 0 })
               expect(assertions.map((item) => item.action)).toEqual(["external_directory", "shell"])
               expect(assertions[0]).toMatchObject({
                 resources: [path.join(realpathSync(outside.path), "*").replaceAll("\\", "/")],
@@ -895,7 +1122,30 @@ describe("ShellTool", () => {
         }).pipe(
           Effect.andThen(
             withSession(tmp.path, (registry) =>
-              executeTool(registry, call({ command: cwdCommand, workdir: worktree })),
+              Effect.gen(function* () {
+                const git = yield* Git.Service
+                const canonical = yield* LocationMutationPath.Service
+                const location = yield* Location.Service
+                const repository = yield* git.repo.discover(location.directory)
+                expect(repository, "active Location repository discovery").toBeDefined()
+                if (!repository) throw new Error("Active Location repository was not discovered")
+                const canonicalWorktree = yield* canonical.realPath(worktree)
+                const entries = yield* git.worktree.list(repository)
+                const checkouts = yield* Effect.forEach(entries, (entry) => canonical.realPath(entry.directory))
+                expect(checkouts, "linked checkout is listed by the active repository").toContain(canonicalWorktree)
+                expect(
+                  checkouts.some((checkout) => FSUtil.contains(checkout, canonicalWorktree)),
+                  "listed checkout contains the canonical workdir",
+                ).toBe(true)
+                const linked = yield* git.repo.discover(AbsolutePath.make(canonicalWorktree))
+                expect(linked, "linked checkout repository discovery").toBeDefined()
+                if (!linked) throw new Error("Linked checkout repository was not discovered")
+                expect(
+                  yield* canonical.realPath(linked.commonDirectory),
+                  "linked and active repositories share their canonical Git common directory",
+                ).toBe(yield* canonical.realPath(repository.commonDirectory))
+                return yield* executeTool(registry, call({ command: cwdCommand, workdir: worktree }))
+              }),
             ),
           ),
           Effect.andThen(Effect.sync(() => expect(assertions.map((input) => input.action)).toEqual(["shell"]))),
@@ -926,6 +1176,24 @@ describe("ShellTool", () => {
         Effect.promise(() =>
           Promise.all([active[Symbol.asyncDispose](), outside[Symbol.asyncDispose]()]).then(() => undefined),
         ),
+    ),
+  )
+
+  it.live("returns permission correction guidance to the model instead of a generic failure", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        denyAction = "shell"
+        correction = automatedDenial
+        return withSession(tmp.path, (registry) => executeTool(registry, call({ command: cwdCommand }))).pipe(
+          Effect.map((result) => {
+            expect(result).toEqual({ type: "error", value: automatedDenial })
+            expect(assertions.map((item) => item.action)).toEqual(["shell"])
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
   )
 
@@ -1075,6 +1343,154 @@ describe("ShellTool", () => {
     ),
   )
 
+  it.live("runs a completed child's background shell once and reactivates the child through its notice", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        wakes.length = 0
+        const counter = path.join(tmp.path, "counter")
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const db = (yield* Database.Service).db
+            const events = yield* EventRuntime.Service
+            const parent = yield* sessions.create({
+              title: "parent",
+              location: Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+              model: sessionModel,
+            })
+            yield* db
+              .insert(SessionTaskTable)
+              .values({
+                session_id: sessionID,
+                parent_id: parent.id,
+                parent_assistant_message_id: SessionMessage.ID.make("msg_shell_parent"),
+                tool_call_id: "call_shell_parent",
+                input_id: SessionMessage.ID.make("msg_shell_input"),
+                description: "background shell child",
+                agent: Agent.ID.make("code"),
+                model: sessionModel,
+                prompt_digest: "digest",
+                background: true,
+                delivery: "steer",
+                state: "completed",
+              })
+              .run()
+              .pipe(Effect.orDie)
+            const woken = yield* Deferred.make<void>()
+            onWake = (id) => (id === sessionID ? Deferred.succeed(woken, undefined).pipe(Effect.asVoid) : Effect.void)
+            const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
+              Stream.filter((event) => event.data.sessionID === sessionID && event.data.input.type === "synthetic"),
+              Stream.runHead,
+              Effect.forkScoped({ startImmediately: true }),
+            )
+            const settled = yield* settleTool(
+              registry,
+              call({ command: counterCommand(counter), background: true }, "call-child-shell"),
+            )
+            const shellID = requiredShellID(settled)
+            yield* Deferred.await(woken)
+            const notice = (yield* Fiber.join(admitted)).valueOrUndefined
+            expect(notice?.data.inputID).toMatch(/^msg_shell_notice_[0-9a-f]{24}$/)
+            expect(JSON.stringify(notice?.data.input)).toContain("done")
+            expect(yield* Effect.promise(() => fs.readFile(counter, "utf8"))).toBe("x")
+            expect(wakes.filter((id) => id === sessionID)).toHaveLength(1)
+            const task = yield* db.select().from(SessionTaskTable).all().pipe(Effect.orDie)
+            expect(task.find((row) => row.session_id === sessionID)?.state).toBe("running")
+            expect((yield* (yield* Shell.Service).get(shellID)).id).toBe(shellID)
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+    ),
+  )
+
+  it.live("reports a killed running background command as cancelled", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const shell = yield* Shell.Service
+            const jobs = yield* Job.Service
+            const events = yield* EventRuntime.Service
+            const notice = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
+              Stream.filter((event) => event.data.sessionID === sessionID && event.data.input.type === "synthetic"),
+              Stream.runHead,
+              Effect.forkScoped({ startImmediately: true }),
+            )
+            const settled = yield* settleTool(
+              registry,
+              call({ command: idleCommand, background: true }, "call-killed-background"),
+            )
+            yield* shell.remove(requiredShellID(settled))
+            expect((yield* jobs.wait({ id: "call-killed-background" }).pipe(Effect.timeout(5_000))).info?.status).toBe(
+              "cancelled",
+            )
+            const input = (yield* Fiber.join(notice).pipe(Effect.timeout(5_000))).valueOrUndefined?.data.input
+            expect(input?.data).toMatchObject({
+              text: expect.stringContaining("Command cancelled"),
+              metadata: { source: "shell", state: "cancelled" },
+            })
+          }),
+        )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+    ),
+  )
+  ;(isWindows ? it.live.skip : it.live)(
+    "cancels a real command after automatic backgrounding",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => {
+          reset()
+          return withSession(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              const shell = yield* Shell.Service
+              const jobs = yield* Job.Service
+              const events = yield* EventRuntime.Service
+              const clock = yield* Layer.build(TestClock.layer())
+              const notice = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
+                Stream.filter(
+                  (event) =>
+                    event.data.sessionID === sessionID &&
+                    event.data.input.type === "synthetic" &&
+                    event.data.input.data.description === idleCommand,
+                ),
+                Stream.runHead,
+                Effect.forkScoped({ startImmediately: true }),
+              )
+              const running = yield* settleTool(registry, call({ command: idleCommand }, "call-real-auto-kill")).pipe(
+                Effect.provide(clock),
+                Effect.forkScoped({ startImmediately: true }),
+              )
+              yield* waitForJob(jobs, "call-real-auto-kill").pipe(Effect.timeout(5_000))
+              yield* TestClock.adjust(ShellTool.AUTO_BACKGROUND_MS).pipe(Effect.provide(clock))
+              const id = requiredShellID(yield* Fiber.join(running).pipe(Effect.timeout(5_000)))
+              const info = yield* shell.get(id)
+              expect(info.status).toBe("running")
+              expect(groupAlive(info.pid!)).toBe(true)
+              yield* shell.remove(id)
+              expect(groupAlive(info.pid!)).toBe(false)
+              expect((yield* jobs.wait({ id: "call-real-auto-kill" }).pipe(Effect.timeout(5_000))).info?.status).toBe(
+                "cancelled",
+              )
+              expect(
+                (yield* Fiber.join(notice).pipe(Effect.timeout(5_000))).valueOrUndefined?.data.input.data,
+              ).toMatchObject({
+                metadata: { source: "shell", state: "cancelled" },
+              })
+            }),
+          )
+        },
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+      ),
+    15_000,
+  )
+
   it.live("returns the shell id for a background command", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
@@ -1159,29 +1575,35 @@ describe("ShellTool", () => {
       Effect.promise(() => tmpdir()),
       (tmp) => {
         reset()
-        return withSession(tmp.path, (registry) => Effect.gen(function* () {
-          const jobs = yield* Job.Service
-          const db = (yield* Database.Service).db
-          const release = path.join(tmp.path, "release")
-          const command = isWindows
-            ? `while (!(Test-Path -LiteralPath '${release}')) { Start-Sleep -Milliseconds 50 }`
-            : `while [ ! -e '${release}' ]; do sleep 0.05; done`
-          const settled = yield* settleTool(registry, call({ command, timeout: 10_000, background: true }))
-          const structured = settled.output?.structured
-          const shellID = typeof structured === "object" && structured !== null ? Reflect.get(structured, "shellID") : undefined
-          expect(shellID).toBeString()
-          if (typeof shellID !== "string") return
-          const owed = () => db.select().from(ShellTable).all().pipe(
-            Effect.map((rows) => rows.find((row) => row.id === shellID)),
-          )
-          expect(yield* owed()).toMatchObject({ session_id: sessionID, notice_pending: true })
-          yield* Effect.promise(() => fs.writeFile(release, ""))
-          yield* jobs.wait({ id: "call-shell" })
-          yield* Effect.gen(function* () {
-            while ((yield* owed()) !== undefined) yield* Effect.sleep(10)
-          }).pipe(Effect.timeout(5_000))
-          expect(yield* db.select().from(SessionPendingTable).all()).toHaveLength(1)
-        }))
+        return withSession(tmp.path, (registry) =>
+          Effect.gen(function* () {
+            const jobs = yield* Job.Service
+            const db = (yield* Database.Service).db
+            const release = path.join(tmp.path, "release")
+            const command = isWindows
+              ? `while (!(Test-Path -LiteralPath '${release}')) { Start-Sleep -Milliseconds 50 }`
+              : `while [ ! -e '${release}' ]; do sleep 0.05; done`
+            const settled = yield* settleTool(registry, call({ command, timeout: 10_000, background: true }))
+            const structured = settled.output?.structured
+            const shellID =
+              typeof structured === "object" && structured !== null ? Reflect.get(structured, "shellID") : undefined
+            expect(shellID).toBeString()
+            if (typeof shellID !== "string") return
+            const owed = () =>
+              db
+                .select()
+                .from(ShellTable)
+                .all()
+                .pipe(Effect.map((rows) => rows.find((row) => row.id === shellID)))
+            expect(yield* owed()).toMatchObject({ session_id: sessionID, notice_pending: true })
+            yield* Effect.promise(() => fs.writeFile(release, ""))
+            yield* jobs.wait({ id: "call-shell" })
+            yield* Effect.gen(function* () {
+              while ((yield* owed()) !== undefined) yield* Effect.sleep(10)
+            }).pipe(Effect.timeout(5_000))
+            expect(yield* db.select().from(SessionPendingTable).all()).toHaveLength(1)
+          }),
+        )
       },
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
@@ -1302,7 +1724,9 @@ describe("ShellTool", () => {
                 const waiting = yield* settleTool(
                   registry,
                   call(
-                    timeout === undefined ? { command: "fake long command" } : { command: "fake long command", timeout },
+                    timeout === undefined
+                      ? { command: "fake long command" }
+                      : { command: "fake long command", timeout },
                     callID,
                     owner,
                   ),

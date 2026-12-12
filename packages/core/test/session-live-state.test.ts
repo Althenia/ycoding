@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm"
 import { Effect, Layer } from "effect"
 import { Statement } from "effect/unstable/sql"
 import { Database } from "@ycoding-ai/core/database/database"
+import { KeepAwake } from "@ycoding-ai/core/keep-awake"
 import { EventRuntime } from "@ycoding-ai/core/event"
 import { EventSequenceTable, EventTable } from "@ycoding-ai/core/event/sql"
 import { Project } from "@ycoding-ai/core/project"
@@ -14,25 +15,57 @@ import { SessionEvent } from "@ycoding-ai/core/session/event"
 import { SessionGuardrail } from "@ycoding-ai/core/session/guardrail"
 import { SessionLiveState } from "@ycoding-ai/core/session/live-state"
 import { SessionMessage } from "@ycoding-ai/core/session/message"
+import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
 import { InstructionStateTable, SessionPendingTable, SessionTable } from "@ycoding-ai/core/session/sql"
 import { testEffect } from "./lib/effect"
 
 const sessionID = Session.ID.make("ses_live_state")
+
+testEffect(Layer.empty).effect("goal reminders resolve routine choices without manufacturing human approval or waiting loops", () => Effect.sync(() => {
+  const goal = SessionAutonomy.makeGoal({ text: "Verify the local changes" })
+  for (const autoAnswer of [true, false]) {
+    const text = SessionLiveState.goalReminder({ mode: "normal", yolo: false, goal, autoAnswer })
+    expect(text).toContain("Complete the active goal")
+    expect(text).toContain(autoAnswer ? "Automatic answering is enabled" : "Automatic answering is disabled")
+    expect(text).toContain("Do not repeat an automatic waiting answer")
+    expect(text).toContain("required human approval")
+    expect(text).toContain("Goals do not override these gates")
+  }
+}))
+
+testEffect(Layer.empty).effect("sleep state never claims lid control when only idle sleep is inhibited", () =>
+  Effect.sync(() => {
+    const state = { mode: "normal", yolo: false, sleep: {} } as const
+    expect(SessionLiveState.sleepReminder(state, true, false)).toContain(
+      "lid-closed keep-awake is unavailable or unreported",
+    )
+    expect(SessionLiveState.sleepReminder(state, true, false)).not.toContain("holds idle and lid-closed sleep off")
+    expect(SessionLiveState.sleepReminder(state, false, false)).toContain("battery")
+    expect(SessionLiveState.sleepReminder(state, true, true)).toContain("holds idle and lid-closed sleep off")
+  }),
+)
 const guardrailDigest = "a".repeat(64)
 const guardrails = Layer.succeed(
   SessionGuardrail.Service,
   SessionGuardrail.Service.of({
+    reviewPolicy: { enabled: true, decideReviews: false, decideHardReviews: true },
     evaluate: () => Effect.die("unused"),
     assert: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
+    deferPending: () => Effect.die("unused"),
     forSession: () => Effect.die("unused"),
     status: () => Effect.die("unused"),
     snapshot: () => Effect.succeed({ sequence: 4, digest: guardrailDigest }),
     withSnapshot: (_sessionID, use) => use({ sequence: 4, digest: guardrailDigest }),
   }),
 )
+const keepAwake = Layer.mock(KeepAwake.Service, {
+  get: Effect.succeed({ state: "off", lid: "off", sleepHold: false } as const),
+})
 const it = testEffect(
-  SessionLiveState.layer.pipe(Layer.provideMerge(Layer.merge(Database.layer({ path: ":memory:" }), guardrails))),
+  SessionLiveState.layer.pipe(
+    Layer.provideMerge(Layer.mergeAll(Database.layer({ path: ":memory:" }), guardrails, keepAwake)),
+  ),
 )
 
 const seed = Effect.gen(function* () {
@@ -73,7 +106,7 @@ it.effect("renders canonical protected state and returns every required content-
       content: [
         {
           type: "text",
-          text: 'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal","yolo":0},"permissionCeiling":[],"todos":[]}',
+          text: 'Authoritative current Session state (JSON):\n{"autonomy":{"mode":"normal","yolo":false},"permissionCeiling":[],"todos":[]}',
         },
       ],
     })

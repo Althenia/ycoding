@@ -1,11 +1,12 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, onTestFinished, test } from "bun:test"
 import { createCliRenderer } from "@opentui/core"
 import { Readable, Writable } from "node:stream"
 import { createTuiAttention } from "../../../../src/attention"
 import Notifications, { createNotifications } from "../../../../src/feature-plugins/system/notifications"
 import { createBuiltinPlugins } from "../../../../src/feature-plugins/builtins"
 import { builtins } from "../../../../src/plugin/builtins"
-import type { YCodingEvent, SessionAutonomyState } from "@ycoding-ai/client"
+import type { YCodingEvent } from "@ycoding-ai/client"
+import { localAutonomyView, type AutonomyState } from "../../../../src/util/session-autonomy"
 import type { TuiAttentionNotifyInput } from "../../../../src/plugin/host-api"
 import type { Context } from "@ycoding-ai/plugin/tui/context"
 import { createTuiPluginContext } from "../../../fixture/tui-plugin"
@@ -18,6 +19,7 @@ async function setup(options: {
   attention?: ReturnType<typeof createTuiAttention>
 } = {}) {
   const notifications: TuiAttentionNotifyInput[] = []
+  const slots = new Set<string>()
   const handlers = new Map<YCodingEvent["type"], ((event: YCodingEvent) => void)[]>()
   const scheduled: Array<{ cancelled: boolean; delay: number; run: () => Promise<void> }> = []
   const forms = new Map<string, ReturnType<typeof form>>()
@@ -35,9 +37,11 @@ async function setup(options: {
     time: { started: number }
   }> = []
   let activeSubagents = 0
-  const autonomy = new Map<string, SessionAutonomyState>()
+  const autonomy = new Map<string, AutonomyState>()
   const waits = new Map<string, PromiseWithResolvers<void>>()
   const terminalSignals: WeakRef<AbortSignal>[] = []
+  const terminalSettled: Promise<void>[] = []
+  const autonomySnapshots: WeakRef<object>[] = []
   let notificationAttempts = 0
   const session = (id: string, title: string, parentID?: string): Session => ({
     id,
@@ -123,12 +127,18 @@ async function setup(options: {
           },
           get: async ({ sessionID }: { sessionID: string }) => sessions[sessionID],
           wait: async ({ sessionID }: { sessionID: string }, options?: { signal?: AbortSignal }) => {
-            if (options?.signal) terminalSignals.push(new WeakRef(options.signal))
+            if (options?.signal) {
+              terminalSignals.push(new WeakRef(options.signal))
+              terminalSettled.push(whenAborted(options.signal))
+            }
             return waits.get(sessionID)?.promise
           },
           autonomy: {
-            get: async ({ sessionID }: { sessionID: string }) =>
-              autonomy.get(sessionID) ?? { mode: "normal", yolo: false },
+            get: async ({ sessionID }: { sessionID: string }) => {
+              const snapshot = localAutonomyView(autonomy.get(sessionID) ?? { mode: "normal", yolo: false })
+              autonomySnapshots.push(new WeakRef(snapshot))
+              return snapshot
+            },
           },
         },
       } as unknown as Context["client"],
@@ -154,12 +164,19 @@ async function setup(options: {
           get: (sessionID: string) => sessions[sessionID],
         },
       },
+      ui: {
+        slot: (name: string) => {
+          slots.add(name)
+          return () => slots.delete(name)
+        },
+      },
     }),
     attention,
   })
 
   return {
     notifications,
+    slots,
     shells,
     setActiveSubagents(value: number) {
       activeSubagents = value
@@ -167,6 +184,8 @@ async function setup(options: {
     autonomy,
     waits,
     terminalSignals,
+    terminalSettled,
+    autonomySnapshots,
     addSession(id: string) {
       sessions[id] = session(id, `Session ${id}`)
     },
@@ -189,9 +208,14 @@ async function setup(options: {
     },
     emit(event: YCodingEvent) {
       if (event.type === "form.created") forms.set(event.data.form.id, event.data.form)
-      if (event.type === "form.replied" || event.type === "form.cancelled") forms.delete(event.data.id)
+      if (event.type === "form.replied" || event.type === "form.cancelled" || event.type === "form.timed_out")
+        forms.delete(event.data.id)
       if (event.type === "question.asked") questions.set(event.data.id, event.data)
-      if (event.type === "question.replied" || event.type === "question.rejected")
+      if (
+        event.type === "question.replied" ||
+        event.type === "question.rejected" ||
+        event.type === "question.timed_out"
+      )
         questions.delete(event.data.requestID)
       if (event.type === "permission.asked") permissions.set(event.data.id, event.data)
       if (event.type === "permission.replied") permissions.delete(event.data.requestID)
@@ -199,6 +223,15 @@ async function setup(options: {
       if (event.type === "guardrail.replied") guardrails.delete(event.data.requestID)
       for (const handler of handlers.get(event.type) ?? []) handler(event)
     },
+  }
+}
+
+function quotaPace(id: string): Extract<YCodingEvent, { type: "provider.quota.pace" }> {
+  return {
+    id,
+    created: 0,
+    type: "provider.quota.pace",
+    data: { providerID: "anthropic", windowID: "seven-day", milestone: "will-run-out", resetAt: 1_000, title: "Anthropic 7 day", body: "Projected to run out before reset" },
   }
 }
 
@@ -354,18 +387,24 @@ function executionInterrupted(
   }
 }
 
+function whenAborted(signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) resolve()
+    else signal.addEventListener("abort", () => resolve(), { once: true })
+  })
+}
+
 async function settle() {
   for (const _ of Array.from({ length: 12 })) await Promise.resolve()
 }
 
-async function runSuccessfulSessions(harness: Awaited<ReturnType<typeof setup>>, count: number) {
+function runSuccessfulSessions(harness: Awaited<ReturnType<typeof setup>>, count: number) {
   for (let index = 0; index < count; index += 1) {
     const sessionID = `normal-${index}`
     harness.addSession(sessionID)
     harness.emit(executionStarted(`started-${index}`, sessionID))
     harness.emit(executionSucceeded(`succeeded-${index}`, sessionID))
   }
-  await settle()
 }
 
 const questionNotification: TuiAttentionNotifyInput = {
@@ -783,15 +822,32 @@ describe("internal notifications TUI plugin", () => {
 
   test("releases settled terminal episodes for many successful normal Sessions", async () => {
     const harness = await setup()
-    await runSuccessfulSessions(harness, 100)
-    Bun.gc(true)
-    await settle()
-    await new Promise<void>((resolve) => setImmediate(resolve))
-    Bun.gc(true)
+    let finished = false
+    onTestFinished(async () => {
+      finished = true
+      await harness.cleanup()
+    })
+    runSuccessfulSessions(harness, 100)
+    expect(harness.terminalSettled).toHaveLength(100)
+    await Promise.all(harness.terminalSettled)
+    // Await actual collection, not a fixed number of GC passes. Dereferencing keeps
+    // a target alive for this job, so every collection runs in a fresh event-loop job.
+    while (true) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (finished) return // Bun has already failed a timed-out test.
+      Bun.gc(true)
+      if (
+        harness.terminalSignals.every((signal) => !signal.deref()) &&
+        harness.autonomySnapshots.every((snapshot) => !snapshot.deref())
+      ) break
+    }
 
     expect(harness.terminalSignals).toHaveLength(100)
     expect(harness.terminalSignals.flatMap((signal, index) => signal.deref() ? [index] : [])).toEqual([])
-    await harness.cleanup()
+    // An episode retains its initial autonomy promise even after its controller is cleared.
+    // These WeakRefs therefore catch leaked map entries that signal-only coverage misses.
+    expect(harness.autonomySnapshots).toHaveLength(200)
+    expect(harness.autonomySnapshots.flatMap((snapshot, index) => snapshot.deref() ? [index] : [])).toEqual([])
   })
 
   test("does not treat an unfinished or another Session's completion call as root completion", async () => {
@@ -1009,6 +1065,48 @@ describe("internal notifications TUI plugin", () => {
     ])
   })
 
+  test("quota pace alerts send a terminal notification without Session or provider reads", async () => {
+    const harness = await setup()
+    harness.emit(quotaPace("quota-1"))
+    await harness.flush()
+
+    expect(harness.notifications).toEqual([{ title: "Anthropic 7 day", message: "Projected to run out before reset", notification: { when: "blurred" } }])
+    expect(harness.scheduled).toEqual([])
+  })
+
+  test("a duplicate quota pace event does not repeat while a distinct recovery event stays deliverable", async () => {
+    const harness = await setup()
+    harness.emit(quotaPace("quota-1"))
+    harness.emit(quotaPace("quota-1"))
+    await harness.flush()
+    expect(harness.notifications).toHaveLength(1)
+
+    harness.emit(quotaPace("quota-2"))
+    await harness.flush()
+    expect(harness.notifications).toHaveLength(2)
+  })
+
+  test("a quota pace notification that failed is retried when attention becomes available", async () => {
+    const harness = await setup({ rejectFirstNotification: true })
+    harness.emit(quotaPace("quota-1"))
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(harness.notifications).toHaveLength(1)
+
+    harness.emit(quotaPace("quota-1"))
+    await harness.flush()
+    expect(harness.notifications).toHaveLength(2)
+  })
+
+  test("cleanup removes the quota pace listener and app slot", async () => {
+    const harness = await setup()
+    expect(harness.slots).toEqual(new Set(["app"]))
+    await harness.cleanup()
+    expect(harness.slots.size).toBe(0)
+    harness.emit(quotaPace("quota-1"))
+    await harness.flush()
+    expect(harness.notifications).toEqual([])
+  })
+
   test("cancels pending attention work and listeners on cleanup", async () => {
     const harness = await setup()
     harness.emit({ id: "event-1", created: 0, type: "permission.asked", data: permission("permission-1") })
@@ -1057,7 +1155,7 @@ describe("internal notifications TUI plugin", () => {
 
   test("ignores auto-resolved question", async () => {
     const harness = await setup()
-    harness.autonomy.set("session", { mode: "normal", yolo: 1 })
+    harness.autonomy.set("session", { mode: "normal", yolo: false, autoAnswer: true })
     harness.emit({ id: "asked", created: 0, type: "question.asked", data: question("question-1") })
     harness.emit({
       id: "answered",
@@ -1069,9 +1167,9 @@ describe("internal notifications TUI plugin", () => {
     expect(harness.notifications).toEqual([])
   })
 
-  test("alerts for hard guardrail at YOLO 3", async () => {
+  test("alerts for hard guardrail with auto-guardrail on", async () => {
     const harness = await setup()
-    harness.autonomy.set("session", { mode: "normal", yolo: 3 })
+    harness.autonomy.set("session", { mode: "normal", yolo: false, autoGuardrail: true })
     harness.emit({
       id: "asked",
       created: 0,
@@ -1082,9 +1180,9 @@ describe("internal notifications TUI plugin", () => {
     expect(harness.notifications).toEqual([guardrailNotification])
   })
 
-  test("ignores an auto-approved ordinary guardrail at YOLO 3", async () => {
+  test("ignores an auto-approved ordinary guardrail with auto-guardrail on", async () => {
     const harness = await setup()
-    harness.autonomy.set("session", { mode: "normal", yolo: 3 })
+    harness.autonomy.set("session", { mode: "normal", yolo: false, autoGuardrail: true })
     harness.emit({ id: "asked", created: 0, type: "guardrail.asked", data: guardrail("ordinary-1") })
     harness.emit({
       id: "approved",
@@ -1109,6 +1207,36 @@ describe("internal notifications TUI plugin", () => {
     await harness.flush()
 
     expect(harness.notifications).toEqual([globalFormNotification])
+  })
+
+  test("clears timed-out forms and questions so a later request notifies again", async () => {
+    const harness = await setup()
+
+    harness.emit({ id: "event-1", created: 0, type: "form.created", data: { form: form("form-1") } })
+    harness.emit({ id: "event-2", created: 0, type: "question.asked", data: question("question-1") })
+    await harness.flush()
+    harness.emit({
+      id: "event-3",
+      created: 0,
+      type: "form.timed_out",
+      data: { sessionID: "session", id: "form-1" },
+    })
+    harness.emit({
+      id: "event-4",
+      created: 0,
+      type: "question.timed_out",
+      data: { sessionID: "session", requestID: "question-1" },
+    })
+    harness.emit({ id: "event-5", created: 0, type: "form.created", data: { form: form("form-1") } })
+    harness.emit({ id: "event-6", created: 0, type: "question.asked", data: question("question-1") })
+    await harness.flush()
+
+    expect(harness.notifications).toEqual([
+      formNotification,
+      questionNotification,
+      formNotification,
+      questionNotification,
+    ])
   })
 
   test("dedupes pending forms, questions, and permissions until they are resolved", async () => {

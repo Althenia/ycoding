@@ -30,12 +30,14 @@ import { ConfigImageAnalyzer } from "./config/image-analyzer"
 import { ConfigLSP } from "./config/lsp"
 import { ConfigMCP } from "./config/mcp"
 import { ConfigModel } from "./config/model"
+import { ConfigModelFallback } from "./config/model-fallback"
 import { ConfigMemory } from "./config/memory"
 import { ConfigPlugin } from "./config/plugin"
 import { ConfigProvider } from "./config/provider"
 import { ConfigProviderUsage } from "./config/provider-usage"
 import { ConfigReference } from "./config/reference"
 import { ConfigSessionRetention } from "./config/session-retention"
+import { ConfigAnalyticsRetention } from "./config/analytics-retention"
 import { ConfigShell } from "./config/shell"
 import { ConfigToolOutput } from "./config/tool-output"
 import { ConfigVariable } from "./config/variable"
@@ -59,6 +61,10 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   }),
   model: ConfigModel.Selection.pipe(Schema.optional).annotate({
     description: "Default model to use when no session or agent model is selected",
+  }),
+  model_fallbacks: ConfigModelFallback.Info.pipe(Schema.optional).annotate({
+    description:
+      "Up to three models, keyed by provider/model, that rerun a Step in order when that model is unavailable, out of quota, or still failing after its retries",
   }),
   default_agent: Schema.String.pipe(Schema.optional).annotate({
     description: "Default primary agent to use when no session agent is selected",
@@ -113,7 +119,10 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   }),
   session_retention: ConfigSessionRetention.Info.pipe(Schema.optional).annotate({
     description:
-      "Automatic deletion of idle root Session families. Read from global configuration only (default days: 7)",
+      "Global-only idle root-family and Session-record retention (default days and records_days: 7)",
+  }),
+  analytics_retention: ConfigAnalyticsRetention.Info.pipe(Schema.optional).annotate({
+    description: "Global-only retention of usage facts by request date and latency samples by receipt date (default days: 30)",
   }),
   memory: ConfigMemory.Info.pipe(Schema.optional).annotate({
     description: "On-demand workspace knowledge and offline graph configuration",

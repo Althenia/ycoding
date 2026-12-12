@@ -40,20 +40,33 @@ vocabulary changes the contract for all three at once.
 | `GET` | `/ws/v4/client` | browser session cookie | same-origin required | Browser/phone relay connection |
 | `GET` | `/ws/v4/agent` | device access token | not required | Local agent relay connection |
 | `GET` | `/health` | none | not required | Database liveness probe |
+| `POST` | `/api/mcp/devices/:deviceID` | MCP access token | none (OAuth client) | Relay MCP resource; exact audience `<origin>/api/mcp/devices/:deviceID` |
+| `GET` | `/.well-known/oauth-protected-resource/api/mcp/devices/:deviceID` | none | none | Resource metadata: resource, issuer, scope `ycoding:remote`, bearer in header |
+| `GET` | `/.well-known/oauth-authorization-server` | none | none | Relay OAuth metadata |
+| `POST` | `/api/mcp/oauth/register` | none (rate limited) | none (OAuth client) | Public-client DCR; returns a client ID and no secret |
+| `GET` | `/api/mcp/oauth/authorize` | none (rate limited) | not required (navigation) | Validate the request; show the client and authority before Google navigation |
+| `POST` | `/api/mcp/oauth/login` | transaction cookie + CSRF | same-origin required | Continue to Google for this authorization transaction |
+| `GET` | `/api/mcp/oauth/google/callback` | transaction cookie | not required (provider redirect) | Verify Google sign-in, allowlist, and device ownership; show consent |
+| `POST` | `/api/mcp/oauth/consent` | transaction cookie + CSRF | same-origin required | Allow or Deny the exact client/device/resource/redirect binding |
+| `POST` | `/api/mcp/oauth/token` | none (rate limited) | none (OAuth client) | Authorization-code exchange or rotating refresh |
+| `POST` | `/api/mcp/oauth/revoke` | none (rate limited) | none (OAuth client) | Revoke a token's grant; unknown credentials also succeed |
 
-There is no unauthenticated relay path and no legacy/smoke compatibility route.
-Every WebSocket connection is authenticated.
+Every WebSocket connection is authenticated. The only unauthenticated relay paths are
+the public Relay MCP discovery, registration, and OAuth navigation routes in the
+Relay MCP rows above; every MCP request to a device resource requires a valid access
+token (section 2.5).
 
 Static assets are served from the web lane's build (`apps/web/dist`) through the
 `ASSETS` binding with `not_found_handling: single-page-application`. Routing is
 explicit, not navigation-header dependent:
 
 - `run_worker_first` covers `/api`, `/api/*`, `/ws`, `/ws/*`, `/health`, `/`,
-  `/remote`, `/remote/*`, `/docs`, `/docs/*`, `/changelog`, and `/changelog/*`, so
+  `/remote`, `/remote/*`, `/docs`, `/docs/*`, `/changelog`, `/changelog/*`,
+  `/.well-known`, and `/.well-known/*`, so
   the worker always sees relay and HTML entry routes first. API, auth, and relay
   routes can therefore never be replaced by the SPA fallback, including for a
   top-level browser navigation to an API path.
-- Every path under the `/api`, `/ws`, and `/health` prefixes belongs to the worker,
+- Every path under the `/api`, `/ws`, `/.well-known`, and `/health` prefixes belongs to the worker,
   matched or not: an unmatched one returns a JSON `404` (never the SPA shell), so a
   client that expects JSON never receives HTML.
 - The worker delegates every path it does not own to `ASSETS`, and the asset layer
@@ -91,10 +104,15 @@ JavaScript cannot set it):
 - `/api/auth/google/start` and `/api/auth/google/callback` are navigations and
   require no `Origin`; they are protected by the one-use transaction cookie,
   `state`, PKCE, and the ID token binding.
+- Relay MCP browser steps (`/api/mcp/oauth/authorize`, `login`, `google/callback`,
+  `consent`) are protected by their HttpOnly transaction cookie, one-use CSRF value,
+  `state`, nonce, and PKCE; the `POST` steps additionally require an exactly matching
+  `Origin`. Registration, token, revoke, and MCP resource requests come from OAuth
+  clients, carry no cookie, and never require an `Origin`.
 - Agent routes (`POST /api/devices/enroll|challenge|token|refresh`, `/ws/v4/agent`)
   carry no browser cookie and never require an `Origin`; they are rate limited.
 
-`GET /api/*` responses are `Cache-Control: no-store`. No `GET` route writes
+`GET /api/*` responses and every OAuth and MCP response are `Cache-Control: no-store`. No `GET` route writes
 cookies: browser session rotation is only `POST /api/auth/session/refresh`.
 
 ## 2. Authentication
@@ -230,6 +248,62 @@ owned by that account, a non-revoked device, and a live browser session. The loc
 agent resolves scoped Session IDs against its backend before execution. The relay
 checks session expiry and applies the bounded D1 revalidation policy below rather
 than trusting the connection's upgrade state for its lifetime.
+
+Relay MCP requests use a separate principal: an unexpired access token bound to one
+grant, client, owner, device, exact resource, and the device's current MCP enable
+epoch, in addition to a non-revoked device with a live agent. A browser session never
+authenticates an MCP request, and an MCP token never authenticates a browser route.
+
+### 2.5 Relay MCP OAuth
+
+The relay is the OAuth authorization server and protected-resource issuer for each
+enrolled device's MCP resource `<origin>/api/mcp/devices/:deviceID`. The origin is the
+enrolled relay's canonical HTTPS origin (plain HTTP only for loopback development);
+the device ID is stable across reconnects. One scope, `ycoding:remote`, grants the
+complete tool set in section 3.4a. Metadata advertises authorization-code and refresh
+grants, `response_types_supported: ["code"]`, `code_challenge_methods_supported:
+["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`,
+`client_id_metadata_document_supported: true`, and
+`authorization_response_iss_parameter_supported: true`; every authorization redirect
+to a validated redirect URI carries the relay issuer.
+
+- Clients register by Client ID Metadata Document (CIMD) or Dynamic Client
+  Registration (DCR); both are public clients using PKCE and no client secret. CIMD
+  fetches use HTTPS, no redirects, no credentials, IP literals, or local/private
+  hosts, a five-second deadline, a 32 KiB streamed cap, at most ten redirect URIs,
+  and a cache of at most 128 documents with a five-minute lifetime ceiling. The
+  relay never fetches logos, client links, or key sets. Redirect URIs are HTTPS or
+  explicit loopback HTTP and match exactly; an invalid client or redirect URI is never
+  redirected to. Registration alone grants no access.
+- Authorization creates a ten-minute transaction bound to an HttpOnly, Secure,
+  SameSite=Lax cookie. The relay first shows the client name, redirect host, resource,
+  and full authority without naming the device, and continues to Google only after an
+  explicit CSRF-protected Continue. The Google sign-in is a fresh authorization-code
+  and S256 flow; an invite or browser cookie never substitutes for it. The relay
+  requires a Google-verified email on the operator allowlist, resolves the Google
+  subject to the existing relay owner, and requires that owner to own the active
+  device. It retains neither the email nor Google tokens.
+- Consent is required on every new authorization, even after a prior grant, and covers
+  exactly the shown client, device, resource, and redirect. Allow issues a one-use
+  code; Deny redirects `access_denied` with the original state and issuer.
+- Codes, access tokens, and refresh tokens are opaque 32-byte random values stored
+  only as SHA-256 digests. Code lifetime is one minute, access lifetime five minutes,
+  and a refresh family lasts 30 days absolute; rotation never extends it. Code
+  exchange and refresh rotation consume atomically: a concurrent or repeated exchange
+  fails with `invalid_grant`, and refresh reuse revokes the family. Exchanges require
+  the matching client, redirect, resource, and S256 verifier. No signing key or JWKS
+  exists for these tokens.
+- A missing, expired, revoked, or foreign-resource token returns `401` with
+  `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/api/mcp/devices/:deviceID", scope="ycoding:remote"`;
+  insufficient scope returns `403`. An enabled device whose agent is unavailable
+  returns a bounded unavailable error without forwarding. The resource accepts `POST`
+  only (`405` otherwise); unknown paths under `/api/mcp` and `/.well-known` return JSON
+  `404`. Registration, authorization, token, and revoke routes are rate limited per
+  address in separate groups.
+- The relay forwards only the verified owner, device, and client identity, never the
+  bearer, cookies, or Google tokens. Turning MCP off, changing its epoch, or revoking
+  the device deletes that device's grants, codes, and tokens; deleting an account
+  removes its authorization rows.
 
 ## 3. Relay transport
 
@@ -582,6 +656,8 @@ grouping and Session-list filters are derived from backend metadata.
 
 | Remote operation | Session-scoped | Local Protocol identifier | Local route | `input` fields |
 | --- | --- | --- | --- | --- |
+| `artifact.demo.preview` | no | Connector-owned fixed demo | Relay MCP only; no local HTTP route | — |
+| `artifact.demo.export` | no | Connector-owned fixed demo | Relay MCP only; no local HTTP route | — |
 | `workspace.list` | no | `session.list`, `project.list`, `project.directories` | `GET /api/session`, `GET /api/project`, `GET /api/project/:projectID/directories` | `sessionsOnly?` |
 | `workspace.catalog` | no | Location-scoped catalog reads | `GET /api/agent`, `/api/model`, `/api/model/default`, `/api/provider`, `/api/command`, `/api/skill`, `/api/reference`, `/api/mcp/resource` | `workspace` |
 | `workspace.file.find` | no | `fs.find` | `GET /api/fs/find` | `workspace`, `query`, `limit?` |
@@ -641,7 +717,7 @@ grouping and Session-list filters are derived from backend metadata.
 | `session.form.reply` | yes | `session.form.reply` | `POST /api/session/:sessionID/form/:formID/reply` | `formID`, `answer` |
 | `session.form.cancel` | yes | `session.form.cancel` | `POST /api/session/:sessionID/form/:formID/cancel` | `formID` |
 | `session.autonomy.get` | yes | `session.autonomy.get` | `GET /api/session/:sessionID/autonomy` | — |
-| `session.autonomy.set` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `yolo`, `maxNoProgress?` |
+| `session.autonomy.set` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | one control per call: `yolo` (boolean), `autoPermission`, `autoGuardrail`, `autoAnswer`, or `sleep` (each boolean); a numeric `yolo` is invalid |
 | `session.goal.set` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal` (non-empty string), `maxNoProgress?` |
 | `session.goal.stop` | yes | `session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal: null` |
 | `session.create` | no | `session.create`, `project.current` | `POST /api/session`, `GET /api/project/current` | `id`, `workspace`, `agent?`, `model?` |
@@ -667,6 +743,9 @@ from recorded Session Locations in the connector's inventory when their
 directories exist. Both reads exclude the global project and directories inside
 system temporary locations after realpath resolution: `os.tmpdir()`, `/tmp`,
 `/private/tmp`, `/var/tmp`, and the per-user `var/folders/.../T` directories.
+Directory containment rejects absolute relative-path results: paths on different
+Windows drives or UNC shares are not descendants. The same boundary applies to
+Session file and attachment containment.
 Every item has the project name when reported or the directory basename.
 A Session group is not permission to create a Session in an unavailable directory.
 `id` is a deterministic, domain-separated SHA-256 identifier over the exact
@@ -684,7 +763,7 @@ not idle. Omitted status
 includes all states. `order` accepts `"asc"`, `"desc"` (default), `"pinned"`, or `"active"`.
 Session list/get data carries the optional `time.active` of the latest terminal Step or execution event. The connector refreshes that Session's recorded activity on settlement and invalidates its list consumers when the activity timestamp changes, including when the Session is not subscribed for transcript events. Metadata-only `time.updated` changes do not trigger streaming list invalidations.
 `session.pending.list` returns admitted but unpromoted user and synthetic inputs in admission order at the verified backend Session Location. The connector refuses more than 200 pending inputs or a response beyond the relay's bounded chunk limit rather than truncating the list. The browser reads it beside the projected Session window to restore processing and queued rows after reload or dropped events.
-Goal text sent through `session.goal.set` or `session.autonomy.set` has a five-minute browser and connector-local deadline for synchronous synthesis and starting steer. The generic request deadline is 30 seconds, with narrower per-operation read and control overrides; goal stop and non-text autonomy updates do not use the extended deadline. The relay imposes no per-request lifetime.
+Goal text sent through `session.goal.set` or `session.autonomy.set` has a five-minute browser and connector-local deadline for synchronous synthesis and starting steer. `session.switchModel` uses the same five-minute allowance as compaction in the browser and connector-local adapter. The generic request deadline is 30 seconds, with narrower per-operation read and control overrides; goal stop and non-text autonomy updates do not use the extended deadline. The browser relay imposes no per-request lifetime.
 Pinned order lists pins by ascending pin time, then unpinned Sessions by descending
 update time and ID. Its opaque cursors include the pin sort key and support both
 directions. Active order places running root families first, then descending
@@ -870,6 +949,182 @@ parameter. `session.form.reply` and `session.form.cancel` map a `formID` path
 parameter. The corresponding identifier is therefore explicit in each mutation's
 `input`.
 
+### 3.4a Relay MCP operation
+
+Relay MCP adds one agent-bound request operation, `mcp.request`, outside the browser
+allowlist: a browser frame cannot send it, and it carries a bounded HTTP body (within
+the 32,768-character client-frame bound), the allowlisted headers `content-type`,
+`accept`, `mcp-protocol-version`, `mcp-method`, and `mcp-name`, the verified
+principal `{ ownerID, deviceID, clientID }`, and the enable epoch. It never carries a
+URL, path, HTTP method, bearer, or cookie. The agent dispatches it only to its local
+MCP handler at the device's fixed resource. The relay does not parse tool arguments,
+validate domain inputs, inspect Session state, or execute decisions.
+
+Two authenticated agent controls manage the gate: the agent sends `mcp.state`
+`{ id, enabled, epoch }` on every connection and on every change, and the relay replies
+`mcp.state.ack` after recording it. The gate stays closed until acknowledgment; a late
+control from a replaced socket is rejected, and a changed epoch deletes old grants
+before the gate opens. Requests recheck live authority and the epoch before forwarding
+and before local dispatch.
+
+The endpoint speaks MCP revision 2026-07-28 through the SDK's JSON response mode and
+rejects legacy transports. It exposes 81 tools: one per closed remote operation in sections 3.4 and 3.4b
+except `session.subscribe`, `session.unsubscribe`, `session.message.stream`,
+`session.attachment.upload`, `machine.telemetry.consent.get`,
+`machine.telemetry.consent.set`, `machine.latency.append`, and `machine.latency.list`
+(80 operations), plus `session_create_in_directory`. Tool names are the operation
+names in snake_case with dots and hyphens replaced by underscores (for example
+`session_permission_reply`, `machine_keep_awake_set`); clients poll snapshots, pending
+interactions, and status instead of subscribing. Session-scoped tools take
+`{ sessionID, input }`, others `{ input }`, with `input` omitted when the operation has
+none. Each tool's JSON Schema is published by the server and each call is validated by
+the same validator and executed through the same adapter as the browser operation, so
+persistent approvals (`always` where the runtime offers it), autonomy (boolean
+YOLO evaluator and the independent `autoPermission`, `autoGuardrail`, and
+`autoAnswer` flags) and goal changes, hard-review restrictions (model grading
+can only reject or escalate; approval is human-only), and every other runtime
+rule apply identically. The two `artifact_demo_*` tools accept only `{}` and dispatch through
+the adapter's explicit connector-owned demo context. They select no Session,
+Location, workspace file or generated HTML. `resources/list`,
+`resources/templates/list` and `resources/read` retain per-request authority;
+templates are empty, and reads resolve only the fixed HTML or unexpired PNG.
+The preview descriptor points to `ui://ycoding/artifact-demo/v1.html` with MIME
+`text/html;profile=mcp-app`. Export returns a resource link and integrity metadata,
+not a native attachment. Its opaque PNG resource expires 15 minutes after the
+handler initializes on the first forwarded MCP request, including discovery;
+calls and retries do not renew it. The preview does not expire. Actual-host
+rendering and native-file delivery require separate verification. See
+[the fixed demo contract](../../specs/relay-mcp-demo.md).
+
+`session_create` and `session_prompt` require a client-generated
+`input.id`; the connector never fabricates one. Message IDs match
+`^msg_[A-Za-z0-9_-]+$` and are at most 128 characters. Permission and guardrail
+request IDs use the same nonempty suffix with `per_` and `grq_`, respectively.
+The catalog publishes complete-string patterns, including multiline nonblank text,
+so clients that validate patterns as full matches accept the same valid values.
+Bare ID prefixes are invalid. Use a fresh message ID for each new prompt and reuse
+an ID only to retry the original prompt in its original Session. Its first admission
+wins even if retry content or delivery differs; changing the input kind or Session
+with an admitted ID is a conflict.
+
+`session_create_in_directory` takes `{ input: { id, directory, agent?, model? } }`, the
+only operation that selects a Location from caller input. `directory` must be an absolute
+path to an existing directory whose `realpath` is strictly below the `realpath` of the
+owner's home directory; the home directory itself, missing paths, paths outside home,
+and symlinks or traversal that escape it are rejected before any Session API call. The
+directory is never created. Git and non-Git directories and global project placement
+are allowed, creation reuses the `session.create` agent, model, and ID reconciliation,
+and the created Session joins the connector registry with its backend-reported Location.
+The browser `session.create` keeps its recorded-workspace rule.
+
+Ordering: the relay holds one device admission queue before any asynchronous authority
+read and releases it on send. The connector orders mutations in received order per
+backend Session ID (the created ID for both creation tools; provider-authentication
+tools use `input.target.sessionID`) and holds each lane until the response settles;
+mutations without a Session share one backend lane. Reads and protocol discovery bypass
+mutation lanes, and pending MCP requests never occupy browser read lanes. A
+`session_interrupt` joins its Session lane, so it can wait behind a preceding
+`session_compact` or goal calculation for up to that operation's five-minute timeout.
+
+Results: the complete connector value is returned as `structuredContent` and matching
+JSON text. A failure sets `isError` with the error code and message; `outcome_unknown`
+asks the client to inspect state before retrying, and the request is never replayed
+automatically. A mutation that ends with `outcome_unknown` holds its Session or backend
+lane while reads and other Session lanes keep working. Before another mutation on a
+held model-selection lane, the connector performs a fresh authorized Session read at
+the backend-recorded Location. An exact provider, model ID, variant, and profile match
+releases that hold without repeating the earlier switch. An exact retry of that switch
+returns `null` as confirmation of the current selection, not proof that the original
+physical request executed. An explicit profile already selected before dispatch, or
+without an established baseline, cannot be confirmed as a profile rebind from this read.
+For an uncertain prompt, only an explicit retry with the same prompt ID passes the
+hold; Core's first admission wins, and a successful receipt releases it. Failed reads,
+mismatches, failed retries, and other uncertain mutations remain held. Refused mutations
+return `outcome_unknown` and explicitly state that this request was not executed.
+Holds survive socket reconnection and are in memory for that connector instance;
+shutdown discards them without restoring or replaying requests. While any lane remains
+held, Relay MCP retains its transport state and URL and reports
+`MCP lane read-only; recovery needed.` through its existing status message. This is
+not a device-wide write lock or an authorization change. `unknown_operation` from an older connector asks for a machine update.
+The connector rejects a result above 2 MiB with `message_too_large`, and the relay
+accepts at most 64 response chunks of 262,144 characters; overflow is an explicit
+error, never truncation. A disconnecting HTTP client cancels its pending request.
+
+### 3.4b Local app preview
+
+App preview is an additive, agent-bound extension of the v4 agent surface. It serves
+registered local HTTP apps (`specs/local-http-apps.md`) to a browser through a separate
+preview Worker. It is off unless the relay's `PREVIEW_ORIGINS` lists at least one exact
+HTTPS origin and the connector is configured with exactly the same list. Browser frames
+cannot carry any preview frame, and a relay never sends a preview frame to an agent that
+has not advertised the capability; agents that never send `preview.state` are unaffected.
+
+| `type` | Direction | Shape |
+| --- | --- | --- |
+| `preview.state` | agent → relay | `{ type:"preview.state", id, origins:[origin,...] }`, sent on every connection open by a configured connector |
+| `preview.state.ack` | relay → agent | `{ type:"preview.state.ack", id, enabled }` |
+| `preview.allocate` | agent → relay | `{ type:"preview.allocate", id, registration, expiresAt }` |
+| `preview.allocate.ack` | relay → agent | `{ type:"preview.allocate.ack", id, origin }` or `{ type:"preview.allocate.ack", id, reason:"exhausted"\|"rejected" }` |
+| `preview.lease` | agent → relay | `{ type:"preview.lease", id, origin, ticketHash, leaseTag, registration, expiresAt }` |
+| `preview.lease.ack` | relay → agent | `{ type:"preview.lease.ack", id, ok }` |
+| `preview.revoke` | agent → relay | `{ type:"preview.revoke" }` (every binding and lease of the device), `{ ..., registration }` (one registration), or `{ ..., ticketHash }` (one lease) |
+| `request` (`preview.http`) | relay → agent | `{ type:"request", id, operation:"preview.http", input:{ origin, method, path, headers } }` |
+| `response` | agent → relay | `value: { status, headers:[[name, value],...], body }`, chunked as in section 3.3 |
+
+- Each origin is an exact HTTPS origin with no path, credentials, or wildcard; `origins`
+  holds 1–64 distinct entries. `id` follows the correlation-ID pattern. `registration` is the
+  lowercase hex SHA-256 of the connector's app ID and generation, and `ticketHash` that of the
+  bootstrap ticket; neither the app ID nor the ticket crosses the relay. `leaseTag` is 16
+  random lowercase hex characters. `expiresAt` values are future safe-integer epoch
+  milliseconds; the relay caps a registration binding at one hour and a lease at 15 minutes
+  after it records them.
+- The relay enables the capability only when `preview.state.origins` equals its configured
+  `PREVIEW_ORIGINS` as a set. Enabling first ends every binding and deletes every lease of
+  the device, records the capability on the agent connection (it survives hibernation), and
+  answers `enabled: true`; otherwise it answers `enabled: false` and stores nothing. Every
+  allocation, lease, and revocation is recorded with the owner and device of the
+  authenticated agent connection, never from frame content.
+- Origins are single-use. `preview.allocate` binds the first configured origin that has never
+  been bound to the owner, device, and registration, permanently. Repeating it for the same
+  live registration returns the same origin; an ended or expired registration is `rejected`,
+  and when every configured origin is bound the answer is `exhausted`. Bindings are never
+  deleted, so expiry, revocation, disconnection, and restarts never free an origin.
+- `preview.lease` is accepted only on the origin bound to the same owner, device, and
+  registration while that binding is current, for a new ticket digest and lease tag, and
+  within 64 live leases per device.
+- Preview controls count against one per-agent window of 120 frames per 10 s; exceeding it
+  closes the agent with `1008`. A malformed preview control closes it with `1003`. Agent
+  close or replacement and device revocation end the device's bindings and delete its leases.
+- `preview.http` carries a configured origin, `GET` or `HEAD`, a path of at most 4,096 bytes
+  beginning with `/`, and only the gateway request headers `accept`, `accept-language`,
+  `content-type`, `range`, `if-range`, `if-none-match`, `if-modified-since`, `origin`, and
+  `referer`, plus a `cookie` that is exactly `__Host-ycoding-preview=<token>`. Each header
+  value is printable ASCII of at most 2,048 characters. The frame never carries a body, a URL,
+  a host, or another credential. The response status is 200–599, at most 64 header pairs, and
+  a base64 body of at most 1 MiB decoded.
+- The relay forwards at most 32 concurrent preview requests per device, rechecks the device
+  owner before each send, cancels with `cancel` on caller abort or after 30 seconds, and
+  answers `503` when no advertising agent is connected.
+
+The preview Worker (`ycoding-preview`) answers `404` on any origin outside its
+`PREVIEW_ORIGINS`, accepts only `GET` and `HEAD` (`405` otherwise), and rejects upgrades
+(`426`), request bodies (`413` above 64 KiB, `400` otherwise), oversized headers (`431`), and
+paths above 4,096 bytes (`414`). It routes by credential through the `PreviewDirectory`
+Durable Object. `GET /_ycoding/bootstrap?ticket=<token>` redeems the ticket digest once on its
+bound origin; the device's `303` must redirect into `/_r/<leaseTag>/`, and the digest of its
+single `__Host-ycoding-preview` cookie is bound to that lease. Every other request must be
+`/_r/<leaseTag>/<path>` with a path the gateway accepts (`404` otherwise) and exactly one
+preview cookie whose lease has that tag and origin. This lease binding rejects misrouted
+requests; it does not isolate apps, which only distinct origins do. A never-bound origin
+answers `404`; an ended or expired binding, an expired lease, or a dead lease tag `410`; an
+unknown, used, or revoked credential `401`; and a cookie of another live lease on that
+origin `409`, all without contacting a device. The Worker forwards accepted requests to the
+owner's device Durable Object through the internal `POST /_ycoding/preview` route with the
+trusted owner and device headers, forwards only the gateway response headers listed in
+`RemoteAppPreview.responseHeaders`, sets `cache-control: no-store, no-transform`,
+`referrer-policy: no-referrer`, and `x-content-type-options: nosniff`, drops every other
+`set-cookie`, and logs nothing.
+
 ### 3.5 Idempotency and indeterminate outcomes
 
 `session.create` uses its required Session ID to reconcile an exact retry at the
@@ -897,7 +1152,10 @@ Sessions in that device's backend. The agent resolves every scoped Session ID by
 paging the backend's global list without a page-count cap, derives the current
 Location from that record, and verifies the Session there before executing the
 operation. Deleted and unknown IDs fail with `session_not_allowed`; moved Sessions
-use their new backend-derived Location. No remote field selects a folder or URL.
+use their new backend-derived Location. No browser field selects a folder or URL. The
+sole exception is the Relay MCP tool `session_create_in_directory` (section 3.4a),
+which validates an existing directory strictly below the home directory; every other
+MCP tool resolves Locations from backend records exactly as the browser does.
 
 The agent sends `{ "type": "sessions" }` after connect and when an inventory
 refresh changes membership or Session metadata used for grouping, filtering, and
@@ -963,7 +1221,21 @@ disconnected; the command may or may not have executed.
 
 D1 stores authentication and device metadata only: `user`, `identity`,
 `browser_session`, `oauth_transaction`, `device`, `enrollment`, `device_challenge`,
-`device_credential`. Migration: `infra/cloudflare/migrations/0001_auth.sql`.
+`device_credential`. Migration: `infra/cloudflare/migrations/0001_auth.sql`. Relay MCP
+adds `mcp_device`, `mcp_client`, `mcp_authorization`, `mcp_grant`, `mcp_code`, and
+`mcp_token` (`infra/cloudflare/migrations/0006_relay_mcp.sql`): client registrations,
+consent transactions, grants, and credential digests with their device enable epoch.
+They store no prompt, tool argument or result, Session ID, email, or Google token.
+
+The global `PreviewDirectory` Durable Object (one instance named `global`, SQLite storage)
+stores origin bindings and lease rows. A binding holds the origin, owner and device IDs,
+registration digest, bind time, expiry, and an ended flag; bindings are never deleted, so
+each configured origin serves at most one registration. A lease row holds the ticket digest,
+owner and device IDs, origin, lease tag, expiry, a redeemed flag, and the cookie digest after
+bootstrap. It stores no ticket, cookie, app ID, path, header, or body. Revocation, agent close
+or replacement, and device revocation end the affected bindings and delete their lease rows;
+an expired lease row is deleted when it is looked up, and lease rows expired for more than an
+hour are deleted when a later lease is registered.
 
 The device's Durable Object stores its last status frame and its notice log
 (section 3.2a); both are deleted when the device is revoked. It also stores at
@@ -975,16 +1247,21 @@ session contents, file contents, or Web latency samples. Session and latency
 data stay on the user's machine and cross the relay only as live WebSocket frames.
 
 Device private keys never leave the device. Stored as SHA-256 hashes: browser
-session IDs (`yc_session` cookie tokens), enrollment codes, and device credential
-IDs (access and refresh tokens). Stored in plaintext in this database because the
+session IDs (`yc_session` cookie tokens), enrollment codes, device credential
+IDs (access and refresh tokens), and the MCP transaction cookie, CSRF values, Google
+callback state, authorization codes, and access and refresh tokens. Stored in plaintext in this database because the
 protocol needs them: the OAuth transaction's `nonce` and PKCE `code_verifier`
-(10-minute lifetime) and the device challenge `nonce` (2-minute lifetime). Neither
+(10-minute lifetime), the MCP authorization's Google nonce and verifier (10-minute
+lifetime, cleared when the Google result is consumed), and the device challenge `nonce` (2-minute lifetime). Neither
 is ever returned to a browser or logged; both live in single-use rows that are
 consumed once and expire.
 
 Retention: expired or consumed `oauth_transaction`, `device_challenge`, and
 `enrollment` rows, and expired `browser_session` and `device_credential` rows, are
-deleted `7` days after expiry (enough to answer a recent-activity question) by a
+deleted `7` days after expiry (enough to answer a recent-activity question), as are
+expired `mcp_authorization`, `mcp_grant`, `mcp_code`, and `mcp_token` rows (registered
+`mcp_client` rows that were ever authorized are kept; registrations that never
+received an authorization are bounded and swept), by a
 bounded sweep: at most `500` rows per table, run at most once per hour per isolate
 on request handling and hourly by the Worker's `scheduled` cron trigger. Both
 triggers call the same sweep. `CLEANUP_INTERVAL_MS` optionally overrides the
@@ -1004,6 +1281,14 @@ Configuration:
   that forgets it accepts nobody. Never add real addresses to this repository.
 - Optional overrides used by local integration tests only: `GOOGLE_ISSUER`,
   `GOOGLE_AUTHORIZATION_ENDPOINT`, `GOOGLE_TOKEN_ENDPOINT`, `GOOGLE_JWKS_URI`.
+- Relay MCP reuses these Google settings and allowlist; the operator adds the exact
+  callback `<origin>/api/mcp/oauth/google/callback` to the Google OAuth client. It
+  needs no additional binding, secret, signing key, or dependency.
+- `PREVIEW_ORIGINS` — the exact single-use app-preview origins, separated by commas or
+  whitespace. The checked-in value is empty, and an empty list or any invalid entry declines
+  every `preview.state`, which disables app preview. `PREVIEW_DIRECTORY` binds
+  the `PreviewDirectory` Durable Object exported by this Worker; the preview Worker binds it
+  and `DEVICE_RELAY` from `ycoding-cloud` through `script_name`.
 - Cron trigger `17 * * * *` runs the retention sweep.
 - Static assets use the `ASSETS` binding and the routing rules in section 1.
   Regenerate worker types after any change to that block. The web build output
@@ -1060,6 +1345,11 @@ Verification limits, stated so they are not mistaken for covered behaviour:
 - No second execution runtime: the relay routes frames and never runs sessions,
   models, tools, or permissions logic.
 - No arbitrary proxy: the operation allowlist is closed, and the relay does not
-  accept a URL, path, or method from a client.
+  accept a URL, path, or method from a client. Relay MCP forwards only `mcp.request`
+  to a fixed local resource. App preview forwards only `GET` and `HEAD` paths on a
+  single-use origin to the connector-registered loopback app selected by a directory
+  credential.
+- No MCP tool for subscriptions, streaming, attachment upload, telemetry consent, or
+  latency samples, and no export of third-party MCP servers.
 - No transcript, event, or delta persistence anywhere in D1.
 - No browser credentials on `/ws/v4/agent` and no device credentials on `/ws/v4/client`.

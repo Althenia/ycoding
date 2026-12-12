@@ -1,5 +1,9 @@
-import { RemoteLimits, isRemoteLatencySample, isWellFormedBase64, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteOperation, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
+import { replaceEqualDeep } from "@tanstack/solid-query"
+import { RemoteLimits, isRemoteLatencySample, isRemoteReviewItemID, isWellFormedBase64, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteTelemetryConsent, type RemoteTelemetryConsentState, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteOperation, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
+import type { RemoteStoppedRecovery, RemoteUsageTaskCost } from "@ycoding-ai/remote"
+import { readTaskCosts } from "./usage-read"
+import { readGuardrailDecisions, mergeGuardrailDecisions } from "./decision-grades"
 import { signInURL, type RemoteHttp, type RemoteHttpResult, type SignInProvider } from "./http"
 import {
   createNotificationDelivery,
@@ -19,6 +23,9 @@ import {
   ephemeralPartKey,
   hasCompactionCheckpoint,
   isGoalSteerAdmission,
+  isSessionStateNotice,
+  readReviewItems,
+  changesReviewItems,
   modelLabel,
   openedPartKey,
   readAggregateID,
@@ -46,6 +53,7 @@ import {
   withShellOutputFetch,
   withShellOutputPage,
   visibleTranscript,
+  type FormAnswerView,
   type PendingRequestView,
   type RemoteMessageView,
   type SessionAutonomyView,
@@ -62,7 +70,7 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import { createLatencyDiagnostics } from "./latency"
-import type { RemoteConnectionState } from "./view-model"
+import { hasWaitingSession, sessionActivityGroup, sessionListRefreshNotice, type RemoteConnectionState } from "./view-model"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
 import { describeOutcome } from "./outcome"
@@ -116,9 +124,12 @@ export type SessionInfoView = {
   readonly running?: boolean
   readonly attention?: boolean
   readonly failed?: boolean
+  readonly lost?: boolean
 }
 
 export type TeamTaskView = {
+  readonly accounting?: RemoteUsageTaskCost
+  readonly accountingUnavailable?: boolean
   readonly sessionID: string
   readonly parentID: string
   readonly description: string
@@ -129,7 +140,8 @@ export type TeamTaskView = {
   readonly updatedAt: number
   readonly pinnedAt?: number
   readonly startedAt?: number
-  readonly question?: { readonly id: string; readonly text: string }
+  readonly question?: { readonly id: string; readonly text: string; readonly deferred?: true }
+  readonly stoppedRecovery?: RemoteStoppedRecovery
   readonly cacheHitRatio?: number
   readonly cacheRead?: number
   readonly cacheWrite?: number
@@ -146,11 +158,12 @@ type TeamView = {
   readonly total?: number
   readonly activeTotal?: number
   readonly economicsUnsupported?: boolean
+  readonly accountingUnsupported?: boolean
   readonly economicsLoading?: boolean
   readonly next?: string
   readonly pageLoading: boolean
   readonly refreshing?: boolean
-  readonly shells: readonly { readonly id: string; readonly ownerID: string; readonly command: string; readonly status: "running" | "exited" | "timeout" | "memory-limit" | "killed"; readonly startedAt: number; readonly completedAt?: number }[]
+  readonly shells: readonly { readonly id: string; readonly ownerID: string; readonly ownerAgent?: string; readonly ownerTitle?: string; readonly command: string; readonly status: "running" | "exited" | "timeout" | "memory-limit" | "killed"; readonly startedAt: number; readonly completedAt?: number }[]
   readonly shellTruncated?: boolean
   readonly shellStatus: "loading" | "ready" | "unsupported" | "error"
   readonly sideChats: readonly { readonly id: string; readonly title: string; readonly updatedAt: number }[]
@@ -163,9 +176,16 @@ function emptyTeam(rootID: string, status: TeamView["status"]): TeamView {
   return { rootID, status, tasks: [], pageLoading: false, shells: [], shellStatus: "loading", sideChats: [], sideChatStatus: "loading", sideChatLoading: false }
 }
 
+export type ReviewDecision =
+  | { readonly kind: "question"; readonly answers: FormAnswerView | readonly (readonly string[])[] }
+  | { readonly kind: "subagent_question"; readonly text: string }
+  | { readonly kind: "guardrail" | "permission"; readonly reply: "once" | "always" | "reject" }
+  | { readonly kind: "question" | "subagent_question"; readonly dismissed: true }
+  | { readonly kind: "recovery"; readonly choice: "continue" | "stop" }
+
 export type PendingMutation = {
   readonly id: string
-  readonly kind: "prompt" | "command" | "compact" | "skill" | "model" | "agent" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal" | "prediction" | "promptGenerate"
+  readonly kind: "prompt" | "command" | "compact" | "skill" | "model" | "agent" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal" | "prediction" | "promptGenerate" | "review"
   readonly label: string
   readonly state: "sending" | "unknown" | "failed"
   readonly phase?: "preparing" | "admitting"
@@ -199,15 +219,17 @@ export type RemoteStoreState = {
   readonly sessions: readonly SessionInfoView[]
   readonly carouselSessions?: readonly (SessionInfoView & { readonly workspaceName: string })[]
   readonly carouselStatus?: "idle" | "loading" | "ready" | "error"
-  readonly sessionStatus?: { readonly running: ReadonlySet<string>; readonly attention: ReadonlySet<string>; readonly outstanding: ReadonlySet<string>; readonly failed: ReadonlySet<string> }
+  readonly sessionStatus?: { readonly running: ReadonlySet<string>; readonly attention: ReadonlySet<string>; readonly outstanding: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string> }
   readonly catalogs: Readonly<Record<string, CatalogView>>
   readonly sessionGroups: readonly RemoteWorkspaceInfo[]
   readonly selectedWorkspaceID?: string
   readonly sessionQuery: string
-  readonly sessionFilter: "all" | "running" | "idle"
+  readonly sessionFilter: "all" | "waiting" | "running" | "idle"
   readonly sessionListStatus: "idle" | "loading" | "ready" | "error"
+  readonly sessionListNotice?: string
   readonly sessionRowsStale?: boolean
   readonly sessionPageLoading: boolean
+  readonly sessionPaginationLoading: boolean
   readonly sessionHasNext: boolean
   readonly sessionHasPrevious: boolean
   readonly selectedSessionInfo?: SessionInfoView
@@ -303,13 +325,15 @@ export type RemoteStore = {
   readonly cancelSubagent: (childID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly answerSubagent: (childID: string, questionID: string, text: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly pinSubagent: (childID: string, pinned: boolean) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
+  readonly continueRecovery: (childID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
   readonly killTeamShell: (shellID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
-  readonly teamShellOutput: (ownerID: string, shellID: string, cursor?: number) => Promise<{ readonly text: string; readonly cursor: number; readonly size: number; readonly truncated: boolean }>
+  readonly teamShellOutput: (ownerID: string, shellID: string, cursor?: number) => Promise<{ readonly command?: string; readonly status?: string; readonly text: string; readonly cursor: number; readonly size: number; readonly truncated: boolean }>
   readonly createSideChat: () => Promise<{ readonly status: "ok"; readonly sessionID: string } | { readonly status: "failed" | "unknown"; readonly message: string }>
   readonly selectWorkspace: (workspaceID: string) => void
-  readonly searchSessions: (query: string, filter?: "all" | "running" | "idle") => void
+  readonly searchSessions: (query: string, filter?: "all" | "waiting" | "running" | "idle") => void
   readonly nextSessionsPage: () => Promise<void>
   readonly previousSessionsPage: () => Promise<void>
+  readonly setSessionListAnchor: (sessionID: string | undefined) => void
   readonly setDraft: (sessionID: string, text: string) => void
   readonly loadCatalog: (target: CatalogTarget, options?: { readonly refresh?: boolean }) => Promise<void>
   readonly findFiles: (target: CatalogTarget, query: string, limit?: number) => Promise<FileFindResult>
@@ -343,7 +367,13 @@ export type RemoteStore = {
   readonly replyGuardrail: (id: string, reply: "once" | "always" | "reject") => Promise<void>
   readonly replyForm: (formID: string, answer: Readonly<Record<string, string | number | boolean | readonly string[]>>) => Promise<void>
   readonly cancelForm: (formID: string) => Promise<void>
-  readonly setYolo: (level: 0 | 1 | 2 | 3) => Promise<boolean>
+  readonly setYolo: (enabled: boolean) => Promise<boolean>
+  readonly setAutoPermission: (enabled: boolean) => Promise<boolean>
+  readonly setAutoGuardrail: (enabled: boolean) => Promise<boolean>
+  readonly setAutoAnswer: (enabled: boolean) => Promise<boolean>
+  readonly setSleep: (sleep: boolean) => Promise<boolean>
+  readonly decideReview: (itemID: string, decision: ReviewDecision) => Promise<boolean>
+  readonly reloadReview: () => Promise<void>
   readonly setGoal: (text: string) => Promise<boolean>
   readonly stopGoal: () => Promise<void>
   readonly setAutonomy: (autonomy: SessionAutonomyView) => void
@@ -353,6 +383,7 @@ export type RemoteStore = {
 const defaultBatchMs = 24
 const sessionPageSize = 25
 const carouselLimit = 10
+const sessionsFrameWindowMs = 750
 const retainedSessionPages = 3
 const historyPageSize = 100
 const noticeTitleReads = 8
@@ -418,6 +449,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     sessionListStatus: "idle",
     sessionRowsStale: false,
     sessionPageLoading: false,
+    sessionPaginationLoading: false,
     sessionHasNext: false,
     sessionHasPrevious: false,
     drafts: {},
@@ -455,8 +487,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let selectionFailedToken: number | undefined
   let teamWatching = false
   const childAnswers = new Set<string>()
+  const recoveryContinues = new Set<string>()
   let teamWatchToken = 0
   let teamShellRead = 0
+  let openedTeamShell: { readonly rootID: string; readonly ownerID: string; readonly shellID: string; readonly token: number } | undefined
   let activityWatching = false
   let activityWatchToken = 0
   let teamRead: { readonly owner: RemoteTransport; readonly token: number; readonly rootID: string; readonly watchToken: number } | undefined
@@ -471,6 +505,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    */
   let sessionsToken = 0
   let sessionPages: { readonly rows: readonly SessionInfoView[]; readonly previous?: string; readonly next?: string }[] = []
+  let sessionListAnchor: string | undefined
   let openRootInfo: SessionInfoView | undefined
   let loadingPageToken: number | undefined
   let statusReadOwner: RemoteTransport | undefined
@@ -516,8 +551,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * the device's ledger at one instant; a record this client applied after the read was
    * issued is newer, so it is re-applied over the read instead of being replaced by it.
    */
-  let capturedRead: { readonly sessionID: string; readonly owner: RemoteTransport; readonly token: number } | undefined
+  let capturedRead: { readonly sessionID: string; readonly owner: RemoteTransport; readonly token: number; readonly controller: AbortController } | undefined
   let cancelCapturedRefresh: (() => void) | undefined
+  let capturedRefreshQueued = false
+  let cancelSessionsFrameWindow: (() => void) | undefined
+  let sessionsFrameQueued = false
   let lastCapturedRead = -Infinity
   let capturedUnsupported = false
   let todoRead: { readonly sessionID: string; live?: readonly TodoView[] } | undefined
@@ -749,6 +787,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     if (!isCurrentConnection(owner)) return
+    if (frame.type === "notice.quota") {
+      delivery.quota(frame, ownerDeviceID, frame.at)
+      setState({ notifications: delivery.entries() })
+      return
+    }
     if (frame.type === "notice.unavailable") {
       noticeFault = true
       failNoticeSync(noticeUnavailableMessage)
@@ -962,7 +1005,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       if (type === "permission.asked" || type === "permission.replied" ||
         type === "guardrail.asked" || type === "guardrail.replied" ||
-        type === "form.created" || type === "form.replied" || type === "form.cancelled") {
+        type === "form.created" || type === "form.replied" || type === "form.cancelled" || type === "form.timed_out" ||
+        type === "permission.deferred" || type === "guardrail.deferred" || type === "form.deferred") {
         for (const read of requestReads) {
           if (read.sessionID === item.sessionID) read.live.push({ event: item.event, at })
         }
@@ -1006,11 +1050,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const cue = readTeamCue(item.event)
       return cue?.kind === "reported" && cue.outcome === "completed"
     })) scheduleCapturedRefresh()
+    const accountingChanged = items.some((item) => typeof item.event === "object" && item.event !== null && ["session.input.promoted", "session.usage.updated", "session.step.failed", "session.task.updated", "session.compaction.ended", "session.compaction.failed", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(String(Reflect.get(item.event, "type"))))
+    if (accountingChanged && !refreshTeam && teamWatching && transport && container.state.team?.status === "ready")
+      void loadTeamEconomics(transport, selectionToken, container.state.team.rootID, container.state.team.tasks.map((task) => task.sessionID), "accounting")
     if (items.some((item) => typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.compaction.started") &&
       container.state.activeSessionID !== undefined) void loadCompactionHistory(container.state.activeSessionID, selectionToken)
     if (gap) void resyncSelected()
     if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && isGoalSteerAdmission(item.event)) &&
       goalRequests(container.state.activeSessionID).some((mutation) => mutation.state !== "failed")) void refreshAutonomy(transport, container.state.activeSessionID, selectionToken)
+    if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && isSessionStateNotice(item.event)))
+      void refreshAutonomy(transport, container.state.activeSessionID, selectionToken)
+    if (transport !== undefined && container.state.activeSessionID !== undefined && items.some((item) => item.sessionID === container.state.activeSessionID && changesReviewItems(item.event)))
+      void loadReview(transport, container.state.activeSessionID, selectionToken)
     oversizedIDs.forEach((id) => {
       oversizedReads.get(id)?.abort()
       oversizedReads.delete(id)
@@ -1096,6 +1147,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       currentTeam?.rootID === rootID && container.state.transport.kind === "open") {
       if (refresh && currentTeam.status === "ready" && outcome.status !== "ok") {
         setState({ team: { ...currentTeam, pageLoading: false, refreshing: false } })
+        void loadTeamEconomics(owner, token, rootID, currentTeam.tasks.map((task) => task.sessionID), "accounting")
       } else if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
         setState({ team: { ...currentTeam, status: "unsupported", tasks: [], pageLoading: false, refreshing: false } })
       } else if (outcome.status !== "ok") {
@@ -1122,6 +1174,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             ...(typeof active === "number" && Number.isInteger(active) && active >= 0 ? { activeTotal: active } : {}),
             ...(typeof next === "string" && next.length > 0 ? { next } : {}), pageLoading: false, refreshing: false } })
           if (activityWatching && container.state.familyActivity?.status !== "unsupported") void loadFamilyActivity(owner, rootID)
+          void loadTeamEconomics(owner, token, rootID, tasks.map((task) => task.sessionID), "accounting")
           if (currentTeam.shellStatus === "loading" || refresh && currentTeam.shellStatus !== "unsupported") void loadTeamShells(owner, token, rootID)
         }
       }
@@ -1134,14 +1187,90 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   let economicsReads = 0
-  const loadTeamEconomics = async (owner: RemoteTransport, token: number, rootID: string, sessionIDs: readonly string[]) => {
+  const loadTeamEconomics = async (owner: RemoteTransport, token: number, rootID: string, sessionIDs: readonly string[], read: "diagnostics" | "accounting" | "both") => {
     economicsReads += 1
     if (container.state.team?.rootID === rootID) setState({ team: { ...container.state.team, economicsLoading: true } })
     try {
-      await readTeamEconomicsRows(owner, token, rootID, sessionIDs)
+      await Promise.all([
+        ...(read === "accounting" ? [] : [readTeamEconomicsRows(owner, token, rootID, sessionIDs)]),
+        ...(read === "diagnostics" ? [] : [readTeamTaskCosts(owner, token, rootID, sessionIDs)]),
+      ])
     } finally {
       economicsReads -= 1
       if (economicsReads === 0 && container.state.team?.economicsLoading === true) setState({ team: { ...container.state.team, economicsLoading: false } })
+    }
+  }
+
+  /**
+   * One task-cost read per family at a time. Requests that arrive while it runs, or inside the
+   * interval after it settled, share one trailing rerun that covers every loaded task.
+   */
+  const taskCostIntervalMs = 5_000
+  let taskCosts: { readonly owner: RemoteTransport; readonly rootID: string; readonly token: number; readonly ids: Set<string>
+    running?: Promise<void>; queued: boolean; cancel?: () => void; settledAt: number } | undefined
+  const resetTaskCosts = () => {
+    taskCosts?.cancel?.()
+    taskCosts = undefined
+  }
+
+  const readTeamTaskCosts = (owner: RemoteTransport, token: number, rootID: string, sessionIDs: readonly string[]): Promise<void> => {
+    if (container.state.team?.accountingUnsupported) return Promise.resolve()
+    if (taskCosts?.owner !== owner || taskCosts.rootID !== rootID || taskCosts.token !== token) {
+      taskCosts?.cancel?.()
+      taskCosts = { owner, rootID, token, ids: new Set(), queued: false, settledAt: -Infinity }
+    }
+    const state = taskCosts
+    sessionIDs.forEach((id) => state.ids.add(id))
+    if (state.running) {
+      state.queued = true
+      return state.running
+    }
+    if (state.cancel) return Promise.resolve()
+    const wait = Math.max(0, taskCostIntervalMs - (monotonicNow() - state.settledAt))
+    if (wait > 0) {
+      state.cancel = schedule(() => {
+        state.cancel = undefined
+        if (taskCosts === state) void startTaskCostRead(state)
+      }, wait)
+      return Promise.resolve()
+    }
+    return startTaskCostRead(state)
+  }
+
+  const startTaskCostRead = (state: NonNullable<typeof taskCosts>) => {
+    state.queued = false
+    const ids = [...new Set([...state.ids, ...(container.state.team?.rootID === state.rootID ? container.state.team.tasks.map((task) => task.sessionID) : [])])]
+    state.ids.clear()
+    const running = readTaskCostPages(state, ids).finally(() => {
+      if (taskCosts !== state) return
+      state.running = undefined
+      state.settledAt = monotonicNow()
+      if (state.queued) void readTeamTaskCosts(state.owner, state.token, state.rootID, [])
+    })
+    state.running = running
+    return running
+  }
+
+  const readTaskCostPages = async (state: NonNullable<typeof taskCosts>, sessionIDs: readonly string[]) => {
+    const { owner, rootID, token } = state
+    const current = () => taskCosts === state && teamWatching && token === selectionToken && isCurrentConnection(owner) && container.state.team?.rootID === rootID
+    for (let offset = 0; offset < sessionIDs.length; offset += 100) {
+      if (!current()) return
+      const ids = sessionIDs.slice(offset, offset + 100)
+      const outcome = await owner.request("session.taskCosts", { sessionID: rootID, input: { sessionIDs: ids }, timeoutMs: 30_000 })
+      if (!current() || !container.state.team) return
+      if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
+        setState({ team: { ...container.state.team, accountingUnsupported: true } })
+        return
+      }
+      const data = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? readTaskCosts(Reflect.get(outcome.value, "data")) : undefined
+      if (!data) {
+        const unread = new Set(sessionIDs.slice(offset))
+        setState({ team: { ...container.state.team, tasks: container.state.team.tasks.map((task) => unread.has(task.sessionID) ? { ...task, accountingUnavailable: true } : task) } })
+        return
+      }
+      const tasks = new Map(data.tasks.filter((task) => ids.includes(task.sessionID)).map((task) => [task.sessionID, task]))
+      setState({ team: { ...container.state.team, tasks: container.state.team.tasks.map((task) => ids.includes(task.sessionID) ? { ...task, accounting: tasks.get(task.sessionID), accountingUnavailable: !tasks.has(task.sessionID) } : task) } })
     }
   }
 
@@ -1291,7 +1420,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       cancelFamilyRefresh = undefined
       setState({ teamCues: [], familyActivity: container.state.familyActivity === undefined ? undefined : { ...container.state.familyActivity, status: "loading" },
         ...(container.state.team === undefined ? {} : { team: { ...container.state.team, status: "loading", pageLoading: false, refreshing: false,
-          shellStatus: "loading", sideChatStatus: "loading", sideChatLoading: false, economicsUnsupported: false } }) })
+          shellStatus: "loading", sideChatStatus: "loading", sideChatLoading: false, economicsUnsupported: false, accountingUnsupported: false } }) })
     }
     if (rejected && status.kind === "closed") {
       clearPendingLatency()
@@ -1316,7 +1445,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionGroups: [],
         selectedWorkspaceID: undefined,
         sessionListStatus: "idle",
+        sessionListNotice: undefined,
         sessionPageLoading: false,
+        sessionPaginationLoading: false,
         sessionHasNext: false,
         sessionHasPrevious: false,
         selectedSessionInfo: undefined,
@@ -1344,6 +1475,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (opened) void loadNotices(owner)
     if (status.kind === "open" && container.state.activeSessionID !== undefined) void readSessionStatus(owner)
     if (reopened) {
+      cancelSessionsFrameWindow?.()
+      cancelSessionsFrameWindow = undefined
+      sessionsFrameQueued = false
       signalRecovery()
       invalidateReads()
     }
@@ -1359,15 +1493,23 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return { status: "unavailable", reason: "not-connected" }
     }
     const progress = sends.get(mutation.id)
+    const token = selectionToken
+    const operation = options.operation ?? mutation.operation
+    const input = options.input ?? mutation.input
+    const priorModel = container.state.view?.id === options.sessionID ? container.state.view?.model : undefined
     if (progress !== undefined) progress.mutation = mutation
     setState({ mutations: [...container.state.mutations.filter((entry) => entry.id !== mutation.id), mutation] })
     const jobID = mutation.kind === "compact" && typeof mutation.input.id === "string" ? mutation.input.id : undefined
     const jobSettled = jobID === undefined ? undefined : new Promise<RemoteRequestOutcome>((resolve) => compactionWaiters.set(jobID, resolve))
-    const answered = active.request(options.operation ?? mutation.operation, { sessionID: options.sessionID, input: options.input ?? mutation.input,
-      ...((mutation.operation === "session.goal.set" || mutation.operation === "session.autonomy.set" && typeof mutation.input.goal === "string")
-        ? { timeoutMs: RemoteLimits.goalSetTimeoutMs } : mutation.operation === "session.compact"
+    const answered = active.request(operation, { sessionID: options.sessionID, input,
+      ...((operation === "session.goal.set" || operation === "session.autonomy.set" && typeof input.goal === "string")
+        ? { timeoutMs: RemoteLimits.goalSetTimeoutMs } : operation === "session.compact" || operation === "session.switchModel"
           ? { timeoutMs: RemoteLimits.compactionTimeoutMs } : {}) })
-    const outcome = await (jobSettled === undefined ? answered : Promise.race([answered, jobSettled]))
+    const settled = await (jobSettled === undefined ? answered : Promise.race([answered, jobSettled]))
+    const uncertain: RemoteRequestOutcome = settled.status === "failed" && settled.error.code === "outcome_unknown"
+      ? { status: "unknown", error: settled.error } : settled
+    const outcome = operation === "session.switchModel"
+      ? await confirmModelSwitch(active, token, options.sessionID, readModelRef(input.model), priorModel, uncertain) : uncertain
     if (outcome.status === "ok") {
       if (jobID !== undefined) compactionWaiters.delete(jobID)
       setState({ ...(options.retain ? {} : { mutations: container.state.mutations.filter((entry) => entry.id !== mutation.id) }),
@@ -1386,7 +1528,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       finishMutation(
         mutation.id,
         "unknown",
-        `Outcome unknown: ${outcome.error.message}. Retry only if you want to send it again.`,
+        `Outcome unknown: ${outcome.error.message}. ${operation === "session.switchModel"
+          ? "Inspect the current Session before deciding whether another action is needed."
+          : "Retry only if you want to send it again."}`,
       )
       return outcome
     }
@@ -1396,6 +1540,31 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     finishMutation(mutation.id, "failed", "The relay connection is not open")
     return { status: "unavailable", reason: "not-connected" }
+  }
+
+  const confirmModelSwitch = async (
+    owner: RemoteTransport,
+    token: number,
+    sessionID: string | undefined,
+    model: ModelRefView | undefined,
+    prior: ModelRefView | undefined,
+    outcome: RemoteRequestOutcome,
+  ): Promise<RemoteRequestOutcome> => {
+    if (outcome.status !== "unknown" || model === undefined || sessionID === undefined || token !== selectionToken ||
+      !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return outcome
+    if (model.profile !== undefined && (prior === undefined || model.id === prior.id && model.providerID === prior.providerID &&
+      model.variant === prior.variant && model.profile === prior.profile)) return outcome
+    const read = await owner.request("session.get", { sessionID, timeoutMs: 5_000 })
+    if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return outcome
+    const confirmed = readSessionInfo(read.status === "ok" && typeof read.value === "object" && read.value !== null ? Reflect.get(read.value, "data") : undefined)
+    if (confirmed?.id !== sessionID || confirmed.model?.id !== model.id || confirmed.model.providerID !== model.providerID ||
+      confirmed.model.variant !== model.variant || confirmed.model.profile !== model.profile) return outcome
+    setState({
+      ...(container.state.view?.id === sessionID ? { view: { ...container.state.view, model: confirmed.model } } : {}),
+      ...(container.state.selectedSessionInfo?.id === sessionID
+        ? { selectedSessionInfo: { ...container.state.selectedSessionInfo, model: confirmed.model, modelLabel: modelLabel(confirmed.model) } } : {}),
+    })
+    return { status: "ok", value: null }
   }
 
   /**
@@ -1508,24 +1677,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return next
   }
 
-  const loadTodos = async (owner: RemoteTransport, sessionID: string, token: number) => {
+  const loadTodos = async (owner: RemoteTransport, sessionID: string, token: number, admitted?: Promise<boolean>) => {
     const read = { sessionID, live: undefined as readonly TodoView[] | undefined }
     todoRead = read
     try {
       const outcome = await owner.request("session.todo.list", { sessionID, timeoutMs: 5_000 }).catch(() => undefined)
+      if (admitted !== undefined && !await admitted) return
       if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID || todoRead !== read) return
       const loaded = outcome?.status === "ok" ? readTodos(typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined) : undefined
       setState({ todos: read.live ?? (loaded === undefined ? container.state.todos : reuseTodos(container.state.todos, loaded)) })
     } finally { if (todoRead === read) todoRead = undefined }
   }
 
-  const loadPendingInputs = async (owner: RemoteTransport, sessionID: string, token: number) => {
+  const loadPendingInputs = async (owner: RemoteTransport, sessionID: string, token: number, admitted?: Promise<boolean>) => {
     const read = { sessionID, token, promoted: new Set<string>(), retained: new Set(container.state.mutations
       .filter((mutation) => mutation.sessionID === sessionID && (mutation.kind === "prompt" || mutation.kind === "command"))
       .map((mutation) => mutation.id)) }
     pendingRead = read
     try {
       const outcome = await owner.request("session.pending.list", { sessionID })
+      if (admitted !== undefined && !await admitted) return
       if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID || pendingRead !== read || !container.state.view) return
       if (outcome.status === "failed") {
         setState({ notice: outcome.error.code === "unknown_operation"
@@ -1546,19 +1717,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     } finally { if (pendingRead === read) pendingRead = undefined }
   }
 
-  const loadSessionReads = async (sessionID: string, token: number, notice?: string) => {
+  /** `admitted` holds the results until the selection's subscription is confirmed; they are dropped if it is refused. */
+  const loadSessionReads = async (sessionID: string, token: number, notice?: string, admitted?: Promise<boolean>) => {
     const active = transport
     if (!active) return
     const requestsDuringRead = { sessionID, live: [] as { readonly event: unknown; readonly at: number }[] }
     requestReads.add(requestsDuringRead)
-    void loadTodos(active, sessionID, token)
+    void loadTodos(active, sessionID, token, admitted)
     try {
-      const [autonomy, permissions, guardrails, forms] = await Promise.all([
+      const [autonomy, permissions, guardrails, forms, guardrailStatus] = await Promise.all([
         active.request("session.autonomy.get", { sessionID }),
         active.request("session.permission.list", { sessionID }),
         active.request("session.guardrail.request.list", { sessionID }),
         active.request("session.form.list", { sessionID }),
+        active.request("session.guardrail.status", { sessionID }),
       ])
+      if (admitted !== undefined && !await admitted) return
       if (token !== selectionToken || container.state.activeSessionID !== sessionID) return
       const view = container.state.view
       if (!view) return
@@ -1571,14 +1745,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         (current, item) => applySessionEvent({ ...view, requests: current }, item.event, item.at).requests,
         requests,
       ))
+      const decisions = guardrailStatus.status === "ok" ? readGuardrailDecisions(guardrailStatus.value, sessionID) : undefined
+      const withDecisions = decisions === undefined ? withRequests : { ...withRequests,
+        guardrailDecisions: mergeGuardrailDecisions(decisions, withRequests.guardrailDecisions ?? []),
+      }
       const failure = [autonomy, permissions, guardrails, forms].find(
         (outcome) => outcome.status !== "ok",
       )
       setState({
         view:
           autonomy.status === "ok"
-            ? { ...withRequests, autonomy: readAutonomy(autonomy.value) ?? withRequests.autonomy }
-            : withRequests,
+            ? { ...withDecisions, autonomy: readAutonomy(autonomy.value) }
+            : withDecisions,
         ...(notice === undefined
           ? failure === undefined
             ? {}
@@ -1590,36 +1768,90 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
+  const resetCapturedRefresh = () => {
+    cancelCapturedRefresh?.()
+    cancelCapturedRefresh = undefined
+    capturedRead?.controller.abort()
+    capturedRead = undefined
+    capturedRefreshQueued = false
+    lastCapturedRead = -Infinity
+  }
+
+  let reviewRead: { readonly owner: RemoteTransport; readonly sessionID: string; readonly token: number; again: boolean } | undefined
+  const loadReview = async (owner: RemoteTransport, sessionID: string, token: number): Promise<void> => {
+    if (reviewRead?.owner === owner && reviewRead.sessionID === sessionID && reviewRead.token === token) {
+      reviewRead.again = true
+      return
+    }
+    const read = { owner, sessionID, token, again: false }
+    reviewRead = read
+    try {
+      const outcome = await owner.request("session.review.list", { sessionID })
+      if (reviewRead !== read || token !== selectionToken || !isCurrentConnection(owner) || container.state.view?.id !== sessionID) return
+      if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
+        setState({ view: { ...container.state.view, review: { status: "unsupported", items: [] } } })
+        return
+      }
+      const items = outcome.status === "ok" ? readReviewItems(outcome.value) : undefined
+      setState({ view: { ...container.state.view, review: items === undefined
+        ? { status: "error", items: container.state.view.review?.items ?? [] }
+        : { status: "ready", items } } })
+    } finally {
+      if (reviewRead === read) {
+        reviewRead = undefined
+        if (read.again && token === selectionToken && isCurrentConnection(owner)) void loadReview(owner, sessionID, token)
+      }
+    }
+  }
+
   const loadCapturedChanges = async (owner: RemoteTransport, sessionID: string, token: number) => {
     if (capturedUnsupported) return
-    const read = { owner, sessionID, token }
+    if (capturedRead?.owner === owner && capturedRead.sessionID === sessionID && capturedRead.token === token) {
+      capturedRefreshQueued = true
+      return
+    }
+    capturedRead?.controller.abort()
+    const read = { owner, sessionID, token, controller: new AbortController() }
     capturedRead = read
-    lastCapturedRead = now()
     const groups = [] as NonNullable<SessionView["capturedChanges"]>[number][]
     const seen = new Set<string>()
     let cursor: string | undefined
-    for (;;) {
-      const outcome = await owner.request("session.capturedChanges.list", { sessionID, ...(cursor === undefined ? {} : { input: { cursor } }) })
-      if (capturedRead !== read || token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
-      if (outcome.status === "failed" && outcome.error.code === "unknown_operation") capturedUnsupported = true
-      const page = outcome.status === "ok" ? readCapturedChangesPage(outcome.value) : undefined
-      if (page === undefined) {
-        setState({ view: container.state.view?.id === sessionID ? { ...container.state.view, capturedChanges: undefined } : container.state.view })
-        if (capturedRead === read) capturedRead = undefined
-        return
+    try {
+      for (;;) {
+        const outcome = await owner.request("session.capturedChanges.list", { sessionID, ...(cursor === undefined ? {} : { input: { cursor } }), signal: read.controller.signal })
+        if (capturedRead !== read || token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
+        if (outcome.status === "failed" && outcome.error.code === "unknown_operation") capturedUnsupported = true
+        const page = outcome.status === "ok" ? readCapturedChangesPage(outcome.value) : undefined
+        if (page === undefined) {
+          setState({ view: container.state.view?.id === sessionID ? { ...container.state.view, capturedChanges: undefined } : container.state.view })
+          return
+        }
+        groups.push(...page.data)
+        cursor = page.cursor?.next
+        if (cursor === undefined || seen.has(cursor)) break
+        seen.add(cursor)
       }
-      groups.push(...page.data)
-      cursor = page.cursor?.next
-      if (cursor === undefined || seen.has(cursor)) break
-      seen.add(cursor)
+      if (cursor !== undefined || container.state.view?.id !== sessionID) return
+      setState({ view: { ...container.state.view, capturedChanges: groups } })
+    } finally {
+      if (capturedRead === read) {
+        capturedRead = undefined
+        lastCapturedRead = now()
+        if (capturedRefreshQueued) {
+          capturedRefreshQueued = false
+          scheduleCapturedRefresh()
+        }
+      }
     }
-    if (capturedRead === read) capturedRead = undefined
-    if (cursor !== undefined || container.state.view?.id !== sessionID) return
-    setState({ view: { ...container.state.view, capturedChanges: groups } })
   }
 
   const scheduleCapturedRefresh = () => {
-    if (capturedUnsupported || cancelCapturedRefresh || transport === undefined || container.state.activeSessionID === undefined) return
+    if (capturedUnsupported || transport === undefined || container.state.activeSessionID === undefined) return
+    if (capturedRead !== undefined) {
+      capturedRefreshQueued = true
+      return
+    }
+    if (cancelCapturedRefresh) return
     const owner = transport
     const sessionID = container.state.activeSessionID
     const token = selectionToken
@@ -1631,9 +1863,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   /**
    * Reads one explicit page of a shell's captured output for the session that owns it.
-   * One user request reads one page: there is no automatic paging loop, so a running
-   * command whose tail is an incomplete character is reported as stalled for the user to
-   * retry rather than polled. A page is applied only while the selection that opened the
+   * One call reads one page; a mounted live shell section re-polls on its interval, so a
+   * running command whose tail is an incomplete character is reported as stalled until a
+   * later poll can advance. A page is applied only while the selection that opened the
    * read still owns the view, so a late page cannot land on another session or connection.
    */
   const loadShellOutputPage = async (shellID: string) => {
@@ -1845,30 +2077,34 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const sortSessions = <T extends SessionInfoView>(rows: readonly T[]) => [...new Map(rows.map((row) => [row.id, row])).values()].sort((left, right) => {
-    if (!!left.running !== !!right.running) return left.running ? -1 : 1
+    const groups = ["waiting", "running", "idle"]
+    const group = groups.indexOf(sessionActivityGroup(left)) - groups.indexOf(sessionActivityGroup(right))
+    if (group !== 0) return group
     const activity = (right.activeAt ?? right.updatedAt) - (left.activeAt ?? left.updatedAt)
     return activity || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
   })
 
-  const withOpenRoot = (rows: readonly SessionInfoView[]) => {
-    if (container.state.sessionQuery.trim() !== "" || container.state.sessionFilter !== "all") return rows
+  const withOpenRoot = (rows: readonly SessionInfoView[], status = container.state.sessionStatus) => {
+    if (container.state.sessionFilter !== "all") return rows.filter((row) => sessionActivityGroup(row) === container.state.sessionFilter && (container.state.sessionFilter !== "idle" || !row.archived))
+    if (container.state.sessionQuery.trim() !== "") return rows
     const root = openRootInfo
     const workspace = container.state.sessionGroups.find((group) => group.id === container.state.selectedWorkspaceID)
     if (!root || !workspace || root.archived || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
-    return sortSessions([{ ...root, ...(container.state.sessionStatus ? rowStatus(container.state.sessionStatus, root.id) : {}) }, ...rows])
+    return sortSessions([{ ...root, ...(status ? rowStatus(status, root.id) : {}) }, ...rows])
   }
 
-  const rowStatus = (status: NonNullable<RemoteStoreState["sessionStatus"]>, id: string) => ({
-    running: status.running.has(id), attention: status.attention.has(id) && !status.failed.has(id), failed: status.failed.has(id),
+  const rowStatus = (status: NonNullable<RemoteStoreState["sessionStatus"]>, id: string, failures = true) => ({
+    running: status.running.has(id), attention: status.attention.has(id) && !status.failed.has(id) && !status.lost.has(id), lost: status.lost.has(id),
+    ...(failures ? { failed: status.failed.has(id) } : {}),
   })
 
   const publishSessionStatus = (status: NonNullable<RemoteStoreState["sessionStatus"]>) => {
     const rows = sessionPages.map((page) => ({ ...page, rows: page.rows.map((row) => ({ ...row, ...rowStatus(status, row.id) })) }))
     sessionPages = rows
-    setState({ sessionStatus: status, sessions: withOpenRoot(sortSessions(rows.flatMap((page) => page.rows))),
+    setState({ sessionStatus: status, sessions: withOpenRoot(sortSessions(rows.flatMap((page) => page.rows)), status),
       ...(container.state.view === undefined ? {} : { view: reconcileSessionStatus(container.state.view, status,
         container.state.selectedSessionInfo?.id === container.state.view.id ? container.state.selectedSessionInfo.parentID : undefined) }),
-      carouselSessions: sortSessions(container.state.carouselSessions?.map((row) => ({ ...row, running: status.running.has(row.id) })) ?? []) })
+      carouselSessions: sortSessions(container.state.carouselSessions?.map((row) => ({ ...row, ...rowStatus(status, row.id) })) ?? []) })
   }
 
   const readSessionStatus = async (owner: RemoteTransport) => {
@@ -1899,25 +2135,27 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     void reloadStatusFirstPage(owner)
   }
 
-  const applyStatusFrame = (owner: RemoteTransport, frame: { readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[] }) => {
+  const applyStatusFrame = (owner: RemoteTransport, frame: { readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[]; readonly lost?: readonly string[] }) => {
     if (!isCurrentConnection(owner)) return
     signalRecovery()
     statusFrameRevision += 1
-    const status = { running: new Set(frame.running), attention: new Set(frame.attention), outstanding: new Set(frame.outstanding ?? []), failed: new Set(frame.failed ?? []) }
+    const status = { running: new Set(frame.running), attention: new Set(frame.attention), outstanding: new Set(frame.outstanding ?? []), failed: new Set(frame.failed ?? []), lost: new Set(frame.lost ?? []) }
     const previous = container.state.sessionStatus
     const runningChanged = previous === undefined || previous.running.size !== status.running.size ||
       [...status.running].some((id) => !previous.running.has(id))
     const changed = previous === undefined || previous.running.size !== status.running.size || previous.attention.size !== status.attention.size ||
       previous.outstanding.size !== status.outstanding.size || [...status.outstanding].some((id) => !previous.outstanding.has(id)) ||
+      previous.failed.size !== status.failed.size || [...status.failed].some((id) => !previous.failed.has(id)) ||
+      previous.lost.size !== status.lost.size || [...status.lost].some((id) => !previous.lost.has(id)) ||
       [...status.running].some((id) => !previous.running.has(id)) || [...status.attention].some((id) => !previous.attention.has(id))
     statusBaseline = true
     publishSessionStatus(status)
-    if (runningChanged) {
+    if (changed) {
       carouselRevision += 1
       carouselRefreshPending = true
-      if (teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported") void loadTeamShells(owner, selectionToken, container.state.team.rootID)
     }
-    if (changed && [...status.running, ...status.attention, ...status.outstanding].some((id) => !container.state.sessions.some((row) => row.id === id))) statusReloadLocal = true
+    if (runningChanged && teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported") void loadTeamShells(owner, selectionToken, container.state.team.rootID)
+    if (changed) statusReloadLocal = true
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
   }
 
@@ -1956,75 +2194,135 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const loadCarouselSessions = async (owner: RemoteTransport, revision: number) => {
     if (container.state.carouselSessions?.length === 0 && container.state.carouselStatus !== "loading" && container.state.carouselStatus !== "ready") setState({ carouselStatus: "loading" })
-    const rows = (value: unknown, running: boolean) => readSessionInfoList(value).flatMap((entry) => {
-      const session = readSessionInfo(entry)
-      return session !== undefined && session.parentID === undefined ? [{ ...session, running }] : []
-    })
+    const rows = (value: unknown, group: "waiting" | "running" | "idle") => {
+      const status = container.state.sessionStatus ?? (typeof value === "object" && value !== null ? parseSessionStatus(Reflect.get(value, "status")) : undefined)
+      return readSessionInfoList(value).flatMap((entry) => {
+        const session = readSessionInfo(entry)
+        return session !== undefined && session.parentID === undefined ? [{ ...session, running: group === "running", attention: group === "waiting",
+          ...(status === undefined ? {} : rowStatus(status, session.id, container.state.sessionStatus !== undefined)) }] : []
+      })
+    }
     const withWorkspaceNames = (sessions: readonly (SessionInfoView & { readonly running: boolean })[]) => sessions.map((row) => ({ ...row,
       workspaceName: container.state.sessionGroups.find((group) => group.projectID === row.projectID && group.directory === row.directory && group.workspaceID === row.workspaceID)?.name
         ?? row.directory?.split("/").filter(Boolean).at(-1) ?? row.projectID ?? "Workspace" }))
-    const current = await owner.request("session.list", { input: { limit: carouselLimit, order: "active", status: "running", parentID: null } })
+    const waiting = container.state.sessionStatus !== undefined && !hasWaitingSession(container.state.sessionStatus) ? undefined
+      : await owner.request("session.list", { input: { limit: carouselLimit, order: "active", status: "waiting", parentID: null } })
     if (!isCurrentConnection(owner) || revision !== carouselRevision) return
-    if (current.status !== "ok") {
+    const waitingUnavailable = waiting !== undefined && waiting.status !== "ok"
+    if (waitingUnavailable) setState({ notice: describeOutcome(waiting, "Waiting Sessions") })
+    const waitingRows = waiting?.status === "ok" ? rows(waiting.value, "waiting") : []
+    const current = waitingRows.length >= carouselLimit ? undefined : await owner.request("session.list", { input: { limit: carouselLimit, order: "active", status: "running", parentID: null } })
+    if (!isCurrentConnection(owner) || revision !== carouselRevision) return
+    if (current !== undefined && current.status !== "ok") {
       setState({ notice: describeOutcome(current, "Running Sessions"), carouselStatus: "error" })
       return
     }
-    const running = sortSessions(rows(current.value, true)).slice(0, carouselLimit)
+    const running = sortSessions([...waitingRows, ...(current === undefined ? [] : rows(current.value, "running"))]).slice(0, carouselLimit)
     const recent = running.length === carouselLimit ? undefined : await owner.request("session.list", { input: { limit: carouselLimit, order: "active", status: "idle", parentID: null } })
     if (!isCurrentConnection(owner) || revision !== carouselRevision) return
     if (recent !== undefined && recent.status !== "ok") {
       setState({ notice: describeOutcome(recent, "Recent Sessions"), carouselSessions: withWorkspaceNames(running), carouselStatus: "error" })
       return
     }
-    const combined = sortSessions([...running, ...(recent === undefined ? [] : rows(recent.value, false))]).slice(0, carouselLimit)
-    setState({ carouselSessions: withWorkspaceNames(combined), carouselStatus: "ready" })
+    const combined = sortSessions([...running, ...(recent === undefined ? [] : rows(recent.value, "idle"))]).slice(0, carouselLimit)
+    setState({ carouselSessions: withWorkspaceNames(combined), carouselStatus: waitingUnavailable ? "error" : "ready" })
   }
 
-  const loadSessions = async (token: number, cursor?: string, direction: "next" | "previous" = "next") => {
+  const loadSessions = async (token: number, cursor?: string, direction: "next" | "previous" = "next", rebase = cursor === undefined && sessionPages.length > 0 && !container.state.sessionRowsStale) => {
     const active = transport
     const workspace = container.state.selectedWorkspaceID
     if (!active || workspace === undefined || loadingPageToken === token) return
     loadingPageToken = token
-    setState({ sessionPageLoading: cursor !== undefined, ...(cursor === undefined ? { sessionListStatus: "loading" as const } : {}) })
-    const listed = await active.request("session.list", { input: {
-        workspace,
-        limit: sessionPageSize,
-        order: "active",
-        parentID: null,
-        searchFields: "summary",
-        ...(container.state.sessionQuery.trim() === "" ? {} : { search: container.state.sessionQuery.trim() }),
-        ...(container.state.sessionFilter === "all" ? {} : { status: container.state.sessionFilter }),
-        ...(cursor === undefined ? {} : { cursor }),
-      } })
+    setState({ sessionPageLoading: cursor !== undefined || rebase, sessionPaginationLoading: cursor !== undefined })
+    const current = () => token === sessionsToken && isCurrentConnection(active) && workspace === container.state.selectedWorkspaceID
+    const query = {
+      workspace,
+      limit: sessionPageSize,
+      order: "active",
+      parentID: null,
+      searchFields: "summary",
+      ...(container.state.sessionQuery.trim() === "" ? {} : { search: container.state.sessionQuery.trim() }),
+      ...(container.state.sessionFilter === "all" ? {} : { status: container.state.sessionFilter }),
+    }
+    const anchorIndex = rebase ? sessionPages.flatMap((page) => page.rows).findIndex((row) => row.id === sessionListAnchor) : -1
+    let failed = false
+    const read = async (input: Readonly<Record<string, unknown>>) => {
+      const listed = await active.request("session.list", { input })
+      if (!current()) return undefined
+      if (listed.status !== "ok") {
+        failed = true
+        if (anchorIndex >= 0) {
+          setState({ sessionListNotice: sessionListRefreshNotice(listed) })
+          return undefined
+        }
+        setState({ ...listFailure(listed, "Session list"), sessionListStatus: "error" })
+        return undefined
+      }
+      if (typeof listed.value === "object" && listed.value !== null && Reflect.get(listed.value, "stale") === true) return "stale" as const
+      const pageStatus = typeof listed.value === "object" && listed.value !== null ? parseSessionStatus(Reflect.get(listed.value, "status")) : undefined
+      const rows = readSessionInfoList(listed.value).flatMap((entry) => {
+        const id = typeof entry === "object" && entry !== null ? (entry as { id?: unknown }).id : undefined
+        const info = readSessionInfo(entry,
+          typeof id !== "string" ? {} : container.state.sessionStatus !== undefined ? rowStatus(container.state.sessionStatus, id)
+            : pageStatus === undefined ? {} : rowStatus(pageStatus, id, false))
+        return info ? [info] : []
+      })
+      const value = typeof listed.value === "object" && listed.value !== null ? listed.value : undefined
+      const cursors = value === undefined ? undefined : Reflect.get(value, "cursor")
+      const next = typeof cursors === "object" && cursors !== null ? Reflect.get(cursors, "next") : undefined
+      const previous = typeof cursors === "object" && cursors !== null ? Reflect.get(cursors, "previous") : undefined
+      if (typeof input.cursor === "string" && (input.cursor === next || input.cursor === previous)) {
+        failed = true
+        if (anchorIndex >= 0) {
+          setState({ sessionListNotice: "The device repeated a Session list cursor while refreshing. Existing Sessions remain available." })
+          return undefined
+        }
+        setState({ sessionListStatus: "error", connection: { kind: "error", message: "The device repeated a Session list cursor." } })
+        return undefined
+      }
+      return { rows, ...(typeof next === "string" && next.length > 0 ? { next } : {}), ...(typeof previous === "string" && previous.length > 0 ? { previous } : {}) }
+    }
+    const first = await read({ ...query, ...(cursor === undefined ? {} : { cursor }),
+      ...(anchorIndex < 0 ? {} : { around: sessionListAnchor, before: anchorIndex % sessionPageSize }) })
+    if (first === "stale") {
+      loadingPageToken = undefined
+      setState({ sessionPageLoading: false, sessionPaginationLoading: false })
+      if (!rebase) await loadSessions(token, undefined, "next", true)
+      return
+    }
+    const pages = first === undefined ? [] : [first]
+    const target = rebase ? sessionPages.length : 1
+    let stale = false
+    const extend = async (side: "next" | "previous") => {
+      const cursor = side === "next" ? pages.at(-1)?.next : pages[0]?.previous
+      if (cursor === undefined) return false
+      const page = await read({ ...query, cursor })
+      if (page === "stale") { stale = true; return false }
+      if (page === undefined) return false
+      if (side === "next") pages.push(page)
+      if (side === "previous") pages.unshift(page)
+      return true
+    }
+    if (first !== undefined && rebase) {
+      for (let index = 0; index < Math.floor(Math.max(0, anchorIndex) / sessionPageSize); index += 1) if (!await extend("previous")) break
+      while (pages.length < target) if (stale || failed || !await extend("next")) break
+      while (pages.length < target) if (stale || failed || !await extend("previous")) break
+    }
     if (loadingPageToken === token) loadingPageToken = undefined
-    if (token !== sessionsToken || !isCurrentConnection(active) || workspace !== container.state.selectedWorkspaceID) return
-    if (listed.status !== "ok") {
-      setState({ ...listFailure(listed, "Session list"), sessionListStatus: "error", sessionPageLoading: false })
+    if (!current()) return
+    setState({ sessionPageLoading: false, sessionPaginationLoading: false })
+    if (first === undefined || stale || failed) {
+      if (stale) { statusReloadLocal = true; void reloadStatusFirstPage(active) }
       return
     }
-    const rows = readSessionInfoList(listed.value).flatMap((entry) => {
-      const id = typeof entry === "object" && entry !== null ? (entry as { id?: unknown }).id : undefined
-      const info = readSessionInfo(entry,
-        container.state.sessionStatus === undefined || typeof id !== "string" ? {} : rowStatus(container.state.sessionStatus, id))
-      return info ? [info] : []
-    })
-    const value = typeof listed.value === "object" && listed.value !== null ? listed.value : undefined
-    const cursors = value === undefined ? undefined : Reflect.get(value, "cursor")
-    const next = typeof cursors === "object" && cursors !== null ? Reflect.get(cursors, "next") : undefined
-    const previous = typeof cursors === "object" && cursors !== null ? Reflect.get(cursors, "previous") : undefined
-    if (cursor !== undefined && (direction === "next" ? next === cursor : previous === cursor)) {
-      setState({ sessionListStatus: "error", sessionPageLoading: false,
-        connection: { kind: "error", message: "The device repeated a Session list cursor." } })
-      return
-    }
-    const page = { rows, ...(typeof next === "string" && next.length > 0 ? { next } : {}),
-      ...(typeof previous === "string" && previous.length > 0 ? { previous } : {}) }
-    sessionPages = cursor === undefined ? [page] : direction === "next"
-      ? [...sessionPages, page].slice(-retainedSessionPages)
-      : [page, ...sessionPages].slice(0, retainedSessionPages)
+    const settled = pages.map((page) => ({ ...page, rows: page.rows.map((row) => ({ ...row,
+      ...(container.state.sessionStatus === undefined ? {} : rowStatus(container.state.sessionStatus, row.id)) })) }))
+    sessionPages = cursor === undefined ? settled : direction === "next"
+      ? [...sessionPages, ...settled].slice(-retainedSessionPages)
+      : [...settled, ...sessionPages].slice(0, retainedSessionPages)
     const sessions = withOpenRoot(sortSessions(sessionPages.flatMap((item) => item.rows))).map((item) => {
       const previous = container.state.sessions.find((row) => row.id === item.id)
-      return previous !== undefined && JSON.stringify(previous) === JSON.stringify(item) ? previous : item
+      return replaceEqualDeep(previous, item)
     })
     setState({
       ...recoveredConnection(active),
@@ -2032,8 +2330,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       advertised: sessions.map((session) => session.id),
       selectedSessionInfo: sessions.find((session) => session.id === container.state.activeSessionID) ?? container.state.selectedSessionInfo,
       sessionListStatus: "ready",
+      sessionListNotice: undefined,
       sessionRowsStale: false,
       sessionPageLoading: false,
+      sessionPaginationLoading: false,
       sessionHasPrevious: sessionPages[0]?.previous !== undefined,
       sessionHasNext: sessionPages.at(-1)?.next !== undefined,
     })
@@ -2061,10 +2361,47 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ ...recoveredConnection(owner), sessionGroups: groups, selectedWorkspaceID,
       carouselSessions: container.state.carouselSessions?.map((row) => ({ ...row, workspaceName: groups.find((group) =>
         group.projectID === row.projectID && group.directory === row.directory && group.workspaceID === row.workspaceID)?.name ?? row.workspaceName })),
-      ...(sameWorkspace ? {} : { sessions: [], advertised: [], sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false }),
-      sessionListStatus: selectedWorkspaceID === undefined ? "ready" : "loading" })
+      ...(sameWorkspace ? {} : { sessions: [], advertised: [], sessionListNotice: undefined, sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false }),
+      sessionListStatus: selectedWorkspaceID === undefined ? "ready" : sameWorkspace && container.state.sessionListStatus === "ready" ? "ready" : "loading" })
     if (selectedWorkspaceID !== undefined) await loadSessions(token)
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
+  }
+
+  /**
+   * A Session-list invalidation carries no Session identity. It refreshes the list, workspaces, and
+   * carousel behind the visible rows, and reloads the selected Session's history only when that Session
+   * is already past its applied watermark, as after a connector reconnect. Frames inside one window
+   * share one trailing refresh once the list is ready; a list that is not ready refreshes at once.
+   */
+  const applySessionsFrame = (owner: RemoteTransport) => {
+    if (!isCurrentConnection(owner)) return
+    signalRecovery()
+    if (cancelSessionsFrameWindow && container.state.sessionListStatus === "ready") {
+      sessionsFrameQueued = true
+      return
+    }
+    cancelSessionsFrameWindow?.()
+    cancelSessionsFrameWindow = schedule(() => {
+      cancelSessionsFrameWindow = undefined
+      if (!sessionsFrameQueued) return
+      sessionsFrameQueued = false
+      applySessionsFrame(owner)
+    }, sessionsFrameWindowMs)
+    if (teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported")
+      void loadTeamShells(owner, selectionToken, container.state.team.rootID)
+    if (container.state.sessionListStatus === "ready" || (container.state.carouselSessions?.length ?? 0) > 0) {
+      carouselRevision += 1
+      carouselRefreshPending = true
+    }
+    cancelSearch?.()
+    cancelSearch = undefined
+    sessionsToken += 1
+    void refreshSessionGroups(owner)
+    const sessionID = container.state.activeSessionID
+    if (sessionID !== undefined && selectionReadyToken === selectionToken && subscribedSessionID === sessionID) {
+      void confirmWatermark(owner, sessionID, selectionToken)
+      void loadReview(owner, sessionID, selectionToken)
+    }
   }
 
   const refreshSessionGroups = async (owner: RemoteTransport) => {
@@ -2082,10 +2419,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const selectSession = async (sessionID: string, verified?: SessionInfoView) => {
-    cancelCapturedRefresh?.()
-    cancelCapturedRefresh = undefined
-    capturedRead = undefined
-    lastCapturedRead = -Infinity
+    resetCapturedRefresh()
     if (container.state.activeSessionID !== sessionID) clearImageSources()
     oversizedReads.forEach((controller) => controller.abort())
     oversizedReads.clear()
@@ -2100,7 +2434,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       cancelSearch = undefined
       sessionsToken += 1
       sessionPages = []
-      setState({ sessionQuery: "", sessionFilter: "all", sessions: [], advertised: [], sessionListStatus: "loading", sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false })
+      setState({ sessionQuery: "", sessionFilter: "all", sessions: [], advertised: [], sessionListStatus: "loading", sessionListNotice: undefined, sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false })
     }
     selectionReadyToken = undefined
     selectionFailedToken = undefined
@@ -2148,13 +2482,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (workspaceChanged || refreshList && container.state.selectedWorkspaceID !== undefined) {
       if (workspaceChanged && !resetSessionList) sessionsToken += 1
       sessionPages = []
-      setState({ ...(workspaceChanged ? { selectedWorkspaceID: group.id } : {}), sessions: [], advertised: [], sessionListStatus: "loading", sessionHasNext: false, sessionHasPrevious: false })
+      setState({ ...(workspaceChanged ? { selectedWorkspaceID: group.id } : {}), sessions: [], advertised: [], sessionListStatus: "loading", sessionListNotice: undefined, sessionHasNext: false, sessionHasPrevious: false })
       void loadSessions(sessionsToken)
     }
-    // Subscribe before the snapshot so events during the read are queued and then
-    // reconciled against the snapshot watermark instead of being lost.
-    const subscribed = await active.request("session.subscribe", { sessionID })
+    // The subscription is sent first and the snapshot and Session reads follow without waiting for it.
+    // Their results apply only once the subscription is confirmed, events that arrive after it are
+    // queued and reconciled against the snapshot watermark, and a watermark check after the snapshot
+    // applies covers events between the snapshot read and the subscription taking effect.
+    const subscribing = active.request("session.subscribe", { sessionID })
+    const snapshotRead = readSnapshotPayload(sessionID)
+    const confirmed = subscribing.then((outcome) => outcome.status === "ok")
+    const snapshotStage = Promise.withResolvers<boolean>()
+    const sessionReads = loadSessionReads(sessionID, token, undefined, confirmed)
+    const pendingInputs = loadPendingInputs(active, sessionID, token, snapshotStage.promise)
+    const subscribed = await subscribing
     if (subscribed.status !== "ok") {
+      snapshotStage.resolve(false)
       // The selection left the previous session behind, so its stream ends even when
       // this one is not available.
       if (subscribedSessionID !== undefined && subscribedSessionID !== sessionID) {
@@ -2169,6 +2512,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     if (token !== selectionToken || container.state.activeSessionID !== sessionID) {
+      snapshotStage.resolve(false)
       // A superseded selection registered a subscription this store no longer shows.
       releaseSubscription(active, sessionID)
       return
@@ -2186,10 +2530,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (teamWatching && (!sameFamily || container.state.team?.status !== "ready")) void loadTeam(active, token, rootID)
       if (sameFamily && activityWatching) void loadFamilyActivity(active, rootID)
       void loadCapturedChanges(active, sessionID, token)
-      await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(active, sessionID, token)])
+      void loadReview(active, sessionID, token)
+      snapshotStage.resolve(true)
+      await Promise.all([sessionReads, pendingInputs])
     }
     try {
-      const outcome = await readSnapshotPayload(sessionID)
+      const outcome = await snapshotRead
       if (token !== selectionToken || container.state.activeSessionID !== sessionID || outcome === undefined) return
       if (outcome.status !== "ok") {
         return await continueWithoutHistory(historyFailure(outcome))
@@ -2218,12 +2564,38 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         : container.state.selectedSessionInfo })
       void loadCompactionHistory(sessionID, token)
       void loadCapturedChanges(active, sessionID, token)
+      void loadReview(active, sessionID, token)
+      void confirmWatermark(active, sessionID, token)
       if (teamWatching && (!retained || container.state.team?.status !== "ready")) void loadTeam(active, token, teamRootID)
       if (retained && activityWatching) void loadFamilyActivity(active, teamRootID)
     } finally {
+      snapshotStage.resolve(true)
       if (hydration === owned) hydration = undefined
     }
-    await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(active, sessionID, token)])
+    await Promise.all([sessionReads, pendingInputs])
+  }
+
+  /** Resyncs when the Session logged events past the watermark applied at reply time, as when an event landed between a snapshot read and the subscription taking effect or while the connector or its event stream was away. Events still in transit are already applied by then and do not count. */
+  const confirmWatermark = async (owner: RemoteTransport, sessionID: string, token: number) => {
+    const asked = container.state.view?.watermark
+    if (asked === undefined) return
+    const outcome = await owner.request("session.log", { sessionID, input: { after: asked } })
+    if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
+    if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return
+    if (outcome.status !== "ok") {
+      void resyncSelected()
+      return
+    }
+    const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+    if (!Array.isArray(data) || data.length === 0) return
+    const seqs = data.flatMap((event) => {
+      const durable = typeof event === "object" && event !== null ? Reflect.get(event, "durable") : undefined
+      const seq = typeof durable === "object" && durable !== null ? Reflect.get(durable, "seq") : undefined
+      return typeof seq === "number" ? [seq] : []
+    })
+    const applied = container.state.view?.watermark
+    if (seqs.length === data.length && applied !== undefined && Math.max(...seqs) <= applied) return
+    void resyncSelected()
   }
 
   const resyncSelected = (): Promise<void> => {
@@ -2472,6 +2844,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     clearCatalogs()
     cancelStatusReload?.()
     cancelStatusReload = undefined
+    cancelSessionsFrameWindow?.()
+    cancelSessionsFrameWindow = undefined
+    sessionsFrameQueued = false
+    resetCapturedRefresh()
+    resetTaskCosts()
     statusReloadLocal = false
     carouselRefreshPending = false
     carouselRevision += 1
@@ -2500,7 +2877,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       selectedWorkspaceID: undefined,
       selectedSessionInfo: undefined,
       sessionListStatus: "idle",
+      sessionListNotice: undefined,
       sessionPageLoading: false,
+      sessionPaginationLoading: false,
       sessionHasNext: false,
       sessionHasPrevious: false,
       drafts: {},
@@ -2703,6 +3082,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           selectedWorkspaceID,
           sessionListStatus: "ready",
           sessionPageLoading: false,
+          sessionPaginationLoading: false,
           sessionHasNext: false,
           sessionHasPrevious: false,
           drafts,
@@ -2759,10 +3139,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       writeRememberedMachine(storage, deviceID)
       goalsInFlight.clear()
       capturedUnsupported = false
-      cancelCapturedRefresh?.()
-      cancelCapturedRefresh = undefined
-      capturedRead = undefined
-      lastCapturedRead = -Infinity
+      resetCapturedRefresh()
+      resetTaskCosts()
+      cancelSessionsFrameWindow?.()
+      cancelSessionsFrameWindow = undefined
+      sessionsFrameQueued = false
       const switching = container.state.activeDeviceID !== deviceID
       if (switching && container.state.activeDeviceID !== undefined) {
         clearPendingLatency()
@@ -2812,7 +3193,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         lastRelayDrop: container.state.activeDeviceID === deviceID ? container.state.lastRelayDrop : undefined,
         team: undefined, familyActivity: undefined, teamCues: [], todos: undefined,
         sessionGroups: [], selectedWorkspaceID: undefined, selectedSessionInfo: undefined, sessionQuery: "", sessionFilter: "all",
-        sessionListStatus: "idle", sessionRowsStale: false, sessionPageLoading: false, sessionHasNext: false, sessionHasPrevious: false,
+        sessionListStatus: "idle", sessionListNotice: undefined, sessionRowsStale: false, sessionPageLoading: false, sessionPaginationLoading: false, sessionHasNext: false, sessionHasPrevious: false,
         sessionCreation: creation?.status === "creating" ? { ...creation, status: "unknown", message: "The connection changed before creation settled. Check or retry this session explicitly." } : creation,
       })
       endAlerts(false, switching)
@@ -2824,21 +3205,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         onStatus: (status) => handleStatus(created, status),
         onSessionStatus: (status) => applyStatusFrame(created, status),
         onNotices: (frame) => applyNotices(created, frame, deviceID),
-        onSessions: () => {
-          if (!isCurrentConnection(created)) return
-          scheduleCapturedRefresh()
-          signalRecovery()
-          if (container.state.sessionListStatus === "ready" || (container.state.carouselSessions?.length ?? 0) > 0) {
-            carouselRevision += 1
-            carouselRefreshPending = true
-          }
-          cancelSearch?.()
-          cancelSearch = undefined
-          sessionsToken += 1
-          setState({ sessionListStatus: "loading" })
-          void refreshSessionGroups(created)
-          if (selectionReadyToken === selectionToken && subscribedSessionID === container.state.activeSessionID) void resyncSelected()
-        },
+        onSessions: () => applySessionsFrame(created),
         onEvents: (sessionID, events) => {
           if (!isCurrentConnection(created)) return
           for (const event of events) {
@@ -2917,7 +3284,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         ...(team.shellStatus === "loading" ? [loadTeamShells(owner, token, team.rootID)] : []),
         ...(team.sideChatStatus === "loading" ? [loadSideChats(owner, token, team.rootID)] : []),
         ...(!team.economicsUnsupported && team.tasks.some((task) => task.tokens === undefined) ? [loadTeamEconomics(owner, token, team.rootID,
-          team.tasks.filter((task) => task.tokens === undefined).slice(0, 15).map((task) => task.sessionID))] : []),
+          team.tasks.filter((task) => task.tokens === undefined).slice(0, 15).map((task) => task.sessionID), "diagnostics")] : []),
       ])
     },
     loadSelectedSubagentEconomics: async () => {
@@ -2929,7 +3296,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const token = selectionToken
       if (selectedEconomicsRead?.owner === owner && selectedEconomicsRead.token === token && selectedEconomicsRead.rootID === team.rootID && selectedEconomicsRead.childID === childID) return
       selectedEconomicsRead = { owner, token, rootID: team.rootID, childID }
-      await loadTeamEconomics(owner, token, team.rootID, [childID])
+      await loadTeamEconomics(owner, token, team.rootID, [childID], "both")
     },
     loadMoreSideChats: async () => {
       const owner = transport
@@ -2990,6 +3357,30 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return { status: "unknown", message: "Pin state could not be refreshed; check the task before retrying." }
       return { status: "ok", message: "" }
     },
+    continueRecovery: async (childID) => {
+      const owner = transport
+      const team = container.state.team
+      const itemID = team?.tasks.find((task) => task.sessionID === childID)?.stoppedRecovery?.itemID
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || itemID === undefined)
+        return { status: "failed", message: "This subagent has no stopped recovery to continue." }
+      const rootID = team.rootID
+      const token = selectionToken
+      const key = `${rootID}:${itemID}`
+      if (recoveryContinues.has(key)) return { status: "failed", message: "A Continue for this subagent is already being sent." }
+      recoveryContinues.add(key)
+      const outcome = await owner.request("session.review.decide", { sessionID: childID, input: { itemID, decision: { kind: "recovery", choice: "continue" } }, timeoutMs: 10_000 }).finally(() => recoveryContinues.delete(key))
+      if (token !== selectionToken || !isCurrentConnection(owner) || container.state.team?.rootID !== rootID)
+        return { status: "unknown", message: "The family changed; check this subagent before retrying." }
+      await loadTeam(owner, token, rootID, undefined, true)
+      if (container.state.activeSessionID !== undefined) await loadReview(owner, container.state.activeSessionID, token)
+      if (outcome.status !== "ok") {
+        const failure = teamActionFailure(outcome, "Continue subagent")
+        return outcome.status === "failed" && outcome.error.code === "outcome_unknown" ? { ...failure, status: "unknown" } : failure
+      }
+      if (container.state.team?.tasks.find((task) => task.sessionID === childID)?.stoppedRecovery?.itemID === itemID)
+        return { status: "unknown", message: "The Continue could not be confirmed; check the subagent before retrying." }
+      return { status: "ok", message: "" }
+    },
     killTeamShell: async (shellID) => {
       const owner = transport
       const team = container.state.team
@@ -3000,14 +3391,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const outcome = await owner.request("session.team.shell.kill", { sessionID: rootID, input: { shellID }, timeoutMs: 10_000 })
       if (token !== selectionToken || !isCurrentConnection(owner) || container.state.team?.rootID !== rootID) return { status: "unknown", message: "The family changed; check this shell before retrying." }
       if (outcome.status !== "ok") return teamActionFailure(outcome, "Kill shell")
-      setState({ team: { ...container.state.team, shells: container.state.team.shells.map((shell) => shell.id === shellID ? { ...shell, status: "killed" as const, completedAt: now() } : shell) } })
+      teamShellRead++
+      setState({ team: { ...container.state.team, shells: container.state.team.shells.filter((shell) => shell.id !== shellID) } })
       return { status: "ok", message: "" }
     },
     teamShellOutput: async (ownerID, shellID, cursor) => {
       const owner = transport
       const team = container.state.team
-      if (!teamWatching || owner === undefined || team?.shellStatus !== "ready" || !team.shells.some((shell) => shell.id === shellID && shell.ownerID === ownerID)) throw new Error("Shell is not in this family.")
+      if (!teamWatching || owner === undefined || team?.shellStatus !== "ready" ||
+        !team.shells.some((shell) => shell.id === shellID && shell.ownerID === ownerID) &&
+        !(openedTeamShell?.token === selectionToken && openedTeamShell.rootID === team.rootID && openedTeamShell.shellID === shellID && openedTeamShell.ownerID === ownerID)) throw new Error("Shell is not in this family.")
       const token = selectionToken
+      openedTeamShell = { rootID: team.rootID, ownerID, shellID, token }
       const outcome = await owner.request("session.shell.output", { sessionID: ownerID, input: { shellID, cursor: cursor ?? 0, limit: shellOutputPageLimit }, timeoutMs: 5_000 })
       if (token !== selectionToken || !isCurrentConnection(owner) || container.state.team?.rootID !== team.rootID) throw new Error("The family changed during the output read.")
       if (outcome.status !== "ok") throw new Error(singlePageFailure(outcome))
@@ -3037,7 +3432,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       cancelSearch?.()
       sessionsToken += 1
       sessionPages = []
-      setState({ selectedWorkspaceID: workspaceID, sessions: [], advertised: [], sessionListStatus: "loading", sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false })
+      setState({ selectedWorkspaceID: workspaceID, sessions: [], advertised: [], sessionListStatus: "loading", sessionListNotice: undefined, sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false })
       void loadSessions(sessionsToken)
     },
     searchSessions: (query, filter = container.state.sessionFilter) => {
@@ -3045,7 +3440,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (container.state.sessionQuery === query && container.state.sessionFilter === filter) return
       cancelSearch?.()
       sessionsToken += 1
-      setState({ sessionQuery: query, sessionFilter: filter, sessionListStatus: "loading", sessionRowsStale: container.state.sessions.length > 0, sessionHasNext: false, sessionHasPrevious: false })
+      setState({ sessionQuery: query, sessionFilter: filter, sessionListStatus: "loading", sessionListNotice: undefined, sessionRowsStale: container.state.sessions.length > 0, sessionHasNext: false, sessionHasPrevious: false })
       cancelSearch = schedule(() => {
         cancelSearch = undefined
         void loadSessions(sessionsToken)
@@ -3059,6 +3454,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const cursor = sessionPages[0]?.previous
       if (cursor !== undefined && container.state.sessionListStatus === "ready" && container.state.transport.kind === "open") await loadSessions(sessionsToken, cursor, "previous")
     },
+    setSessionListAnchor: (sessionID) => { sessionListAnchor = sessionID },
     setDraft: (sessionID, text) => {
       if (sessionID !== container.state.activeSessionID) return
       const queued = container.state.queuedPromptDrafts
@@ -3478,24 +3874,111 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const outcome = await request({ id: `form_cancel_${formID}_${now()}`, kind: "form", label: "Cancel form", state: "sending", sessionID, operation: "session.form.cancel", input: { formID } }, { sessionID })
       if (token === selectionToken && container.state.activeSessionID === sessionID) settleRequest(formID, outcome)
     },
-    setYolo: async (level) => {
+    setYolo: async (enabled) => {
       const sessionID = container.state.activeSessionID
       const token = selectionToken
       if (sessionID === undefined) return false
       const outcome = await request(
         {
-          id: `autonomy_${level}_${now()}`,
+          id: `autonomy_yolo_${now()}`,
           kind: "autonomy",
-          label: level === 0 ? "Standard mode" : `YOLO ${level}`,
+          label: enabled ? "YOLO on" : "YOLO off",
           state: "sending",
           sessionID,
           operation: "session.autonomy.set",
-          input: { yolo: level },
+          input: { yolo: enabled },
         },
         { sessionID },
       )
       applyAutonomyResponse(outcome, sessionID)
       return outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
+    },
+    setAutoPermission: async (enabled) => {
+      const sessionID = container.state.activeSessionID
+      const token = selectionToken
+      if (sessionID === undefined) return false
+      const outcome = await request(
+        {
+          id: `autonomy_auto_permission_${now()}`,
+          kind: "autonomy",
+          label: enabled ? "Auto-permission on" : "Auto-permission off",
+          state: "sending",
+          sessionID,
+          operation: "session.autonomy.set",
+          input: { autoPermission: enabled },
+        },
+        { sessionID },
+      )
+      applyAutonomyResponse(outcome, sessionID)
+      return outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
+    },
+    setAutoGuardrail: async (enabled) => {
+      const sessionID = container.state.activeSessionID
+      const token = selectionToken
+      if (sessionID === undefined) return false
+      const outcome = await request(
+        {
+          id: `autonomy_auto_guardrail_${now()}`,
+          kind: "autonomy",
+          label: enabled ? "Auto-guardrail on" : "Auto-guardrail off",
+          state: "sending",
+          sessionID,
+          operation: "session.autonomy.set",
+          input: { autoGuardrail: enabled },
+        },
+        { sessionID },
+      )
+      applyAutonomyResponse(outcome, sessionID)
+      return outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
+    },
+    setAutoAnswer: async (enabled) => {
+      const sessionID = container.state.activeSessionID
+      const token = selectionToken
+      if (sessionID === undefined) return false
+      const outcome = await request(
+        {
+          id: `autonomy_auto_answer_${now()}`,
+          kind: "autonomy",
+          label: enabled ? "Auto-answer on" : "Auto-answer off",
+          state: "sending",
+          sessionID,
+          operation: "session.autonomy.set",
+          input: { autoAnswer: enabled },
+        },
+        { sessionID },
+      )
+      applyAutonomyResponse(outcome, sessionID)
+      return outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
+    },
+    decideReview: async (itemID, decision) => {
+      const sessionID = container.state.activeSessionID
+      const owner = transport
+      const token = selectionToken
+      const item = container.state.view?.id === sessionID ? container.state.view?.review?.items.find((entry) => entry.itemID === itemID) : undefined
+      if (sessionID === undefined || owner === undefined || item === undefined || item.kind !== decision.kind) return false
+      const id = `review_${itemID}`
+      if (container.state.mutations.some((mutation) => mutation.id === id && mutation.state === "sending")) return false
+      const outcome = await request({ id, kind: "review", label: "Review decision", state: "sending", sessionID, operation: "session.review.decide", input: { itemID, decision } }, { sessionID })
+      if (token === selectionToken && isCurrentConnection(owner) && container.state.activeSessionID === sessionID) void loadReview(owner, sessionID, token)
+      return outcome.status === "ok"
+    },
+    reloadReview: async () => {
+      const sessionID = container.state.activeSessionID
+      if (sessionID !== undefined && transport !== undefined) await loadReview(transport, sessionID, selectionToken)
+    },
+    setSleep: async (sleep) => {
+      const sessionID = container.state.activeSessionID
+      const token = selectionToken
+      if (sessionID === undefined) return false
+      const outcome = await request(
+        { id: `autonomy_sleep_${now()}`, kind: "autonomy", label: sleep ? "Sleep" : "Wake", state: "sending", sessionID, operation: "session.autonomy.set", input: { sleep } },
+        { sessionID },
+      )
+      applyAutonomyResponse(outcome, sessionID)
+      const changed = outcome.status === "ok" && token === selectionToken && container.state.activeSessionID === sessionID
+      const scope = currentScope()
+      if (changed && scope !== undefined) void queryClient.invalidateQueries({ queryKey: remoteKeys.keepAwake(scope) }, { cancelRefetch: false })
+      return changed
     },
     setGoal: async (text) => {
       const sessionID = container.state.activeSessionID
@@ -3531,6 +4014,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ view: { ...view, autonomy } })
     },
     dispose: () => {
+      cancelSessionsFrameWindow?.()
+      cancelSessionsFrameWindow = undefined
+      sessionsFrameQueued = false
+      resetCapturedRefresh()
+      resetTaskCosts()
       clearPendingLatency()
       latency.dispose()
       goalsInFlight.clear()
@@ -3668,7 +4156,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const reloaded = await reloadSnapshot(sessionID, token)
     if (!isCurrentConnection(owner)) return
     await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token)])
-    if (isCurrentConnection(owner)) void loadCapturedChanges(owner, sessionID, token)
+    if (isCurrentConnection(owner)) {
+      void loadCapturedChanges(owner, sessionID, token)
+      void loadReview(owner, sessionID, token)
+    }
     if (!isCurrentConnection(owner)) return
     if (reloaded === "applied") {
       setState({ notice: "Reconnected. Session history reloaded read-only." })
@@ -3694,7 +4185,7 @@ export function notificationSessionTitle(state: {
     (state.selectedSessionInfo?.id === sessionID ? state.selectedSessionInfo.title : undefined)
 }
 
-export function readSessionInfo(value: unknown, options: { readonly running?: boolean; readonly attention?: boolean; readonly failed?: boolean } = {}): SessionInfoView | undefined {
+export function readSessionInfo(value: unknown, options: { readonly running?: boolean; readonly attention?: boolean; readonly failed?: boolean; readonly lost?: boolean } = {}): SessionInfoView | undefined {
   if (typeof value !== "object" || value === null) return undefined
   const record = value as Record<string, unknown>
   const id = typeof record.id === "string" && record.id.length > 0 ? record.id : undefined
@@ -3720,6 +4211,7 @@ export function readSessionInfo(value: unknown, options: { readonly running?: bo
     ...(options.running === undefined ? {} : { running: options.running }),
     ...(options.attention === undefined ? {} : { attention: options.attention }),
     ...(options.failed === undefined ? {} : { failed: options.failed }),
+    ...(options.lost === undefined ? {} : { lost: options.lost }),
   }
 }
 
@@ -3738,6 +4230,9 @@ function readTeamTask(value: unknown): TeamTaskView | undefined {
   const startedAt = typeof time === "object" && time !== null ? Reflect.get(time, "created") : undefined
   const updatedAt = typeof time === "object" && time !== null ? Reflect.get(time, "updated") : undefined
   const pinnedAt = Reflect.get(value, "pinnedAt")
+  const stoppedRecovery = Reflect.get(value, "stoppedRecovery")
+  const stoppedItemID = typeof stoppedRecovery === "object" && stoppedRecovery !== null ? Reflect.get(stoppedRecovery, "itemID") : undefined
+  const questionDeferred = typeof question === "object" && question !== null && Reflect.get(question, "deferred") === true
   if (typeof sessionID !== "string" || sessionID.length === 0 || typeof parentID !== "string" || parentID.length === 0 ||
     typeof description !== "string" || (agent !== undefined && typeof agent !== "string") ||
     (state !== "starting" && state !== "running" && state !== "waiting" && state !== "cancelling" &&
@@ -3749,7 +4244,8 @@ function readTeamTask(value: unknown): TeamTaskView | undefined {
     ...(model === undefined ? {} : { modelLabel: modelLabel(model) }), state, revision, updatedAt,
     ...(typeof startedAt === "number" && Number.isFinite(startedAt) ? { startedAt } : {}),
     ...(typeof pinnedAt === "number" && Number.isFinite(pinnedAt) ? { pinnedAt } : {}),
-    ...(typeof questionID === "string" && typeof questionText === "string" && state === "waiting" ? { question: { id: questionID, text: questionText } } : {}) }
+    ...(isRemoteReviewItemID(stoppedItemID) ? { stoppedRecovery: { itemID: stoppedItemID } } : {}),
+    ...(typeof questionID === "string" && typeof questionText === "string" && state === "waiting" ? { question: { id: questionID, text: questionText, ...(questionDeferred ? { deferred: true as const } : {}) } } : {}) }
 }
 
 function readTeamEconomics(value: unknown): (Pick<TeamTaskView, "sessionID" | "cacheHitRatio" | "cacheRead" | "cacheWrite" | "contextTotal" | "contextLimit" | "cost" | "tokens">) | undefined {
@@ -3777,9 +4273,11 @@ function readTeamEconomics(value: unknown): (Pick<TeamTaskView, "sessionID" | "c
   }
 }
 
-function retainedEconomics(task: TeamTaskView | undefined): Pick<TeamTaskView, "cacheHitRatio" | "cacheRead" | "cacheWrite" | "contextTotal" | "contextLimit" | "cost" | "tokens"> {
+function retainedEconomics(task: TeamTaskView | undefined): Pick<TeamTaskView, "cacheHitRatio" | "cacheRead" | "cacheWrite" | "contextTotal" | "contextLimit" | "cost" | "tokens" | "accounting" | "accountingUnavailable"> {
   if (task === undefined) return {}
   return {
+    ...(task.accounting === undefined ? {} : { accounting: task.accounting }),
+    ...(task.accountingUnavailable === undefined ? {} : { accountingUnavailable: task.accountingUnavailable }),
     ...(task.cacheHitRatio === undefined ? {} : { cacheHitRatio: task.cacheHitRatio }),
     ...(task.cacheRead === undefined ? {} : { cacheRead: task.cacheRead }),
     ...(task.cacheWrite === undefined ? {} : { cacheWrite: task.cacheWrite }),
@@ -3794,13 +4292,15 @@ function readTeamShell(value: unknown): TeamView["shells"][number] | undefined {
   if (typeof value !== "object" || value === null) return undefined
   const id = Reflect.get(value, "id")
   const ownerID = Reflect.get(value, "ownerID")
+  const ownerAgent = Reflect.get(value, "ownerAgent")
+  const ownerTitle = Reflect.get(value, "ownerTitle")
   const command = Reflect.get(value, "command")
   const status = Reflect.get(value, "status")
   const startedAt = Reflect.get(value, "startedAt")
   const completedAt = Reflect.get(value, "completedAt")
   if (typeof id !== "string" || typeof ownerID !== "string" || typeof command !== "string" ||
     !["running", "exited", "timeout", "memory-limit", "killed"].includes(status) || typeof startedAt !== "number" || !Number.isFinite(startedAt)) return undefined
-  return { id, ownerID, command, status,
+  return { id, ownerID, ...(typeof ownerAgent === "string" ? { ownerAgent } : {}), ...(typeof ownerTitle === "string" ? { ownerTitle } : {}), command, status,
     startedAt, ...(typeof completedAt === "number" && Number.isFinite(completedAt) ? { completedAt } : {}) } as TeamView["shells"][number]
 }
 
@@ -3821,11 +4321,13 @@ export function parseSessionStatus(payload: unknown): RemoteStoreState["sessionS
   const attention = Reflect.get(body, "attention")
   const outstanding = Reflect.get(body, "outstanding")
   const failed = Reflect.get(body, "failed")
+  const lost = Reflect.get(body, "lost")
   if (!Array.isArray(running) || !running.every((id) => typeof id === "string" && id.startsWith("ses_")) ||
     !Array.isArray(attention) || !attention.every((id) => typeof id === "string" && id.startsWith("ses_")) ||
     (outstanding !== undefined && (!Array.isArray(outstanding) || !outstanding.every((id) => typeof id === "string" && id.startsWith("ses_")))) ||
-    (failed !== undefined && (!Array.isArray(failed) || !failed.every((id) => typeof id === "string" && id.startsWith("ses_"))))) return undefined
-  return { running: new Set(running), attention: new Set(attention), outstanding: new Set(outstanding ?? []), failed: new Set(failed ?? []) }
+    (failed !== undefined && (!Array.isArray(failed) || !failed.every((id) => typeof id === "string" && id.startsWith("ses_")))) ||
+    (lost !== undefined && (!Array.isArray(lost) || !lost.every((id) => typeof id === "string" && id.startsWith("ses_"))))) return undefined
+  return { running: new Set(running), attention: new Set(attention), outstanding: new Set(outstanding ?? []), failed: new Set(failed ?? []), lost: new Set(lost ?? []) }
 }
 
 function validTelemetryConsent(value: unknown): value is RemoteTelemetryConsent {

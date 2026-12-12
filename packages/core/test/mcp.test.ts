@@ -15,11 +15,14 @@ import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { EventRuntime } from "@ycoding-ai/core/event"
 import { Form } from "@ycoding-ai/core/form"
+import { Decision } from "@ycoding-ai/core/decision"
+import { Database } from "@ycoding-ai/core/database/database"
 import { Integration } from "@ycoding-ai/core/integration"
 import { Location } from "@ycoding-ai/core/location"
 import { MCP } from "@ycoding-ai/core/mcp/index"
 import { MCPClient } from "@ycoding-ai/core/mcp/client"
 import { Permission } from "@ycoding-ai/core/permission"
+import { Hash } from "@ycoding-ai/core/util/hash"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { Session } from "@ycoding-ai/core/session"
 import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
@@ -184,8 +187,12 @@ function resourceMcpLayer(
   const unusedIntegration = () => Effect.die("unused integration service")
   return MCP.layer.pipe(
     Layer.provideMerge(Form.layer),
+    Layer.provideMerge(
+      Layer.mock(Decision.Service, { evaluate: () => Effect.die("MCP forms must not request judgments") }),
+    ),
     Layer.provide(
       Layer.mergeAll(
+        Database.layer({ path: ":memory:" }),
         Layer.succeed(
           Config.Service,
           Config.Service.of({ diagnostics: () => Effect.succeed([]),
@@ -296,6 +303,7 @@ const permissions = Layer.mock(Permission.Service, {
     }),
 })
 const guardrail = Layer.mock(SessionGuardrail.Service, {
+  reviewPolicy: { enabled: true, decideReviews: false, decideHardReviews: true },
   assert: () => Effect.succeed({ release: Effect.void }),
 })
 const events = Layer.mock(EventRuntime.Service, { subscribe: () => Stream.never })
@@ -987,7 +995,7 @@ it.effect("waits for permission before calling an MCP tool", () =>
       action: "demo_search",
       resources: ["*"],
       save: ["*"],
-      metadata: {},
+      metadata: { operationDigest: Hash.json({ server: "demo", tool: "search", arguments: {} }) },
       sessionID: Session.ID.make("ses_mcp_permission"),
       agent: toolIdentity.agent,
       source: {

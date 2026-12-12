@@ -18,8 +18,9 @@ Latency and client-timing telemetry stays in local SQLite and is disabled until 
 ## Why YCoding
 
 - **Durable Sessions.** History, pending prompts, todos, and subagents survive restarts and reconnects. Steer a running Session or queue work for when it goes idle.
-- **Autonomy you choose.** YOLO 0 is manual; 1 auto-approves ask permissions and ordinary guardrail reviews; 2 also answers questions/forms; 3 keeps its numeric level and currently behaves like 2. Set a `/goal` to continue until completion, stop, or exhausted attempts, with automatic answers and ask permissions even at YOLO 0.
-- **Guardrails across the whole Session family.** High-impact actions such as writes outside the workspace, force pushes, or destructive commands require review in the main Session and every subagent. Ordinary reviews auto-approve at YOLO 1-3; hard reviews always need a human, even at YOLO 3.
+- **Autonomy you choose.** Four independent switches, all off by default: `/yolo on` lets a hidden helper model evaluate requests that nothing else settled; `/auto-permission on` auto-approves ask permissions by rule; `/auto-guardrail on` auto-approves ordinary standard guardrail reviews while you are awake; `/auto-answer on` supplies only valid explicit default or rule-based answers to questions and forms in that Session. YOLO never rewrites or gates the other three. Set a `/goal` to continue until completion, stop, or exhausted attempts; a goal approves no permissions, settles no reviews, and answers no questions.
+- **Guardrails across the whole Session family.** High-impact actions require review in the main Session and every subagent. Explicit denies, caps, and permission ceilings block before any automation. By default, unresolved permission asks and guardrail reviews receive baseline assessment from a hidden helper model through the graded Decision API — no Session flag needed; set `guardrails.decide_reviews: false` to turn that off. Each assessment ends in allow, deny, or escalate with a reason, judging the actual action and its targets, not just its path. A hard review can be model-denied or escalated, never model-approved; approval is yours alone, and a proven false-positive match is reclassified instead. Anything unsettled comes to you with its reason, or waits in the review box while you sleep.
+- **Work while you sleep.** `/sleep` durably marks the family asleep and holds macOS keep-awake, including lid-closed control. Asleep, deterministic guardrail auto-approval stops; enabled model evaluation still settles confident requests, and everything else waits in the review box. Each switch is independent. `/wake` or any user prompt ends sleep. `/keep-awake` controls the manual machine preference; a sleeping family keeps its hold. Run `ycoding keep-awake setup` once to let keep-awake disable system sleep, so a closed-lid Mac on battery stays awake until the battery runs out. Watch battery drain and heat with the lid closed.
 - **Background subagents.** Delegate work to durable child Sessions that inherit your permission limits, and watch their progress in the Session rail.
 - **Use your accounts side by side.** Keep several named profiles per provider — API keys or subscription sign-ins such as Claude Code, ChatGPT, or GitHub Copilot — and pick one per Session or subagent with `profile#provider/model#variant`. See [provider profiles](./docs/configuration.md#provider-profiles).
 - **Many providers.** OpenAI, Anthropic, Google, GitHub Copilot, Muse (Meta), OpenRouter, xAI, Amazon Bedrock, Azure, Mistral, Groq, and more, plus any OpenAI-compatible endpoint.
@@ -76,6 +77,21 @@ ycoding remote connect
 
 See [remote workspace](https://ycoding.althenia.app/docs/usage/remote) for sign-in options, recovery, and connection states.
 
+### Relay MCP
+
+Relay MCP is an opt-in way for an MCP client such as ChatGPT to control the Sessions on a connected machine through the same relay. It is off by default, and connecting the machine does not enable it. Turn it on with `ycoding remote mcp on` or the TUI **Relay MCP** toggle, then add the URL printed by `ycoding remote mcp status` (`<relay origin>/api/mcp/devices/<device ID>`) to the client.
+
+```sh
+ycoding remote mcp on
+ycoding remote mcp status
+ycoding remote mcp off
+```
+
+> [!WARNING]
+> An approved client acts on every existing and future Session on the machine with the same abilities as the web workspace, including persistent Always approvals where YCoding offers them and YOLO changes, and it can start a Session in any existing folder below your home directory. Each client needs a fresh Google sign-in by an allowlisted owner and an explicit approval. `ycoding remote mcp off` or disconnecting revokes every client.
+
+It exposes the closed remote tool surface on MCP revision 2026-07-28, including a fixed UI/PNG feasibility demo, explicitly registered local HTTP apps, and Session webhook Events. Registered apps remain bound to one Session, client grant, literal-loopback port, and route/method allowlist; registration does not make the service public. Embedded presentation requires separately configured isolated HTTPS origins and host iframe support. Actual-chat rendering and native-file delivery remain unverified. The demo is not a general artifact pipeline: arbitrary Session artifacts, PDFs, and complete proposal bundles are outside its contract. See [registered HTTP apps](specs/local-http-apps.md), [MCP Events](specs/mcp-events.md), and [relay deployment](docs/remote-deployment.md#relay-mcp). This is separate from the localhost task interface below.
+
 ## Guardrails
 
 Permissions decide what an agent may attempt; guardrails review or deny high-impact operations across the main Session and its subagents. An approval never overrides an explicit permission denial or a built-in catastrophic denial.
@@ -129,3 +145,7 @@ See [contributing guidance](./AGENTS.md) for targeted tests, repository checks, 
 ## License
 
 YCoding is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for the upstream MIT notice it retains.
+
+### Remote task MCP
+
+`ycoding mcp serve` exposes an opt-in, single-owner OAuth-protected task interface through a separate localhost listener. Start, inspect, list, and cancel durable coding Sessions in isolated Git worktrees. See [Task MCP setup](docs/task-mcp.md) for external OAuth and Cloudflare Tunnel requirements.

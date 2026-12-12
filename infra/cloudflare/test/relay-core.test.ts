@@ -384,6 +384,17 @@ describe("relay core: role separation", () => {
     ])
   })
 
+  test("lost background results retain their reason in status and alerts", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: [] }))
+    const frame = { type: "status", running: [], attention: ["ses_lost"], lost: ["ses_lost"] }
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify(frame))
+    expect(h.messagesTo("client-1").at(-1)).toEqual(frame)
+    expect(h.storedStatus()).toEqual(frame)
+    expect(h.pushed).toEqual([{ accountID: "usr_1", category: "approval-requested", sessionID: "ses_lost", deviceID: "dev_1", noticeID: "ntc_1", need: "lost" }])
+  })
+
   test("alerts carry the Session title and what each Session needs from the frame that admitted them", async () => {
     const h = harness({ withoutPush: true })
     await attachBoth(h)
@@ -2014,7 +2025,7 @@ describe("relay core: one System alert owner per browser", () => {
       const auth = createD1AuthStore(sqliteD1(database))
       const push = createD1PushStore(sqliteD1(database))
       await push.upsert("usr_1", "browser-1", { endpoint: "https://fcm.googleapis.com/send/synthetic", keys: { p256dh: "synthetic", auth: "synthetic" },
-        categories: { "agent-completed": true, "approval-requested": true, "machine-offline": true } }, 1)
+        categories: { "agent-completed": true, "approval-requested": true, "machine-offline": true, "quota-pace": true } }, 1)
       const h = harness({ database, authorityTtlMs: 5_000, pushOutcomes: async () => (await push.list("usr_1")).map((row) => ({ owner: row.browserSessionID, outcome: "accepted" })) })
       const service = createAuthService(auth, { now: h.at })
       h.setClientAuthorityRead(() => service.authorizeClientCommand("browser-1", "dev_1"))

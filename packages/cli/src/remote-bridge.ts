@@ -1,12 +1,17 @@
 export * as RemoteBridge from "./remote-bridge"
+import { parseMcpRequest, parseMcpStateAck, parsePreviewAllocateAck, parsePreviewLeaseAck, parsePreviewRequest, parsePreviewStateAck, type McpRequest, type PreviewAllocateAck, type PreviewLeaseAck, type PreviewRequest, type PreviewStateAck, type RemoteMcpEvents } from "@ycoding-ai/remote"
+import type { RemoteMcpHost, RemoteMcpPreference } from "./remote-mcp-host"
 
 import {
   RemoteCloseCode,
   RemoteLimits,
   parseRelayToAgentMessage,
+  parseAgentMessage,
+  quotaKey,
   alertTitle,
   type RemoteAttentionNeed,
   type RemoteRequest,
+  type RemoteQuota,
   serializeResponse,
   serializeSessions,
   serializeStatus,
@@ -19,11 +24,15 @@ import { agentURL } from "./remote-config"
 import {
   createSessionRegistry,
   createOperationCache,
+  markSessionActivity,
+  resetSessionActivity,
   createAttachmentUploads,
   attentionDetails,
   createSubscriptions,
   executeRemoteOperation,
+  successFrames,
   sessionStatus,
+  lossOnly,
   type OperationCache,
   type SessionRegistry,
   type SubscriptionRegistry,
@@ -32,7 +41,12 @@ import type { LocalEventStream, LocalServer } from "./remote-local"
 import { RemoteScheduler } from "./remote-scheduler"
 import { CloudflareRemoteTransport } from "./remote-transport"
 import { SessionWorkCompletion } from "@ycoding-ai/schema/session-work-completion"
+import { ProviderUsage } from "@ycoding-ai/schema/provider-usage"
 import { Schema } from "effect"
+import { McpEvents } from "@ycoding-ai/schema/mcp-events"
+import type { RemoteConnection } from "@ycoding-ai/server/remote-connection"
+import { RemoteMcpAuthorization } from "./remote-mcp-authorization"
+import type { RemoteAppPreviewHost } from "./remote-app-preview"
 
 // The local relay agent. It dials out to the relay over WSS and never listens,
 // never proxies a caller-supplied URL or method, and never follows a remote
@@ -63,6 +77,7 @@ export type ConnectionInput = {
 export type BridgeCredentials = { readonly accessToken: string; readonly accessExpiresAt: number }
 
 export type RemoteBridgeOptions = {
+  readonly mcp?: { readonly host: RemoteMcpHost; readonly resource: string; readonly deviceID: string; readonly home: string; readonly authorizationFetch?: RemoteMcpAuthorization.Fetcher; readonly appPreview?: RemoteAppPreviewHost.Config }
   /** Enrolled relay origin. Device credentials are only ever sent here. */
   readonly relayURL: string
   readonly local: LocalServer
@@ -75,6 +90,8 @@ export type RemoteBridgeOptions = {
   readonly eventRetryMaxMs?: number
   readonly authRetryWindowMs?: number
   readonly conflictRetryMs?: number
+  /** Minimum spacing between Session-list invalidation frames; changes inside the window share one trailing frame. */
+  readonly advertiseCoalesceMs?: number
   readonly now?: () => number
   readonly onDiagnostic?: RemoteDiagnostic
   readonly onTerminal?: (message: string, retryable?: boolean) => void
@@ -86,19 +103,31 @@ const defaults = {
   eventRetryMaxMs: 30_000,
   authRetryWindowMs: 30_000,
   conflictRetryMs: 60_000,
+  advertiseCoalesceMs: 1_000,
   rotateBeforeExpiryMs: 60_000,
 }
+const verifyWindowMs = 5_000
 
 export type BridgeState = "idle" | "live" | "terminal" | "closed"
 
 const terminalCloseCodes: readonly number[] = [RemoteCloseCode.unauthorized, RemoteCloseCode.forbidden]
 const maxPendingEvents = 4_096
+const maxPendingQuotas = 256
 const slowRequestMs = 1_000
+const authorizationLogIntervalMs = 60_000
 const agentFrameIntervalMs = 25
 const interactiveCoalesceMs = 40
 const backgroundCoalesceMs = 750
 
 export class RemoteAgent {
+  readonly mcpEvents: RemoteConnection.EventAuthorization
+  private credential?: BridgeCredentials
+  private readonly mcpAcknowledgements = new Map<string, { state: RemoteMcpPreference; resolve: () => void; reject: () => void }>()
+  private mcpServer?: Promise<ReturnType<typeof import("./remote-mcp")["createRemoteMcp"]>>
+  private mcpCleanup = Promise.resolve()
+  private previewHost?: RemoteAppPreviewHost.Host
+  private previewEnabled = false
+  private readonly previewAcks = new Map<string, (ack: PreviewStateAck | PreviewAllocateAck | PreviewLeaseAck | undefined) => void>()
   private readonly registry: SessionRegistry
   private readonly subscriptions: SubscriptionRegistry
   private uploads = createAttachmentUploads()
@@ -110,6 +139,9 @@ export class RemoteAgent {
   private readonly authRetryWindowMs: number
 
   private connection?: RelayConnection
+  private readonly relayAuthorization?: (request: RemoteMcpEvents.AuthorizationRequest, signal?: AbortSignal) => Promise<RemoteMcpEvents.AuthorizationResponse>
+  private capabilityProbe?: { readonly connection: RelayConnection | undefined; readonly signal: AbortSignal; readonly probe: Promise<boolean> }
+  private readonly authorizationLogged = new Map<string, number>()
   private state: BridgeState = "idle"
   private generation = 0
   private readonly lifetime = new AbortController()
@@ -120,6 +152,8 @@ export class RemoteAgent {
   private refreshTimer?: ReturnType<typeof setTimeout>
   private retryTimer?: ReturnType<typeof setTimeout>
   private statusTimer?: ReturnType<typeof setTimeout>
+  private advertiseTimer?: ReturnType<typeof setTimeout>
+  private advertiseDirty = false
   private statusReading?: RelayConnection
   private statusOwner?: object
   private statusRetryAttempt = 0
@@ -141,12 +175,70 @@ export class RemoteAgent {
   private eventStarting = false
   private eventStreamGeneration = 0
   private readonly inFlight = new Map<string, AbortController>()
+  private readonly quotas = new Map<string, { readonly quota: RemoteQuota; sent?: object; attempt?: object }>()
+  private readonly settledQuotas = new Map<string, number>()
   private eventRetryAttempt = 0
+  private eventStreamFailed = false
   private terminalReason?: string
   private readonly scheduler: RemoteScheduler.Scheduler
 
   constructor(private readonly options: RemoteBridgeOptions) {
     this.now = options.now ?? Date.now
+    const mcp = options.mcp
+    const authorization = mcp === undefined ? undefined : RemoteMcpAuthorization.create({
+      relayURL: options.relayURL,
+      deviceID: mcp.deviceID,
+      credential: () => this.credential,
+      allowed: (epoch) => this.connected && mcp.host.allowed(epoch ?? mcp.host.advertisement().epoch),
+      signal: () => mcp.host.authorizationSignal(),
+      now: this.now,
+      ...(mcp.authorizationFetch === undefined ? {} : { fetcher: mcp.authorizationFetch }),
+    })
+    const unavailable = () => new McpEvents.Failure({ category: "unavailable", reason: "authorization_unavailable" })
+    this.relayAuthorization = authorization === undefined ? undefined : (request, signal) =>
+      authorization.authorize(request, signal).catch((error: unknown) => {
+        this.authorizationFailed(request.action, error)
+        throw error
+      })
+    const authorize = async (request: RemoteMcpEvents.AuthorizationRequest, signal?: AbortSignal) => {
+      if (this.relayAuthorization === undefined) throw unavailable()
+      const response = await this.relayAuthorization(request, signal).catch(() => { throw unavailable() })
+      if (response.action === "capabilities") throw unavailable()
+      if (!response.authorized) throw new McpEvents.Failure({
+        category: response.reason === "unavailable" ? "unavailable" : "unauthorized",
+        reason: response.reason === "unavailable" ? "authorization_unavailable" : "grant_revoked",
+      })
+      return response
+    }
+    this.mcpEvents = {
+      capabilities: async () => {
+        if (authorization === undefined || mcp === undefined) return false
+        const signal = mcp.host.authorizationSignal()
+        const held = this.capabilityProbe
+        if (held !== undefined && held.connection === this.connection && held.signal === signal && !signal.aborted) return held.probe
+        const probe: Promise<boolean> = authorization.authorize({ action: "capabilities" })
+          .then((response) => response.action === "capabilities" && response.supported, (error: unknown) => {
+            this.authorizationFailed("capabilities", error)
+            return false
+          })
+          .then((supported) => {
+            if (!supported && this.capabilityProbe?.probe === probe) this.capabilityProbe = undefined
+            return supported
+          })
+        this.capabilityProbe = { connection: this.connection, signal, probe }
+        return probe
+      },
+      resolve: (context, signal) => authorize({ action: "resolve", ...context }, signal)
+        .then((response) => ({ grantID: response.grantID, expiresAt: response.expiresAt })),
+      check: async (principal, signal) => {
+        const response = await authorize({
+          action: "check", grantID: principal.grantID, epoch: principal.epoch,
+          principal: { ownerID: principal.ownerID, deviceID: principal.deviceID, clientID: principal.clientID },
+        }, signal)
+        if (mcp === undefined) throw unavailable()
+        return { expiresAt: response.expiresAt, signal: mcp.host.authorizationSignal() }
+      },
+    }
     this.cache = createOperationCache(this.now)
     this.refreshIntervalMs = options.refreshIntervalMs ?? defaults.refreshIntervalMs
     this.eventRetryInitialMs = options.eventRetryInitialMs ?? defaults.eventRetryInitialMs
@@ -154,7 +246,9 @@ export class RemoteAgent {
     this.authRetryWindowMs = options.authRetryWindowMs ?? defaults.authRetryWindowMs
     this.registry = createSessionRegistry({
       local: options.local,
-      onChange: () => { void this.advertise(); this.attentionStatus = undefined; this.attentionGeneration++; this.failuresHydrated = false; this.failureGeneration++; this.scheduleStatus() },
+      verifyWindowMs,
+      now: this.now,
+      onChange: () => { this.advertise(); this.attentionStatus = undefined; this.attentionGeneration++; this.failuresHydrated = false; this.failureGeneration++; this.scheduleStatus() },
     })
     this.subscriptions = createSubscriptions()
     this.scheduler = new RemoteScheduler.Scheduler({
@@ -181,6 +275,17 @@ export class RemoteAgent {
 
   private setConnected(connected: boolean) {
     this.connected = connected
+    this.capabilityProbe = undefined
+    if (!connected) {
+      this.credential = undefined
+      this.previewEnabled = false
+      for (const settle of this.previewAcks.values()) settle(undefined)
+      this.previewAcks.clear()
+      this.clearMcpApps()
+      this.options.mcp?.host.detach()
+      for (const pending of this.mcpAcknowledgements.values()) pending.reject()
+      this.mcpAcknowledgements.clear()
+    }
     this.listeners.forEach((listener) => listener(connected))
   }
 
@@ -208,12 +313,17 @@ export class RemoteAgent {
     this.scheduler.reset()
     this.abortRequests()
     this.uploads.clear()
+    this.quotas.clear()
+    this.settledQuotas.clear()
     const connection = this.connection
     this.connection = undefined
     try {
       await this.stopEventStream()
     } finally {
       await connection?.disconnect(code, reason)
+      await this.mcpCleanup
+      await (await this.mcpServer)?.close()
+      this.previewHost?.close()
     }
   }
 
@@ -221,6 +331,7 @@ export class RemoteAgent {
   async republish(): Promise<void> {
     if (this.state !== "live") return
     await this.registry.refresh()
+    await this.sendQuotas(true)
   }
 
   private async openConnection() {
@@ -228,21 +339,26 @@ export class RemoteAgent {
     const cycle = this.generation
     const credentials = await this.options.credentials(this.lifetime.signal)
     if (cycle !== this.generation) return
+    this.credential = credentials
     this.accessExpiresAt = credentials.accessExpiresAt
     const connection = (this.options.createConnection ?? createRelayConnection)({
       url: agentURL(this.options.relayURL),
       accessToken: credentials.accessToken,
       onOpen: () => {
         if (this.connection !== connection || cycle !== this.generation) return
+        this.credential = credentials
         this.setConnected(true)
         this.resetStatusRetry()
         this.resetCompletionRetry()
         this.statusOwner = {}
         this.scheduler.reset()
+        if (this.options.mcp) void this.options.mcp.host.attach(this.options.mcp.resource, (state) => this.sendMcpState(state))
+        void this.advertisePreview(connection)
         this.subscriptions.clear()
         this.uploads.clear()
         this.uploads = createAttachmentUploads()
-        void this.advertise()
+        this.resetAdvertise()
+        this.advertise()
         this.lastStatus = undefined
         this.attentionStatus = undefined
         this.attentionGeneration++
@@ -256,6 +372,7 @@ export class RemoteAgent {
         this.completionDirty = false
         void this.sendStatus()
         void this.sendCompletions()
+        void this.sendQuotas()
         this.syncEventStream()
       },
       onClose: (code, reason) => { if (this.connection === connection) this.onConnectionClosed(code, reason) },
@@ -279,9 +396,42 @@ export class RemoteAgent {
   }
 
   private onFrame(frame: unknown) {
+    const raw = typeof frame === "string" ? frame : JSON.stringify(frame)
+    const acknowledgement = parseMcpStateAck(raw)
+    if (acknowledgement) {
+      const pending = this.mcpAcknowledgements.get(acknowledgement.id)
+      if (pending && pending.state.epoch === acknowledgement.epoch && pending.state.enabled === acknowledgement.enabled) {
+        this.mcpAcknowledgements.delete(acknowledgement.id)
+        pending.resolve()
+      }
+      return
+    }
+    const previewAck = parsePreviewStateAck(raw) ?? parsePreviewAllocateAck(raw) ?? parsePreviewLeaseAck(raw)
+    if (previewAck) {
+      this.previewAcks.get(previewAck.id)?.(previewAck)
+      return
+    }
+    const preview = parsePreviewRequest(raw)
+    if (preview) {
+      const controller = new AbortController()
+      this.inFlight.set(preview.id, controller)
+      void this.handlePreviewRequest(preview, controller)
+      return
+    }
+    const mcp = parseMcpRequest(raw)
+    if (mcp && this.options.mcp) {
+      if (this.inFlight.has(mcp.id)) {
+        this.diagnostic("ignored a repeated MCP request ID while the first is in flight")
+        return
+      }
+      const controller = new AbortController()
+      this.inFlight.set(mcp.id, controller)
+      void this.handleMcpRequest(mcp, controller)
+      return
+    }
     // The transport already decoded the frame; re-encoding runs the shared parser
     // so no frame reaches the local server without contract validation.
-    const parsed = parseRelayToAgentMessage(typeof frame === "string" ? frame : JSON.stringify(frame))
+    const parsed = parseRelayToAgentMessage(raw)
     if (!parsed.ok) {
       if (parsed.id !== undefined)
         void this.send(serializeResponse({ type: "response", id: parsed.id, ok: false, error: parsed.error }), this.connection)
@@ -299,6 +449,18 @@ export class RemoteAgent {
       return
     }
     if (parsed.value.type === "cancel") { this.inFlight.get(parsed.value.id)?.abort(); return }
+    if (parsed.value.type === "quota.result") {
+      const key = quotaKey(parsed.value)
+      const pending = this.quotas.get(key)
+      if (!pending) return
+      pending.sent = undefined
+      if (parsed.value.status === "settled") {
+        this.quotas.delete(key)
+        this.settledQuotas.set(key, pending.quota.resetAt + 60_000)
+        while (this.settledQuotas.size > maxPendingQuotas) this.settledQuotas.delete(this.settledQuotas.keys().next().value!)
+      }
+      return
+    }
     if (parsed.value.type !== "request") return
     const controller = new AbortController()
     this.inFlight.set(parsed.value.id, controller)
@@ -342,6 +504,175 @@ export class RemoteAgent {
     this.inFlight.clear()
   }
 
+  private async sendMcpState(state: RemoteMcpPreference) {
+    if (!state.enabled) await this.clearMcpApps()
+    const id = crypto.randomUUID()
+    const result = Promise.withResolvers<void>()
+    const timeout = setTimeout(() => result.reject(new Error("Relay MCP acknowledgement timed out")), 5_000)
+    this.mcpAcknowledgements.set(id, { state, resolve: () => result.resolve(), reject: () => result.reject(new Error("Remote disconnected")) })
+    try {
+      if (!await this.send(JSON.stringify({ type: "mcp.state", id, ...state }))) result.reject(new Error("Remote disconnected"))
+      await result.promise
+    } finally {
+      clearTimeout(timeout)
+      this.mcpAcknowledgements.delete(id)
+    }
+  }
+
+  private clearMcpApps() {
+    const server = this.mcpServer
+    if (server === undefined) return this.mcpCleanup
+    this.mcpCleanup = Promise.all([this.mcpCleanup, server.then((value) => value.clearApps())])
+      .then(() => {}, () => this.diagnostic("Could not clear local app registrations"))
+    return this.mcpCleanup
+  }
+
+  private async handleMcpRequest(request: McpRequest, controller: AbortController) {
+    const owner = this.connection
+    const mcp = this.options.mcp
+    try {
+      if (!mcp || request.input.principal.deviceID !== mcp.deviceID || !mcp.host.allowed(request.input.epoch)) {
+        await this.send(serializeResponse({ type: "response", id: request.id, ok: false, error: { code: "forbidden", message: "Relay MCP is off or its authorization epoch changed" } }), owner)
+        return
+      }
+      this.mcpServer ??= (async () => {
+        const { createRemoteMcp } = await import("./remote-mcp")
+        const { RemoteLocalApp } = await import("./remote-local-app")
+        const { RemoteMcpApps } = await import("./remote-mcp-apps")
+        const { RemoteAppPreviewHost } = await import("./remote-app-preview")
+        const authorize = async (scope: McpEvents.Principal, signal: AbortSignal) => this.mcpEvents.check(scope, signal)
+          .then((result) => !result.signal.aborted && result.expiresAt > this.now(), () => false)
+        const appAuthorization = async (request: RemoteMcpEvents.AuthorizationRequest, signal: AbortSignal) => {
+          if (this.relayAuthorization === undefined) throw new RemoteMcpApps.Error("access_unavailable")
+          const response = await this.relayAuthorization(request, signal).catch((error: unknown) => {
+            throw new RemoteMcpApps.Error(transientAuthorization(error) ?? "access_unavailable")
+          })
+          if (response.action === "capabilities") throw new RemoteMcpApps.Error("access_unavailable")
+          if (!response.authorized) throw new RemoteMcpApps.Error(response.reason === "unavailable" ? "authorization_unavailable" : "access_unavailable")
+          return response
+        }
+        const registry = RemoteLocalApp.create({
+          now: this.now,
+          verifySession: async (sessionID) => await this.registry.renew(sessionID) !== undefined,
+          authorize: async (scope, signal) => {
+            await appAuthorization({
+              action: "check", grantID: scope.grantID, epoch: scope.epoch,
+              principal: { ownerID: scope.ownerID, deviceID: scope.deviceID, clientID: scope.clientID },
+            }, signal).catch((error: unknown) => {
+              const reason = error instanceof RemoteMcpApps.Error ? error.reason : undefined
+              throw new RemoteLocalApp.Error(reason === "rate_limited" || reason === "authorization_unavailable" ? reason : "forbidden")
+            })
+            if (mcp.host.authorizationSignal().aborted) throw new RemoteLocalApp.Error("forbidden")
+            return true
+          },
+        })
+        this.previewHost = mcp.appPreview === undefined ? undefined : RemoteAppPreviewHost.create({
+          config: mcp.appPreview,
+          registry,
+          now: this.now,
+          authorize,
+          relay: {
+            enabled: () => this.previewEnabled,
+            allocate: async (input) => {
+              const ack = await this.previewExchange({ type: "preview.allocate", ...input })
+              if (ack?.type !== "preview.allocate.ack") return { reason: "rejected" }
+              return "origin" in ack ? { origin: ack.origin } : { reason: ack.reason }
+            },
+            lease: async (lease) => {
+              const ack = await this.previewExchange({ type: "preview.lease", ...lease })
+              return ack?.type === "preview.lease.ack" && ack.ok
+            },
+            revoke: (target) => void this.send(JSON.stringify({ type: "preview.revoke", ...target })),
+          },
+        })
+        const apps = RemoteMcpApps.create({
+          registry,
+          now: this.now,
+          resolve: async (context, signal) => {
+            const response = await appAuthorization({ action: "resolve", ...context }, signal)
+            if (response.action !== "resolve") throw new RemoteMcpApps.Error("access_unavailable")
+            return { ...context.principal, grantID: response.grantID, epoch: context.epoch }
+          },
+          ...(this.previewHost === undefined ? {} : { preview: this.previewHost.preview }),
+        })
+        return createRemoteMcp({ local: this.options.local, sessions: this.registry, subscriptions: this.subscriptions,
+          cache: this.cache, home: mcp.home, resource: mcp.resource, apps, allowed: (epoch) => mcp.host.allowed(epoch), onLaneHold: (held) => mcp.host.setLaneHold(held) })
+      })()
+      const server = await this.mcpServer
+      await this.mcpCleanup
+      if (controller.signal.aborted || !mcp.host.allowed(request.input.epoch)) return
+      const response = await server.fetch(new Request(mcp.resource, { method: "POST", body: request.input.body,
+        headers: request.input.headers, signal: controller.signal }), { requestID: request.id, epoch: request.input.epoch, principal: request.input.principal })
+      const reader = response.body?.getReader()
+      const chunks: Uint8Array[] = []
+      let bytes = 0
+      if (reader) {
+        for (;;) {
+          const next = await reader.read()
+          if (next.done) break
+          bytes += next.value.byteLength
+          if (bytes > RemoteLimits.maxAgentMessageChars * RemoteLimits.maxChunksPerResponse) {
+            await reader.cancel()
+            await this.send(serializeResponse({ type: "response", id: request.id, ok: false, error: { code: "message_too_large", message: "MCP response exceeds the relay response bound" } }), owner)
+            return
+          }
+          chunks.push(next.value)
+        }
+      }
+      if (this.connection !== owner || controller.signal.aborted || !mcp.host.allowed(request.input.epoch)) return
+      const body = Buffer.concat(chunks).toString("utf8")
+      for (const frame of successFrames(request.id, { status: response.status, contentType: response.headers.get("content-type") ?? "application/json", body })) {
+        if (controller.signal.aborted || this.connection !== owner) return
+        await this.send(serializeResponse(frame), owner)
+      }
+    } catch {
+      if (!controller.signal.aborted && this.connection === owner)
+        await this.send(serializeResponse({ type: "response", id: request.id, ok: false, error: { code: "outcome_unknown", message: "MCP request outcome is unknown; inspect the Session before retrying" } }), owner)
+    } finally {
+      if (this.inFlight.get(request.id) === controller) this.inFlight.delete(request.id)
+    }
+  }
+
+  private async advertisePreview(connection: RelayConnection) {
+    const origins = this.options.mcp?.appPreview?.origins
+    if (origins === undefined) return
+    const ack = await this.previewExchange({ type: "preview.state", origins }, connection)
+    if (this.connection === connection && this.connected) this.previewEnabled = ack?.type === "preview.state.ack" && ack.enabled
+  }
+
+  private previewExchange(frame: Record<string, unknown>, connection = this.connection) {
+    const id = crypto.randomUUID()
+    const result = Promise.withResolvers<PreviewStateAck | PreviewAllocateAck | PreviewLeaseAck | undefined>()
+    const timeout = setTimeout(() => result.resolve(undefined), 5_000)
+    this.previewAcks.set(id, result.resolve)
+    void this.send(JSON.stringify({ ...frame, id }), connection).then((sent) => { if (!sent) result.resolve(undefined) })
+    return result.promise.finally(() => {
+      clearTimeout(timeout)
+      this.previewAcks.delete(id)
+    })
+  }
+
+  private async handlePreviewRequest(request: PreviewRequest, controller: AbortController) {
+    const owner = this.connection
+    try {
+      const host = this.previewHost
+      if (host === undefined || !this.previewEnabled) {
+        await this.send(serializeResponse({ type: "response", id: request.id, ok: false, error: { code: "agent_unavailable", message: "App preview is unavailable on this machine" } }), owner)
+        return
+      }
+      const result = await host.fetch(request.input, controller.signal)
+      for (const frame of successFrames(request.id, result)) {
+        if (controller.signal.aborted || this.connection !== owner) return
+        await this.send(serializeResponse(frame), owner)
+      }
+    } catch {
+      if (!controller.signal.aborted && this.connection === owner)
+        await this.send(serializeResponse({ type: "response", id: request.id, ok: false, error: { code: "internal_error", message: "App preview request failed" } }), owner)
+    } finally {
+      if (this.inFlight.get(request.id) === controller) this.inFlight.delete(request.id)
+    }
+  }
+
   private send(frame: string, connection = this.connection) {
     const live = this.live(connection)
     return live === undefined ? Promise.resolve(false) : this.scheduler.control(frame, live)
@@ -375,12 +706,29 @@ export class RemoteAgent {
     return this.subscriptions.interactive(sessionID) ? interactiveCoalesceMs : backgroundCoalesceMs
   }
 
-  private async advertise() {
+  private advertise() {
     if (this.state !== "live") return
-    await this.send(serializeSessions({ type: "sessions" }))
+    if (this.advertiseTimer !== undefined) {
+      this.advertiseDirty = true
+      return
+    }
+    void this.send(serializeSessions({ type: "sessions" }))
+    this.advertiseTimer = setTimeout(() => {
+      this.advertiseTimer = undefined
+      if (!this.advertiseDirty) return
+      this.advertiseDirty = false
+      this.advertise()
+    }, this.options.advertiseCoalesceMs ?? defaults.advertiseCoalesceMs)
+  }
+
+  private resetAdvertise() {
+    if (this.advertiseTimer !== undefined) clearTimeout(this.advertiseTimer)
+    this.advertiseTimer = undefined
+    this.advertiseDirty = false
   }
 
   private scheduleStatus() {
+    this.cache.listStatus = undefined
     if (this.state !== "live" || this.statusOwner === undefined) return
     if (this.statusReading === this.connection) {
       this.statusDirty = true
@@ -424,11 +772,13 @@ export class RemoteAgent {
       if (generation === this.attentionGeneration) this.attentionStatus = status.requestNeeds
       const attention = [...new Set([...status.requestAttention, ...this.failedRoots, ...(status.lost ?? [])])].sort()
       if (attention.length > RemoteLimits.maxStatusSessions) throw new Error("Session status exceeds the bounded root count")
-      const failed = [...this.failedRoots].filter((root) => !status.requestAttention.includes(root) && !status.lost?.includes(root)).sort()
+      const lost = lossOnly(status)
+      const failed = [...this.failedRoots].filter((root) => !status.requestAttention.includes(root) && !lost.includes(root)).sort()
       const details = attentionDetails(sessions, attention, status.requestNeeds)
       const frame = serializeStatus({ type: "status", running: status.running, attention,
         ...(status.outstanding === undefined ? {} : { outstanding: status.outstanding }),
         ...(failed.length === 0 ? {} : { failed }),
+        ...(lost.length === 0 ? {} : { lost }),
         ...(details.length === 0 ? {} : { details }) })
       if (frame !== this.lastStatus) {
         if (await this.send(frame, connection)) this.lastStatus = frame
@@ -576,6 +926,11 @@ export class RemoteAgent {
       if (this.state !== "live" || this.eventStreamGeneration !== streamGeneration) await stop()
       else {
         this.eventStop = stop
+        this.eventsMayBeMissed()
+        if (this.eventStreamFailed) {
+          this.eventStreamFailed = false
+          this.advertise()
+        }
         this.eventRetryAttempt = 0
         this.scheduleCompletions()
       }
@@ -585,6 +940,12 @@ export class RemoteAgent {
       this.eventStarting = false
       if (this.state === "live" && this.eventStop === undefined && this.retryTimer === undefined) this.scheduleEventRetry()
     }
+  }
+
+  /** The local event stream has no resume cursor, so a restart loses the gap: cached captured summaries and Location verifications stop being trusted. */
+  private eventsMayBeMissed() {
+    resetSessionActivity(this.cache)
+    this.registry.invalidateAll()
   }
 
   private async stopEventStream() {
@@ -598,6 +959,8 @@ export class RemoteAgent {
     if (this.eventStreamGeneration !== streamGeneration) return
     this.eventStop = undefined
     this.eventStreamGeneration++
+    this.eventsMayBeMissed()
+    this.eventStreamFailed = true
     if (this.state !== "live") return
     if (error !== undefined) this.diagnostic(`the local event stream ended: ${describe(error)}`)
     this.scheduleEventRetry()
@@ -614,10 +977,33 @@ export class RemoteAgent {
   }
 
   private forwardEvent(event: unknown, streamGeneration: number) {
+    this.observeSessionChange(event)
     const connection = this.connection
     if (connection === undefined || this.state !== "live") return
     if (typeof event === "object" && event !== null) {
       const type = Reflect.get(event, "type")
+      if (type === "provider.quota.pace") {
+        if (this.eventStreamGeneration !== streamGeneration) return
+        const alert = Schema.decodeUnknownOption(ProviderUsage.QuotaPaceAlert)(Reflect.get(event, "data"))
+        if (alert._tag === "None" || alert.value.resetAt <= this.now()) return
+        const frame = parseAgentMessage(JSON.stringify({ type: "quota", providerID: alert.value.providerID,
+          windowID: alert.value.windowID, milestone: alert.value.milestone, resetAt: alert.value.resetAt }))
+        if (!frame.ok || frame.value.type !== "quota") return
+        const key = quotaKey(frame.value)
+        if (this.quotas.has(key) || (this.settledQuotas.get(key) ?? 0) > this.now()) return
+        if (this.quotas.size >= maxPendingQuotas) return
+        this.quotas.set(key, { quota: frame.value })
+        void this.sendQuotas()
+        return
+      }
+      if (typeof type === "string" && type.startsWith("session.review.")) this.advertise()
+      if (type === "shell.deleted") {
+        if (this.eventStreamGeneration === streamGeneration) {
+          this.advertise()
+          this.scheduleStatus()
+        }
+        return
+      }
       if (type === "session.work.completed") void this.sendCompletion(event, streamGeneration)
       if (typeof type === "string" && (type.startsWith("session.step.") || type.startsWith("session.execution.") ||
         type.startsWith("session.task.") || type.startsWith("session.shell.") || type.startsWith("shell.") ||
@@ -642,20 +1028,53 @@ export class RemoteAgent {
         if (type.startsWith("guardrail.decided")) this.reportBlock(Reflect.get(event, "data"))
         this.scheduleStatus()
       }
-      if (typeof type === "string" && (type.startsWith("session.step.ended") || type.startsWith("session.step.failed") ||
-        type.startsWith("session.execution.succeeded") || type.startsWith("session.execution.failed") || type.startsWith("session.execution.interrupted"))) {
+      if (isSessionActivityEvent(event)) {
         const sessionID = eventSessionID(event)
-        if (sessionID !== undefined) void this.registry.verify(sessionID).catch((error) =>
+        if (sessionID !== undefined) void this.registry.renew(sessionID).catch((error) =>
           this.diagnostic(`could not refresh Session activity: ${describe(error)}`),
         )
       }
     }
-    if (isSessionInventoryEvent(event)) {
-      void this.registry.refresh().catch((error) =>
-        this.diagnostic(`could not refresh remote Sessions: ${describe(error)}`),
-      )
-    }
+    if (isSessionInventoryEvent(event)) this.refreshInventory(event)
     this.enqueueEvent(event, connection, streamGeneration)
+  }
+
+  private async sendQuotas(retry = false) {
+    const connection = this.connection
+    const owner = this.statusOwner
+    if (connection === undefined || owner === undefined || this.state !== "live") return
+    for (const [key, expiresAt] of this.settledQuotas) if (expiresAt <= this.now()) this.settledQuotas.delete(key)
+    for (const [key, pending] of this.quotas) {
+      if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live") return
+      if (pending.quota.resetAt <= this.now()) {
+        this.quotas.delete(key)
+        continue
+      }
+      if (pending.attempt === owner || !retry && pending.sent === owner) continue
+      pending.attempt = owner
+      pending.sent = owner
+      const sent = await this.send(JSON.stringify({ type: "quota", providerID: pending.quota.providerID,
+        windowID: pending.quota.windowID, milestone: pending.quota.milestone, resetAt: pending.quota.resetAt }), connection)
+      if (pending.attempt === owner) pending.attempt = undefined
+      if (!sent && pending.sent === owner) pending.sent = undefined
+    }
+  }
+
+  /** Runs for every local event, connected or not, so a later cached read never trusts a Session that changed while the relay was away. */
+  private observeSessionChange(event: unknown) {
+    const sessionID = eventSessionID(event)
+    if (sessionID === undefined) return
+    const inventory = isSessionInventoryEvent(event)
+    if (inventory) this.registry.invalidate(sessionID)
+    if (inventory || isSessionActivityEvent(event)) markSessionActivity(this.cache, sessionID)
+  }
+
+  /** A created Session is read alone at the Location its event names; a move or delete reads the whole inventory. */
+  private refreshInventory(event: unknown) {
+    const sessionID = eventSessionID(event)
+    const location = createdLocation(event)
+    const refreshed = sessionID !== undefined && location !== undefined ? this.registry.add(sessionID, location) : this.registry.refresh()
+    void refreshed.catch((error) => this.diagnostic(`could not refresh remote Sessions: ${describe(error)}`))
   }
 
   private enqueueEvent(event: unknown, connection: RelayConnection, streamGeneration: number) {
@@ -843,6 +1262,7 @@ export class RemoteAgent {
 
   private clearTimers() {
     if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    this.resetAdvertise()
     if (this.conflictTimer) clearTimeout(this.conflictTimer)
     this.conflictTimer = undefined
     if (this.retryTimer) clearTimeout(this.retryTimer)
@@ -868,6 +1288,22 @@ export class RemoteAgent {
   private diagnostic(message: string) {
     this.options.onDiagnostic?.(message)
   }
+
+  private authorizationFailed(action: string, error: unknown) {
+    if (!(error instanceof RemoteMcpAuthorization.Error) || !error.relay) return
+    const key = `${action}:${error.reason}`
+    const last = this.authorizationLogged.get(key)
+    if (last !== undefined && this.now() - last < authorizationLogIntervalMs) return
+    this.authorizationLogged.set(key, this.now())
+    this.diagnostic(`MCP Events authorization ${action} failed: ${error.reason}`)
+  }
+}
+
+function transientAuthorization(error: unknown) {
+  if (!(error instanceof RemoteMcpAuthorization.Error) || !error.relay) return undefined
+  if (error.reason === "rate_limited") return "rate_limited" as const
+  if (error.reason === "unavailable") return "authorization_unavailable" as const
+  return undefined
 }
 
 function createRelayConnection(input: ConnectionInput): RelayConnection {
@@ -892,6 +1328,16 @@ function eventSessionID(event: unknown) {
   return typeof sessionID === "string" ? sessionID : undefined
 }
 
+function createdLocation(event: unknown) {
+  if (typeof event !== "object" || event === null || Reflect.get(event, "type") !== "session.created") return undefined
+  const data = Reflect.get(event, "data")
+  const location = typeof data === "object" && data !== null ? Reflect.get(data, "location") : undefined
+  const directory = typeof location === "object" && location !== null ? Reflect.get(location, "directory") : undefined
+  const workspaceID = typeof location === "object" && location !== null ? Reflect.get(location, "workspaceID") : undefined
+  if (typeof directory !== "string" || (workspaceID !== undefined && typeof workspaceID !== "string")) return undefined
+  return { directory, ...(workspaceID === undefined ? {} : { workspaceID }) }
+}
+
 function oversizedMarker(event: unknown, sessionID: string, omittedChars: number) {
   const data = typeof event === "object" && event !== null ? Reflect.get(event, "data") : undefined
   const originalID = typeof event === "object" && event !== null ? Reflect.get(event, "id") : undefined
@@ -910,6 +1356,14 @@ function oversizedMarker(event: unknown, sessionID: string, omittedChars: number
     ...(markerDurable === undefined ? {} : { durable: markerDurable }),
     data: { sessionID, ...(messageID === undefined ? {} : { messageID }), truncated: true, omittedChars },
   }
+}
+
+function isSessionActivityEvent(event: unknown) {
+  if (typeof event !== "object" || event === null) return false
+  const type = Reflect.get(event, "type")
+  return typeof type === "string" && (type.startsWith("session.step.ended") || type.startsWith("session.step.failed") ||
+    type.startsWith("session.execution.succeeded") || type.startsWith("session.execution.failed") || type.startsWith("session.execution.interrupted") ||
+    type.startsWith("session.compaction.ended") || type.startsWith("session.revert.committed"))
 }
 
 function isSessionInventoryEvent(event: unknown) {

@@ -1,9 +1,10 @@
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
+import { InputRenderable } from "@opentui/core"
 import { expect, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
-import { createEffect, createMemo, onMount, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from "solid-js"
 import { DialogAgent } from "../../src/component/dialog-agent"
 import { DialogConfig } from "../../src/component/dialog-config"
 import { DialogCustomEndpoint } from "../../src/component/dialog-custom-endpoint"
@@ -462,6 +463,44 @@ const directories = [
   { directory: "/tmp/ycoding/home/Workspace/work/bkof", strategy: "copy" as const },
 ]
 
+test("a mounted rename dialog focuses its current title", async () => {
+  const app = await testRender(
+    () => <DialogProviders><DialogSessionRename sessionID={sessionID} currentTitle="Rename this session" /></DialogProviders>,
+    { width: 100, height: 30 },
+  )
+  app.renderer.start()
+  try {
+    await app.waitFor(() => app.renderer.currentFocusedEditor instanceof InputRenderable)
+    const input = app.renderer.currentFocusedEditor
+    expect(input instanceof InputRenderable ? input.value : undefined).toBe("Rename this session")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("closing rename before deferred focus does not touch its destroyed input", async () => {
+  let closed = false
+  function Fixture() {
+    const [visible, setVisible] = createSignal(true)
+    onMount(() => queueMicrotask(() => {
+      setVisible(false)
+      closed = true
+    }))
+    return <Show when={visible()}><DialogSessionRename sessionID={sessionID} currentTitle="Close immediately" /></Show>
+  }
+  const app = await testRender(() => <DialogProviders><Fixture /></DialogProviders>, { width: 100, height: 30 })
+  app.renderer.start()
+  try {
+    await app.waitFor(() => closed)
+    // Cross the timer turn after synchronous disposal; deferred focus must have been cancelled.
+    await new Promise<void>((resolve) => setTimeout(resolve, 1))
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("Close immediately")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("captures concrete remaining dialog fixtures at canonical terminal dimensions", async () => {
   await mkdir(state, { recursive: true })
   const now = Date.now()
@@ -590,7 +629,7 @@ async function route(url: URL, request: Request) {
     ["/api/integration", "/api/model", "/api/model/default", "/api/provider"].includes(url.pathname)
   ) {
     profileRefreshPaths.push(url.pathname)
-    await new Promise<void>((resolve) => profileRefreshResolvers.push(resolve))
+    if (url.pathname !== "/api/model/default") await new Promise<void>((resolve) => profileRefreshResolvers.push(resolve))
     if (url.pathname === "/api/integration") {
       return json({
         location,
@@ -630,7 +669,7 @@ async function route(url: URL, request: Request) {
   if (url.pathname === "/api/server") return json({ urls: ["http://127.0.0.1:4096"] })
   if ([`/api/session/${sessionID}/pending`, `/api/session/${sessionID}/permission`, `/api/session/${sessionID}/form`, `/api/session/${sessionID}/todo`, `/api/session/${sessionID}/skills`, `/api/session/${sessionID}/guardrail/request`, "/api/reference", "/api/command", "/api/shell", "/api/permission/request", "/api/form/request"].includes(url.pathname)) return json({ location, data: [] })
   if (url.pathname === "/api/session/active") return json({ data: {} })
-  if (url.pathname === `/api/session/${sessionID}/autonomy`) return json({ data: { mode: "normal", yolo: false } })
+  if (url.pathname === `/api/session/${sessionID}/autonomy`) return json({ data: { mode: "normal", yolo: false, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, ordinaryReviewsAuto: false, guardrailsEnabled: true, modelReviews: false, hardModelReviews: false } } })
   if (url.pathname === `/api/session/${sessionID}/subagent`) return json({ data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} })
   if (url.pathname === "/api/session/ses_subagent_capture/subagent") return json({ data: subagents, summary: { total: 4, active: 2, running: 1, waiting: 1 }, cursor: {} })
   return undefined

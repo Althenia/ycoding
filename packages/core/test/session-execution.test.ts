@@ -17,11 +17,14 @@ import { SessionPending } from "@ycoding-ai/core/session/pending"
 import { SessionProjector } from "@ycoding-ai/core/session/projector"
 import { Job } from "@ycoding-ai/core/job"
 import { SessionCompletion } from "@ycoding-ai/core/session/completion"
+import { SessionHistoryPruning } from "@ycoding-ai/core/session/history-pruning"
 import { Money } from "@ycoding-ai/schema/money"
 import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
+import { SessionReviewFold } from "@ycoding-ai/core/session/review-fold"
 import { SessionGoal } from "@ycoding-ai/core/session/goal"
 import { SessionRestart } from "@ycoding-ai/core/session/execution/restart"
 import { AppProcess } from "@ycoding-ai/core/process"
+import { ShellLedger } from "@ycoding-ai/core/shell/ledger"
 import { UserInterruptedError } from "@ycoding-ai/core/session/error"
 import { SessionRunner } from "@ycoding-ai/core/session/runner"
 import { SessionMessageTable, SessionTable, SessionTaskTable, SessionPendingTable } from "@ycoding-ai/core/session/sql"
@@ -38,6 +41,7 @@ import { Shell } from "@ycoding-ai/core/shell"
 import { ID, Info } from "@ycoding-ai/schema/shell"
 import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Logger, Schema, Scope } from "effect"
 import { eq } from "drizzle-orm"
+import { TestClock } from "effect/testing"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(AppNodeBuilder.build(LayerNode.group([AppProcess.node, Database.node, EventRuntime.node, SessionStore.node, Job.node])))
@@ -50,6 +54,47 @@ function configuredGoals(continuation: SessionGoal.Interface["continuation"]) {
     continuation, synthesize: () => Effect.die("unused"), steer: () => Effect.die("unused"),
   }))
 }
+
+completionIt.effect("open review items pause goal continuation without consuming its retry budget", () => Effect.gen(function* () {
+  const database = yield* Database.Service
+  const events = yield* EventRuntime.Service
+  const sessionID = Session.ID.make("ses_review_goal_pause")
+  yield* seedSessions(database, [sessionID])
+  const autonomy = SessionAutonomy.make({ db: database.db })
+  yield* autonomy.setGoal({ sessionID, text: "Verify the bounded task" })
+  const review = yield* SessionReviewFold.open(database.db, events, { sessionID, kind: "question", reason: "free_text", limit: 16,
+    origin: { requestID: "frm_goal_review" }, payload: { type: "form", title: "Evidence", fields: [{ key: "text", type: "string", required: true }] } })
+  const before = yield* autonomy.get(sessionID)
+  const scope = yield* Scope.make()
+  const context = yield* buildExecution(scope, () => Effect.void, undefined, undefined, undefined, undefined,
+    () => Effect.die("A deferred review must not request goal continuation"))
+  const execution = Context.get(context, SessionExecution.Service)
+  yield* execution.resume(sessionID)
+  yield* execution.awaitIdle(sessionID)
+  expect(yield* autonomy.get(sessionID)).toEqual(before)
+  expect(yield* admittedInputs(database)).toEqual([])
+  expect(yield* SessionReviewFold.openCount(database.db, sessionID)).toBe(1)
+  expect(review.kind).toBe("question")
+  yield* Scope.close(scope, Exit.void)
+}))
+
+completionIt.effect("a deferred review prevents a work-completion receipt after an otherwise verified final response", () => Effect.gen(function* () {
+  const database = yield* Database.Service
+  const events = yield* EventRuntime.Service
+  const sessionID = Session.ID.make("ses_review_completion_pause")
+  yield* seedSessions(database, [sessionID])
+  yield* admitCompletionInput(database, events, sessionID)
+  yield* SessionReviewFold.open(database.db, events, { sessionID, kind: "question", reason: "free_text", limit: 16,
+    origin: { requestID: "frm_completion_review" }, payload: { type: "form", title: "Evidence", fields: [{ key: "text", type: "string", required: true }] } })
+  const scope = yield* Scope.make()
+  const context = yield* buildExecution(scope, () => completionExchange(database, events, sessionID, { declaration: true, text: "Verified local checks." }))
+  const execution = Context.get(context, SessionExecution.Service)
+  yield* execution.resume(sessionID)
+  yield* execution.awaitIdle(sessionID)
+  const history = yield* database.db.select().from(EventTable).all().pipe(Effect.orDie)
+  expect(history.filter((row) => row.type === "session.work.completed.1")).toEqual([])
+  yield* Scope.close(scope, Exit.void)
+}))
 
   completionIt.effect("goal text continuation advances durable execution until an explicit stop", () =>
     Effect.gen(function* () {
@@ -208,6 +253,38 @@ completionIt.effect("records verified work once after an explicit declaration an
     expect(page).toEqual({ data: [{ id: completed[0].id, seq: EventRuntime.Seq.make(completed[0].seq), created: completed[0].created,
       sessionID, inputID, assistantMessageID: SessionMessage.ID.make("msg_work_final") }] })
     expect(yield* SessionCompletion.latest(database.db, { after: sessionID, limit: 1 })).toEqual({ data: [] })
+    yield* Scope.close(scope, Exit.void)
+  }),
+)
+
+completionIt.effect("keeps recorded work and its completion read after the settled execution is pruned", () =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const events = yield* EventRuntime.Service
+    const sessionID = Session.ID.make("ses_verified_pruned")
+    yield* seedSessions(database, [sessionID])
+    const inputID = SessionMessage.ID.make("msg_verified_pruned_input")
+    yield* SessionPending.admit(database.db, events, { id: inputID, sessionID, input: SessionPending.Message.make({
+      type: "user", delivery: "steer", data: { text: "Implement and verify the change" },
+    }) })
+    const scope = yield* Scope.make()
+    const context = yield* buildExecution(scope, () => completionExchange(database, events, sessionID))
+    const execution = Context.get(context, SessionExecution.Service)
+    yield* execution.resume(sessionID)
+    const types = () => database.db.select({ type: EventTable.type }).from(EventTable)
+      .where(eq(EventTable.aggregate_id, sessionID)).all().pipe(Effect.orDie, Effect.map((rows) => rows.map((row) => row.type)))
+    expect((yield* types()).filter((type) => type === "session.work.completed.1")).toHaveLength(1)
+    const completed = yield* SessionCompletion.latest(database.db, { limit: 200 })
+
+    yield* TestClock.adjust(SessionHistoryPruning.SETTLED_GRACE)
+    const pruned = yield* SessionHistoryPruning.make(database.db, execution.active).prune(sessionID)
+    expect(pruned.events).toBeGreaterThan(0)
+    expect(yield* types()).not.toContain("session.tool.success.1")
+    expect((yield* types()).filter((type) => type === "session.work.completed.1")).toHaveLength(1)
+    expect(yield* SessionCompletion.latest(database.db, { limit: 200 })).toEqual(completed)
+    const jobs = yield* Job.Service
+    yield* SessionCompletion.make({ db: database.db, events, jobs }).complete(sessionID, Effect.succeed(new Set([sessionID])))
+    expect((yield* types()).filter((type) => type === "session.work.completed.1")).toHaveLength(1)
     yield* Scope.close(scope, Exit.void)
   }),
 )
@@ -715,6 +792,49 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("drains a running managed child only while this process holds its claim", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const appProcess = yield* AppProcess.Service
+      const self = yield* ShellLedger.identify(appProcess, process.pid)
+      const parentID = Session.ID.make("ses_claim_parent")
+      const claims = [
+        { childID: Session.ID.make("ses_claim_dead"), owner_pid: 2_000_000_000, owner_started: "Thu Jan  1 00:00:00 1970" },
+        { childID: Session.ID.make("ses_claim_self"), owner_pid: self?.pid ?? null, owner_started: self?.started ?? null },
+        { childID: Session.ID.make("ses_claim_unknown"), owner_pid: null, owner_started: null },
+      ]
+      yield* seedSessions(database, [parentID, ...claims.map((claim) => claim.childID)])
+      for (const claim of claims)
+        yield* database.db
+          .insert(SessionTaskTable)
+          .values({
+            session_id: claim.childID,
+            parent_id: parentID,
+            parent_assistant_message_id: SessionMessage.ID.make(`msg_parent_${claim.childID}`),
+            tool_call_id: `call_${claim.childID}`,
+            input_id: SessionMessage.ID.make(`msg_input_${claim.childID}`),
+            description: "claimed",
+            agent: Agent.ID.make("reviewer"),
+            model: CatalogModel.Ref.make({ providerID: Provider.ID.make("test"), id: CatalogModel.ID.make("model") }),
+            prompt_digest: "digest",
+            background: true,
+            delivery: "steer",
+            state: "running",
+            owner_pid: claim.owner_pid,
+            owner_started: claim.owner_started,
+          })
+          .run()
+          .pipe(Effect.orDie)
+      const drained: Session.ID[] = []
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, ({ sessionID }) => Effect.sync(() => void drained.push(sessionID)))
+      const execution = Context.get(context, SessionExecution.Service)
+      for (const claim of claims) yield* execution.resume(claim.childID)
+      yield* Scope.close(scope, Exit.void)
+      expect(drained).toEqual([Session.ID.make("ses_claim_self"), Session.ID.make("ses_claim_unknown")])
+    }),
+  )
+
   it.effect("binds the process-global compaction executor to Location runner drains", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service
@@ -1036,7 +1156,7 @@ describe("SessionExecution lifecycle", () => {
           expect(drains).toBe(1)
           expect(yield* autonomy.get(parentID)).toMatchObject({
             mode: "normal",
-            yolo: 0,
+            yolo: false,
             goal: { status: "active", iteration: 0 },
           })
           expect(yield* admittedInputs(database)).toEqual([])
@@ -1121,7 +1241,7 @@ describe("SessionExecution lifecycle", () => {
       yield* execution.resume(sessionID).pipe(Effect.exit)
       yield* execution.awaitIdle(sessionID)
 
-      expect(yield* autonomy.get(sessionID)).toMatchObject({ mode: "normal", yolo: 0, goal: { status: "active", iteration: 0 } })
+      expect(yield* autonomy.get(sessionID)).toMatchObject({ mode: "normal", yolo: false, goal: { status: "active", iteration: 0 } })
       expect(yield* admittedInputs(database)).toEqual([])
       yield* Scope.close(scope, Exit.void)
     }),

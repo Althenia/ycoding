@@ -13,11 +13,12 @@ import { CustomSelect } from "../../ui/custom-select"
 import { BrandMark, ThemeToggle } from "../../ui/site"
 import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
 import { useRemote } from "../context"
-import { preloadKeepAwake, preloadUsage, preloadWorkspaces } from "../preload"
+import { preloadKeepAwake, preloadWorkspaces } from "../preload"
 import { SIGN_IN_PROVIDERS } from "../http"
 import { createInviteHttp } from "../http"
 import { normalizeAccessKey } from "../invite"
 import {
+  generationSpeedDisplay,
   type PendingRequestView,
 } from "../projection"
 import type { SessionInfoView } from "../store"
@@ -58,6 +59,8 @@ import {
   moveRadio,
 } from "./settings"
 import { RequestCard } from "./conversation"
+import { ReviewBox } from "./review-box"
+import { KeepAwakeIndicator } from "./keep-awake-indicator"
 import { JumpControls, TranscriptNavigation, jumpBehavior, type TranscriptPosition } from "./transcript-nav"
 import { NotificationCenter, ToastLayer } from "./notifications"
 import { TodoPanel } from "./todo-panel"
@@ -196,10 +199,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const generation = warmable()
     if (generation === undefined || selectedLoading() || warmup?.generation === generation) return
     clearTimeout(warmup?.timer)
-    // Once the workspace settles, read what the other pages open with so their first visit paints at once.
+    // Once the workspace settles, read the cheap pages' data so their first visit paints at once; Usage reads when its page opens.
     warmup = { generation, timer: setTimeout(() => {
       if (state().generation !== generation) return
-      preloadUsage(remote)
       preloadKeepAwake(remote)
       preloadWorkspaces(remote)
     }, 1_500) }
@@ -282,20 +284,44 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     return routeError() === undefined && (deviceID === undefined || deviceID === state().activeDeviceID)
   }
   let readAlert: string | undefined
+  let reread: string | undefined
+  const usageDevice = () => view() === "/remote/usage" && typeof search().device_id === "string" ? search().device_id as string : undefined
+  const [usageLanded, setUsageLanded] = createSignal<string>()
+  const [activation, setActivation] = createSignal(0)
+  const ownsUsageRoute = () => usageDevice() === undefined || usageDevice() === usageLanded()
+  const landOnMachine = (deviceID: string, landing: string, copy: { readonly unavailable: string; readonly offline: string }) => {
+    const device = state().devices.find((item) => item.id === deviceID)
+    if ((device?.status !== "active" || !device.online) && deviceID !== state().activeDeviceID && reread !== landing) {
+      reread = landing
+      untrack(() => { void remote.store.load() })
+      return false
+    }
+    if (device === undefined || device.status !== "active") { setRouteError(copy.unavailable); return false }
+    if (!device.online) { setRouteError(copy.offline); return false }
+    if (deviceID !== state().activeDeviceID) { untrack(() => remote.store.connect(deviceID)); return false }
+    return true
+  }
   createEffect(() => {
     const target = requested()
+    const usage = usageDevice()
+    const attempt = activation()
     setRouteError(undefined)
+    if (usage !== undefined) {
+      if (state().owner === undefined || usage === usageLanded()) return
+      const copy = { unavailable: "The machine for this Usage link is unavailable to this account.", offline: "The machine for this Usage link is offline. Reconnect that machine to open its Usage." }
+      if (!isAlertDeviceID(usage)) setRouteError(copy.unavailable)
+      else if (landOnMachine(usage, JSON.stringify([usage, attempt]), copy)) setUsageLanded(usage)
+      return
+    }
+    setUsageLanded(undefined)
     if (target === undefined) {
       if (view() === "/remote/session" && search().session_id !== undefined) setRouteError("The Session link is invalid. Select a Session from Sessions.")
       return
     }
     if (state().owner === undefined) return
-    if (target.deviceID !== undefined) {
-      const device = state().devices.find((item) => item.id === target.deviceID)
-      if (device === undefined || device.status !== "active") { setRouteError("The machine for this Session is unavailable to this account."); return }
-      if (!device.online) { setRouteError("The machine for this Session is offline. Reconnect that machine to open its Session."); return }
-      if (target.deviceID !== state().activeDeviceID) { untrack(() => remote.store.connect(target.deviceID!)); return }
-    }
+    if (target.deviceID !== undefined &&
+      !landOnMachine(target.deviceID, JSON.stringify([target.deviceID, target.sessionID, target.noticeID, attempt]), {
+        unavailable: "The machine for this Session is unavailable to this account.", offline: "The machine for this Session is offline. Reconnect that machine to open its Session." })) return
     if (state().transport.kind !== "open" || state().connection.kind !== "connected") return
     if (target.noticeID !== undefined && target.deviceID === state().activeDeviceID && readAlert !== `${target.deviceID}:${target.noticeID}`) {
       readAlert = `${target.deviceID}:${target.noticeID}`
@@ -345,11 +371,21 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const deviceID = Reflect.get(Object(value), "deviceID")
     const noticeID = Reflect.get(Object(value), "noticeID")
     if (typeof sessionID !== "string" || !isSessionID(sessionID)) return
+    setActivation((count) => count + 1)
     navigate({ to: "/remote/session", search: sessionSearch(sessionID, isAlertDeviceID(deviceID) ? deviceID : undefined, typeof noticeID === "string" && noticeSequence(noticeID) !== undefined ? noticeID : undefined) })
+  }
+  const openUsage = (deviceID: string) => {
+    setActivation((count) => count + 1)
+    navigate({ to: "/remote/usage", search: { device_id: deviceID } })
   }
   const alertEvent = (event: Event) => openFromAlert(event instanceof CustomEvent ? event.detail : undefined)
   const workerMessage = (event: MessageEvent) => {
-    if (Reflect.get(Object(event.data), "type") === "ycoding:open-session") openFromAlert(event.data)
+    const type = Reflect.get(Object(event.data), "type")
+    if (type === "ycoding:open-session") openFromAlert(event.data)
+    if (type === "ycoding:open-usage") {
+      const deviceID = Reflect.get(Object(event.data), "deviceID")
+      if (isAlertDeviceID(deviceID)) openUsage(deviceID)
+    }
   }
   window.addEventListener("ycoding:open-session", alertEvent)
   navigator.serviceWorker?.addEventListener("message", workerMessage)
@@ -396,7 +432,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const paletteSessionSelected = () => selected() && (view() !== "/remote/session" || (ownsSessionDevice() && ownsSessionRoute()))
   const teamContent = () => <TeamView
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={phoneLayout()}
-    onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent}
+    onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
     onLoadOlder={remote.store.loadMoreTeam} onViewShell={remote.store.teamShellOutput} onKillShell={remote.store.killTeamShell}
     onOpenSideChat={openFromTeam} onCreateSideChat={remote.store.createSideChat} onLoadOlderSideChats={remote.store.loadMoreSideChats} />
 
@@ -428,6 +464,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
           navExpanded={navOpen() && !navClosing()}
           onOpenNav={openSessionsNavigation}
           onOpenSession={openSession}
+          onOpenUsage={openUsage}
           palette={{ canCreateSession: canCreateSession(), sessionSelected: paletteSessionSelected(), managedChild: managedChild(), workspaceID: newSessionWorkspaceID(), handlers: paletteHandlers }}
           team={view() === "/remote/session" && selected() && ownsSessionDevice() ? {
             count: state().team === undefined ? undefined : teamActiveCount(state().team!),
@@ -456,6 +493,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     attention={(state().view?.requests.length ?? 0) > 0}
                     onChange={office.present}
                   /></Show>
+                  <KeepAwakeIndicator />
                 </div>
               </div>
             </Show>
@@ -468,7 +506,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                 fallback={<>
                   <RoutePanel active={!conversationHidden()} preserve class="remote-conversation-view">
                     <Show when={!selectedLoading()} fallback={<LoadingPlaceholder kind="screen" label="Loading session…" />}>
-                      <ConversationView active={!conversationHidden()} position={pendingAnchor()?.sessionID === state().activeSessionID ? pendingAnchor()?.position : undefined} onPositioned={() => setPendingAnchor(undefined)} canCreateSession={canCreateSession()} onNewSession={openNewSession} />
+                      <ConversationView active={!conversationHidden()} position={pendingAnchor()?.sessionID === state().activeSessionID ? pendingAnchor()?.position : undefined} onPositioned={() => setPendingAnchor(undefined)} canCreateSession={canCreateSession()} onNewSession={openNewSession} onOpenSession={openSession} />
                     </Show>
                   </RoutePanel>
                   <RoutePanel active={view() === "/remote" && firstInventoryLoading()}><LoadingPlaceholder kind="screen" label="Loading sessions…" /></RoutePanel>
@@ -483,7 +521,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                       onSelectSession={openSession}
                     />
                   </RoutePanel>
-                  <RoutePanel active={view() === "/remote/usage"}><UsagePage /></RoutePanel>
+                  <RoutePanel active={view() === "/remote/usage" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
+                  <RoutePanel active={view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()}><UsagePage /></RoutePanel>
                   <RoutePanel active={view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} /></RoutePanel>
                 </>}>
                 <LoadingPlaceholder kind="screen" label="Checking account and connecting to machine…" />
@@ -513,9 +552,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     parentTitle={state().sessions.find((item) => item.id === childParentID())?.title ?? "Main session"}
                     agent={activeSession()?.agent ?? currentTask()?.agent} description={currentTask()?.description ?? activeSession()?.title}
                     status={currentTask()?.state} modelLabel={activeSession()?.modelLabel ?? currentTask()?.modelLabel}
-                    economics={currentTask() === undefined ? undefined : { tokens: currentTask()?.tokens, cost: currentTask()?.cost, cacheHitRatio: currentTask()?.cacheHitRatio,
+                    economics={{ speed: generationSpeedDisplay(state().view, state().view?.model), accounting: currentTask()?.accounting, accountingUnavailable: currentTask()?.accountingUnavailable, accountingUnsupported: state().team?.accountingUnsupported, tokens: currentTask()?.tokens, cost: currentTask()?.cost, cacheHitRatio: currentTask()?.cacheHitRatio,
                       cacheRead: currentTask()?.cacheRead, cacheWrite: currentTask()?.cacheWrite, contextTotal: currentTask()?.contextTotal, contextLimit: currentTask()?.contextLimit }}
-                    question={currentTask()?.question}
+                    question={currentTask()?.question?.deferred === true ? undefined : currentTask()?.question}
                     onAnswer={(questionID, text) => remote.store.answerSubagent(activeSession()?.id ?? "", questionID, text)}
                     previousID={siblingNavigation().previous} nextID={siblingNavigation().next}
                     onMain={() => { if (childParentID()) openSession(childParentID()!) }}
@@ -683,6 +722,7 @@ function RemoteHeader(props: {
   readonly navExpanded: boolean
   readonly onOpenNav: (trigger: HTMLButtonElement) => void
   readonly onOpenSession: (sessionID: string) => void
+  readonly onOpenUsage: (deviceID: string) => void
   readonly palette: {
     readonly canCreateSession: boolean
     readonly sessionSelected: boolean
@@ -751,7 +791,7 @@ function RemoteHeader(props: {
               <span class="app-header__team-count">{team().activity.startsWith("At least") ? "≥" : ""}{team().count ?? "—"}</span>
             </button>
           )}</Show>
-          <NotificationCenter onOpenSession={props.onOpenSession} />
+          <NotificationCenter onOpenSession={props.onOpenSession} onOpenUsage={props.onOpenUsage} />
           <span class="remote-header__theme">
             <ThemeToggle />
           </span>
@@ -890,8 +930,9 @@ function SessionPanel(props: {
     return workspace === undefined ? "Sessions" : labels().get(workspace.id) ?? workspace.name ?? workspace.directory
   }
   let feed: HTMLDivElement | undefined
+  let feedRows: ReturnType<typeof createRowVirtualizer> | undefined
   let detachFeed = () => {}
-  onMount(() => { if (feed) detachFeed = attachSessionFeed(feed, remote.store) })
+  onMount(() => { if (feed) detachFeed = attachSessionFeed(feed, remote.store, () => feedRows) })
   onCleanup(() => detachFeed())
   const deviceName = () => {
     const device = state().devices.find((entry) => entry.id === state().activeDeviceID)
@@ -924,7 +965,7 @@ function SessionPanel(props: {
               {(view) => (
                 <>
                   <p class="panel__note">{view().note}</p>
-                  <SessionRailList sessions={state().sessions} readOnly onSelectSession={props.onSelectSession} />
+                  <SessionRailList sessions={state().sessions} readOnly onSelectSession={props.onSelectSession} onVirtualizer={(rows) => { feedRows = rows }} />
                 </>
               )}
             </Show>
@@ -947,6 +988,7 @@ function SessionPanel(props: {
               onInput={(event) => remote.store.searchSessions(event.currentTarget.value)}
             />
           </label>
+          <Show when={state().sessionListNotice}>{(notice) => <p class="panel__note" role="status" aria-label="Session list status">{notice()}</p>}</Show>
           <Show when={state().sessions.length > 0} fallback={
             <Show when={state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
               <div class="session-list" aria-busy="true">
@@ -957,6 +999,7 @@ function SessionPanel(props: {
             </Show>
           }>
             <SessionRailList
+              onVirtualizer={(rows) => { feedRows = rows }}
               sessions={state().sessions}
               readOnly={state().sessionRowsStale === true}
               busy={state().sessionRowsStale === true}
@@ -965,7 +1008,7 @@ function SessionPanel(props: {
             />
           </Show>
           <Show when={advertised()}>{(note) => <p class="panel__note">{note()}</p>}</Show>
-          <Show when={state().sessionPageLoading}><LoadingPlaceholder kind="session" label="Loading more sessions…" /></Show>
+          <Show when={state().sessionPaginationLoading}><LoadingPlaceholder kind="session" label="Loading more sessions…" /></Show>
         </Show>
       </Show>
     </div>
@@ -978,6 +1021,7 @@ function SessionRailList(props: {
   readonly busy?: boolean
   readonly onSelectSession: (sessionID: string) => void
   readonly onNavigate?: () => void
+  readonly onVirtualizer: (rows: ReturnType<typeof createRowVirtualizer>) => void
 }): JSX.Element {
   let list: HTMLDivElement | undefined
   let scroller: HTMLElement | undefined
@@ -992,6 +1036,7 @@ function SessionRailList(props: {
     overscan: 6,
     layout: () => keys().length > 0,
   })
+  onMount(() => props.onVirtualizer(rows))
   return (
     <div ref={list} class="session-list" role="list" aria-busy={props.busy === true} style={{ "block-size": `${rows.virtualizer.getTotalSize()}px` }}>
       <For each={rows.rendered()}>
@@ -1012,6 +1057,7 @@ function SessionTableRows(props: {
   readonly sessions: readonly SessionInfoView[]
   readonly readOnly: boolean
   readonly onSelectSession: (sessionID: string) => void
+  readonly onVirtualizer: (rows: ReturnType<typeof createRowVirtualizer>) => void
 }): JSX.Element {
   let body: HTMLDivElement | undefined
   let scroller: HTMLElement | undefined
@@ -1026,6 +1072,7 @@ function SessionTableRows(props: {
     overscan: 6,
     layout: () => keys().length > 0,
   })
+  onMount(() => props.onVirtualizer(rows))
   return (
     <div ref={body} class="sessions-table__body" role="rowgroup" style={{ "block-size": `${rows.virtualizer.getTotalSize()}px` }}>
       <For each={rows.rendered()}>
@@ -1051,6 +1098,7 @@ function SessionRow(props: {
     <button
       type="button"
       class={`session-row${active() ? " session-row--active" : ""}`}
+      data-session-id={props.session.id}
       aria-pressed={active()}
       disabled={props.readOnly}
       onClick={() => {
@@ -1068,7 +1116,7 @@ function SessionRow(props: {
         <span class="session-row__meta">
           <span title={props.session.directory}>{sessionProjectLabel(props.session)}</span>
           <span class="session-row__status">
-            <For each={chips().slice(0, 1)}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
+            <For each={chips().filter((chip, index) => index === 0 || chip.label.startsWith("review "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
           </span>
         </span>
       </span>
@@ -1091,7 +1139,7 @@ function SessionSummaryRow(props: {
   const summary = () => summarizeSession(props.session, remote.state().view)
   const chips = () => sessionChips(props.session, remote.state().view)
   return (
-    <div class="sessions-table__row" role="row" aria-rowindex={props.rowIndex} data-index={props.rowIndex - 2} style={{ "inset-block-start": `${props.top}px` }} ref={props.measure}>
+    <div class="sessions-table__row" role="row" aria-rowindex={props.rowIndex} data-session-id={props.session.id} data-index={props.rowIndex - 2} style={{ "inset-block-start": `${props.top}px` }} ref={props.measure}>
       <span class="sessions-table__title" role="cell">
         <button
           type="button"
@@ -1107,7 +1155,7 @@ function SessionSummaryRow(props: {
         </button>
       </span>
       <span class="sessions-table__status" role="cell">
-        <For each={chips().slice(0, 1)}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
+        <For each={chips().filter((chip, index) => index === 0 || chip.label.startsWith("review "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
         <Show when={chips().length === 0}><Chip label="Idle" tone="neutral" /></Show>
       </span>
       <span class="sessions-table__updated" role="cell">
@@ -1200,6 +1248,7 @@ function ConversationView(props: {
   readonly onPositioned: () => void
   readonly canCreateSession: boolean
   readonly onNewSession: () => void
+  readonly onOpenSession: (sessionID: string) => void
 }): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
@@ -1207,7 +1256,7 @@ function ConversationView(props: {
   const requests = () => view()?.requests ?? []
   const messages = () => view()?.messages ?? []
   const childQuestions = () => state().team?.status === "ready" && state().team?.rootID === state().activeSessionID
-    ? state().team?.tasks.filter((task) => task.parentID === state().activeSessionID && task.state === "waiting" && task.question !== undefined) ?? [] : []
+    ? state().team?.tasks.filter((task) => task.parentID === state().activeSessionID && task.state === "waiting" && task.question !== undefined && task.question.deferred !== true) ?? [] : []
   const devices = useDeviceAvailability()
   // Without a reachable machine the device state is the page's one explanation.
   const blocked = () => state().activeDeviceID === undefined || state().connection.kind === "offline"
@@ -1249,7 +1298,7 @@ function ConversationView(props: {
     >
       <div class="pane conversation-pane">
         <Show
-          when={messages().length > 0}
+          when={messages().length > 0 || (view()?.guardrailDecisions?.length ?? 0) > 0}
           fallback={
             <div class="empty">
               <p class="empty__title">No messages yet</p>
@@ -1257,7 +1306,7 @@ function ConversationView(props: {
             </div>
           }
         >
-          <TranscriptNavigation messages={messages} active={props.active} position={props.position} onPositioned={props.onPositioned} />
+          <TranscriptNavigation messages={messages} decisions={view()?.guardrailDecisions} active={props.active} position={props.position} onPositioned={props.onPositioned} />
         </Show>
         <Show when={requests().length > 0}>
           <div id="pending-requests" class="requests" tabindex="-1" aria-label="Pending requests">
@@ -1276,6 +1325,7 @@ function ConversationView(props: {
             }}</For>
           </div>
         </Show>
+        <ReviewBox onOpenSession={props.onOpenSession} />
       </div>
     </Show>
   )
@@ -1412,8 +1462,9 @@ function SessionsPage(props: {
 }): JSX.Element {
   const remote = useRemote()
   let feed: HTMLDivElement | undefined
+  let feedRows: ReturnType<typeof createRowVirtualizer> | undefined
   let detachFeed = () => {}
-  onMount(() => { if (feed) detachFeed = attachSessionFeed(feed, remote.store) })
+  onMount(() => { if (feed) detachFeed = attachSessionFeed(feed, remote.store, () => feedRows) })
   onCleanup(() => detachFeed())
   const sessions = () => remote.state().sessions
   const cached = () => cachedSessionsView(remote.state().connection, remote.state().sessions.length)
@@ -1462,7 +1513,7 @@ function SessionsPage(props: {
               </label>
             </div>
             <div class="session-filters" role="group" aria-label="Session status">
-              <For each={["all", "running", "idle"] as const}>
+              <For each={["all", "waiting", "running", "idle"] as const}>
                 {(value) => (
                   <button
                     type="button"
@@ -1476,6 +1527,7 @@ function SessionsPage(props: {
                 )}
               </For>
             </div>
+            <Show when={remote.state().sessionListNotice}>{(notice) => <p class="panel__note" role="status" aria-label="Session list status">{notice()}</p>}</Show>
             <Show when={sessions().length > 0} fallback={
               <Show when={remote.state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
                 <div class="sessions-results" aria-busy="true">
@@ -1495,6 +1547,7 @@ function SessionsPage(props: {
                     <span role="columnheader">Updated</span>
                   </div>
                   <SessionTableRows
+                    onVirtualizer={(rows) => { feedRows = rows }}
                     sessions={sessions()}
                     readOnly={cached() !== undefined || remote.state().sessionRowsStale === true}
                     onSelectSession={props.onSelectSession}
@@ -1502,7 +1555,7 @@ function SessionsPage(props: {
                 </div>
               </div>
             </Show>
-            <Show when={remote.state().sessionPageLoading}><LoadingPlaceholder kind="session" label="Loading more sessions…" /></Show>
+            <Show when={remote.state().sessionPaginationLoading}><LoadingPlaceholder kind="session" label="Loading more sessions…" /></Show>
           </section>
         </div>
       </Show>
@@ -1589,18 +1642,56 @@ function WorkspaceNav(): JSX.Element {
   )
 }
 
-function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof useRemote>["store"]) {
+function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof useRemote>["store"], virtualRows: () => ReturnType<typeof createRowVirtualizer> | undefined) {
   const root = element.closest<HTMLElement>(".workspace__scroll, .workspace__rail-body") ??
     (document.scrollingElement instanceof HTMLElement ? document.scrollingElement : undefined)
   if (!root) return () => {}
   let direction = 0
   let gesture = false
   let lastTop = root.scrollTop
+  let position: { readonly id: string; readonly offset: number } | undefined
+  let resident = store.state().sessions
+  let restore: number | undefined
+  let revealed: { readonly rows: ReturnType<typeof createRowVirtualizer>; readonly id: string } | undefined
+  const cancelRestore = () => {
+    if (restore !== undefined) cancelAnimationFrame(restore)
+    restore = undefined
+    revealed?.rows.release(revealed.id)
+    revealed = undefined
+  }
   let context = `${store.state().activeDeviceID}:${store.state().selectedWorkspaceID}:${store.state().sessionQuery}:${store.state().sessionFilter}`
   const unsubscribe = store.subscribe(() => {
     const next = `${store.state().activeDeviceID}:${store.state().selectedWorkspaceID}:${store.state().sessionQuery}:${store.state().sessionFilter}`
-    if (next === context) return
+    if (next === context) {
+      if (resident === store.state().sessions || position === undefined) return
+      resident = store.state().sessions
+      cancelRestore()
+      restore = requestAnimationFrame(() => {
+        restore = undefined
+        const anchor = position
+        const rows = virtualRows()
+        const index = anchor === undefined ? undefined : rows?.indexByKey().get(anchor.id)
+        if (!anchor || !rows || index === undefined) return
+        gesture = false
+        direction = 0
+        rows.reveal(anchor.id)
+        revealed = { rows, id: anchor.id }
+        const offset = rows.virtualizer.getOffsetForIndex(index, "start")
+        if (offset !== undefined) rows.write(root, offset[0] - anchor.offset)
+        restore = requestAnimationFrame(() => {
+          restore = undefined
+          const row = [...element.querySelectorAll<HTMLElement>("[data-session-id]")].find((row) => row.dataset.sessionId === anchor.id)
+          if (row) rows.write(root, root.scrollTop + row.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset)
+          rows.release(anchor.id)
+          revealed = undefined
+        })
+      })
+      return
+    }
     context = next
+    cancelRestore()
+    position = undefined
+    store.setSessionListAnchor(undefined)
     gesture = false
     direction = 0
     lastTop = root.scrollTop
@@ -1633,6 +1724,10 @@ function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof use
   const scroll = () => {
     if (gesture && root.scrollTop !== lastTop) direction = Math.sign(root.scrollTop - lastTop)
     lastTop = root.scrollTop
+    const bounds = root.getBoundingClientRect()
+    const row = [...element.querySelectorAll<HTMLElement>("[data-session-id]")].find((row) => row.getBoundingClientRect().bottom > bounds.top && row.getBoundingClientRect().top < bounds.bottom)
+    position = row?.dataset.sessionId === undefined ? undefined : { id: row.dataset.sessionId, offset: row.getBoundingClientRect().top - bounds.top }
+    store.setSessionListAnchor(position?.id)
     pacedCheck.maybeExecute()
   }
   root.addEventListener("wheel", wheel, { passive: true })
@@ -1643,6 +1738,7 @@ function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof use
   root.addEventListener("scroll", scroll, { passive: true })
   return () => {
     unsubscribe()
+    cancelRestore()
     pacedCheck.cancel()
     root.removeEventListener("wheel", wheel)
     root.removeEventListener("touchstart", touchStart)

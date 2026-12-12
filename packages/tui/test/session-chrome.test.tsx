@@ -6,6 +6,7 @@ import { createSignal } from "solid-js"
 import { InstallationVersion } from "@ycoding-ai/core/installation/version"
 import { Keymap } from "../src/context/keymap"
 import { modeChips } from "../src/component/prompt/mode-chips"
+import { localAutonomyView } from "../src/util/session-autonomy"
 import {
   Header,
   headerModelLabel,
@@ -67,6 +68,21 @@ describe("header truncation ladder", () => {
 
   test("omits segments the session has not resolved yet", () => {
     expect(headerSegments({ width: 160, agent: "Build" }).map((segment) => segment.key)).toEqual(["agent"])
+  })
+
+  test("drops location metadata before clipping an inactive model program", () => {
+    const segments = headerSegments({
+      width: 120, availableWidth: 76, path: "/repo/daybreak-command", branch: "main", agent: "Build",
+      profile: "Personal", model: "openai/GPT 5.6 Terra", daybreak: { program: "daybreak_blue", active: false }, variant: "high",
+    })
+    expect(segments.map((segment) => segment.key)).toEqual(["agent", "profile", "model", "daybreak", "variant"])
+    expect(segments.map((segment) => segment.label).join(" · ")).toContain("Daybreak Blue (inactive)")
+    expect(segments.map((segment) => segment.label).join(" · ").length).toBeLessThanOrEqual(76)
+  })
+
+  test("keeps the model readable when narrow status chrome consumes the identity budget", () => {
+    const segments = headerSegments({ width: 80, availableWidth: 26, agent: "General", model: "anthropic/Claude Sonnet 5", variant: "high" })
+    expect(segments).toEqual([{ key: "model", label: "anthropic/Claude Sonnet 5" }])
   })
 
   test("places the active profile immediately after the agent", () => {
@@ -136,8 +152,12 @@ describe("header status", () => {
     [{ type: "awaiting-input", count: 1 }, 100, "? awaiting input"],
     [{ type: "awaiting-input", count: 2 }, 100, "? awaiting input"],
     [{ type: "provider-error", message: "Provider overloaded; retry in 30 seconds." }, 100, "provider error"],
-    [{ type: "autonomy", yolo: 2, goalActive: false, state: { type: "ready" } }, 100, "YOLO 2 · auto-approve · ready"],
-    [{ type: "autonomy", yolo: 0, goalActive: true, state: { type: "working", elapsed: 4.14 } }, 120, "Goal · autonomous · cooking 4.1s"],
+    [{ type: "autonomy", elevated: true, state: { type: "ready" } }, 100, "ready"],
+    [{ type: "autonomy", state: { type: "working", elapsed: 4.14 } }, 120, "cooking 4.1s"],
+    [{ type: "autonomy", state: { type: "waiting", count: 1 }, review: 1 }, 100, "review 1 · waiting · 1 subagent"],
+    [{ type: "autonomy", state: { type: "ready" }, review: 2 }, 100, "review 2 · waiting for your review"],
+    [{ type: "autonomy", asleep: true, machineAwake: false, review: 2, state: { type: "waiting", count: 2 } }, 100, "asleep · machine may sleep · review 2 · waiting · 2 subagents"],
+    [{ type: "autonomy", asleep: true, machineAwake: true, state: { type: "ready" } }, 100, "asleep · ready"],
   ]
 
   for (const [state, width, expected] of cases) {
@@ -167,18 +187,18 @@ describe("header status", () => {
   test("keeps active autonomy and retry status visible together", () => {
     expect(
       headerStatusLabel(
-        { type: "autonomy", yolo: 0, goalActive: true, state: { type: "retry-scheduled", attempt: 2, at: 15_000 } },
+        { type: "autonomy", state: { type: "retry-scheduled", attempt: 2, at: 15_000 } },
         100,
         undefined,
         10_000,
       ),
-    ).toBe("Goal · autonomous · 1 failed · retry 2 · in 5s")
+    ).toBe("1 failed · retry 2 · in 5s")
   })
 
   test("keeps active autonomy and retrying visible together", () => {
     expect(
-      headerStatusLabel({ type: "autonomy", yolo: 0, goalActive: true, state: { type: "retrying", attempt: 2 } }, 100, undefined, 10_000),
-    ).toBe("Goal · autonomous · retrying · attempt 2")
+      headerStatusLabel({ type: "autonomy", state: { type: "retrying", attempt: 2 } }, 100, undefined, 10_000),
+    ).toBe("retrying · attempt 2")
   })
 })
 
@@ -400,32 +420,32 @@ async function renderHeader(
 
 describe("autonomy mode chips", () => {
   test("shows both modes off for a normal session", () => {
-    expect(modeChips({ autonomy: { mode: "normal", yolo: 0 } })).toEqual([
+    expect(modeChips({ autonomy: localAutonomyView({ mode: "normal", yolo: false }) })).toEqual([
       { key: "goal", label: "goal off", tone: "off" },
       { key: "yolo", label: "YOLO off", tone: "off" },
     ])
   })
 
-  test("inverts YOLO because it auto-approves", () => {
-    expect(modeChips({ autonomy: { mode: "normal", yolo: 2 } })[1]).toEqual({
+  test("inverts the level chip because it auto-approves", () => {
+    expect(modeChips({ autonomy: localAutonomyView({ mode: "normal", yolo: true }) })[1]).toEqual({
       key: "yolo",
-      label: "YOLO 2",
+      label: "YOLO",
       tone: "danger",
     })
   })
 
   test("shows only the goal label while goal mode is active", () => {
-    const autonomy = { mode: "normal", yolo: 0, goal: { text: "ship", status: "active", iteration: 7, noProgress: 3, maxNoProgress: 5 },
+    const autonomy = { mode: "normal", yolo: false, goal: { text: "ship", status: "active", iteration: 7, noProgress: 3, maxNoProgress: 5 },
     } as const
-    const chip = modeChips({ autonomy })[0]
+    const chip = modeChips({ autonomy: localAutonomyView(autonomy) })[0]
     expect(chip).toEqual({ key: "goal", label: "goal", tone: "on" })
     expect(chip?.label).not.toContain("/")
   })
 
   test("shows goal off after leaving goal mode with retained terminal state", () => {
-    const autonomy = { mode: "normal", yolo: 0, goal: { text: "ship", status: "completed", iteration: 7, noProgress: 0, maxNoProgress: 5 },
+    const autonomy = { mode: "normal", yolo: false, goal: { text: "ship", status: "completed", iteration: 7, noProgress: 0, maxNoProgress: 5 },
     } as const
-    expect(modeChips({ autonomy })[0]).toEqual({ key: "goal", label: "goal off", tone: "off" })
+    expect(modeChips({ autonomy: localAutonomyView(autonomy) })[0]).toEqual({ key: "goal", label: "goal off", tone: "off" })
   })
 
   test("renders the chips on the composer status row", async () => {
@@ -441,7 +461,7 @@ describe("autonomy mode chips", () => {
           <ConfigProvider config={config}>
             <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
               <box flexDirection="row" gap={2}>
-                <ModeChips autonomy={{ mode: "normal", yolo: 2 }} />
+                <ModeChips autonomy={localAutonomyView({ mode: "normal", yolo: true })} />
               </box>
             </ThemeProvider>
           </ConfigProvider>
@@ -509,8 +529,8 @@ describe("header rendering", () => {
       [{ type: "waiting", count: 2 }, "waiting · 2 subagents", theme.text.feedback.info.default],
       [{ type: "awaiting-input", count: 1 }, "? awaiting input", theme.text.feedback.warning.default],
       [{ type: "provider-error", message: "Provider overloaded; retry in 30 seconds." }, "provider error", theme.text.feedback.error.default],
-      [{ type: "autonomy", yolo: 2, goalActive: false, state: { type: "ready" } }, "YOLO 2 · auto-approve · ready", theme.text.feedback.error.default],
-      [{ type: "autonomy", yolo: 0, goalActive: true, state: { type: "ready" } }, "Goal · autonomous · ready", theme.text.feedback.success.default],
+      [{ type: "autonomy", elevated: true, state: { type: "ready" } }, "ready", theme.text.feedback.error.default],
+      [{ type: "autonomy", state: { type: "working", elapsed: 4.1 } }, "cooking 4.1s", theme.text.feedback.success.default],
       [{ type: "retry-scheduled", attempt: 2, at: Date.now() + 5_000 }, "1 failed · retry 2 · in", theme.text.feedback.warning.default],
       [{ type: "retrying", attempt: 2 }, "retrying · attempt 2", theme.text.feedback.warning.default],
     ]
@@ -560,13 +580,32 @@ describe("header rendering", () => {
     app.renderer.destroy()
   })
 
+  test("renders operational sleep without approval-toggle summaries at narrow and wide widths", async () => {
+    for (const width of [60, 80, 200]) {
+      for (const asleep of [false, true]) {
+        const app = await renderHeader(width, {
+          type: "autonomy", elevated: true, asleep, state: { type: "ready" },
+        })
+        try {
+          expect(app.captureCharFrame()).toContain("ready")
+          expect(app.captureCharFrame()).not.toMatch(/YOLO|goal/)
+          expect(app.captureCharFrame().includes("asleep")).toBe(asleep)
+          expect(app.captureCharFrame()).not.toContain("machine may sleep")
+        } finally {
+          app.renderer.destroy()
+        }
+      }
+    }
+  })
+
   test("renders the danger rule as a full-width filled band under the header in YOLO", async () => {
-    const app = await renderHeader(100, { type: "autonomy", yolo: 2, goalActive: false, state: { type: "ready" } })
+    const app = await renderHeader(100, { type: "autonomy", elevated: true, state: { type: "ready" } })
     const theme = resolveThemeFile(DEFAULT_THEMES.ycoding, "dark", "ycoding")
     const frame = app.captureCharFrame()
     // Board 12 states YOLO with the header's right-hand status in the error ink. The previous
     // full-width destructive band under the header was an invention and read as a huge red bar.
-    expect(frame).toContain("YOLO 2 \u00b7 auto-approve")
+    expect(frame).toContain("ready")
+    expect(frame).not.toContain("YOLO")
     expect(app.captureSpans().lines[3]?.spans ?? []).not.toHaveLength(0)
     expect(
       (app.captureSpans().lines[3]?.spans ?? []).some((span) =>
@@ -748,12 +787,12 @@ describe("header rendering", () => {
     app.renderer.destroy()
   })
 
-  test("uses the YOLO error token for the dot trail and adjacent working status", async () => {
-    const app = await renderHeader(160, { type: "autonomy", yolo: 2, goalActive: false, state: { type: "working", elapsed: 4.1 } })
+  test("uses the destructive token for the dot trail and adjacent working status while elevated", async () => {
+    const app = await renderHeader(160, { type: "autonomy", elevated: true, state: { type: "working", elapsed: 4.1 } })
     const theme = resolveThemeFile(DEFAULT_THEMES.ycoding, "dark", "ycoding")
     const spans = app.captureSpans().lines.flatMap((line) => line.spans)
     const dotTrail = spans.find((span) => /\.\.●|\.●\.|●\.\./.test(span.text))
-    const status = spans.find((span) => span.text.includes("YOLO 2 · auto-approve · cooking 4.1s"))
+    const status = spans.find((span) => span.text.includes("cooking 4.1s"))
 
     expect(dotTrail?.fg.toInts()).toEqual(theme.text.feedback.error.default.toInts())
     expect(status?.fg.toInts()).toEqual(theme.text.feedback.error.default.toInts())
@@ -873,6 +912,47 @@ describe("header rendering", () => {
     setState({ type: "ready" })
     await app.waitForFrame((frame) => frame.includes("ready"))
     const settled = app.captureCharFrame()
+    await Bun.sleep(200)
+    expect(app.captureCharFrame()).toBe(settled)
+    app.renderer.destroy()
+  })
+
+  test("updates the waiting-question timer and removes it after the question settles", async () => {
+    const config = createTuiResolvedConfig()
+    const [{ ConfigProvider }, { ThemeProvider }] = await Promise.all([
+      import("../src/config"),
+      import("../src/context/theme"),
+    ])
+    let setState!: (state: SessionHeaderState) => void
+    function LiveHeader() {
+      const [state, set] = createSignal<SessionHeaderState>({ type: "awaiting-input", count: 1, startedAt: Date.now() - 1_000 })
+      setState = set
+      return <Header {...identity} state={state()} />
+    }
+    const app = await testRender(
+      () => (
+        <TestTuiContexts>
+          <ConfigProvider config={config}>
+            <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
+              <Keymap.Provider config={config}>
+                <LiveHeader />
+              </Keymap.Provider>
+            </ThemeProvider>
+          </ConfigProvider>
+        </TestTuiContexts>
+      ),
+      { width: 160, height: 6, kittyKeyboard: true },
+    )
+    app.renderer.start()
+    await app.waitForFrame((frame) => frame.includes("? awaiting input · 1."))
+    const initial = app.captureCharFrame()
+    await Bun.sleep(1_100)
+    expect(app.captureCharFrame()).not.toBe(initial)
+    expect(app.captureCharFrame()).toMatch(/\? awaiting input · 2\./)
+    setState({ type: "ready" })
+    await app.waitForFrame((frame) => frame.includes("ready"))
+    const settled = app.captureCharFrame()
+    expect(settled).not.toContain("awaiting input")
     await Bun.sleep(200)
     expect(app.captureCharFrame()).toBe(settled)
     app.renderer.destroy()

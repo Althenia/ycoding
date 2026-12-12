@@ -1,9 +1,10 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
+import { InputRenderable } from "@opentui/core"
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import type { SessionAutonomyState, YCodingEvent } from "@ycoding-ai/client"
+import type { SessionAutonomyView, YCodingEvent } from "@ycoding-ai/client"
 import { materializeClipboardImage } from "../../src/clipboard"
 import { json, type FetchHandler, sessionSnapshot } from "../fixture/tui-client"
 import { renderScreen } from "./harness"
@@ -26,17 +27,34 @@ const session = {
   time: { created: 1, updated: 2 },
 }
 
+const withEffective = (state: Omit<SessionAutonomyView, "effective"> & { effective?: SessionAutonomyView["effective"] }): SessionAutonomyView => {
+  const asleep = state.sleep !== undefined && state.sleep !== null
+  return {
+    ...state,
+    effective: state.effective ?? {
+      yolo: state.yolo === true,
+      permissionsAuto: state.autoPermission === true,
+      permissionModelReviews: false,
+      asleep,
+      ordinaryReviewsAuto: state.autoGuardrail === true && !asleep,
+      guardrailsEnabled: true,
+      modelReviews: false,
+      hardModelReviews: false,
+    },
+  }
+}
+
 const goalState = (
-  status: NonNullable<SessionAutonomyState["goal"]>["status"],
+  status: NonNullable<SessionAutonomyView["goal"]>["status"],
   text: string,
-): SessionAutonomyState => ({
+): SessionAutonomyView => withEffective({
   mode: "normal",
-  yolo: 0,
+  yolo: false,
   goal: { text, status, iteration: 2, noProgress: 1, maxNoProgress: 3 },
 })
 
-let autonomyState: SessionAutonomyState = { mode: "normal", yolo: 0 }
-let autonomyAfterSet: SessionAutonomyState | undefined
+let autonomyState: SessionAutonomyView = withEffective({ mode: "normal", yolo: false })
+let autonomyAfterSet: (Omit<SessionAutonomyView, "effective"> & { effective?: SessionAutonomyView["effective"] }) | undefined
 let releaseAutonomySet: (() => void) | undefined
 let autonomySets: Array<Record<string, unknown>> = []
 let promptRequests: Array<{ id: string; text: string; resume?: boolean }> = []
@@ -47,8 +65,8 @@ let switchRequests: unknown[] = []
 let requestOrder: string[] = []
 let landingCreates = 0
 
-function resetFixture(state: SessionAutonomyState) {
-  autonomyState = state
+function resetFixture(state: Omit<SessionAutonomyView, "effective"> & { effective?: SessionAutonomyView["effective"] }) {
+  autonomyState = withEffective(state)
   autonomyAfterSet = undefined
   releaseAutonomySet = undefined
   autonomySets = []
@@ -90,7 +108,7 @@ const route: FetchHandler = async (url, request) => {
         failNextAutonomySet = false
         return json({ error: "simulated goal calculation failure" }, { status: 500 })
       }
-      autonomyState = autonomyAfterSet ?? autonomyState
+      autonomyState = autonomyAfterSet ? withEffective(autonomyAfterSet) : autonomyState
       return json({ data: autonomyState })
     }
     return json({ data: autonomyState })
@@ -170,25 +188,22 @@ const route: FetchHandler = async (url, request) => {
     return json({ location, data: [] })
   if (url.pathname === "/api/mcp/resource") return json({ location, data: { resources: [], templates: [] } })
   if (url.pathname === "/api/vcs/branch") return json({ location, data: { current: "main", default: "main" } })
-  if (url.pathname === "/api/model")
-    return json({
-      location,
-      data: [
-        {
-          id: session.model.id,
-          modelID: session.model.id,
-          providerID: session.model.providerID,
-          name: "GPT 5.6 Terra",
-          capabilities: { tools: true, input: ["text"], output: ["text"] },
-          variants: [{ id: session.model.variant }, { id: "low" }],
-          time: { released: 0 },
-          cost: [],
-          status: "active",
-          enabled: true,
-          limit: { context: 200_000, output: 32_000 },
-        },
-      ],
-    })
+  if (url.pathname === "/api/model" || url.pathname === "/api/model/default") {
+    const model = {
+      id: session.model.id,
+      modelID: session.model.id,
+      providerID: session.model.providerID,
+      name: "GPT 5.6 Terra",
+      capabilities: { tools: true, input: ["text"], output: ["text"] },
+      variants: [{ id: session.model.variant }, { id: "low" }],
+      time: { released: 0 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: { context: 200_000, output: 32_000 },
+    }
+    return json({ location, data: url.pathname === "/api/model" ? [model] : { ...model, selection: session.model } })
+  }
   if (url.pathname === "/api/provider") return json({ location, data: [{ id: "openai", name: "OpenAI" }] })
   if (url.pathname === "/api/skill") return json({ location, data: [] })
   if (url.pathname === "/api/agent")
@@ -247,16 +262,18 @@ test("replaces an active goal with the exact /goal text and never admits a promp
 }, 30_000)
 
 test("clears the composer after an explicit /goal starts goal mode from normal", async () => {
-  resetFixture({ mode: "normal", yolo: 0 })
-  autonomyAfterSet = { mode: "normal", yolo: 0, goal: { text: "finish product.", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } }
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  resetFixture({ mode: "normal", yolo: false })
+  autonomyAfterSet = { mode: "normal", yolo: false, goal: { text: "finish product.", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } }
+  const screen = await renderScreen({ width: 160, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
   try {
     await focusComposer(screen)
     await screen.input.typeText("/goal finish product.")
     await submit(screen)
     await waitFor(() => autonomySets.length > 0, "goal activation request")
     await waitFor(() => !screen.lines().some((line) => line.includes("/goal finish product.")), "cleared composer")
-    await waitFor(() => screen.frame().includes("Goal · autonomous"), "live goal status")
+    await waitFor(() => goalChip(screen), "live GOAL section")
+    expect(screen.lines()[1]).toMatch(/\sready\s*$/)
+    expect(screen.lines()[1]).not.toContain("YOLO")
 
     expect(autonomySets).toEqual([{ goal: "finish product." }])
     expect(promptRequests).toEqual([])
@@ -271,8 +288,8 @@ for (const { name, running, direct } of [
   { name: "running with slash menu open", running: true, direct: false },
   { name: "running with direct Enter", running: true, direct: true },
 ]) test(`clears a goal draft after ${name} and steer events before the autonomy response`, async () => {
-  resetFixture({ mode: "normal", yolo: 0 })
-  autonomyAfterSet = { mode: "normal", yolo: 0, goal: { text: "finish product.", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } }
+  resetFixture({ mode: "normal", yolo: false })
+  autonomyAfterSet = { mode: "normal", yolo: false, goal: { text: "finish product.", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } }
   releaseAutonomySet = () => {}
   const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
   try {
@@ -293,7 +310,7 @@ for (const { name, running, direct } of [
     screen.events.emit({
       id: "evt_goal_admitted", created: 10, type: "session.input.admitted",
       durable: { aggregateID: sessionID, seq: running ? 2 : 1, version: 1 }, location: { directory },
-      data: { sessionID, inputID: "msg_goal_123", input: { type: "synthetic", data: { text: "Goal steer", description: "Goal · steer", metadata: { autonomy: { yolo: 0, goal: true, iteration: 0 } } }, delivery: "steer" } },
+      data: { sessionID, inputID: "msg_goal_123", input: { type: "synthetic", data: { text: "Goal steer", description: "Goal · steer", metadata: { autonomy: { yolo: false, goal: true, iteration: 0 } } }, delivery: "steer" } },
     } satisfies YCodingEvent)
     await waitFor(() => screen.frame().includes("Goal · steer"), "projected goal steer")
     if (!running) screen.events.emit({
@@ -340,7 +357,7 @@ for (const { name, running, direct } of [
 }, 30_000)
 
 test("retains the goal draft after a failed PUT across a permission remount", async () => {
-  resetFixture({ mode: "normal", yolo: 0 })
+  resetFixture({ mode: "normal", yolo: false })
   releaseAutonomySet = () => {}
   failNextAutonomySet = true
   const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
@@ -371,7 +388,7 @@ test("retains the goal draft after a failed PUT across a permission remount", as
 }, 30_000)
 
 test("creates a landing session and sets its goal with the returned session ID", async () => {
-  resetFixture({ mode: "normal", yolo: 0 })
+  resetFixture({ mode: "normal", yolo: false })
   const screen = await renderScreen({ width: 100, height: 69, route, settle: "Message YCoding…" })
   try {
     await focusComposer(screen)
@@ -549,10 +566,11 @@ test("agrees with the composer branch when the slash menu selects the goal comma
 
 test("the command palette exposes the goal action and applies it to the active Session", async () => {
   resetFixture(goalState("active", "Old objective"))
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 160, height: 69, args: { sessionID }, route, settle: "Old objective" })
   try {
     screen.input.pressKey("p", { ctrl: true })
     await waitFor(() => screen.frame().includes("Commands"), "command palette")
+    await waitFor(() => screen.renderer.currentFocusedRenderable instanceof InputRenderable, "palette input")
     await screen.input.typeText("autonomous goal")
     await waitFor(() => screen.frame().includes("Set autonomous goal") || screen.frame().includes("No results"), "goal palette search")
     expect(screen.lines().filter((line) => line.includes("Set autonomous goal"))).toHaveLength(1)
@@ -567,10 +585,10 @@ test("the command palette exposes the goal action and applies it to the active S
 
 test("execution settlement refreshes a completed goal before the header reports readiness", async () => {
   resetFixture(goalState("active", "Ship the patch"))
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Goal · autonomous" })
+  const screen = await renderScreen({ width: 160, height: 69, args: { sessionID }, route, settle: (screen) => /GOAL\s+active/.test(screen.captureCharFrame()) })
   try {
     await screen.waitForEventStream()
-    expect(screen.frame()).toContain("Goal · autonomous")
+    expect(goalChip(screen)).toBe(true)
     autonomyState = goalState("completed", "Ship the patch")
     screen.events.emit({
       id: "evt_goal_settled",
@@ -581,9 +599,9 @@ test("execution settlement refreshes a completed goal before the header reports 
       data: { sessionID },
     } satisfies YCodingEvent)
     const deadline = Date.now() + 4_000
-    while (screen.frame().includes("Goal · autonomous") && Date.now() < deadline)
+    while (goalChip(screen) && Date.now() < deadline)
       await new Promise<void>((resolve) => setImmediate(resolve))
-    expect(screen.frame()).not.toContain("Goal · autonomous")
+    expect(goalChip(screen)).toBe(false)
     expect(screen.frame()).not.toContain("GOAL")
   } finally {
     await screen.dispose()
@@ -591,7 +609,7 @@ test("execution settlement refreshes a completed goal before the header reports 
 }, 30_000)
 
 test("opens the explicit objective dialog when a bare /goal has no retained goal", async () => {
-  resetFixture({ mode: "normal", yolo: 0 })
+  resetFixture({ mode: "normal", yolo: false })
   const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
   try {
     await focusComposer(screen)
@@ -609,3 +627,7 @@ test("opens the explicit objective dialog when a bare /goal has no retained goal
     await screen.dispose()
   }
 }, 30_000)
+
+function goalChip(screen: { frame(): string }) {
+  return /GOAL\s+active/.test(screen.frame())
+}

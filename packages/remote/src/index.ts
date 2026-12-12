@@ -26,9 +26,19 @@
 
 /** Envelope revision. Bump only with a coordinated relay/agent/client release. */
 import { parseProviderAuthInput, providerAuthOperations } from "./provider-auth.ts"
+export { remoteMcpOperations, mcpScope, mcpHeaderNames, mcpResource, parseMcpRequest, parseMcpState, parseMcpStateAck, type McpHeaders, type McpPrincipal, type McpRequest, type McpState, type McpStateAck, type McpResponse } from "./mcp.ts"
 export { parseProviderAuthInput, providerAuthOperations, isProviderAuthorizationURL, type ProviderAuthOperation, type ProviderAuthInput, type ProviderAuthTarget, type ProviderAuthInfo, type ProviderAuthAttempt, type ProviderAuthStatus, type ProviderAuthPrompt } from "./provider-auth.ts"
 
 export const RemoteProtocolVersion = 4
+
+export const localAppOperations = [
+  "local.app.register",
+  "local.app.list",
+  "local.app.revoke",
+  "local.app.open",
+  "local.app.status",
+  "local.app.http",
+] as const
 
 /** Versioned WebSocket routes derived from the envelope revision. */
 export const RemoteWebSocketPath = {
@@ -38,6 +48,9 @@ export const RemoteWebSocketPath = {
 
 /** Operations the relay proxies. Every other operation is rejected. */
 export const remoteOperations = [
+  ...localAppOperations,
+  "artifact.demo.preview",
+  "artifact.demo.export",
   ...providerAuthOperations,
   "workspace.list",
   "session.list",
@@ -76,6 +89,8 @@ export const remoteOperations = [
   "session.guardrail.status",
   "session.guardrail.request.list",
   "session.guardrail.reply",
+  "session.review.list",
+  "session.review.decide",
   "session.form.list",
   "session.form.reply",
   "session.form.cancel",
@@ -97,6 +112,14 @@ export const remoteOperations = [
   "usage.providers",
   "usage.summary",
   "usage.report",
+  "session.usageReport",
+  "session.promptCosts",
+  "session.taskCosts",
+  "usage.forecast",
+  "incident.report",
+  "incident.recent",
+  "incident.guidance",
+  "incident.guidance.clear",
   "machine.keepAwake.get",
   "machine.keepAwake.set",
   "machine.telemetry.consent.get",
@@ -107,6 +130,7 @@ export const remoteOperations = [
 
 /** Operations that address one session and therefore require `sessionID`. */
 export const remoteSessionOperations = [
+  ...localAppOperations,
   "session.get",
   "session.messages",
   "session.capturedChanges.list",
@@ -141,6 +165,8 @@ export const remoteSessionOperations = [
   "session.guardrail.status",
   "session.guardrail.request.list",
   "session.guardrail.reply",
+  "session.review.list",
+  "session.review.decide",
   "session.form.list",
   "session.form.reply",
   "session.form.cancel",
@@ -155,6 +181,9 @@ export const remoteSessionOperations = [
   "session.switchAgent",
   "session.command",
   "session.skill",
+  "session.usageReport",
+  "session.promptCosts",
+  "session.taskCosts",
 ] as const
 
 export type RemoteOperation = (typeof remoteOperations)[number]
@@ -165,6 +194,14 @@ export type RemoteOperation = (typeof remoteOperations)[number]
  * Typed against RemoteOperation so a new operation fails typecheck until it is classified.
  */
 export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation"> = {
+  "local.app.register": "mutation",
+  "local.app.list": "read",
+  "local.app.revoke": "mutation",
+  "local.app.open": "mutation",
+  "local.app.status": "read",
+  "local.app.http": "mutation",
+  "artifact.demo.preview": "read",
+  "artifact.demo.export": "read",
   "provider.auth.list": "read",
   "provider.auth.key": "mutation",
   "provider.auth.begin": "mutation",
@@ -208,6 +245,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.guardrail.status": "read",
   "session.guardrail.request.list": "read",
   "session.guardrail.reply": "mutation",
+  "session.review.list": "read",
+  "session.review.decide": "mutation",
   "session.form.list": "read",
   "session.form.reply": "mutation",
   "session.form.cancel": "mutation",
@@ -229,6 +268,14 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "usage.providers": "read",
   "usage.summary": "read",
   "usage.report": "read",
+  "session.usageReport": "read",
+  "session.promptCosts": "read",
+  "session.taskCosts": "read",
+  "usage.forecast": "read",
+  "incident.report": "read",
+  "incident.recent": "read",
+  "incident.guidance": "read",
+  "incident.guidance.clear": "mutation",
   "machine.keepAwake.get": "read",
   "machine.keepAwake.set": "mutation",
   "machine.telemetry.consent.get": "read",
@@ -435,11 +482,17 @@ export type RemotePriority = { readonly type: "priority"; readonly clientID: str
 /** Bounded invalidation: clients page the authoritative backend list after receipt. */
 export type RemoteSessions = { readonly type: "sessions" }
 export type RemoteAttentionNeed = "permission" | "question" | "review"
+export type RemoteRecoveryChoice = "continue" | "stop"
+export const remoteRecoveryChoices: readonly RemoteRecoveryChoice[] = ["continue", "stop"]
+export type RemoteStoppedRecovery = { readonly itemID: string }
+export function isRemoteReviewItemID(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 128 && /^rvw_[A-Za-z0-9_-]+$/.test(value)
+}
 export type RemoteAttentionDetail = { readonly sessionID: string; readonly title?: string; readonly need?: RemoteAttentionNeed }
-export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[];
+export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[]; readonly lost?: readonly string[];
   readonly details?: readonly RemoteAttentionDetail[] }
 export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string; readonly title?: string }
-export type RemoteAlertDetail = { readonly title?: string; readonly need?: RemoteAttentionNeed | "failed" | "blocked"; readonly repeat?: true }
+export type RemoteAlertDetail = { readonly title?: string; readonly need?: RemoteAttentionNeed | "failed" | "blocked" | "lost"; readonly repeat?: true }
 export type RemoteBlocked = { readonly type: "blocked"; readonly sessionID: string; readonly title?: string }
 export type RemoteCompletions = { readonly type: "completions"; readonly data: readonly RemoteWorkCompletion[]; readonly more: boolean }
 export type RemoteSubscriptions = {
@@ -449,6 +502,16 @@ export type RemoteSubscriptions = {
 }
 export type RemoteHeartbeat = { readonly type: "ping" } | { readonly type: "pong" }
 export type RemoteCancel = { readonly type: "cancel"; readonly id: string }
+
+export type RemoteQuota = { readonly providerID: string; readonly windowID: string;
+  readonly milestone: "almost-out" | "cutting-it-close" | "will-run-out"; readonly resetAt: number }
+export type RemoteQuotaFrame = RemoteQuota & { readonly type: "quota" }
+export type RemoteQuotaResult = RemoteQuota & { readonly type: "quota.result"; readonly status: "settled" | "pending" }
+export type RemoteQuotaNotice = RemoteQuota & { readonly type: "notice.quota"; readonly at: number }
+
+export function quotaKey(quota: RemoteQuota): string {
+  return JSON.stringify([quota.providerID, quota.windowID, quota.milestone, Math.round(quota.resetAt / 60_000)])
+}
 
 export const remoteNoticeOperations = ["notice.subscribe", "notice.list", "notice.read", "notice.readAll"] as const
 export type RemoteNoticeOperation = (typeof remoteNoticeOperations)[number]
@@ -472,6 +535,7 @@ export type RemoteNoticePage = {
   readonly unavailable: boolean
 }
 export type RemoteNoticeFrame =
+  | RemoteQuotaNotice
   | { readonly type: "notice.added"; readonly notices: readonly RemoteNotice[]; readonly total: number }
   | { readonly type: "notice.removed"; readonly ids: readonly string[]; readonly total: number }
   | { readonly type: "notice.cleared" }
@@ -479,16 +543,16 @@ export type RemoteNoticeFrame =
   | { readonly type: "notice.offline"; readonly at: number }
   | { readonly type: "notice.present"; readonly items: readonly RemoteNoticePresentation[] }
 
-export type RemoteNoticePresentation = { readonly kind: "notice"; readonly notice: RemoteNotice; readonly detail?: RemoteAlertDetail } | { readonly kind: "offline"; readonly at: number }
+export type RemoteNoticePresentation = { readonly kind: "notice"; readonly notice: RemoteNotice; readonly detail?: RemoteAlertDetail } | { readonly kind: "offline"; readonly at: number } | (RemoteQuota & { readonly kind: "quota" })
 
 /** Frames accepted from a browser connection. */
 export type RemoteClientMessage = RemoteRequest | RemoteNoticeRequest | RemoteHeartbeat | RemoteCancel | RemotePriorityHint
 /** Frames accepted from a local agent connection. */
-export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteEventBatch | RemoteSessions | RemoteStatus | RemoteCompletions | RemoteBlocked | RemoteHeartbeat
+export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteEventBatch | RemoteSessions | RemoteStatus | RemoteCompletions | RemoteBlocked | RemoteHeartbeat | RemoteQuotaFrame
 /** Frames the relay sends to a browser connection. */
 export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteEventBatch | RemoteSessions | RemoteStatus | RemoteHeartbeat | RemoteNoticeFrame
 /** Frames the relay sends to a local agent connection. */
-export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat | RemoteCancel | RemotePriority
+export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat | RemoteCancel | RemotePriority | RemoteQuotaResult
 
 export type ParseResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -558,14 +622,19 @@ export function serializeSubscriptions(subscriptions: RemoteSubscriptions): stri
 }
 
 export function serializeNoticeFrame(frame: RemoteNoticeFrame): string {
+  if (frame.type === "notice.quota") return JSON.stringify({ type: frame.type, ...quotaWire(frame), at: frame.at })
   if (frame.type === "notice.removed") return JSON.stringify({ type: frame.type, ids: [...frame.ids], total: frame.total })
   if (frame.type === "notice.added") return JSON.stringify({ type: frame.type, notices: frame.notices.map(noticeWire), total: frame.total })
   if (frame.type === "notice.offline") return JSON.stringify({ type: frame.type, at: frame.at })
   if (frame.type === "notice.present")
     return JSON.stringify({ type: frame.type, items: frame.items.map((item) => item.kind === "notice"
       ? { kind: item.kind, notice: noticeWire(item.notice), ...(item.detail === undefined ? {} : { detail: alertDetailWire(item.detail) }) }
-      : { kind: item.kind, at: item.at }) })
+      : item.kind === "quota" ? { kind: item.kind, ...quotaWire(item) } : { kind: item.kind, at: item.at }) })
   return JSON.stringify({ type: frame.type })
+}
+
+function quotaWire(quota: RemoteQuota) {
+  return { providerID: quota.providerID, windowID: quota.windowID, milestone: quota.milestone, resetAt: quota.resetAt }
 }
 
 export function noticePageValue(page: RemoteNoticePage) {
@@ -613,7 +682,7 @@ export function parseRelayToClientMessage(raw: string): ParseResult<RemoteRelayT
   if (isRecord(frame.value) && typeof frame.value.type === "string" && frame.value.type.startsWith("notice.")) return parseNoticeFrame(frame.value)
   const parsed = parseAgentFrame(frame.value)
   if (!parsed.ok) return parsed
-  if (parsed.value.type === "completions" || parsed.value.type === "blocked") return invalid()
+  if (parsed.value.type === "completions" || parsed.value.type === "blocked" || parsed.value.type === "quota") return invalid()
   return { ok: true, value: parsed.value }
 }
 
@@ -638,6 +707,13 @@ export function parseRelayToAgentMessage(raw: string): ParseResult<RemoteRelayTo
     return id.ok ? { ok: true, value: { type: "cancel", id: id.value } } : id
   }
   if (frame.value.type === "subscriptions") return parseSubscriptions(frame.value)
+  if (frame.value.type === "quota.result") {
+    const keys = withOnlyKeys(frame.value, ["type", ...quotaFields, "status"], frame.value)
+    const quota = parseQuota(frame.value)
+    return keys.ok && quota && (frame.value.status === "settled" || frame.value.status === "pending")
+      ? { ok: true, value: { type: "quota.result", ...quota, status: frame.value.status } }
+      : invalid()
+  }
   if (frame.value.type === "priority") {
     const keys = withOnlyKeys(frame.value, ["type", "clientID", "mode"], frame.value)
     if (!keys.ok) return keys
@@ -668,6 +744,11 @@ function parseClientFrame(frame: unknown): ParseResult<RemoteClientMessage> {
 
 function parseAgentFrame(frame: unknown): ParseResult<RemoteAgentMessage> {
   if (!isRecord(frame)) return invalid()
+  if (frame.type === "quota") {
+    const keys = withOnlyKeys(frame, ["type", ...quotaFields], frame)
+    const quota = parseQuota(frame)
+    return keys.ok && quota ? { ok: true, value: { type: "quota", ...quota } } : invalid()
+  }
   if (frame.type === "ping" || frame.type === "pong") return withOnlyKeys(frame, ["type"], { type: frame.type })
   if (frame.type === "response") return parseResponse(frame)
   if (frame.type === "event") return parseEvent(frame)
@@ -718,8 +799,12 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   if (frame.sessionID !== undefined && !isSessionID(frame.sessionID)) return invalid()
   if (requireSession(operation) && frame.sessionID === undefined)
     return failRequest("session_required", "Operation requires a session")
-  if ((operation.startsWith("provider.auth.") || operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
+  if (operation === "usage.forecast" && (!isRecord(frame.input) ||
+    (frame.input.localScope === "location") !== (frame.sessionID !== undefined)))
+    return failRequest("invalid_message", "Forecast scope requires a backend-resolved Session Location or an unscoped backend")
+  if ((operation === "artifact.demo.preview" || operation === "artifact.demo.export" || operation.startsWith("provider.auth.") || operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
     operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" ||
+    operation === "incident.report" || operation === "incident.recent" ||
     operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set" ||
     operation === "machine.telemetry.consent.get" || operation === "machine.telemetry.consent.set" ||
     operation === "machine.latency.append" || operation === "machine.latency.list") && frame.sessionID !== undefined)
@@ -744,6 +829,12 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
 }
 
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
+  if (operation === "artifact.demo.preview" || operation === "artifact.demo.export") return input === undefined
+  if (operation === "session.list") return input === undefined || isRecord(input) &&
+    (input.status === undefined || input.status === "waiting" || input.status === "running" || input.status === "idle") &&
+    (input.around === undefined && input.before === undefined || isSessionID(input.around) && input.order === "active" && input.cursor === undefined &&
+      (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= RemoteLimits.maxSessionListPage) &&
+      (input.before === undefined || typeof input.before === "number" && Number.isSafeInteger(input.before) && input.before >= 0 && input.before < (typeof input.limit === "number" ? input.limit : 50)))
   if (operation.startsWith("provider.auth.")) return parseProviderAuthInput(operation, input) !== undefined
   if (operation === "machine.latency.append") return isRecord(input) && Object.keys(input).length === 1 &&
     Array.isArray(input.samples) && input.samples.length >= 1 && input.samples.length <= RemoteLimits.maxLatencyBatch &&
@@ -778,12 +869,38 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "usage.summary") return input === undefined
   if (operation === "usage.providers") return input === undefined || (isRecord(input) &&
     Object.keys(input).every((key) => key === "refresh") && (input.refresh === undefined || typeof input.refresh === "boolean"))
-  if (operation === "usage.report") {
-    if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent"].includes(input.group) ||
-      Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order"].includes(key))) return false
+  if (operation === "usage.forecast") return isRecord(input) && Object.keys(input).length === 1 &&
+    (input.localScope === "backend" || input.localScope === "location")
+  if (operation === "incident.report") {
+    if (!isRecord(input) || (input.group !== "model" && input.group !== "agent") ||
+      !Object.keys(input).every((key) => ["group", "from", "to", "offset", "limit"].includes(key))) return false
     const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
       (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
     return integer(input.from, 0, Number.MAX_SAFE_INTEGER) && integer(input.to, 0, Number.MAX_SAFE_INTEGER) &&
+      integer(input.offset, 0, Number.MAX_SAFE_INTEGER) && integer(input.limit, 1, 200) &&
+      (typeof input.from !== "number" || typeof input.to !== "number" || input.from <= input.to)
+  }
+  if (operation === "incident.recent") return isRecord(input) && validName(input.provider) && validName(input.model) &&
+    (input.agent === undefined || validName(input.agent)) &&
+    (input.limit === undefined || (typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 50)) &&
+    Object.keys(input).every((key) => key === "provider" || key === "model" || key === "agent" || key === "limit")
+  if (operation === "incident.guidance" || operation === "incident.guidance.clear") return isRecord(input) &&
+    validName(input.provider) && validName(input.model) && Object.keys(input).length === 2
+  if (operation === "session.promptCosts" || operation === "session.taskCosts") {
+    const key = operation === "session.promptCosts" ? "inputIDs" : "sessionIDs"
+    if (!isRecord(input) || Object.keys(input).length !== 1 || !Array.isArray(input[key])) return false
+    const ids = input[key]
+    return ids.length >= 1 && ids.length <= 100 && new Set(ids).size === ids.length &&
+      ids.every((id) => typeof id === "string" && id.length <= 128 &&
+        (operation === "session.promptCosts" ? /^msg_[A-Za-z0-9_-]+$/.test(id) : isSessionID(id)))
+  }
+  if (operation === "usage.report" || operation === "session.usageReport") {
+    if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent", "provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(input.group) ||
+      Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order", "providerID", "profile", "modelID", "selectedEffort"].includes(key))) return false
+    const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
+      (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
+    return integer(input.from, 0, Number.MAX_SAFE_INTEGER) && integer(input.to, 0, Number.MAX_SAFE_INTEGER) &&
+      [input.providerID, input.profile, input.modelID, input.selectedEffort].every((value) => value === undefined || validName(value)) &&
       (input.timeZone === undefined || typeof input.timeZone === "string" && input.timeZone.length > 0 && input.timeZone.length <= 128) &&
       integer(input.offset, 0, Number.MAX_SAFE_INTEGER) && integer(input.limit, 1, 200) &&
       (input.from === undefined || input.to === undefined || (typeof input.from === "number" && typeof input.to === "number" && input.from < input.to)) &&
@@ -953,7 +1070,7 @@ function parseSessions(frame: Record<string, unknown>): ParseResult<RemoteSessio
 }
 
 function parseStatus(frame: Record<string, unknown>): ParseResult<RemoteStatus> {
-  const keys = withOnlyKeys(frame, ["type", "running", "attention", "outstanding", "failed", "details"], frame.type)
+  const keys = withOnlyKeys(frame, ["type", "running", "attention", "outstanding", "failed", "lost", "details"], frame.type)
   if (!keys.ok) return keys
   if (!Array.isArray(frame.running) || !Array.isArray(frame.attention) ||
     frame.running.length > RemoteLimits.maxStatusSessions || frame.attention.length > RemoteLimits.maxStatusSessions ||
@@ -965,11 +1082,15 @@ function parseStatus(frame: Record<string, unknown>): ParseResult<RemoteStatus> 
   if (frame.failed !== undefined && (!Array.isArray(frame.failed) || frame.failed.length > RemoteLimits.maxStatusSessions ||
     !frame.failed.every(isSessionID) || new Set(frame.failed).size !== frame.failed.length ||
     !frame.failed.every((id) => attention.includes(id)))) return invalid()
+  if (frame.lost !== undefined && (!Array.isArray(frame.lost) || frame.lost.length > RemoteLimits.maxStatusSessions ||
+    !frame.lost.every(isSessionID) || new Set(frame.lost).size !== frame.lost.length ||
+    !frame.lost.every((id) => attention.includes(id) && !(Array.isArray(frame.failed) && frame.failed.includes(id))))) return invalid()
   const details = frame.details === undefined ? undefined : parseAttentionDetails(frame.details, attention)
   if (details === null) return invalid()
   return { ok: true, value: { type: "status", running: frame.running, attention: frame.attention,
     ...(frame.outstanding === undefined ? {} : { outstanding: frame.outstanding }),
     ...(frame.failed === undefined ? {} : { failed: frame.failed }),
+    ...(frame.lost === undefined ? {} : { lost: frame.lost }),
     ...(details === undefined ? {} : { details }) } }
 }
 
@@ -991,7 +1112,7 @@ function parseAttentionDetails(value: unknown, attention: readonly string[]): re
 function parseAlertDetail(value: unknown): RemoteAlertDetail | undefined {
   if (!isRecord(value) || !withOnlyKeys(value, ["title", "need", "repeat"], value).ok) return undefined
   const title = isAlertTitle(value.title) ? value.title : undefined
-  const need = value.need === "failed" || value.need === "blocked" || isAttentionNeed(value.need) ? value.need : undefined
+  const need = value.need === "failed" || value.need === "blocked" || value.need === "lost" || isAttentionNeed(value.need) ? value.need : undefined
   if ((value.title !== undefined && title === undefined) || (value.need !== undefined && need === undefined) || (value.repeat !== undefined && value.repeat !== true)) return undefined
   return alertDetailWire({ title, need, ...(value.repeat === true ? { repeat: true } : {}) })
 }
@@ -1027,6 +1148,16 @@ function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 }
 
+const quotaFields = ["providerID", "windowID", "milestone", "resetAt"] as const
+
+function parseQuota(frame: Record<string, unknown>): RemoteQuota | undefined {
+  if (!isAlertTitle(frame.providerID) || Array.from(frame.providerID).length > 64 ||
+    !isAlertTitle(frame.windowID) || Array.from(frame.windowID).length > 64 ||
+    !isCount(frame.resetAt) || frame.resetAt === 0 ||
+    frame.milestone !== "almost-out" && frame.milestone !== "cutting-it-close" && frame.milestone !== "will-run-out") return undefined
+  return { providerID: frame.providerID, windowID: frame.windowID, milestone: frame.milestone, resetAt: frame.resetAt }
+}
+
 function parseNoticeRequest(frame: Record<string, unknown>): ParseResult<RemoteNoticeRequest> {
   const id = requireID(frame.id)
   if (!id.ok) return id
@@ -1047,6 +1178,13 @@ function parseNoticeRequest(frame: Record<string, unknown>): ParseResult<RemoteN
 }
 
 function parseNoticeFrame(frame: Record<string, unknown>): ParseResult<RemoteNoticeFrame> {
+  if (frame.type === "notice.quota") {
+    const keys = withOnlyKeys(frame, ["type", ...quotaFields, "at"], frame)
+    const quota = parseQuota(frame)
+    return keys.ok && quota && isCount(frame.at) && frame.at > 0
+      ? { ok: true, value: { type: "notice.quota", ...quota, at: frame.at } }
+      : invalid()
+  }
   if (frame.type === "notice.cleared" || frame.type === "notice.unavailable") {
     const keys = withOnlyKeys(frame, ["type"], frame.type)
     return keys.ok ? { ok: true, value: { type: frame.type } } : keys
@@ -1079,6 +1217,13 @@ function parsePresentations(values: unknown): ParseResult<RemoteNoticeFrame> {
   const items: RemoteNoticePresentation[] = []
   for (const value of values) {
     if (!isRecord(value)) return invalid()
+    if (value.kind === "quota") {
+      const quota = parseQuota(value)
+      if (!quota || !withOnlyKeys(value, ["kind", ...quotaFields], value).ok ||
+        items.some((item) => item.kind === "quota" && quotaKey(item) === quotaKey(quota))) return invalid()
+      items.push({ kind: "quota", ...quota })
+      continue
+    }
     if (value.kind === "offline") {
       const at = value.at
       if (!withOnlyKeys(value, ["kind", "at"], value).ok || !isCount(at) || at <= 0 || items.some((item) => item.kind === "offline" && item.at === at)) return invalid()
@@ -1287,7 +1432,7 @@ export type DeviceTokenResponse = {
 
 export type ApiErrorResponse = { readonly error: RemoteError }
 
-export const pushCategories = ["agent-completed", "approval-requested", "machine-offline"] as const
+export const pushCategories = ["agent-completed", "approval-requested", "machine-offline", "quota-pace"] as const
 export type PushCategory = (typeof pushCategories)[number]
 export type PushCategories = { readonly [Category in PushCategory]: boolean }
 export type PushKeys = { readonly p256dh: string; readonly auth: string }
@@ -1314,21 +1459,81 @@ export type RemoteUsageProvider = { readonly providerID: string; readonly label:
 export type RemoteUsageProvidersValue = { readonly data: readonly RemoteUsageProvider[] }
 export type RemoteUsageMetrics = { readonly logical: number; readonly physical: number; readonly helpers: number;
   readonly continued: number; readonly fallback: number; readonly tokens: RemoteUsageTokens;
-  readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean }
+  readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean;
+  readonly costCoverage?: RemoteUsageCostCoverage }
+export type RemoteUsageCostCoverage = { readonly pricedRequests: number; readonly unpricedRequests: number }
 export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
   readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string };
     readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cacheReadReported?: boolean;
     readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog" }[];
   readonly latestInvalidation?: string; readonly latestNamespace?: string;
   readonly latestTiming?: { readonly promptEvalDurationNs?: number; readonly generationDurationNs?: number; readonly loadDurationNs?: number } } }
-export type RemoteUsageGroup = "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+export type RemoteUsageGroup = "model" | "hour" | "day" | "month" | "session" | "project" | "agent" |
+  "provider" | "provider-profile-model" | "provider-model" | "model-id" | "profile" | "prompt" | "task"
 export type RemoteUsageReportInput = { readonly group: RemoteUsageGroup; readonly timeZone?: string; readonly from?: number; readonly to?: number;
+  readonly providerID?: string; readonly profile?: string; readonly modelID?: string; readonly selectedEffort?: string;
   readonly offset?: number; readonly limit?: number;
   readonly sort?: "key" | "tokens" | "cost" | "steps" | "input" | "output" | "reasoning" | "cacheRead" | "cacheWrite";
   readonly order?: "asc" | "desc" }
+export type RemoteUsageAnchor = { readonly sessionID: string; readonly inputID: string }
+export type RemoteUsageDimensions =
+  | { readonly group: "provider"; readonly providerID: string }
+  | { readonly group: "provider-profile-model"; readonly providerID: string; readonly profile?: string; readonly profileState: "recorded" | "provider-default"; readonly modelID: string }
+  | { readonly group: "provider-model"; readonly providerID: string; readonly modelID: string }
+  | { readonly group: "model-id"; readonly modelID: string }
+  | { readonly group: "profile"; readonly providerID: string; readonly profile?: string; readonly profileState: "recorded" | "provider-default" }
+  | { readonly group: "prompt"; readonly anchor?: RemoteUsageAnchor; readonly attribution: "complete" | "partial" | "unattributed" }
+  | { readonly group: "task"; readonly sessionID?: string; readonly attribution: "complete" | "partial" | "unattributed" }
 export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUsageGroup;
-  readonly rows: readonly (RemoteUsageMetrics & { readonly key: string; readonly label: string })[];
+  readonly rows: readonly (RemoteUsageMetrics & { readonly key: string; readonly label: string;
+    readonly model?: { readonly providerID: string; readonly id: string; readonly variant?: string; readonly profile?: string };
+    readonly dimensions?: RemoteUsageDimensions;
+    readonly speed?: { readonly firstOutputP50Ms?: number; readonly firstOutputP95Ms?: number;
+      readonly totalP50Ms?: number; readonly totalP95Ms?: number; readonly outputTokensPerSecond?: number; readonly samples: number;
+      readonly generationSamples: number; readonly generationP50TokensPerSecond?: number; readonly generationP90TokensPerSecond?: number;
+      readonly providerTimedSamples: number; readonly observedSamples: number } })[];
   readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number } }
+
+export type RemoteUsageCost = RemoteUsageCostCoverage & { readonly total?: number; readonly known?: number; readonly provenance?: "recorded" | "current_catalog" }
+export type RemoteUsageBreakdown = { readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cost: RemoteUsageCost }
+export type RemoteUsageHelper = RemoteUsageBreakdown & { readonly source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt" }
+export type RemoteUsagePromptInput = { readonly inputIDs: readonly string[] }
+export type RemoteUsageTaskInput = { readonly sessionIDs: readonly string[] }
+export type RemoteUsagePromptCost = { readonly anchor: RemoteUsageAnchor; readonly status: "settled" | "so-far";
+  readonly attribution: "complete" | "partial" | "unattributed"; readonly history: "retained" | "partial";
+  readonly total: RemoteUsageBreakdown; readonly main: RemoteUsageBreakdown; readonly children: RemoteUsageBreakdown; readonly helpers: readonly RemoteUsageHelper[] }
+export type RemoteUsagePromptCostsValue = { readonly data: { readonly units: readonly RemoteUsagePromptCost[]; readonly unattributed: RemoteUsageBreakdown; readonly history: "retained" | "partial" } }
+export type RemoteUsageTaskCost = { readonly sessionID: string; readonly usageAnchor?: RemoteUsageAnchor; readonly status: "settled" | "so-far";
+  readonly attribution: "complete" | "partial" | "unattributed"; readonly history: "retained" | "partial";
+  readonly total: RemoteUsageBreakdown; readonly main: RemoteUsageBreakdown; readonly children: RemoteUsageBreakdown; readonly helpers: readonly RemoteUsageHelper[] }
+export type RemoteUsageTaskCostsValue = { readonly data: { readonly tasks: readonly RemoteUsageTaskCost[]; readonly total: RemoteUsageBreakdown; readonly history: "retained" | "partial" } }
+export type RemoteUsageForecastInput = { readonly localScope: "backend" | "location" }
+export type RemoteQuotaPace = { readonly verdict: "ahead" | "cutting-it-close" | "will-run-out"; readonly projectedUsedAtReset: number; readonly exhaustionAt?: number }
+export type RemoteUsageForecast = { readonly asOf: number; readonly localScope: "backend" | "location";
+  readonly localRates?: readonly { readonly providerID: string; readonly profile?: string; readonly modelID?: string;
+    readonly observedFrom: number; readonly observedTo: number; readonly tokensPerMinute: number; readonly tokensPerMinute5?: number;
+    readonly tokensPerMinute60?: number; readonly estimatedUSDPerHour?: number; readonly coverage: RemoteUsageCostCoverage }[];
+  readonly quotas?: readonly { readonly providerID: string; readonly profile?: string; readonly windowID: string;
+    readonly unit: RemoteUsageProvider["windows"][number]["unit"]; readonly source: RemoteUsageProvider["source"]; readonly stability: RemoteUsageProvider["stability"];
+    readonly updatedAt: number; readonly state: "estimated" | "insufficient" | "exhausted" | "unlimited";
+    readonly method?: "quota-delta-ema" | "window-mean"; readonly evidence: "low" | "medium" | "insufficient";
+    readonly reason?: string; readonly observedFrom?: number; readonly observedTo?: number; readonly ratePerHour?: number;
+    readonly exhaustionAt?: number; readonly projectedUsedAtReset?: number; readonly pace?: RemoteQuotaPace }[] }
+export type RemoteUsageForecastValue = { readonly data: RemoteUsageForecast }
+
+export type RemoteIncidentKind = "fallback" | "guardrail-escalated" | "guardrail-rejected"
+export type RemoteIncidentModelRef = { readonly id: string; readonly providerID: string; readonly variant?: string; readonly profile?: string }
+export type RemoteIncidentReportInput = { readonly group: "model" | "agent"; readonly from?: number; readonly to?: number; readonly offset?: number; readonly limit?: number }
+export type RemoteIncidentReportRow = { readonly providerID: string; readonly modelID: string; readonly agent?: string;
+  readonly fallbacks: number; readonly escalated: number; readonly rejected: number; readonly last: number }
+export type RemoteIncidentReport = { readonly data: { readonly rows: readonly RemoteIncidentReportRow[]; readonly groups: number } }
+export type RemoteIncidentRecentInput = { readonly provider: string; readonly model: string; readonly agent?: string; readonly limit?: number }
+export type RemoteIncidentItem = { readonly id: string; readonly time: number; readonly kind: RemoteIncidentKind; readonly category: string;
+  readonly ruleIDs: readonly string[]; readonly agent: string; readonly variant?: string; readonly profile?: string;
+  readonly target?: RemoteIncidentModelRef; readonly decidedBy?: "decision-model" | "human" }
+export type RemoteIncidentRecent = { readonly data: { readonly items: readonly RemoteIncidentItem[] } }
+export type RemoteIncidentGuidanceInput = { readonly provider: string; readonly model: string }
+export type RemoteIncidentGuidance = { readonly data: { readonly text?: string; readonly clearedAt?: number; readonly enabled: boolean } }
 
 export function parsePushSubscription(value: unknown): ParseResult<PushSubscriptionInput> {
   if (!isRecord(value) || !isRecord(value.keys)) return invalidBody()
@@ -1345,6 +1550,7 @@ export function parsePushSubscription(value: unknown): ParseResult<PushSubscript
     "agent-completed": categories["agent-completed"] === true,
     "approval-requested": categories["approval-requested"] === true,
     "machine-offline": categories["machine-offline"] === true,
+    "quota-pace": categories["quota-pace"] === true,
   } } }
 }
 
@@ -1467,3 +1673,6 @@ export function parseBearerToken(value: string | null): string | undefined {
   const match = /^Bearer ([A-Za-z0-9_-]{16,256})$/.exec(value)
   return match?.[1]
 }
+export { RemoteMcpEvents } from "./mcp-events.ts"
+export { RemoteAppPreview } from "./app-preview.ts"
+export { previewOperation, previewRequestHeaders, maxPreviewLeases, maxPreviewOrigins, maxPreviewHeaderChars, maxRegistrationMs, leaseTagPattern, parsePreviewState, parsePreviewStateAck, parsePreviewAllocate, parsePreviewAllocateAck, parsePreviewLease, parsePreviewLeaseAck, parsePreviewRevoke, parsePreviewRequest, parsePreviewInput, parsePreviewResult, parsePreviewOrigins, sameOrigins, previewCookie, isPreviewOrigin, sha256Hex, type PreviewMethod, type PreviewState, type PreviewStateAck, type PreviewAllocate, type PreviewAllocateAck, type PreviewLease, type PreviewLeaseAck, type PreviewRevoke, type PreviewInput, type PreviewRequest, type PreviewResult } from "./preview.ts"

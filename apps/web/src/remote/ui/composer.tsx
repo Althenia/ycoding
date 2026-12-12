@@ -479,7 +479,7 @@ export function MiniComposer(props: {
   }
   return <>
     <Show when={props.mobileMount}><Portal mount={props.mobileMount}>
-      <button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><Show when={contextWindow()}><span class="composer__mobile-context-ring" aria-hidden="true">{ring()}</span></Show><span class="composer__mobile-label" title={mobileLabel()}>{mobileLabel()}</span><Show when={speed()}>{(value) => <span class="composer__mobile-speed">{value().label}</span>}</Show><Icon name="chevron-down" /></button>
+      <button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}; ${speed()!.description}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><Show when={contextWindow()}><span class="composer__mobile-context-ring" aria-hidden="true">{ring()}</span></Show><span class="composer__mobile-label" title={mobileLabel()}>{mobileLabel()}</span><Show when={speed()}>{(value) => <span class="composer__mobile-speed" title={value().description}>{value().label}</span>}</Show><Icon name="chevron-down" /></button>
       <Show when={mobileOpen()}><Portal>
         <div class="mini-picker__scrim composer__selection-scrim" data-cursor="action" onClick={closeMobile} />
         <section ref={mobileSheet} class="composer__selection-sheet" role="dialog" aria-modal="true" aria-label="Choose agent and model" tabindex="-1" style={mobileSheetStyle()} onKeyDown={(event) => {
@@ -529,7 +529,7 @@ export function MiniComposer(props: {
         </div>
         <Show when={props.showStatus && !collapsed()}><ComposerStatus /></Show>
         <div class="composer__control-set" aria-hidden={collapsed()} inert={collapsed()}>
-        <Show when={speed()}>{(value) => <span class="composer__speed" title="Latest generation speed">{value().label}<Show when={value().trend}><span class="composer__speed-trend" aria-hidden="true"> {value().trend}</span></Show></span>}</Show>
+        <Show when={speed()}>{(value) => <span class="composer__speed" title={value().description} aria-label={`Generation speed ${value().label}: ${value().description}`}>{value().label}<Show when={value().trend}><span class="composer__speed-trend" aria-hidden="true"> {value().trend}</span></Show></span>}</Show>
         <span class="composer__spacer" />
         <div class="composer__actions"><input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} /><button type="button" class="composer__attach" aria-label="Attach files" title="Attach files" disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()}><Icon name="plus" /></button><Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} title={delivery() === "steer" ? "Steer: switch to Queue" : "Queue: switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}><Icon name={delivery()} /></button></Show>
           <Show when={props.running && props.onInterrupt}><button type="button" class="mini-composer__interrupt" aria-label="Interrupt the running step" onClick={props.onInterrupt}><Icon name="stop" /></button></Show>
@@ -608,6 +608,13 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
   const [suggestion, setSuggestion] = createSignal<{ readonly hint?: string; readonly returnFocus: HTMLElement }>()
   let composerMount: HTMLDivElement | undefined
   const text = () => props.sessionID ? remote.state().drafts[props.sessionID] ?? "" : ""
+  const toggleKeepAwake = async () => {
+    const scope = remote.scope()
+    if (!scope) throw new Error("Connect to a machine to keep it awake.")
+    const result = await remote.queries.toggleKeepAwake(scope)
+    if (result.message) throw new Error(result.message)
+    return result.reached
+  }
   return <div class="mini-composer__mount" ref={composerMount}>
     <div ref={setMobileMount} class="composer__mobile-identity" />
     <MiniComposer mobileMount={mobileMount()} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} running={props.running} showStatus onInterrupt={() => void remote.store.interrupt()} onSubmit={async (value) => {
@@ -627,8 +634,13 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
             : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)
-              : value.kind === "yolo" ? await remote.store.setYolo(value.input.level ?? ([1, 2, 3, 0] as const)[remote.state().view?.autonomy?.yolo ?? 0] ?? 1)
-                : false
+              : value.kind === "yolo" ? await remote.store.setYolo(value.input.enabled ?? !((remote.state().view?.autonomy?.effective?.yolo ?? remote.state().view?.autonomy?.yolo) === true))
+                : value.kind === "autoPermission" ? await remote.store.setAutoPermission(value.input.enabled ?? !(remote.state().view?.autonomy?.autoPermission === true))
+                : value.kind === "autoGuardrail" ? await remote.store.setAutoGuardrail(value.input.enabled ?? !(remote.state().view?.autonomy?.autoGuardrail === true))
+                : value.kind === "autoAnswer" ? await remote.store.setAutoAnswer(value.input.enabled ?? !(remote.state().view?.autonomy?.autoAnswer === true))
+                : value.kind === "sleep" || value.kind === "wake" ? await remote.store.setSleep(value.kind === "sleep")
+                  : value.kind === "keepAwake" ? await toggleKeepAwake()
+                    : false
       if (result !== false && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
       return result
     }} />

@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionCompletionsOutput, SessionInfo, SessionPredictionUpdated } from "@ycoding-ai/client/promise"
 import { RemoteCloseCode, RemoteLimits, parseAgentMessage, parseChunkedValue } from "@ycoding-ai/remote"
-import { RemoteAgent, type BridgeCredentials, type ConnectionInput, type RelayConnection } from "../src/remote-bridge"
+import { RemoteAgent, type BridgeCredentials, type ConnectionInput, type RelayConnection, type RemoteBridgeOptions } from "../src/remote-bridge"
 import type { AllowlistSession } from "../src/remote-config"
 import { DeviceAuthorizationError } from "../src/remote-credentials"
 import { LocalFailure, type LocalEventStream, type LocalServer } from "../src/remote-local"
+import type { RemoteMcpHost } from "../src/remote-mcp-host"
 
 const entry: AllowlistSession = { sessionID: "ses_1", directory: "/work", workspaceID: undefined, title: "One" }
 const second: AllowlistSession = { sessionID: "ses_2", directory: "/work", workspaceID: undefined, title: "Two" }
@@ -80,12 +81,15 @@ type ConnectionRecord = {
 }
 
 function harness(options: {
+  mcp?: RemoteBridgeOptions["mcp"]
   sessions?: readonly AllowlistSession[]
   failStatusOnce?: boolean
   results?: Partial<Record<keyof LocalServer, unknown>>
   credentials?: (signal?: AbortSignal) => Promise<BridgeCredentials>
   disconnect?: () => Promise<void>
   reloadSessions?: () => Promise<readonly AllowlistSession[]>
+  advertiseCoalesceMs?: number
+  onSend?: (frame: string) => void
 }) {
   const { local, calls, streams } = fakeLocal({
     listPage: async () => ({
@@ -105,6 +109,7 @@ function harness(options: {
   let tokens = 0
   let failStatus = options.failStatusOnce ?? false
   const bridge = new RemoteAgent({
+    ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
     relayURL: "https://relay.example",
     local,
     credentials: options.credentials ?? (async () => ({ accessToken: `token_${++tokens}`, accessExpiresAt: clock + 600_000 })),
@@ -130,6 +135,7 @@ function harness(options: {
             throw new Error("Status frame rejected")
           }
           record.sent.push(value)
+          options.onSend?.(value)
         },
         onMessage: (next) => {
           handler = next
@@ -153,6 +159,7 @@ function harness(options: {
       }
     },
     refreshIntervalMs: 3_600_000,
+    advertiseCoalesceMs: options.advertiseCoalesceMs ?? 0,
     conflictRetryMs: 300,
     eventRetryInitialMs: 5,
     eventRetryMaxMs: 10,
@@ -174,6 +181,551 @@ function harness(options: {
   }
 }
 
+test("MCP event authority uses the current connector credential and cancels on detach", async () => {
+  const authority = new AbortController()
+  const requests: Array<{ action: string; authorization: string | null }> = []
+  const host: RemoteMcpHost = {
+    status: () => ({ state: "on", url: "https://relay.example/api/mcp/devices/dev_test" }),
+    setLaneHold: () => {},
+    advertisement: () => ({ enabled: true, epoch: "epoch_test" }),
+    allowed: (epoch) => !authority.signal.aborted && epoch === "epoch_test",
+    authorizationSignal: () => authority.signal,
+    attach: async () => {},
+    detach: () => authority.abort(),
+    set: async () => ({ state: "off" }),
+    settled: async () => {},
+  }
+  const fixture = harness({ mcp: {
+    host, resource: "https://relay.example/api/mcp/devices/dev_test", deviceID: "dev_test", home: "/home/synthetic",
+    authorizationFetch: async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as { action: string }
+      requests.push({ action: request.action, authorization: new Headers(init?.headers).get("authorization") })
+      return Response.json(request.action === "capabilities"
+        ? { action: request.action, supported: true }
+        : { action: request.action, authorized: true, grantID: "grant_fixture", expiresAt: 900000 })
+    },
+  } })
+  const context = { requestID: "request_fixture", principal: { ownerID: "owner_fixture", deviceID: "dev_test", clientID: "client_fixture" }, epoch: "epoch_test" }
+  try {
+    expect(await fixture.bridge.mcpEvents?.capabilities()).toBe(false)
+    await fixture.bridge.connect()
+    expect(await fixture.bridge.mcpEvents?.capabilities()).toBe(true)
+    expect(await fixture.bridge.mcpEvents?.resolve(context)).toEqual({ grantID: "grant_fixture", expiresAt: 900000 })
+    const checked = await fixture.bridge.mcpEvents?.check({ ...context.principal, epoch: context.epoch, grantID: "grant_fixture" })
+    expect(checked?.expiresAt).toBe(900000)
+    expect(checked?.signal.aborted).toBe(false)
+    expect(requests.map((request) => request.action)).toEqual(["capabilities", "resolve", "check"])
+    expect(requests.every((request) => request.authorization === "Bearer token_1")).toBe(true)
+    await fixture.bridge.close()
+    expect(checked?.signal.aborted).toBe(true)
+    expect(await fixture.bridge.mcpEvents?.capabilities()).toBe(false)
+    expect(requests).toHaveLength(3)
+  } finally {
+    await fixture.bridge.close()
+  }
+})
+
+describe("MCP Events relay authorization budget", () => {
+  const context = { requestID: "request_fixture", principal: { ownerID: "owner_fixture", deviceID: "dev_test", clientID: "client_fixture" }, epoch: "epoch_test" }
+  const principal = { ...context.principal, epoch: context.epoch, grantID: "grant_fixture" }
+  const unavailable = { category: "unavailable", reason: "authorization_unavailable" }
+
+  function eventsFixture(respond: (action: string, init: RequestInit | undefined) => Response | Promise<Response>) {
+    const state = { authority: new AbortController() }
+    const requests: string[] = []
+    const host: RemoteMcpHost = {
+      status: () => ({ state: "on", url: "https://relay.example/api/mcp/devices/dev_test" }),
+      setLaneHold: () => {},
+      advertisement: () => ({ enabled: true, epoch: "epoch_test" }),
+      allowed: (epoch) => !state.authority.signal.aborted && epoch === "epoch_test",
+      authorizationSignal: () => state.authority.signal,
+      attach: async () => {},
+      detach: () => {},
+      set: async () => ({ state: "off" }),
+      settled: async () => {},
+    }
+    const fixture = harness({ mcp: {
+      host, resource: "https://relay.example/api/mcp/devices/dev_test", deviceID: "dev_test", home: "/home/synthetic",
+      authorizationFetch: async (_url, init) => {
+        const action = (JSON.parse(String(init?.body)) as { action: string }).action
+        requests.push(action)
+        return respond(action, init)
+      },
+    } })
+    const events = fixture.bridge.mcpEvents
+    return { ...fixture, events, requests, state, count: (action: string) => requests.filter((value) => value === action).length }
+  }
+
+  const granted = (action: string) => Response.json(action === "capabilities"
+    ? { action, supported: true }
+    : { action, authorized: true, grantID: "grant_fixture", expiresAt: 900000 })
+
+  test("one connection sends one capabilities request while resolve and check reach the relay every time", async () => {
+    const test = eventsFixture(granted)
+    try {
+      await test.bridge.connect()
+      for (let index = 0; index < 35; index++) expect(await test.events.capabilities()).toBe(true)
+      expect(await Promise.all(Array.from({ length: 35 }, () => test.events.capabilities()))).toEqual(Array(35).fill(true))
+      for (let index = 0; index < 35; index++) await test.events.resolve(context)
+      for (let index = 0; index < 35; index++) await test.events.check(principal)
+      expect(test.count("capabilities")).toBe(1)
+      expect(test.count("resolve")).toBe(35)
+      expect(test.count("check")).toBe(35)
+      expect(test.diagnostics).toEqual([])
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("concurrent first callers share one in-flight probe", async () => {
+    const test = eventsFixture(granted)
+    try {
+      await test.bridge.connect()
+      expect(await Promise.all(Array.from({ length: 10 }, () => test.events.capabilities()))).toEqual(Array(10).fill(true))
+      expect(test.count("capabilities")).toBe(1)
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("capability reuse ends when the connection reconnects", async () => {
+    const test = eventsFixture(granted)
+    try {
+      await test.bridge.connect()
+      expect(await test.events.capabilities()).toBe(true)
+      test.records[0].input.onClose(1006)
+      expect(await test.events.capabilities()).toBe(false)
+      test.records[0].input.onOpen()
+      expect(await test.events.capabilities()).toBe(true)
+      expect(await test.events.capabilities()).toBe(true)
+      expect(test.count("capabilities")).toBe(2)
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("capability reuse ends when the authorization signal is aborted or replaced", async () => {
+    const test = eventsFixture(granted)
+    try {
+      await test.bridge.connect()
+      expect(await test.events.capabilities()).toBe(true)
+      test.state.authority = new AbortController()
+      expect(await test.events.capabilities()).toBe(true)
+      expect(await test.events.capabilities()).toBe(true)
+      expect(test.count("capabilities")).toBe(2)
+      test.state.authority.abort()
+      expect(await test.events.capabilities()).toBe(false)
+      expect(test.count("capabilities")).toBe(2)
+      test.state.authority = new AbortController()
+      expect(await test.events.capabilities()).toBe(true)
+      expect(test.count("capabilities")).toBe(3)
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("a rate-limited or unsupported probe returns false, is not reused, and logs one line without the bearer", async () => {
+    let status = 429
+    const test = eventsFixture((action) => status === 200 ? granted(action) : new Response("{}", { status }))
+    try {
+      await test.bridge.connect()
+      expect(await test.events.capabilities()).toBe(false)
+      expect(test.diagnostics).toEqual(["MCP Events authorization capabilities failed: rate_limited"])
+      expect(test.diagnostics.join(" ")).not.toContain("token_1")
+      expect(await test.events.capabilities()).toBe(false)
+      expect(test.count("capabilities")).toBe(2)
+      expect(test.diagnostics).toHaveLength(1)
+      status = 200
+      expect(await test.events.capabilities()).toBe(true)
+      expect(await test.events.capabilities()).toBe(true)
+      expect(test.count("capabilities")).toBe(3)
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("a probe answered supported:false is never reused", async () => {
+    const test = eventsFixture((action) => Response.json({ action, supported: false }))
+    try {
+      await test.bridge.connect()
+      expect(await test.events.capabilities()).toBe(false)
+      expect(await test.events.capabilities()).toBe(false)
+      expect(test.count("capabilities")).toBe(2)
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("rate-limited resolve and check reject as unavailable and log each cause once per minute", async () => {
+    const test = eventsFixture(() => new Response("{}", { status: 429 }))
+    try {
+      await test.bridge.connect()
+      for (let index = 0; index < 3; index++) {
+        expect(await test.events.resolve(context).catch((error) => error)).toMatchObject(unavailable)
+        expect(await test.events.check(principal).catch((error) => error)).toMatchObject(unavailable)
+      }
+      expect(test.count("resolve")).toBe(3)
+      expect(test.count("check")).toBe(3)
+      expect(test.diagnostics).toEqual([
+        "MCP Events authorization resolve failed: rate_limited",
+        "MCP Events authorization check failed: rate_limited",
+      ])
+      test.advance(59_999)
+      await test.events.resolve(context).catch(() => undefined)
+      expect(test.diagnostics).toHaveLength(2)
+      test.advance(1)
+      await test.events.resolve(context).catch(() => undefined)
+      await test.events.check(principal).catch(() => undefined)
+      expect(test.diagnostics).toHaveLength(4)
+      expect(test.diagnostics.join(" ")).not.toContain("token_1")
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test.each([
+    [401, "unauthorized"],
+    [403, "forbidden"],
+    [404, "unsupported"],
+    [429, "rate_limited"],
+    [503, "unavailable"],
+    ["network", "unavailable"],
+    ["body", "unavailable"],
+  ] as const)("relay failure %p is logged as %s", async (failure, cause) => {
+    const test = eventsFixture(() => {
+      if (failure === "network") throw new Error("socket detail https://relay.example/private")
+      if (failure === "body") return new Response("not json")
+      return new Response("{}", { status: failure })
+    })
+    try {
+      await test.bridge.connect()
+      expect(await test.events.resolve(context).catch((error) => error)).toMatchObject(unavailable)
+      expect(await test.events.check(principal).catch((error) => error)).toMatchObject(unavailable)
+      expect(await test.events.capabilities()).toBe(false)
+      expect(test.diagnostics).toEqual([
+        `MCP Events authorization resolve failed: ${cause}`,
+        `MCP Events authorization check failed: ${cause}`,
+        `MCP Events authorization capabilities failed: ${cause}`,
+      ])
+      expect(test.diagnostics.join(" ")).not.toMatch(/token_|relay\.example|owner_fixture|grant_fixture/)
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("a relay verdict of unauthorized keeps the grant_revoked failure and logs nothing", async () => {
+    const test = eventsFixture((action) => Response.json({ action, authorized: false, reason: "unauthorized" }))
+    try {
+      await test.bridge.connect()
+      expect(await test.events.check(principal).catch((error) => error)).toMatchObject({ category: "unauthorized", reason: "grant_revoked" })
+      expect(test.diagnostics).toEqual([])
+    } finally {
+      await test.bridge.close()
+    }
+  })
+
+  test("local refusals and caller cancellation write no relay diagnostic", async () => {
+    const test = eventsFixture((_action, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new Error("aborted")))
+    }))
+    try {
+      await test.bridge.connect()
+      const wrongDevice = { ...context, principal: { ...context.principal, deviceID: "dev_other" } }
+      expect(await test.events.resolve(wrongDevice).catch((error) => error)).toMatchObject(unavailable)
+      expect(await test.events.resolve({ ...context, epoch: "epoch_other" }).catch((error) => error)).toMatchObject(unavailable)
+      const cancelled = new AbortController()
+      cancelled.abort()
+      expect(await test.events.check(principal, cancelled.signal).catch((error) => error)).toMatchObject(unavailable)
+      expect(test.requests).toEqual([])
+      const inFlight = new AbortController()
+      const pending = test.events.check(principal, inFlight.signal).catch((error) => error)
+      await waitFor(() => test.requests.length === 1 ? true : undefined)
+      inFlight.abort()
+      expect(await pending).toMatchObject(unavailable)
+      test.state.authority.abort()
+      expect(await test.events.check(principal).catch((error) => error)).toMatchObject(unavailable)
+      expect(await test.events.capabilities()).toBe(false)
+      expect(test.diagnostics).toEqual([])
+    } finally {
+      await test.bridge.close()
+    }
+  })
+})
+
+test("connector reconnect discards registered apps without renewing old access", async () => {
+  let authority = new AbortController()
+  const host: RemoteMcpHost = {
+    status: () => ({ state: "on", url: "https://relay.example/api/mcp/devices/dev_test" }),
+    setLaneHold: () => {},
+    advertisement: () => ({ enabled: true, epoch: "epoch_test" }),
+    allowed: (epoch) => !authority.signal.aborted && epoch === "epoch_test",
+    authorizationSignal: () => authority.signal,
+    attach: async () => { authority = new AbortController() },
+    detach: () => authority.abort(),
+    set: async () => ({ state: "off" }),
+    settled: async () => {},
+  }
+  const fixture = harness({ mcp: {
+    host, resource: "https://relay.example/api/mcp/devices/dev_test", deviceID: "dev_test", home: "/home/synthetic",
+    authorizationFetch: async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as { action: string }
+      return Response.json(request.action === "capabilities" ? { action: request.action, supported: true } : { action: request.action, authorized: true, grantID: "grant_fixture", expiresAt: 900000 })
+    },
+  } })
+  await fixture.bridge.connect()
+  const connection = fixture.records[0]
+  const request = async (id: string, name: string, input?: unknown) => {
+    connection.deliver({ type: "request", id, operation: "mcp.request", input: {
+      epoch: "epoch_test", principal: { ownerID: "owner_fixture", deviceID: "dev_test", clientID: "client_fixture" },
+      headers: { "content-type": "application/json", accept: "application/json", "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { sessionID: "ses_1", ...(input === undefined ? {} : { input }) }, _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "fixture", version: "1" },
+      } } }),
+    } })
+    const response = await waitFor(() => connection.sent.map((frame) => JSON.parse(frame)).find((frame) => frame.type === "response" && frame.id === id))
+    expect(response.ok).toBe(true)
+    return JSON.parse(response.value.body).result as { isError?: boolean; structuredContent: unknown }
+  }
+  try {
+    const registered = await request("app_register", "local_app_register", { host: "127.0.0.1", port: 41234, entryPath: "/", routes: [{ path: "/", match: "prefix", methods: ["GET"] }] })
+    expect(registered.isError).not.toBe(true)
+    expect(Array.isArray((await request("app_list", "local_app_list")).structuredContent)).toBe(true)
+    connection.input.onClose(1006)
+    connection.input.onOpen()
+    expect((await request("app_list_after", "local_app_list")).structuredContent).toEqual([])
+  } finally {
+    await fixture.bridge.close()
+  }
+})
+
+describe("registered app authorization failures", () => {
+  type Answer = (action: string) => Promise<Response>
+  const granted: Answer = async (action) => Response.json(action === "capabilities"
+    ? { action, supported: true }
+    : { action, authorized: true, grantID: "grant_fixture", expiresAt: Date.now() + 3_600_000 })
+  const rejected = (reason: string): Answer => async (action) => action === "capabilities" ? granted(action) : Response.json({ action, authorized: false, reason })
+  const status = (code: number): Answer => async (action) => action === "capabilities" ? granted(action) : new Response(null, { status: code })
+  const thrown = (error: Error): Answer => async (action) => action === "capabilities" ? granted(action) : Promise.reject(error)
+  const cases: Array<[string, Answer, string, string]> = [
+    ["429", status(429), "rate_limited", "rate_limited"],
+    ["503", status(503), "agent_unavailable", "authorization_unavailable"],
+    ["timeout", thrown(new DOMException("The operation timed out", "TimeoutError")), "agent_unavailable", "authorization_unavailable"],
+    ["network failure", thrown(new TypeError("fetch failed")), "agent_unavailable", "authorization_unavailable"],
+    ["relay-reported unavailability", rejected("unavailable"), "agent_unavailable", "authorization_unavailable"],
+    ["401", status(401), "forbidden", "access_unavailable"],
+    ["403", status(403), "forbidden", "access_unavailable"],
+    ["revoked grant", rejected("forbidden"), "forbidden", "access_unavailable"],
+    ["expired grant", rejected("unauthorized"), "forbidden", "access_unavailable"],
+    ["unknown forwarded request", rejected("not_found"), "forbidden", "access_unavailable"],
+  ]
+
+  async function fixture() {
+    const app = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") })
+    const authority = new AbortController()
+    const host: RemoteMcpHost = {
+      status: () => ({ state: "on", url: "https://relay.example/api/mcp/devices/dev_test" }),
+      setLaneHold: () => {},
+      advertisement: () => ({ enabled: true, epoch: "epoch_test" }),
+      allowed: (epoch) => epoch === "epoch_test",
+      authorizationSignal: () => authority.signal,
+      attach: async () => {},
+      detach: () => authority.abort(),
+      set: async () => ({ state: "off" }),
+      settled: async () => {},
+    }
+    const answers: Record<string, Answer> = { capabilities: granted, resolve: granted, check: granted }
+    const bridge = harness({ mcp: {
+      host, resource: "https://relay.example/api/mcp/devices/dev_test", deviceID: "dev_test", home: "/home/synthetic",
+      authorizationFetch: async (_url, init) => {
+        const action = (JSON.parse(String(init?.body)) as { action: string }).action
+        return answers[action]!(action)
+      },
+    } })
+    await bridge.bridge.connect()
+    const connection = bridge.records[0]
+    let sequence = 0
+    const call = async (name: string, input?: unknown) => {
+      const id = `app_${sequence++}`
+      connection.deliver({ type: "request", id, operation: "mcp.request", input: {
+        epoch: "epoch_test", principal: { ownerID: "owner_fixture", deviceID: "dev_test", clientID: "client_fixture" },
+        headers: { "content-type": "application/json", accept: "application/json", "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { sessionID: "ses_1", ...(input === undefined ? {} : { input }) }, _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "fixture", version: "1" },
+        } } }),
+      } })
+      const response = await waitFor(() => connection.sent.map((frame) => JSON.parse(frame)).find((frame) => frame.type === "response" && frame.id === id), 5_000)
+      expect(response.ok).toBe(true)
+      return JSON.parse(response.value.body).result as { isError?: boolean; structuredContent: { error?: { code: string; message: string } } & Record<string, unknown> }
+    }
+    const registered = await call("local_app_register", { host: "127.0.0.1", port: app.port, entryPath: "/", routes: [{ path: "/", match: "prefix", methods: ["GET"] }] })
+    expect(registered.isError).not.toBe(true)
+    const registration = registered.structuredContent as { id: string; generation: string }
+    return {
+      answers, diagnostics: bridge.diagnostics, call, registration,
+      close: async () => { await bridge.bridge.close(); app.stop(true) },
+    }
+  }
+
+  test.each(cases)("grant resolution failing with %s", async (_name, answer, code, reason) => {
+    const app = await fixture()
+    try {
+      app.answers.resolve = answer
+      const result = await app.call("local_app_status", { id: app.registration.id })
+      expect(result.isError).toBe(true)
+      expect(result.structuredContent.error).toEqual({ code, message: `Registered app request failed: ${reason}` })
+    } finally {
+      await app.close()
+    }
+  })
+
+  test.each(cases)("a grant check failing with %s during an app request", async (_name, answer, code, reason) => {
+    const app = await fixture()
+    try {
+      expect((await app.call("local_app_http", { id: app.registration.id, generation: app.registration.generation, method: "GET", path: "/" })).isError).not.toBe(true)
+      app.answers.check = answer
+      const result = await app.call("local_app_http", { id: app.registration.id, generation: app.registration.generation, method: "GET", path: "/" })
+      expect(result.isError).toBe(true)
+      expect(result.structuredContent.error).toEqual({ code, message: `Registered app request failed: ${reason}` })
+    } finally {
+      await app.close()
+    }
+  })
+
+  test("a rate-limited resolution names its cause in the connector diagnostic", async () => {
+    const app = await fixture()
+    try {
+      app.answers.resolve = status(429)
+      await app.call("local_app_status", { id: app.registration.id })
+      expect(app.diagnostics).toContain("MCP Events authorization resolve failed: rate_limited")
+    } finally {
+      await app.close()
+    }
+  })
+})
+
+describe("relay MCP mutation lanes", () => {
+  type ToolResult = { isError?: boolean; structuredContent: unknown }
+  function relay(results: Partial<Record<keyof LocalServer, unknown>>) {
+    let authority = new AbortController()
+    const laneHolds: boolean[] = []
+    const host: RemoteMcpHost = {
+      status: () => ({ state: "on", url: "https://relay.example/api/mcp/devices/dev_test" }),
+      setLaneHold: (held) => { laneHolds.push(held) },
+      advertisement: () => ({ enabled: true, epoch: "epoch_test" }),
+      allowed: (epoch) => !authority.signal.aborted && epoch === "epoch_test",
+      authorizationSignal: () => authority.signal,
+      attach: async () => { authority = new AbortController() },
+      detach: () => authority.abort(),
+      set: async () => ({ state: "off" }),
+      settled: async () => {},
+    }
+    const fixture = harness({ results, mcp: { host, resource: "https://relay.example/api/mcp/devices/dev_test", deviceID: "dev_test", home: "/home/synthetic" } })
+    const deliver = (connection: ConnectionRecord, id: string, name: string, args: Record<string, unknown>) =>
+      connection.deliver({ type: "request", id, operation: "mcp.request", input: {
+        epoch: "epoch_test", principal: { ownerID: "owner_fixture", deviceID: "dev_test", clientID: "client_fixture" },
+        headers: { "content-type": "application/json", accept: "application/json", "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args, _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "fixture", version: "1" },
+        } } }),
+      } })
+    const responses = (connection: ConnectionRecord, id: string) => connection.sent.map((frame) => JSON.parse(frame)).filter((frame) => frame.type === "response" && frame.id === id)
+    const result = async (connection: ConnectionRecord, id: string) => {
+      const response = await waitFor(() => responses(connection, id)[0])
+      expect(response.ok).toBe(true)
+      return JSON.parse(response.value.body).result as ToolResult
+    }
+    return { fixture, laneHolds, deliver, responses, result }
+  }
+  const prompt = (id: string) => ({ sessionID: "ses_1", input: { id, text: "Synthetic input" } })
+  const prompted = (calls: readonly Call[]) => calls.filter((call) => call.method === "prompt").map((call) => (call.args[2] as { id: string }).id)
+
+  test("a repeated MCP frame ID while the first is in flight is not dispatched again", async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const value = relay({
+      prompt: async (_sessionID: string, _location: unknown, input: { id: string }) => {
+        if (input.id === "msg_once") {
+          started.resolve()
+          await release.promise
+        }
+        return { id: input.id }
+      },
+    })
+    await value.fixture.bridge.connect()
+    const connection = value.fixture.records[0]!
+    try {
+      value.deliver(connection, "mcp_repeated", "session_prompt", prompt("msg_once"))
+      await started.promise
+      value.deliver(connection, "mcp_repeated", "session_prompt", prompt("msg_once"))
+      release.resolve()
+      expect((await value.result(connection, "mcp_repeated")).isError).not.toBe(true)
+      value.deliver(connection, "mcp_after", "session_prompt", prompt("msg_after"))
+      expect((await value.result(connection, "mcp_after")).isError).not.toBe(true)
+      expect(prompted(value.fixture.calls)).toEqual(["msg_once", "msg_after"])
+      expect(value.responses(connection, "mcp_repeated")).toHaveLength(1)
+    } finally {
+      release.resolve()
+      await value.fixture.bridge.close()
+    }
+  })
+
+  test("a cancel after a repeated MCP frame ID still aborts the original request", async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const value = relay({
+      prompt: async (_sessionID: string, _location: unknown, input: { id: string }) => {
+        if (input.id === "msg_once") {
+          started.resolve()
+          await release.promise
+        }
+        return { id: input.id }
+      },
+    })
+    await value.fixture.bridge.connect()
+    const connection = value.fixture.records[0]!
+    try {
+      value.deliver(connection, "mcp_repeated", "session_prompt", prompt("msg_once"))
+      await started.promise
+      value.deliver(connection, "mcp_repeated", "session_prompt", prompt("msg_once"))
+      connection.deliver({ type: "cancel", id: "mcp_repeated" })
+      release.resolve()
+      value.deliver(connection, "mcp_after", "session_prompt", prompt("msg_after"))
+      expect((await value.result(connection, "mcp_after")).isError).not.toBe(true)
+      expect(value.responses(connection, "mcp_repeated")).toEqual([])
+      expect(prompted(value.fixture.calls)).toEqual(["msg_once", "msg_after"])
+    } finally {
+      release.resolve()
+      await value.fixture.bridge.close()
+    }
+  })
+
+  test("an unknown MCP mutation holds its Session across a relay reconnect without replay until the connector closes", async () => {
+    const value = relay({
+      prompt: (_sessionID: string, _location: unknown, input: { id: string }) => {
+        if (input.id === "msg_held") throw new LocalFailure("transport", "Local deadline expired")
+        return { id: input.id }
+      },
+    })
+    await value.fixture.bridge.connect()
+    const connection = value.fixture.records[0]!
+    try {
+      value.deliver(connection, "mcp_held", "session_prompt", prompt("msg_held"))
+      expect((await value.result(connection, "mcp_held")).structuredContent).toMatchObject({ error: { code: "outcome_unknown" } })
+      expect(value.laneHolds).toEqual([true])
+      connection.input.onClose(1006)
+      connection.input.onOpen()
+      value.deliver(connection, "mcp_other", "session_prompt", prompt("msg_other"))
+      expect((await value.result(connection, "mcp_other")).structuredContent).toMatchObject({ error: { code: "outcome_unknown" } })
+      expect(prompted(value.fixture.calls)).toEqual(["msg_held"])
+      expect(value.laneHolds).toEqual([true])
+    } finally {
+      await value.fixture.bridge.close()
+    }
+    expect(value.laneHolds).toEqual([true, false])
+    expect(prompted(value.fixture.calls)).toEqual(["msg_held"])
+  })
+})
+
 function sentFrames(record: ConnectionRecord) {
   return record.sent.map((frame) => parseAgentMessage(frame)).map((frame) => {
     expect(frame.ok).toBe(true)
@@ -187,6 +739,144 @@ function sentEvents(record: ConnectionRecord) {
     frame.type === "events" ? frame.events.map((event) => ({ sessionID: frame.sessionID, event })) : [],
   )
 }
+
+test("quota observations use the global control frame without Session subscriptions or private fields", async () => {
+  const stream = Promise.withResolvers<LocalEventStream>()
+  const sent = Promise.withResolvers<string>()
+  const value = harness({ sessions: [], results: { events: (input: LocalEventStream) => { stream.resolve(input); return async () => {} } }, onSend: (frame) => { if (JSON.parse(frame).type === "quota") sent.resolve(frame) } })
+  try {
+    await value.bridge.connect()
+    const events = await stream.promise
+    const before = value.calls.length
+    const data = { providerID: "anthropic", windowID: "five-hour", milestone: "will-run-out", resetAt: 1_000_000,
+      title: "Will run out", body: "Quota use is projected to exceed its limit before reset.", profile: "synthetic-private-profile", account: "synthetic-private-account" } as const
+    for (let index = 0; index < 100; index++) events.onEvent({ id: `evt_quota_${index}`, type: "provider.quota.pace", data })
+    const frame = await sent.promise
+    expect(parseAgentMessage(frame)).toEqual({ ok: true, value: { type: "quota", providerID: data.providerID, windowID: data.windowID, milestone: data.milestone, resetAt: data.resetAt } })
+    expect(frame).not.toContain("synthetic-private")
+    expect(value.calls.slice(before)).toEqual([])
+    expect(sentFrames(value.records[0]!).filter((item) => item.type === "quota")).toHaveLength(1)
+    expect(sentEvents(value.records[0]!)).toEqual([])
+  } finally { await value.bridge.close() }
+}, 5000)
+
+test("quota pending results retry through the existing refresh and settled results stop retries", async () => {
+  const stream = Promise.withResolvers<LocalEventStream>()
+  const sent = Promise.withResolvers<void>()
+  const value = harness({ results: { events: (input: LocalEventStream) => { stream.resolve(input); return async () => {} } }, onSend: (frame) => { if (JSON.parse(frame).type === "quota") sent.resolve() } })
+  const quota = { providerID: "anthropic", windowID: "five-hour", milestone: "almost-out", resetAt: 1_000_000 }
+  try {
+    await value.bridge.connect()
+    const events = await stream.promise
+    events.onEvent({ id: "evt_quota_pending", type: "provider.quota.pace", data: { ...quota, title: "Almost out", body: "Less than 10% of this quota remains." } })
+    await sent.promise
+    const connection = value.records[0]!
+    connection.deliver({ type: "quota.result", ...quota, status: "pending" })
+    await value.bridge.republish()
+    expect(sentFrames(connection).filter((item) => item.type === "quota")).toHaveLength(2)
+    connection.deliver({ type: "quota.result", ...quota, status: "settled" })
+    await value.bridge.republish()
+    events.onEvent({ id: "evt_quota_recovered", type: "provider.quota.pace", data: { ...quota, title: "Almost out", body: "Less than 10% of this quota remains." } })
+    await value.bridge.republish()
+    expect(sentFrames(connection).filter((item) => item.type === "quota")).toHaveLength(2)
+  } finally { await value.bridge.close() }
+}, 5000)
+
+test("expired and malformed quota events never enter the relay queue", async () => {
+  const stream = Promise.withResolvers<LocalEventStream>()
+  const value = harness({ results: { events: (input: LocalEventStream) => { stream.resolve(input); return async () => {} } } })
+  try {
+    await value.bridge.connect()
+    const events = await stream.promise
+    const data = { providerID: "anthropic", windowID: "five-hour", milestone: "will-run-out", title: "Will run out", body: "Quota use is projected to exceed its limit before reset." }
+    events.onEvent({ type: "provider.quota.pace", data: { ...data, resetAt: 1000 } })
+    events.onEvent({ type: "provider.quota.pace", data: { ...data, resetAt: 1_000_000, milestone: "ahead" } })
+    events.onEvent({ type: "provider.quota.pace", data })
+    await value.bridge.republish()
+    expect(sentFrames(value.records[0]!).filter((item) => item.type === "quota")).toEqual([])
+  } finally { await value.bridge.close() }
+})
+
+test("quota retry survives connection replacement and ignores the replaced connection's receipt", async () => {
+  const stream = Promise.withResolvers<LocalEventStream>()
+  const first = Promise.withResolvers<void>()
+  const replaced = Promise.withResolvers<void>()
+  const frames: string[] = []
+  const value = harness({ results: { events: (input: LocalEventStream) => { stream.resolve(input); return async () => {} } }, onSend: (frame) => {
+    if (JSON.parse(frame).type !== "quota") return
+    frames.push(frame)
+    if (frames.length === 1) first.resolve()
+    if (frames.length === 2) replaced.resolve()
+  } })
+  const quota = { providerID: "anthropic", windowID: "five-hour", milestone: "will-run-out", resetAt: 1_000_000 }
+  try {
+    await value.bridge.connect()
+    ;(await stream.promise).onEvent({ type: "provider.quota.pace", data: { ...quota, title: "Will run out", body: "Quota use is projected to exceed its limit before reset." } })
+    await first.promise
+    const original = value.records[0]!
+    value.advance(30_001)
+    original.input.onClose(RemoteCloseCode.unauthorized)
+    await replaced.promise
+    original.deliver({ type: "quota.result", ...quota, status: "settled" })
+    await value.bridge.republish()
+    expect(sentFrames(value.records[1]!).filter((frame) => frame.type === "quota")).toHaveLength(2)
+    value.records[1]!.deliver({ type: "quota.result", ...quota, status: "settled" })
+    await value.bridge.republish()
+    expect(sentFrames(value.records[1]!).filter((frame) => frame.type === "quota")).toHaveLength(2)
+  } finally { await value.bridge.close() }
+}, 5000)
+
+test("ID-only shell deletions invalidate family lists without forwarding shell identities", async () => {
+  const test = harness({ advertiseCoalesceMs: 0 })
+  try {
+    await test.bridge.connect()
+    const connection = test.records[0]!
+    await waitFor(() => test.streams[0] && sentFrames(connection).some((frame) => frame.type === "sessions") ? true : undefined)
+    connection.sent.length = 0
+    for (const id of ["sh_running_deleted", "sh_exited_deleted"]) {
+      const before = sentFrames(connection).filter((frame) => frame.type === "sessions").length
+      test.streams[0]!.stream.onEvent({ type: "shell.deleted", data: { id } })
+      await waitFor(() => sentFrames(connection).filter((frame) => frame.type === "sessions").length > before ? true : undefined)
+    }
+    sentFrames(connection).filter((frame) => frame.type === "sessions").forEach((frame) => expect(frame).toEqual({ type: "sessions" }))
+    expect(sentEvents(connection)).toEqual([])
+    expect(connection.sent.join("")).not.toContain("sh_running_deleted")
+    expect(connection.sent.join("")).not.toContain("sh_exited_deleted")
+  } finally { await test.bridge.close() }
+})
+
+test("relay MCP state is acknowledged only for the current enable epoch", async () => {
+  const disabledSignal = AbortSignal.abort()
+  let transport: ((state: { enabled: boolean; epoch: string }) => Promise<void>) | undefined
+  let detached = 0
+  const attached = Promise.withResolvers<void>()
+  const host: RemoteMcpHost = {
+    status: () => ({ state: "off" }),
+    setLaneHold: () => {},
+    advertisement: () => ({ enabled: false, epoch: "epoch_test" }),
+    allowed: () => false,
+    authorizationSignal: () => disabledSignal,
+    attach: async (_url, send) => { transport = send; attached.resolve() },
+    detach: () => { detached++ },
+    set: async () => ({ state: "off" }),
+    settled: async () => {},
+  }
+  const fixture = harness({ mcp: { host, resource: "https://relay.example/api/mcp/devices/dev_test", deviceID: "dev_test", home: "/home/synthetic" } })
+  await fixture.bridge.connect()
+  try {
+    await attached.promise
+    let acknowledged = false
+    const state = transport!({ enabled: true, epoch: "epoch_test" }).then(() => { acknowledged = true })
+    const frame = await waitFor(() => fixture.records[0]?.sent.map((text) => JSON.parse(text)).find((value) => value.type === "mcp.state"))
+    fixture.records[0]!.deliver({ ...frame, type: "mcp.state.ack", epoch: "epoch_other" })
+    await Promise.resolve()
+    expect(acknowledged).toBe(false)
+    fixture.records[0]!.deliver({ ...frame, type: "mcp.state.ack" })
+    await state
+    expect(acknowledged).toBe(true)
+  } finally { await fixture.bridge.close() }
+  expect(detached).toBeGreaterThan(0)
+})
 
 const completion = (sessionID: string, seq = 12) => ({
   id: `evt_${sessionID}_${seq}`, seq, created: 1_000, sessionID, inputID: "msg_input", assistantMessageID: "msg_final",
@@ -294,19 +984,242 @@ function requestFrame(operation: string, sessionID?: string, input?: Record<stri
   return { type: "request", id: "req_1", operation, ...(sessionID === undefined ? {} : { sessionID }), ...(input === undefined ? {} : { input }) }
 }
 
+test("pending-request events invalidate shared list classification before the next cursor or carousel read", async () => {
+  let waiting = false
+  const test = harness({ results: {
+    outstandingSessions: { data: [], running: ["ses_1"], failed: [], lost: [] },
+    permissionRequests: () => waiting ? [{ id: "per_1", sessionID: "ses_1" }] : [],
+  } })
+  try {
+    await test.bridge.connect()
+    await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status"))
+    const ask = async (id: string) => {
+      test.records[0].deliver({ ...requestFrame("session.list", undefined, { status: "waiting", order: "active", parentID: null }), id })
+      const response = await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "response" && frame.id === id))
+      expect(response).toMatchObject({ ok: true })
+      return response
+    }
+    expect(await ask("req_before_attention")).toMatchObject({ value: { data: [] } })
+    waiting = true
+    test.streams[0].stream.onEvent({ type: "permission.asked", data: { sessionID: "ses_1" } })
+    expect(await ask("req_after_attention")).toMatchObject({ value: { data: [expect.objectContaining({ id: "ses_1" })] } })
+  } finally { await test.bridge.close() }
+})
+
 describe("remote bridge", () => {
-  test("settled activity invalidates an unsubscribed Session list without waiting for periodic refresh", async () => {
+  test("forwards guardrail and decision grades through serialized reads and subscribed events", async () => {
+    const grades = [
+      { choice: "approve_all", confidence: 0.934567, evidence: "Every target was checked." },
+      { choice: "approve", confidence: 0.81, evidence: "x".repeat(500) },
+      { choice: "reject", confidence: 0.07, evidence: "No blocking evidence." },
+      { choice: "escalate", confidence: 0.61, evidence: "Confirm scope." },
+    ]
+    const provenance = { choice: "approve_all", confidence: 0.934567, grades }
+    const status = { profile: "standard", decisions: [{ sessionID: "ses_1", requestID: "grq_1", created: 1, reply: "always", ...provenance }] }
+    const pending = [{ id: "grq_1", sessionID: "ses_1", escalation: provenance }]
+    const review = [{ itemID: "rvw_1", sessionID: "ses_1", rootSessionID: "ses_1", sessionTitle: "Root", created: 1, kind: "guardrail", reason: "escalated", ...provenance,
+      origin: { requestID: "grq_1" }, payload: { type: "guardrail", action: "write", resources: ["file"], ruleIDs: [], reason: "Outside", hardReview: false, directories: ["/fixture"], requestID: "grq_1", fingerprint: "a".repeat(64) } }]
+    const messages = [{ id: "msg_1", type: "assistant", time: { created: 1 }, content: [{ type: "tool", id: "call_1", name: "decision", state: {
+      status: "completed", structured: { response: { answers: [{ name: "scope", type: "choice", choice: null, grades }] } }, content: [],
+    } }] }]
+    const test = harness({ results: { guardrailStatus: status, guardrailRequestList: pending, reviewList: review, messages } })
+    try {
+      await test.bridge.connect()
+      const connection = test.records[0]
+      for (const [index, operation, value] of [
+        [0, "session.guardrail.status", status], [1, "session.guardrail.request.list", pending], [2, "session.review.list", review], [3, "session.messages", messages],
+      ] as const) {
+        const id = `req_grades_${index}`
+        connection.deliver({ ...requestFrame(operation, "ses_1"), id })
+        const response = await waitFor(() => sentFrames(connection).find((frame) => frame.type === "response" && frame.id === id))
+        expect(response).toMatchObject({ ok: true, value: { data: value } })
+      }
+      connection.deliver({ type: "subscriptions", clientID: "client-grades", sessionIDs: ["ses_1"] })
+      await waitFor(() => test.streams[0])
+      const events = ["session.guardrail.decided", "session.guardrail.escalated"].map((type) => ({ type, data: { sessionID: "ses_1", requestID: "grq_1", ...provenance } }))
+      events.forEach((event) => test.streams[0].stream.onEvent(event))
+      await waitFor(() => sentEvents(connection).length === 2 ? true : undefined)
+      expect(sentEvents(connection)).toEqual(events.map((event) => ({ sessionID: "ses_1", event })))
+    } finally { await test.bridge.close() }
+  })
+
+  test("review changes invalidate family reads even without a subscription to the owning child", async () => {
+    const test = harness({})
+    try {
+      await test.bridge.connect()
+      await waitFor(() => test.streams[0])
+      const frames = () => sentFrames(test.records[0]).filter((frame) => frame.type === "sessions").length
+      for (const type of ["session.review.deferred", "session.review.decided", "session.review.withdrawn", "session.review.consumed"]) {
+        const before = frames()
+        test.streams[0].stream.onEvent({ type, data: { sessionID: "ses_child", itemID: "rvw_1" } })
+        await waitFor(() => frames() > before ? true : undefined)
+      }
+      expect(sentEvents(test.records[0])).toHaveLength(0)
+    } finally { await test.bridge.close() }
+  })
+
+  test("settled activity refreshes the inventory time without a Session-list invalidation", async () => {
     let current = { ...sessionInfo("ses_1"), time: { created: 1, updated: 1, active: 2 } }
     const test = harness({ results: { listPage: async () => ({ data: [current] }), getSession: async () => current } })
     await test.bridge.connect()
     try {
       await waitFor(() => test.streams[0])
+      await Bun.sleep(20)
       const before = sentFrames(test.records[0]).filter((frame) => frame.type === "sessions").length
+      const reads = test.calls.filter((call) => call.method === "getSession").length
       current = { ...current, time: { ...current.time, active: 20 } }
       test.streams[0].stream.onEvent({ type: "session.step.ended", data: { sessionID: "ses_1" } })
-      await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "sessions").length > before ? true : undefined)
-      expect(test.calls.filter((call) => call.method === "getSession").length).toBeGreaterThan(0)
+      await waitFor(() => test.calls.filter((call) => call.method === "getSession").length > reads ? true : undefined)
+      await Bun.sleep(30)
+      expect(sentFrames(test.records[0]).filter((frame) => frame.type === "sessions")).toHaveLength(before)
       expect(sentEvents(test.records[0])).toHaveLength(0)
+    } finally { await test.bridge.close() }
+  })
+
+  test("a created Session event reads only that Session at the Location the event names", async () => {
+    const test = harness({ results: {
+      getSession: async (sessionID: string, location: { directory: string }) => sessionInfo(sessionID, { directory: location.directory }),
+    } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => test.streams[0])
+      const lists = test.calls.filter((call) => call.method === "listPage").length
+      test.streams[0].stream.onEvent({ type: "session.created", data: { sessionID: "ses_new", location: { directory: "/elsewhere" } } })
+      await waitFor(() => test.bridge.advertised.includes("ses_new") ? true : undefined)
+      expect(test.calls.filter((call) => call.method === "listPage")).toHaveLength(lists)
+      expect(test.calls.filter((call) => call.method === "getSession" && call.args[0] === "ses_new").map((call) => call.args[1])).toEqual([{ directory: "/elsewhere" }])
+      await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "sessions").length > 1 ? true : undefined)
+    } finally { await test.bridge.close() }
+  })
+
+  test("Session-list invalidations inside the coalescing window share one trailing frame", async () => {
+    let title = "Initial"
+    const test = harness({ advertiseCoalesceMs: 60, results: { listPage: async () => ({ data: [{ ...sessionInfo("ses_1"), title }] }) } })
+    await test.bridge.connect()
+    try {
+      const frames = () => test.records[0].sent.filter((frame) => frame.includes('"type":"sessions"')).length
+      expect(frames()).toBe(1)
+      for (const next of ["One", "Two", "Three"]) {
+        title = next
+        await test.bridge.republish()
+      }
+      expect(frames()).toBe(1)
+      await waitFor(() => frames() === 2 ? true : undefined)
+      await Bun.sleep(100)
+      expect(frames()).toBe(2)
+    } finally { await test.bridge.close() }
+  })
+
+  test("a step ending in a child makes the next cached captured read re-check it, and a lost event stream re-checks every child", async () => {
+    let childSeq = 1
+    const parent = sessionInfo("ses_1")
+    const child = { ...sessionInfo("ses_child"), parentID: "ses_1" }
+    const edit = { type: "tool", id: "call_edit", name: "edit", state: { status: "completed", structured: { files: [{ file: "a.ts", patch: "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new", additions: 1, deletions: 1 }] } } }
+    const launch = { type: "tool", id: "call_launch", name: "subagent", state: { status: "completed", structured: { sessionID: "ses_child" } } }
+    const test = harness({ results: {
+      listPage: async () => ({ data: [parent, child] }),
+      getSession: async (id: string) => id === "ses_child" ? child : parent,
+      snapshot: (id: string) => ({ sourceEpoch: "epoch_1", watermark: { seq: id === "ses_child" ? childSeq : 1 } }),
+      capturedInputs: (id: string) => [{ id: `msg_${id}_user`, type: "user" }, { id: `msg_${id}_reply`, type: "assistant", time: { created: 2, completed: 3 }, content: id === "ses_1" ? [launch] : [edit] }],
+    } })
+    let requests = 0
+    const read = async () => {
+      const id = `req_${++requests}`
+      test.records[0].deliver({ ...requestFrame("session.capturedChanges.list", "ses_1"), id })
+      await waitFor(() => test.records[0].sent.some((frame) => frame.includes(`"id":"${id}"`)) ? true : undefined)
+    }
+    const inputs = () => test.calls.filter((call) => call.method === "capturedInputs").length
+    await test.bridge.connect()
+    try {
+      await waitFor(() => test.streams[0])
+      await read()
+      expect(inputs()).toBe(2)
+      await read()
+      expect(inputs()).toBe(2)
+      childSeq = 2
+      await read()
+      expect(inputs()).toBe(2)
+      test.streams[0].stream.onEvent({ type: "session.step.ended", data: { sessionID: "ses_child" } })
+      await read()
+      expect(inputs()).toBe(4)
+      await read()
+      expect(inputs()).toBe(4)
+      childSeq = 3
+      test.streams[0].stream.onEnd()
+      await waitFor(() => test.streams.length === 2 ? true : undefined)
+      await read()
+      expect(inputs()).toBe(6)
+    } finally { await test.bridge.close() }
+  })
+
+  test("a restarted local event stream advertises once and ends every verification window", async () => {
+    let requests = 0
+    const test = harness({ results: { todoList: [] } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => test.streams[0])
+      const ask = async () => {
+        const id = `req_${++requests}`
+        test.records[0].deliver({ ...requestFrame("session.todo.list", "ses_1"), id })
+        await waitFor(() => test.records[0].sent.some((frame) => frame.includes(`"id":"${id}"`)) ? true : undefined)
+      }
+      const reads = () => test.calls.filter((call) => call.method === "getSession").length
+      await ask()
+      await ask()
+      const before = reads()
+      const frames = () => test.records[0].sent.filter((frame) => frame.includes('"type":"sessions"')).length
+      const advertised = frames()
+      test.streams[0].stream.onEnd()
+      await waitFor(() => test.streams.length === 2 ? true : undefined)
+      await waitFor(() => frames() > advertised ? true : undefined)
+      await Bun.sleep(30)
+      expect(frames()).toBe(advertised + 1)
+      await ask()
+      expect(reads()).toBe(before + 1)
+    } finally { await test.bridge.close() }
+  })
+
+  test("a reverted Session's commit ends its verification window", async () => {
+    let requests = 0
+    const test = harness({ results: { todoList: [] } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => test.streams[0])
+      const ask = async () => {
+        const id = `req_${++requests}`
+        test.records[0].deliver({ ...requestFrame("session.todo.list", "ses_1"), id })
+        await waitFor(() => test.records[0].sent.some((frame) => frame.includes(`"id":"${id}"`)) ? true : undefined)
+      }
+      const reads = () => test.calls.filter((call) => call.method === "getSession").length
+      await ask()
+      const before = reads()
+      test.streams[0].stream.onEvent({ type: "session.revert.committed", data: { sessionID: "ses_1", to: "msg_1" } })
+      await waitFor(() => reads() > before ? true : undefined)
+      const renewed = reads()
+      await ask()
+      expect(reads()).toBe(renewed)
+    } finally { await test.bridge.close() }
+  })
+
+  test("a verification served from the window is invalidated by a moved event", async () => {
+    let directory = "/work"
+    let requests = 0
+    const test = harness({ results: { todoList: [], getSession: async (sessionID: string) => sessionInfo(sessionID, { directory }) } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => test.streams[0])
+      const reads = () => test.calls.filter((call) => call.method === "getSession").length
+      const ask = () => test.records[0].deliver({ ...requestFrame("session.todo.list", "ses_1"), id: `req_${++requests}` })
+      ask()
+      await waitFor(() => test.calls.some((call) => call.method === "todoList") ? true : undefined)
+      const afterFirst = reads()
+      ask()
+      await waitFor(() => test.calls.filter((call) => call.method === "todoList").length === 2 ? true : undefined)
+      expect(reads()).toBe(afterFirst)
+      directory = "/work/moved"
+      test.streams[0].stream.onEvent({ type: "session.moved", data: { sessionID: "ses_1", location: { directory } } })
+      ask()
+      await waitFor(() => reads() > afterFirst ? true : undefined)
     } finally { await test.bridge.close() }
   })
 
@@ -329,7 +1242,7 @@ describe("remote bridge", () => {
     let outstanding = ["ses_1"]
     const test = harness({ results: {
       outstandingSessions: () => ({ data: outstanding, running: [], failed: [], lost: [] }),
-      autonomySet: () => ({ mode: "normal", yolo: 0, goal: { text: "Finish", status: "stopped" } }),
+      autonomySet: () => ({ mode: "normal", yolo: false, goal: { text: "Finish", status: "stopped" } }),
       getSession: async (sessionID: string) => sessionInfo(sessionID, { title: "One" }),
     } })
     await test.bridge.connect()
@@ -368,7 +1281,7 @@ describe("remote bridge", () => {
     try {
       await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.includes("ses_1")))
       expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status").at(-1)).toEqual({
-        type: "status", running: [], attention: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }],
+        type: "status", running: [], attention: ["ses_1"], lost: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }],
       })
       lost = []
       test.streams[0].stream.onEvent({ type: "session.execution.started.1", data: { sessionID: "ses_1" } })
@@ -384,8 +1297,24 @@ describe("remote bridge", () => {
     try {
       await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.includes("ses_1")))
       expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status").at(-1)).toEqual({
-        type: "status", running: [], attention: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }],
+        type: "status", running: [], attention: ["ses_1"], lost: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }],
       })
+    } finally { await test.bridge.close() }
+  })
+
+  test("a pushed status gives a genuine request precedence over loss and loss precedence over failure", async () => {
+    const sessions = ["ses_asked", "ses_lost_failed", "ses_failed", "ses_lost"].map((sessionID) => ({ ...entry, sessionID, title: sessionID }))
+    const test = harness({ sessions, results: {
+      outstandingSessions: () => ({ data: ["ses_asked"], running: ["ses_asked"], failed: ["ses_lost_failed", "ses_failed"], lost: ["ses_asked", "ses_lost_failed", "ses_lost"] }),
+      permissionRequests: () => [{ id: "per_1", sessionID: "ses_asked" }],
+    } })
+    await test.bridge.connect()
+    try {
+      const status = await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.length === 4))
+      expect(status).toMatchObject({ type: "status", running: ["ses_asked"], attention: ["ses_asked", "ses_failed", "ses_lost", "ses_lost_failed"],
+        failed: ["ses_failed"], lost: ["ses_lost", "ses_lost_failed"] })
+      if (status.type !== "status") throw new Error("Expected a status frame")
+      expect(status.lost?.includes("ses_asked")).toBe(false)
     } finally { await test.bridge.close() }
   })
 
@@ -765,7 +1694,7 @@ describe("remote bridge", () => {
       lost = ["ses_1"]
       test.streams[0].stream.onEvent({ type: "session.execution.interrupted.1", data: { sessionID: "ses_1" } })
       const status = await waitFor(() => sentFrames(test.records[0]).findLast((frame) => frame.type === "status" && frame.running.length === 0))
-      expect(status).toEqual({ type: "status", running: [], attention: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }] })
+      expect(status).toEqual({ type: "status", running: [], attention: ["ses_1"], lost: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }] })
       expect(test.calls.filter((call) => ["permissionRequests", "formRequests", "guardrailRequestList"].includes(call.method))).toEqual([])
     } finally { await test.bridge.close() }
   })

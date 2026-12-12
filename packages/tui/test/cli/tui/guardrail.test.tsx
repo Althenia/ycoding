@@ -44,6 +44,73 @@ test("formats guardrail profile and family counters", () => {
   })
 })
 
+test("escalation text distinguishes decision failures from an actual model escalation", async () => {
+  const { GuardrailEscalation } = await import("../../../src/guardrail-escalation")
+  const failure = GuardrailEscalation.text({ reason: "timeout" })
+  expect(failure).toContain("Decision unavailable")
+  expect(failure).toContain("timed out")
+  expect(failure).not.toContain("model escalated")
+  expect(failure).not.toContain("unreported")
+  expect(GuardrailEscalation.text({ reason: "low_confidence" })).toContain("requires human review")
+  const escalated = GuardrailEscalation.text({ reason: "escalated", choice: "escalate", confidence: 0.2 })
+  expect(escalated).toContain("Decision model escalated")
+  expect(escalated).toContain("choice escalate")
+  expect(escalated).toContain("confidence 0.2")
+  const historical = GuardrailEscalation.text({})
+  expect(historical).toContain("diagnostic reason was not recorded")
+  expect(historical).not.toContain("unreported")
+})
+
+test("renders a decision-failed human review without claiming the model escalated", async () => {
+  const transport = createFetch(async () => undefined)
+  const app = await testRender(
+    () => (
+      <TestTuiContexts>
+        <ConfigProvider config={createTuiResolvedConfig()}>
+          <Keymap.Provider>
+            <ClientProvider api={createApi(transport.fetch)}>
+              <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
+                <ToastProvider>
+                  <prompt.GuardrailPrompt
+                    request={{
+                      id: "grq_failed",
+                      rootSessionID: "ses_root",
+                      sessionID: "ses_root",
+                      action: "shell",
+                      resources: ["git reset --hard"],
+                      ruleIDs: ["standard.review.git-destructive"],
+                      reason: "Destructive Git operation",
+                      standard: true,
+                      escalation: { reason: "unsupported-output" as const },
+                    }}
+                  />
+                </ToastProvider>
+              </ThemeProvider>
+            </ClientProvider>
+          </Keymap.Provider>
+        </ConfigProvider>
+      </TestTuiContexts>
+    ),
+    { width: 120, height: 24, kittyKeyboard: true },
+  )
+  app.renderer.start()
+  await app.waitForFrame((frame) => frame.includes("Guardrail blocked"))
+
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("Decision unavailable")
+    expect(frame).toContain("does not support strict structured")
+    expect(frame).not.toContain("Decision model escalated")
+    expect(frame).not.toContain("unreported")
+    expect(frame.replace(/\s+/g, " ")).toContain("your decision is required")
+    expect(frame.replace(/\s+/g, " ")).toContain("Review this request manually, or configure a decision helper")
+    expect(frame).toContain("Allow once")
+    expect(frame).toContain("Deny")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
 test("attributes child reviews to their root family", () => {
   const request = {
     id: "grq_review",
@@ -64,7 +131,7 @@ test("attributes child reviews to their root family", () => {
   })
 })
 
-test("renders a warning-framed guardrail approval", async () => {
+test("renders a model-escalated human review with ordinary choices", async () => {
   const replyReceived = Promise.withResolvers<unknown>()
   const transport = createFetch(async (url, request) => {
     if (/^\/api\/session\/[^/]+\/guardrail\/request\/[^/]+\/reply$/.test(url.pathname)) {
@@ -82,6 +149,7 @@ test("renders a warning-framed guardrail approval", async () => {
     ruleIDs: ["standard.review.git-destructive"],
     reason: "Destructive Git operation",
     standard: true,
+    escalation: { choice: "escalate" as const, confidence: 0.2 },
   }
   const app = await testRender(
     () => (
@@ -108,7 +176,9 @@ test("renders a warning-framed guardrail approval", async () => {
     const frame = app.captureCharFrame()
     expect(frame).not.toContain("!!")
     expect(frame).toContain("Destructive Git operation")
-    expect(frame).toContain("ordinary reviews auto-approve from YOLO 1")
+    expect(frame).toContain("Decision model escalated")
+    expect(frame).toContain("0.2")
+    expect(frame).toContain("ordinary reviews auto-approve with auto-guardrail on while awake")
     expect(frame).toContain("Blocked")
     expect(frame).toContain("git reset --hard")
     expect(frame).toContain("Allow once")
@@ -358,8 +428,8 @@ for (const decision of ["once", "reject"] as const) {
       expect(frame).toContain("Deny")
       expect(frame).toContain("Allow once")
       expect(frame).toContain("pgup/pgdn")
-      expect(frame).toContain("hard reviews always need you")
-      expect(frame).not.toContain("ordinary reviews auto-approve from YOLO 1")
+      expect(frame).toContain("hard reviews: model checks, you approve")
+      expect(frame).not.toContain("ordinary reviews auto-approve with auto-guardrail on while awake")
       expect(frame).not.toContain("Allow for this session")
       expect(descendants(app.renderer.root).some((item) => item.id === "session.guardrail.action.reject.band")).toBe(true)
       for (let page = 0; page < 200 && !app.captureCharFrame().includes("NEW_COMMAND_END"); page++) {

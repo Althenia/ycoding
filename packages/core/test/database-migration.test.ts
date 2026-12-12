@@ -62,6 +62,17 @@ const currentMigrations = [
   { id: "20261011135037_session-usage-indexes" },
   { id: "20261012111530_session-active-goal" },
   { id: "20261014011041_task-owner" },
+  { id: "20261015063225_usage-unpriced-index" },
+  { id: "20261015080221_usage-time-cursor" },
+  { id: "20261015084712_usage-session-pricing" },
+  { id: "20261015122915_usage-analytics" },
+  { id: "20261016080907_model-incident" },
+  { id: "20261017090000_session-yolo-level" },
+  { id: "20261017230123_usage-analytics-unpriced-index" },
+  { id: "20261017232507_usage-analytics-metrics-index" },
+  { id: "20261018113719_mcp-events" },
+  { id: "20261018121535_mcp-events-retention" },
+  { id: "20261020120000_session-yolo-toggle" },
 ]
 const selectiveCompactionTables = [
   "compaction_manifest_blob",

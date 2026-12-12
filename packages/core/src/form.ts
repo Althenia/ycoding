@@ -1,10 +1,16 @@
 export * as Form from "./form"
 
 import { Form } from "@ycoding-ai/schema/form"
-import { Cache, Context, Deferred, Duration, Effect, Exit, Layer, Option, Schema } from "effect"
+import { Cache, Context, Deferred, Duration, Effect, Exit, Layer, Option, Schema, Semaphore } from "effect"
+import { Config } from "./config"
+import { Database } from "./database/database"
+import { Decision } from "./decision"
+import { DecisionChoice } from "./decision-choice"
 import { makeLocationNode } from "./effect/app-node"
 import { EventRuntime } from "./event"
 import { SessionAutonomy } from "./session/autonomy"
+import { SessionMessage } from "./session/message"
+import { SessionReviewFold } from "./session/review-fold"
 import { SessionSchema } from "./session/schema"
 
 const RETENTION = Duration.minutes(10)
@@ -27,6 +33,7 @@ export type When = Form.When
 export const State = Form.State
 export type State = typeof State.Type
 export type TerminalState = Exclude<State, { readonly status: "pending" }>
+export type AskResult = TerminalState & { readonly automatic?: true; readonly via?: "auto-answer" | "yolo"; readonly confidence?: number }
 
 export const Answer = Form.Answer
 export type Answer = typeof Answer.Type
@@ -82,12 +89,16 @@ export interface ListInput {
 
 export interface Interface {
   readonly create: (input: CreateInput) => Effect.Effect<Info, AlreadyExistsError | InvalidFormError>
-  readonly ask: (input: CreateInput) => Effect.Effect<TerminalState, AlreadyExistsError | InvalidFormError>
+  readonly ask: (
+    input: CreateInput,
+  ) => Effect.Effect<AskResult, AlreadyExistsError | InvalidFormError | SessionReviewFold.FullError>
+  readonly deferPending: (sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly get: (id: ID) => Effect.Effect<Info, NotFoundError>
   readonly list: (input?: ListInput) => Effect.Effect<ReadonlyArray<Info>>
   readonly state: (id: ID) => Effect.Effect<State, NotFoundError>
   readonly reply: (input: ReplyInput) => Effect.Effect<void, AlreadySettledError | InvalidAnswerError | NotFoundError>
   readonly cancel: (id: ID) => Effect.Effect<void, AlreadySettledError | NotFoundError>
+  readonly cancelPending: (sessionID: SessionSchema.ID) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@ycoding/Form") {}
@@ -96,13 +107,34 @@ interface Entry {
   readonly form: Info
   readonly state: State
   readonly deferred: Deferred.Deferred<TerminalState>
+  readonly epoch: number | undefined
 }
 
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const config = yield* Config.Service
+    const database = yield* Database.Service
     const events = yield* EventRuntime.Service
     const autonomy = yield* SessionAutonomy.Service
+    const decision = yield* Decision.Service
+    const settle = Semaphore.makeUnsafe(1)
+    const asks = new Map<string, { epoch: number; count: number }>()
+    const enter = (sessionID: string) => {
+      const state = asks.get(sessionID) ?? { epoch: 0, count: 0 }
+      state.count++
+      asks.set(sessionID, state)
+      const epoch = state.epoch
+      return {
+        epoch,
+        superseded: () => state.epoch !== epoch,
+        release: () => {
+          state.count--
+          if (state.count === 0 && asks.get(sessionID) === state) asks.delete(sessionID)
+        },
+      }
+    }
+    const exclusive = <A, E, R>(effect: Effect.Effect<A, E, R>) => settle.withPermit(Effect.uninterruptible(effect))
     const forms = yield* Cache.makeWith<ID, Entry>(
       () => Effect.die(new Error("Form cache must be used via set/getSuccess, never get")),
       {
@@ -123,7 +155,22 @@ export const layer = Layer.effect(
       )
     })
 
-    const create = Effect.fn("Form.create")((input: CreateInput) =>
+    const complete = Effect.fn("Form.complete")(function* (
+      entry: Entry,
+      state: Exclude<TerminalState, { readonly status: "timed_out" }>,
+    ) {
+      const id = entry.form.id
+      const sessionID = entry.form.sessionID
+      yield* state.status === "answered"
+        ? events.publish(Event.Replied, { id, sessionID, answer: state.answer })
+        : state.status === "cancelled"
+          ? events.publish(Event.Cancelled, { id, sessionID })
+          : events.publish(Event.Deferred, { id, sessionID, itemID: state.itemID })
+      yield* Cache.set(forms, id, { form: entry.form, deferred: entry.deferred, epoch: entry.epoch, state })
+      yield* Deferred.succeed(entry.deferred, state)
+    })
+
+    const createPending = Effect.fn("Form.createPending")((input: CreateInput, epoch?: number) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
           const id = input.id ?? ID.create()
@@ -142,6 +189,7 @@ export const layer = Layer.effect(
             form,
             state: { status: "pending" },
             deferred: yield* Deferred.make<TerminalState>(),
+            epoch,
           }
           yield* Cache.set(forms, id, entry)
           yield* events.publish(Event.Created, { form }).pipe(Effect.onError(() => Cache.invalidate(forms, id)))
@@ -150,28 +198,167 @@ export const layer = Layer.effect(
       ),
     )
 
+    const reviewLimit = Effect.fnUntraced(function* () {
+      return Config.latest(yield* config.entries(), "guardrails")?.max_pending_reviews ?? 16
+    })
+
+    const openReview = Effect.fnUntraced(function* (
+      form: Info,
+      sessionID: SessionSchema.ID,
+      outcome: { readonly reason: "disabled" | "free_text" | "error" | "sleep_entry" | DecisionChoice.UnsettledReason; readonly choice?: string; readonly confidence?: number },
+      conversion = false,
+    ) {
+      const tool = form.metadata?.tool
+      const origin = tool && typeof tool === "object" && !Array.isArray(tool) &&
+        typeof (tool as Record<string, unknown>).messageID === "string" && typeof (tool as Record<string, unknown>).callID === "string"
+        ? { messageID: SessionMessage.ID.make((tool as Record<string, string>).messageID), callID: (tool as Record<string, string>).callID }
+        : { requestID: form.id }
+      return yield* SessionReviewFold.open(database.db, events, {
+        sessionID,
+        kind: "question",
+        reason: outcome.reason,
+        ...(outcome.choice === undefined ? {} : { choice: outcome.choice }),
+        ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }),
+        origin,
+        payload: {
+          type: "form",
+          title: form.title,
+          fields: form.fields,
+          ...(form.metadata?.kind === "question" ? { questionTool: true as const } : {}),
+        },
+        limit: yield* reviewLimit(),
+        conversion,
+      })
+    })
+
+    const deferPending = Effect.fn("Form.deferPending")(function* (sessionID: SessionSchema.ID) {
+      const entries = Array.from(yield* Cache.values(forms)).filter(
+        (entry) => entry.state.status === "pending" && entry.epoch !== undefined && entry.form.sessionID === sessionID,
+      )
+      yield* Effect.forEach(entries, (entry) =>
+        exclusive(Effect.gen(function* () {
+          const current = yield* find(entry.form.id).pipe(Effect.orDie)
+          if (current.state.status !== "pending") return
+          const item = yield* openReview(current.form, sessionID, { reason: "sleep_entry" }, true).pipe(Effect.orDie)
+          yield* complete(current, { status: "deferred", itemID: item.itemID })
+        })), { discard: true })
+    })
+
+    const cancelPending = Effect.fn("Form.cancelPending")(function* (sessionID: SessionSchema.ID) {
+      const state = asks.get(sessionID)
+      if (state === undefined) return
+      const advanced = ++state.epoch
+      const obsolete = Array.from(yield* Cache.values(forms)).filter(
+        (entry) =>
+          entry.state.status === "pending" &&
+          entry.epoch !== undefined &&
+          entry.epoch < advanced &&
+          entry.form.sessionID === sessionID,
+      )
+      yield* Effect.forEach(obsolete, (entry) => cancelObsolete(entry.form.id), { discard: true })
+    })
+
+    const cancelObsolete = (id: ID) =>
+      cancel(id).pipe(
+        Effect.catchTags({
+          "Form.AlreadySettledError": () => Effect.void,
+          "Form.NotFoundError": () => Effect.void,
+        }),
+      )
+
+    const create = Effect.fn("Form.create")((input: CreateInput) => createPending(input))
+
     const ask = Effect.fn("Form.ask")((input: CreateInput) =>
-      Effect.uninterruptibleMask((restore) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => enter(input.sessionID)),
+        (ticket) => Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const form = yield* create(input)
-          const entry = yield* find(form.id).pipe(Effect.orDie)
-          const autonomous = Schema.is(SessionSchema.ID)(form.sessionID)
+          const createWaiting = (waiting: CreateInput) =>
+            createPending(waiting, ticket.epoch).pipe(
+              Effect.tap((created) => (ticket.superseded() ? cancelObsolete(created.id) : Effect.void)),
+            )
+          const sessionID = Schema.is(SessionSchema.ID)(input.sessionID) ? input.sessionID : undefined
+          const snapshot = sessionID
             ? yield* autonomy
-                .canAutoAnswer(form.sessionID)
+                .snapshot(sessionID, { inherited: true })
+                .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+            : undefined
+          const autoAnswer = snapshot ? SessionAutonomy.canAutoAnswer(snapshot.state) : false
+          const asleep = sessionID
+            ? yield* autonomy
+                .isAsleep(sessionID)
                 .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
             : false
-          const answer = autonomous ? automaticAnswer(form) : undefined
-          if (answer) {
-            const next: TerminalState = { status: "answered", answer }
-            yield* events.publish(Event.Replied, { id: form.id, sessionID: form.sessionID, answer })
-            yield* Cache.set(forms, form.id, { ...entry, state: next })
-            yield* Deferred.succeed(entry.deferred, next)
-            return next
+          const yolo = sessionID ? yield* DecisionChoice.yoloEnabled(autonomy, sessionID) : false
+          const auto = autoAnswer || yolo
+          if (asleep && sessionID) {
+            const form: Info = {
+              id: input.id ?? ID.create(),
+              sessionID: input.sessionID,
+              title: input.title,
+              ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+              fields: input.fields,
+            }
+            if (!auto || !snapshot) {
+              const item = yield* openReview(form, sessionID, { reason: "disabled" })
+              return { status: "deferred", itemID: item.itemID } as TerminalState
+            }
+            const outcome = yield* restore(decisionAnswer(decision, sessionID, form, { autoAnswer, yolo }))
+            const unchanged = outcome.type === "answer" && (yield* DecisionChoice.autonomyUnchanged(autonomy, sessionID, snapshot))
+            if (outcome.type === "defer" || !unchanged) {
+              const asleepNow = yield* autonomy
+                .isAsleep(sessionID)
+                .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
+              if (asleepNow) {
+                const item = yield* openReview(form, sessionID, outcome.type === "defer" ? outcome : { reason: "disabled" })
+                return { status: "deferred", itemID: item.itemID } as TerminalState
+              }
+              if (ticket.superseded()) return { status: "cancelled" } as TerminalState
+              const created = yield* createWaiting({ ...input, id: form.id })
+              const entry = yield* find(created.id).pipe(Effect.orDie)
+              return yield* restore(Deferred.await(entry.deferred)).pipe(
+                Effect.onInterrupt(() => Effect.ignore(cancel(created.id))),
+              )
+            }
+            const created = yield* createWaiting({ ...input, id: form.id })
+            const entry = yield* find(created.id).pipe(Effect.orDie)
+            const automatic = yield* reply({ id: created.id, answer: outcome.answer }).pipe(
+              Effect.as(true),
+              Effect.catchTag("Form.AlreadySettledError", () => Effect.succeed(false)),
+              Effect.orDie,
+            )
+            const result = yield* Deferred.await(entry.deferred)
+            return automatic ? { ...result, automatic: true as const, via: outcome.via, ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }) } : result
           }
-          return yield* restore(Deferred.await(entry.deferred)).pipe(
+          if (ticket.superseded()) return { status: "cancelled" } as TerminalState
+          const form = yield* createWaiting(input)
+          const entry = yield* find(form.id).pipe(Effect.orDie)
+          return yield* restore(Effect.gen(function* () {
+            const outcome = auto && sessionID && snapshot
+              ? yield* decisionAnswer(decision, sessionID, form, { autoAnswer, yolo }).pipe(
+                  Effect.raceFirst(Deferred.await(entry.deferred).pipe(Effect.as(undefined))),
+                )
+              : undefined
+            const unchanged = outcome?.type === "answer" && sessionID && snapshot
+              ? yield* DecisionChoice.autonomyUnchanged(autonomy, sessionID, snapshot)
+              : false
+            const automatic = outcome?.type === "answer" && unchanged
+              ? yield* reply({ id: form.id, answer: outcome.answer }).pipe(
+                  Effect.as(true),
+                  Effect.catchTag("Form.AlreadySettledError", () => Effect.succeed(false)),
+                  Effect.orDie,
+                )
+              : false
+            const result = yield* Deferred.await(entry.deferred)
+            return automatic && outcome?.type === "answer"
+              ? { ...result, automatic: true as const, via: outcome.via, ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }) }
+              : result
+          })).pipe(
             Effect.onInterrupt(() => Effect.ignore(cancel(form.id))),
           )
         }),
+        ),
+        (ticket) => Effect.sync(ticket.release),
       ),
     )
 
@@ -192,29 +379,23 @@ export const layer = Layer.effect(
     })
 
     const reply = Effect.fn("Form.reply")((input: ReplyInput) =>
-      Effect.uninterruptible(
+      exclusive(
         Effect.gen(function* () {
           const entry = yield* find(input.id)
           if (entry.state.status !== "pending") return yield* new AlreadySettledError({ id: input.id })
           const invalid = validateAnswer(entry.form, input.answer)
           if (invalid) return yield* new InvalidAnswerError({ id: input.id, message: invalid })
-          const next: TerminalState = { status: "answered", answer: input.answer }
-          yield* events.publish(Event.Replied, { id: input.id, sessionID: entry.form.sessionID, answer: input.answer })
-          yield* Cache.set(forms, input.id, { ...entry, state: next })
-          yield* Deferred.succeed(entry.deferred, next)
+          yield* complete(entry, { status: "answered", answer: input.answer })
         }),
       ),
     )
 
     const cancel = Effect.fn("Form.cancel")((id: ID) =>
-      Effect.uninterruptible(
+      exclusive(
         Effect.gen(function* () {
           const entry = yield* find(id)
           if (entry.state.status !== "pending") return yield* new AlreadySettledError({ id })
-          const next: TerminalState = { status: "cancelled" }
-          yield* events.publish(Event.Cancelled, { id, sessionID: entry.form.sessionID })
-          yield* Cache.set(forms, id, { ...entry, state: next })
-          yield* Deferred.succeed(entry.deferred, next)
+          yield* complete(entry, { status: "cancelled" })
         }),
       ),
     )
@@ -231,70 +412,255 @@ export const layer = Layer.effect(
       ),
     )
 
-    return Service.of({ create, ask, get, list, state, reply, cancel })
+    return Service.of({ create, ask, deferPending, get, list, state, reply, cancel, cancelPending })
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [EventRuntime.node, SessionAutonomy.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer,
+  deps: [Config.node, Database.node, EventRuntime.node, SessionAutonomy.node, Decision.node],
+})
 
-function automaticAnswer(form: Info): Answer | undefined {
-  const answer: Record<string, Form.Value> = {}
-  for (const field of form.fields) {
-    if (field.type === "external") {
-      answer[field.key] = true
-      continue
-    }
-    if (!isActive(field, answer)) continue
-    const value = automaticValue(field)
-    if (value === undefined) {
-      if (field.required) return
-      continue
-    }
-    answer[field.key] = value
-  }
-  return validateAnswer(form, answer) ? undefined : answer
+interface AutoMode {
+  readonly autoAnswer: boolean
+  readonly yolo: boolean
 }
 
-function automaticValue(field: InputField): Form.Value | undefined {
-  if (field.type === "boolean") return field.default ?? false
+type SleepOutcome =
+  | { readonly type: "answer"; readonly answer: Answer; readonly via: "auto-answer" | "yolo"; readonly confidence?: number }
+  | {
+      readonly type: "defer"
+      readonly reason: "disabled" | "free_text" | "error" | DecisionChoice.UnsettledReason
+      readonly choice?: string
+      readonly confidence?: number
+    }
+
+function decisionAnswer(
+  decision: Decision.Interface,
+  sessionID: SessionSchema.ID,
+  form: Info,
+  mode: AutoMode,
+): Effect.Effect<SleepOutcome> {
+  return Effect.gen(function* () {
+    let consultations = 0
+    const consulted: Decision.Interface = {
+      evaluate: (input, context) => {
+        consultations++
+        return decision.evaluate(input, context)
+      },
+    }
+    const answer: Record<string, Form.Value> = {}
+    let confidence: number | undefined
+    for (const field of form.fields) {
+      if (field.type === "external") return { type: "defer", reason: "error" } as SleepOutcome
+      if (!isActive(field, answer)) continue
+      const outcome = yield* decisionValue(consulted, sessionID, form, field, mode)
+      if (outcome.type === "defer") return outcome
+      if (outcome.confidence !== undefined) confidence = Math.min(confidence ?? 1, outcome.confidence)
+      if (outcome.value === undefined) continue
+      answer[field.key] = outcome.value
+    }
+    if (Object.keys(answer).length === 0)
+      return {
+        type: "defer",
+        reason: consultations > 0 ? "low_confidence" : form.fields.some(isTextField) ? "free_text" : "disabled",
+      } as SleepOutcome
+    return validateAnswer(form, answer)
+      ? ({ type: "defer", reason: "error" } as SleepOutcome)
+      : ({
+          type: "answer",
+          answer,
+          via: consultations > 0 ? "yolo" : "auto-answer",
+          ...(confidence === undefined ? {} : { confidence }),
+        } as SleepOutcome)
+  })
+}
+
+function isTextField(field: Form.Field) {
+  return field.type === "number" || field.type === "integer" || (field.type === "string" && (field.options?.length ?? 0) === 0)
+}
+
+type FieldOutcome =
+  | { readonly type: "value"; readonly value: Form.Value | undefined; readonly confidence?: number }
+  | Extract<SleepOutcome, { readonly type: "defer" }>
+
+const fieldInstructions =
+  "The user cannot answer this form right now. Answer only this field from the evidence given and the form's stated purpose. Refuse when the evidence does not support an answer; refusal asks the user instead. Never invent facts, names, addresses, or identifiers the evidence does not supply."
+
+const RECOMMENDED = / \(Recommended\)$/
+
+function mustAnswer(form: Info, field: InputField) {
+  return field.required === true || form.metadata?.kind === "question"
+}
+
+function fieldState(form: Info, field: InputField) {
+  return {
+    form: form.title,
+    field: field.key,
+    title: field.title ?? null,
+    description: field.description ?? null,
+    required: mustAnswer(form, field),
+  }
+}
+
+function modelDefer(outcome: {
+  readonly reason: DecisionChoice.UnsettledReason
+  readonly choice?: string
+  readonly confidence?: number
+}): FieldOutcome {
+  return {
+    type: "defer",
+    reason: outcome.reason,
+    ...(outcome.choice === undefined ? {} : { choice: outcome.choice }),
+    ...(outcome.confidence === undefined ? {} : { confidence: outcome.confidence }),
+  }
+}
+
+function decisionValue(
+  decision: Decision.Interface,
+  sessionID: SessionSchema.ID,
+  form: Info,
+  field: InputField,
+  mode: AutoMode,
+): Effect.Effect<FieldOutcome> {
+  const required = mustAnswer(form, field)
+  const unanswered: FieldOutcome = required
+    ? { type: "defer", reason: isTextField(field) ? "free_text" : "disabled" }
+    : { type: "value", value: undefined }
+  const call = {
+    sessionID,
+    name: field.key,
+    purpose: "answer" as const,
+    authority: "yolo" as const,
+    invocationKey: `${form.id}:${field.key}`,
+  }
+  if (mode.autoAnswer && field.default !== undefined && !validateField(field, field.default))
+    return Effect.succeed<FieldOutcome>({ type: "value", value: field.default })
+  if (field.type === "boolean") {
+    if (!mode.yolo) return Effect.succeed(unanswered)
+    return DecisionChoice.answerBoolean(decision, {
+      ...call,
+      instructions: `${fieldInstructions} Answer yes (true) or no (false) for this field; false is a real answer, distinct from refusing.`,
+      state: fieldState(form, field),
+    }).pipe(
+      Effect.map((outcome): FieldOutcome =>
+        outcome.type === "unsettled" ? modelDefer(outcome) : { type: "value", value: outcome.value, confidence: outcome.confidence },
+      ),
+    )
+  }
   if (field.type === "number" || field.type === "integer") {
-    if (field.default !== undefined) return field.default
-    const bounded = field.minimum ?? (field.maximum !== undefined && field.maximum < 0 ? field.maximum : 0)
-    const value = field.type === "integer" ? Math.ceil(bounded) : bounded
-    return validateField(field, value) ? undefined : value
+    if (!required || !mode.yolo) return Effect.succeed(unanswered)
+    return DecisionChoice.answerText(decision, {
+      ...call,
+      instructions: `${fieldInstructions} Respond with only the numeric value for this ${field.type} field, with no units or words.`,
+      state: {
+        ...fieldState(form, field),
+        minimum: field.minimum ?? null,
+        maximum: field.maximum ?? null,
+      },
+      maxLength: 64,
+    }).pipe(
+      Effect.map((outcome): FieldOutcome => {
+        if (outcome.type === "unsettled") return modelDefer(outcome)
+        const value = Number(outcome.value.trim())
+        return !Number.isFinite(value) || (field.type === "integer" && !Number.isInteger(value)) || validateField(field, value)
+          ? { type: "defer", reason: "error", confidence: outcome.confidence }
+          : { type: "value", value, confidence: outcome.confidence }
+      }),
+    )
   }
   if (field.type === "multiselect") {
-    if (field.default !== undefined) return validateField(field, field.default) ? undefined : field.default
-    if (!field.required && (field.minItems ?? 0) === 0) return
-    const count = Math.max(field.minItems ?? 1, 1)
-    const value = field.options.slice(0, count).map((option) => option.value)
-    return validateField(field, value) ? undefined : value
+    const marked = field.options.filter((option) => RECOMMENDED.test(option.label)).map((option) => option.value)
+    if (mode.autoAnswer && marked.length > 0 && !validateField(field, marked))
+      return Effect.succeed<FieldOutcome>({ type: "value", value: marked })
+    if (!mode.yolo || field.options.length === 0) return Effect.succeed(unanswered)
+    return DecisionChoice.grade(decision, {
+      ...call,
+      instructions: `${fieldInstructions} Grade every option independently for whether it should be selected.`,
+      state: {
+        ...fieldState(form, field),
+        options: field.options.map((option) => ({ value: option.value, label: option.label, description: option.description ?? null })),
+      },
+      choices: field.options.map((option) => ({ value: option.value, description: option.description ?? option.label })),
+    }).pipe(
+      Effect.map((outcome): FieldOutcome => {
+        if (outcome.type === "unsettled") return { type: "defer", reason: outcome.reason }
+        const selected = outcome.grades.filter(
+          (grade) => typeof grade.choice === "string" && grade.confidence >= DecisionChoice.ConfidenceThreshold,
+        )
+        if (selected.length === 0) return required || (field.minItems ?? 0) > 0 ? { type: "defer", reason: "low_confidence" } : { type: "value", value: undefined }
+        const value = selected.map((grade) => String(grade.choice))
+        return validateField(field, value)
+          ? { type: "defer", reason: "error" }
+          : { type: "value", value, confidence: Math.min(...selected.map((grade) => grade.confidence)) }
+      }),
+    )
   }
-  if (field.default !== undefined) return validateField(field, field.default) ? undefined : field.default
-  const option = field.options?.[0]?.value
-  if (option !== undefined) return validateField(field, option) ? undefined : option
-  if (!field.required) return
-  const candidates = [
-    field.placeholder,
-    field.format === "email"
-      ? "user@example.com"
-      : field.format === "uri"
-        ? "https://example.com"
-        : field.format === "date"
-          ? "1970-01-01"
-          : field.format === "date-time"
-            ? "1970-01-01T00:00:00.000Z"
-            : "Continue",
-  ].filter((value): value is string => value !== undefined)
-  for (const candidate of candidates) {
-    const minimum = field.minLength ?? 0
-    const maximum = field.maxLength ?? Number.MAX_SAFE_INTEGER
-    const value = candidate.padEnd(minimum, "x").slice(0, maximum)
-    if (!validateField(field, value)) return value
+  const options = field.options
+  if (!options || options.length === 0) {
+    if (!required || !mode.yolo) return Effect.succeed(unanswered)
+    return DecisionChoice.answerText(decision, {
+      ...call,
+      instructions: fieldInstructions,
+      state: fieldState(form, field),
+      maxLength: Math.min(field.maxLength ?? 8192, 8192),
+    }).pipe(
+      Effect.map((outcome): FieldOutcome =>
+        outcome.type === "unsettled"
+          ? modelDefer(outcome)
+          : validateField(field, outcome.value)
+            ? { type: "defer", reason: "error", confidence: outcome.confidence }
+            : { type: "value", value: outcome.value, confidence: outcome.confidence },
+      ),
+    )
   }
+  const marked = options.filter((option) => RECOMMENDED.test(option.label))
+  if (mode.autoAnswer && marked.length === 1 && marked[0] && !validateField(field, marked[0].value))
+    return Effect.succeed<FieldOutcome>({ type: "value", value: marked[0].value })
+  if (!mode.yolo) return Effect.succeed(unanswered)
+  return DecisionChoice.chooseDetailed(decision, {
+    ...call,
+    instructions: fieldInstructions,
+    state: {
+      ...fieldState(form, field),
+      options: options.map((option) => ({
+        value: option.value,
+        label: option.label,
+        description: option.description ?? null,
+      })),
+    },
+    choices: options.map((option) => ({
+      value: option.value,
+      description: option.description ?? option.label,
+    })),
+  }).pipe(
+    Effect.flatMap((outcome): Effect.Effect<FieldOutcome> => {
+      if (outcome.type === "judgment")
+        return Effect.succeed<FieldOutcome>(
+          validateField(field, outcome.value)
+            ? { type: "defer", reason: "error", choice: outcome.value, confidence: outcome.confidence }
+            : { type: "value", value: outcome.value, confidence: outcome.confidence },
+        )
+      if (field.custom !== true) return Effect.succeed(modelDefer(outcome))
+      return DecisionChoice.answerText(decision, {
+        ...call,
+        invocationKey: `${call.invocationKey}:custom`,
+        instructions: `${fieldInstructions} No listed option was settled; give a custom answer only when the evidence clearly supports one.`,
+        state: fieldState(form, field),
+        maxLength: Math.min(field.maxLength ?? 8192, 8192),
+      }).pipe(
+        Effect.map((text): FieldOutcome =>
+          text.type === "text" && !validateField(field, text.value)
+            ? { type: "value", value: text.value, confidence: text.confidence }
+            : modelDefer(outcome),
+        ),
+      )
+    }),
+  )
 }
 
-function validateAnswer(form: Info, answer: Answer) {
+export function validateAnswer(form: Pick<Info, "fields">, answer: Answer) {
   const fields = new Map(form.fields.map((field) => [field.key, field] as const))
   for (const key of Object.keys(answer)) {
     if (!fields.has(key)) return `Unknown form field: ${key}`
@@ -406,6 +772,7 @@ function validateField(field: InputField, value: Form.Value): string | undefined
   }
   if (field.type === "multiselect") {
     if (!isStringArray(value)) return `Expected string array for form field: ${field.key}`
+    if (new Set(value).size !== value.length) return `Duplicate selections for form field: ${field.key}`
     if (field.required && value.length === 0) return `Missing required form field: ${field.key}`
     if (field.minItems !== undefined && value.length < field.minItems)
       return `Too few selections for form field: ${field.key}`

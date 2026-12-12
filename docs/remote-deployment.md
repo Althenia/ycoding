@@ -1,6 +1,6 @@
 # Remote relay deployment and operations
 
-Operator reference for the `ycoding-cloud` Worker in `infra/cloudflare`. It covers the deployment inputs, the logging surfaces and their privacy limits, and the backup, migration, and recovery procedures for the D1 metadata store.
+Operator reference for the `ycoding-cloud` relay Worker and the `ycoding-preview` app preview Worker in `infra/cloudflare`. It covers the deployment inputs, the logging surfaces and their privacy limits, and the backup, migration, and recovery procedures for the D1 metadata store.
 
 The relay wire contract is specified in [`packages/remote/CONTRACT.md`](../packages/remote/CONTRACT.md); local CLI usage and relay configuration are in [`configuration.md`](./configuration.md#remote-access).
 
@@ -13,6 +13,9 @@ The relay wire contract is specified in [`packages/remote/CONTRACT.md`](../packa
 | Worker         | `ycoding-cloud`                                                                                                                        |
 | Custom domain  | `ycoding.althenia.app`                                                                                                                 |
 | Durable Object | `DEVICE_RELAY`, class `DeviceRelay`, SQLite storage, one instance per `userId:deviceId`                                                |
+| Durable Object | `PREVIEW_DIRECTORY`, class `PreviewDirectory`, SQLite storage, one instance named `global` (app preview origin bindings, ticket and cookie digests) |
+| Variable       | `PREVIEW_ORIGINS`, empty in the checked-in file, which keeps app preview off                                                           |
+| `workers.dev`  | `workers_dev: true` (the relay's `workers.dev` alias is live); `preview_urls: false`                                                   |
 | D1 binding     | `DB` → database `ycoding-prod-db` (`database_id` `3384fc56-42d6-40a1-af04-5a75bd391132`)                                               |
 | Static assets  | `ASSETS` from `apps/web/dist`, `not_found_handling: single-page-application`                                                           |
 | Cron trigger   | `17 * * * *`, the bounded cleanup sweep                                                                                                |
@@ -36,7 +39,7 @@ curl -fsS 'https://ycoding.althenia.app/api/admin/invites' -H "Authorization: Be
 curl -fsS -X DELETE 'https://ycoding.althenia.app/api/admin/invites/<invite-id>' -H "Authorization: Bearer $YCODING_ADMIN_API_KEY"
 ```
 
-Web Push uses one VAPID key pair. Generate it locally with `bun infra/cloudflare/script/vapid-keys.ts`, keep the private value private, and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (an operator-owned `mailto:` or `https:` URI) as Worker secrets. While any of them is missing or invalid, `GET /api/push/key` answers `503`, browsers report push as unavailable, and the relay sends no pushes. Rotating the pair invalidates existing browser subscriptions until each browser subscribes again. Apply `0002_push.sql` and `0004_push_categories.sql` with the migration procedure below before deploying a Worker that stores subscriptions; the release workflow builds and deploys but does not apply D1 migrations. `0004_push_categories.sql` adds each subscription's System categories and last test-alert time; it keeps every existing row and enables all three categories on it until that browser next registers its own choices.
+Web Push uses one VAPID key pair. Generate it locally with `bun infra/cloudflare/script/vapid-keys.ts`, keep the private value private, and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (an operator-owned `mailto:` or `https:` URI) as Worker secrets. While any of them is missing or invalid, `GET /api/push/key` answers `503`, browsers report push as unavailable, and the relay sends no pushes. Rotating the pair invalidates existing browser subscriptions until each browser subscribes again. Apply `0002_push.sql`, `0004_push_categories.sql`, and `0007_push_quota_pace.sql` with the migration procedure below before deploying a Worker that stores subscriptions; the release workflow builds and deploys but does not apply D1 migrations. `0004_push_categories.sql` adds each subscription's System categories and last test-alert time; it keeps every existing row and enables all three categories on it until that browser next registers its own choices. `0007_push_quota_pace.sql` adds the quota-pace category and enables it on every existing row; a Worker that stores quota-pace choices cannot store or read subscriptions until it is applied.
 
 ### Operator push test
 
@@ -74,9 +77,46 @@ After source validation, use the approved migration procedure below to record a 
 
 A Worker rollback alone neither restores cleared registrations nor makes an older registration writer compatible with the required ownership column. Prefer a compatible roll-forward. A database restore requires separate approval and consideration of every intervening metadata write, not just push registrations.
 
+### Relay MCP
+
+The Worker also serves Relay MCP for each enrolled device: the resource `/api/mcp/devices/<deviceID>`, the OAuth endpoints under `/api/mcp/oauth`, and metadata under `/.well-known/oauth-protected-resource/api/mcp/devices/<deviceID>` and `/.well-known/oauth-authorization-server`. `wrangler.jsonc` routes `/.well-known` and `/.well-known/*` to the Worker ahead of the static assets. Provisioning:
+
+1. Apply D1 migration `0006_relay_mcp.sql` with the approved migration procedure below before deploying the Worker. It adds `mcp_device`, `mcp_client`, `mcp_authorization`, `mcp_grant`, `mcp_code`, and `mcp_token`.
+2. Keep the existing `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_ALLOWED_EMAILS` settings. Add the exact redirect URI `https://<relay origin>/api/mcp/oauth/google/callback` to the Google OAuth client. MCP sign-in admits only the allowlisted accounts and only for devices their account owns.
+3. Deploy the Worker and web assets, and update every connector machine with `ycoding update` and a service restart. A connector without Relay MCP answers MCP requests with a machine-update error.
+4. Enroll and connect the device, then enable Relay MCP on that machine with `ycoding remote mcp on` or the TUI **Relay MCP** toggle. The device URL printed by `ycoding remote mcp status` is the MCP server URL for the client.
+
+Relay MCP needs no new binding, secret, token-signing key, extra D1 database, Cloudflare Tunnel, or third-party MCP configuration. Access tokens are opaque and stored only as digests, so there is no key to rotate. Turning Relay MCP off, revoking the device, or deleting the account deletes the device's grants. Relay MCP responses and OAuth pages are `Cache-Control: no-store`; the Worker does not log authorization queries, bodies, tokens, tool inputs, or results.
+
+### App preview Worker
+
+`infra/cloudflare/wrangler.preview.jsonc` defines `ycoding-preview`, the Worker that serves registered local HTTP apps to a browser; the routing and security contract is in [registered local HTTP apps](../specs/local-http-apps.md#preview-deployment) and [`CONTRACT.md` section 3.4b](../packages/remote/CONTRACT.md#34b-local-app-preview).
+
+| Input           | Value                                                                                                   |
+| --------------- | ------------------------------------------------------------------------------------------------------- |
+| Worker          | `ycoding-preview`: no routes or custom domains in the checked-in file, `preview_urls: false`            |
+| Durable Objects | `DEVICE_RELAY` and `PREVIEW_DIRECTORY`, both bound from `script_name: "ycoding-cloud"`                  |
+| Variable        | `PREVIEW_ORIGINS`, empty in the checked-in file, which answers `404` to every request                   |
+| Logs            | `observability.enabled: false`; the Worker writes no custom logs                                         |
+| Secrets, D1     | None                                                                                                    |
+
+The relay Worker exports `PreviewDirectory` and binds it as `PREVIEW_DIRECTORY`; deploying the relay provisions that namespace without a D1 migration, and it stays empty while the relay's `PREVIEW_ORIGINS` is empty. Cloudflare rejects the preview Worker's cross-script bindings until `ycoding-cloud` exports both classes, so deploy the relay first. The release workflow deploys the preview Worker after the relay only when the `YCODING_APP_PREVIEW_DEPLOY` repository variable is `true`.
+
+Production app preview is not enabled, and its hosting is not approved. Each preview origin serves one registration ever and is never freed, so the origin list is the total number of previews the deployment can serve; a single `workers.dev` hostname serves at most one. Enable it only in this order:
+
+1. Obtain the owner's approval of an owned isolated domain that meets the [deployment prerequisites](../specs/local-http-apps.md#deployment-prerequisites), with one provisioned exact HTTPS host per future registration.
+2. Add a custom-domain route for each exact host to `infra/cloudflare/wrangler.preview.jsonc`, and set the same comma-separated host origins as `PREVIEW_ORIGINS` there and in `infra/cloudflare/wrangler.jsonc`. If any host is a `workers.dev` hostname of the relay's account, also set the relay's `"workers_dev": false`. Regenerate types with `bun run generate:cloudflare-types` and run `bun run check:cloudflare`.
+3. Deploy the relay through the release workflow, then the preview Worker with `bun run deploy:cloudflare-preview` or by setting `YCODING_APP_PREVIEW_DEPLOY` to `true` before the release tag.
+4. Update each connector machine to v0.10.22 or later with `ycoding update` and a service restart. Add `appPreview` to its `remote.json` with exactly the same origin list, the eligible loopback ports (for example `8767` only), and the embedding host's frame-ancestor origins. Turn Remote off and on to apply it. See [Remote access configuration](./configuration.md#relay-mcp).
+5. Verify without credentials that `curl -sS -o /dev/null -w '%{http_code}\n' https://<preview host>/` prints `404` (no lease prefix) and that the same request with `-X POST` prints `405`. Then, in the chat client, open a registered app and confirm bootstrap, navigation, assets, and API reads under `/_r/<lease tag>/`; `local_app_revoke` must turn later requests into `410`.
+
+Extending the origin list adds capacity; removing an origin from it stops serving that origin, and the directory still never binds it to a new registration. To turn app preview off, set the relay's `PREVIEW_ORIGINS` back to empty and deploy the relay. The relay then declines every capability and answers `503` for existing leases until they expire; removing `appPreview` from a connector stops that machine from advertising. Deleting the preview Worker is a separate operator action.
+
+Real-time logs of `ycoding-preview` contain bootstrap URLs with their one-use tickets and `cookie` headers. Treat any tail of that Worker as credential-bearing: view it only in a private operator terminal and never retain or share it.
+
 ## Stored metadata and retention
 
-D1 stores authentication and device metadata and Web Push subscriptions only. It never stores transcripts, message projections, streaming deltas, tool output, Session contents, or file contents; Session data stays on the user's machine and crosses the relay as live WebSocket frames.
+D1 stores authentication and device metadata, Relay MCP authorization metadata, and Web Push subscriptions only. It never stores transcripts, message projections, streaming deltas, tool output, Session contents, or file contents; Session data stays on the user's machine and crosses the relay as live WebSocket frames.
 
 Authenticated `GET /api/devices` and `GET /api/me` return each retained device with `online: boolean`. The Worker reads that value from the owner/device Durable Object's current authenticated agent connection; a revoked device and any failed presence read report `false`. `status`, `lastSeenAt`, and enrollment alone never mark a device online. Offline devices remain in these Settings-facing lists, and revoked devices remain until the owner removes them from Settings, while a connectable-device picker must select only `status: "active"` entries whose `online` value is `true`.
 
@@ -88,12 +128,16 @@ Authenticated `GET /api/devices` and `GET /api/me` return each retained device w
 | `device_credential`              | Hashed access and refresh credentials with expiry and revocation markers.                                      |
 | `enrollment`, `device_challenge` | Short-lived, single-use enrollment and challenge rows.                                                         |
 | `oauth_transaction`              | Google OIDC transaction state, nonce, code verifier, and redirect target.                                      |
-| `push_subscription`              | Web Push endpoint, owning account and verified browser-session identity, the browser's P-256 and auth keys, creation time, a failure count, the three System category choices, and the last test-alert time. |
+| `mcp_device`                     | Per-device Relay MCP enabled flag and enable epoch.                                                            |
+| `mcp_client`                     | Registered MCP OAuth clients: ID or metadata URL, name, redirect URIs, and public authentication method.        |
+| `mcp_authorization`              | Consent transactions: hashed cookie, CSRF, and state values, client, device, resource, redirect, challenge, and the short-lived Google nonce and verifier. |
+| `mcp_grant`, `mcp_code`, `mcp_token` | Consented grants and hashed one-use codes, access tokens, and rotating refresh tokens. No prompts, tool arguments or results, Session IDs, emails, or Google tokens. |
+| `push_subscription`              | Web Push endpoint, owning account and verified browser-session identity, the browser's P-256 and auth keys, creation time, a failure count, the four System category choices (agent completed, approval requested, machine offline, quota pace), and the last test-alert time. |
 | `invite`                         | Invite ID, optional label, dates, user ID after redemption, and SHA-256 hashes of the invite token and access key; neither secret is stored. |
 
-Single-use rows contain plaintext values required by the protocol: `oauth_transaction.nonce` and `code_verifier` (10-minute lifetime) and `device_challenge.nonce` (2-minute lifetime). The OAuth nonce travels in the Google authorization redirect; the verifier stays server-side. The device challenge nonce is returned to the enrolling agent. Do not log these values.
+Single-use rows contain plaintext values required by the protocol: `oauth_transaction.nonce` and `code_verifier` (10-minute lifetime), `mcp_authorization.google_nonce` and `google_verifier` (10-minute lifetime, cleared when the Google result is consumed), and `device_challenge.nonce` (2-minute lifetime). The OAuth nonce travels in the Google authorization redirect; the verifier stays server-side. The device challenge nonce is returned to the enrolling agent. Do not log these values.
 
-The bounded sweep deletes expired rows from `oauth_transaction`, `device_challenge`, `enrollment`, `browser_session`, and `device_credential` seven days after expiry, at most 500 rows per table per pass. It runs hourly by cron and at most once per hour per isolate during request handling. Invites never expire and are not swept. Google accounts have no deletion path here; revoking a device closes its sockets but retains its account identity. Deleting an invite removes its invited account, associated OAuth transactions, browser sessions, identity, devices, credentials, enrollments, and push subscriptions. An account keeps at most 10 push subscriptions; subscribing again evicts the oldest. A subscription is deleted when the browser unsubscribes, when its push service answers `404` or `410`, after five other consecutive delivery failures, or with its account. No other retention period is promised.
+The bounded sweep deletes expired rows from `oauth_transaction`, `device_challenge`, `enrollment`, `browser_session`, `device_credential`, `mcp_authorization`, `mcp_grant`, `mcp_code`, and `mcp_token` seven days after expiry (`mcp_client` rows that were ever authorized are kept; unapproved registrations are bounded and swept), at most 500 rows per table per pass. It runs hourly by cron and at most once per hour per isolate during request handling. Invites never expire and are not swept. Google accounts have no deletion path here; revoking a device closes its sockets but retains its account identity. Deleting an invite removes its invited account, associated OAuth transactions, browser sessions, identity, devices, credentials, enrollments, and push subscriptions. An account keeps at most 10 push subscriptions; subscribing again evicts the oldest. A subscription is deleted when the browser unsubscribes, when its push service answers `404` or `410`, after five other consecutive delivery failures, or with its account. No other retention period is promised.
 
 No user-facing privacy policy is published from this repository. The durable data-handling contract is the header of [`0001_auth.sql`](../infra/cloudflare/migrations/0001_auth.sql) and the comments in [`env.ts`](../infra/cloudflare/src/env.ts); a public privacy notice is a web-lane product artifact.
 
@@ -211,8 +255,8 @@ No other retention or backup guarantee exists. The Time Travel window and the Wo
 These are non-destructive and do not touch the deployed relay:
 
 ```sh
-bun run build:cloudflare      # wrangler deploy --dry-run; builds and validates the Worker without uploading
-bun run test:cloudflare       # router, authentication, and relay unit tests
+bun run build:cloudflare      # wrangler deploy --dry-run for the relay and preview Workers; builds and validates without uploading
+bun run test:cloudflare       # router, authentication, relay, and app preview unit tests
 bun run typecheck:cloudflare  # generated bindings are current plus a Worker typecheck
 bun run test:integration:remote  # local Worker/D1/Durable Object flow
 bun infra/cloudflare/test/smoke.ts <origin>  # read-only, credential-free auth-boundary checks

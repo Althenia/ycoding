@@ -13,12 +13,17 @@ import { Provider } from "../provider"
 import { Location } from "../location"
 import { SessionMessage } from "./message"
 import { InstructionState } from "./instruction-state"
-import { SessionCacheDiagnostics } from "./cache-diagnostics"
 import { SessionPermissionCeiling } from "./permission-ceiling"
 import { SessionProviderRequest } from "./provider-request"
 import { SessionUsage } from "./usage"
 import { SessionUsageRead, type Aggregate, type PricingRef } from "./usage-read"
+import { SessionUsagePricing } from "./usage-pricing"
 import { ProviderRequest } from "@ycoding-ai/schema/provider-request"
+import type { UsageAccounting } from "@ycoding-ai/schema/usage-accounting"
+import type { UsageAnchor } from "@ycoding-ai/schema/usage-anchor"
+import { SessionUsageAttribution } from "./usage-attribution"
+import { RetentionSettings } from "../retention-settings"
+import { SqlError } from "effect/unstable/sql/SqlError"
 import { SessionAutonomy } from "./autonomy"
 import { SessionCompactionJob } from "./compaction-job"
 import { SessionCompactionExecution } from "./compaction-execution"
@@ -63,9 +68,11 @@ import {
   NotFoundError,
 } from "./error"
 import { makeGlobalNode } from "../effect/app-node"
+import { KeepAwake } from "../keep-awake"
 import { LocationServiceMap } from "../location-service-map"
 import { SessionEvent } from "./event"
 import { SessionPending } from "./pending"
+import { SessionSharedContext } from "./shared-context"
 import { SessionGenerate } from "./generate"
 import { Snapshot } from "../snapshot"
 import { SessionRevert } from "./revert"
@@ -103,6 +110,10 @@ import { Catalog } from "../catalog"
 import { Config } from "../config"
 import { ConfigCompaction } from "../config/compaction"
 import { AttachmentStore } from "../attachment-store"
+import { Form } from "../form"
+import { Question } from "../question"
+import { SessionReviewFold } from "./review-fold"
+import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 
 export const RevertState = Session.Revert
 export type RevertState = Session.Revert
@@ -177,11 +188,15 @@ type ForkInput = {
 
 type AutonomyInput = {
   sessionID: SessionSchema.ID
-  yolo?: number | boolean
+  yolo?: boolean
   /** A string calculates and replaces the objective; true resumes the retained one; null stops it. */
   goal?: string | null | true
   maxNoProgress?: number
   mode?: "normal" | "yolo" | "goal"
+  sleep?: boolean
+  autoAnswer?: boolean
+  autoPermission?: boolean
+  autoGuardrail?: boolean
 }
 
 export class OperationUnavailableError extends Schema.TaggedErrorClass<OperationUnavailableError>()(
@@ -192,6 +207,8 @@ export class OperationUnavailableError extends Schema.TaggedErrorClass<Operation
 ) {}
 
 export { AttachmentReadError, HistoryPrunedError, InvalidCursorError, MessageDecodeError, NotFoundError }
+
+const decisionAgents: ReadonlySet<Agent.ID> = new Set(["decision", "yolo-permission", "yolo-guardrail", "yolo-answer"].map((id) => Agent.ID.make(id)))
 
 export const MaxAttachmentReadBytes = 10 * 1024 * 1024
 const CompactionHistoryLimit = 100
@@ -377,11 +394,14 @@ export interface Interface {
     id?: SessionMessage.ID
     sessionID: SessionSchema.ID
     text: string
+    origin?: "subagent" | "plugin" | "review"
     files?: PromptInput.Prompt["files"]
     agents?: PromptInput.Prompt["agents"]
     metadata?: Record<string, unknown>
+    sharedContext?: SessionSharedContext.Snapshot
     delivery?: SessionPending.Delivery
     resume?: boolean
+    causedBy?: UsageAnchor.Ref
   }) => Effect.Effect<SessionPending.User, NotFoundError | PromptConflictError | AttachmentError>
   /** Generates text from current Session context without admitting input or mutating history. */
   readonly generate: (input: {
@@ -397,15 +417,23 @@ export interface Interface {
   ) => Effect.Effect<ProviderRequest.Report, NotFoundError>
   readonly usageAll: () => Effect.Effect<ProviderRequest.Summary>
   readonly usageReportAll: (input: ProviderRequest.ReportInput) => Effect.Effect<ProviderRequest.Report>
+  readonly promptCosts: (
+    input: UsageAccounting.PromptInput & { readonly sessionID: SessionSchema.ID },
+  ) => Effect.Effect<UsageAccounting.PromptCosts, NotFoundError>
+  readonly taskCosts: (
+    input: UsageAccounting.TaskInput & { readonly sessionID: SessionSchema.ID },
+  ) => Effect.Effect<UsageAccounting.TaskCosts, NotFoundError>
   readonly autonomy: {
     readonly get: (sessionID: SessionSchema.ID) => Effect.Effect<SessionAutonomy.State, NotFoundError>
     readonly set: (input: AutonomyInput) => Effect.Effect<SessionAutonomy.State, NotFoundError | SessionGoal.Error>
+    readonly effective: (sessionID: SessionSchema.ID) => Effect.Effect<SessionAutonomy.Effective, NotFoundError>
   }
   readonly command: (input: {
     id?: SessionMessage.ID
     sessionID: SessionSchema.ID
     command: string
     arguments?: string
+    origin?: "subagent" | "plugin"
     agent?: Agent.ID
     model?: CatalogModel.Ref
     files?: PromptInput.Prompt["files"]
@@ -463,6 +491,7 @@ export interface Interface {
     metadata?: Record<string, unknown>
     delivery?: SessionPending.Delivery
     resume?: boolean
+    causedBy?: UsageAnchor.Ref
   }) => Effect.Effect<SessionPending.Synthetic, NotFoundError | SyntheticConflictError>
   readonly revert: {
     readonly stage: (input: {
@@ -483,12 +512,47 @@ export class Service extends Context.Service<Service, Interface>()("@ycoding/Ses
 function usageReportGroup(
   group: ProviderRequest.ReportGroup,
   item: {
-    readonly record: Pick<SessionProviderRequest.CostedRecord, "model" | "agent" | "time">
+    readonly record: Pick<SessionProviderRequest.CostedRecord, "model" | "agent" | "time" | "usageAnchor">
     readonly session: Pick<SessionSchema.Info, "id" | "title" | "projectID">
+    readonly taskID?: SessionSchema.ID
   },
   projects: ReadonlyArray<Project.Info>,
   formatter?: Intl.DateTimeFormat,
 ) {
+  if (group === "provider")
+    return { key: JSON.stringify([group, item.record.model.providerID]), label: item.record.model.providerID }
+  if (group === "provider-profile-model")
+    return {
+      key: JSON.stringify([
+        group,
+        item.record.model.providerID,
+        item.record.model.profile ?? null,
+        item.record.model.id,
+      ]),
+      label: `${item.record.model.providerID}/${item.record.model.id} · ${item.record.model.profile ?? "Provider default"}`,
+    }
+  if (group === "provider-model")
+    return {
+      key: JSON.stringify([group, item.record.model.providerID, item.record.model.id]),
+      label: `${item.record.model.providerID}/${item.record.model.id}`,
+    }
+  if (group === "model-id") return { key: JSON.stringify([group, item.record.model.id]), label: item.record.model.id }
+  if (group === "profile")
+    return {
+      key: JSON.stringify([group, item.record.model.providerID, item.record.model.profile ?? null]),
+      label: `${item.record.model.providerID} · ${item.record.model.profile ?? "Provider default"}`,
+    }
+  if (group === "prompt")
+    return {
+      key: JSON.stringify([
+        group,
+        item.record.usageAnchor?.sessionID ?? null,
+        item.record.usageAnchor?.inputID ?? null,
+      ]),
+      label: item.record.usageAnchor?.inputID ?? "Unattributed",
+    }
+  if (group === "task")
+    return { key: JSON.stringify([group, item.taskID ?? null]), label: item.taskID ?? "Main Session / unattributed" }
   if (group === "model") {
     const variant = item.record.model.variant
     return {
@@ -569,6 +633,7 @@ function combineUsage(
 
 function usageMetrics(item: Aggregate): ProviderRequest.ReportMetrics {
   return {
+    costCoverage: { pricedRequests: item.priced, unpricedRequests: item.logical - item.priced },
     logical: item.logical,
     physical: item.physical,
     helpers: item.helpers,
@@ -587,13 +652,175 @@ function usageMetrics(item: Aggregate): ProviderRequest.ReportMetrics {
   }
 }
 
-type UsagePricing = ReadonlyMap<
-  string,
-  { provider: CatalogModel.Info["cost"]; router: CatalogModel.Info["cost"] } | undefined
->
+function correctedUsage(
+  metrics: ProviderRequest.ReportMetrics,
+  cost: number,
+  requests: number,
+): ProviderRequest.ReportMetrics {
+  if (requests === 0) return metrics
+  return {
+    ...metrics,
+    cost: Money.USD.make((metrics.cost ?? 0) + cost),
+    costProvenance: "current_catalog",
+    ...(metrics.costCoverage
+      ? {
+          costCoverage: {
+            pricedRequests: metrics.costCoverage.pricedRequests + requests,
+            unpricedRequests: metrics.costCoverage.unpricedRequests - requests,
+          },
+        }
+      : {}),
+  }
+}
 
-function usagePrice(pricing: UsagePricing, item: Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>>[number]) {
-  const record = SessionProviderRequest.rowRecord(item.record)
+function reportDimensions(
+  group: ProviderRequest.ReportGroup,
+  key: string,
+): ProviderRequest.ReportDimensions | undefined {
+  if (
+    !["provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(group)
+  )
+    return undefined
+  const parts = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.NullOr(Schema.String))))(key)
+  const providerID = Provider.ID.make(parts[1] ?? "")
+  if (group === "provider") return { group, providerID }
+  if (group === "provider-model") return { group, providerID, modelID: CatalogModel.ID.make(parts[2]!) }
+  if (group === "model-id") return { group, modelID: CatalogModel.ID.make(parts[1]!) }
+  const profile = {
+    providerID,
+    ...(parts[2] === null
+      ? { profileState: "provider-default" as const }
+      : { profile: parts[2]!, profileState: "recorded" as const }),
+  }
+  if (group === "profile") return { group, ...profile }
+  if (group === "provider-profile-model") return { group, ...profile, modelID: CatalogModel.ID.make(parts[3]!) }
+  if (group === "prompt")
+    return parts[1] === null
+      ? { group, attribution: "unattributed" }
+      : {
+          group,
+          attribution: "complete",
+          anchor: { sessionID: SessionSchema.ID.make(parts[1]!), inputID: SessionMessage.ID.make(parts[2]!) },
+        }
+  return parts[1] === null
+    ? { group: "task", attribution: "unattributed" }
+    : { group: "task", attribution: "complete", sessionID: SessionSchema.ID.make(parts[1]!) }
+}
+
+function dimensionLabel(dimensions: ProviderRequest.ReportDimensions) {
+  if (dimensions.group === "provider") return dimensions.providerID
+  if (dimensions.group === "model-id") return dimensions.modelID
+  if (dimensions.group === "provider-model") return `${dimensions.providerID}/${dimensions.modelID}`
+  if (dimensions.group === "profile") return `${dimensions.providerID} · ${dimensions.profile ?? "Provider default"}`
+  if (dimensions.group === "provider-profile-model")
+    return `${dimensions.providerID}/${dimensions.modelID} · ${dimensions.profile ?? "Provider default"}`
+  if (dimensions.group === "prompt") return dimensions.anchor?.inputID ?? "Unattributed"
+  return dimensions.sessionID ?? "Main Session / unattributed"
+}
+
+function accountingBucket() {
+  return {
+    requests: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    known: 0,
+    priced: 0,
+    unpriced: 0,
+    catalog: false,
+  }
+}
+
+function addAccounting(
+  bucket: ReturnType<typeof accountingBucket>,
+  record: Parameters<typeof usagePrice>[1]["record"],
+  cost: number | undefined,
+  catalog: boolean,
+) {
+  bucket.requests += 1
+  bucket.tokens.input += record.tokens.input
+  bucket.tokens.output += record.tokens.output
+  bucket.tokens.reasoning += record.tokens.reasoning
+  bucket.tokens.cache.read += record.tokens.cache.read
+  bucket.tokens.cache.write += record.tokens.cache.write
+  if (cost === undefined) {
+    bucket.unpriced += 1
+    return
+  }
+  bucket.known += cost
+  bucket.priced += 1
+  bucket.catalog ||= catalog
+}
+
+function accountingBreakdown(
+  bucket: ReturnType<typeof accountingBucket>,
+  complete: boolean,
+): UsageAccounting.Breakdown {
+  return {
+    requests: bucket.requests,
+    tokens: bucket.tokens,
+    cost: {
+      pricedRequests: bucket.priced,
+      unpricedRequests: bucket.unpriced,
+      ...(bucket.priced === 0
+        ? {}
+        : {
+            known: Money.USD.make(bucket.known),
+            provenance: bucket.catalog ? ("current_catalog" as const) : ("recorded" as const),
+            ...(complete && bucket.unpriced === 0 ? { total: Money.USD.make(bucket.known) } : {}),
+          }),
+    },
+  }
+}
+
+function accountingUnit() {
+  return {
+    total: accountingBucket(),
+    main: accountingBucket(),
+    children: accountingBucket(),
+    helpers: new Map<ProviderRequest.Source, ReturnType<typeof accountingBucket>>(),
+  }
+}
+
+function addUnit(
+  unit: ReturnType<typeof accountingUnit>,
+  row: Parameters<typeof usagePrice>[1] & { readonly record: { readonly source: ProviderRequest.Source } },
+  main: boolean,
+  cost: number | undefined,
+) {
+  const catalog = cost !== undefined && !("cost" in row.record && row.record.cost !== null)
+  addAccounting(unit.total, row.record, cost, catalog)
+  addAccounting(main ? unit.main : unit.children, row.record, cost, catalog)
+  if (row.record.source === "step") return
+  const helper = unit.helpers.get(row.record.source) ?? accountingBucket()
+  unit.helpers.set(row.record.source, helper)
+  addAccounting(helper, row.record, cost, catalog)
+}
+
+function unitBreakdown(unit: ReturnType<typeof accountingUnit>, complete: boolean) {
+  return {
+    total: accountingBreakdown(unit.total, complete),
+    main: accountingBreakdown(unit.main, complete),
+    children: accountingBreakdown(unit.children, complete),
+    helpers: [...unit.helpers]
+      .toSorted(([left], [right]) => left.localeCompare(right))
+      .map(([source, value]) => ({ source, ...accountingBreakdown(value, complete) })),
+  }
+}
+
+type UsagePricing = SessionUsagePricing.Snapshot
+
+function usagePrice(
+  pricing: UsagePricing,
+  item: Pick<
+    Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>>["rows"][number],
+    "directory" | "workspaceID"
+  > & {
+    readonly record: Pick<
+      Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>>["rows"][number]["record"],
+      "model" | "tokens"
+    >
+  },
+) {
+  const record = item.record
   const options = pricing.get(
     JSON.stringify([
       item.directory,
@@ -611,16 +838,19 @@ const layer = Layer.effect(
   Effect.gen(function* () {
     const database = yield* Database.Service
     const db = database.db
+    const usageDb = database.reader ?? db
     const events = yield* EventRuntime.Service
     const projects = yield* Project.Service
     const global = yield* Global.Service
     const execution = yield* SessionExecution.Service
     const autonomy = yield* SessionAutonomy.Service
+    const keepAwake = yield* KeepAwake.Service
     const compactionJobs = yield* SessionCompactionJob.Service
     const compactionExecution = yield* SessionCompactionExecution.Service
     const contextState = yield* SessionContextState.Service
     const store = yield* SessionStore.Service
     const providerRequests = yield* SessionProviderRequest.Service
+    const retentionSettings = yield* RetentionSettings.Service
     const locations = yield* LocationServiceMap.Service
     const fs = yield* FSUtil.Service
     const attachments = yield* AttachmentStore.Service
@@ -628,6 +858,17 @@ const layer = Layer.effect(
     const projectArtifactAccounting = yield* ProjectArtifactAccounting.Service
     const projectArtifactStore = yield* ProjectArtifactStore.Service
     const scope = yield* Scope.Scope
+    yield* Effect.gen(function* () {
+      const rows = yield* db
+        .select({ id: SessionTable.id, autonomy: SessionTable.autonomy })
+        .from(SessionTable)
+        .all()
+        .pipe(Effect.orDie)
+      for (const row of rows) {
+        if (SessionAutonomy.read(row.autonomy).sleep) yield* keepAwake.hold(row.id)
+      }
+    })
+    const familyAutonomyLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
     const activeShells = new Set<SessionSchema.ID>()
     const shellLocks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
     const commandLocks = KeyedMutex.makeUnsafe<SessionMessage.ID>()
@@ -790,7 +1031,7 @@ const layer = Layer.effect(
         )
     })
     const usageRoot = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
-      const session = yield* db
+      const session = yield* usageDb
         .select({ id: SessionTable.id, parentID: SessionTable.parent_id })
         .from(SessionTable)
         .where(eq(SessionTable.id, sessionID))
@@ -799,14 +1040,17 @@ const layer = Layer.effect(
       if (!session) return yield* new NotFoundError({ sessionID })
       return session
     })
-    const usageFamily = Effect.fnUntraced(function* (session: Effect.Success<ReturnType<typeof usageRoot>>) {
-      if (session.parentID) return [session.id]
+    const usageFamily = Effect.fnUntraced(function* (
+      session: Effect.Success<ReturnType<typeof usageRoot>>,
+      recursive = false,
+    ) {
+      if (session.parentID && !recursive) return [session.id]
       const sessions = [session.id]
       const seen = new Set<SessionSchema.ID>([session.id])
       for (const current of sessions) {
         let cursor: { id: SessionSchema.ID; updated: number } | undefined
         while (true) {
-          const children = yield* db
+          const children = yield* usageDb
             .select({ id: SessionTable.id, updated: SessionTable.time_updated })
             .from(SessionTable)
             .where(
@@ -832,89 +1076,121 @@ const layer = Layer.effect(
             })
           if (children.length < 200) break
           cursor = children.at(-1)!
+          yield* Effect.yieldNow
         }
+        yield* Effect.yieldNow
       }
       return sessions
     })
     const usageScope = Effect.fnUntraced(function* (
       session?: Effect.Success<ReturnType<typeof usageRoot>>,
-      range: Pick<ProviderRequest.ReportInput, "from" | "to"> = {},
+      range: Partial<ProviderRequest.ReportInput> = {},
+      recursive = false,
     ) {
-      const sessions = session ? yield* usageFamily(session) : undefined
+      const sessions = session ? yield* usageFamily(session, recursive) : undefined
       return {
         sessions,
-        where: sql`${sessions ? sql`s.id IN (SELECT value FROM json_each(${JSON.stringify(sessions)}))` : sql`1`}
-        ${range.from === undefined ? sql`` : sql`AND r.time_created >= ${range.from}`}
-        ${range.to === undefined ? sql`` : sql`AND r.time_created < ${range.to}`}`,
+        where: SessionUsageRead.usageWhere(range, sessions),
+        range: { from: range.from, to: range.to },
       }
     })
-    const pricingSnapshot = <A>(
+    const pricingCache = SessionUsagePricing.make()
+    yield* Effect.acquireRelease(
+      events.listen((event) =>
+        Effect.sync(() => {
+          if (event.type !== Catalog.Event.Updated.type) return
+          pricingCache.invalidate(
+            event.location ? JSON.stringify([event.location.directory, event.location.workspaceID ?? null]) : undefined,
+          )
+        }),
+      ),
+      (unsubscribe) => unsubscribe,
+    )
+    const pricingSnapshot = <A, E>(
       scope: ReturnType<typeof usageScope>,
-      read: (pricing: UsagePricing, selection: Effect.Success<ReturnType<typeof usageScope>>) => Effect.Effect<A>,
+      read: (pricing: UsagePricing, selection: Effect.Success<ReturnType<typeof usageScope>>) => Effect.Effect<A, E>,
     ) =>
       Effect.gen(function* () {
-        const pricing = new Map<
-          string,
-          { provider: CatalogModel.Info["cost"]; router: CatalogModel.Info["cost"] } | undefined
-        >()
+        const resolved = new Map<string, SessionUsagePricing.Entry | undefined>()
         const catalogs = new Map<string, Catalog.Interface | undefined>()
         while (true) {
-          const settled = yield* db
+          const pricing = new Map(resolved)
+          const settled = yield* usageDb
             .transaction(() =>
               Effect.gen(function* () {
                 const selection = yield* scope
                 const missing = new Map<string, PricingRef>()
-                let after: string | undefined
-                while (true) {
-                  const refs: ReadonlyArray<PricingRef> = yield* SessionUsageRead.pricingRefs(
-                    db,
-                    selection.where,
-                    after,
-                  )
-                  refs.filter((ref) => !pricing.has(ref.key)).forEach((ref) => missing.set(ref.key, ref))
-                  if (refs.length < 200) break
-                  after = refs.at(-1)!.key
+                for (const sessionID of selection.sessions ?? [undefined]) {
+                  let after: string | undefined
+                  while (true) {
+                    const page = yield* SessionUsageRead.pricingRefs(
+                      usageDb,
+                      selection.where,
+                      after,
+                      sessionID,
+                      selection.range,
+                    )
+                    page.refs.filter((ref) => !pricing.has(ref.key)).forEach((ref) => missing.set(ref.key, ref))
+                    if (page.after === undefined) break
+                    after = page.after
+                  }
                 }
                 if (missing.size > 0) return { type: "prepare" as const, refs: missing }
                 return { type: "complete" as const, value: yield* read(pricing, selection) }
               }),
             )
-            .pipe(Effect.orDie)
+            .pipe(Effect.catchIf((error): error is SqlError => error instanceof SqlError, Effect.die))
           if (settled.type === "complete") return settled.value
-          for (const ref of settled.refs.values()) {
-            const location = Location.Ref.make({
-              directory: AbsolutePath.make(ref.directory),
-              workspaceID: ref.workspaceID ? Workspace.ID.make(ref.workspaceID) : undefined,
-            })
-            const identity = JSON.stringify([ref.directory, ref.workspaceID])
-            if (!catalogs.has(identity)) {
-              const context = yield* locations
-                .contextEffect(location)
-                .pipe(
-                  Effect.catchCause((cause) =>
-                    isMissingLocation(Cause.squash(cause)) ? Effect.succeed(undefined) : Effect.failCause(cause),
-                  ),
-                )
-              catalogs.set(identity, context ? Context.get(context, Catalog.Service) : undefined)
-            }
-            const catalog = catalogs.get(identity)
-            if (!catalog) {
-              pricing.set(ref.key, undefined)
-              continue
-            }
-            const provider = yield* catalog.model.get(
-              Provider.ID.make(ref.provider),
-              CatalogModel.ID.make(ref.model),
-              ref.profile ?? undefined,
-            )
-            const router = yield* catalog.model.get(
-              Provider.ID.openrouter,
-              CatalogModel.ID.make(
-                ref.provider === Provider.ID.openrouter ? ref.model : `${ref.provider}/${ref.model}`,
-              ),
-            )
-            pricing.set(ref.key, { provider: provider?.cost ?? [], router: router?.cost ?? [] })
-          }
+          const byLocation = Map.groupBy(settled.refs.values(), (ref) => JSON.stringify([ref.directory, ref.workspaceID]))
+          yield* Effect.forEach(
+            byLocation,
+            ([identity, refs]) =>
+              Effect.gen(function* () {
+                if (!catalogs.has(identity)) {
+                  const context = yield* locations
+                    .contextEffect(
+                      Location.Ref.make({
+                        directory: AbsolutePath.make(refs[0].directory),
+                        workspaceID: refs[0].workspaceID ? Workspace.ID.make(refs[0].workspaceID) : undefined,
+                      }),
+                    )
+                    .pipe(
+                      Effect.catchCause((cause) =>
+                        isMissingLocation(Cause.squash(cause)) ? Effect.succeed(undefined) : Effect.failCause(cause),
+                      ),
+                    )
+                  catalogs.set(identity, context ? Context.get(context, Catalog.Service) : undefined)
+                }
+                const catalog = catalogs.get(identity)
+                if (!catalog) {
+                  refs.forEach((ref) => resolved.set(ref.key, undefined))
+                  return
+                }
+                const cache = pricingCache.location(identity, catalog)
+                for (const ref of refs) {
+                  const cached = cache.get(ref.key)
+                  if (cached) {
+                    resolved.set(ref.key, cached)
+                    continue
+                  }
+                  const provider = yield* catalog.model.get(
+                    Provider.ID.make(ref.provider),
+                    CatalogModel.ID.make(ref.model),
+                    ref.profile ?? undefined,
+                  )
+                  const router = yield* catalog.model.get(
+                    Provider.ID.openrouter,
+                    CatalogModel.ID.make(
+                      ref.provider === Provider.ID.openrouter ? ref.model : `${ref.provider}/${ref.model}`,
+                    ),
+                  )
+                  const entry = { provider: provider?.cost ?? [], router: router?.cost ?? [] }
+                  resolved.set(ref.key, entry)
+                  cache.store(ref.key, entry)
+                }
+              }),
+            { concurrency: 4, discard: true },
+          )
         }
       }).pipe(Effect.scoped)
     const readUsageReport: (
@@ -923,10 +1199,7 @@ const layer = Layer.effect(
       pricing: UsagePricing,
       sessions?: ReadonlyArray<SessionSchema.ID>,
     ) => Effect.Effect<ProviderRequest.Report> = Effect.fnUntraced(function* (input, projectInfos, pricing, sessions) {
-      const where = sql`${sessions ? sql`s.id IN (SELECT value FROM json_each(${JSON.stringify(sessions)}))` : sql`1`}
-        ${input.from === undefined ? sql`` : sql`AND r.time_created >= ${input.from}`}
-        ${input.to === undefined ? sql`` : sql`AND r.time_created < ${input.to}`}`
-      const key = yield* SessionUsageRead.key(db, where, input.group, input.timeZone)
+      const where = SessionUsageRead.usageWhere(input, sessions)
       const formatter =
         input.timeZone && ["hour", "day", "month"].includes(input.group)
           ? new Intl.DateTimeFormat("en-US", {
@@ -939,48 +1212,50 @@ const layer = Layer.effect(
               timeZoneName: "longOffset",
             })
           : undefined
-      const corrections = new Map<string, number>()
-      let after: ProviderRequest.ID | undefined
-      while (true) {
-        const page: Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>> = yield* SessionUsageRead.unpriced(
-          db,
-          where,
-          after,
-        )
-        for (const item of page) {
-          const record = SessionProviderRequest.rowRecord(item.record)
-          const session = {
-            id: item.sessionID,
-            title: item.title,
-            projectID: item.projectID,
+      const corrections = new Map<string, { cost: number; requests: number }>()
+      let correctedCost = 0
+      let correctedRequests = 0
+      for (const sessionID of sessions ?? [undefined]) {
+        let after: string | undefined
+        while (true) {
+          const page: Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>> = yield* SessionUsageRead.unpriced(
+            usageDb,
+            where,
+            after,
+            sessionID,
+            { from: input.from, to: input.to },
+          )
+          for (const item of page.rows) {
+            const anchor =
+              item.record.usage_anchor ??
+              (sessions && item.inputID
+                ? yield* SessionUsageAttribution.resolve(usageDb, { sessionID: item.sessionID, inputID: item.inputID })
+                : undefined)
+            const record = { ...item.record, usageAnchor: anchor, time: DateTime.makeUnsafe(item.record.time_created) }
+            const session = {
+              id: item.sessionID,
+              title: item.title,
+              projectID: Project.ID.make(item.projectID),
+            }
+            const cost = usagePrice(pricing, item)
+            if (cost === undefined) continue
+            const tasks =
+              input.group === "task"
+                ? Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(SessionSchema.ID)))(item.taskPath)
+                : []
+            for (const taskID of tasks.length === 0 ? [undefined] : tasks) {
+              const group = usageReportGroup(input.group, { record, session, taskID }, projectInfos, formatter)
+              const current = corrections.get(group.key)
+              corrections.set(group.key, { cost: (current?.cost ?? 0) + cost, requests: (current?.requests ?? 0) + 1 })
+            }
+            correctedCost += cost
+            correctedRequests += 1
           }
-          const cost = usagePrice(pricing, item)
-          if (cost === undefined) continue
-          const group = usageReportGroup(input.group, { record, session }, projectInfos, formatter)
-          corrections.set(group.key, (corrections.get(group.key) ?? 0) + cost)
+          if (page.after === undefined) break
+          after = page.after
+          yield* Effect.yieldNow
         }
-        if (page.length < 200) break
-        after = page.at(-1)!.record.id
       }
-      const correction =
-        corrections.size === 0
-          ? sql`NULL`
-          : sql`CASE CAST(${key} AS TEXT) ${sql.join(
-              [...corrections].map(
-                ([group, cost]) =>
-                  sql`WHEN ${sql.raw(`'${group.replaceAll("'", "''")}'`)} THEN ${sql.raw(String(cost))}`,
-              ),
-              sql` `,
-            )} END`
-      const totals = usageMetrics((yield* SessionUsageRead.totals(db, where))!)
-      const total =
-        corrections.size === 0
-          ? totals
-          : combineUsage(totals, {
-              ...SessionProviderRequest.reportMetrics([]),
-              cost: Money.USD.make([...corrections.values()].reduce((sum, cost) => sum + cost, 0)),
-              costProvenance: "current_catalog",
-            })
       const metric =
         input.sort === "cost"
           ? sql`cost`
@@ -1003,16 +1278,27 @@ const layer = Layer.effect(
                           : sql`key`
       const order = sql`${metric} ${input.order === "desc" ? sql`DESC` : sql`ASC`} ${input.sort && input.sort !== "key" ? sql`, key ASC` : sql``}`
       const offset = input.offset ?? 0
-      const limit = input.limit ?? 100
-      const page = yield* SessionUsageRead.page(db, where, key, order, offset, limit, correction)
-      const observations = yield* SessionUsageRead.observations(db, where, input.group, key, page, sessions)
-      const rows = page.map((item) => {
-        const observation = observations.get(item.key)!
+      const page = yield* SessionUsageRead.report(usageDb, {
+        where,
+        group: input.group,
+        ...(input.from === undefined ? {} : { from: input.from }),
+        ...(input.to === undefined ? {} : { to: input.to }),
+        ...(input.timeZone === undefined ? {} : { timeZone: input.timeZone }),
+        order,
+        offset,
+        limit: input.limit ?? 100,
+        corrections: Object.fromEntries(corrections),
+        sessions,
+      })
+      const totals = usageMetrics(page.total)
+      const total = correctedUsage(totals, correctedCost, correctedRequests)
+      const rows = page.rows.map((item) => {
+        const model = Schema.decodeUnknownSync(Schema.fromJsonString(CatalogModel.Ref))(item.model)
         const group = usageReportGroup(
           input.group,
           {
             record: {
-              model: Schema.decodeUnknownSync(Schema.fromJsonString(CatalogModel.Ref))(observation.model),
+              model,
               agent: Agent.ID.make(item.agent),
               time: DateTime.makeUnsafe(item.time),
             },
@@ -1025,75 +1311,68 @@ const layer = Layer.effect(
           projectInfos,
           formatter,
         )
-        const speed = observation.speed
+        const dimensions = reportDimensions(input.group, item.key)
         return {
           key: item.key,
-          label: group.label,
+          label: dimensions ? dimensionLabel(dimensions) : group.label,
+          ...(input.group === "model" ? { model } : {}),
+          ...(dimensions ? { dimensions } : {}),
           ...usageMetrics(item),
-          ...(speed === undefined ? {} : { speed }),
+          ...(item.speed === undefined ? {} : { speed: item.speed }),
         }
       })
-      const rowCount = yield* SessionUsageRead.count(db, where, key)
       return {
         group: input.group,
         rows,
         total,
-        rowCount,
-        ...(offset + rows.length < rowCount ? { nextOffset: offset + rows.length } : {}),
+        rowCount: page.rowCount,
+        ...(offset + rows.length < page.rowCount ? { nextOffset: offset + rows.length } : {}),
       }
     })
     const readUsageSummary: (
       pricing: UsagePricing,
       sessions?: ReadonlyArray<SessionSchema.ID>,
     ) => Effect.Effect<ProviderRequest.Summary> = Effect.fnUntraced(function* (pricing, sessions) {
-      const where = sessions ? sql`s.id IN (SELECT value FROM json_each(${JSON.stringify(sessions)}))` : sql`1`
-      const key = sql`json_array(json_extract(r.model, '$.providerID'), json_extract(r.model, '$.id'), json_extract(r.model, '$.variant'), json_extract(r.model, '$.profile'))`
+      const where = sessions ? sql`r.session_id IN (SELECT value FROM json_each(${JSON.stringify(sessions)}))` : sql`1`
       const groups = new Map<
         string,
         { metrics: ProviderRequest.ReportMetrics; model: ProviderRequest.Record["model"] }
       >()
       const decodeModel = Schema.decodeUnknownSync(Schema.fromJsonString(CatalogModel.Ref))
       let total = SessionProviderRequest.reportMetrics([])
-      let after: string | undefined
-      while (true) {
-        const page: ReadonlyArray<Aggregate> = yield* SessionUsageRead.grouped(db, where, key, after)
-        for (const item of page) {
-          const model = decodeModel(item.model)
-          const metrics = usageMetrics(item)
-          total = combineUsage(total, metrics)
-          groups.set(item.key, { metrics, model })
-        }
-        if (page.length < 200) break
-        after = page.at(-1)!.key
+      for (const item of yield* SessionUsageRead.models(usageDb, where, sessions)) {
+        const model = decodeModel(item.model)
+        const metrics = usageMetrics(item)
+        total = combineUsage(total, metrics)
+        groups.set(item.key, { metrics, model })
       }
-      let unpricedAfter: ProviderRequest.ID | undefined
-      while (true) {
-        const page: Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>> = yield* SessionUsageRead.unpriced(
-          db,
-          where,
-          unpricedAfter,
-        )
-        for (const item of page) {
-          const record = SessionProviderRequest.rowRecord(item.record)
-          const cost = usagePrice(pricing, item)
-          if (cost === undefined) continue
-          const identity = JSON.stringify([
-            record.model.providerID,
-            record.model.id,
-            record.model.variant ?? null,
-            record.model.profile ?? null,
-          ])
-          const current = groups.get(identity)!
-          const correction = {
-            ...SessionProviderRequest.reportMetrics([]),
-            cost,
-            costProvenance: "current_catalog" as const,
+      for (const sessionID of sessions ?? [undefined]) {
+        let unpricedAfter: string | undefined
+        while (true) {
+          const page: Effect.Success<ReturnType<typeof SessionUsageRead.unpriced>> = yield* SessionUsageRead.unpriced(
+            usageDb,
+            where,
+            unpricedAfter,
+            sessionID,
+          )
+          for (const item of page.rows) {
+            const record = item.record
+            const cost = usagePrice(pricing, item)
+            if (cost === undefined) continue
+            const identity = JSON.stringify([
+              record.model.providerID,
+              record.model.id,
+              record.model.variant ?? null,
+              record.model.profile ?? null,
+            ])
+            const current = groups.get(identity)!
+            total = correctedUsage(total, cost, 1)
+            groups.set(identity, { ...current, metrics: correctedUsage(current.metrics, cost, 1) })
           }
-          total = combineUsage(total, correction)
-          groups.set(identity, { ...current, metrics: combineUsage(current.metrics, correction) })
+          if (page.after === undefined) break
+          unpricedAfter = page.after
+          yield* Effect.yieldNow
         }
-        if (page.length < 200) break
-        unpricedAfter = page.at(-1)!.record.id
       }
       const models = [...groups.values()]
         .map((group) => ({
@@ -1119,7 +1398,7 @@ const layer = Layer.effect(
             (left.model.variant ?? "").localeCompare(right.model.variant ?? "") ||
             (left.model.profile ?? "").localeCompare(right.model.profile ?? ""),
         )
-      const latest = yield* SessionUsageRead.latest(db, where, sessions)
+      const latest = yield* SessionUsageRead.latest(usageDb, where, sessions)
       return {
         logical: total.logical,
         physical: total.physical,
@@ -1144,6 +1423,184 @@ const layer = Layer.effect(
             }
           : {}),
       }
+    })
+    const accountingActivity = Effect.fnUntraced(function* (sessions: ReadonlyArray<SessionSchema.ID>) {
+      const active = new Set(yield* execution.active)
+      const anchors = [
+        ...(yield* providerRequests.activeRequests).flatMap((request) =>
+          request.usageAnchor ? [request.usageAnchor] : [],
+        ),
+      ]
+      const contributors = yield* SessionUsageAttribution.active
+      for (const contributor of contributors) {
+        active.add(contributor.sessionID)
+        if (contributor.anchor) anchors.push(contributor.anchor)
+      }
+      for (const sessionID of sessions) {
+        const task = yield* usageDb
+          .get<{ state: string }>(sql`SELECT state FROM session_task WHERE session_id = ${sessionID}`)
+          .pipe(Effect.orDie)
+        if (task && ["starting", "running", "waiting", "cancelling"].includes(task.state)) active.add(sessionID)
+        if (active.has(sessionID)) {
+          const anchor = yield* SessionUsageAttribution.current(usageDb, sessionID)
+          if (anchor) anchors.push(anchor)
+        }
+        yield* Effect.yieldNow
+      }
+      return { active, anchors: new Set(anchors.map((anchor) => JSON.stringify([anchor.sessionID, anchor.inputID]))) }
+    })
+    const accountingHistory = Effect.fnUntraced(function* (sessions: ReadonlyArray<SessionSchema.ID>, days: number) {
+      const cutoff = Date.now() - days * 86_400_000
+      let since = cutoff
+      let oldest = Infinity
+      for (const sessionID of sessions) {
+        const row = yield* usageDb
+          .get<{
+            created: number
+            prunedThrough: number | null
+          }>(sql`SELECT time_created AS created, usage_pruned_through AS prunedThrough FROM session WHERE id = ${sessionID}`)
+          .pipe(Effect.orDie)
+        if (!row) return { since: Infinity, history: "partial" as const }
+        oldest = Math.min(oldest, row.created)
+        if (row.prunedThrough !== null) since = Math.max(since, row.prunedThrough + 1)
+        yield* Effect.yieldNow
+      }
+      return { since, history: oldest < since ? ("partial" as const) : ("retained" as const) }
+    })
+    const readPromptCosts = Effect.fnUntraced(function* (
+      input: UsageAccounting.PromptInput & { readonly sessionID: SessionSchema.ID },
+      pricing: UsagePricing,
+      sessions: ReadonlyArray<SessionSchema.ID>,
+      days: number,
+    ): Effect.fn.Return<UsageAccounting.PromptCosts> {
+      const units = new Map<
+        string,
+        { anchor: UsageAnchor.Ref; valid: boolean; started?: number; value: ReturnType<typeof accountingUnit> }
+      >()
+      for (const inputID of input.inputIDs) {
+        const anchor = yield* SessionUsageAttribution.resolve(usageDb, { sessionID: input.sessionID, inputID })
+        if (anchor && (anchor.sessionID !== input.sessionID || anchor.inputID !== inputID)) continue
+        const reference = anchor ?? { sessionID: input.sessionID, inputID }
+        const message = yield* usageDb
+          .get<{
+            created: number
+          }>(sql`SELECT time_created AS created FROM session_message WHERE session_id = ${reference.sessionID} AND id = ${reference.inputID}`)
+          .pipe(Effect.orDie)
+        const started =
+          message?.created ??
+          (yield* SessionUsageAttribution.admitted(usageDb, reference.sessionID, reference.inputID))?.timeCreated
+        units.set(JSON.stringify([reference.sessionID, reference.inputID]), {
+          anchor: reference,
+          valid: anchor !== undefined,
+          started,
+          value: accountingUnit(),
+        })
+      }
+      const unattributed = accountingBucket()
+      yield* SessionUsageRead.each(usageDb, sessions, (row) =>
+        Effect.gen(function* () {
+          const anchor =
+            row.record.usage_anchor ??
+            (row.record.input_id
+              ? yield* SessionUsageAttribution.resolve(usageDb, {
+                  sessionID: row.sessionID,
+                  inputID: row.record.input_id,
+                })
+              : undefined)
+          const cost = row.record.cost ?? (row.record.source === "decision" ? undefined : usagePrice(pricing, row))
+          if (!anchor) {
+            addAccounting(unattributed, row.record, cost, row.record.cost === null && cost !== undefined)
+            return
+          }
+          const unit = units.get(JSON.stringify([anchor.sessionID, anchor.inputID]))
+          if (unit) addUnit(unit.value, row, row.sessionID === anchor.sessionID, cost)
+        }),
+      )
+      const history = yield* accountingHistory(sessions, days)
+      const activity = yield* accountingActivity(sessions)
+      return {
+        history: history.history,
+        unattributed: accountingBreakdown(unattributed, false),
+        units: [...units].map(([key, unit]) => {
+          const coverage =
+            unit.valid && unit.started !== undefined && unit.started >= history.since
+              ? ("retained" as const)
+              : ("partial" as const)
+          const attribution = !unit.valid
+            ? ("unattributed" as const)
+            : unattributed.requests > 0
+              ? ("partial" as const)
+              : ("complete" as const)
+          return {
+            anchor: unit.anchor,
+            status: activity.anchors.has(key) ? ("so-far" as const) : ("settled" as const),
+            attribution,
+            history: coverage,
+            ...unitBreakdown(unit.value, unit.valid && attribution === "complete" && coverage === "retained"),
+          }
+        }),
+      }
+    })
+    const readTaskCosts = Effect.fnUntraced(function* (
+      input: UsageAccounting.TaskInput & { readonly sessionID: SessionSchema.ID },
+      pricing: UsagePricing,
+      family: ReadonlyArray<SessionSchema.ID>,
+      days: number,
+    ): Effect.fn.Return<UsageAccounting.TaskCosts, NotFoundError> {
+      const units = new Map<
+        SessionSchema.ID,
+        {
+          anchor?: UsageAnchor.Ref
+          started: number
+          sessions: ReadonlySet<SessionSchema.ID>
+          value: ReturnType<typeof accountingUnit>
+        }
+      >()
+      for (const sessionID of input.sessionIDs) {
+        if (!family.includes(sessionID)) return yield* new NotFoundError({ sessionID })
+        const task = yield* usageDb
+          .select()
+          .from(SessionTaskTable)
+          .where(eq(SessionTaskTable.session_id, sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        if (!task) return yield* new NotFoundError({ sessionID })
+        const sessions = yield* usageFamily({ id: sessionID, parentID: task.parent_id }, true)
+        const anchor =
+          task.usage_anchor ?? (yield* SessionUsageAttribution.resolve(usageDb, { sessionID, inputID: task.input_id }))
+        units.set(sessionID, {
+          anchor,
+          started: task.time_created,
+          sessions: new Set(sessions),
+          value: accountingUnit(),
+        })
+      }
+      const selected = [...new Set([...units.values()].flatMap((unit) => [...unit.sessions]))]
+      const total = accountingBucket()
+      yield* SessionUsageRead.each(usageDb, selected, (row) =>
+        Effect.sync(() => {
+          const cost = row.record.cost ?? (row.record.source === "decision" ? undefined : usagePrice(pricing, row))
+          addAccounting(total, row.record, cost, row.record.cost === null && cost !== undefined)
+          for (const [sessionID, unit] of units)
+            if (unit.sessions.has(row.sessionID)) addUnit(unit.value, row, row.sessionID === sessionID, cost)
+        }),
+      )
+      const activity = yield* accountingActivity(selected)
+      const history = yield* accountingHistory(selected, days)
+      const tasks: UsageAccounting.TaskCost[] = []
+      for (const [sessionID, unit] of units) {
+        const coverage = yield* accountingHistory([...unit.sessions], days)
+        const history = unit.started >= coverage.since ? ("retained" as const) : ("partial" as const)
+        tasks.push({
+          sessionID,
+          ...(unit.anchor ? { usageAnchor: unit.anchor } : {}),
+          history,
+          attribution: "complete",
+          status: [...unit.sessions].some((id) => activity.active.has(id)) ? "so-far" : "settled",
+          ...unitBreakdown(unit.value, history === "retained"),
+        })
+      }
+      return { tasks, history: history.history, total: accountingBreakdown(total, history.history === "retained") }
     })
     const decode = (row: typeof SessionMessageTable.$inferSelect) =>
       decodeMessage({ ...row.data, id: row.id, type: row.type }).pipe(
@@ -1182,12 +1639,140 @@ const layer = Layer.effect(
       return state
     })
 
+    const applyFamilySleep = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      asleep: boolean,
+    ): Effect.fn.Return<void> {
+      if (asleep) yield* Effect.gen(function* () {
+        const session = yield* result.get(sessionID)
+        const located = locations.get(session.location)
+        const convert = <E>(kind: string, effect: Effect.Effect<void, E>) => effect.pipe(
+          Effect.catchCause(() => Effect.logWarning("Unable to defer pending requests for sleeping Session", { sessionID, kind })),
+        )
+        const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(located))
+        yield* convert("guardrail", guardrail.deferPending(sessionID))
+        const forms = yield* Form.Service.pipe(Effect.provide(located))
+        yield* convert("form", forms.deferPending(sessionID))
+        const questions = yield* Question.Service.pipe(Effect.provide(located))
+        yield* convert("question", questions.deferPending(sessionID))
+        const permission = yield* Permission.Service.pipe(Effect.provide(located))
+        yield* convert("permission", permission.deferPending(sessionID))
+        const task = yield* db
+          .select()
+          .from(SessionTaskTable)
+          .where(eq(SessionTaskTable.session_id, sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        if (task?.state === "waiting" && task.question_id && task.question) {
+          if (!(yield* SessionReviewFold.ownsQuestion(db, sessionID, task.question_id)))
+            yield* SessionReviewFold.open(db, events, {
+              sessionID,
+              kind: "subagent_question",
+              reason: "sleep_entry",
+              origin: { questionID: task.question_id },
+              payload: {
+                type: "subagent_question",
+                text: SessionOrchestration.QuestionText.make(task.question),
+                ...(task.question_data === null ? {} : { data: task.question_data }),
+              },
+              limit: 16,
+              conversion: true,
+            }).pipe(Effect.orDie)
+        }
+      }).pipe(Effect.catchCause(() => Effect.logWarning("Unable to defer pending reviews for sleeping Session", { sessionID })))
+      const awake = yield* keepAwake.get
+      yield* events.publish(SessionEvent.ContextObserved, {
+        sessionID,
+        source: "session-state",
+        text: asleep
+          ? `The user is asleep and cannot interact. Make decisions independently, do not wait for user input, and keep working until the task is done. Confident decision-model choices apply automatically; anything it cannot settle is deferred to the user's review box and decided after the user wakes. Keep-awake: idle ${awake.state}, lid ${awake.lid === "held" ? "held by another YCoding process" : awake.lid ?? "unreported"}. On battery this drains the battery and a closed lid traps heat.`
+          : "The user is back. Sleep mode is off; questions, forms, and guardrail reviews return to the user unless other autonomy settings apply. Items in the review box stay there until the user decides them.",
+      }).pipe(Effect.catchCause((cause) => asleep
+        ? Effect.logWarning("Unable to record family sleep notice", { sessionID }) : Effect.failCause(cause)))
+      const children = yield* result.list({ parentID: sessionID })
+      yield* Effect.forEach(children.data, (child) => applyFamilySleep(child.id, asleep), { discard: true })
+    })
+
+    const applySleepTransition = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      before: SessionAutonomy.State,
+      after: SessionAutonomy.State,
+    ) {
+      if (!before.sleep && after.sleep) {
+        yield* keepAwake.hold(sessionID)
+        yield* applyFamilySleep(sessionID, true)
+      }
+      if (before.sleep && !after.sleep) {
+        yield* keepAwake.release(sessionID)
+        yield* applyFamilySleep(sessionID, false)
+      }
+    })
+
+    const rootSessionID = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      let current = yield* store.get(sessionID)
+      while (current?.parentID) {
+        const parent = yield* store.get(current.parentID)
+        if (!parent) break
+        current = parent
+      }
+      return current?.id ?? sessionID
+    })
+
+    const wakeIfAsleep = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      const rootID = yield* rootSessionID(sessionID)
+      yield* familyAutonomyLocks.withLock(rootID)(
+        Effect.gen(function* () {
+          const before = yield* autonomy
+            .get(rootID)
+            .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+          if (!before?.sleep) return
+          const after = yield* autonomy
+            .set({ sessionID: rootID, sleep: false })
+            .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+          if (after) yield* applySleepTransition(rootID, before, after)
+        }).pipe(Effect.uninterruptible),
+      )
+    })
+
+    const staleQuestionReviews = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+      const yolo = yield* autonomy
+        .canYolo(sessionID)
+        .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
+      if (!yolo) return undefined
+      const folded = yield* SessionReviewFold.fold(db, [sessionID])
+      return folded.filter((item) => SessionReviewFold.isOpen(item) && item.kind === "question").map((item) => item.itemID)
+    })
+
+    const supersedeQuestionWaits = Effect.fnUntraced(function* (
+      session: SessionSchema.Info,
+      sessionID: SessionSchema.ID,
+      stale: ReadonlyArray<SessionReviewFold.ID>,
+    ): Effect.fn.Return<void> {
+      const located = locations.get(session.location)
+      const forms = yield* Form.Service.pipe(Effect.provide(located))
+      yield* forms.cancelPending(sessionID)
+      const questions = yield* Question.Service.pipe(Effect.provide(located))
+      yield* questions.cancelPending(sessionID)
+      const rootID = yield* SessionReviewFold.rootOf(db, sessionID)
+      if (rootID === undefined || stale.length === 0) return
+      yield* SessionReviewFold.withFamilyLock(rootID)(
+        Effect.gen(function* () {
+          const open = (yield* SessionReviewFold.fold(db, [sessionID])).filter(
+            (item) => SessionReviewFold.isOpen(item) && stale.includes(item.itemID),
+          )
+          yield* Effect.forEach(open, (item) => SessionReviewFold.withdrawItem(events, sessionID, item.itemID, "task_closed"), {
+            discard: true,
+          })
+        }),
+      )
+    })
+
     const result = Service.of({
       create: Effect.fn("Session.create")(function* (input) {
         const sessionID = input.id ?? SessionSchema.ID.create()
         const recorded = yield* store.get(sessionID)
         if (recorded) return recorded
-        if (input.agent === Agent.ID.make("decision")) return yield* new AgentNotSelectableError({ agent: input.agent })
+        if (input.agent && decisionAgents.has(input.agent)) return yield* new AgentNotSelectableError({ agent: input.agent })
         const parent = input.parentID ? yield* store.get(input.parentID) : undefined
         if (input.parentID && parent === undefined) return yield* new NotFoundError({ sessionID: input.parentID })
         const location = parent?.location ?? input.location
@@ -1349,12 +1934,7 @@ const layer = Layer.effect(
                 aggregateID: sessionID,
                 ...(sequence < 0 ? {} : { seq: EventRuntime.Seq.make(sequence) }),
               }
-              const generationSpeed = SessionCacheDiagnostics.latestAssistant(
-                history.messages,
-                session.revert?.messageID,
-              )
-                ? SessionCacheDiagnostics.generationSpeed(yield* providerRequests.recentSteps(sessionID))
-                : undefined
+              const generationSpeed = (yield* store.diagnostics(sessionID, session.revert?.messageID))?.generationSpeed
               return {
                 session,
                 ...history,
@@ -1476,11 +2056,9 @@ const layer = Layer.effect(
         const session = yield* result.get(sessionID)
         const diagnostics = yield* store.diagnostics(sessionID, session.revert?.messageID)
         if (!diagnostics) return diagnostics
-        const generationSpeed = SessionCacheDiagnostics.generationSpeed(yield* providerRequests.recentSteps(sessionID))
         return {
           ...diagnostics,
           requests: yield* providerRequests.summary(sessionID),
-          ...(generationSpeed === undefined ? {} : { generationSpeed }),
         }
       }),
       usage: Effect.fn("Session.usage")(function* (sessionID) {
@@ -1492,8 +2070,9 @@ const layer = Layer.effect(
       usageReport: Effect.fn("Session.usageReport")(function* (input) {
         const session = yield* usageRoot(input.sessionID)
         const projectInfos = input.group === "project" ? yield* projects.list() : []
-        return yield* pricingSnapshot(usageScope(session, input), (pricing, selection) =>
-          readUsageReport(input, projectInfos, pricing, selection.sessions),
+        return yield* pricingSnapshot(
+          usageScope(session, input, input.group === "prompt" || input.group === "task"),
+          (pricing, selection) => readUsageReport(input, projectInfos, pricing, selection.sessions),
         )
       }),
       usageAll: Effect.fn("Session.usageAll")(function* () {
@@ -1505,12 +2084,55 @@ const layer = Layer.effect(
           readUsageReport(input, projectInfos, pricing),
         )
       }),
+      promptCosts: Effect.fn("Session.promptCosts")(function* (input) {
+        const session = yield* usageRoot(input.sessionID)
+        const days = (yield* retentionSettings.read()).recordsDays
+        return yield* pricingSnapshot(usageScope(session, {}, true), (pricing, selection) =>
+          readPromptCosts(input, pricing, selection.sessions!, days),
+        )
+      }),
+      taskCosts: Effect.fn("Session.taskCosts")(function* (input) {
+        const session = yield* usageRoot(input.sessionID)
+        const days = (yield* retentionSettings.read()).recordsDays
+        return yield* pricingSnapshot(usageScope(session, {}, true), (pricing, selection) =>
+          readTaskCosts(input, pricing, selection.sessions!, days),
+        )
+      }),
       autonomy: {
         get: Effect.fn("Session.autonomy.get")(function* (sessionID) {
           yield* result.get(sessionID)
           return yield* autonomy
             .get(sessionID)
             .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.fail(new NotFoundError({ sessionID }))))
+        }),
+        effective: Effect.fn("Session.autonomy.effective")(function* (sessionID) {
+          const session = yield* result.get(sessionID)
+          const notFound = <A, R>(effect: Effect.Effect<A, SessionAutonomy.NotFoundError, R>) =>
+            effect.pipe(
+              Effect.catchTag("SessionAutonomy.NotFound", (error) =>
+                Effect.fail(new NotFoundError({ sessionID: error.sessionID })),
+              ),
+            )
+          const yolo = yield* autonomy.canYolo(sessionID).pipe(notFound)
+          const permissionsAuto = yield* autonomy.canAutoPermission(sessionID).pipe(notFound)
+          const asleep = yield* autonomy.isAsleep(sessionID).pipe(notFound)
+          const rootID = yield* rootSessionID(sessionID)
+          const rootYolo = rootID === sessionID ? yolo : yield* autonomy.canYolo(rootID).pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
+          const rootAutoGuardrail = yield* autonomy
+            .canAutoGuardrail(rootID)
+            .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(false)))
+          const guardrail = yield* SessionGuardrail.Service.pipe(Effect.provide(locations.get(session.location)))
+          const policy = guardrail.reviewPolicy
+          return {
+            yolo,
+            permissionsAuto,
+            permissionModelReviews: policy.decideReviews,
+            asleep,
+            ordinaryReviewsAuto: rootAutoGuardrail && !asleep,
+            guardrailsEnabled: policy.enabled,
+            modelReviews: policy.enabled && policy.decideReviews,
+            hardModelReviews: (policy.decideReviews || rootYolo) && policy.decideHardReviews,
+          }
         }),
         set: Effect.fn("Session.autonomy.set")(function* (input) {
           const session = yield* result.get(input.sessionID)
@@ -1565,18 +2187,37 @@ const layer = Layer.effect(
             if (!resumed.applied) return yield* new SessionGoal.Error({ code: "goal.stale_calculation" })
             return yield* admitGoalContinuation(input.sessionID, resumed.state, steer)
           }
-          return yield* autonomy
-            .set({
-              sessionID: input.sessionID,
-              yolo,
-              goal,
-              maxNoProgress: input.maxNoProgress,
-            })
-            .pipe(notFound)
+          const targetID =
+            input.sleep !== undefined
+              ? yield* rootSessionID(input.sessionID)
+              : input.sessionID
+          return yield* familyAutonomyLocks.withLock(targetID)(
+            Effect.gen(function* () {
+              const before = yield* autonomy.get(targetID).pipe(notFound)
+              const after = yield* autonomy
+                .set({
+                  sessionID: targetID,
+                  yolo,
+                  goal,
+                  maxNoProgress: input.maxNoProgress,
+                  sleep: input.sleep,
+                  autoAnswer: input.autoAnswer,
+                  autoPermission: input.autoPermission,
+                  autoGuardrail: input.autoGuardrail,
+                })
+                .pipe(notFound)
+              yield* applySleepTransition(targetID, before, after)
+              return targetID === input.sessionID ? after : yield* autonomy.get(input.sessionID).pipe(notFound)
+            }).pipe(Effect.uninterruptible),
+          )
         }),
       },
       remove: Effect.fn("Session.remove")(function* (sessionID) {
         yield* result.get(sessionID)
+        const removedAutonomy = yield* autonomy
+          .get(sessionID)
+          .pipe(Effect.catchTag("SessionAutonomy.NotFound", () => Effect.succeed(undefined)))
+        if (removedAutonomy?.sleep) yield* keepAwake.release(sessionID)
         yield* execution.interrupt(sessionID)
         yield* execution.awaitIdle(sessionID)
         const children = yield* result.list({ parentID: sessionID })
@@ -1584,8 +2225,10 @@ const layer = Layer.effect(
         yield* events.publish(SessionEvent.Deleted, { sessionID })
         yield* events.remove(sessionID)
       }),
-      archive: Effect.fn("Session.archive")((sessionID) =>
-        db
+      archive: Effect.fn("Session.archive")(function* (sessionID) {
+        const session = yield* result.get(sessionID)
+        if (!session.parentID) yield* wakeIfAsleep(sessionID)
+        yield* db
           .transaction(
             () =>
               Effect.gen(function* () {
@@ -1595,8 +2238,8 @@ const layer = Layer.effect(
               }),
             { behavior: "immediate" },
           )
-          .pipe(Effect.catch((error) => (error instanceof NotFoundError ? Effect.fail(error) : Effect.die(error)))),
-      ),
+          .pipe(Effect.catch((error) => (error instanceof NotFoundError ? Effect.fail(error) : Effect.die(error))))
+      }),
       unarchive: Effect.fn("Session.unarchive")((sessionID) =>
         db
           .transaction(
@@ -1785,8 +2428,9 @@ const layer = Layer.effect(
             const session = yield* result.get(input.sessionID)
             // A staged revert must be committed before admitting new input so the prompt
             // continues from the reverted boundary rather than stale post-boundary history.
-            if (session.revert)
-              yield* SessionRevert.commit(session).pipe(Effect.provideService(EventRuntime.Service, events))
+            if (session.revert) {
+              yield* SessionRevert.commit(session).pipe(Effect.provideService(Database.Service, database), Effect.provideService(EventRuntime.Service, events))
+            }
             const messageID = input.id ?? SessionMessage.ID.create()
             // A reused prompt message ID is the same input: return the durable record and
             // wake without re-resolving attachments, whose re-derived shape can differ from
@@ -1798,6 +2442,10 @@ const layer = Layer.effect(
                   : Effect.die(defect),
               ),
             )
+            let freshlyAdmitted = false
+            const supersedable =
+              prior === undefined && input.origin === undefined && input.delivery !== "queue" && input.resume !== false
+            const stale = supersedable ? yield* staleQuestionReviews(input.sessionID) : undefined
             const admitted =
               prior?.type === "user" && prior.sessionID === input.sessionID
                 ? prior
@@ -1824,50 +2472,81 @@ const layer = Layer.effect(
                           return SessionSkill.mentions(input.text, yield* skills.list())
                         })
                       : []
-                    const admitted = yield* SessionPending.admit(db, events, {
-                      id: messageID,
-                      sessionID: input.sessionID,
-                      input: SessionPending.Message.make({
-                        type: "user",
-                        data: {
-                          ...prompt,
-                          metadata: skillMentions.length
-                            ? {
-                                ...input.metadata,
-                                skills: [
-                                  ...(Array.isArray(input.metadata?.skills) ? input.metadata.skills : []),
-                                  ...skillMentions.filter(
-                                    (skill) => !SessionSkill.selected(input.metadata).includes(Skill.ID.make(skill.id)),
-                                  ),
-                                ],
-                              }
-                            : input.metadata,
-                        },
-                        delivery: input.delivery ?? "steer",
-                      }),
+                    const shared = input.sharedContext
+                      ? SessionSharedContext.compose(prompt.text, input.sharedContext)
+                      : undefined
+                    const metadata = {
+                      ...(shared
+                        ? { ...input.metadata, sharedContext: shared.sharedContext }
+                        : Object.fromEntries(
+                            Object.entries(input.metadata ?? {}).filter(([key]) => key !== "sharedContext"),
+                          )),
+                      inputOrigin: input.origin ?? "human",
+                    }
+                    const admitted = yield* Effect.gen(function* () {
+                      const existing = yield* SessionPending.lookup(db, input.sessionID, messageID)
+                      if (existing !== undefined) return existing
+                      const created = yield* SessionPending.admit(db, events, {
+                        id: messageID,
+                        sessionID: input.sessionID,
+                        causedBy: input.causedBy,
+                        input: SessionPending.Message.make({
+                          type: "user",
+                          data: {
+                            ...prompt,
+                            ...(shared ? { text: shared.text } : {}),
+                            metadata: skillMentions.length
+                              ? {
+                                  ...metadata,
+                                  skills: [
+                                    ...(Array.isArray(input.metadata?.skills) ? input.metadata.skills : []),
+                                    ...skillMentions.filter(
+                                      (skill) => !SessionSkill.selected(input.metadata).includes(Skill.ID.make(skill.id)),
+                                    ),
+                                  ],
+                                }
+                              : metadata,
+                          },
+                          delivery: input.delivery ?? "steer",
+                        }),
+                      })
+                      freshlyAdmitted = true
+                      // Waking under the inbox lock keeps the runner from promoting this input
+                      // while the family still sleeps; a reused ID never wakes.
+                      if (input.origin === undefined && created.type === "user" && created.sessionID === input.sessionID)
+                        yield* wakeIfAsleep(input.sessionID)
+                      return created
                     }).pipe(
                       Effect.catchDefect((defect) =>
                         defect instanceof SessionPending.LifecycleConflict
                           ? new PromptConflictError({ sessionID: input.sessionID, messageID })
                           : Effect.die(defect),
                       ),
+                      SessionPending.withInboxLock(input.sessionID),
                     )
                     if (admitted.type !== "user" || admitted.sessionID !== input.sessionID)
                       return yield* new PromptConflictError({ sessionID: input.sessionID, messageID })
                     return admitted
                   })
-            if (input.resume !== false) {
-              if (activeShells.has(admitted.sessionID)) {
-                // Admit-only during an active shell strands the prompt until
-                // the shell's ensuring wake fires; name it so "pending but
-                // idle" is diagnosable (TUI also shows a queued notice).
-                yield* Effect.logWarning("Session prompt queued during active shell; wake deferred", {
-                  inputID: admitted.id,
-                }).pipe(Effect.annotateLogs({ sessionID: admitted.sessionID }))
-                return admitted
-              }
-              yield* execution.wake(admitted.sessionID)
-            }
+            const wakeAdmitted = Effect.suspend(() =>
+              input.resume === false
+                ? Effect.void
+                : activeShells.has(admitted.sessionID)
+                  ? // Admit-only during an active shell strands the prompt until
+                    // the shell's ensuring wake fires; name it so "pending but
+                    // idle" is diagnosable (TUI also shows a queued notice).
+                    Effect.logWarning("Session prompt queued during active shell; wake deferred", {
+                      inputID: admitted.id,
+                    }).pipe(Effect.annotateLogs({ sessionID: admitted.sessionID }))
+                  : execution.wake(admitted.sessionID),
+            )
+            yield* (
+              freshlyAdmitted && stale !== undefined
+                ? supersedeQuestionWaits(session, admitted.sessionID, stale)
+                : Effect.void
+            ).pipe(
+              Effect.ensuring(wakeAdmitted),
+            )
             return admitted
           }),
         ),
@@ -1910,7 +2589,7 @@ const layer = Layer.effect(
             })
           // TODO(v2 commands): decide whether command-level subtask/background execution belongs in v2 commands.
           const agent = command.agent ?? input.agent
-          if (agent === Agent.ID.make("decision"))
+          if (agent && decisionAgents.has(agent))
             return yield* new Command.EvaluationError({
               command: input.command,
               message: new AgentNotSelectableError({ agent }).message,
@@ -1946,6 +2625,7 @@ const layer = Layer.effect(
             id: input.id,
             sessionID: input.sessionID,
             text: evaluated.text,
+            origin: input.origin,
             files: input.files,
             agents: input.agents,
             metadata: provenance
@@ -2095,7 +2775,7 @@ const layer = Layer.effect(
       }),
       switchAgent: Effect.fn("Session.switchAgent")(function* (input) {
         const session = yield* result.get(input.sessionID)
-        if (input.agent === Agent.ID.make("decision")) return yield* new AgentNotSelectableError({ agent: input.agent })
+        if (input.agent && decisionAgents.has(input.agent)) return yield* new AgentNotSelectableError({ agent: input.agent })
         const source = yield* projectArtifactSource(session.location)
         const provenance = source ? yield* source.provenance("agent", input.agent) : undefined
         const activatedAt = ProjectArtifact.TimestampMillis.make(Date.now())
@@ -2174,6 +2854,8 @@ const layer = Layer.effect(
                     ]
                   : []),
               ])
+              const diagnostics = yield* store.diagnostics(session.id)
+              if (diagnostics) yield* events.publish(SessionEvent.DiagnosticsUpdated, { sessionID: session.id, diagnostics })
               return { status: "switched" } as const
             }
             const compacted = yield* compactForModelSwitch(session, input.model, targetBudget)
@@ -2192,6 +2874,8 @@ const layer = Layer.effect(
                   ]
                 : []),
             ])
+            const diagnostics = yield* store.diagnostics(reloaded.id)
+            if (diagnostics) yield* events.publish(SessionEvent.DiagnosticsUpdated, { sessionID: reloaded.id, diagnostics })
             return { status: "switched" } as const
           }),
         )
@@ -2522,6 +3206,7 @@ const layer = Layer.effect(
                     const admitted = yield* SessionPending.admit(db, events, {
                       id: inputID,
                       sessionID: input.sessionID,
+                      causedBy: input.causedBy,
                       input: SessionPending.Message.make({
                         type: "synthetic",
                         data: {
@@ -2573,7 +3258,8 @@ const layer = Layer.effect(
         commit: Effect.fn("Session.revert.commit")(function* (sessionID) {
           const session = yield* result.get(sessionID)
           if ((yield* execution.active).has(sessionID)) return yield* new BusyError({ sessionID })
-          return yield* SessionRevert.commit(session).pipe(Effect.provideService(EventRuntime.Service, events))
+          const committed = yield* SessionRevert.commit(session).pipe(Effect.provideService(Database.Service, database), Effect.provideService(EventRuntime.Service, events))
+          return committed
         }),
       },
     })
@@ -2867,11 +3553,13 @@ export const node = makeGlobalNode({
     Project.node,
     SessionExecution.node,
     SessionAutonomy.node,
+    KeepAwake.node,
     SessionCompactionJob.node,
     SessionCompactionExecution.node,
     SessionContextState.node,
     SessionStore.node,
     SessionProviderRequest.node,
+    RetentionSettings.node,
     LocationServiceMap.node,
     SessionProjector.node,
     SessionContextExclusionCleanup.node,

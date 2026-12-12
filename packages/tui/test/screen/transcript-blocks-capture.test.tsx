@@ -143,7 +143,7 @@ const route: FetchHandler = (url) => {
   )
     return json({ data: [] })
   if (/^\/api\/session\/ses_(docs_sync|cache_audit)\/(permission|form)$/.test(url.pathname)) return json({ data: [] })
-  if (url.pathname === `/api/session/${sessionID}/autonomy`) return json({ data: { mode: "normal", yolo: false } })
+  if (url.pathname === `/api/session/${sessionID}/autonomy`) return json({ data: { mode: "normal", yolo: false, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: false, asleep: false, ordinaryReviewsAuto: false, guardrailsEnabled: true, modelReviews: false, hardModelReviews: false } } })
   if (url.pathname === `/api/session/${sessionID}/todo`)
     return json({
       data: [
@@ -164,6 +164,8 @@ const route: FetchHandler = (url) => {
         revision: 1,
         time: { created: now - (index + 1) * 60_000, updated: now },
       })),
+      summary: { total: children.length, active: children.length, running: children.length, waiting: 0 },
+      cursor: {},
     })
   if (url.pathname === `/api/session/${sessionID}/skills`)
     return json({
@@ -353,8 +355,8 @@ test("captures transcript blocks through the real session route", async () => {
     expect(text).toContain("14 pass · 0 fail")
     expect(text).toContain("bun typecheck")
     expect(text).toContain("2 errors")
-    expect(text).toContain("goal off")
-    expect(text).toContain("YOLO off")
+    expect(text).not.toContain("goal off")
+    expect(text).not.toContain("YOLO")
 
 
     await mkdir(renders, { recursive: true })

@@ -21,6 +21,26 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 describe("transcript rendering", () => {
+  test("user messages retain receipts without prompt-cost summaries or breakdowns", async () => {
+    const page = await browser!.openPage()
+    try {
+      for (const theme of ["light", "dark"] as const) for (const [width, height] of [[390, 844], [1440, 900]]) {
+        await page.setViewport(width!, height!)
+        await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?costs&theme=${theme}`)
+        for (let i = 0; i < 40 && !await page.evaluate(`document.querySelector('[data-message-id="msg_cost_known"] .transcript-message__receipt')`); i++) await Bun.sleep(50)
+        for (const id of ["msg_cost_known", "msg_cost_partial", "msg_cost_unreported", "msg_cost_pending"]) {
+          const row = await page.evaluate<{ readonly costBlocks: number; readonly text: string; readonly lastClass: string }>(`(() => { const row = document.querySelector('[data-message-id="${id}"]'); return { costBlocks: row.querySelectorAll('.usage-unit-cost, [aria-label="Prompt cost"]').length, text: row.textContent, lastClass: row.querySelector('article').lastElementChild.className } })()`)
+          expect(row.costBlocks).toBe(0)
+          expect(row.text).not.toContain("Prompt cost")
+          expect(row.text).not.toContain("Cost breakdown")
+          expect(row.lastClass).toBe("transcript-message__receipt")
+          expect(row.text).toContain(id === "msg_cost_pending" ? "Queued" : id === "msg_cost_unreported" ? "Sent" : "Read")
+        }
+        expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+      }
+    } finally { await page.close() }
+  }, 20_000)
+
   test("keeps a compaction divider stationary and preserves neighbours across completion at phone and desktop sizes in both themes", async () => {
     const page = await browser!.openPage()
     try {

@@ -498,14 +498,17 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   if (!line) throw new Error("Runtime smoke server produced no readiness line")
   const ready = JSON.parse(line) as { url?: unknown }
   if (typeof ready.url !== "string") throw new Error(`Invalid readiness payload: ${line}`)
+  const serverURL = ready.url
 
   const clientHeaders = {
     authorization: `Basic ${Buffer.from(`ycoding:${PASSWORD}`).toString("base64")}`,
     "x-ycoding-directory": project,
   }
-  const client = YCoding.make({ baseUrl: ready.url, headers: clientHeaders })
+  const client = YCoding.make({ baseUrl: serverURL, headers: clientHeaders })
 
   let phase = "integration readiness"
+  let lastDiagnostics: unknown
+  let evidenceSessionID: string | undefined
   let summary: string | undefined
   try {
     await eventually(async () => {
@@ -570,11 +573,17 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
 
     phase = "first prompt"
     await client.session.prompt({ sessionID: session.id, text: "First turn" })
-    await eventually(async () => ((await client.session.diagnostics({ sessionID: session.id }))?.tokens ? true : undefined))
+    await eventually(async () => {
+      if ((await client.session.diagnostics({ sessionID: session.id }))?.requests?.logical !== 1) return undefined
+      const outstanding = await client.session.outstanding({})
+      return outstanding.data.includes(session.id) || outstanding.running.includes(session.id) ? undefined : true
+    })
     phase = "second prompt"
+    evidenceSessionID = session.id
     await client.session.prompt({ sessionID: session.id, text: "Second turn" })
     const diagnostics = await eventually(async () => {
       const value = await client.session.diagnostics({ sessionID: session.id })
+      lastDiagnostics = value
       return value?.tokens.cacheRead === 900 ? value : undefined
     })
 
@@ -751,18 +760,39 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       model: { providerID: PROVIDER_ID, id: MODEL_ID },
       location: { directory: project },
     })
-    const yoloSet = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { yolo: 2 } })
-    if (yoloSet.yolo !== 2) throw new Error(`YOLO level was not persisted: ${yoloSet.yolo}`)
+    const yoloSet = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { yolo: true } })
+    if (yoloSet.yolo !== true) throw new Error(`YOLO toggle was not persisted: ${yoloSet.yolo}`)
+    if (yoloSet.effective.permissionsAuto || yoloSet.effective.ordinaryReviewsAuto || yoloSet.autoAnswer === true)
+      throw new Error("The YOLO toggle changed a separate approval or answer setting")
     const yoloRead = await client.session.autonomy.get({ sessionID: yoloSession.id })
-    if (yoloRead.yolo !== 2) throw new Error(`YOLO level did not round-trip: ${yoloRead.yolo}`)
-    const normal = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { yolo: 0 } })
-    if (normal.yolo !== 0) throw new Error(`Normal level was not restored: ${normal.yolo}`)
+    if (yoloRead.yolo !== true) throw new Error(`YOLO toggle did not round-trip: ${yoloRead.yolo}`)
+    const permissionSet = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { autoPermission: true } })
+    if (!permissionSet.effective.permissionsAuto || permissionSet.effective.ordinaryReviewsAuto)
+      throw new Error("Auto-permission changed ordinary-review authority or was not persisted")
+    const permissionOff = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { autoPermission: false } })
+    if (permissionOff.effective.permissionsAuto) throw new Error("Auto-permission did not turn off")
+    const normal = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { yolo: false } })
+    if (normal.yolo !== false) throw new Error(`YOLO off was not restored: ${normal.yolo}`)
+    if (normal.autoAnswer === true || normal.effective.ordinaryReviewsAuto)
+      throw new Error("Manual approvals unexpectedly enabled automatic answers or ordinary reviews")
 
-    phase = "goal autonomous continuation"
+    phase = "Session-local automatic answer API"
+    const autoAnswer = await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { autoAnswer: true } })
+    if (autoAnswer.autoAnswer !== true || autoAnswer.yolo !== false || autoAnswer.effective.ordinaryReviewsAuto)
+      throw new Error("The answer toggle changed approval authority or was not persisted")
+    if ((await client.session.autonomy.get({ sessionID: yoloSession.id })).autoAnswer !== true)
+      throw new Error("The answer toggle did not round-trip")
+
     const goalSession = await client.session.create({
       model: { providerID: PROVIDER_ID, id: MODEL_ID },
       location: { directory: project },
     })
+    if ((await client.session.autonomy.get({ sessionID: goalSession.id })).autoAnswer === true)
+      throw new Error("Automatic answers leaked into another Session")
+    if ((await client.session.autonomy.set({ sessionID: yoloSession.id, payload: { autoAnswer: false } })).autoAnswer !== false)
+      throw new Error("The answer toggle did not turn off")
+
+    phase = "goal autonomous continuation"
     const goalText = "Choose the safest database default and finish the task"
     const goalSet = await client.session.autonomy.set({
       sessionID: goalSession.id,
@@ -798,7 +828,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       model: { providerID: PROVIDER_ID, id: MODEL_ID },
       location: { directory: project },
     })
-    const oversizedSubagent = await fetch(new URL(`/api/session/${subagentParent.id}/subagent`, ready.url), {
+    const oversizedSubagent = await fetch(new URL(`/api/session/${subagentParent.id}/subagent`, serverURL), {
       method: "POST",
       headers: { ...clientHeaders, "content-type": "application/json" },
       body: JSON.stringify({
@@ -850,6 +880,26 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
 
     summary = `Runtime smoke passed: auth, archive=round-trip, yolo=round-trip, goal=${completedGoal.goal?.status}, subagent=${persistedSubagent.state}, cache-hit=${diagnostics.cache.hitRatio}, tool-requests=${toolSummary.logical}/${toolSummary.physical}, namespace=${stableNamespace}, openai-fallback=${openAISummary.fallback}`
   } catch (error) {
+    const probe = async (read: () => Promise<unknown>) =>
+      read().then(
+        (value) => JSON.stringify(value)?.slice(0, 1500),
+        (failure) => `unavailable: ${failure instanceof Error ? failure.message : String(failure)}`.slice(0, 300),
+      )
+    if (evidenceSessionID !== undefined)
+      console.error(
+        `Runtime smoke session evidence: pending=${await probe(() => client.session.pending.list({ sessionID: evidenceSessionID! }))} active=${await probe(() => client.session.active())} outstanding=${await probe(() => client.session.outstanding({}))} review=${await probe(() => fetch(new URL(`/api/session/${evidenceSessionID}/review`, serverURL), { headers: clientHeaders }).then((response) => response.text()))} log=${await probe(() => fetch(new URL(`/api/experimental/session/${evidenceSessionID}/log`, serverURL), { headers: clientHeaders }).then(async (response) => (await response.text()).match(/"type":"session\.[a-z.]+"/g)?.map((match) => match.slice(15, -1))))}`,
+      )
+    console.error(
+      `Runtime smoke failure evidence during ${phase}: diagnostics=${JSON.stringify(lastDiagnostics)?.slice(0, 2000)} requests=${JSON.stringify(
+        requests.slice(0, 40).map((request, index) => ({
+          index: index + 1,
+          path: request.pathname,
+          model: request.model,
+          maxTokens: request.maxTokens,
+          text: request.text.slice(0, 400),
+        })),
+      )}`,
+    )
     throw new Error(`Runtime smoke failed during ${phase}`, { cause: error })
   } finally {
     await cleanupRuntimeSmoke(provider, server, root)

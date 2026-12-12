@@ -8,6 +8,7 @@ import { LocationProvider } from "../../../src/context/location"
 import { RouteProvider } from "../../../src/context/route"
 import { Composer } from "../../../src/routes/session/composer"
 import { ToastProvider } from "../../../src/ui/toast"
+import { DialogProvider } from "../../../src/ui/dialog"
 import { createApi, createEventStream, createFetch, json, sessionSnapshot } from "../../fixture/tui-client"
 import { TestTuiContexts } from "../../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
@@ -17,6 +18,8 @@ const childID = "ses_child"
 const otherChildID = "ses_child_b"
 
 type State = "running" | "cancelling" | "cancelled" | "completed"
+
+const startedAt = Date.now() - 5_000
 
 function task(sessionID: string, state: State) {
   return {
@@ -28,7 +31,7 @@ function task(sessionID: string, state: State) {
     background: true,
     state,
     revision: 1,
-    time: { created: 1, updated: 2 },
+    time: { created: startedAt, updated: startedAt + 1 },
   }
 }
 
@@ -83,9 +86,9 @@ async function mount(fixture: ReturnType<typeof createFetch>) {
                   <LocationProvider>
                     <RouteProvider initialRoute={{ type: "session", sessionID: parentID }}>
                       <LeaderProbe />
-                      <ToastProvider>
+                      <ToastProvider><DialogProvider>
                         <Composer sessionID={parentID} open defaultTab="subagents" />
-                      </ToastProvider>
+                      </DialogProvider></ToastProvider>
                     </RouteProvider>
                   </LocationProvider>
                 </DataProvider>

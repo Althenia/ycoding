@@ -403,7 +403,7 @@ test("keeps the composer subagent picker hidden during a permission review", asy
 }, 30_000)
 
 test("insets the input, caps natural wrapping at six rows, and keeps autocomplete above the rule", async () => {
-  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…" })
+  const screen = await renderScreen({ width: 100, height: 69, args: { sessionID }, route, settle: "Message YCoding…", sessionReady: true })
   try {
     const initial = screen.lines()
     const promptRow = initial.findIndex((line) => line.includes("Message YCoding…"))
@@ -420,7 +420,7 @@ test("insets the input, caps natural wrapping at six rows, and keeps autocomplet
     expect(initial.some((line) => line.includes("⌃x b sidebar"))).toBe(false)
 
     // The composer sits directly above the footer band with no hint row between them.
-    const footerRow = initial.findIndex((line) => line.includes("goal off"))
+    const footerRow = initial.findIndex((line) => /subagents \d/.test(line))
     expect(footerRow).toBeGreaterThan(promptRow)
     expect(footerRow - promptRow).toBeLessThanOrEqual(6)
 

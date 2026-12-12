@@ -1,22 +1,22 @@
 import { createMemo, Show } from "solid-js"
+import { useTerminalDimensions } from "@opentui/solid"
 import { useTheme } from "../../context/theme"
 import { useData } from "../../context/data"
 import { PromptFooterIdentity } from "../../component/prompt"
-import { ModeChips } from "../../component/prompt/mode-chips"
 import { Keymap } from "../../context/keymap"
 import { useRoute } from "../../context/route"
 import { groupSessionShells } from "../../util/session"
-import type { SessionAutonomyState } from "@ycoding-ai/client"
 
 export function Footer(props: {
   branch?: string
   sessionID: string
-  autonomy: SessionAutonomyState
   subagent?: boolean
 }) {
   const { theme } = useTheme()
   const data = useData()
   const route = useRoute()
+  const dimensions = useTerminalDimensions()
+  const compact = () => dimensions().width < 80 && !props.subagent
   const paletteShortcut = Keymap.useShortcut("command.palette.show")
   const usageShortcut = Keymap.useShortcut("session.provider-usage.open")
   const subagents = createMemo(() => data.session.subagent.summary(props.sessionID)?.active ?? 0)
@@ -53,37 +53,42 @@ export function Footer(props: {
   return (
     <box
       width="100%"
-      height={props.subagent ? 1 : 3}
       flexShrink={0}
-      flexDirection="row"
-      justifyContent="space-between"
-      alignItems="center"
+      flexDirection="column"
       paddingLeft={3}
       paddingRight={3}
       backgroundColor={theme.background.chrome}
     >
-      <box flexDirection="row" gap={3} flexGrow={1} minWidth={0}>
-        <PromptFooterIdentity branch={props.branch} />
-        <ModeChips autonomy={props.autonomy} />
-        <text fg={theme.text.subdued} wrapMode="none" flexShrink={0}>
-          subagents {subagents()}
-        </text>
-        <text fg={theme.text.subdued} wrapMode="none" truncate flexShrink={1}>
-          shells {shells()}
-        </text>
-      </box>
-      <box flexDirection="row" gap={3} flexShrink={0}>
-        <text fg={theme.text.default} wrapMode="none" flexShrink={0} onMouseUp={openUsage}>
-          <Show when={usageShortcut()}>{(shortcut) => `${shortcut().replaceAll("ctrl+", "⌃")} `}</Show>
-          <span style={{ fg: theme.text.subdued }}>usage</span>
-        </text>
-        <Show when={paletteShortcut()}>
-          {(shortcut) => (
-            <text fg={theme.text.default} wrapMode="none" flexShrink={0}>
-              {shortcut().replaceAll("ctrl+", "⌃")} <span style={{ fg: theme.text.subdued }}>commands</span>
-            </text>
-          )}
-        </Show>
+      <box
+        width="100%"
+        height={props.subagent ? 1 : 3}
+        flexShrink={0}
+        flexDirection={compact() ? "column" : "row"}
+        justifyContent={compact() ? "center" : "space-between"}
+        alignItems={compact() ? "stretch" : "center"}
+      >
+        <box flexDirection="row" gap={3} flexGrow={compact() ? 0 : 1} minWidth={0} marginRight={compact() ? 0 : 3}>
+          <PromptFooterIdentity branch={props.branch} />
+          <text fg={theme.text.subdued} wrapMode="none" flexShrink={0}>
+            subagents {subagents()}
+          </text>
+          <text fg={theme.text.subdued} wrapMode="none" truncate flexShrink={1}>
+            shells {shells()}
+          </text>
+        </box>
+        <box flexDirection="row" gap={3} flexShrink={0} justifyContent="flex-end">
+          <text fg={theme.text.default} wrapMode="none" flexShrink={0} onMouseUp={openUsage}>
+            <Show when={usageShortcut()}>{(shortcut) => `${shortcut().replaceAll("ctrl+", "⌃")} `}</Show>
+            <span style={{ fg: theme.text.subdued }}>usage</span>
+          </text>
+          <Show when={paletteShortcut()}>
+            {(shortcut) => (
+              <text fg={theme.text.default} wrapMode="none" flexShrink={0}>
+                {shortcut().replaceAll("ctrl+", "⌃")} <span style={{ fg: theme.text.subdued }}>commands</span>
+              </text>
+            )}
+          </Show>
+        </box>
       </box>
     </box>
   )

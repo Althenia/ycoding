@@ -49,7 +49,7 @@ test("preserves explicit default model selection alongside model metadata", asyn
 test("R7 sends explicit goal resume and preserves the returned objective", async () => {
   const requests: Request[] = []
   const state = {
-    mode: "normal", yolo: 1,
+    mode: "normal", yolo: true,
     goal: { text: "Verify the release", status: "active", iteration: 2, noProgress: 1, maxNoProgress: 3 },
   }
   const client = YCoding.make({
@@ -59,11 +59,11 @@ test("R7 sends explicit goal resume and preserves the returned objective", async
       return Response.json({ data: state })
     },
   })
-  expect(await client.session.autonomy.set({ sessionID: "ses_goal_client", payload: { goal: true, yolo: 1 } })).toEqual(state)
+  expect(await client.session.autonomy.set({ sessionID: "ses_goal_client", payload: { goal: true, yolo: true } })).toEqual(state)
   expect(requests).toHaveLength(1)
   expect(requests[0]!.method).toBe("PUT")
   expect(new URL(requests[0]!.url).pathname).toBe("/api/session/ses_goal_client/autonomy")
-  expect(await requests[0]!.json()).toEqual({ goal: true, yolo: 1 })
+  expect(await requests[0]!.json()).toEqual({ goal: true, yolo: true })
 })
 
 test("outstanding reports lost shell notices through the generated Session client", async () => {
@@ -119,6 +119,34 @@ test("generated telemetry methods address one local machine without Session or L
   expect(requests.every((request) => !request.headers.has("x-ycoding-directory"))).toBe(true)
 })
 
+test("sends global MCP Events requests through the generated client without Location input", async () => {
+  const requests: Request[] = []
+  const context = { requestID: "request_fixture", principal: { ownerID: "owner_fixture", deviceID: "device_fixture", clientID: "client_fixture" }, epoch: "epoch_fixture" }
+  const subscription = { name: "session.completed" as const, arguments: { session_id: "ses_fixture", include_descendants: false }, delivery: { mode: "webhook" as const, url: "https://callback.example/events", secret: "fixture-secret" } }
+  const subscribed = { id: "subscription_fixture", refreshBefore: null, cursor: null, truncated: false }
+  const client = YCoding.make({ baseUrl: "http://localhost:3000", fetch: async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    requests.push(request)
+    const route = new URL(request.url).pathname.split("/").at(-1)
+    return Response.json({ data: route === "status" ? { available: true } : route === "catalog" ? { events: [] } : route === "subscribe" ? subscribed : {} })
+  } })
+  expect(await client.mcpEvents.status()).toEqual({ available: true })
+  expect(await client.mcpEvents.list({ cursor: "next+page" })).toEqual({ events: [] })
+  expect(await client.mcpEvents.subscribe({ context, subscription })).toEqual(subscribed)
+  const unsubscribe = { ...subscription, delivery: { mode: "webhook" as const, url: subscription.delivery.url } }
+  expect(await client.mcpEvents.unsubscribe({ context, subscription: unsubscribe })).toEqual({})
+  expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+    ["GET", "/api/remote/mcp/events/status"],
+    ["GET", "/api/remote/mcp/events/catalog"],
+    ["POST", "/api/remote/mcp/events/subscribe"],
+    ["POST", "/api/remote/mcp/events/unsubscribe"],
+  ])
+  expect(new URL(requests[1]!.url).searchParams.get("cursor")).toBe("next+page")
+  expect(await requests[2]!.json()).toEqual({ context, subscription })
+  expect(await requests[3]!.json()).toEqual({ context, subscription: unsubscribe })
+  expect(requests.every((request) => !request.headers.has("x-ycoding-directory") && !new URL(request.url).searchParams.has("location"))).toBe(true)
+})
+
 test("exposes every standard HTTP API group", () => {
   const client = YCoding.make({ baseUrl: "http://localhost:3000" })
 
@@ -156,11 +184,17 @@ test("exposes every standard HTTP API group", () => {
     "browser",
     "isolatedBrowser",
     "usage",
+    "incident",
     "remote",
     "keepAwake",
     "config",
+    "review",
+    "mcpEvents",
   ])
+  expect(Object.keys(client.mcpEvents)).toEqual(["status", "list", "subscribe", "unsubscribe"])
   expect(Object.keys(client.keepAwake)).toEqual(["get", "set"])
+  expect(Object.keys(client.incident)).toEqual(["report", "recent", "guidance"])
+  expect(Object.keys(client.incident.guidance)).toEqual(["get", "clear"])
   expect(Object.keys(client.debug)).toEqual(["location"])
   expect(Object.keys(client.debug.location)).toEqual(["list", "evict"])
   expect(Object.keys(client.message)).toEqual(["list", "capturedInputs"])
@@ -178,7 +212,7 @@ test("exposes every standard HTTP API group", () => {
   expect(Object.keys(client.session.subagent)).toEqual(["list", "launch", "message", "answer", "cancel", "resume"])
   expect(Object.keys(client.guardrail)).toEqual(["status", "request"])
   expect(Object.keys(client.guardrail.request)).toEqual(["list", "reply"])
-  expect(Object.keys(client.providerUsage)).toEqual(["list", "get"])
+  expect(Object.keys(client.providerUsage)).toEqual(["forecast", "list", "get"])
   expect(Object.keys(client.browser)).toEqual([
     "status",
     "tabs",

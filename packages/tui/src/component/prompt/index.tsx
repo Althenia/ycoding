@@ -58,18 +58,29 @@ import {
   confirmSessionCreation,
   createSessionID,
   goalToggleAction,
+  isAsleep,
+  autoAnswerOn,
+  autoGuardrailOn,
+  autoPermissionOn,
+  autonomyToggleDescription,
+  autonomyToggleLabel,
+  autonomyToggleOn,
+  autonomyToggleTitle,
   parseGoalCommand,
+  parseToggleArg,
   restoreSessionSubmission,
   retainSessionSubmission,
-  yoloLevel,
-  type YoloLevel,
+  yoloOn,
+  type AutonomyState,
+  type AutonomyToggle,
   type SessionSubmissionRetry,
 } from "../../util/session-autonomy"
+import { useKeepAwake } from "../../keep-awake"
 import { daybreakPlan, daybreakSuccessLabel, daybreakTitle, modelDaybreak } from "../../util/session-daybreak"
 import { modelVariantIDs } from "../../util/model"
 import { openBtwSession, steerBtwConclusion } from "../../util/session"
-import { establishLandingSession } from "../../util/landing-session"
-import type { ModelDaybreak, ModelRef, SessionAutonomyState } from "@ycoding-ai/client"
+import { establishLandingSession, landingAutonomyPayloads } from "../../util/landing-session"
+import type { ModelDaybreak, ModelRef, SessionAutonomyView } from "@ycoding-ai/client"
 
 registerYCodingSpinner()
 
@@ -78,13 +89,17 @@ export type PromptProps = {
   branch?: string
   landing?: boolean
   onOverlayChange?: (open: boolean) => void
-  autonomy?: SessionAutonomyState
-  onAutonomyUpdated?: (sessionID: string, state: SessionAutonomyState) => void
-  onLandingYoloToggle?: (next: YoloLevel) => void
+  autonomy?: SessionAutonomyView
+  onAutonomyUpdated?: (sessionID: string, state: SessionAutonomyView) => void
+  onLandingYoloToggle?: (next: boolean) => void
+  onLandingAutoPermissionToggle?: (next: boolean) => void
+  onLandingAutoGuardrailToggle?: (next: boolean) => void
+  onLandingAutoAnswerToggle?: (next: boolean) => void
   onLandingGoalToggle?: (next: string | null) => void
   landingDaybreak?: ModelDaybreak
   onLandingDaybreakChange?: (next: ModelDaybreak | undefined) => void
   visible?: boolean
+  focusBlocked?: boolean
   disabled?: boolean
   submitDisabled?: boolean
   onSubmit?: () => void
@@ -134,7 +149,7 @@ export function PromptYoloHint() {
         {(shortcut) => <text fg={theme.text.subdued}>{formatShortcut(shortcut())} interrupt</text>}
       </Show>
       <Show when={disableYoloShortcut()}>
-        {(shortcut) => <text fg={theme.text.subdued}>{formatShortcut(shortcut())} disable YOLO</text>}
+        {(shortcut) => <text fg={theme.text.subdued}>{formatShortcut(shortcut())} yolo off</text>}
       </Show>
     </>
   )
@@ -268,6 +283,7 @@ export function Prompt(props: PromptProps) {
   const terminalEnvironment = useTuiTerminalEnvironment()
   const clipboard = useClipboard()
   const client = useClient()
+  const keepAwake = useKeepAwake()
   const editor = useEditorContext()
   const route = useRoute()
   const promptRef = usePromptRef()
@@ -299,10 +315,69 @@ export function Prompt(props: PromptProps) {
   const stash = usePromptStash()
   const keymap = Keymap.use()
   const yoloGoalActive = createMemo(
-    () =>
-      yoloLevel(props.autonomy ?? ({ yolo: 0 } as unknown as SessionAutonomyState)) > 0 ||
-      props.autonomy?.goal?.status === "active",
+    () => props.autonomy?.effective?.yolo === true || props.autonomy?.goal?.status === "active",
   )
+  const applyAutonomyToggle = async (toggle: AutonomyToggle, input?: string, beforeApply?: () => void) => {
+    const label = autonomyToggleLabel(toggle)
+    const slash =
+      toggle === "yolo"
+        ? "yolo"
+        : toggle === "autoPermission"
+          ? "auto-permission"
+          : toggle === "autoGuardrail"
+            ? "auto-guardrail"
+            : "auto-answer"
+    const parsed = parseToggleArg(input?.trim().split(/\s+/)[0])
+    if (parsed === null) {
+      toast.show({ message: `Use /${slash}, /${slash} on, or /${slash} off`, variant: "error", duration: 3000 })
+      return
+    }
+    const current = autonomyToggleOn(props.autonomy, toggle)
+    if (parsed === undefined && current === undefined) {
+      toast.show({ message: `${label} state unknown; reloading`, variant: "info", duration: 3000 })
+      return
+    }
+    const nextValue = parsed ?? !current
+    const sessionID = props.sessionID
+    if (!sessionID && landingTransferred) return
+    beforeApply?.()
+    if (sessionID) {
+      const payload =
+        toggle === "yolo"
+          ? { yolo: nextValue }
+          : toggle === "autoPermission"
+            ? { autoPermission: nextValue }
+            : toggle === "autoGuardrail"
+              ? { autoGuardrail: nextValue }
+              : { autoAnswer: nextValue }
+      try {
+        const result = await client.api.session.autonomy.set({ sessionID, payload })
+        props.onAutonomyUpdated?.(sessionID, result)
+        toast.show({
+          message: `${label} ${autonomyToggleOn(result, toggle) ? "on" : "off"} for this Session`,
+          variant: "success",
+          duration: 3000,
+        })
+      } catch (error) {
+        toast.show({ title: `Failed to set ${label.toLowerCase()}`, message: errorMessage(error), variant: "error" })
+      }
+      return
+    }
+    const landingSetter =
+      toggle === "yolo"
+        ? props.onLandingYoloToggle
+        : toggle === "autoPermission"
+          ? props.onLandingAutoPermissionToggle
+          : toggle === "autoGuardrail"
+            ? props.onLandingAutoGuardrailToggle
+            : props.onLandingAutoAnswerToggle
+    landingSetter?.(nextValue)
+    toast.show({
+      message: `${label} ${nextValue ? "on" : "off"} for this Session (landing)`,
+      variant: "success",
+      duration: 2000,
+    })
+  }
   const renderer = useRenderer()
   const exit = useExit()
   const { theme, syntax } = useTheme()
@@ -874,42 +949,100 @@ export function Prompt(props: PromptProps) {
         },
       },
       {
-        title: "Toggle YOLO",
+        title: autonomyToggleTitle(props.autonomy, "yolo"),
+        description: autonomyToggleDescription("yolo"),
         name: "session.autonomy.yolo.toggle",
         category: "Session",
         palette: true,
         slash: { name: "yolo" },
-        run: async (input?: string) => {
-          const token = input?.trim().split(/\s+/)[0]
-          const parsed = token ? Number.parseInt(token, 10) : Number.NaN
-          const explicit = parsed === 0 || parsed === 1 || parsed === 2 || parsed === 3 ? parsed : undefined
-          const currentLevel = yoloLevel(props.autonomy ?? { yolo: 0 })
-          const nextLevel = explicit ?? (currentLevel === 3 ? 0 : currentLevel === 2 ? 3 : currentLevel === 1 ? 2 : 1)
+        run: async (input?: string) => applyAutonomyToggle("yolo", input),
+      },
+      {
+        title: autonomyToggleTitle(props.autonomy, "autoPermission"),
+        description: autonomyToggleDescription("autoPermission"),
+        name: "session.autonomy.auto-permission.toggle",
+        category: "Session",
+        palette: true,
+        slash: { name: "auto-permission" },
+        run: async (input?: string) => applyAutonomyToggle("autoPermission", input),
+      },
+      {
+        title: autonomyToggleTitle(props.autonomy, "autoGuardrail"),
+        description: autonomyToggleDescription("autoGuardrail"),
+        name: "session.autonomy.auto-guardrail.toggle",
+        category: "Session",
+        palette: true,
+        slash: { name: "auto-guardrail" },
+        run: async (input?: string) => applyAutonomyToggle("autoGuardrail", input),
+      },
+      {
+        title: autonomyToggleTitle(props.autonomy, "autoAnswer"),
+        description: autonomyToggleDescription("autoAnswer"),
+        name: "session.autonomy.auto-answer.toggle",
+        category: "Session",
+        palette: true,
+        slash: { name: "auto-answer" },
+        run: async (input?: string) => applyAutonomyToggle("autoAnswer", input),
+      },
+      {
+        title: "Sleep (configured automation, rest to review box)",
+        name: "session.autonomy.sleep",
+        category: "Session",
+        palette: true,
+        slash: { name: "sleep" },
+        run: async () => {
           const sessionID = props.sessionID
-          if (!sessionID && landingTransferred) return
-          if (sessionID) {
-            try {
-              const result = await client.api.session.autonomy.set({ sessionID, payload: { yolo: nextLevel } })
-              const state =
-                (result as unknown as { data: SessionAutonomyState }).data ??
-                (result as unknown as SessionAutonomyState)
-              props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
-              toast.show({
-                message: nextLevel > 0 ? `YOLO ${nextLevel} enabled` : "YOLO disabled",
-                variant: "success",
-                duration: 3000,
-              })
-            } catch (error) {
-              toast.show({ title: "Failed to toggle YOLO", message: errorMessage(error), variant: "error" })
-            }
+          if (!sessionID) {
+            toast.show({ message: "Open a session to sleep", variant: "warning", duration: 3000 })
             return
           }
-          props.onLandingYoloToggle?.(nextLevel)
-          toast.show({
-            message: nextLevel > 0 ? `YOLO ${nextLevel} enabled (landing)` : "YOLO disabled (landing)",
-            variant: "success",
-            duration: 2000,
-          })
+          if (props.autonomy && isAsleep(props.autonomy)) {
+            toast.show({
+              message: "Already asleep; /wake or any prompt wakes the session",
+              variant: "info",
+              duration: 3000,
+            })
+            return
+          }
+          try {
+            const result = await client.api.session.autonomy.set({ sessionID, payload: { sleep: true } })
+            props.onAutonomyUpdated?.(sessionID, result)
+            await keepAwake.refresh()
+            const awake = keepAwake.status()
+            toast.show({
+              title: "Sleep on",
+              message:
+                awake?.state === "on"
+                  ? `Configured automation applies; rest go to review box. Idle sleep held off; lid ${awake.lid ?? "unreported"}${awake.system === "on" ? "; system sleep disabled" : awake.system === "setup" ? "; system sleep not disabled, run ycoding keep-awake setup" : awake.system === "held" ? "; system sleep held by another YCoding process" : awake.system === "error" ? "; system sleep change failed" : ""}. On battery this drains the battery and a closed lid traps heat.`
+                  : "Configured automation applies; rest go to review box. Keep-awake is not holding this machine; it may sleep.",
+              variant: "success",
+              duration: 6000,
+            })
+          } catch (error) {
+            toast.show({ title: "Failed to sleep", message: errorMessage(error), variant: "error" })
+          }
+        },
+      },
+      {
+        title: "Wake",
+        name: "session.autonomy.wake",
+        category: "Session",
+        palette: true,
+        slash: { name: "wake" },
+        run: async () => {
+          const sessionID = props.sessionID
+          if (!sessionID) {
+            toast.show({ message: "Open a session to wake", variant: "warning", duration: 3000 })
+            return
+          }
+          try {
+            const result = await client.api.session.autonomy.set({ sessionID, payload: { sleep: false } })
+            props.onAutonomyUpdated?.(sessionID, result)
+            await keepAwake.refresh()
+            toast.show({ message: "Awake; sleep mode is off", variant: "success", duration: 3000 })
+          } catch (error) {
+            toast.show({ title: "Failed to wake", message: errorMessage(error), variant: "error" })
+          }
         },
       },
       {
@@ -1088,6 +1221,7 @@ export function Prompt(props: PromptProps) {
 
     // Slot/plugin updates can remount the background prompt while a dialog is open.
     // Keep focus with the dialog and let the prompt reclaim it after the dialog closes.
+    if (props.focusBlocked) return
     if (!input.focused) input.focus()
   })
 
@@ -1675,8 +1809,11 @@ export function Prompt(props: PromptProps) {
         ...(selectedModel.profile === undefined ? {} : { profile: selectedModel.profile }),
       },
       autonomy: {
-        yolo: yoloLevel(props.autonomy ?? { yolo: 0 }),
+        yolo: yoloOn(props.autonomy ?? { yolo: false }) ?? false,
         ...(props.autonomy?.goal?.status === "active" ? { goal: props.autonomy.goal.text } : {}),
+        ...(autoPermissionOn(props.autonomy) ? { autoPermission: true } : {}),
+        ...(autoGuardrailOn(props.autonomy) ? { autoGuardrail: true } : {}),
+        ...(autoAnswerOn(props.autonomy) ? { autoAnswer: true } : {}),
       },
       daybreak: props.landingDaybreak,
     }
@@ -1841,36 +1978,29 @@ export function Prompt(props: PromptProps) {
       await applyGoalCommand(normalized.slice(5).trim() || undefined)
       return true
     }
-    if (normalized === "/yolo" || normalized.startsWith("/yolo ") || normalized.startsWith("/yolo\n")) {
+    const autonomyToggleSlash = (
+      [
+        ["yolo", "yolo"],
+        ["auto-permission", "autoPermission"],
+        ["auto-guardrail", "autoGuardrail"],
+        ["auto-answer", "autoAnswer"],
+      ] as const
+    ).find(([name]) => normalized === `/${name}` || normalized.startsWith(`/${name} `) || normalized.startsWith(`/${name}\n`))
+    if (autonomyToggleSlash) {
+      const [name, toggle] = autonomyToggleSlash
+      await applyAutonomyToggle(toggle, normalized.slice(name.length + 1).trim(), () => clearPrompt())
+      return true
+    }
+    const autonomySlash = (["sleep", "wake"] as const).find((name) => normalized === `/${name}`)
+    if (autonomySlash) {
       clearPrompt()
-      const arg = normalized.slice(5).trim()
-      const parsed = arg ? Number.parseInt(arg, 10) : NaN
-      const explicit = parsed === 0 || parsed === 1 || parsed === 2 || parsed === 3 ? parsed : undefined
-      const currentLevel = yoloLevel(props.autonomy ?? { yolo: 0 })
-      const nextLevel = explicit ?? (currentLevel === 3 ? 0 : currentLevel === 2 ? 3 : currentLevel === 1 ? 2 : 1)
-      const sessionID = props.sessionID
-      if (sessionID) {
-        try {
-          const result = await client.api.session.autonomy.set({ sessionID, payload: { yolo: nextLevel } })
-          const state =
-            (result as unknown as { data: SessionAutonomyState }).data ?? (result as unknown as SessionAutonomyState)
-          props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
-          toast.show({
-            message: nextLevel > 0 ? `YOLO ${nextLevel} enabled` : "YOLO disabled",
-            variant: "success",
-            duration: 3000,
-          })
-        } catch (error) {
-          toast.show({ title: "Failed to toggle YOLO", message: errorMessage(error), variant: "error" })
-        }
-      } else {
-        props.onLandingYoloToggle?.(nextLevel)
-        toast.show({
-          message: nextLevel > 0 ? `YOLO ${nextLevel} enabled (landing)` : "YOLO disabled (landing)",
-          variant: "success",
-          duration: 2000,
-        })
-      }
+      const command = keymapCommands().find((item) => item.slash?.name === autonomySlash)
+      if (command) await command.run(undefined)
+      return true
+    }
+    if (normalized === "/keep-awake") {
+      clearPrompt()
+      await keepAwake.toggle()
       return true
     }
     const slash = argumentSlash(inputText, keymapCommands())
@@ -1953,8 +2083,11 @@ export function Prompt(props: PromptProps) {
       agentID,
       daybreak: props.sessionID ? undefined : props.landingDaybreak,
       autonomy: props.sessionID ? undefined : {
-        yolo: yoloLevel(props.autonomy ?? { yolo: 0 }),
+        yolo: yoloOn(props.autonomy ?? { yolo: false }) ?? false,
         ...(props.autonomy?.goal?.status === "active" ? { goal: props.autonomy.goal.text } : {}),
+        ...(autoPermissionOn(props.autonomy) ? { autoPermission: true } : {}),
+        ...(autoGuardrailOn(props.autonomy) ? { autoGuardrail: true } : {}),
+        ...(autoAnswerOn(props.autonomy) ? { autoAnswer: true } : {}),
       },
       model: {
         providerID: selectedModel.providerID,
@@ -2081,22 +2214,6 @@ export function Prompt(props: PromptProps) {
       session = created
     }
 
-    if (!props.sessionID && submission.payload.autonomy &&
-      (submission.payload.autonomy.yolo > 0 || submission.payload.autonomy.goal !== undefined)) {
-      updateOperation(currentOperation.id, "Setting autonomy…")
-      const error = await client.api.session.autonomy.set({
-        sessionID,
-        payload: submission.payload.autonomy.goal === undefined
-          ? { yolo: submission.payload.autonomy.yolo }
-          : { yolo: submission.payload.autonomy.yolo, goal: submission.payload.autonomy.goal },
-      }, requestOptions(currentOperation)).then(() => undefined, (error) => error)
-      if (error) {
-        finishOperation(currentOperation.id, { message: "Autonomy selection failed · draft retained", error: true })
-        toast.show({ title: "Failed to set autonomy", message: errorMessage(error), variant: "error" })
-        return false
-      }
-    }
-
     if (submission.payload.daybreak && session?.daybreak !== submission.payload.daybreak) {
       updateOperation(currentOperation.id, "Selecting Daybreak…")
       const result = await client.api.session.daybreak.set(
@@ -2112,6 +2229,20 @@ export function Prompt(props: PromptProps) {
         return false
       }
       session = result.session
+    }
+
+    const landingPayloads = landingAutonomyPayloads(submission.payload.autonomy)
+    if (!props.sessionID && landingPayloads.length > 0) {
+      updateOperation(currentOperation.id, "Setting autonomy…")
+      const error = await (async () => {
+        for (const payload of landingPayloads)
+          await client.api.session.autonomy.set({ sessionID, payload }, requestOptions(currentOperation))
+      })().then(() => undefined, (error) => error)
+      if (error) {
+        finishOperation(currentOperation.id, { message: "Autonomy selection failed · draft retained", error: true })
+        toast.show({ title: "Failed to set autonomy", message: errorMessage(error), variant: "error" })
+        return false
+      }
     }
 
     const currentMode = submission.payload.mode
@@ -2372,13 +2503,15 @@ export function Prompt(props: PromptProps) {
             agent: agentID,
             model: modelRef,
           })
-          const level = yoloLevel(props.autonomy ?? { yolo: 0 })
-          if (level > 0) await client.api.session.autonomy.set({ sessionID: created.id, payload: { yolo: level } })
+          for (const payload of landingAutonomyPayloads({
+            yolo: yoloOn(props.autonomy ?? { yolo: false }) ?? false,
+            ...(autoPermissionOn(props.autonomy) ? { autoPermission: true } : {}),
+            ...(autoGuardrailOn(props.autonomy) ? { autoGuardrail: true } : {}),
+            ...(autoAnswerOn(props.autonomy) ? { autoAnswer: true } : {}),
+          }))
+            await client.api.session.autonomy.set({ sessionID: created.id, payload })
           if (daybreak) await client.api.session.daybreak.set({ sessionID: created.id, daybreak })
-          await client.api.session.autonomy.set({
-            sessionID: created.id,
-            payload: level > 0 ? { yolo: level, goal: candidate } : { goal: candidate },
-          })
+          await client.api.session.autonomy.set({ sessionID: created.id, payload: { goal: candidate } })
           landingTransferred = true
           props.onLandingGoalToggle?.(candidate)
           clearPrompt()
@@ -2404,7 +2537,7 @@ export function Prompt(props: PromptProps) {
     }
     const action = candidate
       ? ({ type: "replace", text: candidate } as const)
-      : goalToggleAction(props.autonomy ?? ({ mode: "normal", yolo: 0 } as unknown as SessionAutonomyState))
+      : goalToggleAction(props.autonomy ?? ({ mode: "normal", yolo: false } as unknown as AutonomyState))
     if (action.type === "request-objective") {
       clearPrompt()
       DialogSessionGoal.show(dialog, sessionID, undefined, (state) => props.onAutonomyUpdated?.(sessionID, state))
@@ -2436,9 +2569,7 @@ export function Prompt(props: PromptProps) {
             ? ({ goal: true } as const)
             : ({ goal: action.text } as const)
       const result = await client.api.session.autonomy.set({ sessionID, payload })
-      const state =
-        (result as unknown as { data: SessionAutonomyState }).data ?? (result as unknown as SessionAutonomyState)
-      props.onAutonomyUpdated?.(sessionID, state as SessionAutonomyState)
+      props.onAutonomyUpdated?.(sessionID, result)
       clearPrompt()
       toast.show({
         message:
@@ -2498,9 +2629,11 @@ export function Prompt(props: PromptProps) {
           borderColor={
             props.landing
               ? borderHighlight()
-              : yoloLevel(props.autonomy ?? ({ yolo: 0 } as unknown as SessionAutonomyState)) > 0
-                ? theme.text.feedback.error.default
-                : theme.text.feedback.success.default
+              : props.autonomy?.effective === undefined
+                ? theme.text.subdued
+                : props.autonomy.effective.yolo || props.autonomy.effective.permissionsAuto || props.autonomy.effective.ordinaryReviewsAuto
+                  ? theme.text.feedback.error.default
+                  : theme.text.feedback.success.default
           }
         >
           <box

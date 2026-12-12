@@ -6,7 +6,7 @@ import { CommandPaletteDialog } from "../src/component/command-palette"
 import { ConfigProvider } from "../src/config"
 import { Keymap } from "../src/context/keymap"
 import { ThemeProvider, useTheme } from "../src/context/theme"
-import { KeepAwakeProvider, useKeepAwake, type KeepAwakeStatus } from "../src/keep-awake"
+import { KeepAwakeProvider, keepAwakeStatusLabel, useKeepAwake, type KeepAwakeStatus } from "../src/keep-awake"
 import { DialogProvider, useDialog } from "../src/ui/dialog"
 import { ToastProvider, useToast } from "../src/ui/toast"
 import { TestTuiContexts } from "./fixture/tui-environment"
@@ -26,6 +26,36 @@ function fakeServer(initial: KeepAwakeStatus = { state: "off" }) {
     writes,
   }
 }
+
+test("labels a foreign lid owner without claiming this process armed it", async () => {
+  const view = await renderKeepAwake(fakeServer({ state: "on", lid: "held", sleepHold: true }))
+  try {
+    view.dispatch("command.palette.show")
+    await view.app.waitForFrame((frame) => frame.includes("Keep machine awake"))
+    await view.app.mockInput.typeText("Keep machine awake")
+    await awaitFrame(view.app, (frame) => frame.includes("lid held elsewhere"))
+    expect(view.app.captureCharFrame()).toContain("Keep machine awake")
+    expect(view.app.captureCharFrame()).toContain("sleep-held")
+  } finally {
+    view.app.renderer.destroy()
+  }
+})
+
+test("labels the system sleep part by state", () => {
+  const on = (system?: KeepAwakeStatus["system"]) => keepAwakeStatusLabel({ state: "on", lid: "on", system })
+  expect(on()).toBe("on · idle + lid")
+  expect(on("off")).toBe("on · idle + lid")
+  expect(on("unsupported")).toBe("on · idle + lid")
+  expect(on("on")).toBe("on · idle + lid + system")
+  expect(on("setup")).toBe("on · idle + lid + system needs setup")
+  expect(on("held")).toBe("on · idle + lid + system held elsewhere")
+  expect(on("error")).toBe("on · idle + lid + system error")
+  const off = (system?: KeepAwakeStatus["system"]) => keepAwakeStatusLabel({ state: "off", lid: "off", system })
+  expect(off()).toBe("off · lid off")
+  for (const value of ["off", "setup", "held", "unsupported"] as const) expect(off(value)).toBe("off · lid off")
+  expect(off("on")).toBe("off · lid off · system on")
+  expect(off("error")).toBe("off · lid off · system error")
+})
 
 async function awaitFrame(app: Awaited<ReturnType<typeof testRender>>, matches: (frame: string) => boolean) {
   const deadline = Date.now() + 8_000
@@ -119,7 +149,11 @@ test("palette selection turns the backend switch on and off and explains what it
     }
     await select("off")
     await view.app.waitForFrame((frame) => frame.includes("Awake fixture: on"))
-    await until(() => view.toast() === "Idle sleep only; manual sleep and lid still apply.")
+    await until(
+      () =>
+        view.toast() ===
+        "Idle sleep held off; closing the lid may still sleep this machine. On battery keep-awake drains the battery and a closed lid traps heat.",
+    )
     await select("on")
     await view.app.waitForFrame((frame) => frame.includes("Awake fixture: off"))
     expect(server.writes).toEqual([true, false])

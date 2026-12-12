@@ -1,9 +1,21 @@
 import { expect, test } from "bun:test"
-import { dailySpend, donutGeometry, modelIdentity, providerDistribution, providerHeading, quotaWindow, relativeFreshness, reportKey, spendMetrics, tooltipPosition, usageBounds, usageReportInputs, visibleProviders, type UsageProvider } from "./usage-model"
+import { compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, usageBounds, usageReportInputs, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
   key: label, label, logical: 2, physical: 3, helpers: 0, continued: 0, fallback: 0, tokens, cost, costProvenance,
+})
+
+test("a quota forecast belongs only to the matching provider, profile, window, native unit and observation", () => {
+  const window = { id: "week", label: "Weekly", unit: "percent" as const, used: 50 }
+  const provider: UsageProvider = { providerID: "openai", profile: "Work", label: "OpenAI", status: "available", source: "provider_api", stability: "stable", updatedAt: 600_000, windows: [window] }
+  const quota = { providerID: "openai", profile: "Work", windowID: "week", unit: "percent" as const, source: "provider_api" as const, stability: "stable" as const, updatedAt: 600_000, state: "estimated" as const, evidence: "medium" as const, method: "quota-delta-ema" as const, observedFrom: 0, observedTo: 600_000, ratePerHour: 10 }
+  expect(matchingQuotaForecast(provider, window, [quota])).toBe(quota)
+  expect(matchingQuotaForecast({ ...provider, providerID: "anthropic" }, window, [quota])).toBeUndefined()
+  expect(matchingQuotaForecast({ ...provider, profile: "Personal" }, window, [quota])).toBeUndefined()
+  expect(matchingQuotaForecast(provider, { ...window, id: "month" }, [quota])).toBeUndefined()
+  expect(matchingQuotaForecast(provider, { ...window, unit: "usd" }, [quota])).toBeUndefined()
+  expect(matchingQuotaForecast({ ...provider, updatedAt: 600_001 }, window, [quota])).toBeUndefined()
 })
 
 test("quota omits unknown values and calculates pace against the elapsed period", () => {
@@ -20,6 +32,37 @@ test("quota omits unknown values and calculates pace against the elapsed period"
   expect(quotaWindow({ id: "none", label: "Unknown", unit: "count" }, now).used).toBeUndefined()
 })
 
+test("a reported full or empty window is exhausted, while missing limits and partial use never are", () => {
+  const now = 1_000_000
+  expect(quotaWindow({ id: "week", label: "Weekly", unit: "percent", used: 100 }, now).exhausted).toBe(true)
+  expect(quotaWindow({ id: "week", label: "Weekly", unit: "percent", used: 120 }, now).exhausted).toBe(true)
+  expect(quotaWindow({ id: "credits", label: "Credits", unit: "count", used: 1000, limit: 1000, remaining: 0 }, now).exhausted).toBe(true)
+  expect(quotaWindow({ id: "balance", label: "Balance", unit: "usd", remaining: 0 }, now).exhausted).toBe(true)
+  expect(quotaWindow({ id: "credits", label: "Credits", unit: "usd", remaining: 0, unlimited: true }, now).exhausted).toBe(false)
+  expect(quotaWindow({ id: "week", label: "Weekly", unit: "percent", used: 100, unlimited: true }, now).exhausted).toBe(false)
+  expect(quotaWindow({ id: "week", label: "Weekly", unit: "percent", used: 99.9 }, now).exhausted).toBe(false)
+  expect(quotaWindow({ id: "spend", label: "Spend", unit: "usd", used: 40 }, now).exhausted).toBe(false)
+  expect(quotaWindow({ id: "daily", label: "Today", unit: "usd", used: 0 }, now).exhausted).toBe(false)
+  expect(quotaWindow({ id: "none", label: "Unknown", unit: "count" }, now).exhausted).toBe(false)
+})
+
+test("provider token distributions preserve free, unpriced, partial and unpaged price coverage", () => {
+  const rows = [
+    { ...row("free/model", 0, "recorded"), costCoverage: { pricedRequests: 2, unpricedRequests: 0 } },
+    { ...row("unknown/model"), costCoverage: { pricedRequests: 0, unpricedRequests: 2 } },
+    { ...row("partial/model", 1, "recorded"), costCoverage: { pricedRequests: 1, unpricedRequests: 1 } },
+  ] as const
+  const total = { ...row("total", 1, "recorded"), logical: 6, physical: 9, tokens: { input: 2700, output: 300, reasoning: 60, cache: { read: 900, write: 120 } }, costCoverage: { pricedRequests: 3, unpricedRequests: 3 } }
+  const report = { group: "model" as const, rows, total, rowCount: 3 }
+  const labels = new Map(providerDistribution(report, [], "tokens").segments.map((segment) => [segment.providerID, segment.costLabel]))
+  expect(labels.get("free")).toBe("$0.00")
+  expect(labels.get("unknown")).toBe("unreported")
+  expect(labels.get("partial")).toBe("Known $1.00 + unreported")
+  const paged = providerDistribution({ ...report, rows: [rows[0], rows[2]], nextOffset: 2 }, [], "tokens")
+  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("unreported")
+  expect(paged.total).toBe(4080)
+})
+
 test("daily spend uses UTC days, all token buckets, zeroes unknown cost, and labels only catalog estimates", () => {
   const now = Date.UTC(2026, 8, 27, 14)
   const report = { group: "day" as const, rows: [row("2026-09-26", 3, "recorded"), row("2026-09-27", 5, "current_catalog")], total: row("total"), rowCount: 2 }
@@ -31,7 +74,7 @@ test("daily spend uses UTC days, all token buckets, zeroes unknown cost, and lab
   expect(reportKey({ group: "model", limit: 25, sort: "cost", order: "desc" })).toBe(reportKey({ order: "desc", sort: "cost", limit: 25, group: "model" }))
 })
 
-test("quota cards include only connected, supported snapshots with windows or an error message", () => {
+test("quota cards include snapshots with windows, an error message, or any unauthorized status, and hide unsupported ones", () => {
   const snapshot = (providerID: string, status: UsageProvider["status"], windows: UsageProvider["windows"], message?: string): UsageProvider => ({
     providerID, label: providerID, status, windows, message, source: "provider_api", stability: "stable", updatedAt: 1,
   })
@@ -39,9 +82,26 @@ test("quota cards include only connected, supported snapshots with windows or an
   expect(visibleProviders([
     snapshot("connected", "available", window), snapshot("stale", "stale", window), snapshot("failed", "error", [], "Quota refresh failed"),
     snapshot("unsupported", "unsupported", window), snapshot("unauthorized", "unauthorized", window),
+    snapshot("unauthorized-message", "unauthorized", [], "Reconnect this provider"), snapshot("unauthorized-empty", "unauthorized", []),
     snapshot("available-empty", "available", []), snapshot("stale-empty", "stale", []), snapshot("error-empty", "error", []),
-  ]).map((item) => item.providerID)).toEqual(["connected", "stale", "failed"])
+  ]).map((item) => item.providerID)).toEqual(["connected", "stale", "failed", "unauthorized", "unauthorized-message", "unauthorized-empty"])
   expect(visibleProviders([snapshot("unsupported", "unsupported", [])])).toEqual([])
+})
+
+test("a response-observed snapshot with no quota sample yet stays visible as a pending card, without unhiding genuine unsupported providers", () => {
+  const pending: UsageProvider = {
+    providerID: "muse", label: "Muse (Meta)", status: "unsupported", source: "response_stream", stability: "observed",
+    updatedAt: 1, windows: [], message: "Quota is reported after the next Muse response",
+  }
+  expect(visibleProviders([pending]).map((item) => item.providerID)).toEqual(["muse"])
+  expect(visibleProviders([{ ...pending, source: "provider_api" }])).toEqual([])
+  expect(visibleProviders([{ ...pending, stability: "stable" }])).toEqual([])
+  expect(visibleProviders([{ ...pending, message: undefined }])).toEqual([])
+  expect(visibleProviders([{ ...pending, message: "   " }])).toEqual([])
+  expect(visibleProviders([{ ...pending, providerID: "disconnected", status: "unauthorized", windows: [{ id: "window", label: "Window", unit: "percent", used: 10 }] }]).map((item) => item.providerID)).toEqual(["disconnected"])
+  const observed: UsageProvider = { ...pending, status: "available", message: undefined, windows: [{ id: "window", label: "5-hour window", unit: "percent", used: 0 }] }
+  expect(visibleProviders([observed]).map((item) => item.providerID)).toEqual(["muse"])
+  expect(quotaWindow(observed.windows[0]!, 1_000).used).toBe("0%")
 })
 
 test("monthly model report groups encoded provider keys and puts only the unpaged remainder into Other", () => {
@@ -71,6 +131,21 @@ test("donut geometry allocates one nonoverlapping circumference in report order"
   expect(geometry.reduce((sum, segment) => sum + segment.length, 0)).toBeCloseTo(120 * Math.PI)
 })
 
+test("donut total stays exact below the compact threshold and rounds compact values up through k, m, and b", () => {
+  expect(compactUsageTotal(999.99, "spend")).toBe(money(999.99))
+  expect(compactUsageTotal(999.99, "tokens")).toBe("999.99")
+  expect(compactUsageTotal(1_000, "spend")).toBe("$1.0k")
+  expect(compactUsageTotal(1_000, "tokens")).toBe("1.0k")
+  expect(compactUsageTotal(999_950, "tokens")).toBe("1.0m")
+  expect(compactUsageTotal(1_000_000, "spend")).toBe("$1.0m")
+  expect(compactUsageTotal(123_456_789, "tokens")).toBe("123.5m")
+  expect(compactUsageTotal(1_000_000_000, "tokens")).toBe("1.0b")
+  expect(compactUsageTotal(1_234_567_890, "spend")).toBe("$1.2b")
+  expect(compactUsageTotal(0.0001, "spend")).toBe(money(0.0001))
+  expect(compactUsageTotal(-1_234, "spend")).toBe("$-1.2k")
+  expect(compactUsageTotal(-1_234, "tokens")).toBe("-1.2k")
+})
+
 test("pace pills warn only when a window is consumed faster than its period elapses", async () => {
   const css = await Bun.file(new URL("./usage.css", import.meta.url)).text()
   const rule = (selector: string) => css.match(new RegExp(`\\${selector} \\{([^}]*)\\}`))?.[1] ?? ""
@@ -86,7 +161,8 @@ test("usage surface uses rounded tokens and disables entrance motion when reduce
   expect(css).toContain("border-radius: var(--yc-radius-pill)")
   expect(css).toContain("@media (prefers-reduced-motion: reduce)")
   expect(css).toContain(".usage-meter > span, .usage-donut__arc, .usage-chart__tooltip, .usage-distribution__tooltip { animation: none; }")
-  expect(css).toContain(".usage-tabs button, .usage-toggle::before { transition: none; }")
+  expect(css).toContain(".usage-toggle::before { transition: none; }")
+  expect(css).toContain(".usage-breakdown__head .custom-select")
   expect(css).toContain(".usage-chart__tooltip, .usage-distribution__tooltip { animation: none; }")
 })
 
@@ -102,9 +178,33 @@ test("quota headers separate a reported plan and show truthful relative freshnes
 
 test("model breakdown uses the encoded provider and model rather than guessing from its display label", () => {
   const providers = [{ providerID: "open/router", label: "OpenRouter · Pay as you go" }]
-  expect(modelIdentity("open%2Frouter/deepseek%2Fv4/high", providers)).toEqual({ providerID: "open/router", provider: "OpenRouter", model: "deepseek/v4 · high" })
+  expect(modelIdentity("open%2Frouter/deepseek%2Fv4/high", providers)).toEqual({ providerID: "open/router", provider: "OpenRouter", model: "deepseek/v4 · selected effort high" })
   expect(modelIdentity("openai/gpt-6-sol", [])).toEqual({ providerID: "openai", provider: "openai", model: "gpt-6-sol" })
+  expect(modelIdentity("openai/gpt-6-sol/high/work", [], { providerID: "openai", id: "gpt-6-sol", variant: "high", profile: "work" })?.model).toBe("gpt-6-sol · selected effort high · profile work")
+  expect(modelIdentity("openai/gpt-6-sol/work", [], { providerID: "openai", id: "gpt-6-sol", profile: "work" })?.model).toBe("gpt-6-sol · profile work")
   expect(modelIdentity("model_without_separator", providers)).toBeUndefined()
+})
+
+test("frozen report dimensions and filters preserve provider/profile identity and retained Session labels", () => {
+  const base = row("mixed", 0)
+  expect(reportIdentity({ ...base, dimensions: { group: "provider-profile-model", providerID: "openai", modelID: "shared", profileState: "provider-default" } }, [])).toMatchObject({ providerID: "openai", model: "shared · provider default at request time" })
+  expect(reportIdentity({ ...base, dimensions: { group: "profile", providerID: "other", profile: "Work", profileState: "recorded" } }, [])).toMatchObject({ providerID: "other", model: "profile Work" })
+  expect(reportLabel({ key: "ses_deleted", label: "" }, "session")).toBe("Session ses_deleted · title unreported")
+  expect(reportLabel({ key: "ses_deleted", label: "ses_deleted" }, "session")).toBe("Session ses_deleted · title unreported")
+  expect(reportLabel({ key: "ses_live", label: "Named session" }, "session")).toBe("Named session")
+  const now = Date.UTC(2026, 9, 15)
+  expect(usageReportInputs(now, undefined, { group: "prompt", range: "all", selectedEffort: "high", providerID: "openai", profile: "Work", modelID: "shared" }).breakdown).toEqual({ group: "prompt", selectedEffort: "high", providerID: "openai", profile: "Work", modelID: "shared", limit: 25, offset: undefined, sort: undefined, order: undefined })
+  expect(reportKey({ group: "profile", providerID: "openai", profile: "Work" })).not.toBe(reportKey({ group: "profile", providerID: "other", profile: "Work" }))
+  expect(reportKey({ group: "model", selectedEffort: "high" })).not.toBe(reportKey({ group: "model", selectedEffort: "low" }))
+})
+
+test("report, daily and summary costs keep unknown prices qualified instead of showing complete zero", () => {
+  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 0 } })).toBe("$0.00")
+  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("Known $0.00 + unreported")
+  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("unreported")
+  const days = dailySpend({ group: "day", rows: [{ ...row("2026-10-15"), costCoverage: { pricedRequests: 0, unpricedRequests: 3 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
+  expect(spendCostText(days.at(-1)!)).toBe("unreported")
+  expect(spendCostText(spendMetrics(days))).toBe("unreported")
 })
 
 test("chart detail stays beside its anchor but inside both card and viewport", () => {
@@ -143,4 +243,16 @@ test("usage report inputs stay identical within one day so revisits and preloads
   expect(usageReportInputs(morning, undefined, { group: "agent", offset: 25, sort: "tokens", order: "asc" }).breakdown).toEqual({
     group: "agent", from: usageBounds(morning).from, to: usageBounds(morning).to, offset: 25, limit: 25, sort: "tokens", order: "asc",
   })
+})
+
+test("older connectors reject new report groups and filters, which the page answers with an update prompt", () => {
+  expect(reportNeedsNewerConnector({ group: "day", limit: 30 })).toBe(false)
+  expect(reportNeedsNewerConnector({ group: "model", limit: 25 })).toBe(false)
+  for (const input of [{ group: "prompt" as const }, { group: "task" as const }, { group: "provider-profile-model" as const }, { group: "model" as const, providerID: "openai" },
+    { group: "model" as const, profile: "work" }, { group: "model" as const, modelID: "gpt" }, { group: "model" as const, selectedEffort: "high" }, { group: "day" as const, timeZone: "UTC" }])
+    expect(reportNeedsNewerConnector(input)).toBe(true)
+  expect(unsupportedReportMessage({ group: "task" })).toBe("Update YCoding on this machine to use this grouping or filter.")
+  expect(unsupportedReportMessage({ group: "model", providerID: "openai", timeZone: "UTC" })).toBe("Update YCoding on this machine to use this grouping or filter.")
+  expect(unsupportedReportMessage({ group: "day", timeZone: "UTC" })).toBe("Update YCoding on this machine to see Local usage. Switch to UTC to continue.")
+  expect(unsupportedReportMessage({ group: "day" })).toBe("Update YCoding on this machine to see usage.")
 })

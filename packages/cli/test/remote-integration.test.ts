@@ -343,7 +343,14 @@ function pseudoRandomBytes(length: number) {
 /** Writes fixture bytes into the Location directory and returns the command reading them. */
 async function captureCommand(directory: string, name: string, bytes: Buffer) {
   await writeFile(join(directory, name), bytes)
-  return `cat ${name}`
+  return captureScript(directory, name, `process.stdout.write(require("node:fs").readFileSync(${JSON.stringify(name)}))`)
+}
+
+// Byte-capture fixtures use an explicit POSIX shell and a binary writer, not host text aliases.
+async function captureScript(directory: string, name: string, source: string) {
+  await writeFile(join(directory, `${name}.cjs`), source)
+  const executable = process.execPath.replaceAll("\\", "/").replaceAll("'", "'\\''")
+  return `'${executable}' '${name}.cjs'`
 }
 
 const goalRequest = "keep the remote bridge honest"
@@ -589,11 +596,14 @@ test("bridges authorized session operations against an isolated server", async (
     })
     expect(invalidation).toEqual({ type: "sessions" })
 
-    const awake = process.platform === "darwin" ? { state: "off" } : { state: "unsupported", message: "Keep machine awake is available on macOS only." }
+    const localAwake = await server.request("/api/keep-awake")
+    expect(localAwake.status, await localAwake.clone().text()).toBe(200)
+    const awake = (await localAwake.json()) as { data: { state: string } }
+    expect(awake.data.state).toBe(process.platform === "darwin" ? "off" : "unsupported")
     relay.deliver(request("machine_awake_read", "machine.keepAwake.get"))
-    expect(valueOf(await answer(relay, "machine_awake_read"))).toEqual({ data: awake })
+    expect(valueOf(await answer(relay, "machine_awake_read"))).toEqual(awake)
     relay.deliver(request("machine_awake_off", "machine.keepAwake.set", undefined, { enabled: false }))
-    expect(valueOf(await answer(relay, "machine_awake_off"))).toEqual({ data: awake })
+    expect(valueOf(await answer(relay, "machine_awake_off"))).toEqual(awake)
     relay.deliver(request("machine_awake_scoped", "machine.keepAwake.set", sessionID, { enabled: true }))
     expect(errorOf(await answer(relay, "machine_awake_scoped")).code).toBe("invalid_message")
 
@@ -624,12 +634,35 @@ test("bridges authorized session operations against an isolated server", async (
     const autonomy = valueOf(await answer(relay, "autonomy_1")) as { data: { mode: string } }
     expect(autonomy.data.mode).toBe("normal")
 
-    relay.deliver(request("autonomy_2", "session.autonomy.set", sessionID, { yolo: 2 }))
-    valueOf(await answer(relay, "autonomy_2"))
+    relay.deliver(request("autonomy_2", "session.autonomy.set", sessionID, { yolo: true }))
+    expect(valueOf(await answer(relay, "autonomy_2"))).toMatchObject({
+      data: { yolo: true, effective: { yolo: true, permissionsAuto: false, ordinaryReviewsAuto: false } },
+    })
     relay.deliver(request("autonomy_3", "session.autonomy.get", sessionID))
-    expect((valueOf(await answer(relay, "autonomy_3")) as { data: { yolo?: number } }).data.yolo).toBe(2)
-    relay.deliver(request("autonomy_4", "session.autonomy.set", sessionID, { yolo: 0 }))
+    expect((valueOf(await answer(relay, "autonomy_3")) as { data: { yolo?: boolean } }).data.yolo).toBe(true)
+    relay.deliver(request("permission_on", "session.autonomy.set", sessionID, { autoPermission: true }))
+    expect(valueOf(await answer(relay, "permission_on"))).toMatchObject({
+      data: { autoPermission: true, effective: { permissionsAuto: true, ordinaryReviewsAuto: false } },
+    })
+    relay.deliver(request("permission_off", "session.autonomy.set", sessionID, { autoPermission: false }))
+    expect(valueOf(await answer(relay, "permission_off"))).toMatchObject({
+      data: { autoPermission: false, effective: { permissionsAuto: false } },
+    })
+    relay.deliver(request("autonomy_4", "session.autonomy.set", sessionID, { yolo: false }))
     valueOf(await answer(relay, "autonomy_4"))
+
+    relay.deliver(request("answers_on", "session.autonomy.set", sessionID, { autoAnswer: true }))
+    expect(valueOf(await answer(relay, "answers_on"))).toMatchObject({
+      data: { yolo: false, autoAnswer: true, effective: { yolo: false, permissionsAuto: false, permissionModelReviews: true, asleep: false, ordinaryReviewsAuto: false } },
+    })
+    relay.deliver(request("answers_other", "session.autonomy.get", hiddenSessionID))
+    expect((valueOf(await answer(relay, "answers_other")) as { data: { autoAnswer?: boolean } }).data.autoAnswer ?? false).toBe(false)
+    relay.deliver(request("answers_read", "session.autonomy.get", sessionID))
+    expect(valueOf(await answer(relay, "answers_read"))).toMatchObject({ data: { autoAnswer: true } })
+    relay.deliver(request("answers_off", "session.autonomy.set", sessionID, { autoAnswer: false }))
+    expect(valueOf(await answer(relay, "answers_off"))).toMatchObject({ data: { yolo: false, autoAnswer: false } })
+    relay.deliver(request("autonomy_rejected", "session.autonomy.set", sessionID, { yolo: 3 }))
+    expect(errorOf(await answer(relay, "autonomy_rejected")).code).toBe("invalid_message")
 
     // Goal set and stop against the real server, with the model boundary served by
     // an opt-in loopback stand-in. Goal activation admits the autonomous
@@ -644,7 +677,7 @@ test("bridges authorized session operations against an isolated server", async (
 
     relay.deliver(request("goal_set", "session.goal.set", sessionID, { goal: goalRequest }))
     const goalSet = valueOf(await answer(relay, "goal_set")) as {
-      data: { mode: string; yolo?: number; goal?: { text?: string; status?: string; iteration?: number } }
+      data: { mode: string; yolo?: boolean; goal?: { text?: string; status?: string; iteration?: number } }
     }
     // The model boundary is the loopback stand-in: it received the synthesis
     // request carrying the user's goal text, and the projected goal text is the
@@ -936,7 +969,7 @@ Require a fresh human decision in this isolated test.
 
 test("pages real shell output over the relay for the owning Session only", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-shell-"))
-  const server = await startServer(directory)
+  const server = await startServer(directory, { config: { shell: process.platform === "win32" ? "bash" : "/bin/sh" } })
   const ownerSessionID = "ses_remote_shell_owner"
   const otherSessionID = "ses_remote_shell_other"
   const hiddenSessionID = "ses_remote_shell_hidden"
@@ -959,7 +992,7 @@ test("pages real shell output over the relay for the owning Session only", async
     const stored = "a\n".repeat(650_000)
     expect(stored.length).toBe(1_300_000)
     const shell = await createShell(server, directory, {
-      command: "yes a | head -c 1300000",
+      command: await captureCommand(directory, "owned.bin", Buffer.from(stored)),
       metadata: { sessionID: ownerSessionID },
     })
     expect(shell.metadata.sessionID).toBe(ownerSessionID)
@@ -1039,7 +1072,7 @@ test("pages real shell output over the relay for the owning Session only", async
 
 test("joins real captured pages to the bytes the shell wrote at every budget", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-shell-paging-"))
-  const server = await startServer(directory)
+  const server = await startServer(directory, { config: { shell: process.platform === "win32" ? "bash" : "/bin/sh" } })
   try {
     const small = boundaryBytes()
     const smallShell = await createShell(server, directory, {
@@ -1096,14 +1129,18 @@ test("joins real captured pages to the bytes the shell wrote at every budget", a
 
 test("holds a live incomplete shell output character until the appended bytes arrive", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-shell-paging-live-"))
-  const server = await startServer(directory)
+  const server = await startServer(directory, { config: { shell: process.platform === "win32" ? "bash" : "/bin/sh" } })
   try {
     const first = Buffer.concat([Buffer.from("live-"), Buffer.from([0xc3])])
     const second = Buffer.concat([Buffer.from([0xa9]), Buffer.from("-done\n")])
     await writeFile(join(directory, "live-first.bin"), first)
     await writeFile(join(directory, "live-second.bin"), second)
     const shell = await createShell(server, directory, {
-      command: "cat live-first.bin; sleep 2; cat live-second.bin",
+      command: await captureScript(directory, "live", `
+        const fs = require("node:fs")
+        process.stdout.write(fs.readFileSync("live-first.bin"))
+        setTimeout(() => process.stdout.write(fs.readFileSync("live-second.bin")), 2000)
+      `),
       metadata: {},
     })
 
@@ -1142,7 +1179,7 @@ test("holds a live incomplete shell output character until the appended bytes ar
 
 test("settles incomplete trailing shell output bytes, clamps cursors, and reads nothing for a zero limit", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-shell-paging-settled-"))
-  const server = await startServer(directory)
+  const server = await startServer(directory, { config: { shell: process.platform === "win32" ? "bash" : "/bin/sh" } })
   try {
     const tails = [
       Buffer.concat([Buffer.from("ok\n"), Buffer.from([0xc3])]),
@@ -1205,7 +1242,7 @@ test("settles incomplete trailing shell output bytes, clamps cursors, and reads 
 
 test("pages real Unicode shell output over the relay without corrupting split characters", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-shell-unicode-"))
-  const server = await startServer(directory)
+  const server = await startServer(directory, { config: { shell: process.platform === "win32" ? "bash" : "/bin/sh" } })
   const sessionID = "ses_remote_shell_unicode"
   const relay = createRelay()
   const bridge = new RemoteAgent({

@@ -1,21 +1,46 @@
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import { ScrollBoxRenderable, TextAttributes } from "@opentui/core"
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
+import { ScrollBoxRenderable, TextAttributes, type BoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import type { SessionInfo, ShellInfo } from "@ycoding-ai/client"
+import type { ShellInfo } from "@ycoding-ai/client"
 import { useClient } from "../../../context/client"
 import { useData } from "../../../context/data"
 import { Keymap } from "../../../context/keymap"
-import { useLocation } from "../../../context/location"
 import { useTheme } from "../../../context/theme"
+import { useToast } from "../../../ui/toast"
+import { errorMessage } from "../../../util/error"
 import { useRoute } from "../../../context/route"
-import type { SessionShellGroup } from "../../../util/session"
+import { groupSessionShells, type SessionShellGroup } from "../../../util/session"
 import { formatDuration } from "../../../util/format"
-import { abbreviateHome } from "../../../util/path-format"
+import { escapeTerminalText } from "../../../util/terminal-text"
+import { Locale } from "../../../util/locale"
+import { statusColor } from "../../shell-output/util"
 import { useComposerTab } from "./index"
 
 type ShellEntry = {
   shell: ShellInfo
   owner: SessionShellGroup["owner"]
+}
+
+type ShellRow =
+  | { kind: "heading"; id: string; label: string }
+  | { kind: "spacer"; id: string }
+  | { kind: "shell"; id: string; entry: ShellEntry }
+
+function shellRows(groups: readonly SessionShellGroup[]) {
+  const entries = groups.flatMap((group) => group.shells.map((shell) => ({ shell, owner: group.owner })))
+  const sections = ["Running", "Archived"].map((label) => ({
+    label,
+    entries: entries.filter((entry) => label === "Running" ? entry.shell.status === "running" : entry.shell.status !== "running")
+      .sort((a, b) => {
+        const time = (entry: ShellEntry) => label === "Archived" ? entry.shell.time.completed ?? entry.shell.time.started : entry.shell.time.started
+        return time(b) - time(a) || (a.shell.id < b.shell.id ? -1 : a.shell.id > b.shell.id ? 1 : 0)
+      }),
+  })).filter((section) => section.entries.length > 0)
+  return sections.flatMap<ShellRow>((section, index) => [
+    ...(index > 0 ? [{ kind: "spacer" as const, id: `spacer:${section.label}` }] : []),
+    { kind: "heading", id: `heading:${section.label}`, label: section.label },
+    ...section.entries.map((entry) => ({ kind: "shell" as const, id: entry.shell.id, entry })),
+  ])
 }
 
 export function formatShellElapsed(shell: ShellInfo, now: number) {
@@ -24,72 +49,76 @@ export function formatShellElapsed(shell: ShellInfo, now: number) {
   return formatDuration(duration / 1_000)
 }
 
+function canKillShell(shell: ShellInfo | undefined) {
+  return shell?.status === "running"
+}
+
 export function ShellRows(props: {
   groups: readonly SessionShellGroup[]
   now: number
   selected: string | undefined
   onSelect: (shell: ShellInfo) => void
-  designLabels?: boolean
 }) {
   const { theme } = useTheme()
-  const dimensions = useTerminalDimensions()
+  const rows = createMemo(() => shellRows(props.groups))
 
   return (
-    <For each={props.groups}>
-      {(group, groupIndex) => {
-        const unknown = group.owner.label === "Unknown session"
+    <For each={rows().map((row) => row.id)}>
+      {(id) => {
+        const initial = rows().find((row) => row.id === id)!
+        const row = () => rows().find((row) => row.id === id) ?? initial
+        const heading = () => { const value = row(); return value.kind === "heading" ? value.label : undefined }
+        const entry = () => { const value = row(); return value.kind === "shell" ? value.entry : undefined }
         return (
-          <box flexDirection="column">
-            <text fg={unknown ? theme.text.feedback.warning.default : theme.text.subdued} attributes={TextAttributes.BOLD}>
-              {props.designLabels ? shellOwnerLabel(group.owner.label) : group.owner.label}
-            </text>
-            <Show when={!unknown}>
-              <box height={1} />
-            </Show>
-            <For each={group.shells}>
-              {(shell, shellIndex) => {
-                const active = createMemo(() => props.selected === shell.id)
+          <>
+            <Show when={row().kind === "spacer"}><box height={1} flexShrink={0} /></Show>
+            <Show when={heading()}>{(label) =>
+              <text height={1} flexShrink={0} fg={theme.text.feedback.info.default} attributes={TextAttributes.BOLD} wrapMode="none">
+                {label()}
+              </text>
+            }</Show>
+            <Show when={entry()}>{(entry) => {
+                const active = createMemo(() => props.selected === id)
                 const color = () => (active() ? theme.text.action.primary.focused : theme.text.action.primary.default)
+                const [width, setWidth] = createSignal(0)
+                let box: BoxRenderable | undefined
+                const ownerWidth = () => Math.min(32, Math.max(12, Math.floor(width() / 4)))
+                const elapsed = () => formatShellElapsed(entry().shell, props.now)
                 return (
-                  <>
                     <box
+                      id={`shell-picker:${id}`}
+                      height={1}
+                      flexShrink={0}
                       flexDirection="row"
                       minWidth={0}
+                      width="100%"
+                      ref={(value: BoxRenderable) => { box = value; setWidth(value.width) }}
+                      onSizeChange={() => setWidth(box?.width ?? 0)}
                       backgroundColor={active() ? theme.background.action.primary.focused : theme.background.action.primary.default}
-                      onMouseOver={() => props.onSelect(shell)}
+                      onMouseOver={() => props.onSelect(entry().shell)}
                     >
                       <box width={16} flexShrink={0}>
-                        <text fg={active() ? theme.text.action.primary.focused : statusColor(shell.status, theme)} wrapMode="none">
-                          {shell.status}
+                        <text fg={active() ? theme.text.action.primary.focused : statusColor(entry().shell.status, theme)} wrapMode="none" truncate>
+                          {entry().shell.status}
                         </text>
                       </box>
-                      <text fg={color()} attributes={active() ? TextAttributes.BOLD : undefined} wrapMode="none">
-                        {shell.command}
+                      <box flexGrow={1} flexShrink={1} minWidth={0} paddingRight={2}>
+                        <text fg={color()} attributes={active() ? TextAttributes.BOLD : undefined} wrapMode="none">
+                          {Locale.truncateWidth(escapeTerminalText(entry().shell.command.replace(/\s+/g, " ").trim()), Math.min(72, Math.max(0, width() - 16 - ownerWidth() - elapsed().length - 2)))}
+                        </text>
+                      </box>
+                      <box width={ownerWidth()} flexShrink={0} paddingRight={2}>
+                        <text fg={active() ? theme.text.action.primary.focused : theme.text.subdued} wrapMode="none">
+                          {Locale.truncateWidth(escapeTerminalText(entry().owner.label.replace(/\s+/g, " ")), ownerWidth() - 2)}
+                        </text>
+                      </box>
+                      <text flexShrink={0} fg={active() ? theme.text.action.primary.focused : theme.text.subdued} wrapMode="none">
+                        {elapsed()}
                       </text>
-                      <Show when={dimensions().width >= 100}>
-                        <box width={2} flexShrink={0} />
-                        <text fg={active() ? theme.text.action.primary.focused : theme.text.subdued} wrapMode="none">
-                          · {abbreviateHome(shell.cwd, process.env.HOME ?? "")}
-                        </text>
-                        <box flexGrow={1} />
-                        <text fg={active() ? theme.text.action.primary.focused : theme.text.subdued} wrapMode="none">
-                          {shell.status === "running" && shell.pid !== undefined
-                            ? `pid ${shell.pid} · ${formatShellElapsed(shell, props.now)}`
-                            : `exit — · ${formatShellElapsed(shell, props.now)}`}
-                        </text>
-                      </Show>
                     </box>
-                    <Show when={shellIndex() < group.shells.length - 1}>
-                      <box height={1} />
-                    </Show>
-                  </>
                 )
-              }}
-            </For>
-            <Show when={groupIndex() < props.groups.length - 1}>
-              <box height={2} />
-            </Show>
-          </box>
+            }}</Show>
+          </>
         )
       }}
     </For>
@@ -98,25 +127,31 @@ export function ShellRows(props: {
 
 export function ShellTab(props: { sessionID: string }) {
   const data = useData()
-  const location = useLocation()
   const client = useClient()
   const route = useRoute()
   const { theme } = useTheme()
   const composer = useComposerTab()
+  const toast = useToast()
+  const dimensions = useTerminalDimensions()
 
-  const session = createMemo(() => data.session.get(props.sessionID))
-  const shells = createMemo(() => data.shell.list(session()?.location))
-  const groups = createMemo(() => pickerShellGroups(shells(), data.session.list(), props.sessionID))
-  const entries = createMemo(() => groups().flatMap((group) => group.shells.map((shell) => ({ shell, owner: group.owner }))))
+  const shells = createMemo(() => data.shell.listFamily(props.sessionID))
+  const groups = createMemo(() => groupSessionShells(shells(), data.session.list(), props.sessionID, { includeSettled: true }))
+  const rows = createMemo(() => shellRows(groups()))
+  const entries = createMemo(() => rows().flatMap((row) => row.kind === "shell" ? [row.entry] : []))
   const [now, setNow] = createSignal(Date.now())
-  const [selected, setSelected] = createSignal(0)
+  const [selected, setSelected] = createSignal<string>()
   let scroll: ScrollBoxRenderable | undefined
 
-  const selectedEntry = createMemo(() => entries()[selected()])
+  const selectedEntry = createMemo(() => entries().find((entry) => entry.shell.id === selected()))
+  let pickerGeneration = 0
 
   createEffect(() => {
+    const sessionID = props.sessionID
+    const generation = ++pickerGeneration
+    onCleanup(() => { pickerGeneration++ })
     if (!composer.active("shell")) return
-    void data.shell.sync(session()?.location).catch((error) => console.error("Failed to load shell commands", error))
+    const current = () => generation === pickerGeneration && props.sessionID === sessionID && composer.active("shell")
+    void data.shell.syncFamily(sessionID, current).catch((error) => { if (current()) console.error("Failed to load shell commands", error) })
   })
 
   createEffect(() => {
@@ -126,22 +161,19 @@ export function ShellTab(props: { sessionID: string }) {
   })
 
   createEffect(() => {
-    if (selected() >= entries().length) setSelected(0)
+    if (!entries().some((entry) => entry.shell.id === selected())) setSelected(entries()[0]?.shell.id)
   })
 
-  createEffect(() => {
-    if (!scroll) return
-    const target = scroll.getChildren()[groupIndex()]
-    if (!target) return
-    const y = target.y - scroll.y
-    if (y >= scroll.height || y < 0) scroll.scrollBy(y - Math.floor(scroll.height / 2))
-  })
-
-  const groupIndex = createMemo(() => {
-    const entry = selectedEntry()
-    if (!entry) return 0
-    return groups().findIndex((group) => group.shells.includes(entry.shell))
-  })
+  createEffect(on([rows, selected, dimensions, () => composer.active("shell")], () => {
+    const id = selected()
+    const reveal = () => {
+      if (!id || !scroll || scroll.isDestroyed || selected() !== id || !composer.active("shell")) return
+      scroll.scrollChildIntoView(`shell-picker:${id}`)
+    }
+    reveal()
+    const frame = requestAnimationFrame(reveal)
+    onCleanup(() => cancelAnimationFrame(frame))
+  }))
 
   function openOutput(entry: ShellEntry) {
     route.navigate({ type: "shell-output", sessionID: props.sessionID, shellID: entry.shell.id })
@@ -156,7 +188,7 @@ export function ShellTab(props: { sessionID: string }) {
           ? [
               { label: "Enter", shortcut: "view output", gapAfter: 3 },
               { label: "↑↓", shortcut: "move", gapAfter: 4 },
-              { label: "⌃x k", shortcut: "kill", gapAfter: 3 },
+              ...(canKillShell(selectedEntry()?.shell) ? [{ label: "⌃x k", shortcut: "kill", gapAfter: 3 }] : []),
               { label: "Esc", shortcut: "close" },
             ]
           : [],
@@ -174,11 +206,12 @@ export function ShellTab(props: { sessionID: string }) {
         group: "Composer",
         bind: "up",
         run() {
-          if (selected() === 0) {
+          const index = entries().findIndex((entry) => entry.shell.id === selected())
+          if (index <= 0) {
             composer.close()
             return
           }
-          setSelected((previous) => previous - 1)
+          setSelected(entries()[index - 1]?.shell.id)
         },
       },
       {
@@ -189,7 +222,8 @@ export function ShellTab(props: { sessionID: string }) {
         run() {
           const list = entries()
           if (list.length === 0) return
-          setSelected((previous) => (previous + 1) % list.length)
+          const index = list.findIndex((entry) => entry.shell.id === selected())
+          setSelected(list[(index + 1) % list.length]?.shell.id)
         },
       },
       {
@@ -207,15 +241,23 @@ export function ShellTab(props: { sessionID: string }) {
         title: "Kill shell command",
         group: "Composer",
         bind: "<leader>k",
-        run() {
+        async run() {
+          const generation = pickerGeneration
+          const sessionID = props.sessionID
           const entry = selectedEntry()
-          if (!entry) return
-          setSelected(0)
-          if (scroll) scroll.scrollTo(0)
-          const ref = location.current
-          void client.api.shell.remove({
+          if (!entry || !canKillShell(entry.shell)) return
+          const current = () => generation === pickerGeneration && props.sessionID === sessionID && composer.active("shell")
+          const verification = await data.shell.owner(entry.shell, sessionID).then((owner) => ({ owner }), (error: unknown) => ({ error }))
+          if (!current() || !canKillShell(data.shell.get(entry.shell.id))) return
+          if ("error" in verification || !verification.owner) {
+            toast.show({ title: "Failed to verify shell owner", message: "error" in verification ? errorMessage(verification.error) : "Shell is not available in this family.", variant: "error" })
+            return
+          }
+          await client.api.shell.remove({
             id: entry.shell.id,
-            location: ref ? { directory: ref.directory, workspace: ref.workspaceID } : undefined,
+            location: { directory: verification.owner.location.directory, workspace: verification.owner.location.workspaceID },
+          }).catch((error: unknown) => {
+            if (current()) toast.show({ title: "Failed to kill shell", message: errorMessage(error), variant: "error" })
           })
         },
       },
@@ -226,8 +268,8 @@ export function ShellTab(props: { sessionID: string }) {
     <Show when={composer.active("shell")}>
       <scrollbox
         scrollbarOptions={{ visible: false }}
-        maxHeight={16}
-        paddingTop={2}
+        maxHeight={Math.max(1, Math.min(16, dimensions().height - 16))}
+        paddingTop={dimensions().height <= 24 ? 1 : 2}
         ref={(value: ScrollBoxRenderable) => (scroll = value)}
       >
         <Show when={groups().length > 0} fallback={<text fg={theme.text.subdued}> No shell commands</text>}>
@@ -235,52 +277,10 @@ export function ShellTab(props: { sessionID: string }) {
             groups={groups()}
             now={now()}
             selected={selectedEntry()?.shell.id}
-            onSelect={(shell) => setSelected(entries().findIndex((entry) => entry.shell.id === shell.id))}
-            designLabels
+            onSelect={(shell) => setSelected(shell.id)}
           />
         </Show>
       </scrollbox>
     </Show>
   )
-}
-
-function pickerShellGroups(shells: readonly ShellInfo[], sessions: readonly SessionInfo[], currentSessionID: string): SessionShellGroup[] {
-  const descendants = descendantSessionIDs(sessions, currentSessionID)
-  const owners = [currentSessionID, ...descendants]
-  const groups = owners.flatMap((sessionID) => {
-    const owned = shells.filter((shell) => shell.metadata.sessionID === sessionID)
-    if (owned.length === 0) return []
-    const owner = sessions.find((session) => session.id === sessionID)
-    return [
-      {
-        owner: { label: sessionID === currentSessionID ? "Main chat" : `${owner?.agent ?? "Subagent"} · ${owner?.title ?? ""}` },
-        shells: owned,
-      },
-    ]
-  })
-  const unknown = shells.filter((shell) => {
-    const sessionID = shell.metadata.sessionID
-    return typeof sessionID !== "string" || !sessions.some((session) => session.id === sessionID)
-  })
-  if (unknown.length === 0) return groups
-  return [...groups, { owner: { label: "Unknown session" }, shells: unknown }]
-}
-
-function descendantSessionIDs(sessions: readonly SessionInfo[], parentID: string): string[] {
-  return sessions
-    .filter((session) => session.parentID === parentID)
-    .flatMap((session) => [session.id, ...descendantSessionIDs(sessions, session.id)])
-}
-
-function shellOwnerLabel(label: string) {
-  if (label === "Main chat") return "MAIN CHAT · THIS SESSION"
-  if (label === "Unknown session") return "UNKNOWN SESSION"
-  return `SUBAGENT · ${label.toUpperCase()}`
-}
-
-function statusColor(status: ShellInfo["status"], theme: ReturnType<typeof useTheme>["theme"]) {
-  if (status === "running") return theme.text.feedback.success.default
-  if (status === "exited") return theme.text.feedback.success.default
-  if (status === "timeout") return theme.text.feedback.warning.default
-  return theme.text.feedback.error.default
 }

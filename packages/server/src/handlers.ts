@@ -5,11 +5,13 @@ import { ModelHandler } from "./handlers/model"
 import { ProviderHandler } from "./handlers/provider"
 import { ProviderUsageHandler } from "./handlers/provider-usage"
 import { UsageHandler } from "./handlers/usage"
+import { IncidentHandler } from "./handlers/incident"
 import { SessionHandler } from "./handlers/session"
 import { PermissionHandler } from "./handlers/permission"
 import { FileSystemHandler } from "./handlers/fs"
 import { FormHandler } from "./handlers/form"
 import { GuardrailHandler } from "./handlers/guardrail"
+import { ReviewHandler } from "./handlers/review"
 import { CommandHandler } from "./handlers/command"
 import { SkillHandler } from "./handlers/skill"
 import { EventHandler } from "./handlers/event"
@@ -25,6 +27,7 @@ import { ReferenceHandler } from "./handlers/reference"
 import { LocationHandler } from "./handlers/location"
 import { IntegrationHandler } from "./handlers/integration"
 import { McpHandler } from "./handlers/mcp"
+import { McpEventsHandler } from "./handlers/mcp-events"
 import { ConfigHandler } from "./handlers/config"
 import { CredentialHandler } from "./handlers/credential"
 import { ProjectHandler } from "./handlers/project"
@@ -51,13 +54,16 @@ export const handlers = Layer.mergeAll(
   ProviderHandler,
   ProviderUsageHandler,
   UsageHandler,
+  IncidentHandler,
   IntegrationHandler,
   McpHandler,
+  McpEventsHandler,
   ConfigHandler,
   CredentialHandler,
   ProjectHandler,
   FormHandler,
   GuardrailHandler,
+  ReviewHandler,
   PermissionHandler,
   FileSystemHandler,
   CommandHandler,

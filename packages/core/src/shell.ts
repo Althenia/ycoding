@@ -1,7 +1,20 @@
 export * as Shell from "./shell"
 
 import path from "path"
-import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Schema,
+  Semaphore,
+  Stream,
+} from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { produce } from "immer"
 import { Shell } from "@ycoding-ai/schema/shell"
@@ -9,7 +22,6 @@ import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 import { makeLocationNode } from "./effect/app-node"
 import { AppProcess } from "./process"
 import { Config } from "./config"
-import { ConfigShell } from "./config/shell"
 import { Database } from "./database/database"
 import { EventRuntime } from "./event"
 import { Location } from "./location"
@@ -41,6 +53,8 @@ export class MemoryLimitUnavailable extends Schema.TaggedErrorClass<MemoryLimitU
 // Exited processes stay observable (status, exit code, retained output) until removed explicitly.
 // Cap retention so abandoned commands do not accumulate unbounded state and output files.
 const EXITED_LIMIT = 25
+const FORCED_DRAIN_IDLE_MS = 100
+const FORCED_DRAIN_MAX_MS = 1_000
 const MEMORY_CHECK_INTERVAL_MS = 250
 const PROCESS_LIST_MAX_BYTES = 4 * 1024 * 1024
 const DEFAULT_OUTPUT_LIMIT = 65_536
@@ -98,6 +112,8 @@ function pageEnd(bytes: Buffer, budget: number, flushTail: boolean) {
 
 type Info = Shell.Info
 
+const live = (status: Shell.Status) => status === "running"
+
 export interface Prepared {
   readonly warnings: readonly string[]
   readonly memoryLimitMb?: number
@@ -121,9 +137,14 @@ type Active = {
   // Resolves with the terminal Info once the command exits, times out, or is killed. A wait
   // started after termination resolves immediately from the already-completed deferred.
   done: Deferred.Deferred<Info, NotFoundError>
+  readonly lifetime: Deferred.Deferred<void>
+  readonly lifecycle: Semaphore.Semaphore
+  kill?: () => Effect.Effect<void>
   timeoutFiber?: Fiber.Fiber<void>
   memoryFiber?: Fiber.Fiber<void>
   timeout?: (duration: number) => Effect.Effect<void>
+  processFiber?: Fiber.Fiber<void>
+  exitFiber?: Fiber.Fiber<void>
 }
 
 /**
@@ -139,15 +160,19 @@ export interface Interface {
     input: Shell.CreateInput,
   ) => Effect.Effect<Prepared, ShellSandbox.Unavailable | MemoryLimitUnavailable>
   readonly create: (prepared: Prepared) => Effect.Effect<Shell.Info, SpawnError>
-  // Currently running commands only; exited shells are retained for get/output but excluded here.
+  // Running commands only; exited shells are retained for get/output but excluded here.
   readonly list: () => Effect.Effect<Shell.Info[]>
   readonly get: (id: Shell.ID) => Effect.Effect<Shell.Info, NotFoundError>
   // Resolves once the command reaches a terminal status, returning its final Info. Fails with
-  // NotFoundError if the command is unknown or is removed before it terminates.
+  // NotFoundError only if the command is unknown when the wait starts. Removal and teardown settle
+  // existing waiters with terminal Info after successful process cleanup. Cleanup failures
+  // fail current waiters as defects and keep the live command tracked for another removal attempt.
   readonly wait: (id: Shell.ID) => Effect.Effect<Shell.Info, NotFoundError>
   // Replaces the running command's timeout from now; zero clears it.
   readonly timeout: (id: Shell.ID, duration: number) => Effect.Effect<Shell.Info, NotFoundError>
   readonly output: (id: Shell.ID, input?: Shell.OutputInput) => Effect.Effect<Shell.Output, NotFoundError>
+  // After successful termination, marks live commands killed, removes output,
+  // and publishes Deleted. A cleanup failure leaves tracking intact and fails as a defect.
   readonly remove: (id: Shell.ID) => Effect.Effect<void, NotFoundError>
   readonly noticeOwed: (id: Shell.ID, sessionID: SessionSchema.ID) => Effect.Effect<void>
   readonly noticeAdmitted: (id: Shell.ID) => Effect.Effect<void>
@@ -180,12 +205,13 @@ export const layer = (options?: ShellSelect.Options) =>
 
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
-          for (const session of sessions.values()) {
-            if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
-            if (session.memoryFiber) yield* Fiber.interrupt(session.memoryFiber)
-            // Unblock waiters still pending at teardown; succeed is a no-op once already resolved.
-            yield* Deferred.fail(session.done, new NotFoundError({ id: Shell.ID.make(session.info.id) }))
-          }
+          const results = yield* Effect.forEach(
+            [...sessions.values()],
+            (session) => removeSession(session.info.id).pipe(Effect.exit),
+            { concurrency: "unbounded" },
+          )
+          const failed = results.find(Exit.isFailure)
+          if (failed) return yield* failed
           sessions.clear()
           exitOrder.length = 0
         }),
@@ -200,17 +226,31 @@ export const layer = (options?: ShellSelect.Options) =>
       const removeSession = Effect.fnUntraced(function* (id: Shell.ID) {
         const session = sessions.get(id)
         if (!session) return
-        sessions.delete(id)
-        const index = exitOrder.indexOf(id)
-        if (index !== -1) exitOrder.splice(index, 1)
-        yield* ShellLedger.release(database, id)
-        if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
-        if (session.memoryFiber) yield* Fiber.interrupt(session.memoryFiber)
-        // Unblock any wait still pending when the command is removed before it terminated.
-        yield* Deferred.fail(session.done, new NotFoundError({ id }))
-        yield* Effect.promise(() => unlink(session.file).catch(() => {}))
-        yield* events.publish(Shell.Event.Deleted, { id })
-      })
+        yield* session.lifecycle.withPermits(1)(
+          Effect.gen(function* () {
+            if (session.info.status === "running") {
+              if (!session.kill) return yield* Effect.die(new Error(`Shell ${id} has no termination handle`))
+              yield* session.kill()
+              session.info = produce(session.info, (draft) => {
+                draft.status = "killed"
+                draft.time.completed = Date.now()
+              })
+            }
+            if (session.exitFiber) yield* Fiber.interrupt(session.exitFiber)
+            if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
+            if (session.memoryFiber) yield* Fiber.interrupt(session.memoryFiber)
+            if (session.processFiber) yield* Fiber.interrupt(session.processFiber)
+            sessions.delete(id)
+            const index = exitOrder.indexOf(id)
+            if (index !== -1) exitOrder.splice(index, 1)
+            yield* ShellLedger.release(database, id)
+            yield* Deferred.succeed(session.lifetime, undefined)
+            yield* Deferred.succeed(session.done, session.info)
+            yield* Effect.promise(() => unlink(session.file).catch(() => {}))
+            yield* events.publish(Shell.Event.Deleted, { id })
+          }),
+        )
+      }, Effect.uninterruptible)
 
       const remove = Effect.fn("Shell.remove")(function* (id: Shell.ID) {
         yield* require(id)
@@ -219,13 +259,13 @@ export const layer = (options?: ShellSelect.Options) =>
 
       const list = Effect.fn("Shell.list")(function* () {
         return Array.from(sessions.values())
-          .filter((session) => session.info.status === "running")
+          .filter((session) => live(session.info.status))
           .map((session) => session.info)
       })
 
       const get = Effect.fn("Shell.get")(function* (id: Shell.ID) {
         const session = yield* require(id)
-        if (session.info.status !== "running") yield* Deferred.await(session.done)
+        if (!live(session.info.status)) yield* Deferred.await(session.done)
         return session.info
       })
 
@@ -295,7 +335,7 @@ export const layer = (options?: ShellSelect.Options) =>
       const processGroupMemory = (pid: number) =>
         appProcess
           .run(
-            ChildProcess.make("ps", ["-axo", "pid=,pgid=,rss=,lstart="], {
+            ChildProcess.make("ps", ["-axo", "pid=,ppid=,pgid=,rss=,lstart="], {
               stdin: "ignore",
             }),
             { maxOutputBytes: PROCESS_LIST_MAX_BYTES, maxErrorBytes: 1024 },
@@ -309,10 +349,11 @@ export const layer = (options?: ShellSelect.Options) =>
                 .flatMap((line) => {
                   const fields = line.trim().split(/\s+/)
                   const processID = Number(fields[0])
-                  const groupID = Number(fields[1])
-                  const residentKiB = Number(fields[2])
-                  if (![processID, groupID, residentKiB].every(Number.isFinite)) return []
-                  return [{ processID, groupID, residentKiB, identity: fields.slice(3).join(" ") }]
+                  const parentID = Number(fields[1])
+                  const groupID = Number(fields[2])
+                  const residentKiB = Number(fields[3])
+                  if (![processID, parentID, groupID, residentKiB].every(Number.isFinite)) return []
+                  return [{ processID, parentID, groupID, residentKiB, identity: fields.slice(4).join(" ") }]
                 })
               const root = processes.find((process) => process.processID === pid && process.groupID === pid)
               if (!root) return
@@ -378,199 +419,279 @@ export const layer = (options?: ShellSelect.Options) =>
         ])
       })
 
-      const create = Effect.fn("Shell.create")(function* (prepared: Prepared) {
+      const take = (prepared: Prepared) => {
         const state = preparations.get(prepared)
-        if (!state) return yield* Effect.die(new Error("Invalid shell preparation capability"))
+        if (!state) return Effect.die(new Error("Invalid shell preparation capability"))
         preparations.delete(prepared)
-        const id = Shell.ID.ascending()
-        const file = path.join(outputDir, `${id}.out`)
+        return Effect.succeed(state)
+      }
 
-        const info: Info = {
-          id,
-          status: "running",
-          command: state.command,
-          cwd: state.cwd,
-          shell: state.shell,
-          file,
-          metadata: state.metadata ?? {},
-          ...(Schema.is(SessionOrchestration.ToolCallID)(state.metadata?.toolCallID)
-            ? { toolCallID: state.metadata.toolCallID }
-            : {}),
-          time: { started: Date.now() },
-        }
+      const initial = (id: Shell.ID, state: PreparedState): Info => ({
+        id,
+        status: "running",
+        command: state.command,
+        cwd: state.cwd,
+        shell: state.shell,
+        file: path.join(outputDir, `${id}.out`),
+        metadata: state.metadata ?? {},
+        ...(Schema.is(SessionOrchestration.ToolCallID)(state.metadata?.toolCallID)
+          ? { toolCallID: state.metadata.toolCallID }
+          : {}),
+        time: { started: Date.now() },
+      })
 
-        // Spawn via AppProcess and stream combined output to the file. The handle is scope-bound, so
-        // the managing fiber keeps its scope open until the command terminates (it awaits `done` at the
-        // end). `create` returns once `ready` resolves with the registered session.
-        const ready = Deferred.makeUnsafe<Active, SpawnError>()
-        runFork(
-          Effect.scoped(
-            Effect.gen(function* () {
-              const handle = yield* appProcess
-                .spawn(state.process)
-                .pipe(Effect.mapError((cause) => new SpawnError({ command: state.command, cause })))
-              const session: Active = {
-                info: produce(info, (draft) => {
-                  draft.pid = handle.pid
-                }),
-                file,
-                size: 0,
-                done: Deferred.makeUnsafe<Info, NotFoundError>(),
-              }
-              sessions.set(id, session)
+      // Spawn via AppProcess and stream combined output to the file. The handle is scope-bound, so
+      // this effect keeps its scope open until the command terminates (it awaits `done` at the end).
+      // `ready` resolves with the registered session once startup is complete.
+      const launch = (
+        state: PreparedState,
+        ready: Deferred.Deferred<Active, SpawnError>,
+        register: (pid: number) => Active,
+        announce: (session: Active) => Effect.Effect<void>,
+      ) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const handle = yield* appProcess
+              .spawn(state.process)
+              .pipe(Effect.mapError((cause) => new SpawnError({ command: state.command, cause })))
+            const session = register(Number(handle.pid))
+            const id = session.info.id
+            const file = session.file
+            session.kill = () =>
+              handle.kill().pipe(
+                Effect.tapError((error) =>
+                  Effect.gen(function* () {
+                    yield* Effect.logError("Shell termination failed", { id, error })
+                    session.info = produce(session.info, (draft) => {
+                      draft.status = "running"
+                      delete draft.time.completed
+                    })
+                    sessions.set(id, session)
+                    const waiting = session.done
+                    session.done = Deferred.makeUnsafe<Info, NotFoundError>()
+                    yield* Deferred.die(waiting, error)
+                  }),
+                ),
+                Effect.orDie,
+              )
 
-              const stream = createWriteStream(file)
-              const opened = new Promise<void>((resolve) => {
-                stream.once("open", () => resolve())
-                stream.once("error", () => resolve())
+            const stream = createWriteStream(file)
+            const opened = new Promise<void>((resolve) => {
+              stream.once("open", () => resolve())
+              stream.once("error", () => resolve())
+            })
+            const outputDone = Deferred.makeUnsafe<void, Error>()
+            // Resolves when timeout or memory enforcement bounds the capture drain.
+            const forced = Deferred.makeUnsafe<void>()
+            const settlement = { started: false }
+            const outputFailed = Deferred.makeUnsafe<never, Error>()
+            stream.on("error", (error) => Deferred.doneUnsafe(outputFailed, Effect.fail(error)))
+            yield* Effect.addFinalizer(() => Effect.sync(() => stream.destroy()))
+            const finish = (status: Info["status"], exit?: number, waitOutput = true): Effect.Effect<void> =>
+              Effect.gen(function* () {
+                const bounded = status === "timeout" || status === "memory-limit"
+                const claimed = yield* session.lifecycle.withPermits(1)(
+                  Effect.gen(function* () {
+                    if (session.info.status !== "running") return false
+                    if (settlement.started) {
+                      if (bounded) yield* Deferred.succeed(forced, undefined)
+                      return false
+                    }
+                    yield* session.kill!()
+                    settlement.started = true
+                    if (bounded) yield* Deferred.succeed(forced, undefined)
+                    return true
+                  }),
+                )
+                if (!claimed) return
+                const captured = waitOutput ? yield* Deferred.await(outputDone).pipe(Effect.exit) : Exit.void
+                yield* session.lifecycle.withPermits(1)(
+                  Effect.gen(function* () {
+                    if (session.info.status !== "running") return
+                    const terminal = status === "exited" && Exit.isFailure(captured) ? "killed" : status
+                    session.info = produce(session.info, (draft) => {
+                      draft.status = terminal
+                      if (exit !== undefined && terminal === "exited") draft.exit = exit
+                      draft.time.completed = Date.now()
+                    })
+                    if (sessions.get(id) !== session) return
+                    yield* Deferred.succeed(session.done, session.info)
+                    yield* events.publish(Shell.Event.Exited, {
+                      id,
+                      ...(exit !== undefined && terminal === "exited" ? { exit } : {}),
+                      status: terminal,
+                    })
+                    if (sessions.get(id) !== session) return
+                    exitOrder.push(id)
+                    while (exitOrder.length > EXITED_LIMIT) {
+                      const oldest = exitOrder.shift()
+                      if (!oldest) break
+                      yield* removeSession(Shell.ID.make(oldest))
+                    }
+                    yield* Deferred.succeed(session.lifetime, undefined)
+                    if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
+                    if (session.memoryFiber) yield* Fiber.interrupt(session.memoryFiber)
+                  }),
+                )
               })
-              const outputDone = Deferred.makeUnsafe<void>()
-              const outputFailed = Deferred.makeUnsafe<never, Error>()
-              stream.on("error", (error) => Deferred.doneUnsafe(outputFailed, Effect.fail(error)))
-              yield* Effect.addFinalizer(() => Effect.sync(() => stream.destroy()))
-              const pump = handle.all.pipe(
-                Stream.runForEach((chunk: Uint8Array) =>
-                  Effect.callback<void, Error>((resume) => {
-                    stream.write(chunk, (error) =>
-                      resume(
-                        error
-                          ? Effect.fail(error)
-                          : Effect.sync(() => {
-                              session.size += chunk.length
-                            }),
-                      ),
-                    )
+
+            // A normal exit drains capture to EOF. Forced settlement ends the drain at the first of 100 ms
+            // without data or 1 s after enforcement began, so an escaped writer cannot hold it open.
+            const pump = Stream.transformPull(handle.all, (pull, scope) =>
+              Effect.gen(function* () {
+                const expired = Deferred.makeUnsafe<void>()
+                yield* Deferred.await(forced).pipe(
+                  Effect.andThen(Effect.sleep(FORCED_DRAIN_MAX_MS)),
+                  Effect.andThen(Deferred.succeed(expired, undefined)),
+                  Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+                  Effect.forkIn(scope),
+                )
+                const cutoff = Deferred.await(forced).pipe(
+                  Effect.andThen(Effect.raceFirst(Effect.sleep(FORCED_DRAIN_IDLE_MS), Deferred.await(expired))),
+                  Effect.andThen(Cause.done()),
+                  Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+                )
+                return Effect.suspend(() =>
+                  Deferred.isDoneUnsafe(expired) ? Cause.done() : Effect.raceFirst(pull, cutoff),
+                )
+              }),
+            ).pipe(
+              Stream.runForEach((chunk: Uint8Array) =>
+                Effect.callback<void, Error>((resume) => {
+                  stream.write(chunk, (error) =>
+                    resume(
+                      error
+                        ? Effect.fail(error)
+                        : Effect.sync(() => {
+                            session.size += chunk.length
+                          }),
+                    ),
+                  )
+                }),
+              ),
+            )
+            yield* Effect.gen(function* () {
+              yield* pump
+              yield* Effect.callback<void>((resume) => {
+                stream.end(() => resume(Effect.void))
+              })
+            }).pipe(
+              Effect.raceFirst(Deferred.await(outputFailed)),
+              Effect.tapError((error) => Deferred.fail(outputDone, error)),
+              Effect.tap(() => Deferred.succeed(outputDone, undefined)),
+              Effect.catch((error) =>
+                Effect.logWarning("Shell output capture failed", { id, error }).pipe(
+                  Effect.andThen(finish("killed", undefined, false)),
+                ),
+              ),
+              Effect.ensuring(Deferred.succeed(outputDone, undefined)),
+              Effect.forkScoped,
+            )
+            yield* Effect.promise(() => opened)
+            if (owner)
+              yield* ShellLedger.record(database, {
+                id,
+                pid: Number(handle.pid),
+                started: (yield* ShellLedger.identify(appProcess, Number(handle.pid)))?.started,
+                owner,
+              }).pipe(
+                Effect.onError(() =>
+                  Effect.gen(function* () {
+                    yield* session.kill!()
+                    stream.destroy()
+                    sessions.delete(id)
+                    yield* Effect.promise(() => unlink(file).catch(() => {}))
                   }),
                 ),
               )
-              yield* Effect.gen(function* () {
-                yield* pump
-                yield* Effect.callback<void>((resume) => {
-                  stream.end(() => resume(Effect.void))
-                })
-              }).pipe(
-                Effect.raceFirst(Deferred.await(outputFailed)),
-                Effect.catch((error) =>
-                  Effect.logWarning("Shell output capture failed", { id, error }).pipe(
-                    Effect.andThen(handle.kill().pipe(Effect.catch(() => Effect.void))),
-                  ),
-                ),
-                Effect.ensuring(Deferred.succeed(outputDone, undefined)),
-                Effect.forkScoped,
+
+            if (
+              session.info.status === "running" &&
+              state.memoryLimitMb !== undefined &&
+              process.platform !== "win32"
+            ) {
+              const limitKiB = state.memoryLimitMb * 1024
+              const initial = yield* processGroupMemory(Number(handle.pid)).pipe(
+                Effect.mapError((cause) => new SpawnError({ command: state.command, cause })),
               )
-              yield* Effect.promise(() => opened)
-              if (owner)
-                yield* ShellLedger.record(database, {
-                  id,
-                  pid: Number(handle.pid),
-                  started: (yield* ShellLedger.identify(appProcess, Number(handle.pid)))?.started,
-                  owner,
-                }).pipe(
-                  Effect.onError(() =>
-                    Effect.gen(function* () {
-                      yield* handle.kill({ forceKillAfter: Duration.seconds(3) }).pipe(Effect.catch(() => Effect.void))
-                      stream.destroy()
-                      sessions.delete(id)
-                      yield* Effect.promise(() => unlink(file).catch(() => {}))
-                    }),
+              if (initial)
+                session.memoryFiber = runFork(
+                  Effect.gen(function* () {
+                    while (session.info.status === "running") {
+                      yield* Effect.sleep(Duration.millis(MEMORY_CHECK_INTERVAL_MS))
+                      if (session.info.status !== "running") return
+                      const sample = yield* processGroupMemory(Number(handle.pid))
+                      if (session.info.status !== "running") return
+                      if (!sample || sample.identity !== initial.identity) return
+                      if (sample.residentKiB <= limitKiB) continue
+                      yield* finish("memory-limit")
+                      return
+                    }
+                  }).pipe(Effect.catch(() => finish("memory-limit"))),
+                )
+            }
+
+            // Publish creation before any watcher can publish exit: a command that ended during setup
+            // resolves its exit watcher synchronously, and clients that saw exit first would keep the
+            // shell listed as running.
+            yield* announce(session)
+
+            session.timeout = (duration) =>
+              Effect.gen(function* () {
+                if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
+                session.timeoutFiber = undefined
+                if (duration === 0 || session.info.status !== "running") return
+                session.timeoutFiber = runFork(
+                  Effect.sleep(Duration.millis(duration)).pipe(
+                    Effect.flatMap(() => finish("timeout")),
+                    Effect.catch(() => Effect.void),
                   ),
                 )
+              })
 
-              const finish = (status: Info["status"], exit?: number, beforeWait = Effect.void) =>
-                Effect.gen(function* () {
-                  if (session.info.status !== "running") return
-                  session.info = produce(session.info, (draft) => {
-                    draft.status = status
-                    if (exit !== undefined) draft.exit = exit
-                    draft.time.completed = Date.now()
-                  })
-                  yield* beforeWait
-                  yield* Deferred.await(outputDone)
-                  // Resolve waiters with the terminal Info before any retention eviction, so an evicted
-                  // session still reports success rather than the removal NotFoundError. This runs before
-                  // the timeout-fiber interrupt below, which on the timeout path would otherwise cancel
-                  // this very fiber (finish is invoked by the timeout fiber) before waiters are resolved.
-                  yield* Deferred.succeed(session.done, session.info)
-                  yield* events.publish(Shell.Event.Exited, {
-                    id,
-                    ...(exit !== undefined ? { exit } : {}),
-                    status,
-                  })
-                  exitOrder.push(id)
-                  while (exitOrder.length > EXITED_LIMIT) {
-                    const oldest = exitOrder[0]
-                    if (!oldest) break
-                    yield* removeSession(Shell.ID.make(oldest))
-                  }
-                  // Cancel a pending timeout once the command exits on its own. Interrupting last avoids
-                  // aborting finish when finish itself runs on the timeout fiber.
-                  if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
-                  if (session.memoryFiber) yield* Fiber.interrupt(session.memoryFiber)
-                })
+            yield* session.timeout(state.timeout)
 
-              if (state.memoryLimitMb !== undefined) {
-                const limitKiB = state.memoryLimitMb * 1024
-                const initial = yield* processGroupMemory(Number(handle.pid)).pipe(
-                  Effect.mapError((cause) => new SpawnError({ command: state.command, cause })),
-                )
-                if (initial)
-                  session.memoryFiber = runFork(
-                    Effect.gen(function* () {
-                      while (session.info.status === "running") {
-                        yield* Effect.sleep(Duration.millis(MEMORY_CHECK_INTERVAL_MS))
-                        if (session.info.status !== "running") return
-                        const sample = yield* processGroupMemory(Number(handle.pid))
-                        if (!sample || sample.identity !== initial.identity) return
-                        if (sample.residentKiB <= limitKiB) continue
-                        yield* finish("memory-limit", undefined, handle.kill().pipe(Effect.catch(() => Effect.void)))
-                        return
-                      }
-                    }).pipe(
-                      Effect.catch(() =>
-                        finish("memory-limit", undefined, handle.kill().pipe(Effect.catch(() => Effect.void))),
-                      ),
-                    ),
-                  )
-              }
+            session.exitFiber = runFork(
+              handle.exitCode.pipe(
+                Effect.flatMap((code) => finish("exited", code)),
+                Effect.catch(() => Effect.void),
+              ),
+            )
 
-              // Publish creation before any watcher can publish exit: a command that ended during setup
-              // resolves its exit watcher synchronously, and clients that saw exit first would keep the
-              // shell listed as running.
-              yield* events.publish(Shell.Event.Created, { info })
-
-              session.timeout = (duration) =>
-                Effect.gen(function* () {
-                  if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
-                  session.timeoutFiber = undefined
-                  if (duration === 0 || session.info.status !== "running") return
-                  session.timeoutFiber = runFork(
-                    Effect.sleep(Duration.millis(duration)).pipe(
-                      Effect.flatMap(() =>
-                        finish("timeout", undefined, handle.kill().pipe(Effect.catch(() => Effect.void))),
-                      ),
-                      Effect.catch(() => Effect.void),
-                    ),
-                  )
-                })
-
-              yield* session.timeout(state.timeout)
-
-              runFork(
-                handle.exitCode.pipe(
-                  Effect.flatMap((code) => finish("exited", code)),
-                  Effect.catch(() => Effect.void),
-                ),
-              )
-
-              yield* Deferred.succeed(ready, session)
-              // Hold the handle's scope open until the command terminates; closing it earlier would
-              // release (kill) the process before its exit is observed.
-              yield* Deferred.await(session.done).pipe(Effect.catch(() => Effect.void))
-            }),
-          ).pipe(Effect.catchCause((cause) => Deferred.done(ready, Exit.failCause(cause)).pipe(Effect.asVoid))),
+            yield* Deferred.succeed(ready, session)
+            // Hold the handle's scope open until the command terminates; closing it earlier would
+            // release (kill) the process before its exit is observed.
+            yield* Deferred.await(session.lifetime)
+          }),
         )
 
-        const session = yield* Deferred.await(ready)
+      const create = Effect.fn("Shell.create")(function* (prepared: Prepared) {
+        const state = yield* take(prepared)
+        const info = initial(Shell.ID.ascending(), state)
+        const ready = Deferred.makeUnsafe<Active, SpawnError>()
+        const session: Active = {
+          info,
+          file: info.file,
+          size: 0,
+          done: Deferred.makeUnsafe<Info, NotFoundError>(),
+          lifetime: Deferred.makeUnsafe<void>(),
+          lifecycle: Semaphore.makeUnsafe(1),
+        }
+        session.processFiber = runFork(
+          launch(
+            state,
+            ready,
+            (pid) => {
+              session.info = produce(info, (draft) => {
+                draft.pid = pid
+              })
+              sessions.set(info.id, session)
+              return session
+            },
+            () => events.publish(Shell.Event.Created, { info }),
+          ).pipe(Effect.catchCause((cause) => Deferred.done(ready, Exit.failCause(cause)).pipe(Effect.asVoid))),
+        )
+        yield* Deferred.await(ready)
         return session.info
       })
 
@@ -584,7 +705,8 @@ export const layer = (options?: ShellSelect.Options) =>
         output,
         remove,
         noticeOwed: (id, sessionID) => ShellLedger.noticeOwed(database, id, sessionID),
-        noticeAdmitted: (id) => ShellLedger.noticeAdmitted(database, id),
+        noticeAdmitted: (id) =>
+          ShellLedger.noticeAdmitted(database, id, live(sessions.get(id)?.info.status ?? "exited")),
       })
     }),
   )

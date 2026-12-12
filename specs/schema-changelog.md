@@ -2,6 +2,114 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-10-21: Report system sleep hold in keep-awake status
+
+- Add optional `system` to `KeepAwake.Status`: `off`, `on`, `held`, `setup`, `unsupported`, or `error`. It reports the root `pmset` system-sleep hold that accompanies effective keep-awake on macOS; `held` mirrors lid `held` for a non-owning process and `setup` means the one-time sudoers rule is absent.
+- Additive; a runtime that predates the field omits it and clients treat omission as unreported.
+
+## 2026-10-17: Remove queued shell commands
+
+- Remove `queued` from `Shell.Status`, `Shell.Info.queuePosition`, `Shell.Time.queued`, and the queue-only ephemeral `shell.updated` event.
+- Remove `shell_queue` configuration and the shell tool's `channel` input. Shell commands start after permission and family-cap checks; foreground and background execution retain timeout and memory-limit behavior.
+- `shell.list` lists running shells. Terminal shell metadata and captured output remain accessible by ID until removal.
+
+Compatibility:
+
+- Shell queue state is ephemeral and has no durable Session migration. Clients must use the current shell status contract and omit the removed configuration and tool input. Regenerate Promise and Effect clients from Protocol and Schema.
+
+## 2026-10-17: Report lost background results separately
+
+- Add optional `lost: string[]` to `RemoteStatus`, the `session.status` response, and classified list `status` snapshots: unique root Session IDs (at most 500) whose only attention is a lost background-work result. It is a subset of `attention` and disjoint from `failed`; a root with an open permission, Form, or review is omitted.
+- Add `lost` to `RemoteAlertDetail.need`.
+- Additive; a runtime that predates the field omits it and clients treat omission as none.
+
+## 2026-10-17: Three YOLO levels and Session-local auto-answer
+
+- YOLO accepts levels 0–2 (Ask first, Allow tools, Tools + reviews). A stored level 3 migrates once to 2; new requests above 2 fail validation. Goals grant no permission, answer, or review authority.
+- Replace the `auto_answer` configuration key with a durable per-Session auto-answer toggle, default off, independent of YOLO, goals, and sleep, with no family propagation. `guardrails.decide_reviews` and `guardrails.decide_hard_reviews` retain their model-review gates.
+
+## 2026-10-16: Require explicit automation opt-in
+
+- Add `auto_answer` and `guardrails.decide_reviews`, both default false. Automatic question, form and child-question answers require the first; model standard-match verification and guardrail grading require the second. YOLO permission and awake ordinary-review approvals remain separate. `guardrails.decide_hard_reviews` retains its narrower grading control.
+- Add review reason `disabled` for sleeping requests deferred without an automatic decision. Existing review records retain their reasons.
+
+## 2026-10-16: Recover managed child tasks after restart
+
+- Add `recovery` review items (reason `restart`) and the human decision `{ kind: "recovery", choice: "continue" | "stop" }` on `session.review.decide`. A stopped child exposes `stoppedRecovery.itemID` on task reads; the same item accepts one later human `continue`, and every other repeated decision returns 409.
+- Managed startup recovers managed child tasks whose owner died: it starts one new Step from projected history, completes a child whose final Step already ended with text, or waits for a human decision when dispatched tools have unknown effects. Other startups mark such tasks `lost`.
+
+Compatibility:
+
+- Additive; root Sessions are never resumed and no provider attempt or tool call is replayed. Clients are regenerated from the owning command.
+
+## 2026-10-16: Add model incidents
+
+- Add `ModelIncident` (`@ycoding-ai/schema/model-incident`): ascending `inc_` ID, closed `Kind` (`fallback`, `guardrail-escalated`, `guardrail-rejected`), `DecidedBy` (`decision-model`, `human`), `Group` (`model`, `agent`), `ReportRow`, `Report { rows, groups }`, `Item`, `Recent`, and `Guidance { text?, clearedAt?, enabled }`.
+- Add local operations `GET /api/incident/report`, `GET /api/incident/recent`, `GET /api/incident/guidance` (`incident.guidance.get`), and `DELETE /api/incident/guidance` (`incident.guidance.clear`). Only the guidance routes accept `location`.
+- Add remote operations `incident.report`, `incident.recent`, `incident.guidance`, and `incident.guidance.clear`.
+- Add `analytics_retention.incident_days` and the `model-guidance` built-in instruction name.
+
+Compatibility:
+
+- The schemas, routes, operations, and configuration are additive and require no stored-data migration beyond the new tables. Clients are regenerated from the owning command.
+
+## 2026-10-16: Grade review alternatives and simplify autonomy
+
+- Choice questions accept optional Boolean `grade`, default false. Graded answers have null answer/choice/score, answer-level confidence 0, and exactly one `{ choice, confidence, evidence }` per supplied typed choice; evidence is non-whitespace and at most 500 characters. Single-pick and refusal answers omit grades.
+- Add `approve_all` to `Guardrail.DecisionChoice` and add `Guardrail.Grade`. Optional `grades` accompany durable decided/escalated events, pending escalation, Status outcomes, and guardrail review-box items. Evidence is redacted before persistence. Decided and Status replies accept `always` for model-approved ordinary reviews.
+- Autonomy state exposes only optional `sleep: {}` for family sleep. Autonomy updates accept `sleep: boolean`; review delegation has no autonomy toggle. Stored `guardrailDecision` and `sleep.priorGuardrailDecision` decode with those fields ignored, without a migration.
+- `guardrails.decide_hard_reviews` is Boolean, default true. Generated clients reflect the current Protocol and Schema contracts.
+
+## 2026-10-16: Add Model Fallback Switches
+
+- Add public durable `session.step.rerouted.1` (`SessionEvent.Step.Rerouted`) with `{ sessionID, assistantMessageID, model, error }`.
+- Add optional `Session.Message.Assistant.reroutes`, an ordered array of `Session.Message.Assistant.Reroute` `{ from, model, error }` folded from those events.
+- Add optional configuration `model_fallbacks`: a record from `provider/model` to at most three distinct model selectors.
+
+Compatibility:
+
+- The event, message field, and configuration key are additive, preserve existing payloads, and require no stored-data migration. Clients are regenerated from the owning command.
+
+## 2026-10-15: Add Guardrail Decision Escalation
+
+- Add `escalate` to `Guardrail.DecisionChoice`; keep human `Guardrail.Reply` unchanged.
+- Add optional `Guardrail.Request.escalation` with optional helper choice and confidence for a review handed to a human.
+- Add public durable `session.guardrail.escalated.1` with reviewed Session ID, request ID, and available helper choice/confidence. Its System-message projection supplies chronological transcript history; pending human requests remain process-local.
+
+Compatibility:
+
+- These fields, literal, and event are additive, preserve existing payloads, and require no stored-data migration. Clients are regenerated from the owning command.
+
+## 2026-10-15: Add Causal Usage Attribution
+
+- Add trusted optional `{ sessionID, inputID }` references: `causedBy` on `session.input.admitted`, and `usageAnchor` on `session.provider.request.recorded`, the launched variant of `session.task.updated`, and `session.compaction.admitted`.
+- Add nullable JSON-text `usage_anchor` columns to `session_provider_request`, `session_task`, and `session_compaction_job` in one additive migration. The migration also creates and backfills `usage_analytics_request` from retained ledger records with their Session's current historical Location and adds the private nullable Session `usage_pruned_through` cutoff for permanent accounting gaps. References have no dependency on a surviving transcript message.
+- Extend usage report dimensions and measured generation-rate populations, cost completeness, bounded prompt/task reads, and read-only local consumption/quota forecasts. See [provider usage](./provider-usage.md).
+
+Compatibility:
+
+- Existing payloads remain decodable with unchanged event types and versions. Historical attribution is evidence-only: no rewrite, backfill, new cost/token rollup, or quota-history table. Attribution references never enter model-visible content or cache namespaces. Existing `group=model` keys and meanings are preserved.
+- Analytics have no Session foreign key and retain request-date facts independently of Session deletion or movement. Global-only positive-integer settings control Session records (`session_retention.records_days`, default 7), usage facts (`analytics_retention.usage_days`, default 30) and latency (`analytics_retention.latency_days`, default 30); sweeps read current values and retain the exact boundary. Record cleanup skips executing Sessions. Reads select exactly one source by scope.
+
+## 2026-10-15: Make Tool Progress Live-Only
+
+- `session.tool.progress` (`SessionEvent.Tool.Progress`) changes from durable version 1 to an ephemeral event with the same `{ sessionID, assistantMessageID, callID, structured, content }` data. It is published on the live stream only, carries no `durable` envelope, leaves the durable manifest and `Session.Event.PublicDurable` union, and no longer appears in `session.log`.
+- The projector no longer applies tool progress to running tool parts; a tool that fails after progress records empty `structured` and `content` in its error state.
+
+Compatibility:
+
+- Stored `session.tool.progress.1` rows are skipped by durable readers and deleted by history pruning. Promise and Effect clients are regenerated; consumers must not expect a durable sequence on tool progress.
+
+## 2026-10-14: Add Queued Shell Commands
+
+- Add `queued` to `Shell.Status`, optional 1-based `Shell.Info.queuePosition`, and optional `Shell.Time.queued` (enqueue time of a queue-channel command once it starts).
+- Add the ephemeral `shell.updated` event carrying `{ info: Shell.Info }` for a queue-position change and the transition from `queued` to `running`.
+- `shell.list` lists queued and running shells. Add the `shell_queue` configuration object and the shell tool's `channel` input (`normal` or `queue`).
+
+Compatibility:
+
+- The status value, fields, event, and configuration are additive and require no stored-data migration. Promise and Effect clients are regenerated; consumers that switch over `Shell.Status` must handle `queued`.
+
 ## 2026-10-11: Add Session Compaction History Read
 
 - Add `SessionCompaction.HistoryJob` (`jobID`, `trigger`, `status`, `created`, optional `metrics` on completed jobs, optional `code` on failed jobs) and `SessionCompaction.History` (`data`, `truncated`, `completedBefore`, `completedCount`, `totalSavedTokens`).
@@ -1166,3 +1274,15 @@ Compatibility:
 Compatibility:
 
 - Additive only. `active` is a new required field on a response object, so generated clients are regenerated; the stored `credential.active` column already exists in every database and no data migration runs. Existing single-credential users see no change in behaviour; a provider that stored several credentials previously kept only one row, so no existing data can contradict the new rule.
+
+## 2026-10-16: Sleep Review Box And Guardrail Source Links
+
+- Add the `SessionReview` contract: `ID` (`rvw_` ascending), `Kind` (`question`, `subagent_question`, `guardrail`, `permission`), `Reason`, `Origin`, kind-tagged `Payload` and `Decision`, and the family `Item` read model.
+- Add durable Session events `session.review.deferred.1`, `session.review.decided.1`, `session.review.withdrawn.1`, and `session.review.consumed.1`; ephemeral `form.deferred`, `question.deferred`, `guardrail.deferred`, and `permission.deferred`; the `deferred` `Form.State` member; and optional `deferred` on `SessionOrchestration.Question`.
+- Add the `server.review` Protocol group: `GET /api/session/:sessionID/review` (`session.review.list`) and `POST /api/session/:sessionID/review/:itemID/decide` (`session.review.decide`), with `ReviewItemNotFoundError`.
+- Add `Guardrail.Source { messageID, callID }` and an optional `source` on durable `session.guardrail.decided.1`, `session.guardrail.escalated.1`, and `session.guardrail.dismissed.1`, plus on `Guardrail.Status` decision and dismissal entries. The link names only the reviewed tool call; command text and targets are never copied into these events.
+- Add `session.review.list` and `session.review.decide` to `Telemetry.Operation`.
+
+Compatibility:
+
+- Additive only. New events and operations do not change existing payloads; `source` is optional so previously stored guardrail provenance events still decode. Generated clients are regenerated. No data migration runs; review state folds from the new durable events.

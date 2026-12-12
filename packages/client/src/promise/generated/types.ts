@@ -8,6 +8,14 @@ export type TelemetryRequestSample = {
   kind: "request"
   at: string
   operation:
+    | "artifact.demo.preview"
+    | "local.app.register"
+    | "local.app.list"
+    | "local.app.revoke"
+    | "local.app.open"
+    | "local.app.status"
+    | "local.app.http"
+    | "artifact.demo.export"
     | "provider.auth.list"
     | "provider.auth.key"
     | "provider.auth.begin"
@@ -51,6 +59,8 @@ export type TelemetryRequestSample = {
     | "session.guardrail.status"
     | "session.guardrail.request.list"
     | "session.guardrail.reply"
+    | "session.review.list"
+    | "session.review.decide"
     | "session.form.list"
     | "session.form.reply"
     | "session.form.cancel"
@@ -72,6 +82,15 @@ export type TelemetryRequestSample = {
     | "usage.providers"
     | "usage.summary"
     | "usage.report"
+    | "session.usageReport"
+    | "session.promptCosts"
+    | "session.taskCosts"
+    | "usage.forecast"
+    | "incident.report"
+    | "incident.recent"
+    | "incident.guidance"
+    | "incident.guidance.get"
+    | "incident.guidance.clear"
     | "machine.keepAwake.get"
     | "machine.keepAwake.set"
   outcome: "ok" | "failed" | "unknown" | "unavailable"
@@ -245,18 +264,28 @@ export type ProviderRequestTiming = {
   generationDurationNs?: number
   observedGenerationDurationNs?: number
   generatedTokens?: number
+  estimatedTokens?: number
+  estimatedGenerationDurationNs?: number
   loadDurationNs?: number
 }
 
 export type SessionAutonomyMode = "normal"
 
-export type SessionAutonomyYoloLevel = 0 | 1 | 2 | 3
+export type SessionAutonomyYolo = boolean
 
 export type SessionAutonomyGoalStatus = "active" | "completed" | "stopped" | "exhausted"
 
 export type SessionOrchestrationProgress = { text: string; time: number }
 
-export type SessionOrchestrationQuestion = { id: string; text: string; data?: JsonValue; time: number }
+export type SessionOrchestrationQuestion = {
+  id: string
+  text: string
+  data?: JsonValue
+  time: number
+  deferred?: boolean
+}
+
+export type SessionReviewID = string
 
 export type SessionOrchestrationSummary = { total: number; active: number; running: number; waiting: number }
 
@@ -266,7 +295,16 @@ export type SessionTodoInfo = {
   priority: "high" | "medium" | "low"
 }
 
+export type UsageAnchorRef = { sessionID: string; inputID: string }
+
+export type ProviderRequestCostCoverage = { pricedRequests: number; unpricedRequests: number }
+
 export type ProviderRequestSpeed = {
+  generationSamples: number
+  generationP50TokensPerSecond?: number
+  generationP90TokensPerSecond?: number
+  providerTimedSamples: number
+  observedSamples: number
   firstOutputP50Ms?: number
   firstOutputP95Ms?: number
   totalP50Ms?: number
@@ -295,9 +333,60 @@ export type SessionEventArtifactProvenance = {
   sourceScope: "project" | "global"
 }
 
+export type GuardrailSource = { messageID: string; callID: string }
+
+export type GuardrailAuthority = "baseline" | "yolo"
+
+export type DecisionFailureReason =
+  | "unavailable"
+  | "invalid-request"
+  | "provider-failed"
+  | "timeout"
+  | "input-too-large"
+  | "invalid-output"
+  | "refused"
+  | "truncated-output"
+  | "unsupported-output"
+
+export type GuardrailDecisionChoice = "allow" | "deny" | "escalate" | "approve_all" | "approve" | "reject"
+
+export type GuardrailReply = "once" | "always" | "reject"
+
+export type PermissionReply = "once" | "always" | "reject"
+
+export type SessionReviewKind = "question" | "subagent_question" | "guardrail" | "permission" | "recovery"
+
+export type GuardrailConfidence = number
+
+export type SessionReviewOrigin = { messageID: string; callID: string } | { questionID: string } | { requestID: string }
+
+export type FormWhen = { key: string; op: "eq" | "neq"; value: string | number | boolean }
+
+export type FormOption = { value: string; label: string; description?: string }
+
+export type FormExternalField = { key: string; type: "external"; url: string; title?: string; description?: string }
+
+export type QuestionOption = { label: string; description: string }
+
+export type SessionReviewSubagentQuestionPayload = { type: "subagent_question"; text: string; data?: JsonValue }
+
+export type SessionReviewFingerprint = string
+
+export type SessionReviewRecoveryTool = { messageID: string; callID: string; name: string }
+
+export type FormValue = string | number | boolean | Array<string>
+
+export type QuestionAnswer = Array<string>
+
 export type SessionPendingSyntheticData1 = { text: string; description?: string; metadata?: { [x: string]: any } }
 
-export type SessionOrchestrationQuestion1 = { id: string; text: string; data?: JsonValue; time: number }
+export type SessionOrchestrationQuestion1 = {
+  id: string
+  text: string
+  data?: JsonValue
+  time: number
+  deferred?: boolean
+}
 
 export type SessionOrchestrationAnswer = { questionID: string; text?: string; data?: JsonValue }
 
@@ -324,8 +413,6 @@ export type SessionMessageProviderState5 = { [x: string]: any }
 export type SessionMessageProviderState6 = { [x: string]: any }
 
 export type SessionMessageProviderState7 = { [x: string]: any }
-
-export type GuardrailCounter1 = { id: string; current: number; limit: number; scope: "session" | "family" }
 
 export type GuardrailRisk = { level: number; label: string; score: number; metric: "confidence" | "probability" }
 
@@ -378,7 +465,7 @@ export type ProviderInfo = {
   body?: { [x: string]: JsonValue }
 }
 
-export type ProviderUsageStatus = "available" | "stale" | "unsupported" | "unauthorized" | "error"
+export type ProviderUsageUnit = "percent" | "usd" | "requests" | "tokens" | "count"
 
 export type ProviderUsageSource =
   | "provider_api"
@@ -390,7 +477,13 @@ export type ProviderUsageSource =
 
 export type ProviderUsageStability = "stable" | "client_contract" | "observed" | "best_effort"
 
-export type ProviderUsageUnit = "percent" | "usd" | "requests" | "tokens" | "count"
+export type UsageForecastPace = {
+  verdict: "ahead" | "cutting-it-close" | "will-run-out"
+  projectedUsedAtReset: number
+  exhaustionAt?: number
+}
+
+export type ProviderUsageStatus = "available" | "stale" | "unsupported" | "unauthorized" | "error"
 
 export type IntegrationWhen = { key: string; op: "eq" | "neq"; value: string }
 
@@ -495,41 +588,21 @@ export type ProjectDirectory = { directory: string; strategy?: string }
 
 export type FormMetadata = { [x: string]: JsonValue }
 
-export type FormWhen = {
-  key: string
-  op: "eq" | "neq"
-  value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
-}
-
-export type FormOption = { value: string; label: string; description?: string }
-
-export type FormExternalField = { key: string; type: "external"; url: string; title?: string; description?: string }
-
-export type FormValue = string | number | boolean | Array<string>
-
 export type PermissionSource = { type: "tool"; messageID: string; callID: string }
 
 export type PermissionSavedInfo = { id: string; projectID: string; action: string; resource: string }
 
 export type FileSystemEntry = { path: string; type: "file" | "directory" }
 
-export type PermissionReply = "once" | "always" | "reject"
-
-export type GuardrailReply = "once" | "always" | "reject"
-
 export type GuardrailDecision = "allow" | "ask" | "deny" | "cap_exceeded"
 
 export type PtySize = { rows: number; cols: number }
 
-export type QuestionOption = { label: string; description: string }
-
 export type QuestionTool = { messageID: string; callID: string }
-
-export type QuestionAnswer = Array<string>
 
 export type FormMetadata1 = { [x: string]: any }
 
-export type FormWhen1 = { key: string; op: "eq" | "neq"; value: string | number | boolean }
+export type ProviderUsagePaceMilestone = "almost-out" | "cutting-it-close" | "will-run-out"
 
 export type SessionStatus =
   | { type: "idle" }
@@ -643,9 +716,47 @@ export type BrowserPairing = { secret: string; expiresAt: number }
 
 export type BrowserCaptureOutput = { mediaType: "image/png"; data: string; bytes: number }
 
+export type ModelIncidentReportRow = {
+  providerID: string
+  modelID: string
+  agent?: string
+  fallbacks: number
+  escalated: number
+  rejected: number
+  last: number
+}
+
+export type ModelIncidentID = string
+
+export type ModelIncidentKind = "fallback" | "guardrail-escalated" | "guardrail-rejected"
+
+export type ModelIncidentDecidedBy = "decision-model" | "human"
+
+export type ModelIncidentGuidance = { text?: string; clearedAt?: number; enabled: boolean }
+
 export type KeepAwakeState = "off" | "on" | "unsupported" | "error"
 
 export type ConfigDiagnosticReason = "invalid-json" | "invalid-values" | "removed-keys"
+
+export type SessionReviewSubagentQuestionPayload1 = { type: "subagent_question"; text: string; data?: JsonValue }
+
+export type McpEventsName =
+  | "session.guardrail.changed"
+  | "session.permission.changed"
+  | "session.question.changed"
+  | "session.form.changed"
+  | "session.progress"
+  | "session.completed"
+  | "session.error"
+
+export type McpEventsJsonSchemaObject = { [x: string]: any }
+
+export type McpEventsSubscription = {
+  id: string
+  refreshBefore: string | null
+  cursor: string | null
+  truncated: boolean
+}
 
 export type TelemetrySample = TelemetryRequestSample | TelemetryLongTaskSample | TelemetryClientSample
 
@@ -679,6 +790,31 @@ export type SessionMessageCompactionCompletedV1 = {
   recent: string
   messages?: number
   tokens?: TokenUsageInfo
+}
+
+export type UsageAccountingBreakdown = {
+  requests: number
+  tokens: TokenUsageInfo
+  cost: {
+    total?: MoneyUSD
+    known?: MoneyUSD
+    pricedRequests: number
+    unpricedRequests: number
+    provenance?: "recorded" | "current_catalog"
+  }
+}
+
+export type UsageAccountingHelper = {
+  source: "step" | "title" | "goal" | "compaction" | "decision" | "prediction" | "prompt"
+  requests: number
+  tokens: TokenUsageInfo
+  cost: {
+    total?: MoneyUSD
+    known?: MoneyUSD
+    pricedRequests: number
+    unpricedRequests: number
+    provenance?: "recorded" | "current_catalog"
+  }
 }
 
 export type ModelsDevRefreshed = {
@@ -1224,12 +1360,32 @@ export type QuestionRejected = {
   data: { sessionID: string; requestID: string }
 }
 
+export type QuestionTimedOut = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "question.timed_out"
+  location?: LocationRef
+  data: { sessionID: string; requestID: string }
+}
+
 export type FormCancelled = {
   id: string
   created: number
   metadata?: { [x: string]: any }
   sourceEpoch?: string
   type: "form.cancelled"
+  location?: LocationRef
+  data: { id: string; sessionID: string }
+}
+
+export type FormTimedOut = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "form.timed_out"
   location?: LocationRef
   data: { id: string; sessionID: string }
 }
@@ -1534,17 +1690,6 @@ export type SessionMessageCompactionFailed = {
   recent?: string
 }
 
-export type SessionCompactionAdmitted = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "session.compaction.admitted"
-  durable: { aggregateID: string; seq: number; version: 2 }
-  location?: LocationRef
-  data: { sessionID: string; jobID: string; pressure?: SessionCompactionPressure }
-}
-
 export type SessionCompactionResult = {
   id: string
   sessionID: string
@@ -1611,6 +1756,17 @@ export type SessionCompactionEnded = {
   }
 }
 
+export type SessionAutonomyEffective = {
+  yolo: SessionAutonomyYolo
+  permissionsAuto: boolean
+  permissionModelReviews: boolean
+  asleep: boolean
+  guardrailsEnabled: boolean
+  ordinaryReviewsAuto: boolean
+  modelReviews: boolean
+  hardModelReviews: boolean
+}
+
 export type SessionAutonomyGoal = {
   text: string
   status: SessionAutonomyGoalStatus
@@ -1618,6 +1774,68 @@ export type SessionAutonomyGoal = {
   noProgress: number
   maxNoProgress: number
   lastProgressDigest?: string | null
+}
+
+export type SessionReviewWithdrawn = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.review.withdrawn"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; itemID: SessionReviewID; reason: "reverted" | "task_closed" }
+}
+
+export type SessionReviewConsumed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.review.consumed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; itemID: SessionReviewID }
+}
+
+export type PermissionDeferred = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "permission.deferred"
+  location?: LocationRef
+  data: { sessionID: string; requestID: string; itemID: SessionReviewID }
+}
+
+export type GuardrailDeferred = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "guardrail.deferred"
+  location?: LocationRef
+  data: { rootSessionID: string; sessionID: string; requestID: string; itemID: SessionReviewID }
+}
+
+export type QuestionDeferred = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "question.deferred"
+  location?: LocationRef
+  data: { sessionID: string; requestID: string; itemID: SessionReviewID }
+}
+
+export type FormDeferred = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "form.deferred"
+  location?: LocationRef
+  data: { id: string; sessionID: string; itemID: SessionReviewID }
 }
 
 export type TodoUpdated = {
@@ -1630,35 +1848,43 @@ export type TodoUpdated = {
   data: { sessionID: string; todos: Array<SessionTodoInfo> }
 }
 
-export type ProviderRequestReport = {
-  group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
-  rows: Array<{
-    key: string
-    label: string
-    logical: number
-    physical: number
-    helpers: number
-    continued: number
-    fallback: number
-    tokens: TokenUsageInfo
-    cost?: MoneyUSD
-    costProvenance?: "recorded" | "current_catalog"
-    cacheReadReported?: boolean
-    speed?: ProviderRequestSpeed
-  }>
-  total: {
-    logical: number
-    physical: number
-    helpers: number
-    continued: number
-    fallback: number
-    tokens: TokenUsageInfo
-    cost?: MoneyUSD
-    costProvenance?: "recorded" | "current_catalog"
-    cacheReadReported?: boolean
-  }
-  rowCount: number
-  nextOffset?: number
+export type ProviderRequestReportDimensions =
+  | { group: "provider"; providerID: string }
+  | {
+      group: "provider-profile-model"
+      providerID: string
+      profile?: ModelProfileName
+      profileState: "recorded" | "provider-default"
+      modelID: string
+    }
+  | { group: "provider-model"; providerID: string; modelID: string }
+  | { group: "model-id"; modelID: string }
+  | { group: "profile"; providerID: string; profile?: ModelProfileName; profileState: "recorded" | "provider-default" }
+  | { group: "prompt"; anchor?: UsageAnchorRef; attribution: "complete" | "partial" | "unattributed" }
+  | { group: "task"; sessionID?: string; attribution: "complete" | "partial" | "unattributed" }
+
+export type SessionCompactionAdmitted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.compaction.admitted"
+  durable: { aggregateID: string; seq: number; version: 2 }
+  location?: LocationRef
+  data: { sessionID: string; jobID: string; pressure?: SessionCompactionPressure; usageAnchor?: UsageAnchorRef }
+}
+
+export type UsageForecastLocalRate = {
+  providerID: string
+  profile?: ModelProfileName
+  modelID?: string
+  observedFrom: number
+  observedTo: number
+  tokensPerMinute: number
+  tokensPerMinute5?: number
+  tokensPerMinute60?: number
+  estimatedUSDPerHour?: MoneyUSD
+  coverage: ProviderRequestCostCoverage
 }
 
 export type SessionPendingSynthetic = {
@@ -1711,6 +1937,150 @@ export type SessionSkillActivated = {
     conflicts?: SkillConflicts
     artifact?: SessionEventArtifactProvenance
   }
+}
+
+export type SessionGuardrailDismissed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.guardrail.dismissed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; reviewSessionID: string; ruleID: string; confidence: number; source?: GuardrailSource }
+}
+
+export type GuardrailEscalationReason = DecisionFailureReason | "escalated" | "low_confidence" | "conflicting_grades"
+
+export type SessionReviewReason =
+  | DecisionFailureReason
+  | "disabled"
+  | "free_text"
+  | "low_confidence"
+  | "escalated"
+  | "conflicting_grades"
+  | "error"
+  | "sleep_entry"
+  | "restart"
+
+export type GuardrailGrade = { choice: GuardrailDecisionChoice; confidence: number; evidence: string }
+
+export type PermissionReplied = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "permission.replied"
+  location?: LocationRef
+  data: { sessionID: string; requestID: string; reply: PermissionReply }
+}
+
+export type FormNumberField = {
+  key: string
+  title?: string
+  description?: string
+  required?: boolean
+  when?: Array<FormWhen>
+  type: "number"
+  minimum?: number
+  maximum?: number
+  default?: number
+}
+
+export type FormIntegerField = {
+  key: string
+  title?: string
+  description?: string
+  required?: boolean
+  when?: Array<FormWhen>
+  type: "integer"
+  minimum?: number
+  maximum?: number
+  default?: number
+}
+
+export type FormBooleanField = {
+  key: string
+  title?: string
+  description?: string
+  required?: boolean
+  when?: Array<FormWhen>
+  type: "boolean"
+  default?: boolean
+}
+
+export type FormStringField = {
+  key: string
+  title?: string
+  description?: string
+  required?: boolean
+  when?: Array<FormWhen>
+  type: "string"
+  format?: "email" | "uri" | "date" | "date-time"
+  minLength?: number
+  maxLength?: number
+  pattern?: string
+  placeholder?: string
+  default?: string
+  options?: Array<FormOption>
+  custom?: boolean
+}
+
+export type FormMultiselectField = {
+  key: string
+  title?: string
+  description?: string
+  required?: boolean
+  when?: Array<FormWhen>
+  type: "multiselect"
+  options: Array<FormOption>
+  minItems?: number
+  maxItems?: number
+  custom?: boolean
+  default?: Array<string>
+}
+
+export type QuestionInfo = {
+  question: string
+  header: string
+  options: Array<QuestionOption>
+  multiple?: boolean
+  custom?: boolean
+}
+
+export type SessionReviewGuardrailPayload = {
+  type: "guardrail"
+  action: string
+  resources: Array<string>
+  ruleIDs: Array<string>
+  reason: string
+  hardReview: boolean
+  directories: Array<string>
+  fingerprint: SessionReviewFingerprint
+  requestID: string
+}
+
+export type SessionReviewPermissionPayload = {
+  type: "permission"
+  action: string
+  resources: Array<string>
+  save?: Array<string>
+  fingerprint: SessionReviewFingerprint
+  requestID: string
+}
+
+export type SessionReviewRecoveryPayload = { type: "recovery"; tools: Array<SessionReviewRecoveryTool> }
+
+export type FormAnswer = { [x: string]: FormValue }
+
+export type QuestionReplied = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "question.replied"
+  location?: LocationRef
+  data: { sessionID: string; requestID: string; answers: Array<QuestionAnswer> }
 }
 
 export type SessionPendingSyntheticMessage = {
@@ -1820,30 +2190,6 @@ export type SessionToolFailed = {
   }
 }
 
-export type GuardrailCounter = GuardrailCounter1
-
-export type GuardrailAsked = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "guardrail.asked"
-  location?: LocationRef
-  data: {
-    id: string
-    rootSessionID: string
-    sessionID: string
-    action: string
-    resources: Array<string>
-    ruleIDs: Array<string>
-    reason: string
-    standard: boolean
-    hardReview?: boolean
-    risk?: GuardrailRisk
-    metadata?: { [x: string]: JsonValue }
-  }
-}
-
 export type SessionCapturedChangesPage = { data: Array<SessionCapturedChangesInput>; next?: number }
 
 export type ModelCost = {
@@ -1851,6 +2197,26 @@ export type ModelCost = {
   input: MoneyUSDPerMillionTokens
   output: MoneyUSDPerMillionTokens
   cache: { read: MoneyUSDPerMillionTokens; write: MoneyUSDPerMillionTokens }
+}
+
+export type UsageForecastQuota = {
+  providerID: string
+  profile?: ModelProfileName
+  windowID: string
+  unit: ProviderUsageUnit
+  source: ProviderUsageSource
+  stability: ProviderUsageStability
+  updatedAt: number
+  state: "estimated" | "insufficient" | "exhausted" | "unlimited"
+  method?: "quota-delta-ema" | "window-mean"
+  evidence: "low" | "medium" | "insufficient"
+  reason?: string
+  observedFrom?: number
+  observedTo?: number
+  ratePerHour?: number
+  exhaustionAt?: number
+  projectedUsedAtReset?: number
+  pace?: UsageForecastPace
 }
 
 export type IntegrationTextPrompt = {
@@ -1900,121 +2266,6 @@ export type ProjectInventoryResponse = { data: Array<ProjectInventoryEntry>; cur
 
 export type ProjectDirectories = Array<ProjectDirectory>
 
-export type FormNumberField = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen>
-  type: "number"
-  minimum?: number | "Infinity" | "-Infinity" | "NaN"
-  maximum?: number | "Infinity" | "-Infinity" | "NaN"
-  default?: number | "Infinity" | "-Infinity" | "NaN"
-}
-
-export type FormIntegerField = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen>
-  type: "integer"
-  minimum?: number | "Infinity" | "-Infinity" | "NaN"
-  maximum?: number | "Infinity" | "-Infinity" | "NaN"
-  default?: number | "Infinity" | "-Infinity" | "NaN"
-}
-
-export type FormBooleanField = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen>
-  type: "boolean"
-  default?: boolean
-}
-
-export type FormStringField = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen>
-  type: "string"
-  format?: "email" | "uri" | "date" | "date-time"
-  minLength?: number
-  maxLength?: number
-  pattern?: string
-  placeholder?: string
-  default?: string
-  options?: Array<FormOption>
-  custom?: boolean
-}
-
-export type FormMultiselectField = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen>
-  type: "multiselect"
-  options: Array<FormOption>
-  minItems?: number
-  maxItems?: number
-  custom?: boolean
-  default?: Array<string>
-}
-
-export type FormAnswer = { [x: string]: FormValue }
-
-export type PermissionRequest = {
-  id: string
-  sessionID: string
-  action: string
-  resources: Array<string>
-  save?: Array<string>
-  metadata?: { [x: string]: JsonValue }
-  source?: PermissionSource
-}
-
-export type PermissionAsked = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "permission.asked"
-  location?: LocationRef
-  data: {
-    id: string
-    sessionID: string
-    action: string
-    resources: Array<string>
-    save?: Array<string>
-    metadata?: { [x: string]: any }
-    source?: PermissionSource
-  }
-}
-
-export type PermissionReplied = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "permission.replied"
-  location?: LocationRef
-  data: { sessionID: string; requestID: string; reply: PermissionReply }
-}
-
-export type GuardrailReplied = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "guardrail.replied"
-  location?: LocationRef
-  data: { rootSessionID: string; sessionID: string; requestID: string; reply: GuardrailReply }
-}
-
 export type GuardrailDecided = {
   id: string
   created: number
@@ -2049,87 +2300,21 @@ export type Pty = {
   limits: { maxRuntimeSeconds: number; maxRetainedBytes: number; maxInputBytes: number }
 }
 
-export type QuestionInfo = {
-  question: string
-  header: string
-  options: Array<QuestionOption>
-  multiple?: boolean
-  custom?: boolean
-}
-
-export type QuestionReplied = {
+export type ProviderQuotaPace = {
   id: string
   created: number
   metadata?: { [x: string]: any }
   sourceEpoch?: string
-  type: "question.replied"
+  type: "provider.quota.pace"
   location?: LocationRef
-  data: { sessionID: string; requestID: string; answers: Array<QuestionAnswer> }
-}
-
-export type FormStringField1 = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen1>
-  type: "string"
-  format?: "email" | "uri" | "date" | "date-time"
-  minLength?: number
-  maxLength?: number
-  pattern?: string
-  placeholder?: string
-  default?: string
-  options?: Array<FormOption>
-  custom?: boolean
-}
-
-export type FormNumberField1 = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen1>
-  type: "number"
-  minimum?: number
-  maximum?: number
-  default?: number
-}
-
-export type FormIntegerField1 = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen1>
-  type: "integer"
-  minimum?: number
-  maximum?: number
-  default?: number
-}
-
-export type FormBooleanField1 = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen1>
-  type: "boolean"
-  default?: boolean
-}
-
-export type FormMultiselectField1 = {
-  key: string
-  title?: string
-  description?: string
-  required?: boolean
-  when?: Array<FormWhen1>
-  type: "multiselect"
-  options: Array<FormOption>
-  minItems?: number
-  maxItems?: number
-  custom?: boolean
-  default?: Array<string>
+  data: {
+    providerID: string
+    windowID: string
+    milestone: ProviderUsagePaceMilestone
+    resetAt: number
+    title: string
+    body: string
+  }
 }
 
 export type SessionStatus2 = {
@@ -2248,7 +2433,16 @@ export type BrowserElement = {
   destination?: BrowserPage
 }
 
-export type KeepAwakeStatus = { state: KeepAwakeState; message?: string }
+export type ModelIncidentReport = { rows: Array<ModelIncidentReportRow>; groups: number }
+
+export type KeepAwakeStatus = {
+  state: KeepAwakeState
+  manual?: boolean
+  lid?: "off" | "on" | "held" | "unsupported" | "error"
+  system?: "off" | "on" | "held" | "setup" | "unsupported" | "error"
+  sleepHold?: boolean
+  message?: string
+}
 
 export type ConfigDiagnostic = {
   path: string
@@ -2256,6 +2450,14 @@ export type ConfigDiagnostic = {
   jsonPath?: string
   failClosed?: boolean
   message: string
+}
+
+export type McpEventsEventDefinition = {
+  name: McpEventsName
+  description: string
+  delivery: Array<"webhook">
+  inputSchema: McpEventsJsonSchemaObject
+  payloadSchema: McpEventsJsonSchemaObject
 }
 
 export type TelemetryPage = { data: Array<{ receivedAt: number; sample: TelemetrySample }>; cursor: { next?: string } }
@@ -2269,7 +2471,15 @@ export type SessionMessageModelSelected = {
   previous?: ModelRef
 }
 
-export type SessionGenerationSpeed = { model: ModelRef; tokens: number; durationNs: number; tokensPerSecond: number }
+export type SessionMessageAssistantReroute = { from: ModelRef; model: ModelRef; error: SessionStructuredError }
+
+export type SessionGenerationSpeed = {
+  model: ModelRef
+  tokens: number
+  durationNs: number
+  tokensPerSecond: number
+  estimated?: boolean
+}
 
 export type ProviderRequestSummary = {
   logical: number
@@ -2318,6 +2528,7 @@ export type SessionOrchestrationTask = {
   revision: number
   time: { created: number; updated: number }
   pinnedAt?: number
+  stoppedRecovery?: { itemID: SessionReviewID }
 }
 
 export type CommandInfo = {
@@ -2339,6 +2550,38 @@ export type SessionModelSelected = {
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: { sessionID: string; model: ModelRef }
+}
+
+export type SessionDecisionAudited = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.decision.audited"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    purpose: "permission" | "guardrail" | "answer" | "advisory"
+    authority?: GuardrailAuthority
+    agent: string
+    model?: ModelRef
+    route?: string
+    outcome: "succeeded" | "failed" | "cancelled"
+    reason?: DecisionFailureReason
+    fingerprint: string
+    invocationKey?: string
+    attempts: number
+    answers?: Array<{
+      name: string
+      type: "predicate" | "choice" | "score" | "text" | "refusal"
+      confidence: number
+      answer?: boolean
+      choice?: string | boolean
+      score?: number
+      length?: number
+    }>
+  }
 }
 
 export type SessionTaskUpdated = {
@@ -2364,17 +2607,20 @@ export type SessionTaskUpdated = {
           promptDigest: string
           background: boolean
           delivery: "steer" | "queue"
+          usageAnchor?: UsageAnchorRef
         }
       | { type: "started" }
       | { type: "backgrounded" }
       | { type: "progressed"; progress: SessionOrchestrationProgress }
       | { type: "question_asked"; question: SessionOrchestrationQuestion1 }
       | { type: "question_answered"; answer: SessionOrchestrationAnswer }
+      | { type: "question_timed_out"; questionID: string }
       | { type: "cancel_requested" }
       | { type: "cancelled" }
       | { type: "completed"; excerpt?: string }
       | { type: "failed"; error: string; excerpt?: string }
       | { type: "lost"; excerpt?: string }
+      | { type: "resumed" }
   }
 }
 
@@ -2389,7 +2635,54 @@ export type SessionStepStarted = {
   data: { sessionID: string; assistantMessageID: string; agent: string; model: ModelRef; snapshot?: string }
 }
 
+export type SessionStepRerouted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.step.rerouted"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; assistantMessageID: string; model: ModelRef; error: SessionStructuredError }
+}
+
+export type ModelIncidentItem = {
+  id: ModelIncidentID
+  time: number
+  kind: ModelIncidentKind
+  category: string
+  ruleIDs: Array<string>
+  agent: string
+  variant?: string
+  profile?: ModelProfileName
+  target?: ModelRef
+  decidedBy?: ModelIncidentDecidedBy
+}
+
 export type PermissionRuleset = Array<PermissionRule>
+
+export type UsageAccountingPromptCost = {
+  anchor: UsageAnchorRef
+  status: "settled" | "so-far"
+  attribution: "complete" | "partial" | "unattributed"
+  history: "retained" | "partial"
+  total: UsageAccountingBreakdown
+  main: UsageAccountingBreakdown
+  children: UsageAccountingBreakdown
+  helpers: Array<UsageAccountingHelper>
+}
+
+export type UsageAccountingTaskCost = {
+  sessionID: string
+  usageAnchor?: UsageAnchorRef
+  status: "settled" | "so-far"
+  attribution: "complete" | "partial" | "unattributed"
+  history: "retained" | "partial"
+  total: UsageAccountingBreakdown
+  main: UsageAccountingBreakdown
+  children: UsageAccountingBreakdown
+  helpers: Array<UsageAccountingHelper>
+}
 
 export type SessionRevertStaged = {
   id: string
@@ -2440,7 +2733,6 @@ export type SessionToolProgress = {
   metadata?: { [x: string]: any }
   sourceEpoch?: string
   type: "session.tool.progress"
-  durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
   data: {
     sessionID: string
@@ -2532,20 +2824,156 @@ export type SessionCompactionHistory = {
   totalSavedTokens: number
 }
 
-export type SessionAutonomyState = {
+export type SessionAutonomyView = {
   mode: SessionAutonomyMode
-  yolo: SessionAutonomyYoloLevel | boolean
+  yolo: SessionAutonomyYolo
+  autoPermission?: boolean | null
+  autoGuardrail?: boolean | null
+  autoAnswer?: boolean | null
   goal?: SessionAutonomyGoal | null
+  sleep?: {} | null
+  effective: SessionAutonomyEffective
 }
 
-export type GuardrailStatus1 = {
-  rootSessionID: string
-  profile: string
-  customRules: number
-  approvals: number
-  blocked: number
-  counters: Array<GuardrailCounter>
-  invalidFiles: Array<string>
+export type GuardrailEscalation = {
+  authority?: GuardrailAuthority
+  reason?: GuardrailEscalationReason
+  choice?: GuardrailDecisionChoice
+  confidence?: number
+  grades?: Array<GuardrailGrade>
+}
+
+export type SessionGuardrailEscalated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.guardrail.escalated"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    requestID: string
+    authority?: GuardrailAuthority
+    reason?: GuardrailEscalationReason
+    choice?: GuardrailDecisionChoice
+    confidence?: number
+    grades?: Array<GuardrailGrade>
+    ruleIDs?: Array<string>
+    source?: GuardrailSource
+  }
+}
+
+export type SessionGuardrailDecided = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.guardrail.decided"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    reviewSessionID: string
+    requestID: string
+    reply: GuardrailReply
+    authority?: GuardrailAuthority
+    choice?: GuardrailDecisionChoice
+    grades?: Array<GuardrailGrade>
+    confidence?: number
+    ruleIDs?: Array<string>
+    source?: GuardrailSource
+  }
+}
+
+export type SessionPermissionAssessed = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.permission.assessed"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: {
+    sessionID: string
+    requestID: string
+    outcome: "allow" | "deny" | "escalate"
+    via: "auto-permission" | "baseline" | "yolo"
+    reply?: PermissionReply
+    authority?: GuardrailAuthority
+    reason?: GuardrailEscalationReason
+    choice?: GuardrailDecisionChoice
+    confidence?: number
+    grades?: Array<GuardrailGrade>
+    source?: GuardrailSource
+  }
+}
+
+export type GuardrailReplied = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "guardrail.replied"
+  location?: LocationRef
+  data: {
+    rootSessionID: string
+    sessionID: string
+    requestID: string
+    reply: GuardrailReply
+    decidedBy?: "decision-model"
+    authority?: GuardrailAuthority
+    choice?: GuardrailDecisionChoice
+    confidence?: GuardrailConfidence
+    grades?: Array<GuardrailGrade>
+  }
+}
+
+export type FormField =
+  | FormStringField
+  | FormNumberField
+  | FormIntegerField
+  | FormBooleanField
+  | FormMultiselectField
+  | FormExternalField
+
+export type SessionReviewQuestionPayload = { type: "question"; questions: Array<QuestionInfo> }
+
+export type QuestionAsked = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "question.asked"
+  location?: LocationRef
+  data: { id: string; sessionID: string; questions: Array<QuestionInfo>; tool?: QuestionTool }
+}
+
+export type QuestionRequest = { id: string; sessionID: string; questions: Array<QuestionInfo>; tool?: QuestionTool }
+
+export type SessionReviewDecision =
+  | { kind: "question"; answers: FormAnswer | Array<QuestionAnswer> }
+  | { kind: "subagent_question"; text: string; data?: JsonValue }
+  | { kind: "guardrail"; reply: GuardrailReply }
+  | { kind: "permission"; reply: PermissionReply }
+  | { kind: "recovery"; choice: "continue" | "stop" }
+  | { kind: "question" | "subagent_question"; dismissed: true }
+
+export type FormState =
+  | { status: "pending" }
+  | { status: "answered"; answer: FormAnswer }
+  | { status: "cancelled" }
+  | { status: "timed_out"; seconds: number }
+  | { status: "deferred"; itemID: SessionReviewID }
+
+export type FormReplied = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "form.replied"
+  location?: LocationRef
+  data: { id: string; sessionID: string; answer: FormAnswer }
 }
 
 export type ModelInfo = {
@@ -2593,32 +3021,19 @@ export type ModelDefault = {
   selection: ModelRef
 }
 
+export type UsageForecastInfo = {
+  asOf: number
+  localScope: "backend" | "location"
+  localRates?: Array<UsageForecastLocalRate>
+  quotas?: Array<UsageForecastQuota>
+}
+
 export type IntegrationOAuthMethod = {
   id: string
   type: "oauth"
   label: string
   prompts?: Array<IntegrationTextPrompt | IntegrationSelectPrompt>
   remote?: boolean
-}
-
-export type FormField =
-  | FormStringField
-  | FormNumberField
-  | FormIntegerField
-  | FormBooleanField
-  | FormMultiselectField
-  | FormExternalField
-
-export type FormState = { status: "pending" } | { status: "answered"; answer: FormAnswer } | { status: "cancelled" }
-
-export type FormReplied = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "form.replied"
-  location?: LocationRef
-  data: { id: string; sessionID: string; answer: FormAnswer }
 }
 
 export type PtyCreated = {
@@ -2640,26 +3055,6 @@ export type PtyUpdated = {
   location?: LocationRef
   data: { info: Pty }
 }
-
-export type QuestionAsked = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "question.asked"
-  location?: LocationRef
-  data: { id: string; sessionID: string; questions: Array<QuestionInfo>; tool?: QuestionTool }
-}
-
-export type QuestionRequest = { id: string; sessionID: string; questions: Array<QuestionInfo>; tool?: QuestionTool }
-
-export type FormField1 =
-  | FormStringField1
-  | FormNumberField1
-  | FormIntegerField1
-  | FormBooleanField1
-  | FormMultiselectField1
-  | FormExternalField
 
 export type ReferenceInfo = {
   name: string
@@ -2770,13 +3165,22 @@ export type IsolatedBrowserObservation = {
   instanceID: string
 }
 
-export type SessionGenerationSpeedHistory = { latest?: SessionGenerationSpeed; recent: Array<SessionGenerationSpeed> }
+export type McpEventsListResult = { events: Array<McpEventsEventDefinition> }
+
+export type SessionGenerationSpeedHistory = {
+  model?: ModelRef
+  unreportedReason?: string
+  latest?: SessionGenerationSpeed
+  recent: Array<SessionGenerationSpeed>
+}
 
 export type SessionOrchestrationPage = {
   data: Array<SessionOrchestrationTask>
   summary: SessionOrchestrationSummary
   cursor: { previous?: string; next?: string }
 }
+
+export type ModelIncidentRecent = { items: Array<ModelIncidentItem> }
 
 export type AgentInfo = {
   id: string
@@ -2842,6 +3246,18 @@ export type ProjectArtifactAgentDefinition = {
   permissions: PermissionRuleset
 }
 
+export type UsageAccountingPromptCosts = {
+  units: Array<UsageAccountingPromptCost>
+  unattributed: UsageAccountingBreakdown
+  history: "retained" | "partial"
+}
+
+export type UsageAccountingTaskCosts = {
+  tasks: Array<UsageAccountingTaskCost>
+  total: UsageAccountingBreakdown
+  history: "retained" | "partial"
+}
+
 export type SessionMessageUser = {
   id: string
   metadata?: { [x: string]: JsonValue }
@@ -2881,17 +3297,77 @@ export type SessionMessageAssistantTool = {
   time: { created: number; ran?: number; completed?: number }
 }
 
-export type GuardrailStatus = GuardrailStatus1
+export type PermissionRequest = {
+  id: string
+  sessionID: string
+  action: string
+  resources: Array<string>
+  save?: Array<string>
+  metadata?: { [x: string]: JsonValue }
+  source?: PermissionSource
+  escalation?: GuardrailEscalation
+}
+
+export type PermissionAsked = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "permission.asked"
+  location?: LocationRef
+  data: {
+    id: string
+    sessionID: string
+    action: string
+    resources: Array<string>
+    save?: Array<string>
+    metadata?: { [x: string]: any }
+    source?: PermissionSource
+    escalation?: GuardrailEscalation
+  }
+}
+
+export type GuardrailAsked = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "guardrail.asked"
+  location?: LocationRef
+  data: {
+    id: string
+    rootSessionID: string
+    sessionID: string
+    action: string
+    resources: Array<string>
+    ruleIDs: Array<string>
+    reason: string
+    standard: boolean
+    hardReview?: boolean
+    risk?: GuardrailRisk
+    escalation?: GuardrailEscalation
+    metadata?: { [x: string]: JsonValue }
+  }
+}
+
+export type FormFields = [FormField, ...Array<FormField>]
+
+export type SessionReviewDecided = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.review.decided"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; itemID: SessionReviewID; decision: SessionReviewDecision }
+}
 
 export type IntegrationMethod =
   | IntegrationOAuthMethod
   | IntegrationCommandMethod
   | IntegrationKeyMethod
   | IntegrationEnvMethod
-
-export type FormFields = [FormField, ...Array<FormField>]
-
-export type FormFields1 = [FormField1, ...Array<FormField1>]
 
 export type ProjectArtifactPromotionPreview = {
   artifact: ProjectArtifactArtifactSummary
@@ -2963,7 +3439,14 @@ export type SessionMessageAssistant = {
   }
   error?: SessionStructuredError
   retry?: SessionMessageAssistantRetry
+  reroutes?: Array<SessionMessageAssistantReroute>
 }
+
+export type SessionReviewFormPayload = { type: "form"; title: string; fields: FormFields; questionTool?: true }
+
+export type FormInfo = { id: string; sessionID: string; title: string; metadata?: FormMetadata; fields: FormFields }
+
+export type FormInfo1 = { id: string; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields }
 
 export type IntegrationInfo = {
   id: string
@@ -2971,10 +3454,6 @@ export type IntegrationInfo = {
   methods: Array<IntegrationMethod>
   connections: Array<ConnectionInfo>
 }
-
-export type FormInfo = { id: string; sessionID: string; title: string; metadata?: FormMetadata; fields: FormFields }
-
-export type FormInfo1 = { id: string; sessionID: string; title: string; metadata?: FormMetadata1; fields: FormFields1 }
 
 export type SessionDiagnosticsUpdated = {
   id: string
@@ -3023,6 +3502,91 @@ export type SessionMessageInfo =
   | SessionMessageAssistant
   | SessionMessageCompaction
 
+export type SessionReviewPayload =
+  | SessionReviewFormPayload
+  | SessionReviewQuestionPayload
+  | SessionReviewSubagentQuestionPayload
+  | SessionReviewGuardrailPayload
+  | SessionReviewPermissionPayload
+  | SessionReviewRecoveryPayload
+
+export type SessionReviewItem =
+  | {
+      itemID: SessionReviewID
+      kind: "question"
+      reason: SessionReviewReason
+      choice?: string
+      confidence?: GuardrailConfidence
+      grades?: Array<GuardrailGrade>
+      origin: SessionReviewOrigin
+      payload: SessionReviewFormPayload | SessionReviewQuestionPayload
+      sessionID: string
+      rootSessionID: string
+      sessionTitle: string
+      created: number
+      child?: { agent: string; description: string }
+    }
+  | {
+      itemID: SessionReviewID
+      kind: "subagent_question"
+      reason: SessionReviewReason
+      choice?: string
+      confidence?: GuardrailConfidence
+      grades?: Array<GuardrailGrade>
+      origin: SessionReviewOrigin
+      payload: SessionReviewSubagentQuestionPayload1
+      sessionID: string
+      rootSessionID: string
+      sessionTitle: string
+      created: number
+      child?: { agent: string; description: string }
+    }
+  | {
+      itemID: SessionReviewID
+      kind: "guardrail"
+      reason: SessionReviewReason
+      choice?: string
+      confidence?: GuardrailConfidence
+      grades?: Array<GuardrailGrade>
+      origin: SessionReviewOrigin
+      payload: SessionReviewGuardrailPayload
+      sessionID: string
+      rootSessionID: string
+      sessionTitle: string
+      created: number
+      child?: { agent: string; description: string }
+    }
+  | {
+      itemID: SessionReviewID
+      kind: "permission"
+      reason: SessionReviewReason
+      choice?: string
+      confidence?: GuardrailConfidence
+      grades?: Array<GuardrailGrade>
+      origin: SessionReviewOrigin
+      payload: SessionReviewPermissionPayload
+      sessionID: string
+      rootSessionID: string
+      sessionTitle: string
+      created: number
+      child?: { agent: string; description: string }
+    }
+  | {
+      itemID: SessionReviewID
+      kind: "recovery"
+      reason: SessionReviewReason
+      choice?: string
+      confidence?: GuardrailConfidence
+      grades?: Array<GuardrailGrade>
+      origin: SessionReviewOrigin
+      payload: SessionReviewRecoveryPayload
+      sessionID: string
+      rootSessionID: string
+      sessionTitle: string
+      created: number
+      child?: { agent: string; description: string }
+    }
+
 export type FormCreated = {
   id: string
   created: number
@@ -3034,6 +3598,28 @@ export type FormCreated = {
 }
 
 export type ProjectArtifactApiListItem = ProjectArtifactArtifactSummary | ProjectArtifactApiTrashSummary
+
+export type SessionInputAdmitted = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.input.admitted"
+  durable: { aggregateID: string; seq: number; version: 1 }
+  location?: LocationRef
+  data: { sessionID: string; inputID: string; input: SessionPendingMessage; causedBy?: UsageAnchorRef }
+}
+
+export type SessionProjection = {
+  sourceEpoch: string
+  session: SessionInfo
+  messages: Array<SessionMessageInfo>
+  watermark: EventLogSynced
+  generationSpeed?: SessionGenerationSpeedHistory | null
+  before?: string | null
+}
+
+export type SessionMessagesResponse = { data: Array<SessionMessageInfo> }
 
 export type SessionLogItem =
   | {
@@ -3096,6 +3682,160 @@ export type SessionLogItem =
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
       data: { sessionID: string; oldProjectID: string; newProjectID: string }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.guardrail.dismissed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; reviewSessionID: string; ruleID: string; confidence: number; source?: GuardrailSource }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.guardrail.escalated"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        requestID: string
+        authority?: GuardrailAuthority
+        reason?: GuardrailEscalationReason
+        choice?: GuardrailDecisionChoice
+        confidence?: number
+        grades?: Array<GuardrailGrade>
+        ruleIDs?: Array<string>
+        source?: GuardrailSource
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.guardrail.decided"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        reviewSessionID: string
+        requestID: string
+        reply: GuardrailReply
+        authority?: GuardrailAuthority
+        choice?: GuardrailDecisionChoice
+        grades?: Array<GuardrailGrade>
+        confidence?: number
+        ruleIDs?: Array<string>
+        source?: GuardrailSource
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.decision.audited"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        purpose: "permission" | "guardrail" | "answer" | "advisory"
+        authority?: GuardrailAuthority
+        agent: string
+        model?: ModelRef
+        route?: string
+        outcome: "succeeded" | "failed" | "cancelled"
+        reason?: DecisionFailureReason
+        fingerprint: string
+        invocationKey?: string
+        attempts: number
+        answers?: Array<{
+          name: string
+          type: "predicate" | "choice" | "score" | "text" | "refusal"
+          confidence: number
+          answer?: boolean
+          choice?: string | boolean
+          score?: number
+          length?: number
+        }>
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.permission.assessed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        requestID: string
+        outcome: "allow" | "deny" | "escalate"
+        via: "auto-permission" | "baseline" | "yolo"
+        reply?: PermissionReply
+        authority?: GuardrailAuthority
+        reason?: GuardrailEscalationReason
+        choice?: GuardrailDecisionChoice
+        confidence?: number
+        grades?: Array<GuardrailGrade>
+        source?: GuardrailSource
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.review.deferred"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: {
+        sessionID: string
+        itemID: SessionReviewID
+        kind: SessionReviewKind
+        reason: SessionReviewReason
+        choice?: string
+        confidence?: GuardrailConfidence
+        grades?: Array<GuardrailGrade>
+        origin: SessionReviewOrigin
+        payload: SessionReviewPayload
+      }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.review.decided"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; itemID: SessionReviewID; decision: SessionReviewDecision }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.review.withdrawn"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; itemID: SessionReviewID; reason: "reverted" | "task_closed" }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
+      type: "session.review.consumed"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; itemID: SessionReviewID }
     }
   | {
       id: string
@@ -3195,7 +3935,7 @@ export type SessionLogItem =
       type: "session.input.admitted"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
-      data: { sessionID: string; inputID: string; input: SessionPendingMessage }
+      data: { sessionID: string; inputID: string; input: SessionPendingMessage; causedBy?: UsageAnchorRef }
     }
   | {
       id: string
@@ -3300,17 +4040,20 @@ export type SessionLogItem =
               promptDigest: string
               background: boolean
               delivery: "steer" | "queue"
+              usageAnchor?: UsageAnchorRef
             }
           | { type: "started" }
           | { type: "backgrounded" }
           | { type: "progressed"; progress: SessionOrchestrationProgress }
           | { type: "question_asked"; question: SessionOrchestrationQuestion1 }
           | { type: "question_answered"; answer: SessionOrchestrationAnswer }
+          | { type: "question_timed_out"; questionID: string }
           | { type: "cancel_requested" }
           | { type: "cancelled" }
           | { type: "completed"; excerpt?: string }
           | { type: "failed"; error: string; excerpt?: string }
           | { type: "lost"; excerpt?: string }
+          | { type: "resumed" }
       }
     }
   | {
@@ -3431,6 +4174,16 @@ export type SessionLogItem =
       created: number
       metadata?: { [x: string]: any }
       sourceEpoch: string
+      type: "session.step.rerouted"
+      durable: { aggregateID: string; seq: number; version: 1 }
+      location?: LocationRef
+      data: { sessionID: string; assistantMessageID: string; model: ModelRef; error: SessionStructuredError }
+    }
+  | {
+      id: string
+      created: number
+      metadata?: { [x: string]: any }
+      sourceEpoch: string
       type: "session.text.started"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
@@ -3520,22 +4273,6 @@ export type SessionLogItem =
       created: number
       metadata?: { [x: string]: any }
       sourceEpoch: string
-      type: "session.tool.progress"
-      durable: { aggregateID: string; seq: number; version: 1 }
-      location?: LocationRef
-      data: {
-        sessionID: string
-        assistantMessageID: string
-        callID: string
-        structured: { [x: string]: any }
-        content: Array<LLMToolContent>
-      }
-    }
-  | {
-      id: string
-      created: number
-      metadata?: { [x: string]: any }
-      sourceEpoch: string
       type: "session.tool.success"
       durable: { aggregateID: string; seq: number; version: 1 }
       location?: LocationRef
@@ -3602,7 +4339,7 @@ export type SessionLogItem =
       type: "session.compaction.admitted"
       durable: { aggregateID: string; seq: number; version: 2 }
       location?: LocationRef
-      data: { sessionID: string; jobID: string; pressure?: SessionCompactionPressure }
+      data: { sessionID: string; jobID: string; pressure?: SessionCompactionPressure; usageAnchor?: UsageAnchorRef }
     }
   | {
       id: string
@@ -3684,27 +4421,26 @@ export type SessionLogItem =
     }
   | { type: "log.synced"; aggregateID: string; seq?: number; sourceEpoch: string }
 
-export type SessionInputAdmitted = {
+export type SessionReviewDeferred = {
   id: string
   created: number
   metadata?: { [x: string]: any }
   sourceEpoch?: string
-  type: "session.input.admitted"
+  type: "session.review.deferred"
   durable: { aggregateID: string; seq: number; version: 1 }
   location?: LocationRef
-  data: { sessionID: string; inputID: string; input: SessionPendingMessage }
+  data: {
+    sessionID: string
+    itemID: SessionReviewID
+    kind: SessionReviewKind
+    reason: SessionReviewReason
+    choice?: string
+    confidence?: GuardrailConfidence
+    grades?: Array<GuardrailGrade>
+    origin: SessionReviewOrigin
+    payload: SessionReviewPayload
+  }
 }
-
-export type SessionProjection = {
-  sourceEpoch: string
-  session: SessionInfo
-  messages: Array<SessionMessageInfo>
-  watermark: EventLogSynced
-  generationSpeed?: SessionGenerationSpeedHistory | null
-  before?: string | null
-}
-
-export type SessionMessagesResponse = { data: Array<SessionMessageInfo> }
 
 export type ServerEvent =
   | ModelsDevRefreshed
@@ -3717,6 +4453,15 @@ export type ServerEvent =
   | SessionModelSelected
   | SessionDaybreakSet
   | SessionProjectArtifactsEnded
+  | SessionGuardrailDismissed
+  | SessionGuardrailEscalated
+  | SessionGuardrailDecided
+  | SessionDecisionAudited
+  | SessionPermissionAssessed
+  | SessionReviewDeferred
+  | SessionReviewDecided
+  | SessionReviewWithdrawn
+  | SessionReviewConsumed
   | SessionMoved
   | SessionRenamed
   | SessionUsageUpdated
@@ -3747,6 +4492,7 @@ export type ServerEvent =
   | SessionStepStarted
   | SessionStepEnded
   | SessionStepFailed
+  | SessionStepRerouted
   | SessionTextStarted
   | SessionTextDelta
   | SessionTextEnded
@@ -3774,9 +4520,11 @@ export type ServerEvent =
   | ReferenceUpdated
   | PermissionAsked
   | PermissionReplied
+  | PermissionDeferred
   | GuardrailAsked
   | GuardrailReplied
   | GuardrailDecided
+  | GuardrailDeferred
   | PluginAdded
   | PluginUpdated
   | ProjectDirectoriesUpdated
@@ -3793,10 +4541,15 @@ export type ServerEvent =
   | QuestionAsked
   | QuestionReplied
   | QuestionRejected
+  | QuestionTimedOut
+  | QuestionDeferred
   | FormCreated
   | FormReplied
   | FormCancelled
+  | FormTimedOut
+  | FormDeferred
   | TodoUpdated
+  | ProviderQuotaPace
   | SessionStatus2
   | SessionIdle
   | TuiPromptAppend
@@ -4104,6 +4857,41 @@ export type ArtifactUnavailable = {
 export const isArtifactUnavailable = (value: unknown): value is ArtifactUnavailable =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ArtifactUnavailable"
 
+export type ReviewItemNotFoundError = {
+  readonly _tag: "ReviewItemNotFoundError"
+  readonly itemID: string
+  readonly message: string
+}
+export const isReviewItemNotFoundError = (value: unknown): value is ReviewItemNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ReviewItemNotFoundError"
+
+export type McpEventsFailure = {
+  readonly _tag: "McpEvents.Failure"
+  readonly category: "invalid_params" | "callback_endpoint" | "unauthorized" | "unavailable"
+  readonly reason:
+    | "invalid_name"
+    | "invalid_arguments"
+    | "invalid_delivery"
+    | "invalid_secret"
+    | "invalid_ttl"
+    | "invalid_cursor"
+    | "session_not_found"
+    | "challenge_failed"
+    | "timeout"
+    | "endpoint_unreachable"
+    | "endpoint_rejected"
+    | "payload_too_large"
+    | "unauthorized_principal"
+    | "grant_expired"
+    | "grant_revoked"
+    | "principal_scope_mismatch"
+    | "authorization_unavailable"
+    | "secure_storage_unavailable"
+    | "service_unavailable"
+}
+export const isMcpEventsFailure = (value: unknown): value is McpEventsFailure =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "McpEvents.Failure"
+
 export type HealthGetOutput = ServiceHealth
 
 export type HealthStopInput = { readonly instanceID: { readonly instanceID: string }["instanceID"] }
@@ -4119,6 +4907,14 @@ export type ServerTelemetryAppendInput = {
           readonly kind: "request"
           readonly at: string
           readonly operation:
+            | "artifact.demo.preview"
+            | "local.app.register"
+            | "local.app.list"
+            | "local.app.revoke"
+            | "local.app.open"
+            | "local.app.status"
+            | "local.app.http"
+            | "artifact.demo.export"
             | "provider.auth.list"
             | "provider.auth.key"
             | "provider.auth.begin"
@@ -4162,6 +4958,8 @@ export type ServerTelemetryAppendInput = {
             | "session.guardrail.status"
             | "session.guardrail.request.list"
             | "session.guardrail.reply"
+            | "session.review.list"
+            | "session.review.decide"
             | "session.form.list"
             | "session.form.reply"
             | "session.form.cancel"
@@ -4183,6 +4981,15 @@ export type ServerTelemetryAppendInput = {
             | "usage.providers"
             | "usage.summary"
             | "usage.report"
+            | "session.usageReport"
+            | "session.promptCosts"
+            | "session.taskCosts"
+            | "usage.forecast"
+            | "incident.report"
+            | "incident.recent"
+            | "incident.guidance"
+            | "incident.guidance.get"
+            | "incident.guidance.clear"
             | "machine.keepAwake.get"
             | "machine.keepAwake.set"
           readonly outcome: "ok" | "failed" | "unknown" | "unavailable"
@@ -4463,20 +5270,68 @@ export type SessionDiagnosticsOutput = { data?: SessionCacheDiagnostics | null }
 
 export type SessionAutonomyGetInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
-export type SessionAutonomyGetOutput = { data: SessionAutonomyState }["data"]
+export type SessionAutonomyGetOutput = { data: SessionAutonomyView }["data"]
 
 export type SessionAutonomySetInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly payload:
     | {
-        readonly yolo?: (0 | 1 | 2 | 3) | boolean | null
+        readonly yolo?: boolean | null
+        readonly autoPermission?: never | null
+        readonly autoGuardrail?: never | null
+        readonly autoAnswer?: never | null
+        readonly sleep?: never | null
         readonly goal: string | true | null
         readonly maxNoProgress?: number | null
       }
-    | { readonly yolo: (0 | 1 | 2 | 3) | boolean; readonly goal?: never | null }
+    | {
+        readonly yolo: boolean
+        readonly autoPermission?: never | null
+        readonly autoGuardrail?: never | null
+        readonly autoAnswer?: never | null
+        readonly sleep?: never | null
+        readonly goal?: never | null
+        readonly maxNoProgress?: never | null
+      }
+    | {
+        readonly yolo?: never | null
+        readonly autoPermission?: never | null
+        readonly autoGuardrail?: never | null
+        readonly autoAnswer?: never | null
+        readonly sleep: boolean
+        readonly goal?: never | null
+        readonly maxNoProgress?: never | null
+      }
+    | {
+        readonly yolo?: never | null
+        readonly autoPermission?: never | null
+        readonly autoGuardrail?: never | null
+        readonly autoAnswer: boolean
+        readonly sleep?: never | null
+        readonly goal?: never | null
+        readonly maxNoProgress?: never | null
+      }
+    | {
+        readonly yolo?: never | null
+        readonly autoPermission: boolean
+        readonly autoGuardrail?: never | null
+        readonly autoAnswer?: never | null
+        readonly sleep?: never | null
+        readonly goal?: never | null
+        readonly maxNoProgress?: never | null
+      }
+    | {
+        readonly yolo?: never | null
+        readonly autoPermission?: never | null
+        readonly autoGuardrail: boolean
+        readonly autoAnswer?: never | null
+        readonly sleep?: never | null
+        readonly goal?: never | null
+        readonly maxNoProgress?: never | null
+      }
 }
 
-export type SessionAutonomySetOutput = { data: SessionAutonomyState }["data"]
+export type SessionAutonomySetOutput = { data: SessionAutonomyView }["data"]
 
 export type SessionRemoveInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -5098,7 +5953,25 @@ export type SessionUsageOutput = { data: ProviderRequestSummary }["data"]
 export type SessionUsageReportInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly group: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5117,8 +5990,178 @@ export type SessionUsageReportInput = {
       | undefined
     readonly order?: "asc" | "desc" | undefined
   }["group"]
+  readonly providerID?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["providerID"]
+  readonly profile?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["profile"]
+  readonly modelID?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["modelID"]
+  readonly selectedEffort?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["selectedEffort"]
   readonly timeZone?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5138,7 +6181,25 @@ export type SessionUsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["timeZone"]
   readonly from?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5158,7 +6219,25 @@ export type SessionUsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["from"]
   readonly to?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5178,7 +6257,25 @@ export type SessionUsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["to"]
   readonly offset?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5198,7 +6295,25 @@ export type SessionUsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["offset"]
   readonly limit?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5218,7 +6333,25 @@ export type SessionUsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["limit"]
   readonly sort?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5238,7 +6371,25 @@ export type SessionUsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["sort"]
   readonly order?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -5259,7 +6410,70 @@ export type SessionUsageReportInput = {
   }["order"]
 }
 
-export type SessionUsageReportOutput = { data: ProviderRequestReport }["data"]
+export type SessionUsageReportOutput = {
+  data: {
+    group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    rows: Array<{
+      key: string
+      label: string
+      model?: ModelRef
+      dimensions?: ProviderRequestReportDimensions
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      speed?: ProviderRequestSpeed
+    }>
+    total: {
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+    }
+    rowCount: number
+    nextOffset?: number
+  }
+}["data"]
+
+export type SessionPromptCostsInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly inputIDs: { readonly inputIDs: readonly [string, ...Array<string>] }["inputIDs"]
+}
+
+export type SessionPromptCostsOutput = { data: UsageAccountingPromptCosts }["data"]
+
+export type SessionTaskCostsInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly sessionIDs: { readonly sessionIDs: readonly [string, ...Array<string>] }["sessionIDs"]
+}
+
+export type SessionTaskCostsOutput = { data: UsageAccountingTaskCosts }["data"]
 
 export type SessionSkillsInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -5489,7 +6703,37 @@ export type SessionMessageOutput = { data: SessionMessageInfo }["data"]
 
 export type GuardrailStatusInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
-export type GuardrailStatusOutput = { data: GuardrailStatus }["data"]
+export type GuardrailStatusOutput = {
+  data: {
+    rootSessionID: string
+    profile: string
+    customRules: number
+    approvals: number
+    blocked: number
+    counters: Array<{ id: string; current: number; limit: number; scope: "session" | "family" }>
+    invalidFiles: Array<string>
+    dismissals?: Array<{
+      sessionID: string
+      created: number
+      eventID: string
+      ruleID: string
+      confidence: number
+      source?: GuardrailSource
+    }>
+    decisions?: Array<{
+      sessionID: string
+      created: number
+      requestID: string
+      reply: GuardrailReply
+      authority?: GuardrailAuthority
+      choice?: GuardrailDecisionChoice
+      confidence?: number
+      grades?: Array<GuardrailGrade>
+      ruleIDs?: Array<string>
+      source?: GuardrailSource
+    }>
+  }
+}["data"]
 
 export type GuardrailRequestListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -5505,6 +6749,7 @@ export type GuardrailRequestListOutput = {
     standard: boolean
     hardReview?: boolean
     risk?: GuardrailRisk
+    escalation?: GuardrailEscalation
     metadata?: { [x: string]: JsonValue }
   }>
 }["data"]
@@ -5617,6 +6862,22 @@ export type ProviderGetInput = {
 export type ProviderGetOutput = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
   data: ProviderInfo
+}
+
+export type ProviderUsageForecastInput = {
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly localScope: "backend" | "location"
+  }["location"]
+  readonly localScope: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+    readonly localScope: "backend" | "location"
+  }["localScope"]
+}
+
+export type ProviderUsageForecastOutput = {
+  location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
+  data: UsageForecastInfo
 }
 
 export type ProviderUsageListInput = {
@@ -6045,7 +7306,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6069,12 +7330,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6084,12 +7345,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6099,7 +7360,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6112,7 +7373,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6142,7 +7403,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6166,12 +7427,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6181,12 +7442,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6196,7 +7457,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6209,7 +7470,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6246,7 +7507,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6270,12 +7531,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6285,12 +7546,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6300,7 +7561,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6313,7 +7574,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6343,7 +7604,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6367,12 +7628,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6382,12 +7643,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6397,7 +7658,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6410,7 +7671,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6447,7 +7708,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6471,12 +7732,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6486,12 +7747,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6501,7 +7762,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6514,7 +7775,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6544,7 +7805,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6568,12 +7829,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6583,12 +7844,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6598,7 +7859,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6611,7 +7872,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6648,7 +7909,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6672,12 +7933,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6687,12 +7948,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6702,7 +7963,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6715,7 +7976,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6745,7 +8006,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "string"
             readonly format?: "email" | "uri" | "date" | "date-time"
@@ -6769,12 +8030,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "number"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6784,12 +8045,12 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "integer"
-            readonly minimum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly maximum?: number | "Infinity" | "-Infinity" | "NaN"
-            readonly default?: number | "Infinity" | "-Infinity" | "NaN"
+            readonly minimum?: number
+            readonly maximum?: number
+            readonly default?: number
           }
         | {
             readonly key: string
@@ -6799,7 +8060,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "boolean"
             readonly default?: boolean
@@ -6812,7 +8073,7 @@ export type FormCreateInput = {
             readonly when?: ReadonlyArray<{
               readonly key: string
               readonly op: "eq" | "neq"
-              readonly value: string | number | "Infinity" | "-Infinity" | "NaN" | boolean
+              readonly value: string | number | boolean
             }>
             readonly type: "multiselect"
             readonly options: ReadonlyArray<{
@@ -6977,6 +8238,14 @@ export type PermissionReplyInput = {
 }
 
 export type PermissionReplyOutput = void
+
+export type PermissionRejectInput = {
+  readonly sessionID: { readonly sessionID: string; readonly requestID: string }["sessionID"]
+  readonly requestID: { readonly sessionID: string; readonly requestID: string }["requestID"]
+  readonly message?: { readonly message?: string | undefined }["message"]
+}
+
+export type PermissionRejectOutput = void
 
 export type FileReadInput = {
   readonly location?: {
@@ -8556,7 +9825,25 @@ export type UsageGetOutput = { data: ProviderRequestSummary }["data"]
 
 export type UsageReportInput = {
   readonly group: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8575,8 +9862,178 @@ export type UsageReportInput = {
       | undefined
     readonly order?: "asc" | "desc" | undefined
   }["group"]
+  readonly providerID?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["providerID"]
+  readonly profile?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["profile"]
+  readonly modelID?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["modelID"]
+  readonly selectedEffort?: {
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["selectedEffort"]
   readonly timeZone?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8596,7 +10053,25 @@ export type UsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["timeZone"]
   readonly from?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8616,7 +10091,25 @@ export type UsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["from"]
   readonly to?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8636,7 +10129,25 @@ export type UsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["to"]
   readonly offset?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8656,7 +10167,25 @@ export type UsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["offset"]
   readonly limit?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8676,7 +10205,25 @@ export type UsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["limit"]
   readonly sort?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8696,7 +10243,25 @@ export type UsageReportInput = {
     readonly order?: "asc" | "desc" | undefined
   }["sort"]
   readonly order?: {
-    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    readonly providerID?: string | undefined
+    readonly profile?: string | undefined
+    readonly modelID?: string | undefined
+    readonly selectedEffort?: string | undefined
     readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
@@ -8717,7 +10282,165 @@ export type UsageReportInput = {
   }["order"]
 }
 
-export type UsageReportOutput = { data: ProviderRequestReport }["data"]
+export type UsageReportOutput = {
+  data: {
+    group:
+      | "model"
+      | "hour"
+      | "day"
+      | "month"
+      | "session"
+      | "project"
+      | "agent"
+      | "provider"
+      | "provider-profile-model"
+      | "provider-model"
+      | "model-id"
+      | "profile"
+      | "prompt"
+      | "task"
+    rows: Array<{
+      key: string
+      label: string
+      model?: ModelRef
+      dimensions?: ProviderRequestReportDimensions
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+      speed?: ProviderRequestSpeed
+    }>
+    total: {
+      logical: number
+      physical: number
+      helpers: number
+      continued: number
+      fallback: number
+      costCoverage?: ProviderRequestCostCoverage
+      tokens: TokenUsageInfo
+      cost?: MoneyUSD
+      costProvenance?: "recorded" | "current_catalog"
+      cacheReadReported?: boolean
+    }
+    rowCount: number
+    nextOffset?: number
+  }
+}["data"]
+
+export type IncidentReportInput = {
+  readonly group: {
+    readonly group: "model" | "agent"
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+  }["group"]
+  readonly from?: {
+    readonly group: "model" | "agent"
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+  }["from"]
+  readonly to?: {
+    readonly group: "model" | "agent"
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+  }["to"]
+  readonly offset?: {
+    readonly group: "model" | "agent"
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+  }["offset"]
+  readonly limit?: {
+    readonly group: "model" | "agent"
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+  }["limit"]
+}
+
+export type IncidentReportOutput = { data: ModelIncidentReport }["data"]
+
+export type IncidentRecentInput = {
+  readonly provider: {
+    readonly provider: string
+    readonly model: string
+    readonly agent?: string | undefined
+    readonly limit?: number | undefined
+  }["provider"]
+  readonly model: {
+    readonly provider: string
+    readonly model: string
+    readonly agent?: string | undefined
+    readonly limit?: number | undefined
+  }["model"]
+  readonly agent?: {
+    readonly provider: string
+    readonly model: string
+    readonly agent?: string | undefined
+    readonly limit?: number | undefined
+  }["agent"]
+  readonly limit?: {
+    readonly provider: string
+    readonly model: string
+    readonly agent?: string | undefined
+    readonly limit?: number | undefined
+  }["limit"]
+}
+
+export type IncidentRecentOutput = { data: ModelIncidentRecent }["data"]
+
+export type IncidentGuidanceGetInput = {
+  readonly provider: {
+    readonly provider: string
+    readonly model: string
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["provider"]
+  readonly model: {
+    readonly provider: string
+    readonly model: string
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["model"]
+  readonly location?: {
+    readonly provider: string
+    readonly model: string
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type IncidentGuidanceGetOutput = { data: ModelIncidentGuidance }["data"]
+
+export type IncidentGuidanceClearInput = {
+  readonly provider: {
+    readonly provider: string
+    readonly model: string
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["provider"]
+  readonly model: {
+    readonly provider: string
+    readonly model: string
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["model"]
+  readonly location?: {
+    readonly provider: string
+    readonly model: string
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type IncidentGuidanceClearOutput = { data: ModelIncidentGuidance }["data"]
 
 export type RemoteGetOutput = {
   data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined }
@@ -8727,6 +10450,16 @@ export type RemoteSetInput = { readonly enabled: { readonly enabled: boolean }["
 
 export type RemoteSetOutput = {
   data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined }
+}["data"]
+
+export type RemoteMcpGetOutput = {
+  data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined; url?: string | undefined }
+}["data"]
+
+export type RemoteMcpSetInput = { readonly enabled: { readonly enabled: boolean }["enabled"] }
+
+export type RemoteMcpSetOutput = {
+  data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined; url?: string | undefined }
 }["data"]
 
 export type KeepAwakeGetOutput = { data: KeepAwakeStatus }["data"]
@@ -8745,3 +10478,133 @@ export type ConfigDiagnosticsOutput = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
   data: Array<ConfigDiagnostic>
 }
+
+export type ReviewListInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+
+export type ReviewListOutput = { data: Array<SessionReviewItem> }["data"]
+
+export type ReviewDecideInput = {
+  readonly sessionID: { readonly sessionID: string; readonly itemID: string }["sessionID"]
+  readonly itemID: { readonly sessionID: string; readonly itemID: string }["itemID"]
+  readonly decision: {
+    readonly decision:
+      | {
+          readonly kind: "question"
+          readonly answers:
+            | {
+                readonly [x: string]:
+                  | string
+                  | number
+                  | "Infinity"
+                  | "-Infinity"
+                  | "NaN"
+                  | boolean
+                  | ReadonlyArray<string>
+              }
+            | ReadonlyArray<ReadonlyArray<string>>
+        }
+      | { readonly kind: "subagent_question"; readonly text: string; readonly data?: JsonValue }
+      | { readonly kind: "guardrail"; readonly reply: "once" | "always" | "reject" }
+      | { readonly kind: "permission"; readonly reply: "once" | "always" | "reject" }
+      | { readonly kind: "recovery"; readonly choice: "continue" | "stop" }
+      | { readonly kind: "question" | "subagent_question"; readonly dismissed: true }
+  }["decision"]
+}
+
+export type ReviewDecideOutput = void
+
+export type McpEventsStatusOutput = { data: { available: boolean } }["data"]
+
+export type McpEventsListInput = { readonly cursor?: { readonly cursor?: string | undefined }["cursor"] }
+
+export type McpEventsListOutput = { data: McpEventsListResult }["data"]
+
+export type McpEventsSubscribeInput = {
+  readonly context: {
+    readonly context: {
+      readonly requestID: string
+      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
+      readonly epoch: string
+    }
+    readonly subscription: {
+      readonly name:
+        | "session.guardrail.changed"
+        | "session.permission.changed"
+        | "session.question.changed"
+        | "session.form.changed"
+        | "session.progress"
+        | "session.completed"
+        | "session.error"
+      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
+      readonly delivery: { readonly mode: "webhook"; readonly url: string; readonly secret: string }
+      readonly cursor?: string | null
+      readonly ttlMs?: number | null
+    }
+  }["context"]
+  readonly subscription: {
+    readonly context: {
+      readonly requestID: string
+      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
+      readonly epoch: string
+    }
+    readonly subscription: {
+      readonly name:
+        | "session.guardrail.changed"
+        | "session.permission.changed"
+        | "session.question.changed"
+        | "session.form.changed"
+        | "session.progress"
+        | "session.completed"
+        | "session.error"
+      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
+      readonly delivery: { readonly mode: "webhook"; readonly url: string; readonly secret: string }
+      readonly cursor?: string | null
+      readonly ttlMs?: number | null
+    }
+  }["subscription"]
+}
+
+export type McpEventsSubscribeOutput = { data: McpEventsSubscription }["data"]
+
+export type McpEventsUnsubscribeInput = {
+  readonly context: {
+    readonly context: {
+      readonly requestID: string
+      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
+      readonly epoch: string
+    }
+    readonly subscription: {
+      readonly name:
+        | "session.guardrail.changed"
+        | "session.permission.changed"
+        | "session.question.changed"
+        | "session.form.changed"
+        | "session.progress"
+        | "session.completed"
+        | "session.error"
+      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
+      readonly delivery: { readonly mode: "webhook"; readonly url: string }
+    }
+  }["context"]
+  readonly subscription: {
+    readonly context: {
+      readonly requestID: string
+      readonly principal: { readonly ownerID: string; readonly deviceID: string; readonly clientID: string }
+      readonly epoch: string
+    }
+    readonly subscription: {
+      readonly name:
+        | "session.guardrail.changed"
+        | "session.permission.changed"
+        | "session.question.changed"
+        | "session.form.changed"
+        | "session.progress"
+        | "session.completed"
+        | "session.error"
+      readonly arguments: { readonly session_id: string; readonly include_descendants?: boolean | null }
+      readonly delivery: { readonly mode: "webhook"; readonly url: string }
+    }
+  }["subscription"]
+}
+
+export type McpEventsUnsubscribeOutput = { data: {} }["data"]

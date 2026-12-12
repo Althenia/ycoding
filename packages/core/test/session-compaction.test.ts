@@ -110,6 +110,7 @@ const helpers = Layer.succeed(
   SessionHelperPolicy.Service.of({
     settings: { titleMode: "local", models: {}, compactionScopes: {} },
     localTitle,
+    resolveRef: () => Effect.die("Unexpected exact helper resolution"),
     resolveModel: () => Effect.succeed(SessionRunnerModel.resolved(model)),
   }),
 )
@@ -118,6 +119,7 @@ const unavailableHelpers = Layer.succeed(
   SessionHelperPolicy.Service.of({
     settings: { titleMode: "local", models: {}, compactionScopes: {} },
     localTitle,
+    resolveRef: () => Effect.die("Unexpected exact helper resolution"),
     resolveModel: () => Effect.succeed(undefined),
   }),
 )
@@ -126,6 +128,7 @@ const pricedHelpers = Layer.succeed(
   SessionHelperPolicy.Service.of({
     settings: { titleMode: "local", models: {}, compactionScopes: {} },
     localTitle,
+    resolveRef: () => Effect.die("Unexpected exact helper resolution"),
     resolveModel: () =>
       Effect.succeed(
         SessionRunnerModel.resolved(model, undefined, [
@@ -140,6 +143,7 @@ const pricedHelpers = Layer.succeed(
 )
 const guardrailSnapshots = new Map<SessionSchema.ID, SessionGuardrail.Snapshot>()
 const guardrails = Layer.mock(SessionGuardrail.Service, {
+  reviewPolicy: { enabled: true, decideReviews: false, decideHardReviews: true },
   withSnapshot: (sessionID, use) =>
     use(guardrailSnapshots.get(sessionID) ?? { sequence: 0, digest: ContextManifest.payloadDigest(null) }),
 })
@@ -2019,7 +2023,7 @@ it.effect("refreshes protected state after generation without repeating the help
     responseForRequest = () => checkpoint(1)
     beforeResponse = db
       .update(SessionTable)
-      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: 1 }, orchestration_revision: 1 })
+      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: true }, orchestration_revision: 1 })
       .where(eq(SessionTable.id, sessionID))
       .run()
       .pipe(Effect.orDie, Effect.asVoid)
@@ -2035,8 +2039,8 @@ it.effect("refreshes protected state after generation without repeating the help
     })
     if ("_tag" in memory) throw memory
     const authority = memory.facts.find((fact) => fact.text.startsWith("Authoritative current Session state"))
-    expect(authority?.text).toContain('"yolo":1')
-    expect(authority?.text).not.toContain('"yolo":0')
+    expect(authority?.text).toContain('"yolo":true')
+    expect(authority?.text).not.toContain('"yolo":false')
     retainManifestGuardrail(sessionID, manifest)
     const context = yield* SessionContextState.Service
     yield* context.activate({ sessionID, manifest })
@@ -2070,7 +2074,7 @@ itMandatory.effect("supersedes stale authority relocated into every scalar on a 
       fact.text.startsWith("Authoritative current Session state"),
     )
     expect(firstAuthority).toHaveLength(1)
-    expect(firstAuthority[0]!.text).toContain('"yolo":0')
+    expect(firstAuthority[0]!.text).toContain('"yolo":false')
     const staleAuthority = firstAuthority[0]!.text
     retainManifestGuardrail(sessionID, first)
     yield* context.activate({ sessionID, manifest: first })
@@ -2078,7 +2082,7 @@ itMandatory.effect("supersedes stale authority relocated into every scalar on a 
     // The Session's authoritative live state moves between compactions.
     yield* db
       .update(SessionTable)
-      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: 1 }, orchestration_revision: 1 })
+      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: true }, orchestration_revision: 1 })
       .where(eq(SessionTable.id, sessionID))
       .run()
       .pipe(Effect.orDie)
@@ -2113,8 +2117,8 @@ itMandatory.effect("supersedes stale authority relocated into every scalar on a 
     if ("_tag" in secondMemory) throw secondMemory
     const authority = authorityTexts(secondMemory)
     expect(authority).toHaveLength(1)
-    expect(authority[0]).toContain('"yolo":1')
-    expect(authority[0]).not.toContain('"yolo":0')
+    expect(authority[0]).toContain('"yolo":true')
+    expect(authority[0]).not.toContain('"yolo":false')
     expect(secondMemory.objective).not.toBe(staleAuthority)
     expect(secondMemory.current_state).not.toBe(staleAuthority)
     expect(secondMemory.continuation).not.toBe(staleAuthority)
@@ -2163,7 +2167,7 @@ itMandatory.effect("supersedes an authoritative fact routed into a categorized f
       .pipe(Effect.orDie)
     yield* db
       .update(SessionTable)
-      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: 1 } })
+      .set({ autonomy_revision: 1, autonomy: { mode: "normal", yolo: true } })
       .where(eq(SessionTable.id, sessionID))
       .run()
       .pipe(Effect.orDie)
@@ -2188,7 +2192,7 @@ itMandatory.effect("supersedes an authoritative fact routed into a categorized f
     const authority = authorityTexts(secondMemory)
     expect(authority).toHaveLength(1)
     expect(authority[0]).toContain('"status":"completed"')
-    expect(authority[0]).toContain('"yolo":1')
+    expect(authority[0]).toContain('"yolo":true')
     expect(authority[0]).not.toContain('"status":"pending"')
   }),
 )

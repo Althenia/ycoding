@@ -339,6 +339,31 @@ describe("Config", () => {
     }),
   )
 
+  it.effect("does not advertise an elapsed-time question expiry setting", () =>
+    Effect.sync(() => {
+      expect(Schema.toJsonSchemaDocument(Config.Info).definitions["Config.Info"]).toMatchObject({
+        properties: expect.not.objectContaining({ question_timeout_seconds: expect.anything() }),
+      })
+      const decode = Schema.decodeUnknownSync(Config.Info, { onExcessProperty: "error" })
+      expect(decode({})).toBeDefined()
+      for (const seconds of [0, 300]) expect(() => decode({ question_timeout_seconds: seconds })).toThrow()
+    }),
+  )
+
+  it.effect("decodes guardrail review opt-ins as omitted-by-default booleans and rejects other types", () =>
+    Effect.sync(() => {
+      const decode = Schema.decodeUnknownSync(Config.Info)
+      expect(decode({ guardrails: {} }).guardrails?.decide_reviews).toBeUndefined()
+      expect(decode({ guardrails: {} }).guardrails?.decide_hard_reviews).toBeUndefined()
+      expect(decode({ auto_answer: true })).not.toHaveProperty("auto_answer")
+      expect(decode({ guardrails: { decide_reviews: true } }).guardrails?.decide_reviews).toBe(true)
+      expect(decode({ guardrails: { decide_reviews: false } }).guardrails?.decide_reviews).toBe(false)
+      for (const invalid of ["true", 1, null, {}]) {
+        expect(() => decode({ guardrails: { decide_reviews: invalid } })).toThrow()
+      }
+    }),
+  )
+
   it.effect("derives deterministic versioned compaction admission digests", () =>
     Effect.sync(() => {
       const resolved = ConfigCompaction.resolve([])
@@ -693,6 +718,8 @@ describe("Config", () => {
         expect(decode({ shell_sandbox: mode }).shell_sandbox).toBe(mode)
       }
       expect(() => decode({ shell_sandbox: "pretend" })).toThrow()
+      expect(Config.Info.fields).not.toHaveProperty("shell_queue")
+      expect(decode({ shell_queue: { max_running: 1 } })).not.toHaveProperty("shell_queue")
     }),
   )
 
@@ -1147,7 +1174,8 @@ describe("Config", () => {
     ),
   )
 
-  it.live("drops retired decisions config with one ordinary warning and diagnostic", () => {
+  for (const [key, value] of [["decisions", {}], ["question_timeout_seconds", 0], ["question_timeout_seconds", 300]] as const) {
+  it.live(`drops retired ${key}=${JSON.stringify(value)} with one ordinary warning and diagnostic`, () => {
     const warnings: unknown[] = []
     const logger = Logger.map(Logger.formatStructured, (entry) => {
       if (Array.isArray(entry.message) && entry.message[0] === "recovered config item") warnings.push(entry.message[1])
@@ -1157,7 +1185,7 @@ describe("Config", () => {
       (tmp) => Effect.gen(function* () {
         const target = path.join(tmp.path, "ycoding.jsonc")
         yield* Effect.promise(() => fs.writeFile(target, JSON.stringify({
-          decisions: {}, shell: "/bin/zsh",
+          [key]: value, shell: "/bin/zsh",
           mcp: { servers: { good: { type: "local", command: ["server"] } } },
           guardrails: { enabled: false },
         })))
@@ -1165,12 +1193,12 @@ describe("Config", () => {
           const config = yield* Config.Service
           const entries = yield* config.entries()
           const document = entries.find((entry) => entry.type === "document")
-          expect(document?.info).not.toHaveProperty("decisions")
+          expect(document?.info).not.toHaveProperty(key)
           expect(Config.latest(entries, "shell")).toBe("/bin/zsh")
           expect(Config.latest(entries, "mcp")?.servers).toHaveProperty("good")
           expect(Config.latest(entries, "guardrails")?.enabled).toBe(false)
           expect(yield* config.diagnostics()).toEqual([{
-            path: target, jsonPath: "$.decisions", reason: "removed-keys", message: "Removed or unknown configuration key",
+            path: target, jsonPath: `$.${key}`, reason: "removed-keys", message: "Removed or unknown configuration key",
           }])
           expect<unknown>(warnings).toEqual(yield* config.diagnostics())
         }).pipe(Effect.provide(testLayer(tmp.path)))
@@ -1178,6 +1206,7 @@ describe("Config", () => {
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ).pipe(Effect.provide(Logger.layer([logger])))
   })
+  }
 
   it.live("warns once for each removed configuration key", () => {
     const warnings: { path: string; jsonPath: string; reason: string; message: string }[] = []

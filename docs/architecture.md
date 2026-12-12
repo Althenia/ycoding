@@ -57,6 +57,12 @@ Client, TUI, and Web code must not import Core or Server implementation modules 
 
 The local CLI connects outbound to the relay and maps a fixed operation set onto the existing authenticated local service. An enrolled machine's authenticated owner can access every Session in that backend. The bridge derives each Location from the paginated backend inventory; a browser cannot supply an arbitrary local URL, HTTP method, filesystem path, or Location header.
 
+Relay MCP is a second ingress to the same operation set. The relay authenticates MCP clients as an OAuth authorization server (opaque, hashed grant and token metadata in D1) and forwards only the fixed `mcp.request` operation with a verified owner, device, and client identity. `packages/remote` owns its frame vocabulary; Core owns the SDK-based MCP transport, which takes tool definitions and a callback and imports neither CLI nor Server; `packages/cli` owns the tool mapping, which calls `executeRemoteOperation` for every tool, and the directory-creation operation. The server state file `remote-mcp.json` holds the toggle and enable epoch, and the existing remote status interface carries the Relay MCP state to the authenticated `/api/remote/mcp` routes.
+
+Core's global MCP Events service owns local subscription/outbox persistence, callback signing, and bounded delivery independently of the lazy MCP request handler. Server supplies the CLI connector's authorization interface through a replaceable global node. The connector uses its existing device credential to resolve forwarded requests and recheck exact grants at the relay; no OAuth bearer is added to connector frames. Protocol owns the authenticated global Events endpoints. See [MCP Events](../specs/mcp-events.md).
+
+CLI owns the ephemeral local HTTP-app registry, constrained upstream dispatcher, MCP facade, trusted embedded wrapper, and the connector's preview host, which runs the gateway against that registry. Remote owns the injectable preview-gateway component, which authenticates short-lived app cookies and delegates each HTTP request to a grant-checked dispatcher, and the preview relay frames. `infra/cloudflare` owns the separate `ycoding-preview` Worker and the `PreviewDirectory` Durable Object, which binds each single-use preview origin permanently to one owner, device, and registration and maps ticket and cookie digests to one lease; the preview Worker reaches devices only through the relay's `DEVICE_RELAY` namespace. Application HTML never shares the primary authentication origin or another registration's origin. The checked-in configuration leaves preview disabled. See [registered local HTTP apps](../specs/local-http-apps.md).
+
 The browser batches fixed, content-free latency samples through this same authenticated device connection. The relay forwards them without persistence; the connector writes through a machine-global authenticated Server operation into Core's bounded SQLite store. The browser reads only the selected machine's saved samples through a separate bounded operation, and account/relay-only events are never misattributed to that machine.
 
 The edge authenticates browser users and enrolled devices separately, checks device/account ownership, and routes bounded frames. Each device Durable Object reports current authenticated agent presence to the owner-only device-list API; enrollment and `lastSeenAt` do not imply online status. D1 owns authentication and device metadata, not presence, conversation history, or streamed tool/model output. Durable Session facts remain in the local runtime.
@@ -154,9 +160,9 @@ The TUI keeps bounded read models. It does not own canonical Session state.
 
 ### Remote ingress infrastructure
 
-`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId`; the smoke implementation fixes those identifiers and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory.
+`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory. The Worker also serves the OAuth endpoints and MCP resource for each device under `/api/mcp` and `/.well-known`, using the same `DB` and `DEVICE_RELAY` bindings.
 
-The local outbound WebSocket client is process-owned in `packages/cli`. It is transport-only and opt-in for the smoke protocol. One socket carries three delivery classes scheduled by the connector under the relay's frame rate: control frames (responses, status, inventory invalidations, receipts, heartbeats) first, then per-Session `events` batches and chunked bulk responses interleaved so no Session's stream or large read blocks another; socket backpressure defers bulk only. A browser's `priority` hint lengthens the coalescing window for its Sessions while it is hidden, and a browser `cancel` releases a pending request on the relay and aborts it on the connector. The server process that hosts the local backend owns it: `packages/cli` creates one remote host per server listener, the managed service or a `--standalone` private server, and passes `packages/server` a narrow status and on/off interface that backs the authenticated `/api/remote` routes, so Server never imports the connector. Core remains the owner of durable Sessions, Location-scoped execution, tools, filesystem access, and model calls; the TUI remains a client and never owns the remote connection's agent Session.
+The local outbound WebSocket client is process-owned in `packages/cli`. It is transport-only and opt-in through the remote connection toggle. One socket carries three delivery classes scheduled by the connector under the relay's frame rate: control frames (responses, status, inventory invalidations, receipts, heartbeats) first, then per-Session `events` batches and chunked bulk responses interleaved so no Session's stream or large read blocks another; socket backpressure defers bulk only. A browser's `priority` hint lengthens the coalescing window for its Sessions while it is hidden, and a browser `cancel` releases a pending request on the relay and aborts it on the connector. The server process that hosts the local backend owns it: `packages/cli` creates one remote host per server listener, the managed service or a `--standalone` private server, and passes `packages/server` a narrow status and on/off interface that backs the authenticated `/api/remote` routes, so Server never imports the connector. Core remains the owner of durable Sessions, Location-scoped execution, tools, filesystem access, and model calls; the TUI remains a client and never owns the remote connection's agent Session.
 
 ## Runtime flow
 
@@ -185,6 +191,8 @@ Models, providers, provider usage, tools, permissions, Session guardrails, instr
 
 `SessionGuardrail` is Location-scoped but evaluates by Session ID. It resolves the root Session through `SessionStore`, shares counters across that family, and mediates mutation immediately before side effects. `ProviderUsage` is Location-scoped and resolves credentials through the existing credential service; it returns normalized, cached snapshots without becoming part of model execution.
 
+`ModelIncident` is a process-global service over the global database: its facts, report, recent reads, per-model guidance watermark, and retention are backend-wide. Only guidance capability (`model-guidance` in `capabilities.builtin_instructions`) resolves through a Location, so the guidance routes carry Location middleware and the report and recent routes do not. Remote guidance operations resolve their Location from the verified Session, never from browser input.
+
 The Location-scoped Shell records process identity and owed completion notices in the global database. At managed startup, `SessionRestart` reconciles dead shell owners before Server readiness. Protocol reports lost Session notices separately from running and failed work; the CLI maps them to root-family attention without resuming a provider request.
 
 ## Event flow
@@ -199,6 +207,7 @@ The TUI applies events to a Solid store and reconciles canonical Client reads. A
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | Process-global                      | execution coordinator, application service nodes                                                           | Core process runtime                    |
 | Process-global durable              | background shell process ownership and lost completion notices                                             | Core shell ledger in the local database |
+| Process-global durable              | model incidents and per-model guidance clear watermarks                                                    | Core `ModelIncident` service            |
 | Location                            | models, providers, provider usage, tools, plugins, permissions, guardrail policy, filesystem, instructions | Core Location services                  |
 | Session durable                     | messages, pending prompts, autonomy, orchestration, compaction                                             | Core database and event history         |
 | Project durable                     | project artifacts and project configuration                                                                | Core project-artifact store             |
@@ -217,11 +226,15 @@ The TUI applies events to a Solid store and reconciles canonical Client reads. A
 ## Constraints
 
 - The product includes only current runtime paths.
-- One logical model step has one explicit provider stream call except documented compaction recovery.
+- One logical model step has one explicit provider stream call per physical attempt; documented retries, compaction recovery, and configured model fallback add attempts within the same Step.
 - Session execution ownership is process-local.
 - Public HTTP contracts come from Protocol and Schema, not handler-local types.
-- Durable state remains replayable, except message rows and message-only events below a valid local compaction checkpoint, which the retention sweep prunes; caches and projections remain rebuildable.
+- Durable state remains replayable, except message rows and message-only events below a valid local compaction checkpoint and message-only events of settled executions, which history pruning deletes; projected messages are the record for pruned history, and caches remain rebuildable.
 - TUI Session eviction releases resident transcript windows; a newest-window snapshot read rebuilds them.
 - Project artifacts use their validated lifecycle instead of writing directly into source directories.
 - Agent permissions and Session guardrails are separate mediation layers; neither approval widens the other layer.
 - Provider usage failures remain isolated from Session startup and model execution.
+
+## Task MCP gateway
+
+Core owns the opt-in task MCP transport, OAuth resource-server verification, and durable ownership/admission index. CLI owns the localhost listener and adapts existing generated Client operations to the gateway. The existing service owns Session execution and transcript persistence. The main HttpApi, remote relay, and generated Client surface are unchanged. See [task contract](../specs/task-mcp.md).

@@ -86,7 +86,9 @@ const permission = Layer.mock(Permission.Service, {
   },
 })
 const guardrail = Layer.mock(SessionGuardrail.Service, {
+  reviewPolicy: { enabled: true, decideReviews: false, decideHardReviews: true },
   assert: (input) => {
+    expect(input.source).toEqual({ messageID: toolIdentity.messageID, callID: expect.any(String) })
     calls.push(`guardrail:${input.action}:${input.resources.join(",")}:${input.skipReview}`)
     if ((denyBrowser && input.resources.some((resource) => resource.includes("/webbrowser."))) || (denyStage && input.resources.some((resource) => resource.endsWith("/stage"))))
       return Effect.fail(new SessionGuardrail.BlockedError({ rootSessionID: sessionID, sessionID, action: "computer", ruleIDs: ["deny-computer"], reason: "blocked" }))

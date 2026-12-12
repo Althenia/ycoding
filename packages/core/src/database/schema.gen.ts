@@ -24,6 +24,31 @@ export default {
         );
       `)
       yield* tx.run(`
+        CREATE TABLE \`usage_analytics_request\` (
+          \`id\` text PRIMARY KEY,
+          \`session_id\` text NOT NULL,
+          \`project_id\` text NOT NULL,
+          \`directory\` text NOT NULL,
+          \`workspace_id\` text,
+          \`session_updated\` integer NOT NULL,
+          \`agent\` text NOT NULL,
+          \`source\` text NOT NULL,
+          \`model\` text NOT NULL,
+          \`usage_anchor\` text,
+          \`task_path\` text NOT NULL,
+          \`request\` integer NOT NULL,
+          \`attempts\` integer NOT NULL,
+          \`continuation\` text NOT NULL,
+          \`invalidation\` text NOT NULL,
+          \`prompt_cache_key\` text NOT NULL,
+          \`cache_read_reported\` integer,
+          \`tokens\` text NOT NULL,
+          \`cost\` real,
+          \`timing\` text,
+          \`time_created\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
         CREATE TABLE \`credential\` (
           \`id\` text PRIMARY KEY,
           \`integration_id\` text,
@@ -64,6 +89,79 @@ export default {
           \`value\` text NOT NULL,
           \`time_created\` integer NOT NULL,
           \`time_updated\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`mcp_event_outbox\` (
+          \`seq\` integer PRIMARY KEY AUTOINCREMENT,
+          \`id\` text NOT NULL,
+          \`subscription_id\` text NOT NULL,
+          \`dedupe_key\` text NOT NULL,
+          \`name\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          \`root_session_id\` text NOT NULL,
+          \`state\` text NOT NULL,
+          \`request_id\` text,
+          \`item_id\` text,
+          \`task_id\` text,
+          \`category\` text,
+          \`reason\` text,
+          \`time_created\` integer NOT NULL,
+          \`attempts\` integer NOT NULL,
+          \`next_attempt_at\` integer NOT NULL,
+          \`delivered_at\` integer,
+          \`dead\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`mcp_event_subscription\` (
+          \`id\` text PRIMARY KEY,
+          \`identity_hash\` text NOT NULL,
+          \`owner_id\` text NOT NULL,
+          \`device_id\` text NOT NULL,
+          \`client_id\` text NOT NULL,
+          \`grant_id\` text NOT NULL,
+          \`epoch\` text NOT NULL,
+          \`name\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          \`include_descendants\` integer NOT NULL,
+          \`callback_url\` text NOT NULL,
+          \`secret_ciphertext\` text NOT NULL,
+          \`secret_fingerprint\` text NOT NULL,
+          \`previous_secret_ciphertext\` text,
+          \`previous_secret_until\` integer,
+          \`expires_at\` integer NOT NULL,
+          \`disabled\` integer NOT NULL,
+          \`pruned_through\` integer DEFAULT 0 NOT NULL,
+          \`time_created\` integer NOT NULL,
+          \`time_updated\` integer NOT NULL
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`model_guidance_clear\` (
+          \`provider_id\` text NOT NULL,
+          \`model_id\` text NOT NULL,
+          \`cleared_at\` integer NOT NULL,
+          CONSTRAINT \`model_guidance_clear_pk\` PRIMARY KEY(\`provider_id\`, \`model_id\`)
+        );
+      `)
+      yield* tx.run(`
+        CREATE TABLE \`model_incident\` (
+          \`id\` text PRIMARY KEY,
+          \`time_created\` integer NOT NULL,
+          \`kind\` text NOT NULL,
+          \`provider_id\` text NOT NULL,
+          \`model_id\` text NOT NULL,
+          \`variant\` text,
+          \`profile\` text,
+          \`agent\` text NOT NULL,
+          \`project_id\` text NOT NULL,
+          \`session_id\` text NOT NULL,
+          \`request_id\` text,
+          \`category\` text NOT NULL,
+          \`rule_ids\` text NOT NULL,
+          \`target\` text,
+          \`decided_by\` text
         );
       `)
       yield* tx.run(`
@@ -457,6 +555,7 @@ export default {
           \`id\` text PRIMARY KEY,
           \`session_id\` text NOT NULL,
           \`legacy_input_id\` text,
+          \`usage_anchor\` text,
           \`trigger\` text NOT NULL,
           \`requested_through_message_id\` text NOT NULL,
           \`requested_through_seq\` integer NOT NULL,
@@ -640,6 +739,7 @@ export default {
           \`id\` text PRIMARY KEY,
           \`session_id\` text NOT NULL,
           \`input_id\` text,
+          \`usage_anchor\` text,
           \`assistant_message_id\` text,
           \`connection_identity_digest\` text,
           \`source\` text NOT NULL,
@@ -716,6 +816,7 @@ export default {
           \`tokens_reasoning\` integer DEFAULT 0 NOT NULL,
           \`tokens_cache_read\` integer DEFAULT 0 NOT NULL,
           \`tokens_cache_write\` integer DEFAULT 0 NOT NULL,
+          \`usage_pruned_through\` integer,
           \`revert\` text,
           \`permission\` text,
           \`autonomy\` text,
@@ -756,6 +857,7 @@ export default {
           \`parent_assistant_message_id\` text NOT NULL,
           \`tool_call_id\` text NOT NULL,
           \`input_id\` text NOT NULL UNIQUE,
+          \`usage_anchor\` text,
           \`description\` text NOT NULL,
           \`agent\` text NOT NULL,
           \`model\` text NOT NULL,
@@ -854,8 +956,41 @@ export default {
           \`sample\` text NOT NULL
         );
       `)
+      yield* tx.run(
+        `CREATE INDEX \`usage_analytics_request_time_created_id_idx\` ON \`usage_analytics_request\` (\`time_created\`,\`id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`usage_analytics_request_unpriced_time_created_id_idx\` ON \`usage_analytics_request\` (\`time_created\`,\`id\`) WHERE cost IS NULL AND source <> 'decision';`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`usage_analytics_request_metrics_idx\` ON \`usage_analytics_request\` (\`time_created\`,\`id\`,\`session_id\`,\`project_id\`,\`directory\`,\`workspace_id\`,\`session_updated\`,\`agent\`,\`source\`,\`model\`,\`usage_anchor\`,\`task_path\`,\`request\`,\`attempts\`,\`continuation\`,\`cache_read_reported\`,\`cost\`,json_extract(tokens, '$.input'),json_extract(tokens, '$.output'),json_extract(tokens, '$.reasoning'),json_extract(tokens, '$.cache.read'),json_extract(tokens, '$.cache.write'),json_extract(timing, '$.firstOutputMs'),json_extract(timing, '$.totalMs'),json_extract(timing, '$.generatedTokens'),json_extract(timing, '$.generationDurationNs'),json_extract(timing, '$.observedGenerationDurationNs'),json_type(timing, '$.generationDurationNs'));`,
+      )
       yield* tx.run(`CREATE UNIQUE INDEX \`event_aggregate_seq_idx\` ON \`event\` (\`aggregate_id\`,\`seq\`);`)
       yield* tx.run(`CREATE INDEX \`event_aggregate_type_seq_idx\` ON \`event\` (\`aggregate_id\`,\`type\`,\`seq\`);`)
+      yield* tx.run(`CREATE UNIQUE INDEX \`mcp_event_outbox_id_idx\` ON \`mcp_event_outbox\` (\`id\`);`)
+      yield* tx.run(`CREATE UNIQUE INDEX \`mcp_event_outbox_dedupe_idx\` ON \`mcp_event_outbox\` (\`dedupe_key\`);`)
+      yield* tx.run(
+        `CREATE INDEX \`mcp_event_outbox_dispatch_idx\` ON \`mcp_event_outbox\` (\`delivered_at\`,\`dead\`,\`next_attempt_at\`,\`seq\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`mcp_event_outbox_subscription_seq_idx\` ON \`mcp_event_outbox\` (\`subscription_id\`,\`seq\`);`,
+      )
+      yield* tx.run(
+        `CREATE UNIQUE INDEX \`mcp_event_subscription_identity_idx\` ON \`mcp_event_subscription\` (\`identity_hash\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`mcp_event_subscription_session_idx\` ON \`mcp_event_subscription\` (\`session_id\`,\`name\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`mcp_event_subscription_expiry_idx\` ON \`mcp_event_subscription\` (\`expires_at\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`model_incident_time_created_id_idx\` ON \`model_incident\` (\`time_created\`,\`id\`);`,
+      )
+      yield* tx.run(
+        `CREATE INDEX \`model_incident_model_time_idx\` ON \`model_incident\` (\`provider_id\`,\`model_id\`,\`time_created\`);`,
+      )
+      yield* tx.run(`CREATE INDEX \`model_incident_request_id_idx\` ON \`model_incident\` (\`request_id\`);`)
       yield* tx.run(
         `CREATE UNIQUE INDEX \`permission_project_action_resource_idx\` ON \`permission\` (\`project_id\`,\`action\`,\`resource\`);`,
       )

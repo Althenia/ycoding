@@ -2,9 +2,11 @@ export * as QuestionTool from "./question"
 
 import type { Context as PluginContext } from "@ycoding-ai/plugin/effect/plugin"
 import { ToolFailure } from "@ycoding-ai/ai"
+import { SessionReview } from "@ycoding-ai/schema/session-review"
 import { Effect, Schema } from "effect"
 import { Form } from "../form"
 import { Permission } from "../permission"
+import { Hash } from "../util/hash"
 import { Question } from "../question"
 import { Tool } from "./tool"
 
@@ -30,22 +32,42 @@ export const Input = Schema.Struct({
   questions: Schema.NonEmptyArray(Question.Prompt).annotate({ description: "Questions to ask" }),
 })
 
-export const Output = Schema.Struct({ answers: Schema.Array(Question.Answer) })
+export const Output = Schema.Struct({
+  answers: Schema.Array(Question.Answer),
+  automatic: Schema.Literal(true).pipe(Schema.optional),
+  via: Schema.Literals(["auto-answer", "yolo"]).pipe(Schema.optional),
+  confidence: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })).pipe(Schema.optional),
+  timedOutAfterSeconds: Schema.Int.check(Schema.isGreaterThan(0)).pipe(Schema.optional),
+  deferredItemID: SessionReview.ID.pipe(Schema.optional),
+  reviewFull: Schema.Literal(true).pipe(Schema.optional),
+})
 export type Output = typeof Output.Type
 
 export class CancelledError extends Schema.TaggedErrorClass<CancelledError>()("QuestionTool.CancelledError", {}) {
   override get message() {
-    return "The user dismissed this question"
+    return "This question was dismissed or superseded without an answer"
   }
 }
 
 export const toModelOutput = (
   questions: ReadonlyArray<Question.Prompt>,
   answers: ReadonlyArray<Question.Answer>,
+  timedOutAfterSeconds?: number,
+  deferredItemID?: string,
+  reviewFull?: boolean,
+  automatic?: true,
 ) => {
+  if (reviewFull)
+    return "The user's review box is full, so this question was not recorded. Do not guess an answer; continue independent work and stop when only blocked work remains."
+  if (deferredItemID !== undefined)
+    return `The user is asleep. These questions were added to the user's review box as item ${deferredItemID}; the answer will arrive later as a user message. Do not guess the answer or act as if it were given. Continue with work that does not depend on it; if nothing else remains, summarize what waits on the user and stop.`
+  if (timedOutAfterSeconds !== undefined)
+    return "These questions closed without an answer. Obtain the required answer before continuing dependent work."
   const formatted = questions.map((question, index) =>
     `"${question.question}"="${answers[index]?.length ? answers[index].join(", ") : "Unanswered"}"`,
   ).join(", ")
+  if (automatic)
+    return `Answers were selected automatically, not provided or approved by the user: ${formatted}. Continue independent work within the authorized scope and follow the active goal when one exists. Do not reopen routine choices or treat an automatic selection to wait as a new user instruction or authorization constraint. Permissions, guardrails, and explicit human-only approvals still apply.`
   return `User has answered your questions: ${formatted}. You can now continue with the user's answers in mind.`
 }
 
@@ -58,9 +80,10 @@ export const Plugin = {
       description,
       input: Input,
       output: Output,
-      toModelOutput: ({ input, output }) => [{ type: "text", text: toModelOutput(input.questions, output.answers) }],
+      toModelOutput: ({ input, output }) => [{ type: "text", text: toModelOutput(input.questions, output.answers, output.timedOutAfterSeconds, output.deferredItemID, output.reviewFull, output.automatic) }],
       execute: (input, context) => permission.assert({
         action: "question", resources: ["*"], sessionID: context.sessionID, agent: context.agent,
+        metadata: { operationDigest: Hash.json(input) },
         source: { type: "tool", messageID: context.messageID, callID: context.callID },
       }).pipe(
         Effect.mapError((error) => new ToolFailure({ message: "Permission denied: question", error })),
@@ -70,15 +93,22 @@ export const Plugin = {
           metadata: { kind: "question", tool: { messageID: context.messageID, callID: context.callID } },
           fields: [toField(input.questions[0], 0), ...input.questions.slice(1).map((question, index) => toField(question, index + 1))],
         }).pipe(
+          Effect.catchTag("SessionReview.FullError", () =>
+            Effect.succeed({ status: "full" as const }),
+          ),
           Effect.orDie,
-          Effect.flatMap((state) => {
-            if (state.status === "cancelled") return Effect.die(new CancelledError())
+          Effect.flatMap((state): Effect.Effect<Output> => {
+            if (state.status === "full")
+              return Effect.succeed({ answers: input.questions.map((): Question.Answer => []), reviewFull: true as const })
+            if (state.status === "deferred")
+              return Effect.succeed({ answers: input.questions.map((): Question.Answer => []), deferredItemID: state.itemID })
+            if (state.status === "cancelled" || state.status === "timed_out") return Effect.die(new CancelledError())
             return Effect.succeed({ answers: input.questions.map((_, index): Question.Answer => {
               const value = state.answer[`q${index}`]
               if (value === undefined) return []
               if (typeof value === "object") return Array.from(value)
               return [String(value)]
-            }) })
+            }), ...(state.automatic ? { automatic: true as const } : {}), ...(state.automatic && state.via ? { via: state.via } : {}), ...(state.automatic && state.confidence !== undefined ? { confidence: state.confidence } : {}) })
           }),
         )),
       ),
@@ -91,6 +121,7 @@ function toField(question: Question.Prompt, index: number): Form.Field {
     key: `q${index}`, title: question.header, description: question.question,
     type: question.multiple === true ? "multiselect" : "string",
     options: question.options.map((option) => ({ value: option.label, label: option.label, description: option.description })),
-    custom: true,
+    custom: question.custom ?? true,
+    ...(question.options.length === 0 ? { required: true } : {}),
   }
 }

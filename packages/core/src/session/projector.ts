@@ -35,6 +35,7 @@ import { SessionOrchestration } from "@ycoding-ai/schema/session-orchestration"
 import { SessionContextState } from "./context-state"
 import { HistoryPrunedError } from "./error"
 import { SessionHistory } from "./history"
+import { UsageAnalytics } from "../usage-analytics"
 
 type DatabaseService = Database.Interface["db"]
 type CurrentDurableEvent = Extract<SessionEvent.Event, { readonly durable: object }>
@@ -615,6 +616,7 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
         parent_assistant_message_id: change.parentAssistantMessageID,
         tool_call_id: change.toolCallID,
         input_id: change.inputID,
+        usage_anchor: change.usageAnchor,
         description: change.description,
         agent: change.agent,
         model: change.model,
@@ -710,6 +712,12 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
     })
     return
   }
+  if (change.type === "resumed") {
+    if (task.state !== "running") return yield* conflict()
+    yield* update({ attempt_started: false, ...claim })
+    yield* notify("resumed", "The service restarted while this subagent was working; it resumed with one recovery step.")
+    return
+  }
   if (change.type === "backgrounded") {
     if (task.state !== "running" || task.background) return yield* conflict()
     yield* update({ background: true })
@@ -732,8 +740,9 @@ const projectTask = Effect.fn("SessionProjector.projectTask")(function* (
     yield* notify("question")
     return
   }
-  if (change.type === "question_answered") {
-    if (task.state !== "waiting" || task.question_id !== change.answer.questionID) return yield* conflict()
+  if (change.type === "question_answered" || change.type === "question_timed_out") {
+    const questionID = change.type === "question_answered" ? change.answer.questionID : change.questionID
+    if (task.state !== "waiting" || task.question_id !== questionID) return yield* conflict()
     yield* update({
       state: "running",
       question_id: null,
@@ -955,6 +964,7 @@ const layer = Layer.effectDiscard(
             id: event.data.id,
             session_id: event.data.sessionID,
             input_id: event.data.inputID,
+            usage_anchor: event.data.usageAnchor,
             assistant_message_id: event.data.assistantMessageID,
             connection_identity_digest: event.data.connectionIdentityDigest,
             source: event.data.source,
@@ -1091,6 +1101,8 @@ const layer = Layer.effectDiscard(
       InstructionState.apply(db, event.data.sessionID, event.durable.seq, event.data.delta),
     )
     yield* events.project(SessionEvent.ContextObserved, (event) => run(db, event))
+    yield* events.project(SessionEvent.GuardrailEscalated, (event) => run(db, event))
+    yield* events.project(SessionEvent.Review.Withdrawn, (event) => run(db, event))
     yield* events.project(SessionEvent.Task.Updated, (event) => projectTask(db, event, owner))
     yield* events.project(SessionEvent.Synthetic, (event) => run(db, event))
     yield* events.project(SessionEvent.Skill.Activated, (event) => run(db, event))
@@ -1123,7 +1135,6 @@ const layer = Layer.effectDiscard(
     yield* events.project(SessionEvent.Tool.Input.Started, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Input.Ended, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Called, (event) => run(db, event))
-    yield* events.project(SessionEvent.Tool.Progress, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Success, (event) => run(db, event))
     yield* events.project(SessionEvent.Tool.Failed, (event) => run(db, event))
     yield* events.project(SessionEvent.FileChange.Recorded, (event) => {
@@ -1154,6 +1165,7 @@ const layer = Layer.effectDiscard(
     yield* events.project(SessionEvent.Reasoning.Started, (event) => run(db, event))
     yield* events.project(SessionEvent.Reasoning.Ended, (event) => run(db, event))
     yield* events.project(SessionEvent.RetryScheduled, (event) => run(db, event))
+    yield* events.project(SessionEvent.Step.Rerouted, (event) => run(db, event))
     yield* events.project(SessionEvent.Compaction.Admitted, (event) => projectCurrentCompaction(db, event, "pending"))
     yield* events.project(SessionEvent.Compaction.Started, (event) => projectCurrentCompaction(db, event, "running"))
     yield* events.project(SessionEvent.Compaction.StartedV1, (event) => run(db, event))
@@ -1371,4 +1383,4 @@ export const selectTranscriptForSession = (sessionID: SessionSchema.ID) =>
     return yield* selectTranscript(db, sessionID)
   })
 
-export const node = makeGlobalNode({ name: "session-projector", layer, deps: [EventRuntime.node, Database.node, AppProcess.node] })
+export const node = makeGlobalNode({ name: "session-projector", layer, deps: [EventRuntime.node, Database.node, AppProcess.node, UsageAnalytics.node] })

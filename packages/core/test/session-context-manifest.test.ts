@@ -41,6 +41,7 @@ const decodeJSON = Schema.decodeUnknownSync(Schema.Json)
 const guardrailSnapshots = new Map<SessionSchema.ID, SessionGuardrail.Snapshot>()
 const guardrailBeforeUse = new Map<SessionSchema.ID, Effect.Effect<void>>()
 const guardrails = Layer.mock(SessionGuardrail.Service, {
+  reviewPolicy: { enabled: true, decideReviews: false, decideHardReviews: true },
   withSnapshot: (sessionID, use) =>
     (guardrailBeforeUse.get(sessionID) ?? Effect.void).pipe(
       Effect.andThen(
@@ -1158,7 +1159,7 @@ describe("ContextManifest activation integration", () => {
           fixture.sessionID,
           fixture.db
             .update(SessionTable)
-            .set({ autonomy: { mode: "normal", yolo: 2 }, autonomy_revision: 1 })
+            .set({ autonomy: { mode: "normal", yolo: true }, autonomy_revision: 1 })
             .where(eq(SessionTable.id, fixture.sessionID))
             .run()
             .pipe(Effect.orDie, Effect.asVoid),

@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
-import { join } from "node:path"
+import { join, posix, win32 } from "node:path"
 import { pathToFileURL } from "node:url"
 import { describe, expect, test } from "bun:test"
 import type { SessionInfo } from "@ycoding-ai/client/promise"
@@ -8,9 +8,11 @@ import { RemoteLimits, parseChunkedValue, remoteOperations, requireSession, type
 import { Telemetry } from "@ycoding-ai/schema/telemetry"
 import { Schema } from "effect"
 import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
+import { RemoteMcpDemo } from "../src/remote-mcp-demo"
 import { assertPrivateEndpoint, type LocalLocation, type LocalServer } from "../src/remote-local"
 import { LocalFailure as LocalFailureClass } from "../src/remote-local"
 import {
+  contained,
   createSessionRegistry,
   createOperationCache,
   createAttachmentUploads,
@@ -22,6 +24,20 @@ import {
   sessionStatus,
   successFrames,
 } from "../src/remote-operations"
+
+test("fixed demo tools dispatch only through closed operations with explicit demo context", async () => {
+  const fixture = await harness({})
+  fixture.calls.length = 0
+  const demo = RemoteMcpDemo.create(() => 1000)
+  for (const operation of ["artifact.demo.preview", "artifact.demo.export"] as const) {
+    const input = { request: { type: "request" as const, id: "fixed_demo", operation }, local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions }
+    expect(errorOf(await executeRemoteOperation(input)).code).toBe("unknown_operation")
+    expect(valueOf(await executeRemoteOperation({ ...input, demo }))).toEqual(demo.data(operation))
+    expect(errorOf(await executeRemoteOperation({ ...input, demo, request: { ...input.request, sessionID: "ses_1" } })).code).toBe("invalid_message")
+    expect(errorOf(await executeRemoteOperation({ ...input, demo, request: { ...input.request, input: { path: "/etc/passwd" } } })).code).toBe("invalid_message")
+  }
+  expect(fixture.calls).toEqual([])
+})
 
 test("reads admitted pending prompts at their verified Session Location", async () => {
   const pending = [{ id: "msg_pending", sessionID: "ses_1", admittedSeq: 3, timeCreated: 100,
@@ -133,13 +149,21 @@ test("manual compaction uses only the backend's verified Session Location and st
 })
 
 test("machine keep-awake forwards global backend controls without a caller Location or Session", async () => {
-  const fixture = await harness({ sessions: [], results: { keepAwakeGet: { state: "off" }, keepAwakeSet: { state: "on" } } })
+  const fixture = await harness({
+    sessions: [],
+    results: {
+      keepAwakeGet: { state: "off", lid: "off", sleepHold: false },
+      keepAwakeSet: { state: "on", lid: "on", sleepHold: true, manual: false },
+    },
+  })
   const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({
     request: { ...request(operation, input), ...(sessionID === undefined ? {} : { sessionID }) }, local: fixture.local,
     sessions: fixture.registry, subscriptions: fixture.subscriptions,
   })
-  expect(valueOf(await run("machine.keepAwake.get"))).toEqual({ data: { state: "off" } })
-  expect(valueOf(await run("machine.keepAwake.set", { enabled: true }))).toEqual({ data: { state: "on" } })
+  expect(valueOf(await run("machine.keepAwake.get"))).toEqual({ data: { state: "off", lid: "off", sleepHold: false } })
+  expect(valueOf(await run("machine.keepAwake.set", { enabled: true }))).toEqual({
+    data: { state: "on", lid: "on", sleepHold: true, manual: false },
+  })
   expect(fixture.calls).toEqual([{ method: "keepAwakeGet", args: [] }, { method: "keepAwakeSet", args: [true] }])
   expect(errorOf(await run("machine.keepAwake.set", { enabled: true, directory: "/private" })).code).toBe("invalid_message")
   expect(errorOf(await run("machine.keepAwake.set", { enabled: "true" })).code).toBe("invalid_message")
@@ -364,7 +388,7 @@ test("captured changes attributes a reused child's work to the parent segment th
   ] } })
   const page = valueOf(await capturedRun(test)) as { data: { placementMessageID: string; path: string }[] }
   expect(page.data.map((group) => [group.placementMessageID, group.path])).toEqual([["msg_reply_1", "src/first.ts"], ["msg_reply_2", "src/later.ts"]])
-  expect(test.calls.filter((call) => call.method === "capturedInputs").map((call) => call.args)).toEqual([
+  expect(test.calls.filter((call) => call.method === "capturedInputs").map((call) => call.args.slice(0, 2))).toEqual([
     ["ses_1", { directory: "/work" }], ["ses_child", { directory: "/child" }],
   ])
 })
@@ -511,6 +535,9 @@ type Call = { readonly method: string; readonly args: readonly unknown[] }
 
 function fakeLocal(results: Partial<Record<keyof LocalServer, unknown>> = {}) {
   results.outstandingSessions ??= { data: [], running: [], failed: [], lost: [] }
+  results.permissionRequests ??= []
+  results.formRequests ??= []
+  results.guardrailRequestList ??= []
   results.snapshot ??= (id: string) => ({ sourceEpoch: "epoch_1", watermark: { type: "log.synced", aggregateID: id, seq: 1 } })
   const calls: Call[] = []
   const local = new Proxy({} as LocalServer, {
@@ -636,7 +663,7 @@ describe("backend Session authorization", () => {
     expect(registry.snapshot().map((session) => session.time.updated)).toEqual([50])
   })
 
-  test("notifies list consumers when reported activity changes without repeating an unchanged read", async () => {
+  test("records reported activity without notifying list consumers", async () => {
     let current = { ...sessionInfo("ses_1", { updated: 1 }), time: { created: 1, updated: 1, active: 2 } }
     let invalidations = 0
     const { local } = fakeLocal({ listPage: async () => ({ data: [current] }), getSession: async () => current })
@@ -645,9 +672,65 @@ describe("backend Session authorization", () => {
     invalidations = 0
     current = { ...current, time: { ...current.time, active: 5 } }
     await registry.verify("ses_1")
-    expect(invalidations).toBe(1)
+    expect(invalidations).toBe(0)
+    expect(registry.snapshot()[0]?.time.active).toBe(5)
     await registry.refresh()
-    expect(invalidations).toBe(1)
+    expect(invalidations).toBe(0)
+  })
+
+  test("a verification window serves repeated verifications until invalidated, renewed, or elapsed", async () => {
+    let clock = 0
+    const current = sessionInfo("ses_1", { updated: 1 })
+    const { local, calls } = fakeLocal({ listPage: async () => ({ data: [current] }), getSession: async () => current })
+    const registry = createSessionRegistry({ local, verifyWindowMs: 1_000, now: () => clock })
+    await registry.refresh()
+    const reads = () => calls.filter((call) => call.method === "getSession").length
+    await registry.verify("ses_1")
+    await registry.verify("ses_1")
+    expect(reads()).toBe(1)
+    registry.invalidate("ses_1")
+    await registry.verify("ses_1")
+    expect(reads()).toBe(2)
+    await registry.renew("ses_1")
+    expect(reads()).toBe(3)
+    clock = 1_000
+    await registry.verify("ses_1")
+    expect(reads()).toBe(4)
+  })
+
+  test("concurrent verifications of one Session share a single read that aborts with its last waiter", async () => {
+    const gate = Promise.withResolvers<void>()
+    const current = sessionInfo("ses_1", { updated: 1 })
+    let seen: AbortSignal | undefined
+    const { local, calls } = fakeLocal({ listPage: async () => ({ data: [current] }), getSession: async (...args: unknown[]) => { seen = args[2] as AbortSignal; await gate.promise; return current } })
+    const registry = createSessionRegistry({ local })
+    await registry.refresh()
+    const first = new AbortController()
+    const second = new AbortController()
+    const one = registry.verify("ses_1", first.signal)
+    const two = registry.verify("ses_1", second.signal)
+    const three = registry.verify("ses_1")
+    expect(calls.filter((call) => call.method === "getSession")).toHaveLength(1)
+    first.abort()
+    expect(seen?.aborted).toBe(false)
+    await expect(one).rejects.toBeDefined()
+    gate.resolve()
+    expect((await two)?.id).toBe("ses_1")
+    expect((await three)?.id).toBe("ses_1")
+  })
+
+  test("adds one created Session at its reported Location without reading the inventory", async () => {
+    let changes = 0
+    const created = sessionInfo("ses_new", { updated: 2, directory: "/elsewhere" })
+    const { local, calls } = fakeLocal({ listPage: async () => ({ data: [] }), getSession: async () => created })
+    const registry = createSessionRegistry({ local, onChange: () => changes++ })
+    await registry.refresh()
+    calls.length = 0
+    await registry.add("ses_new", { directory: "/elsewhere" })
+    await registry.add("ses_new", { directory: "/elsewhere" })
+    expect(calls.map((call) => [call.method, call.args[0], call.args[1]])).toEqual([["getSession", "ses_new", { directory: "/elsewhere" }]])
+    expect(registry.ids()).toEqual(["ses_new"])
+    expect(changes).toBe(1)
   })
 
   test("refuses a session absent from the authoritative backend inventory", async () => {
@@ -863,6 +946,32 @@ describe("workspace inventory and Session creation", () => {
 })
 
 describe("operation mapping", () => {
+  test("maps frozen accounting and forecast reads at verified Session Locations and rejects invalid scopes", async () => {
+    const empty = { requests: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, cost: { pricedRequests: 0, unpricedRequests: 0 } }
+    const prompts = { units: [], unattributed: empty, history: "retained" }
+    const tasks = { tasks: [], total: empty, history: "retained" }
+    const forecast = { asOf: 1, localScope: "backend", localRates: [], quotas: [] }
+    const report = { group: "profile", rows: [], total: {}, rowCount: 0 }
+    const fixture = await harness({ results: { promptCosts: prompts, taskCosts: tasks, sessionUsageReport: report, usageForecast: { data: forecast } } })
+    const run = (operation: RemoteRequest["operation"], fields: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({ request: { ...request(operation, fields), ...(sessionID ? { sessionID } : {}) }, local: fixture.local, sessions: fixture.registry, subscriptions: fixture.subscriptions })
+    expect(valueOf(await run("session.promptCosts", { inputIDs: ["msg_original"] }, "ses_1"))).toEqual({ data: prompts })
+    expect(valueOf(await run("session.taskCosts", { sessionIDs: ["ses_1"] }, "ses_1"))).toEqual({ data: tasks })
+    expect(valueOf(await run("session.usageReport", { group: "profile", providerID: "openai", profile: "Work", modelID: "shared", selectedEffort: "high" }, "ses_1"))).toEqual({ data: report })
+    expect(valueOf(await run("usage.forecast", { localScope: "backend" }))).toEqual({ data: forecast })
+    expect(valueOf(await run("usage.forecast", { localScope: "location" }, "ses_1"))).toEqual({ data: forecast })
+    expect(fixture.calls.filter((call) => ["promptCosts", "taskCosts", "sessionUsageReport", "usageForecast"].includes(call.method))).toEqual([
+      { method: "promptCosts", args: ["ses_1", { directory: "/work" }, ["msg_original"]] },
+      { method: "taskCosts", args: ["ses_1", { directory: "/work" }, ["ses_1"]] },
+      { method: "sessionUsageReport", args: ["ses_1", { directory: "/work" }, { group: "profile", providerID: "openai", profile: "Work", modelID: "shared", selectedEffort: "high" }] },
+      { method: "usageForecast", args: ["backend"] }, { method: "usageForecast", args: ["location", { directory: "/work" }] },
+    ])
+    expect(errorOf(await run("usage.forecast", { localScope: "backend" }, "ses_1")).code).toBe("invalid_message")
+    expect(errorOf(await run("usage.forecast", { localScope: "location" })).code).toBe("invalid_message")
+    expect(errorOf(await run("session.promptCosts", { inputIDs: ["msg_original", "msg_original"] }, "ses_1")).code).toBe("invalid_message")
+    expect(errorOf(await run("session.taskCosts", { sessionIDs: Array.from({ length: 101 }, (_, index) => `ses_${index}`) }, "ses_1")).code).toBe("invalid_message")
+    expect(errorOf(await run("session.promptCosts", { inputIDs: ["msg_original"] }, "ses_foreign")).code).toBe("session_not_allowed")
+  })
+
   test("maps global usage reads to their exact local Protocol bodies without a browser Location", async () => {
     const providers = { location: { directory: "/work", project: { id: "prj_1", directory: "/work" } }, data: [{ providerID: "test", status: "available", source: "provider_api", stability: "stable", windows: [] }] }
     const summary = { logical: 1, physical: 1, tokens: { input: 2, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }
@@ -884,6 +993,98 @@ describe("operation mapping", () => {
     expect(errorOf(await runUsage("usage.report", { group: "model", limit: 201 })).code).toBe("invalid_message")
     expect(errorOf(await runUsage("usage.report", { group: "day", timeZone: "" })).code).toBe("invalid_message")
     expect(test.calls.some((call) => call.method === "usageReport")).toBe(false)
+  })
+
+  test("maps global incident reads to exact local calls without a Session or browser Location", async () => {
+    const report = { rows: [{ providerID: "p", modelID: "m", fallbacks: 1, escalated: 0, rejected: 0, last: 5 }], groups: 1 }
+    const recent = { items: [{ id: "inc_1", time: 5, kind: "fallback", category: "rate_limit", ruleIDs: [], agent: "build" }] }
+    const test = await harness({ results: { incidentReport: report, incidentRecent: recent } })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({
+      request: { ...request(operation, input), ...(sessionID ? { sessionID } : {}) }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    expect(valueOf(await run("incident.report", { group: "agent", from: 1, to: 9, offset: 2, limit: 50 }))).toEqual({ data: report })
+    expect(valueOf(await run("incident.report", { group: "model" }))).toEqual({ data: report })
+    expect(valueOf(await run("incident.recent", { provider: "p", model: "m" }))).toEqual({ data: recent })
+    expect(valueOf(await run("incident.recent", { provider: "p", model: "m", agent: "build", limit: 20 }))).toEqual({ data: recent })
+    expect(test.calls.filter((call) => call.method.startsWith("incident"))).toEqual([
+      { method: "incidentReport", args: [{ group: "agent", from: 1, to: 9, offset: 2, limit: 50 }] },
+      { method: "incidentReport", args: [{ group: "model" }] },
+      { method: "incidentRecent", args: [{ provider: "p", model: "m" }] },
+      { method: "incidentRecent", args: [{ provider: "p", model: "m", agent: "build", limit: 20 }] },
+    ])
+    test.calls.length = 0
+    for (const [operation, input] of [
+      ["incident.report", undefined], ["incident.report", {}], ["incident.report", { group: "session" }],
+      ["incident.report", { group: "model", limit: 201 }], ["incident.report", { group: "model", limit: 0 }],
+      ["incident.report", { group: "model", offset: -1 }], ["incident.report", { group: "model", from: 9, to: 1 }],
+      ["incident.report", { group: "model", directory: "/private" }], ["incident.report", { group: "model", workspace: "w" }],
+      ["incident.report", { group: "model", location: "/private" }], ["incident.report", { group: "model", sessionID: "ses_1" }],
+      ["incident.recent", undefined], ["incident.recent", { provider: "p" }], ["incident.recent", { provider: "p", model: "m", limit: 51 }],
+      ["incident.recent", { provider: "p", model: "m", agent: "" }], ["incident.recent", { provider: "p", model: "m", directory: "/private" }],
+    ] as const) expect(errorOf(await run(operation, input)).code).toBe("invalid_message")
+    expect(errorOf(await run("incident.report", { group: "model" }, "ses_1")).code).toBe("invalid_message")
+    expect(errorOf(await run("incident.recent", { provider: "p", model: "m" }, "ses_1")).code).toBe("invalid_message")
+    expect(test.calls).toEqual([])
+  })
+
+  test("guidance reads and clears resolve the owning Session Location through the backend, or use the backend default without one", async () => {
+    const guidance = { enabled: true, text: "note" }
+    const cleared = { enabled: true, clearedAt: 7 }
+    const test = await harness({
+      sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_other", { updated: 2, directory: "/other" })],
+      results: { incidentGuidance: guidance, incidentGuidanceClear: cleared },
+    })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({
+      request: { ...request(operation, input), ...(sessionID ? { sessionID } : {}) }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    const model = { provider: "p", model: "m" }
+    expect(valueOf(await run("incident.guidance", model))).toEqual({ data: guidance })
+    expect(valueOf(await run("incident.guidance", model, "ses_1"))).toEqual({ data: guidance })
+    expect(valueOf(await run("incident.guidance", model, "ses_other"))).toEqual({ data: guidance })
+    expect(valueOf(await run("incident.guidance.clear", model))).toEqual({ data: cleared })
+    expect(valueOf(await run("incident.guidance.clear", model, "ses_1"))).toEqual({ data: cleared })
+    expect(test.calls.filter((call) => call.method.startsWith("incident"))).toEqual([
+      { method: "incidentGuidance", args: [model] },
+      { method: "incidentGuidance", args: [model, { directory: "/work" }] },
+      { method: "incidentGuidance", args: [model, { directory: "/other" }] },
+      { method: "incidentGuidanceClear", args: [model] },
+      { method: "incidentGuidanceClear", args: [model, { directory: "/work" }] },
+    ])
+  })
+
+  test("guidance fails closed for unowned or unknown Sessions and for browser-selected scope", async () => {
+    const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 })], results: { incidentGuidance: { enabled: true }, incidentGuidanceClear: { enabled: true } } })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>, sessionID?: string) => executeRemoteOperation({
+      request: { ...request(operation, input), ...(sessionID ? { sessionID } : {}) }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    const model = { provider: "p", model: "m" }
+    test.calls.length = 0
+    for (const operation of ["incident.guidance", "incident.guidance.clear"] as const) {
+      expect(errorOf(await run(operation, model, "ses_foreign")).code).toBe("session_not_allowed")
+      expect(errorOf(await run(operation, model, "ses_unknown")).code).toBe("session_not_allowed")
+      for (const input of [undefined, {}, { provider: "p" }, { provider: "", model: "m" }, { ...model, sessionID: "ses_1" },
+        { ...model, directory: "/private" }, { ...model, workspace: "w" }, { ...model, location: { directory: "/private" } }, { ...model, agent: "build" }])
+        expect(errorOf(await run(operation, input, "ses_1")).code).toBe("invalid_message")
+    }
+    expect(test.calls.filter((call) => call.method.startsWith("incident"))).toEqual([])
+  })
+
+  test("a managed subagent Session cannot clear guidance but may read it", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" })]
+    const test = await harness({ sessions, results: { incidentGuidance: { enabled: true }, incidentGuidanceClear: { enabled: true } } })
+    const send = (operation: RemoteRequest["operation"]) => executeRemoteOperation({
+      request: { ...request(operation, { provider: "p", model: "m" }), sessionID: "ses_child" }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    expect(errorOf(await send("incident.guidance.clear")).code).toBe("subagent_read_only")
+    expect(valueOf(await send("incident.guidance"))).toEqual({ data: { enabled: true } })
+    expect(test.calls.some((call) => call.method === "incidentGuidanceClear")).toBe(false)
+  })
+
+  test("an unconfirmed guidance clear is unknown, not failed or replayed", async () => {
+    const test = await harness({ results: { incidentGuidanceClear: new LocalFailureClass("transport", "Socket closed") } })
+    expect(errorOf(await executeRemoteOperation({ request: request("incident.guidance.clear", { provider: "p", model: "m" }),
+      local: test.local, sessions: test.registry, subscriptions: test.subscriptions })).code).toBe("outcome_unknown")
+    expect(test.calls.filter((call) => call.method === "incidentGuidanceClear")).toHaveLength(1)
   })
 
   test("a cached-attention status still refuses more than 500 running roots", async () => {
@@ -1001,7 +1202,43 @@ describe("operation mapping", () => {
       sessions: registry,
       subscriptions,
     })
-    expect(valueOf(outcome)).toEqual({ running: [], attention: ["ses_failed", "ses_lost"], failed: ["ses_failed"] })
+    expect(valueOf(outcome)).toEqual({ running: [], attention: ["ses_failed", "ses_lost"], failed: ["ses_failed"], lost: ["ses_lost"] })
+  })
+
+  test("status reports a loss-only idle root in lost and never in failed, with no request to answer", async () => {
+    const sessions = [sessionInfo("ses_eval", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_eval" })]
+    const { local, registry, subscriptions } = await harness({ sessions, results: {
+      outstandingSessions: { data: [], running: [], failed: [], lost: ["ses_child"] },
+    } })
+    const outcome = await executeRemoteOperation({ request: request("session.status"), local, sessions: registry, subscriptions })
+    expect(valueOf(outcome)).toEqual({ running: [], attention: ["ses_eval"], lost: ["ses_eval"] })
+  })
+
+  test("status gives a genuine request precedence over loss, loss precedence over failure, and keeps lost disjoint from failed", async () => {
+    const directory = process.cwd()
+    const sessions = ["asked", "asked_lost_failed", "lost_failed", "failed", "lost"].map((id, index) => sessionInfo(`ses_${id}`, { updated: index + 1, directory }))
+    const { local, registry, subscriptions } = await harness({ sessions, results: {
+      permissionRequests: async () => [{ id: "per_1", sessionID: "ses_asked" }, { id: "per_2", sessionID: "ses_asked_lost_failed" }],
+      formRequests: async () => [], guardrailRequestList: async () => [],
+      outstandingSessions: { data: [], running: ["ses_asked", "ses_asked_lost_failed"], failed: ["ses_asked_lost_failed", "ses_lost_failed", "ses_failed"], lost: ["ses_asked_lost_failed", "ses_lost_failed", "ses_lost"] },
+    } })
+    const outcome = valueOf(await executeRemoteOperation({ request: request("session.status"), local, sessions: registry, subscriptions })) as { attention: string[]; failed?: string[]; lost?: string[] }
+    expect(outcome.attention).toEqual(["ses_asked", "ses_asked_lost_failed", "ses_failed", "ses_lost", "ses_lost_failed"])
+    expect(outcome.lost).toEqual(["ses_lost", "ses_lost_failed"])
+    expect(outcome.failed).toEqual(["ses_failed"])
+    expect(outcome.lost!.filter((id) => outcome.failed!.includes(id))).toEqual([])
+    expect(outcome.lost!.every((id) => outcome.attention.includes(id))).toBe(true)
+  })
+
+  test("status omits lost when the only unresolved work is a request or a failure", async () => {
+    const directory = process.cwd()
+    const sessions = [sessionInfo("ses_asked", { updated: 1, directory }), sessionInfo("ses_failed", { updated: 2, directory })]
+    const { local, registry, subscriptions } = await harness({ sessions, results: {
+      permissionRequests: async () => [{ id: "per_1", sessionID: "ses_asked" }], formRequests: async () => [], guardrailRequestList: async () => [],
+      outstandingSessions: { data: [], running: ["ses_asked"], failed: ["ses_failed"], lost: ["ses_asked"] },
+    } })
+    const outcome = valueOf(await executeRemoteOperation({ request: request("session.status"), local, sessions: registry, subscriptions }))
+    expect(outcome).toEqual({ running: ["ses_asked"], attention: ["ses_asked", "ses_failed"], failed: ["ses_failed"] })
   })
 
   test("catalog and file finder read only the verified Location and project workspace", async () => {
@@ -1100,7 +1337,7 @@ describe("operation mapping", () => {
       local, sessions: registry, subscriptions,
     })
     expect(valueOf(await invoke("session.prompt", pathToFileURL(join(directory, "package.json")).href))).toEqual({ data: { id: "msg_1" } })
-    expect(valueOf(await invoke("session.command", "file:///shared/ref.md"))).toEqual({ data: { id: "msg_2" } })
+    expect(valueOf(await invoke("session.command", pathToFileURL("/shared/ref.md").href))).toEqual({ data: { id: "msg_2" } })
     calls.length = 0
     expect(errorOf(await invoke("session.prompt", "file:///etc/passwd")).code).toBe("invalid_message")
     expect(calls.some((call) => call.method === "prompt")).toBe(false)
@@ -1216,12 +1453,47 @@ describe("operation mapping", () => {
     const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({
       request: { ...request(operation, input), sessionID: "ses_root" }, sessions: test.registry, subscriptions: test.subscriptions, local: test.local,
     })
-    expect(valueOf(await run("session.team.shell.list"))).toMatchObject({ data: [{ id: "sh_root" }, { id: "sh_child" }] })
+    expect(valueOf(await run("session.team.shell.list"))).toEqual({ truncated: false, data: [
+      { id: "sh_root", ownerID: "ses_root", ownerTitle: "ses_root", command: "bun test", status: "running", startedAt: 1 },
+      { id: "sh_child", ownerID: "ses_child", ownerAgent: "general", ownerTitle: "ses_child", command: "bun lint", status: "running", startedAt: 2 },
+    ] })
     expect(valueOf(await run("session.team.shell.kill", { shellID: "sh_child" }))).toEqual(null)
     for (const shellID of ["sh_foreign", "sh_unknown"])
       expect(errorOf(await run("session.team.shell.kill", { shellID })).code).toBe("forbidden")
     expect(test.calls.filter((call) => call.method === "shellRemove")).toEqual([{ method: "shellRemove", args: ["sh_child", { directory: "/work" }] }])
   })
+  test("Team shells preview descendant commands and read the complete command only for its owner", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" }),
+      sessionInfo("ses_grandchild", { updated: 3, parentID: "ses_child", agent: "reviewer", title: "Nested review" }),
+      sessionInfo("ses_foreign_child", { updated: 4, parentID: "ses_foreign", agent: "general" }), sessionInfo("ses_foreign", { updated: 5 }),
+      sessionInfo("ses_orphan", { updated: 6, parentID: "ses_gone", agent: "general" })]
+    const command = `ycoding grep -rIl ${"pattern-".repeat(40)} packages | head -5`
+    const shells = [
+      { id: "sh_nested", command, status: "running", metadata: { sessionID: "ses_grandchild" }, time: { started: 7 } },
+      { id: "sh_foreignnested", command: "private", status: "running", metadata: { sessionID: "ses_foreign_child" }, time: { started: 8 } },
+      { id: "sh_orphan", command: "private", status: "running", metadata: { sessionID: "ses_orphan" }, time: { started: 9 } },
+      { id: "sh_absent", command: "private", status: "running", metadata: { sessionID: "ses_absent" }, time: { started: 10 } },
+    ]
+    const test = await harness({ sessions, results: { shellList: async () => shells, shellGet: async (id: string) => shells.find((shell) => shell.id === id), shellRemove: async () => undefined,
+      shellOutput: async () => ({ output: "page", cursor: 4, size: 4, truncated: false }) } })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({
+      request: { ...request(operation, input), sessionID: "ses_root" }, sessions: test.registry, subscriptions: test.subscriptions, local: test.local,
+    })
+    expect(command.length).toBeGreaterThan(256)
+    expect(valueOf(await run("session.team.shell.list"))).toEqual({ truncated: false, data: [
+      { id: "sh_nested", ownerID: "ses_grandchild", ownerAgent: "reviewer", ownerTitle: "Nested review", command: `${command.slice(0, 255)}…`, status: "running", startedAt: 7 },
+    ] })
+    expect(test.calls.some((call) => call.method === "shellOutput")).toBe(false)
+    const read = (shellID: string) => executeRemoteOperation({ request: { ...request("session.shell.output", { shellID }), sessionID: "ses_grandchild" },
+      sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+    expect(valueOf(await read("sh_nested"))).toEqual({ command, status: "running", data: { output: "page", cursor: 4, size: 4, truncated: false } })
+    for (const shellID of ["sh_foreignnested", "sh_orphan", "sh_absent"]) expect(errorOf(await read(shellID)).code).toBe("forbidden")
+    expect(test.calls.filter((call) => call.method === "shellOutput")).toHaveLength(1)
+    expect(valueOf(await run("session.team.shell.kill", { shellID: "sh_nested" }))).toEqual(null)
+    for (const shellID of ["sh_foreignnested", "sh_orphan", "sh_absent"])
+      expect(errorOf(await run("session.team.shell.kill", { shellID })).code).toBe("forbidden")
+  })
+
   test("Team shells resolve a moved direct child's recorded Location instead of borrowing the root header", async () => {
     const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general", directory: "/other-work" })]
     const test = await harness({ sessions, results: {
@@ -1239,6 +1511,35 @@ describe("operation mapping", () => {
     const test = await harness({ results: { shellList: async () => Array.from({ length: 51 }, (_, index) => ({ id: `sh_${index}`, command: "sleep 10", status: "running", metadata: { sessionID: "ses_1" }, time: { started: 1 } })) } })
     const result = valueOf(await executeRemoteOperation({ request: request("session.team.shell.list"), sessions: test.registry, subscriptions: test.subscriptions, local: test.local }))
     expect(isRecord(result) && Array.isArray(result.data) && result.data.length === 50 && result.truncated === true).toBe(true)
+  })
+
+  test("Team shell previews preserve commands at the boundary and bound many heredocs to one frame", async () => {
+    const commands = ["x".repeat(255), "x".repeat(256), "x".repeat(257), ...Array.from({ length: 47 }, () => `cat <<'EOF'\n${"\\\"\n".repeat(200_000)}\nEOF`)]
+    const test = await harness({ results: { shellList: async () => commands.map((command, index) => ({ id: `sh_${index}`, command, status: "running", metadata: { sessionID: "ses_1" }, time: { started: 1 } })) } })
+    const frames = await executeRemoteOperation({ request: request("session.team.shell.list"), sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+    expect(frames).toHaveLength(1)
+    expect(JSON.stringify(frames[0]).length).toBeLessThanOrEqual(RemoteLimits.maxAgentMessageChars)
+    const result = valueOf(frames)
+    if (!isRecord(result) || !Array.isArray(result.data)) throw new Error("Expected shell list")
+    expect(result.truncated).toBe(false)
+    expect(result.data).toHaveLength(50)
+    expect(result.data.slice(0, 3).map((shell) => shell.command)).toEqual([commands[0], commands[1], `${"x".repeat(255)}…`])
+    expect(result.data.every((shell) => shell.command.length <= 256)).toBe(true)
+    expect(result.data[3].command.endsWith("…")).toBe(true)
+  })
+
+  test("Team shell listing bounds aggregate owner metadata and discloses omitted rows", async () => {
+    const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1, title: "\\\"\n".repeat(25_000) })], results: {
+      shellList: async () => Array.from({ length: 50 }, (_, index) => ({ id: `sh_${index}`, command: "bun test", status: "running", metadata: { sessionID: "ses_1" }, time: { started: 1 } })),
+    } })
+    const frames = await executeRemoteOperation({ request: request("session.team.shell.list"), sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+    expect(frames).toHaveLength(1)
+    expect(JSON.stringify(frames[0]).length).toBeLessThanOrEqual(RemoteLimits.maxAgentMessageChars)
+    const result = valueOf(frames)
+    if (!isRecord(result) || !Array.isArray(result.data)) throw new Error("Expected shell list")
+    expect(result.truncated).toBe(true)
+    expect(result.data.length).toBeGreaterThan(0)
+    expect(result.data.length).toBeLessThan(50)
   })
 
   test("side chats page only BTW children and create one parent-linked BTW Session", async () => {
@@ -1279,7 +1580,9 @@ describe("operation mapping", () => {
       ["session.prompt", { text: "Hello" }], ["session.command", { command: "test" }], ["session.skill", { skill: "review" }],
       ["session.compact", { id: "cmp_child" }],
       ["session.switchModel", { model: { providerID: "test", id: "model" } }], ["session.switchAgent", { agent: "general" }],
-      ["session.autonomy.set", { yolo: 2 }], ["session.goal.set", { goal: "Write code" }], ["session.goal.stop", { goal: null }],
+      ["session.autonomy.set", { yolo: true }], ["session.autonomy.set", { autoPermission: true }], ["session.autonomy.set", { sleep: true }],
+      ["session.autonomy.set", { autoAnswer: true }],
+      ["session.goal.set", { goal: "Write code" }], ["session.goal.stop", { goal: null }],
     ] as const) expect(errorOf(await send(operation, fields)).code).toBe("subagent_read_only")
     expect(test.calls.some((call) => ["prompt", "command", "compact", "skill", "switchModel", "switchAgent", "autonomySet"].includes(call.method))).toBe(false)
     expect(valueOf(await send("session.get"))).toMatchObject({ data: { id: "ses_child" } })
@@ -1436,16 +1739,25 @@ describe("operation mapping", () => {
     })
     expect(calls.at(-1)).toEqual({ method: "formCancel", args: ["ses_1", { directory: "/work" }, "frm_2"] })
 
-    await executeRemoteOperation({
-      request: request("session.autonomy.set", { yolo: 3, maxNoProgress: 2 }),
-      sessions: registry,
-      subscriptions,
-      local,
-    })
-    expect(calls.at(-1)).toEqual({
-      method: "autonomySet",
-      args: ["ses_1", { directory: "/work" }, { yolo: 3, maxNoProgress: 2 }],
-    })
+    for (const payload of [
+      { yolo: true }, { yolo: false },
+      { autoPermission: true }, { autoPermission: false },
+      { autoGuardrail: true }, { autoGuardrail: false },
+      { sleep: true }, { sleep: false }, { autoAnswer: true }, { autoAnswer: false },
+    ]) {
+      await executeRemoteOperation({ request: request("session.autonomy.set", payload), sessions: registry, subscriptions, local })
+      expect(calls.at(-1)).toEqual({ method: "autonomySet", args: ["ses_1", { directory: "/work" }, payload] })
+    }
+
+    for (const payload of [{ guardrailDecision: true }, { guardrailDecision: false, sleep: true },
+      { yolo: 0 }, { yolo: 1 }, { yolo: 2 }, { yolo: 3 }, { autoPermission: 1 }, { autoGuardrail: "on" },
+      { autoAnswer: "true" }, { autoAnswer: null }, { autoAnswer: true, yolo: true },
+      { yolo: true, autoGuardrail: false }, { yolo: true, maxNoProgress: 2 },
+      { autoAnswer: false, sleep: false }, { autoAnswer: true, maxNoProgress: 2 }]) {
+      const before = calls.length
+      expect(errorOf(await executeRemoteOperation({ request: request("session.autonomy.set", payload), sessions: registry, subscriptions, local })).code).toBe("invalid_message")
+      expect(calls.length).toBe(before)
+    }
 
     await executeRemoteOperation({
       request: request("session.goal.set", { goal: "ship it" }),
@@ -1456,6 +1768,17 @@ describe("operation mapping", () => {
     expect(calls.at(-1)).toEqual({
       method: "autonomySet",
       args: ["ses_1", { directory: "/work" }, { goal: "ship it" }],
+    })
+
+    await executeRemoteOperation({
+      request: request("session.goal.set", { goal: "ship it", yolo: true, maxNoProgress: 2 }),
+      sessions: registry,
+      subscriptions,
+      local,
+    })
+    expect(calls.at(-1)).toEqual({
+      method: "autonomySet",
+      args: ["ses_1", { directory: "/work" }, { goal: "ship it", yolo: true, maxNoProgress: 2 }],
     })
 
     await executeRemoteOperation({
@@ -1841,8 +2164,198 @@ describe("family-wide guardrail reviews", () => {
   })
 })
 
+describe("session review box", () => {
+  const base = { sessionID: "ses_child", rootSessionID: "ses_1", sessionTitle: "Child", created: 1, reason: "escalated", origin: { requestID: "grq_1" } }
+  const items = [
+    { ...base, itemID: "rvw_hard", kind: "guardrail", payload: { type: "guardrail", action: "shell", resources: ["rm -rf build"], ruleIDs: ["standard.hard.delete"], reason: "delete", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_1" } },
+    { ...base, itemID: "rvw_question", kind: "question", reason: "free_text", origin: { messageID: "msg_1", callID: "call_1" }, payload: { type: "form", title: "Scope", fields: [{ key: "q0", type: "string" }], questionTool: true } },
+    { ...base, itemID: "rvw_child", kind: "subagent_question", reason: "low_confidence", confidence: 0.4, origin: { questionID: "qst_1" }, payload: { type: "subagent_question", text: "Which branch?" } },
+    { ...base, itemID: "rvw_permission", kind: "permission", reason: "sleep_entry", origin: { requestID: "per_1" }, payload: { type: "permission", action: "edit", resources: ["src/a.ts"], fingerprint: "b".repeat(64), requestID: "per_1" } },
+  ]
+  const reviewHarness = () => harness({
+    sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_child", { updated: 1, parentID: "ses_1", agent: "general" })],
+    results: { reviewList: async () => items, reviewDecide: async () => undefined },
+  })
+  const run = (test: Awaited<ReturnType<typeof reviewHarness>>, operation: RemoteRequest["operation"], input?: Record<string, unknown>, sessionID = "ses_1") =>
+    executeRemoteOperation({ request: { ...request(operation, input), sessionID }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+
+  test("lists the family's open items at the verified Location the backend resolves", async () => {
+    const test = await reviewHarness()
+    expect(valueOf(await run(test, "session.review.list"))).toEqual({ data: items })
+    expect(test.calls.at(-1)).toEqual({ method: "reviewList", args: ["ses_1", { directory: "/work" }] })
+    expect(valueOf(await run(test, "session.review.list", undefined, "ses_child"))).toEqual({ data: items })
+    expect(errorOf(await run(test, "session.review.list", { itemID: "rvw_hard" })).code).toBe("invalid_message")
+  })
+
+  test("forwards each decision shape after confirming the item is open in the addressed family with that kind", async () => {
+    const test = await reviewHarness()
+    for (const [itemID, decision] of [
+      ["rvw_hard", { kind: "guardrail", reply: "once" }],
+      ["rvw_hard", { kind: "guardrail", reply: "reject" }],
+      ["rvw_question", { kind: "question", answers: { q0: "main" } }],
+      ["rvw_question", { kind: "question", answers: [["main"], []] }],
+      ["rvw_question", { kind: "question", dismissed: true }],
+      ["rvw_child", { kind: "subagent_question", text: "Use main", data: { branch: "main" } }],
+      ["rvw_child", { kind: "subagent_question", dismissed: true }],
+      ["rvw_permission", { kind: "permission", reply: "always" }],
+    ] as const) {
+      test.calls.length = 0
+      expect(valueOf(await run(test, "session.review.decide", { itemID, decision }))).toBeNull()
+      expect(test.calls.map((call) => call.method).filter((method) => method.startsWith("review"))).toEqual(["reviewList", "reviewDecide"])
+      expect(test.calls.at(-1)).toEqual({ method: "reviewDecide", args: ["ses_1", { directory: "/work" }, itemID, decision] })
+    }
+  })
+
+  test("refuses malformed, mismatched, unknown, and hard Always decisions before deciding", async () => {
+    const test = await reviewHarness()
+    for (const [input, listed] of [
+      [{ itemID: "rvw_hard", decision: { kind: "guardrail", reply: "always" } }, true],
+      [{ itemID: "rvw_question", decision: { kind: "guardrail", reply: "once" } }, true],
+      [{ itemID: "rvw_missing", decision: { kind: "guardrail", reply: "once" } }, true],
+      [{ itemID: "grq_1", decision: { kind: "guardrail", reply: "once" } }, false],
+      [{ itemID: "rvw_hard", decision: { kind: "guardrail", reply: "maybe" } }, false],
+      [{ itemID: "rvw_hard", decision: { kind: "guardrail", dismissed: true } }, false],
+      [{ itemID: "rvw_hard", decision: { kind: "guardrail", reply: "once", text: "x" } }, false],
+      [{ itemID: "rvw_question", decision: { kind: "question", answers: [[1]] } }, false],
+      [{ itemID: "rvw_question", decision: { kind: "question", answers: { q0: { nested: true } } } }, false],
+      [{ itemID: "rvw_question", decision: { kind: "question", dismissed: false } }, false],
+      [{ itemID: "rvw_child", decision: { kind: "subagent_question", text: "" } }, false],
+      [{ itemID: "rvw_child", decision: { kind: "subagent_question", text: "x", data: "y".repeat(9_000) } }, false],
+      [{ itemID: "rvw_child", decision: { kind: "unknown" } }, false],
+      [{ itemID: "rvw_child", decision: "dismiss" }, false],
+      [{ itemID: "rvw_child" }, false],
+      [{ itemID: "rvw_child", decision: { kind: "subagent_question", dismissed: true }, origin: "browser" }, false],
+    ] as const) {
+      test.calls.length = 0
+      expect(errorOf(await run(test, "session.review.decide", input)).code).toBe("invalid_message")
+      expect(test.calls.map((call) => call.method).filter((method) => method.startsWith("review"))).toEqual(listed ? ["reviewList"] : [])
+    }
+  })
+
+  const recoveryItem = { ...base, itemID: "rvw_recovery", kind: "recovery", reason: "restart", origin: { messageID: "msg_1", callID: "call_1" },
+    payload: { type: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }, { messageID: "msg_1", callID: "call_2", name: "edit" }] } }
+  const stoppedPage = (tasks: readonly { sessionID: string; parentID: string; itemID?: string }[], next?: string) => ({
+    data: tasks.map((task) => ({ sessionID: task.sessionID, parentID: task.parentID, state: "cancelled", revision: 2, ...(task.itemID === undefined ? {} : { stoppedRecovery: { itemID: task.itemID } }) })),
+    summary: { total: tasks.length, active: 0, running: 0, waiting: 0 }, cursor: next === undefined ? {} : { next },
+  })
+  const familyPages: Record<string, unknown> = {
+    ses_1: stoppedPage([{ sessionID: "ses_child", parentID: "ses_1", itemID: "rvw_stopped" }, { sessionID: "ses_sibling", parentID: "ses_1", itemID: "rvw_sibling" }, { sessionID: "ses_running", parentID: "ses_1" }]),
+    ses_child: stoppedPage([{ sessionID: "ses_grand", parentID: "ses_child", itemID: "rvw_nested" }]),
+    ses_other: stoppedPage([{ sessionID: "ses_foreign_child", parentID: "ses_other", itemID: "rvw_foreign" }]),
+  }
+  const recoveryHarness = (results: Record<string, unknown> = {}) => harness({
+    sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_child", { updated: 1, parentID: "ses_1", agent: "general" }),
+      sessionInfo("ses_sibling", { updated: 1, parentID: "ses_1", agent: "general" }), sessionInfo("ses_running", { updated: 1, parentID: "ses_1", agent: "general" }),
+      sessionInfo("ses_grand", { updated: 1, parentID: "ses_child", agent: "general" }), sessionInfo("ses_btw", { updated: 1, parentID: "ses_1", agent: "btw" }),
+      sessionInfo("ses_other", { updated: 1 }), sessionInfo("ses_foreign_child", { updated: 1, parentID: "ses_other", agent: "general" })],
+    results: { reviewList: async () => [...items, recoveryItem], reviewDecide: async () => undefined, subagentPage: async (parentID: string) => familyPages[parentID], ...results },
+  })
+  const continueStopped = (test: Awaited<ReturnType<typeof recoveryHarness>>, itemID: string, sessionID: string) =>
+    run(test, "session.review.decide", { itemID, decision: { kind: "recovery", choice: "continue" } }, sessionID)
+
+  test("forwards Continue and Stop for an open restart recovery item as human decisions of that kind", async () => {
+    const test = await recoveryHarness()
+    for (const choice of ["continue", "stop"] as const) {
+      test.calls.length = 0
+      const decision = { kind: "recovery", choice }
+      expect(valueOf(await run(test, "session.review.decide", { itemID: "rvw_recovery", decision }))).toBeNull()
+      expect(test.calls.map((call) => call.method).filter((method) => method.startsWith("review"))).toEqual(["reviewList", "reviewDecide"])
+      expect(test.calls.at(-1)).toEqual({ method: "reviewDecide", args: ["ses_1", { directory: "/work" }, "rvw_recovery", decision] })
+    }
+  })
+
+  test("forwards a human Continue for a stopped recovery that is no longer open, but never a Stop", async () => {
+    const test = await recoveryHarness()
+    expect(valueOf(await continueStopped(test, "rvw_stopped", "ses_child"))).toBeNull()
+    expect(test.calls.at(-1)).toEqual({ method: "reviewDecide", args: ["ses_child", { directory: "/work" }, "rvw_stopped", { kind: "recovery", choice: "continue" }] })
+    test.calls.length = 0
+    expect(errorOf(await run(test, "session.review.decide", { itemID: "rvw_stopped", decision: { kind: "recovery", choice: "stop" } }, "ses_child")).code).toBe("invalid_message")
+    expect(test.calls.map((call) => call.method)).not.toContain("reviewDecide")
+  })
+
+  test("refuses recovery decisions that are dismissed, malformed, or addressed to another item kind", async () => {
+    const test = await recoveryHarness()
+    for (const [input, decided] of [
+      [{ itemID: "rvw_recovery", decision: { kind: "recovery", dismissed: true } }, false],
+      [{ itemID: "rvw_recovery", decision: { kind: "recovery" } }, false],
+      [{ itemID: "rvw_recovery", decision: { kind: "recovery", choice: "retry" } }, false],
+      [{ itemID: "rvw_recovery", decision: { kind: "recovery", choice: "continue", text: "go" } }, false],
+      [{ itemID: "rvw_recovery", decision: { kind: "recovery", choice: "continue", reply: "once" } }, false],
+      [{ itemID: "rvw_recovery", decision: { kind: "guardrail", reply: "once" } }, false],
+      [{ itemID: "rvw_hard", decision: { kind: "recovery", choice: "continue" } }, false],
+      [{ itemID: "rvw_child", decision: { kind: "recovery", choice: "stop" } }, false],
+      [{ itemID: "not-a-review", decision: { kind: "recovery", choice: "continue" } }, false],
+    ] as const) {
+      test.calls.length = 0
+      expect(errorOf(await run(test, "session.review.decide", input)).code).toBe("invalid_message")
+      expect(test.calls.some((call) => call.method === "reviewDecide")).toBe(decided)
+    }
+  })
+
+  test("a Continue for an item that is not open is forwarded only after the stopped child's actual parent lists it, direct or nested", async () => {
+    const direct = await recoveryHarness()
+    expect(valueOf(await continueStopped(direct, "rvw_stopped", "ses_child"))).toBeNull()
+    expect(direct.calls.filter((call) => call.method === "subagentPage")).toEqual([{ method: "subagentPage", args: ["ses_1", { directory: "/work" }, undefined] }])
+    expect(direct.calls.filter((call) => call.method === "reviewDecide")).toHaveLength(1)
+    const nested = await recoveryHarness()
+    expect(valueOf(await continueStopped(nested, "rvw_nested", "ses_grand"))).toBeNull()
+    expect(nested.calls.filter((call) => call.method === "subagentPage")).toEqual([{ method: "subagentPage", args: ["ses_child", { directory: "/work" }, undefined] }])
+    expect(nested.calls.at(-1)).toEqual({ method: "reviewDecide", args: ["ses_grand", { directory: "/work" }, "rvw_nested", { kind: "recovery", choice: "continue" }] })
+    const open = await recoveryHarness()
+    await run(open, "session.review.decide", { itemID: "rvw_recovery", decision: { kind: "recovery", choice: "continue" } }, "ses_child")
+    expect(open.calls.some((call) => call.method === "subagentPage")).toBe(false)
+  })
+
+  test("a Continue is refused before any decision for a foreign, mismatched, unstopped, unmanaged, or unreadable target", async () => {
+    for (const [name, itemID, sessionID, results] of [
+      ["a foreign item with a valid selected child", "rvw_foreign", "ses_child", {}],
+      ["a sibling's stopped item", "rvw_sibling", "ses_child", {}],
+      ["a nested item addressed to its ancestor", "rvw_nested", "ses_child", {}],
+      ["a child that was never stopped", "rvw_stopped", "ses_running", {}],
+      ["a root Session", "rvw_stopped", "ses_1", {}],
+      ["a side chat", "rvw_stopped", "ses_btw", {}],
+      ["an unreadable page", "rvw_stopped", "ses_child", { subagentPage: async () => ({ data: "nope" }) }],
+      ["a page that cannot be read", "rvw_stopped", "ses_child", { subagentPage: new LocalFailureClass("transport", "timeout") }],
+    ] as const) {
+      const refused = await recoveryHarness(results)
+      expect((errorOf(await continueStopped(refused, itemID, sessionID)) as { code: string }).code, name).not.toBe(undefined)
+      expect(refused.calls.some((call) => call.method === "reviewDecide"), name).toBe(false)
+    }
+  })
+
+  test("the actual parent's task pages are followed to the stopped child, and a cursor that repeats ends the search without a decision", async () => {
+    const paged = await recoveryHarness({ subagentPage: async (_id: string, _location: unknown, cursor?: string) => cursor === undefined
+      ? stoppedPage([{ sessionID: "ses_running", parentID: "ses_1" }], "older")
+      : stoppedPage([{ sessionID: "ses_child", parentID: "ses_1", itemID: "rvw_stopped" }]) })
+    expect(valueOf(await continueStopped(paged, "rvw_stopped", "ses_child"))).toBeNull()
+    expect(paged.calls.filter((call) => call.method === "subagentPage").map((call) => call.args[2])).toEqual([undefined, "older"])
+    const endless = await recoveryHarness({ subagentPage: async () => stoppedPage([{ sessionID: "ses_running", parentID: "ses_1" }], "again") })
+    expect(errorOf(await continueStopped(endless, "rvw_stopped", "ses_child")).code).toBe("invalid_message")
+    expect(endless.calls.filter((call) => call.method === "subagentPage")).toHaveLength(2)
+    expect(endless.calls.some((call) => call.method === "reviewDecide")).toBe(false)
+  })
+
+  test("a repeated or unconfirmed continuation is refused or unknown once and never replayed", async () => {
+    const repeated = await recoveryHarness({ reviewDecide: new LocalFailureClass("conflict", "already continued") })
+    expect(errorOf(await continueStopped(repeated, "rvw_stopped", "ses_child")).code).toBe("invalid_message")
+    expect(repeated.calls.filter((call) => call.method === "reviewDecide")).toHaveLength(1)
+    const lost = await recoveryHarness({ reviewDecide: new LocalFailureClass("transport", "timeout") })
+    expect(errorOf(await continueStopped(lost, "rvw_stopped", "ses_child")).code).toBe("outcome_unknown")
+    expect(lost.calls.filter((call) => call.method === "reviewDecide")).toHaveLength(1)
+    expect(errorOf(await run(lost, "session.review.decide", { itemID: "rvw_recovery", decision: { kind: "recovery", choice: "stop" } })).code).toBe("outcome_unknown")
+  })
+
+  test("reports a decided or withdrawn item as no longer open and never replays an uncertain decision", async () => {
+    const missing = await harness({ results: { reviewList: async () => items, reviewDecide: new LocalFailureClass("not_found", "gone") } })
+    expect(errorOf(await run(missing, "session.review.decide", { itemID: "rvw_hard", decision: { kind: "guardrail", reply: "once" } }))).toMatchObject({ code: "invalid_message" })
+    const lost = await harness({ results: { reviewList: async () => items, reviewDecide: new LocalFailureClass("transport", "timeout") } })
+    expect(errorOf(await run(lost, "session.review.decide", { itemID: "rvw_hard", decision: { kind: "guardrail", reply: "once" } })).code).toBe("outcome_unknown")
+    expect(lost.calls.filter((call) => call.method === "reviewDecide")).toHaveLength(1)
+  })
+})
+
 describe("session shell output read", () => {
-  const ownedShell = { id: "sh_1", status: "exited", metadata: { sessionID: "ses_1" } }
+  const ownedShell = { id: "sh_1", command: `cat <<'EOF'\n${"line\n".repeat(1_000)}EOF`, status: "exited", metadata: { sessionID: "ses_1" } }
 
   async function shellHarness(results: Partial<Record<keyof LocalServer, unknown>> = {}) {
     return harness({
@@ -1892,7 +2405,7 @@ describe("session shell output read", () => {
       subscriptions,
       local,
     })
-    expect(valueOf(outcome)).toEqual({ data: { output: "page", cursor: 4, size: 4, truncated: false } })
+    expect(valueOf(outcome)).toEqual({ command: ownedShell.command, status: "exited", data: { output: "page", cursor: 4, size: 4, truncated: false } })
     expect(calls.filter((call) => call.method === "shellGet")).toEqual([
       { method: "shellGet", args: ["sh_1", { directory: "/work" }] },
     ])
@@ -1988,6 +2501,13 @@ describe("strict validation and error mapping", () => {
       [request("session.form.cancel", { formID: "bad" }), "invalid_message"],
       [request("session.autonomy.set", { yolo: 9 }), "invalid_message"],
       [request("session.autonomy.set", {}), "invalid_message"],
+      [request("session.autonomy.set", { sleep: "yes" }), "invalid_message"],
+      [request("session.autonomy.set", { guardrailDecision: 1 }), "invalid_message"],
+      [request("session.autonomy.set", { guardrailDecision: true, sleep: null }), "invalid_message"],
+      [request("session.autonomy.set", { yolo: true, sleep: true }), "invalid_message"],
+      [request("session.autonomy.set", { maxNoProgress: 2, guardrailDecision: true }), "invalid_message"],
+      [request("session.autonomy.set", { sleep: true, goal: "x" }), "invalid_message"],
+      [request("session.autonomy.set", { sleep: true, priorGuardrailDecision: false }), "invalid_message"],
       [request("session.goal.set", { goal: "" }), "invalid_message"],
       [request("session.goal.stop", { goal: "stop" }), "invalid_message"],
       [request("session.list", { limit: 0 }), "invalid_message"],
@@ -2095,6 +2615,103 @@ describe("local endpoint scope", () => {
 })
 
 describe("session list paging", () => {
+  test("an anchored active page contains its root when the anchor crosses a page boundary", () => {
+    const sessions = Array.from({ length: 6 }, (_, index) => sessionInfo(`ses_anchor_${index}`, { updated: 6 - index }))
+    expect(listPage(sessions, parseListQuery({ order: "active", limit: 2, around: "ses_anchor_2", before: 1 })).data.map((row) => row.id)).toEqual(["ses_anchor_1", "ses_anchor_2"])
+  })
+
+  test("paged list classification ignores failure-only output ceilings and shares one bounded observation", async () => {
+    const sessions = Array.from({ length: 502 }, (_, index) => sessionInfo(`ses_scope_${index}`, { updated: index, directory: process.cwd() }))
+    const h = await harness({ sessions, results: {
+      outstandingSessions: { data: [], running: [sessions[0]!.id], failed: sessions.slice(1).map((row) => row.id), lost: [] },
+    } })
+    const cache = createOperationCache(() => 1_000)
+    for (const status of ["waiting", "running", "idle"] as const) {
+      const response = await executeRemoteOperation({ request: request("session.list", { status, order: "active", limit: 1, parentID: null }), local: h.local, sessions: h.registry, subscriptions: h.subscriptions, cache })
+      expect(response[0]?.ok).toBe(true)
+    }
+    expect(h.calls.filter((call) => call.method === "outstandingSessions").map((call) => call.args)).toEqual([[false]])
+    expect(h.calls.filter((call) => call.method === "permissionRequests")).toHaveLength(1)
+    expect(h.calls.filter((call) => call.method === "formRequests")).toHaveLength(1)
+    expect(h.calls.filter((call) => call.method === "guardrailRequestList")).toHaveLength(1)
+  })
+
+  test("waiting roots precede running and idle roots with complete exclusive bidirectional pages", () => {
+    const sessions = [
+      { ...sessionInfo("ses_wait_a", { updated: 999 }), time: { created: 1, updated: 999, active: 2, pinned: 1 } },
+      { ...sessionInfo("ses_wait_b", { updated: 2 }), time: { created: 1, updated: 2, active: 2 } },
+      sessionInfo("ses_wait_c", { updated: 3 }),
+      sessionInfo("ses_run_a", { updated: 90 }), sessionInfo("ses_run_b", { updated: 80 }),
+      sessionInfo("ses_idle_a", { updated: 200 }), sessionInfo("ses_idle_b", { updated: 100 }),
+      { ...sessionInfo("ses_archived", { updated: 300 }), time: { created: 1, updated: 300, archived: 300 } },
+      sessionInfo("ses_child", { updated: 400, parentID: "ses_run_b" }),
+    ]
+    const running = new Set(["ses_wait_a", "ses_run_a", "ses_child"])
+    const waiting = new Set(["ses_wait_a", "ses_wait_b", "ses_wait_c"])
+    const expected = {
+      waiting: ["ses_wait_c", "ses_wait_a", "ses_wait_b"], running: ["ses_run_a", "ses_run_b"], idle: ["ses_idle_a", "ses_idle_b"],
+      all: ["ses_wait_c", "ses_wait_a", "ses_wait_b", "ses_run_a", "ses_run_b", "ses_archived", "ses_idle_a", "ses_idle_b"],
+    }
+    for (const status of ["all", "waiting", "running", "idle"] as const) {
+      const query = { order: "active", parentID: null, limit: 1, ...(status === "all" ? {} : { status }) }
+      const pages = [listPage(sessions, parseListQuery(query), running, waiting)]
+      while (pages.at(-1)?.cursor.next) pages.push(listPage(sessions, parseListQuery({ ...query, cursor: pages.at(-1)!.cursor.next }), running, waiting))
+      expect(pages.flatMap((page) => page.data.map((session) => session.id))).toEqual(expected[status])
+      for (let index = pages.length - 1; index > 0; index -= 1) {
+        const previous = listPage(sessions, parseListQuery({ ...query, cursor: pages[index]!.cursor.previous }), running, waiting)
+        expect(previous.data).toEqual(pages[index - 1]!.data)
+      }
+    }
+    for (const key of [{ running: false }, { running: false, waiting: "yes" }])
+      expect(() => parseListQuery({ order: "active", cursor: Buffer.from(JSON.stringify({ id: "ses_wait_a", time: 2, direction: "next", ...key })).toString("base64url") })).toThrow()
+  })
+
+  test("list status keeps loss-only roots out of Waiting and reports them as lost attention beside genuine requests", async () => {
+    const directory = process.cwd()
+    const sessions = ["waiting", "both", "lost", "failed", "running", "idle"].map((id, index) => sessionInfo(`ses_${id}`, { updated: index, directory }))
+    const h = await harness({ sessions, results: {
+      outstandingSessions: { data: [], running: ["ses_waiting", "ses_both", "ses_running"], failed: ["ses_both", "ses_lost", "ses_failed"], lost: ["ses_lost"] },
+      permissionRequests: [{ id: "per_1", sessionID: "ses_waiting" }, { id: "per_2", sessionID: "ses_both" }], formRequests: [], guardrailRequestList: [],
+    } })
+    const ids = async (status: "waiting" | "running" | "idle") => recordOf(valueOf(await executeRemoteOperation({
+      request: request("session.list", { status, order: "active", parentID: null }), local: h.local, sessions: h.registry, subscriptions: h.subscriptions,
+    }))).data
+    expect(await ids("waiting")).toEqual([sessions[1], sessions[0]])
+    expect(await ids("running")).toEqual([sessions[4]])
+    expect(await ids("idle")).toEqual([sessions[5], sessions[3], sessions[2]])
+    const all = recordOf(valueOf(await executeRemoteOperation({
+      request: request("session.list", { order: "active", parentID: null }), local: h.local, sessions: h.registry, subscriptions: h.subscriptions,
+    })))
+    expect(all.data).toEqual([sessions[1], sessions[0], sessions[4], sessions[5], sessions[3], sessions[2]])
+    expect(all.status).toEqual({ running: ["ses_both", "ses_waiting", "ses_running"], attention: ["ses_both", "ses_waiting", "ses_lost"], lost: ["ses_lost"] })
+  })
+
+  test("listPage orders and filters Waiting by genuine requests only and snapshots loss-only roots in status.lost", () => {
+    const sessions = [sessionInfo("ses_ask", { updated: 1 }), sessionInfo("ses_lost", { updated: 9 }), sessionInfo("ses_idle", { updated: 5 }),
+      sessionInfo("ses_child", { updated: 20, parentID: "ses_lost" }), sessionInfo("ses_ask_lost", { updated: 2 })]
+    const running = new Set<string>()
+    const waiting = new Set(["ses_ask", "ses_ask_lost"])
+    const lost = new Set(["ses_lost", "ses_ask_lost", "ses_child"])
+    const page = (status?: "waiting" | "running" | "idle") => listPage(sessions, parseListQuery({ order: "active", parentID: null, ...(status === undefined ? {} : { status }) }), running, waiting, lost)
+    expect(page("waiting").data.map((row) => row.id)).toEqual(["ses_ask_lost", "ses_ask"])
+    expect(page("idle").data.map((row) => row.id)).toEqual(["ses_lost", "ses_idle"])
+    expect(page().data.map((row) => row.id)).toEqual(["ses_ask_lost", "ses_ask", "ses_lost", "ses_idle"])
+    expect(page()).toHaveProperty("status", { running: [], attention: ["ses_ask_lost", "ses_ask", "ses_lost"], lost: ["ses_lost"] })
+    expect(page("waiting")).toHaveProperty("status", { running: [], attention: ["ses_ask_lost", "ses_ask"] })
+    expect(listPage(sessions, parseListQuery({ order: "active", parentID: null }), running, waiting)).toHaveProperty("status", { running: [], attention: ["ses_ask_lost", "ses_ask"] })
+  })
+
+  test("a loss clears from list status once the owed notice is gone, without moving any root", async () => {
+    const sessions = [sessionInfo("ses_lost", { updated: 1, directory: process.cwd() }), sessionInfo("ses_idle", { updated: 2, directory: process.cwd() })]
+    let work = { data: [] as string[], running: [] as string[], failed: [] as string[], lost: ["ses_lost"] }
+    const h = await harness({ sessions, results: { outstandingSessions: () => work } })
+    const list = async () => recordOf(valueOf(await executeRemoteOperation({ request: request("session.list", { order: "active", parentID: null, status: "idle" }),
+      local: h.local, sessions: h.registry, subscriptions: h.subscriptions, cache: createOperationCache(() => 0) })))
+    expect((await list()).status).toEqual({ running: [], attention: ["ses_lost"], lost: ["ses_lost"] })
+    work = { ...work, lost: [] }
+    expect((await list()).status).toEqual({ running: [], attention: [] })
+  })
+
   test("live background shell owners make their family running; settled notices remain outstanding only", async () => {
     const root = sessionInfo("ses_root", { updated: 1 })
     const child = sessionInfo("ses_child", { updated: 2, parentID: "ses_root" })
@@ -2111,7 +2728,7 @@ describe("session list paging", () => {
     expect(recordOf(await list("idle")).data).toEqual([root])
   })
 
-  test("active order ranks running families then recent activity and pages both directions when running membership changes", () => {
+  test("active cursors reject changed running membership and rebase around a retained root", () => {
     const root = { ...sessionInfo("ses_root", { updated: 2 }), time: { created: 2, updated: 2 } }
     const child = sessionInfo("ses_child", { updated: 5, parentID: "ses_root" })
     const pinned = { ...sessionInfo("ses_pinned", { updated: 3 }), time: { created: 3, updated: 3, pinned: 9 } }
@@ -2121,9 +2738,9 @@ describe("session list paging", () => {
     const page = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 1 }), running)
     expect(page.data.map((session) => session.id)).toEqual(["ses_root"])
     const after = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 2, cursor: page.cursor.next }), new Set(["ses_child", "ses_recent"]))
-    expect(after.data.map((session) => session.id)).toEqual(["ses_pinned"])
-    const previous = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 1, cursor: after.cursor.previous }), running)
-    expect(previous.data.map((session) => session.id)).toEqual(["ses_recent"])
+    expect(after).toMatchObject({ stale: true, data: [] })
+    const rebased = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 2, around: "ses_root", before: 1 }), new Set(["ses_child", "ses_recent"]))
+    expect(rebased.data.map((session) => session.id)).toEqual(["ses_recent", "ses_root"])
     expect(() => parseListQuery({ order: "active", cursor: Buffer.from(JSON.stringify({ id: "ses_root", time: 2, direction: "next" })).toString("base64url") })).toThrow()
   })
 
@@ -2239,5 +2856,22 @@ describe("session list paging", () => {
       parseListQuery({ parentID: null, limit: 10 }),
     ) as { data: SessionInfo[] }
     expect(roots.data.map((session) => session.id)).toEqual(["ses_c", "ses_b", "ses_a"])
+  })
+})
+
+describe("directory containment across host path semantics", () => {
+  test("rejects Windows drive and UNC root changes", () => {
+    expect(contained("C:\\Temp", "D:\\repo", win32)).toBe(false)
+    expect(contained("C:\\repo", "D:\\private\\file.txt", win32)).toBe(false)
+    expect(contained("//server/share/repo", "//other/share/private", win32)).toBe(false)
+  })
+
+  test("keeps same-root and descendant checks while rejecting parent and sibling paths", () => {
+    for (const [paths, root] of [[posix, "/repo"], [win32, "C:\\repo"]] as const) {
+      expect(contained(root, root, paths)).toBe(true)
+      expect(contained(root, paths.join(root, "child", "file.txt"), paths)).toBe(true)
+      expect(contained(root, paths.dirname(root), paths)).toBe(false)
+      expect(contained(root, `${root}-sibling`, paths)).toBe(false)
+    }
   })
 })

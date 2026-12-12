@@ -74,7 +74,7 @@ test("service worker shows one notification per push including malformed and foc
     expect(shown[3]).toMatchObject({ title: "YCoding — needs your attention", options: { tag: "ycoding-ses_1-approval-requested", data: { sessionID: "ses_1", deviceID: "dev_1" } } })
     await emit("push", { data: { json: () => ({ category: "agent-completed", sessionID: "ses_1", deviceID: "dev_1" }) } })
     expect(shown[4]).toMatchObject({ title: "YCoding — work finished", options: { body: "A session finished all its work.", tag: "ycoding-ses_1-agent-completed" } })
-    expect(shown[3]).toMatchObject({ title: "YCoding — needs your attention", options: { body: "A session is waiting for you." } })
+    expect(shown[3]).toMatchObject({ title: "YCoding — needs your attention", options: { body: "A session needs attention. Open it to review." } })
     await emit("push", { data: { json: () => ({ category: "agent-completed", sessionID: "ses_1", deviceID: "dev_1", noticeID: "ntc_3" }) } })
     await emit("push", { data: { json: () => ({ category: "agent-completed", sessionID: "ses_1", deviceID: "dev_1", noticeID: "ntc_4" }) } })
     expect(shown.slice(5).map((entry) => entry.options.tag)).toEqual(["ycoding-dev_1-ntc_3", "ycoding-dev_1-ntc_4"])
@@ -92,7 +92,7 @@ test("service worker shows one notification per push including malformed and foc
     await emit("notificationclick", { notification: { data: shown[3]?.options.data, close: () => undefined } })
     expect(opened).toBe("/remote/session?session_id=ses_1&device_id=dev_1")
     const specific = shown.length
-    for (const need of ["permission", "question", "review", "failed", "blocked", undefined])
+    for (const need of ["permission", "question", "review", "failed", "blocked", "lost", undefined])
       await emit("push", { data: { json: () => ({ category: "approval-requested", sessionID: "ses_1", deviceID: "dev_1", noticeID: "ntc_9", title: "Fix login", need }) } })
     await emit("push", { data: { json: () => ({ category: "agent-completed", sessionID: "ses_1", deviceID: "dev_1", noticeID: "ntc_10", title: "Fix login" }) } })
     await emit("push", { data: { json: () => ({ category: "approval-requested", sessionID: "ses_1", deviceID: "dev_1", noticeID: "ntc_11", title: "two\nlines", need: "unknown" }) } })
@@ -102,9 +102,10 @@ test("service worker shows one notification per push including malformed and foc
       ["YCoding — guardrail review", "“Fix login” is waiting for you to approve or reject a guarded action."],
       ["YCoding — session failed", "“Fix login” stopped with an error. Open it to review and retry."],
       ["YCoding — action blocked", "A guardrail blocked an action in “Fix login”. Open it to review."],
-      ["YCoding — needs your attention", "“Fix login” is waiting for you."],
+      ["YCoding — background result lost", "“Fix login” has a lost background-work result. Open it to review."],
+      ["YCoding — needs your attention", "“Fix login” needs attention. Open it to review."],
       ["YCoding — work finished", "“Fix login” finished all its work."],
-      ["YCoding — needs your attention", "A session is waiting for you."],
+      ["YCoding — needs your attention", "A session needs attention. Open it to review."],
     ])
     expect(shown.slice(specific).some((entry) => "renotify" in entry.options)).toBe(false)
     await emit("push", { data: { json: () => ({ category: "approval-requested", sessionID: "ses_1", deviceID: "dev_1", noticeID: "ntc_9", need: "failed", repeat: true }) } })
@@ -122,7 +123,7 @@ test("service worker shows one notification per push including malformed and foc
     await emit("push", { data: { json: () => ({ category: "agent-completed", deviceID: "dev_1", overflow: 1 }) } })
     await emit("push", { data: { json: () => ({ category: "approval-requested", deviceID: "dev_1", overflow: 0 }) } })
     expect(shown.slice(overflowStart).map((entry) => [entry.title, entry.options.body, entry.options.tag, entry.options.renotify])).toEqual([
-      ["YCoding — more sessions need you", "5 more sessions are waiting for you. Open YCoding to see them.", "ycoding-dev_1-overflow-approval-requested", true],
+      ["YCoding — more sessions need attention", "5 more sessions need attention. Open YCoding to see them.", "ycoding-dev_1-overflow-approval-requested", true],
       ["YCoding — more work finished", "1 more session finished its work. Open YCoding to see them.", "ycoding-dev_1-overflow-agent-completed", true],
       ["YCoding — update", "Open YCoding to check your work.", "ycoding-update", undefined],
     ])
@@ -140,6 +141,37 @@ test("service worker shows one notification per push including malformed and foc
     await emit("notificationclick", { notification: { data: shown[3]?.options.data, close: () => undefined } })
     expect(posted).toEqual([])
     expect(opened).toBe("/remote/session?session_id=ses_1&device_id=dev_1")
+    const quota = { category: "quota-pace", deviceID: "dev_1", providerID: "prov_a", windowID: "weekly", milestone: "will-run-out", resetAt: 1_790_000_000_000 }
+    const quotaStart = shown.length
+    await emit("push", { data: { json: () => quota } })
+    expect(shown.length).toBe(quotaStart + 1)
+    expect(shown[quotaStart]).toMatchObject({ title: "YCoding — quota will run out", options: { body: "A provider quota will run out before it resets. Open Usage to review.",
+      data: { quota: true, deviceID: "dev_1" } } })
+    expect(JSON.stringify(shown[quotaStart]?.options.data)).not.toContain("prov_a")
+    expect(String(shown[quotaStart]?.options.body)).not.toContain("prov_a")
+    for (const bad of [{ ...quota, email: "a@b.c" }, { ...quota, resetAt: undefined }, { ...quota, resetAt: 0 }, { ...quota, milestone: "soon" }, { ...quota, deviceID: "bad id" },
+      { ...quota, providerID: "" }, { category: "quota-pace", deviceID: "dev_1" }])
+      await emit("push", { data: { json: () => bad } })
+    expect(shown.slice(quotaStart + 1).map((entry) => [entry.title, entry.options.tag])).toEqual(Array(7).fill(["YCoding — update", "ycoding-update"]))
+    shown.splice(quotaStart + 1)
+    const quotaData = shown[quotaStart]?.options.data
+    posted.length = 0
+    opened = ""
+    windowClients.splice(0, windowClients.length, { ...windowClient, url: "https://relay.test/docs" })
+    await emit("notificationclick", { notification: { data: quotaData, close: () => undefined } })
+    expect(opened).toBe("/remote/usage?device_id=dev_1")
+    expect(posted).toEqual([])
+    opened = ""
+    windowClients.splice(0, windowClients.length, windowClient)
+    await emit("notificationclick", { notification: { data: quotaData, close: () => undefined } })
+    expect(posted).toEqual([{ type: "ycoding:open-usage", deviceID: "dev_1" }])
+    expect(opened).toBe("")
+    focusFails = true
+    await emit("notificationclick", { notification: { data: quotaData, close: () => undefined } })
+    expect(opened).toBe("/remote/usage?device_id=dev_1")
+    focusFails = false
+    opened = ""
+    shown.splice(quotaStart)
     const paused = { title: "YCoding — alerts paused", options: { body: "Push alerts to this device stopped. Open YCoding to turn them back on.",
       tag: "ycoding-push-renewal", icon: "/icons/icon-256.png", badge: "/icons/icon-256.png" } }
     const beforeChange = shown.length

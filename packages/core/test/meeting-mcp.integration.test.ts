@@ -11,10 +11,12 @@ import { ConfigMCP } from "@ycoding-ai/core/config/mcp"
 import { Credential } from "@ycoding-ai/core/credential"
 import { EventRuntime } from "@ycoding-ai/core/event"
 import { Form } from "@ycoding-ai/core/form"
+import { Decision } from "@ycoding-ai/core/decision"
 import { Integration } from "@ycoding-ai/core/integration"
 import { Location } from "@ycoding-ai/core/location"
 import { MCP } from "@ycoding-ai/core/mcp/index"
 import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
+import { Database } from "@ycoding-ai/core/database/database"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { Effect, Layer, Stream } from "effect"
 import { location } from "./fixture/location"
@@ -401,8 +403,12 @@ function knowledgeLayer(url: string) {
   const unusedIntegration = () => Effect.die("unused Integration method")
   return MCP.layer.pipe(
     Layer.provideMerge(Form.layer),
+    Layer.provideMerge(
+      Layer.mock(Decision.Service, { evaluate: () => Effect.die("MCP forms must not request judgments") }),
+    ),
     Layer.provide(
       Layer.mergeAll(
+        Database.layer({ path: ":memory:" }),
         Layer.succeed(
           Config.Service,
           Config.Service.of({

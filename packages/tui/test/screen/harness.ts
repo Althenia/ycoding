@@ -1,5 +1,4 @@
-import { mock } from "bun:test"
-import { createComponent } from "solid-js"
+import { createPluginRuntime } from "../../src/plugin/runtime"
 import type { useData } from "../../src/context/data"
 import { ScrollBoxRenderable, type Renderable } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
@@ -13,6 +12,7 @@ import type { KeepAwakeStatus } from "../../src/keep-awake"
 import type { RemoteStatus } from "../../src/remote-connector"
 import type { PackageResolver } from "../../src/plugin/context"
 import type { Plugin } from "@ycoding-ai/plugin/tui"
+import { useRoute } from "../../src/context/route"
 
 /**
  * Boots the REAL application against a deterministic fixture server and returns
@@ -35,6 +35,7 @@ export async function renderScreen(input: {
   kittyKeyboard?: boolean
   /** Frame is stable once this appears; avoids asserting a half-painted screen. */
   settle: string | ((screen: Pick<Awaited<ReturnType<typeof createTestRenderer>>, "captureCharFrame" | "captureSpans">) => boolean)
+  sessionReady?: boolean
   config?: Record<string, unknown>
   remote?: { get: () => Promise<RemoteStatus>; set: (enabled: boolean) => Promise<RemoteStatus> }
   keepAwake?: { get: () => Promise<KeepAwakeStatus>; set: (enabled: boolean) => Promise<KeepAwakeStatus> }
@@ -43,71 +44,23 @@ export async function renderScreen(input: {
   packages?: PackageResolver
   builtins?: readonly Plugin.Definition[]
 }) {
+  const sessionID = input.args?.sessionID
+  if (input.sessionReady && !sessionID) throw new Error("Session readiness requires args.sessionID")
+  let observedData: ReturnType<typeof useData> | undefined
+  let observedRoute: ReturnType<typeof useRoute> | undefined
+  const { resetRailExpansion } = await import("../../src/routes/session/rail-section")
+  resetRailExpansion()
   const setup = await createTestRenderer({
     width: input.width,
     height: input.height,
     useThread: false,
     kittyKeyboard: input.kittyKeyboard ?? false,
   })
-  // A module mock persists for the whole Bun process, so installing it only when a caller asks for
-  // plugin status leaks that status into every file loaded afterwards and makes optional rail
-  // sections appear where later tests assert their absence. Always install a freshly seeded runtime.
-  const runtime = await import("../../src/plugin/runtime")
-  const originalRuntime = { ...runtime }
-  const pluginRuntime = runtime.createPluginRuntime()
+  const pluginRuntime = createPluginRuntime()
   pluginRuntime.update({ status: input.pluginStatus ?? [] })
-  mock.module("../../src/plugin/runtime", () => ({ ...originalRuntime, createPluginRuntime: () => pluginRuntime }))
-  let restoreClipboard: (() => void) | undefined
-  if (input.clipboard) {
-    const clipboard = await import("../../src/context/clipboard")
-    const original = { ...clipboard }
-    mock.module("../../src/context/clipboard", () => ({
-      ClipboardProvider: (props: { children: unknown }) => props.children,
-      useClipboard: () => input.clipboard,
-    }))
-    restoreClipboard = () => {
-      mock.module("../../src/context/clipboard", () => original)
-    }
-  }
 
   const events = createEventStream()
-  let restoreData: (() => void) | undefined
-  if (input.data) {
-    const data = await import("../../src/context/data")
-    const original = { ...data }
-    function Probe() {
-      input.data?.(data.useData())
-      return null
-    }
-    mock.module("../../src/context/data", () => ({
-      ...data,
-      DataProvider: (props: Parameters<typeof data.DataProvider>[0]) =>
-        createComponent(original.DataProvider, {
-          get recordTelemetry() {
-            return props.recordTelemetry
-          },
-          get selectedSessionID() {
-            return props.selectedSessionID
-          },
-          get children() {
-            return [createComponent(Probe, {}), props.children]
-          },
-        }),
-    }))
-    restoreData = () => {
-      mock.module("../../src/context/data", () => original)
-    }
-  }
   const calls = createFetch(input.route, events)
-  let restoreBuiltins: (() => void) | undefined
-  if (input.builtins) {
-    const builtinModule = await import("../../src/plugin/builtins")
-    const original = { ...builtinModule }
-    mock.module("../../src/plugin/builtins", () => ({ builtins: input.builtins }))
-    restoreBuiltins = () => {
-      mock.module("../../src/plugin/builtins", () => original)
-    }
-  }
   const server = Bun.serve({ port: 0, fetch: (request) => calls.fetch(request), idleTimeout: 30 })
   const { run } = await import("../../src/app")
 
@@ -116,6 +69,10 @@ export async function renderScreen(input: {
       server: { endpoint: { url: server.url.toString() } },
       config: { get: async () => input.config ?? {}, update: async () => ({}) },
       packages: input.packages ?? { resolve: async () => undefined },
+      pluginRuntime,
+      clipboard: input.clipboard,
+      onData: (data) => { observedData = data; if (input.sessionReady) observedRoute = useRoute(); input.data?.(data) },
+      builtins: input.builtins,
       args: input.args ?? {},
       terminalHandoff: async () => ({ renderer: setup.renderer, mode: null, complete: () => {} }),
       log: () => {},
@@ -127,9 +84,24 @@ export async function renderScreen(input: {
     ),
   )
 
-  const settled = () => typeof input.settle === "string"
+  async function dispose() {
+    if (!setup.renderer.isDestroyed) setup.renderer.destroy()
+    await task.catch(() => {})
+    await server.stop()
+  }
+  const requestedFrame = () => typeof input.settle === "string"
     ? setup.captureCharFrame().includes(input.settle)
     : input.settle(setup)
+  const sessionReady = () => {
+    if (!input.sessionReady) return true
+    if (!sessionID || !observedData || observedRoute?.data.type !== "session" || observedRoute.data.sessionID !== sessionID) return false
+    const session = observedData.session.get(sessionID)
+    if (!session || !observedData.location.info(session.location) || observedData.session.message.history(sessionID)?.status !== "ready") return false
+    if (!findScrollBox(setup.renderer.root)) return false
+    const header = setup.captureCharFrame().split("\n").find((line) => line.trim()) ?? ""
+    return !/Loading session|Connecting…|Reconnecting…/.test(header)
+  }
+  const settled = () => requestedFrame() && sessionReady()
   const deadline = Date.now() + 25_000
   while (Date.now() < deadline) {
     await Bun.sleep(50)
@@ -138,6 +110,11 @@ export async function renderScreen(input: {
     // Commit pending layout and hit-grid work before callers inspect or click the frame.
     await setup.renderOnce()
     if (settled()) break
+  }
+  if (input.sessionReady && !settled()) {
+    const frame = setup.captureCharFrame()
+    await dispose()
+    throw new Error(`Session ${sessionID} did not reach the requested ready frame:\n${frame}`)
   }
 
   return {
@@ -175,18 +152,7 @@ export async function renderScreen(input: {
         .lines.flatMap((line) => line.spans)
         .find((span) => span.text.includes(text))
         ?.fg.toInts(),
-    async dispose() {
-      try {
-        if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-        await task.catch(() => {})
-        await server.stop()
-      } finally {
-        restoreData?.()
-        restoreBuiltins?.()
-        restoreClipboard?.()
-        mock.module("../../src/plugin/runtime", () => originalRuntime)
-      }
-    },
+    dispose,
   }
 }
 

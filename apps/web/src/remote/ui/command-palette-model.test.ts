@@ -7,7 +7,7 @@ const base: PaletteContext = {
   canCreateSession: true,
   canSelectModel: true,
   canConnectProvider: true,
-  session: { id: "ses_a", running: false, managedChild: false, yolo: 0, goalActive: false },
+  session: { id: "ses_a", running: false, managedChild: false, yolo: false, goalActive: false },
   commands: [
     { name: "review", description: "Review the working tree" },
     { name: "suggest", description: "Configured suggest" },
@@ -57,34 +57,105 @@ describe("palette availability", () => {
     expect(ids({ ...base, view: "/remote", session: { ...base.session!, managedChild: true } })).toContain("settings.model")
   })
 
-  test("a connected idle Session offers compaction, goal, every other YOLO level, configured commands, and skills", () => {
+  test("a connected idle Session offers compaction, goal, the YOLO toggle, configured commands, and skills", () => {
     expect(ids(base)).toEqual(expect.arrayContaining([
       "session.compact",
       "session.suggest",
       "session.goal",
-      "session.yolo.1",
-      "session.yolo.2",
-      "session.yolo.3",
+      "session.yolo",
       "command.review",
       "skill.tdd",
     ]))
-    expect(ids(base)).not.toContain("session.yolo.0")
+    expect(ids(base).filter((id) => id.startsWith("session.yolo"))).toEqual(["session.yolo"])
     expect(ids(base)).not.toContain("session.interrupt")
     expect(ids(base)).not.toContain("session.goal.stop")
   })
 
-  test("YOLO actions describe the approved autonomy ladder", () => {
-    expect(paletteActions(base).filter((action) => action.id.startsWith("session.yolo.")).map((action) => action.description)).toEqual([
-      "Auto-approve tool permissions and ordinary guardrail reviews",
-      "Also answer questions and forms",
-      "Same as YOLO 2: also answer questions and forms",
-    ])
+  test("sleep, wake, and keep-awake run their operations instead of drafting slash text", () => {
+    const loaded = { ...base, session: { ...base.session!, asleep: false } }
+    const intent = (context: PaletteContext, id: string) => paletteActions(context).find((action) => action.id === id)?.intent
+    expect(intent(loaded, "session.sleep")).toEqual({ type: "sleep", sleep: true })
+    expect(ids(loaded)).not.toContain("session.wake")
+    expect(intent({ ...loaded, session: { ...loaded.session, asleep: true } }, "session.wake")).toEqual({ type: "sleep", sleep: false })
+    expect(ids({ ...loaded, session: { ...loaded.session, asleep: true } })).not.toContain("session.sleep")
+    expect(paletteActions(loaded).some((action) => action.id === "session.guardrailDecision")).toBe(false)
+    expect(intent(loaded, "machine.keepAwake")).toEqual({ type: "keepAwake" })
+    expect(ids(base)).not.toContain("session.sleep")
+    expect(ids(base)).not.toContain("session.guardrailDecision")
+    expect(ids({ ...loaded, session: { ...loaded.session, managedChild: true } })).not.toContain("machine.keepAwake")
+    const commands = { ...loaded, commands: [...loaded.commands, { name: "sleep" }, { name: "wake" }, { name: "keep-awake" }] }
+    expect(ids(commands).filter((id) => id.startsWith("command."))).toEqual(ids(loaded).filter((id) => id.startsWith("command.")))
+    const titles = (query: string) => filterPaletteActions(paletteActions(loaded), query).map((action) => action.title)
+    expect(titles("/sleep")[0]).toBe("Sleep Session family")
+    expect(titles("/guardrail-decision")).toEqual([])
+    expect(titles("/keep-awake")[0]).toBe("Toggle keep machine awake")
+  })
+
+  test("YOLO is one evaluation toggle, never a level or an unconditional approval", () => {
+    const actions = paletteActions(base).filter((action) => action.id.startsWith("session.yolo"))
+    expect(actions).toHaveLength(1)
+    expect(actions[0]).toMatchObject({
+      title: "Turn on YOLO for this Session",
+      description: "YOLO evaluates requests it can settle; denies block and hard reviews still need your approval",
+      intent: { type: "yolo", enabled: true },
+    })
+    expect(actions[0]?.title).not.toMatch(/[0-9]/)
+    expect(paletteActions({ ...base, session: { ...base.session!, yolo: true } }).find((action) => action.id === "session.yolo")).toMatchObject({
+      title: "Turn off YOLO for this Session",
+      intent: { type: "yolo", enabled: false },
+    })
+  })
+
+  test("auto-permission and auto-guardrail are independent toggles offered only when reported", () => {
+    expect(ids(base)).not.toContain("session.autoPermission")
+    expect(ids(base)).not.toContain("session.autoGuardrail")
+    const off = { ...base, session: { ...base.session!, autoPermission: false, autoGuardrail: false } }
+    expect(paletteActions(off).find((action) => action.id === "session.autoPermission")).toMatchObject({
+      title: "Turn on auto-permission for this Session",
+      description: "Auto-approve ask-level tool permissions; denies still block",
+      intent: { type: "autoPermission", enabled: true },
+    })
+    expect(paletteActions(off).find((action) => action.id === "session.autoGuardrail")).toMatchObject({
+      title: "Turn on auto-guardrail for this Session",
+      description: "Auto-approve routine guardrail reviews while awake; hard reviews still need your approval",
+      intent: { type: "autoGuardrail", enabled: true },
+    })
+    const on = { ...base, session: { ...base.session!, autoPermission: true, autoGuardrail: true } }
+    expect(paletteActions(on).find((action) => action.id === "session.autoPermission")?.intent).toEqual({ type: "autoPermission", enabled: false })
+    expect(paletteActions(on).find((action) => action.id === "session.autoGuardrail")?.intent).toEqual({ type: "autoGuardrail", enabled: false })
+    expect(ids({ ...off, session: { ...off.session, managedChild: true } })).not.toContain("session.autoPermission")
+    expect(filterPaletteActions(paletteActions(off), "/auto-permission").map((action) => action.id)).toContain("session.autoPermission")
+    expect(filterPaletteActions(paletteActions(off), "/auto-guardrail").map((action) => action.id)).toContain("session.autoGuardrail")
+  })
+
+  test("auto-answer is a Session-local toggle offered only when its state is reported", () => {
+    expect(ids(base)).not.toContain("session.autoAnswer")
+    const off = { ...base, session: { ...base.session!, autoAnswer: false } }
+    expect(paletteActions(off).find((action) => action.id === "session.autoAnswer")).toMatchObject({
+      title: "Turn on auto-answer for this Session",
+      description: "Answer new questions and forms for this Session; items already in Review stay yours",
+      intent: { type: "autoAnswer", enabled: true },
+    })
+    const on = { ...base, session: { ...base.session!, autoAnswer: true } }
+    expect(paletteActions(on).find((action) => action.id === "session.autoAnswer")).toMatchObject({
+      title: "Turn off auto-answer for this Session",
+      intent: { type: "autoAnswer", enabled: false },
+    })
+    expect(ids({ ...off, session: { ...off.session, managedChild: true } })).not.toContain("session.autoAnswer")
+    expect(filterPaletteActions(paletteActions(off), "/auto-answer").map((action) => action.id)).toContain("session.autoAnswer")
+  })
+
+  test("sleep promises only that unsettled work waits in Review, never that a model settles it", () => {
+    const description = paletteActions({ ...base, session: { ...base.session!, asleep: false } }).find((action) => action.id === "session.sleep")?.description
+    expect(description).toBe("Unsettled questions and reviews wait for you in Review")
+    expect(description).not.toMatch(/decision model|settles|automatic/i)
   })
 
   test("commands the composer already owns are not repeated as configured commands", () => {
     expect(ids(base)).not.toContain("command.compact")
     expect(ids(base)).not.toContain("command.goal")
     expect(ids(base)).not.toContain("command.suggest")
+    expect(ids({ ...base, commands: [...base.commands, { name: "auto-answer" }] })).not.toContain("command.auto-answer")
   })
 
   test("slash actions unavailable in the web composer are omitted from Commands", () => {
@@ -100,9 +171,8 @@ describe("palette availability", () => {
   })
 
   test("a running Session offers interrupt and an active goal offers stop", () => {
-    const running = ids({ ...base, session: { ...base.session!, running: true, goalActive: true, yolo: 3 } })
-    expect(running).toEqual(expect.arrayContaining(["session.interrupt", "session.goal.stop", "session.yolo.0"]))
-    expect(running).not.toContain("session.yolo.3")
+    const running = ids({ ...base, session: { ...base.session!, running: true, goalActive: true, yolo: true } })
+    expect(running).toEqual(expect.arrayContaining(["session.interrupt", "session.goal.stop", "session.yolo"]))
   })
 
   test("a managed subagent view offers only interrupt among Session actions", () => {
@@ -209,7 +279,7 @@ describe("palette search", () => {
     expect(titles("/goal")[0]).toBe("Set goal…")
     expect(titles("/suggest")[0]).toBe("Suggest next message")
     expect(titles("/prompt")[0]).toBe("Generate prompt")
-    expect(titles("/yolo")).toEqual(expect.arrayContaining(["YOLO level 1", "YOLO level 3"]))
+    expect(titles("/yolo")).toEqual(["Turn on YOLO for this Session"])
     expect(titles("/review")[0]).toBe("/review")
   })
 
@@ -229,7 +299,7 @@ describe("palette search", () => {
   })
 
   test("every term must match and unmatched queries are empty", () => {
-    expect(titles("yolo 2")).toEqual(["YOLO level 2", "YOLO level 3"])
+    expect(titles("yolo 2")).toEqual([])
     expect(titles("compact zzzz")).toEqual([])
     expect(titles("qqqq")).toEqual([])
   })
@@ -243,7 +313,7 @@ describe("palette search", () => {
   })
 
   test("equal scores keep display order", () => {
-    const result = filterPaletteActions(actions, "yolo level")
-    expect(result.map((action) => action.title)).toEqual(["YOLO level 1", "YOLO level 2", "YOLO level 3"])
+    const result = filterPaletteActions(actions, "yolo")
+    expect(result.map((action) => action.title)).toEqual(["Turn on YOLO for this Session"])
   })
 })

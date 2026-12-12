@@ -2,12 +2,14 @@
 // Transcript request identities prevent an evicted session load from becoming reachable after
 // navigation. Reconnect invalidates cached reads; active UI owners decide what to sync again.
 
+import { GuardrailEscalation } from "../guardrail-escalation"
 import type {
   AgentInfo,
   CommandInfo,
   ConfigDiagnostic,
   FormInfo,
   GuardrailRequestListOutput,
+  GuardrailStatusOutput,
   IntegrationInfo,
   LocationRef,
   LocationGetOutput,
@@ -30,6 +32,8 @@ import type {
   SessionDiagnosticsOutput,
   SessionOrchestrationPage,
   SessionPendingInfo,
+  SessionTaskCostsOutput,
+  SessionReviewItem,
   SessionTodoInfo,
   ShellInfo,
   SkillInfo,
@@ -43,7 +47,7 @@ import { useClient } from "./client"
 import { batch, createEffect, createSignal, onCleanup, untrack } from "solid-js"
 import { createPromptSubmissions } from "../prompt/submission"
 import { errorMessage } from "../util/error"
-import { isCompactionCheckpoint } from "../util/session"
+import { isCompactionCheckpoint, sessionShellFamily } from "../util/session"
 
 export type DataSessionHistory = {
   status: "loading" | "paging" | "ready" | "error"
@@ -179,6 +183,12 @@ type LocationData = {
   skill?: SkillInfo[]
 }
 
+export type GuardrailDecisionMade = NonNullable<GuardrailStatusOutput["decisions"]>[number] & {
+  action?: string
+}
+
+type GuardrailDismissal = NonNullable<GuardrailStatusOutput["dismissals"]>[number]
+
 type Store = {
   session: {
     info: Record<string, SessionInfo>
@@ -191,6 +201,8 @@ type Store = {
     prediction: Record<string, { sourceMessageID: string; text: string } | undefined>
     predictionDismissed: Record<string, string | undefined>
     usage: Record<string, ProviderRequestSummary>
+    taskCosts: Record<string, SessionTaskCostsOutput["tasks"]>
+    taskCostState: Record<string, "loading" | "ready" | "unavailable">
     message: Record<string, SessionMessageInfo[]>
     history: Record<string, DataSessionHistory>
     compaction: Record<string, Record<string, DataSessionCompactionLifecycle>>
@@ -201,6 +213,9 @@ type Store = {
     input: Record<string, string[]>
     permission: Record<string, PermissionRequest[]>
     guardrail: Record<string, GuardrailRequestListOutput>
+    guardrailDecided: Record<string, GuardrailDecisionMade[]>
+    guardrailDismissed: Record<string, GuardrailDismissal[]>
+    review: Record<string, SessionReviewItem[]>
     // Pending forms keyed by owner: a session ID or the temporary "global" elicitation sentinel.
     form: Record<string, FormWithLocation[]>
   }
@@ -285,6 +300,7 @@ function messageRevision(message: SessionMessageInfo) {
       message.diagnostics,
       message.error,
       message.retry,
+      message.reroutes,
       message.time.completed,
       message.content.length,
     )
@@ -344,6 +360,9 @@ function reconcileCanonicalMessages(
       (position === undefined && !isMessageComplete(message)) ||
       (position === undefined && older.has(message.id))
     if (!preserve) return
+    const canonical = position === undefined ? undefined : messages[position]
+    const consumed = canonical?.type === "user" && canonical.time.consumed !== undefined
+    if (consumed && message.type === "user" && message.time.consumed === undefined) return
     if (position === undefined) {
       const origin = currentIndex.get(message.id) ?? current.length
       const insertAt = current
@@ -469,6 +488,7 @@ export function estimateResidentSessionMemory(input: {
         message.diagnostics,
         message.error,
         message.retry,
+        message.reroutes,
       ])
       message.content.forEach((content) => {
         if (content.type !== "tool") {
@@ -563,6 +583,7 @@ export function sessionMemoryLines(memory: DataSessionMemoryEstimate) {
 function createSync(settled: () => void) {
   type Load = (current: () => boolean) => Promise<void>
   type Entry = {
+    load?: Load
     generation: number
     requestGeneration: number
     loaded: boolean
@@ -570,30 +591,42 @@ function createSync(settled: () => void) {
     trailing?: Promise<void>
   }
   const state = new Map<string, Entry>()
+  let disposed = false
   function finish(key: string, entry: Entry) {
-    if (state.get(key) !== entry) return
+    if (disposed || state.get(key) !== entry) return
     if (!entry.pending && !entry.trailing && !entry.loaded) state.delete(key)
     settled()
   }
-  function run(key: string, load: Load): Promise<void> {
-    const entry: Entry = state.get(key) ?? { generation: 0, requestGeneration: 0, loaded: false }
+  function run(key: string, load: Load, refresh = false): Promise<void> {
+    if (disposed) return Promise.resolve()
+    const entry: Entry = state.get(key) ?? { load, generation: 0, requestGeneration: 0, loaded: false }
+    entry.load = load
     state.set(key, entry)
     if (entry.pending) {
-      if (entry.requestGeneration === entry.generation) return entry.pending
+      if (!refresh && entry.requestGeneration === entry.generation) return entry.pending
       if (entry.trailing) return entry.trailing
-      const refresh = () => (state.get(key) === entry ? run(key, load) : Promise.resolve())
-      const trailing = entry.pending.then(refresh, refresh).finally(() => {
+      const followUp = () => {
+        if (entry.trailing === trailing) entry.trailing = undefined
+        if (state.get(key) !== entry) return Promise.resolve()
+        entry.loaded = false
+        return run(key, entry.load!)
+      }
+      const trailing = entry.pending.then(followUp, followUp).finally(() => {
         if (entry.trailing === trailing) entry.trailing = undefined
         finish(key, entry)
       })
       entry.trailing = trailing
       return trailing
     }
+    if (refresh) entry.loaded = false
     if (entry.loaded) return Promise.resolve()
     const generation = entry.generation
     entry.requestGeneration = generation
-    const current = () => state.get(key) === entry && entry.generation === generation
+    const current = () => !disposed && state.get(key) === entry && entry.generation === generation
     const pending = load(current)
+      .catch((error: unknown) => {
+        if (!disposed) throw error
+      })
       .then(() => {
         if (current()) entry.loaded = true
       })
@@ -606,7 +639,12 @@ function createSync(settled: () => void) {
   }
   return {
     run,
+    dispose() {
+      disposed = true
+      state.clear()
+    },
     complete(key: string) {
+      if (disposed) return
       if (state.has(key)) return
       state.set(key, { generation: 0, requestGeneration: 0, loaded: true })
     },
@@ -641,6 +679,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     recordTelemetry?: (metric: TelemetryClientSample["metric"], durationMs: number, at?: number) => void
     selectedSessionID?: () => string | undefined
   }) => {
+    const taskCostInputs = new Map<string, readonly string[]>()
     const [store, setStore] = createStore<Store>({
       session: {
         info: {},
@@ -650,6 +689,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         prediction: {},
         predictionDismissed: {},
         usage: {},
+        taskCosts: {},
+        taskCostState: {},
         message: {},
         history: {},
         compaction: {},
@@ -660,6 +701,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         input: {},
         permission: {},
         guardrail: {},
+        guardrailDecided: {},
+        guardrailDismissed: {},
+        review: {},
         form: {},
       },
       project: {
@@ -703,6 +747,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
     const metadataRecency = new Set<string>()
     const metadataReads = new Map<object, string>()
     const sync = createSync(pruneMetadata)
+    onCleanup(sync.dispose)
 
     function replaceMessages(sessionID: string, messages: SessionMessageInfo[]) {
       submissions.reconcile(sessionID, messages, store.session.pending[sessionID] ?? [])
@@ -1038,6 +1083,18 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       return current
     }
 
+    async function loadReviewRoot(sessionID: string) {
+      const seen = new Set<string>()
+      let rootID = sessionID
+      while (true) {
+        seen.add(rootID)
+        if (!untrack(() => store.session.info[rootID])) await result.session.sync(rootID)
+        const parentID = untrack(() => store.session.info[rootID]?.parentID)
+        if (!parentID || seen.has(parentID)) return rootID
+        rootID = parentID
+      }
+    }
+
     // Register one session into the family index. Idempotent: syncing an
     // existing session never duplicates its ID. When a tentative family keyed by
     // sessionID exists (descendants arrived while sessionID's own info was
@@ -1066,6 +1123,52 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       )
     }
 
+    // Shell grouping attributes a shell through its owner Session's parent chain, but the
+    // resident session info only preloads roots and sessions this client opened or saw
+    // created. Resolve each shell owner's info (and its ancestors) on demand so a shell
+    // started by a child that finished before this client connected is attributed to that
+    // child instead of falling out of its family.
+    async function syncShellOwners(shells: readonly ShellInfo[], current: () => boolean = () => true) {
+      const owners = new Set(
+        shells.flatMap((shell) => (typeof shell.metadata.sessionID === "string" ? [shell.metadata.sessionID] : [])),
+      )
+      for (const ownerID of owners) {
+        if (!current()) return
+        let sessionID: string | undefined = ownerID
+        const seen = new Set<string>()
+        while (sessionID && !seen.has(sessionID) && seen.size < 16) {
+          if (!current()) return
+          seen.add(sessionID)
+          if (!store.session.info[sessionID]) {
+            await result.session.sync(sessionID).catch(() => undefined)
+            if (!current()) return
+            if (!store.session.info[sessionID]) break
+          }
+          sessionID = store.session.info[sessionID]?.parentID
+        }
+      }
+    }
+
+    async function readShellSession(sessionID: string, current: () => boolean = () => true) {
+      if (!current()) throw new Error("Shell discovery is no longer current")
+      const info = await client.api.session.get({ sessionID })
+      if (!current()) throw new Error("Shell discovery is no longer current")
+      setStore("session", "info", info.id, info)
+      registerSession(info.id)
+      return info
+    }
+
+    async function readShellRoot(info: SessionInfo, isCurrent: () => boolean = () => true) {
+      let current = info
+      const seen = new Set([current.id])
+      while (current.parentID) {
+        if (seen.has(current.parentID)) throw new Error("Session family is unresolved")
+        seen.add(current.parentID)
+        current = await readShellSession(current.parentID, isCurrent)
+      }
+      return current
+    }
+
     function removeSession(sessionID: string) {
       metadataRecency.delete(sessionID)
       messageIndex.delete(sessionID)
@@ -1086,9 +1189,12 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       sync.forget(`session.compaction:${sessionID}`)
       sync.forget(`session.diagnostics:${sessionID}`)
       sync.forget(`session.usage:${sessionID}`)
+      sync.forget(`session.taskCosts:${sessionID}`)
+      taskCostInputs.delete(sessionID)
       sync.forget(`session.todo:${sessionID}`)
       sync.forget(`session.permission:${sessionID}`)
       sync.forget(`session.guardrail:${sessionID}`)
+      sync.forget(`session.review:${sessionID}`)
       sync.forget(`session.form:${sessionID}:`)
       setStore(
         "session",
@@ -1103,6 +1209,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           delete draft.prediction[sessionID]
           delete draft.predictionDismissed[sessionID]
           delete draft.usage[sessionID]
+          delete draft.taskCosts[sessionID]
+          delete draft.taskCostState[sessionID]
           delete draft.pending[sessionID]
           delete draft.todo[sessionID]
           delete draft.subagent[sessionID]
@@ -1112,10 +1220,18 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           delete draft.input[sessionID]
           delete draft.permission[sessionID]
           delete draft.guardrail[sessionID]
+          delete draft.guardrailDecided[sessionID]
+          delete draft.guardrailDismissed[sessionID]
           for (const [rootID, requests] of Object.entries(draft.guardrail)) {
             const next = requests.filter((request) => request.sessionID !== sessionID)
             if (next.length === 0) delete draft.guardrail[rootID]
             else draft.guardrail[rootID] = next
+          }
+          delete draft.review[sessionID]
+          for (const [rootID, items] of Object.entries(draft.review)) {
+            const next = items.filter((item) => item.sessionID !== sessionID)
+            if (next.length === 0) delete draft.review[rootID]
+            else draft.review[rootID] = next
           }
           delete draft.form[sessionID]
           for (const [rootID, family] of Object.entries(draft.family)) {
@@ -1223,7 +1339,21 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         .catch((error) => console.error("Failed to refresh durable subagent tasks", error))
     }
 
+    function refreshAccounting(sessionID: string, parentID?: string) {
+      const selected = props.selectedSessionID?.()
+      if (!selected || resolveRoot(parentID ?? sessionID) !== resolveRoot(selected)) return
+      for (const id of new Set([selected, store.session.info[selected]?.parentID])) {
+        if (!id) continue
+        const ids = taskCostInputs.get(id)
+        if (ids) void result.session.taskCosts.sync(id, ids, true).catch(() => undefined)
+      }
+    }
+
     function handleEvent(event: YCodingEvent) {
+      if (event.type === "shell.exited" || event.type === "shell.deleted") {
+        const keys = event.location ? [locationKey(event.location)] : Object.keys(store.location)
+        keys.forEach((key) => sync.invalidate(`location.shell:${key}`))
+      }
       switch (event.type) {
         case "session.created": {
           // The event already carries the creation-time record, including the
@@ -1258,6 +1388,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           removeSession(event.data.sessionID)
           break
         case "session.task.updated": {
+          refreshAccounting(event.data.sessionID, event.data.change.type === "launched" ? event.data.change.parentID : undefined)
           const parentID =
             event.data.change.type === "launched"
               ? event.data.change.parentID
@@ -1277,6 +1408,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         }
         case "session.usage.updated":
+          refreshAccounting(event.data.sessionID)
           if (store.session.info[event.data.sessionID])
             setStore("session", "info", event.data.sessionID, {
               cost: event.data.cost,
@@ -1481,6 +1613,11 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
               metadata: { contextSource: event.data.source },
               time: { created: event.created },
             })
+          })
+          break
+        case "session.guardrail.escalated":
+          message.update(event.data.sessionID, (draft, index) => {
+            message.append(draft, index, { id: messageIDFromEvent(event.id), type: "system", text: GuardrailEscalation.text(event.data), time: { created: event.created } })
           })
           break
         case "session.synthetic":
@@ -1764,6 +1901,19 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             }
           })
           break
+        case "session.step.rerouted":
+          message.update(event.data.sessionID, (draft, index) => {
+            const currentAssistant = message.assistant(draft, index, event.data.assistantMessageID)
+            if (!currentAssistant) return
+            currentAssistant.reroutes = [
+              ...(currentAssistant.reroutes ?? []),
+              { from: { ...currentAssistant.model }, model: event.data.model, error: event.data.error },
+            ]
+            currentAssistant.model = event.data.model
+            currentAssistant.content = []
+            currentAssistant.retry = undefined
+          })
+          break
         case "session.retry.scheduled":
           message.update(event.data.sessionID, (draft, index) => {
             const currentAssistant = message.assistant(draft, index, event.data.assistantMessageID)
@@ -1797,6 +1947,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         case "session.execution.failed":
         case "session.execution.interrupted":
           setSessionActive(event.data.sessionID, "idle")
+          refreshAccounting(event.data.sessionID)
           message.update(event.data.sessionID, (draft) => {
             const currentAssistant = draft.findLast(
               (item): item is SessionMessageAssistant => item.type === "assistant",
@@ -1838,6 +1989,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           void result.session.diagnostics.sync(event.data.sessionID).catch(() => undefined)
           break
         case "session.compaction.ended":
+          refreshAccounting(event.data.sessionID)
           updateCompaction(event.data.sessionID, {
             jobID: event.data.jobID,
             status: "completed",
@@ -1849,6 +2001,7 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           refreshCompactionHistory(event.data.sessionID)
           break
         case "session.compaction.failed":
+          refreshAccounting(event.data.sessionID)
           updateCompaction(event.data.sessionID, {
             jobID: event.data.jobID,
             status: "failed",
@@ -1874,6 +2027,20 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             ),
           )
           break
+        case "session.guardrail.dismissed": {
+          const dismissed = store.session.guardrailDismissed[event.data.sessionID] ?? []
+          const source = event.data.source
+          const existing = dismissed.find((item) => item.eventID === event.id)
+          if (!existing) setStore("session", "guardrailDismissed", event.data.sessionID,
+            [...dismissed, { sessionID: event.data.reviewSessionID, created: event.created, eventID: event.id, ruleID: event.data.ruleID, confidence: event.data.confidence, ...(source ? { source } : {}) }].slice(-100),
+          )
+          else if (source && !existing.source)
+            setStore("session", "guardrailDismissed", event.data.sessionID,
+              dismissed.map((item) => item.eventID === event.id ? { ...item, source } : item),
+            )
+          break
+        }
+
         case "guardrail.asked":
           if (store.session.guardrail[event.data.rootSessionID]?.some((request) => request.id === event.data.id)) break
           setStore("session", "guardrail", event.data.rootSessionID, [
@@ -1881,7 +2048,47 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             event.data,
           ])
           break
-        case "guardrail.replied":
+        case "guardrail.replied": {
+          const decidedRequest = (store.session.guardrail[event.data.rootSessionID] ?? []).find(
+            (request) => request.id === event.data.requestID,
+          )
+          setStore(
+            "session",
+            "guardrail",
+            event.data.rootSessionID,
+            (store.session.guardrail[event.data.rootSessionID] ?? []).filter(
+              (request) => request.id !== event.data.requestID,
+            ),
+          )
+          if (event.data.decidedBy === "decision-model") {
+            const decided = store.session.guardrailDecided[event.data.rootSessionID] ?? []
+            const ruleIDs = decidedRequest?.ruleIDs
+            if (!decided.some((item) => item.requestID === event.data.requestID))
+              setStore(
+                "session",
+                "guardrailDecided",
+                event.data.rootSessionID,
+                [
+                  ...decided,
+                  {
+                    requestID: event.data.requestID,
+                    sessionID: event.data.sessionID,
+                    created: event.created,
+                    reply: event.data.reply,
+                    ...(decidedRequest === undefined ? {} : { action: decidedRequest.action }),
+                    ...(event.data.choice === undefined ? {} : { choice: event.data.choice }),
+                    ...(event.data.confidence === undefined ? {} : { confidence: event.data.confidence }),
+                    ...(event.data.grades === undefined ? {} : { grades: event.data.grades }),
+                    ...(ruleIDs ? { ruleIDs: [...ruleIDs] } : {}),
+                  },
+                ].slice(-100),
+              )
+            result.session.guardrail.invalidate(event.data.rootSessionID)
+            void result.session.guardrail.sync(event.data.rootSessionID).catch(() => undefined)
+          }
+          break
+        }
+        case "guardrail.deferred":
           setStore(
             "session",
             "guardrail",
@@ -1891,6 +2098,25 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             ),
           )
           break
+        case "session.review.deferred":
+        case "session.review.decided":
+        case "session.review.withdrawn":
+        case "session.review.consumed": {
+          if (event.type === "session.review.decided" || event.type === "session.review.withdrawn")
+            setStore(
+              "session",
+              "review",
+              produce((draft) => {
+                for (const [rootID, items] of Object.entries(draft)) {
+                  const next = items.filter((item) => item.itemID !== event.data.itemID)
+                  if (next.length !== items.length) draft[rootID] = next
+                }
+              }),
+            )
+          result.session.review.invalidate(event.data.sessionID)
+          void result.session.review.sync(event.data.sessionID).catch(() => undefined)
+          break
+        }
         case "form.created":
           if (store.session.form[event.data.form.sessionID]?.some((form) => form.id === event.data.form.id)) break
           setStore("session", "form", event.data.form.sessionID, [
@@ -1900,6 +2126,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         case "form.replied":
         case "form.cancelled":
+        case "form.timed_out":
+        case "form.deferred":
           setStore(
             "session",
             "form",
@@ -1912,8 +2140,26 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             ...data,
             shell: { ...data?.shell, [event.data.info.id]: event.data.info },
           }))
+          if (typeof event.data.info.metadata.sessionID === "string" && !store.session.info[event.data.info.metadata.sessionID])
+            void syncShellOwners([event.data.info])
           break
         case "shell.exited":
+          setStore(
+            "location",
+            produce((draft) => {
+              for (const data of Object.values(draft)) {
+                const existing = data.shell?.[event.data.id]
+                if (!existing || !data.shell) continue
+                data.shell[event.data.id] = {
+                  ...existing,
+                  status: event.data.status,
+                  ...(event.data.exit === undefined ? {} : { exit: event.data.exit }),
+                  time: { ...existing.time, completed: event.created },
+                }
+              }
+            }),
+          )
+          break
         case "shell.deleted":
           if (event.location) {
             setStore("location", locationKey(event.location), (data) => ({
@@ -2118,6 +2364,32 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             sync.invalidate(`session.diagnostics:${sessionID}`)
           },
         },
+        taskCosts: {
+          get(sessionID: string, childID: string) { return store.session.taskCosts[sessionID]?.find((task) => task.sessionID === childID) },
+          state(sessionID: string) { return store.session.taskCostState[sessionID] },
+          invalidate(sessionID: string) { sync.invalidate(`session.taskCosts:${sessionID}`) },
+          sync(sessionID: string, sessionIDs: readonly string[], refresh = false) {
+            const ids = [...new Set(sessionIDs)].sort()
+            const signature = JSON.stringify(ids)
+            if (JSON.stringify(taskCostInputs.get(sessionID)) !== signature) { taskCostInputs.set(sessionID, ids); sync.invalidate(`session.taskCosts:${sessionID}`) }
+            return sync.run(`session.taskCosts:${sessionID}`, async (current) => {
+              setStore("session", "taskCostState", sessionID, "loading")
+              const tasks: SessionTaskCostsOutput["tasks"][number][] = []
+              for (let offset = 0; offset < ids.length; offset += 100) {
+                const first = ids[offset]
+                if (first === undefined || !current()) return
+                const pageIDs: [string, ...string[]] = [first, ...ids.slice(offset + 1, offset + 100)]
+                const page = await client.api.session.taskCosts({ sessionID, sessionIDs: pageIDs }).catch((error: unknown) => {
+                  if (current()) setStore("session", "taskCostState", sessionID, "unavailable")
+                  throw error
+                })
+                if (!current()) return
+                tasks.push(...page.tasks.filter((task) => pageIDs.includes(task.sessionID)))
+              }
+              if (current()) { setStore("session", "taskCosts", sessionID, tasks); setStore("session", "taskCostState", sessionID, "ready") }
+            }, refresh)
+          },
+        },
         usage: {
           get(sessionID: string) {
             return store.session.usage[sessionID]
@@ -2260,16 +2532,64 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           list(sessionID: string) {
             return store.session.guardrail[resolveRoot(sessionID)] ?? []
           },
+          decided(sessionID: string) {
+            return store.session.guardrailDecided[resolveRoot(sessionID)] ?? []
+          },
+          dismissed(sessionID: string) {
+            return store.session.guardrailDismissed[resolveRoot(sessionID)] ?? []
+          },
           sync(sessionID: string) {
             return sync.run(`session.guardrail:${sessionID}`, async (current) => {
-              const requests = await client.api.guardrail.request.list({ sessionID })
+              const before = untrack(() => new Set((store.session.guardrailDecided[resolveRoot(sessionID)] ?? []).map((item) => item.requestID)))
+              const beforeDismissals = untrack(() => new Set((store.session.guardrailDismissed[resolveRoot(sessionID)] ?? []).map((item) => item.eventID)))
+              const [requests, status] = await Promise.all([
+                client.api.guardrail.request.list({ sessionID }),
+                client.api.guardrail.status({ sessionID }),
+              ])
               if (!current()) return
-              const rootID = requests[0]?.rootSessionID ?? resolveRoot(sessionID)
+              const rootID = status.rootSessionID
+              const liveDismissals = (store.session.guardrailDismissed[rootID] ?? []).filter((item) => !beforeDismissals.has(item.eventID))
+              setStore("session", "guardrailDismissed", rootID, [
+                ...(status.dismissals ?? []).filter((item) => !liveDismissals.some((current) => current.eventID === item.eventID)),
+                ...liveDismissals,
+              ].slice(-100))
               setStore("session", "guardrail", rootID, reconcile(requests))
+              const decisions = (store.session.guardrailDecided[rootID] ?? []).filter(
+                (item) => !before.has(item.requestID),
+              )
+              setStore(
+                "session",
+                "guardrailDecided",
+                rootID,
+                [
+                  ...(status.decisions ?? []).filter(
+                    (item) => !decisions.some((current) => current.requestID === item.requestID),
+                  ),
+                  ...decisions,
+                ].slice(-100),
+              )
             })
           },
           invalidate(sessionID: string) {
             sync.invalidate(`session.guardrail:${sessionID}`)
+          },
+        },
+        review: {
+          list(sessionID: string) {
+            return store.session.review[resolveRoot(sessionID)] ?? []
+          },
+          async sync(sessionID: string) {
+            const before = untrack(() => resolveRoot(sessionID))
+            const rootID = await loadReviewRoot(sessionID)
+            if (rootID !== before) sync.forget(`session.review:${rootID}`)
+            return sync.run(`session.review:${rootID}`, async (current) => {
+              const items = await client.api.review.list({ sessionID: rootID })
+              if (!current()) return
+              setStore("session", "review", rootID, reconcile(items))
+            })
+          },
+          invalidate(sessionID: string) {
+            sync.forget(`session.review:${untrack(() => resolveRoot(sessionID))}`)
           },
         },
         form: {
@@ -2331,6 +2651,53 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
         },
       },
       shell: {
+        listFamily(sessionID: string) {
+          const members = sessionShellFamily(result.session.list(), sessionID)
+          const locations = new Set(members.map((member) => locationKey(member.location)))
+          return [...locations].flatMap((key) => Object.values(store.location[key]?.shell ?? {}))
+        },
+        async owner(info: ShellInfo, sessionID: string) {
+          const ownerID = info.metadata.sessionID
+          if (typeof ownerID !== "string") return undefined
+          const root = await readShellRoot(await readShellSession(sessionID))
+          if (ownerID === root.id) return root
+          const owner = await readShellSession(ownerID)
+          const ownerRoot = await readShellRoot(owner)
+          return ownerRoot.id === root.id ? owner : undefined
+        },
+        async syncFamily(sessionID: string, current: () => boolean) {
+          const root = await readShellRoot(await readShellSession(sessionID, current), current)
+          if (!current()) return undefined
+          const members = [root]
+          const seen = new Set([root.id])
+          for (const parent of members) {
+            if (!current()) return undefined
+            let cursor: string | undefined
+            do {
+              if (!current()) return undefined
+              const page = await client.api.session.list({ parentID: parent.id, limit: 200, ...(cursor === undefined ? {} : { cursor }) })
+              if (!current()) return undefined
+              for (const child of page.data) {
+                if (child.parentID !== parent.id || seen.has(child.id)) continue
+                const verified = await readShellSession(child.id, current)
+                if (verified.parentID !== parent.id) continue
+                seen.add(verified.id)
+                members.push(verified)
+              }
+              cursor = page.cursor.next ?? undefined
+            } while (cursor !== undefined)
+          }
+          const locations = [...new Map(members.map((member) => [locationKey(member.location), member.location])).values()]
+          let next = 0
+          await Promise.all(locations.slice(0, 4).map(async () => {
+            while (current()) {
+              const ref = locations[next++]
+              if (!ref) return
+              await result.shell.sync(ref, current)
+            }
+          }))
+          return current() ? members : undefined
+        },
         list(location?: LocationRef) {
           return Object.values(store.location[locationKey(location ?? defaultLocation())]?.shell ?? {})
         },
@@ -2339,7 +2706,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             .map((data) => data.shell?.[id])
             .find((shell) => shell !== undefined)
         },
-        sync(ref?: LocationRef) {
+        sync(ref?: LocationRef, isCurrent: () => boolean = () => true) {
+          if (!isCurrent()) return Promise.resolve()
           const id = locationKey(ref ?? defaultLocation())
           return sync.run(`location.shell:${id}`, async (current) => {
             const response = await client.api.shell.list({
@@ -2349,8 +2717,12 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             const key = locationKey(response.location)
             setStore("location", key, {
               ...store.location[key],
-              shell: Object.fromEntries(response.data.map((info) => [info.id, info])),
+              shell: Object.fromEntries([
+                ...response.data.map((info) => [info.id, info]),
+                ...Object.entries(store.location[key]?.shell ?? {}).filter(([, info]) => info.status !== "running"),
+              ]),
             })
+            await syncShellOwners(response.data, isCurrent)
           })
         },
         invalidate(ref?: LocationRef) {

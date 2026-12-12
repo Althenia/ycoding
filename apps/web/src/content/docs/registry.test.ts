@@ -45,6 +45,21 @@ const INTERNAL_DOC_SLUGS = [
 ] as const
 
 describe("public docs allowlist", () => {
+  test("documents indefinite required answers without advertising a question expiry setting", () => {
+    const page = JSON.stringify(findDocPage("configuration"))
+    expect(page.includes("question_timeout_seconds")).toBe(false)
+    expect(page.includes("no elapsed-time expiry")).toBe(true)
+    expect(page.includes("not restored after a server restart")).toBe(true)
+  })
+
+  test("usage guidance distinguishes measured rates, causal costs, retained coverage and quota warm-up", () => {
+    const section = findDocPage("usage/sessions")?.sections.find((section) => section.heading === "Usage, prompt costs, and forecasts")
+    const text = section?.blocks.flatMap((block) => block.kind === "paragraph" || block.kind === "callout" ? [block.text] : []).join(" ") ?? ""
+    for (const required of ["provider default at request time", "selected effort", "median and p90", "Weighted throughput", "≈", "already-started requests keep their owner", "inclusive rows overlap", "Missing prices", "one-hour horizon", "15-minute half-life", "No increase observed does not mean unlimited"])
+      expect(text).toContain(required)
+    expect(text).not.toMatch(/usage_anchor|usageAnchor|session_provider_request|credential IDs|CREATE TABLE/)
+  })
+
   test("documents Muse account and key setup with current authentication limits", () => {
     const section = findDocPage("configuration/providers")?.sections.find((section) => section.heading === "Muse (Meta)")
     const text = section?.blocks.flatMap((block) => block.kind === "paragraph" ? [block.text] : []).join(" ") ?? ""
@@ -74,6 +89,14 @@ describe("public docs allowlist", () => {
 })
 
 describe("documentation index", () => {
+  test("documents ordinary shell resource limits without a shell queue", () => {
+    const resource = findDocPage("configuration/tools")?.sections.find((section) => section.heading === "Resource limits")
+    const rows = resource?.blocks.flatMap((block) => block.kind === "table" ? block.rows : []) ?? []
+    expect(rows.find((row) => row[0] === "`shell_memory_limit_mb`")?.[3]).toContain("overrides it per call")
+    expect(rows.find((row) => row[0] === "`shell_sandbox`")?.[3]).toContain("isolation")
+    expect(JSON.stringify(DOC_PAGES)).not.toContain("shell_queue")
+  })
+
   test("describes release installation without claiming a signature", () => {
     const install = DOC_INDEX.sections.flatMap((section) =>
       section.blocks.flatMap((block) => (block.kind === "steps" ? block.items : [])),
@@ -139,10 +162,18 @@ describe("structured decision documentation", () => {
     expect(JSON.stringify(findDocPage("configuration/agents")?.sections)).toContain("`decision`")
   })
 
-  test("documents explicit judgments, valid requests and abstention without automation", () => {
+  test("documents explicit judgments and runtime grading with thresholds and fallback", () => {
     const tools = findDocPage("configuration/tools")
     const text = JSON.stringify(tools?.sections)
-    expect(text).toContain("only when an agent calls")
+    expect(text).toContain("Agent judgments use `decision`")
+    expect(text).toContain("during /sleep")
+    expect(text).not.toContain("/guardrail-decision")
+    expect(text).toContain("confidence 0.8 or higher")
+    expect(text).toContain("auto-answer on (default off)")
+    expect(text).not.toContain("auto_answer")
+    expect(text).toContain("guardrails.decide_reviews on (the default when omitted)")
+    expect(text).not.toContain("decide_reviews: true (default false)")
+    expect(text).not.toContain("automatic fallback")
     expect(text).toContain("permission ceilings")
     expect(text).toContain("owner choices")
     expect(text).toContain("insufficient evidence")
@@ -160,7 +191,7 @@ describe("structured decision documentation", () => {
       ],
     } })
     expect(JSON.stringify(findDocPage("configuration/goal")?.sections)).toContain("explicit goal")
-    expect(JSON.stringify(findDocPage("configuration/guardrails")?.sections)).toContain("without helper classification")
+    expect(JSON.stringify(findDocPage("configuration/guardrails")?.sections)).toContain("Denies never reach the helper")
     const rejected = findDocPage("configuration")?.sections.flatMap((section) => section.blocks)
       .find((block) => block.kind === "code" && block.label === "Rejected keys")
     expect(rejected?.kind === "code" ? rejected.code : "").toContain("decisions")
@@ -178,10 +209,55 @@ describe("structured decision documentation", () => {
     ]) expect(guardrails).toContain(rule)
     expect(guardrails).not.toContain("standard.review.broad-deletion")
     expect(guardrails).not.toContain("standard.review.publish")
-    expect(guardrails).toContain("without helper classification")
+    expect(guardrails).toContain("While awake")
+    expect(guardrails).not.toContain("guardrail-decision")
     expect(guardrails).toContain("case-sensitive")
-    expect(guardrails).toContain("YOLO 1–3")
-    expect(guardrails).toContain("A fresh human `Allow once` or `Deny` only")
+    expect(guardrails).toContain("autoGuardrail")
+    expect(guardrails).not.toMatch(/YOLO [0-9]/)
+    expect(guardrails).not.toContain("0.95")
+    expect(guardrails).toContain("human handoff")
+    expect(guardrails).toContain("decision model")
+    expect(guardrails).toContain("one graded call")
+  })
+
+  test("guardrail documentation pins per-choice thresholds and the hard-review delegation setting", () => {
+    const blocks = findDocPage("configuration/guardrails")?.sections.flatMap((section) => section.blocks) ?? []
+    const thresholds = blocks.find((block) => block.kind === "table" && block.head[0] === "Choice")
+    expect(thresholds?.kind === "table" ? thresholds.rows : undefined).toEqual([
+      ["Allow", "Ordinary reviews", "`0.8`", "Approve the current attempt only."],
+      ["Deny", "Ordinary and hard reviews", "`0.8`", "Reject the action."],
+    ])
+    const escalation = blocks.find((block) => block.kind === "paragraph" && block.text.startsWith("A qualifying grade does not guarantee"))
+    expect(escalation?.kind === "paragraph" ? escalation.text : "").toContain("conflicting qualifying allow and deny grades")
+    expect(escalation?.kind === "paragraph" ? escalation.text : "").toContain("visible reason and next action")
+    const settings = blocks.find((block) => block.kind === "table" && block.head[0] === "Field")
+    const hard = settings?.kind === "table" ? settings.rows.find((row) => row[0] === "`guardrails.decide_hard_reviews`") : undefined
+    expect(hard?.slice(0, 3)).toEqual(["`guardrails.decide_hard_reviews`", "boolean", "`true`"])
+    expect(hard?.[3]).toContain("humans while awake")
+    expect(hard?.[3]).toContain("review box while asleep")
+    const master = settings?.kind === "table" ? settings.rows.find((row) => row[0] === "`guardrails.decide_reviews`") : undefined
+    expect(master?.slice(0, 3)).toEqual(["`guardrails.decide_reviews`", "boolean", "`true` when omitted"])
+    expect(master?.[3]).toContain("review box while asleep")
+    const options = findDocPage("configuration")?.sections.flatMap((section) => section.blocks) ?? []
+    const answer = options.flatMap((block) => (block.kind === "table" ? block.rows : [])).find((row) => row[0] === "`auto_answer`")
+    expect(answer).toBeUndefined()
+  })
+
+  test("current usage docs name the independent autonomy flags and keep hard-review approval human-only", () => {
+    const remote = findDocPage("usage/remote")
+    const control = remote?.sections.flatMap((section) => section.blocks).find((block) => block.kind === "table" && block.head[0] === "Autonomy control")
+    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["All flags off", "Auto-permission", "Auto-guardrail", "YOLO", "Auto-answer", "Goal"])
+    for (const slug of ["usage/tui", "usage/cli", "usage/remote", "configuration/yolo", "configuration/guardrails", "configuration/tools"]) {
+      const text = JSON.stringify(findDocPage(slug)?.sections)
+      expect(text).not.toContain("unless /sleep delegates")
+      expect(text).not.toContain("when /sleep is on")
+      expect(text).not.toMatch(/YOLO [0-9]/)
+      expect(text).not.toContain("0.95")
+      expect(text).not.toContain("Ask first")
+      expect(text).not.toContain("Allow tools")
+      expect(text).not.toContain("Tools + reviews")
+      expect(text).not.toContain("auto_answer")
+    }
   })
 })
 
@@ -213,7 +289,7 @@ describe("page structure", () => {
     expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[0]) : [])).toEqual(["Work finished", "Needs your attention", "Machine offline"])
     expect(section?.blocks.flatMap((block) => block.kind === "table" ? block.rows.map((row) => row[1]) : [])).toEqual([
       "Get notified after the agent declares its requested work finished and verified, its final reply settles, and no input, subagent, shell or goal work remains pending. An ordinary reply or idle status alone does not trigger an alert. Reconnecting does not repeat an accepted completion.",
-      "Get notified when a Session needs your decision, a guardrail blocks an action, or a run fails. Each Session keeps one unread stored attention notice. While it stays unread, the Session alerts again on that notice only when it needs something different or at least 10 minutes after its last alert. A later run clears failure attention.",
+      "Get notified when a Session needs your decision, a guardrail blocks an action, a run fails, or a background-work result is lost. Lost results are identified separately from requests for your input. Each Session keeps one unread stored attention notice. While it stays unread, the Session alerts again on that notice only when it needs something different or at least 10 minutes after its last alert. A later run clears failure attention.",
       "Get notified when a paired machine stays disconnected from the relay for 40 seconds, so a routine reconnect raises no alert. An open workspace alerts for its selected machine, and Push to this device alerts a closed browser or app; each browser shows one System alert per outage. A browser-only relay disconnect does not establish that the machine is offline.",
     ])
     expect(text).toContain("System switch also decides whether Push to this device")
