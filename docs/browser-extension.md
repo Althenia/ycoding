@@ -27,6 +27,8 @@ Use the signed macOS package with Chrome and the YCoding service on the same Mac
 
 Choose **Owned tab** for a new background tab with an approved starting URL. For **Existing tab**, approve the selected tab in the extension, then switch to another tab in the same window. Approval and observation can happen while the target is selected, but clicks, fills, scrolling, navigation and Script or Code runs require an inactive tab.
 
+If the page requires confirmation, for example for a submit button, approve the exact action from the extension on that tab and switch away again. Approval is good for one matching action on the same observation. A successful click, fill or scroll keeps the grant active; the next action needs a new observation.
+
 If the target is selected at dispatch, control pauses with `user_takeover`. Switch away and choose **Resume** in the extension popup in that window or in the mini panel. Switching alone never resumes control. YCoding observes again before acting and does not replay the attempted action. Selecting a tab cannot undo code already running there.
 
 - An approved existing tab, or a new background tab that YCoding opens, joins one adapter-owned **YCoding control** group per window, created on first control and reused for later controlled tabs. A tab in one of your own groups is never moved; the popup asks you to move it out first. When the last control in a window ends, YCoding ungroups its tabs, so the group disappears while every tab stays open. YCoding closes only the background tabs it opened, and only while they are inactive.

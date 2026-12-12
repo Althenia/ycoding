@@ -104,6 +104,7 @@ enum WindowHost {
     private struct Snapshot {
         let result: WindowRead
         let actions: [String: AXUIElement]
+        let textValues: [String: String]
         let scrollbars: [AXUIElement]
         let bounds: CGRect
     }
@@ -132,6 +133,7 @@ enum WindowHost {
         var cursor = 0
         var controls: [WindowControl] = []
         var actions: [String: AXUIElement] = [:]
+        var textValues: [String: String] = [:]
         var scrollbars: [AXUIElement] = []
         let fingerprint = JSONEncoder()
         fingerprint.outputFormatting = [.sortedKeys]
@@ -164,16 +166,17 @@ enum WindowHost {
             let settable = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &writable) == .success && writable.boolValue
             var allowed: [String] = []
             if WindowSafety.canPress(role: role, subrole: subrole, names: names, enabled: enabled, actions: advertised) { allowed.append("press") }
-            if WindowSafety.canReplace(role: role, description: name, enabled: enabled, writable: settable) { allowed.append("replaceText") }
+            if WindowSafety.canReplace(role: role, subrole: subrole, description: name, enabled: enabled, writable: settable),
+               let value = attribute(element, kAXValueAttribute) as? String, value.utf8.count <= 16_384 {
+                allowed.append("replaceText")
+                textValues[id] = value
+                hash.update(data: try fingerprint.encode(value))
+            }
             let control = WindowControl(id: id, role: role, label: name, actions: allowed)
             hash.update(data: try fingerprint.encode(control))
             if !allowed.isEmpty, controls.count < 200 {
                 controls.append(control)
                 actions[id] = element
-            }
-            if allowed.contains("replaceText"), let value = attribute(element, kAXValueAttribute) as? String {
-                guard value.utf8.count <= 16_384 else { throw Refusal.unverified }
-                hash.update(data: try fingerprint.encode(value))
             }
             if role == "AXScrollBar", enabled, settable,
                attribute(element, kAXOrientationAttribute) as? String == "AXVerticalOrientation",
@@ -194,7 +197,8 @@ enum WindowHost {
         }
         try verifyTarget(target)
         let revision = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        return Snapshot(result: WindowRead(revision: revision, controls: controls), actions: actions, scrollbars: scrollbars, bounds: details.1)
+        return Snapshot(result: WindowRead(revision: revision, controls: controls), actions: actions, textValues: textValues,
+                        scrollbars: scrollbars, bounds: details.1)
     }
 
     static func observe(_ target: InteractionTarget) throws -> WindowRead {
@@ -210,7 +214,8 @@ enum WindowHost {
         return control.label
     }
 
-    static func perform(_ target: InteractionTarget, revision: String, controlID: String?, action: String, text: String?, deltaY: Int?, admit: () throws -> Void) throws {
+    static func perform(_ target: InteractionTarget, revision: String, controlID: String?, action: String, text: String?, deltaY: Int?,
+                        confirmed: Bool, admit: () throws -> Void) throws {
         let state = try snapshot(target)
         guard state.result.revision == revision else { throw Refusal.staleRevision }
         if action == "scroll" {
@@ -224,19 +229,18 @@ enum WindowHost {
         }
         guard deltaY == nil, let controlID, let control = state.result.controls.first(where: { $0.id == controlID }),
               let element = state.actions[controlID], control.actions.contains(action) else { throw Refusal.unverified }
-        let value = text ?? ""
         if action == "replaceText" {
-            guard text != nil, value.utf16.count <= 4096, value.utf8.count <= 16_384,
+            guard let value = text, value.utf16.count <= 4096, value.utf8.count <= 16_384,
                   value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { throw Refusal.invalidRequest }
-        } else if action != "press" || text != nil { throw Refusal.invalidRequest }
-        let before = attribute(element, kAXValueAttribute) as? String
-        try send(target, admit: admit) {
-            action == "press" ? AXUIElementPerformAction(element, kAXPressAction as CFString)
-                : AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
+            guard let observed = state.textValues[controlID] else { throw Refusal.unverified }
+            try WindowSafety.replaceText(role: control.role, label: control.label, observed: observed, value: value, confirmed: confirmed,
+                read: { attribute(element, kAXValueAttribute) as? String }) { replacement in
+                try send(target, admit: admit) { AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, replacement as CFString) }
+            }
+            return
         }
-        if action == "replaceText", let before, before != value, attribute(element, kAXValueAttribute) as? String == before {
-            throw Refusal.foregroundRequired
-        }
+        guard action == "press", text == nil else { throw Refusal.invalidRequest }
+        try send(target, admit: admit) { AXUIElementPerformAction(element, kAXPressAction as CFString) }
     }
 
     private static func send(_ target: InteractionTarget, admit: () throws -> Void, action: () -> AXError) throws {

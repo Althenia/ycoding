@@ -1140,7 +1140,14 @@ impl Native {
         };
         if let Err(reason) = outcome
             && !*cancel.borrow()
-            && self.reject(id)
+            && self.reject_with_reason(
+                id,
+                if self.key() == "macos" && reason.0 == "permissionMissing" {
+                    "permission"
+                } else {
+                    "rejected"
+                },
+            )
         {
             tracing::warn!(
                 driver = self.key(),
@@ -1426,6 +1433,9 @@ impl Native {
         true
     }
     pub fn reject(&self, candidate_id: &str) -> bool {
+        self.reject_with_reason(candidate_id, "rejected")
+    }
+    fn reject_with_reason(&self, candidate_id: &str, reason: &'static str) -> bool {
         let Some(authority) = self.authority.upgrade() else {
             return false;
         };
@@ -1454,7 +1464,7 @@ impl Native {
         }
         let generation = entry.generation.clone();
         drop(state);
-        authority.retire(&session, Some(&generation), "rejected")
+        authority.retire(&session, Some(&generation), reason)
     }
     fn owner(&self, lease: &str) -> Option<(Arc<Authority>, String, String)> {
         let authority = self.authority.upgrade()?;

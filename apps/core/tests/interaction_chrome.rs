@@ -125,12 +125,60 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
     assert_eq!(observation["input"]["pathname"], "/safe");
     channel.receive(&json!({"type":"result","id":observation["id"],"result":{"revision":2,"pathname":"/safe","elements":[]}}).to_string()).await;
     assert_eq!(observing.await.unwrap().unwrap()["revision"], 2);
-    channel
-        .receive(
-            &json!({"type":"paused","leaseID":lease,"epoch":1,"reason":"user_takeover"})
-                .to_string(),
-        )
-        .await;
+    for (revision, expected) in [
+        (2, json!({"outcome":"applied"})),
+        (3, json!({"outcome":"refused","reason":"unsupported"})),
+        (4, json!({"outcome":"paused","reason":"user_takeover"})),
+    ] {
+        let action = json!({"platform":"chrome","type":"scroll","deltaY":100});
+        let performing = ycoding_core::exec::spawn({
+            let authority = authority.clone();
+            let generation = generation.to_owned();
+            let action = action.clone();
+            async move {
+                authority
+                    .perform(
+                        "ses_chrome",
+                        &generation,
+                        revision,
+                        &ycoding_core::platform::interaction::uuid().unwrap(),
+                        action,
+                    )
+                    .await
+            }
+        });
+        let command = next(&receive, "request").await;
+        assert_eq!(command["op"], "perform");
+        assert_eq!(command["input"]["leaseID"], lease);
+        assert_eq!(command["input"]["revision"], revision);
+        assert_eq!(command["input"]["action"], action);
+        if expected["outcome"] == "paused" {
+            channel
+                .receive(
+                    &json!({"type":"paused","leaseID":lease,"epoch":1,"reason":"user_takeover"})
+                        .to_string(),
+                )
+                .await;
+        }
+        channel
+            .receive(&json!({"type":"result","id":command["id"],"result":expected}).to_string())
+            .await;
+        assert_eq!(performing.await.unwrap(), expected);
+        if expected["outcome"] == "paused" {
+            assert_eq!(authority.status("ses_chrome")["state"], "paused");
+            break;
+        }
+        assert_eq!(authority.status("ses_chrome")["state"], "active");
+        let observing = ycoding_core::exec::spawn({
+            let authority = authority.clone();
+            let generation = generation.to_owned();
+            async move { authority.observe("ses_chrome", &generation).await }
+        });
+        let observation = next(&receive, "request").await;
+        assert_eq!(observation["op"], "observe");
+        channel.receive(&json!({"type":"result","id":observation["id"],"result":{"revision":revision+1,"pathname":"/safe","elements":[]}}).to_string()).await;
+        assert_eq!(observing.await.unwrap().unwrap()["revision"], revision + 1);
+    }
     assert_eq!(authority.status("ses_chrome")["state"], "paused");
     assert_eq!(authority.status("ses_chrome")["reason"], "user_takeover");
     channel

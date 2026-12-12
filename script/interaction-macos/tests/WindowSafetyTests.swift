@@ -28,6 +28,42 @@ struct WindowSafetyTests {
         check(!press(["Button"], actions: ["AXPress", "AXRaise"]), "Offered raise-capable button")
         check(press(["Refresh"]), "Rejected ordinary press")
 
+        for (role, label) in [("AXTextField", "Subject"), ("AXTextArea", "Document"), ("AXTextField", "Search")] {
+            let subrole = label == "Search" ? "AXSearchField" : ""
+            check(WindowSafety.canReplace(role: role, subrole: subrole, description: label, enabled: true, writable: true), "Rejected \(label)")
+            check(!WindowSafety.canReplace(role: role, subrole: subrole, description: label, enabled: false, writable: true), "Allowed disabled \(label)")
+            check(!WindowSafety.canReplace(role: role, subrole: subrole, description: label, enabled: true, writable: false), "Allowed read-only \(label)")
+        }
+        for subrole in ["AXSecureTextField", "AXUnknown"] {
+            check(!WindowSafety.canReplace(role: "AXTextField", subrole: subrole, description: "Subject", enabled: true, writable: true), "Unsafe \(subrole)")
+        }
+        for (role, label) in [("AXTextField", " "), ("AXTextArea", "Password"), ("AXSecureTextField", "Subject"), ("AXUnknown", "Subject"),
+                              ("AXTextField", "PIN"), ("AXTextField", "CVV"), ("AXTextArea", "Passphrase"), ("AXTextField", "accessToken")] {
+            check(!WindowSafety.canReplace(role: role, subrole: "", description: label, enabled: true, writable: true), "Unsafe \(role): \(label)")
+        }
+
+        func replace(_ before: String, _ after: String?, role: String = "AXTextArea", label: String = "Document",
+                     confirmed: Bool = false, observed: String? = nil, expected: Refusal? = nil, writes: Int = 1) throws {
+            var sent: [String] = []
+            do {
+                try WindowSafety.replaceText(role: role, label: label, observed: observed ?? before, value: "new", confirmed: confirmed,
+                    read: { sent.isEmpty ? before : after }, write: { sent.append($0) })
+                check(expected == nil, "Reported success despite \(String(describing: expected))")
+            } catch let error as Refusal {
+                check(error == expected, "Unexpected replacement error: \(error)")
+            }
+            check(sent == Array(repeating: "new", count: writes), "Wrong write or retry: \(sent)")
+        }
+        try replace("", "new")
+        try replace("old", "new", expected: .confirmationRequired, writes: 0)
+        try replace("old", "new", role: "AXTextField", label: "Subject", expected: .confirmationRequired, writes: 0)
+        try replace("old", "new", confirmed: true)
+        try replace("changed", "new", confirmed: true, observed: "old", expected: .staleRevision, writes: 0)
+        for label in [" Search ", "Filter", "Find"] { try replace("old", "new", role: "AXTextField", label: label) }
+        try replace("", "", expected: .foregroundRequired)
+        try replace("", "ne", expected: .uncertain)
+        try replace("", nil, expected: .uncertain)
+
         let target = InteractionTarget(pid: 42, started: "100:21", bundleID: "local.synthetic.Editor", windowID: 7)
         let other = InteractionTarget(pid: 42, started: "100:21", bundleID: target.bundleID, windowID: 8)
         try WindowSafety.requireBackground(target, frontPID: 43)

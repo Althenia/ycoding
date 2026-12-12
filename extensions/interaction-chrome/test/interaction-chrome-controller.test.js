@@ -27,7 +27,8 @@ function observationPage(rows) {
     isConnected = true
     tagName = "BUTTON"
     ownerDocument = document
-    type = "button"
+    get type() { return this.row.type ?? "button" }
+    get form() { return this.row.form }
     constructor(row) { this.row = row }
     getAttribute(name) { return name === "aria-label" ? this.row.label : name === "role" ? this.row.role : null }
     closest() { return null }
@@ -162,9 +163,41 @@ test("a fresh observation is required for a ref and a repeated call never dispat
   expect(observed.pathname).toBe("/form")
   const call = { ...attached, revision: observed.revision, callID: crypto.randomUUID(), action: { platform: "chrome", type: "click", elementID: ref } }
   await rejectsWith(f.controller.perform({ ...call, action: { ...call.action, elementID: crypto.randomUUID() } }), "stale")
-  expect(await f.controller.perform(call)).toMatchObject({ outcome: "applied" })
+  expect(await f.controller.perform(call)).toEqual({ outcome: "applied" })
   await rejectsWith(f.controller.perform(call), "stale")
   expect(f.effects.filter(([action]) => action === "perform")).toHaveLength(1)
+})
+
+test("a submit click needs an exact one-use approval and returns only ActionResult fields", async () => {
+  const row = { role: "button", label: "Submit", type: "submit", form: {} }
+  const browser = observationPage([row])
+  const { kernel, tabs } = windowKernel({ active: 1, browser })
+  const controller = createChromeController(kernel, { revoked: () => {} })
+  const attached = await grant(controller, "session-a", 1)
+  const observed = await controller.observe(attached)
+  const action = { platform: "chrome", type: "click", elementID: observed.elements[0].id }
+  const perform = (consent, input = action) => controller.perform({ ...attached, revision: observed.revision, callID: crypto.randomUUID(), action: input, consent })
+  tabs.get(1).active = false
+  tabs.get(2).active = true
+  expect(await perform()).toEqual({ outcome: "refused", reason: "confirmation_required" })
+  expect(browser.clicked).toEqual([])
+  const request = { candidateID: crypto.randomUUID(), sessionID: attached.sessionID, purpose: "confirm", expiresAt: Date.now() + 60_000,
+    targetID: attached.targetID, revision: observed.revision, action }
+  controller.offer(request)
+  await controller.inventory(request)
+  tabs.get(1).active = true
+  tabs.get(2).active = false
+  const [confirmation] = controller.localState(selection).pending
+  const proof = controller.approve(confirmation, selection)
+  tabs.get(1).active = false
+  tabs.get(2).active = true
+  await rejectsWith(perform({ ...proof, authorization: "forged" }), "consent")
+  await rejectsWith(perform(proof, { ...action, destructive: true }), "consent")
+  expect(browser.clicked).toEqual([])
+  expect(await perform(proof)).toEqual({ outcome: "applied" })
+  expect(browser.clicked).toEqual([row])
+  await rejectsWith(perform(proof), "stale")
+  await controller.detach(attached)
 })
 
 test("paired Chrome drops an observation from a different pathname and revokes its lease", async () => {
@@ -245,7 +278,7 @@ test("Stop after one dispatched action makes the result uncertain and never repl
   await dispatched.promise
   await f.controller.detach(attached)
   settle.resolve({})
-  expect(await action).toMatchObject({ outcome: "uncertain" })
+  expect(await action).toEqual({ outcome: "uncertain" })
   await rejectsWith(f.controller.perform(input), "ownership")
   expect(count).toBe(1)
 })
@@ -510,7 +543,7 @@ test("paired profile reloads only its exact approved URL and invalidates the pre
     const call = { ...attached, revision: observed.revision }
     const navigate = () => controller.perform({ ...call, callID: crypto.randomUUID(),
       action: { platform: "chrome", type: "navigate", url: approvedProfileURL } })
-    expect(await navigate()).toMatchObject({ outcome: "applied" })
+    expect(await navigate()).toEqual({ outcome: "applied" })
     expect(f.navigations).toEqual([approvedProfileURL])
     await rejectsWith(navigate(), "stale")
     expect(f.navigations).toEqual([approvedProfileURL])
@@ -534,6 +567,12 @@ function windowKernel(options = {}) {
   const kernel = createChromeKernel({
     windows: { update: async (...args) => { effects.push(["windows.update", ...args]) } },
     tabs: {
+      create: async (params) => {
+        effects.push(["create", params])
+        const tab = { ...params, id: 4, groupId: -1, index: 3 }
+        tabs.set(tab.id, tab)
+        return { ...tab }
+      },
       update: async (...args) => { effects.push(["tabs.update", ...args]) },
       highlight: async (...args) => { effects.push(["tabs.highlight", ...args]) },
       get: async (id) => ({ ...tabs.get(id) }),
@@ -568,9 +607,13 @@ function windowKernel(options = {}) {
       sendCommand: async ({ tabId }, method, params) => {
         commands.push(method === "Runtime.callFunctionOn" ? `${method}:${params.arguments?.[0]?.value?.operation}` : method)
         options.onCommand?.(method, params, tabs)
+        const input = params.arguments?.[0]?.value
+        if (method === "Runtime.callFunctionOn" && options.browser && ["observe", "click"].includes(input?.operation))
+          return { result: { value: options.browser.operate(input) } }
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: `top-${tabId}`, loaderId: tabs.get(tabId).loaderId ?? "document", url: tabs.get(tabId).url, securityOrigin: "https://example.test" } } }
         if (method === "Page.navigate") {
           const loaderId = "reloaded"
+          tabs.get(tabId).url = params.url
           tabs.get(tabId).loaderId = loaderId
           kernel.nativeEvent({ tabId }, "Page.lifecycleEvent", { name: "DOMContentLoaded", loaderId })
           return { loaderId }
@@ -601,6 +644,36 @@ function windowKernel(options = {}) {
   return { kernel, tabs, groups, effects, commands, icons }
 }
 
+test.each(["tab", "owned"])("popup approval binds the %s target through background dispatch and a second observation", async (mode) => {
+  const { kernel, tabs, effects } = windowKernel({ active: 1 })
+  const controller = createChromeController(kernel, { revoked: () => {} })
+  const request = { candidateID: crypto.randomUUID(), sessionID: "session-a", purpose: "attach", expiresAt: Date.now() + 60_000,
+    mode, ...(mode === "owned" ? { url: page.url } : {}) }
+  controller.offer(request)
+  const targets = await controller.inventory(request)
+  const [pending] = controller.localState(selection).pending
+  const proof = controller.approve(pending, selection)
+  if (mode === "tab") {
+    tabs.get(1).active = false
+    tabs.get(2).active = true
+  }
+  const attached = await controller.attach({ target: targets.find((target) => target.id === proof.targetID), proof })
+  try {
+    const tabId = mode === "owned" ? 4 : 1
+    expect(controller.lease(attached.leaseID).tabId).toBe(tabId)
+    expect(tabs.get(tabId)).toMatchObject({ active: false, url: page.url })
+    const observed = await controller.observe(attached)
+    const input = { ...attached, revision: observed.revision }
+    expect(await controller.perform({ ...input, callID: crypto.randomUUID(), action: { platform: "chrome", type: "scroll", deltaY: 100 } }))
+      .toEqual({ outcome: "applied" })
+    expect((await controller.observe(input)).revision).toBe(observed.revision + 1)
+    expect(effects.filter(([name]) => ["tabs.update", "windows.update", "tabs.highlight"].includes(name))).toEqual([])
+  } finally {
+    await controller.detach(attached)
+  }
+  expect(effects.filter(([name]) => name === "remove")).toEqual(mode === "owned" ? [["remove", 4]] : [])
+})
+
 test.each([
   { type: "click", elementID: ref },
   { type: "fill", elementID: ref, text: "sample" },
@@ -616,7 +689,7 @@ test.each([
     expect(observed.elements[0].id).toBe(ref)
     const call = { ...attached, revision: observed.revision, callID: crypto.randomUUID(), action: { platform: "chrome", ...action } }
     const before = commands.length
-    expect(await controller.perform(call)).toEqual({ outcome: "paused", reason: "user_takeover", revision: observed.revision })
+    expect(await controller.perform(call)).toEqual({ outcome: "paused", reason: "user_takeover" })
     expect(commands.slice(before).filter((method) => !["Page.getFrameTree", "Runtime.callFunctionOn:verify"].includes(method))).toEqual([])
     expect(tabs.get(1).active).toBe(true)
     expect(events).toEqual([{ leaseID: attached.leaseID, epoch: attached.epoch, reason: "user_takeover" }])
@@ -631,7 +704,7 @@ test.each([
     await rejectsWith(controller.perform({ ...call, callID: crypto.randomUUID() }), "stale")
     const fresh = await controller.observe(call)
     expect(await controller.perform({ ...call, revision: fresh.revision, callID: crypto.randomUUID(),
-      action: { platform: "chrome", type: "scroll", deltaY: 50 } })).toMatchObject({ outcome: "applied" })
+      action: { platform: "chrome", type: "scroll", deltaY: 50 } })).toEqual({ outcome: "applied" })
     expect(commands.filter((command) => command === "Runtime.callFunctionOn:scroll")).toHaveLength(1)
     expect(effects.filter(([name]) => ["tabs.update", "windows.update", "tabs.highlight", "click"].includes(name))).toEqual([])
   } finally {
@@ -795,8 +868,8 @@ test("a paused lease refuses actions until resumed, and Stop still works while p
   const attached = await controller.attach({ target: challenge.target, proof: controller.approve({ ...challenge.request, grouping: "move" }, selection) })
   const observed = await controller.observe(attached)
   const call = { ...attached, revision: observed.revision, action: { platform: "chrome", type: "click", elementID: ref } }
-  expect(await controller.perform({ ...call, callID: crypto.randomUUID() })).toEqual({ outcome: "paused", reason: "dialog", revision: observed.revision })
-  expect(await controller.perform({ ...call, callID: crypto.randomUUID() })).toEqual({ outcome: "paused", reason: "dialog", revision: observed.revision })
+  expect(await controller.perform({ ...call, callID: crypto.randomUUID() })).toEqual({ outcome: "paused", reason: "dialog" })
+  expect(await controller.perform({ ...call, callID: crypto.randomUUID() })).toEqual({ outcome: "paused", reason: "dialog" })
   await rejectsWith(controller.observe(call), "paused")
   expect(dispatches).toBe(1)
   expect(controller.lease(attached.leaseID)).toMatchObject({ paused: "dialog" })

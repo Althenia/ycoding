@@ -355,14 +355,14 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
 
     perform: async (input) => {
       const current = requireLease(input)
-      if (current.paused) return { outcome: "paused", reason: current.paused, revision: current.revision }
+      if (current.paused) return { outcome: "paused", reason: current.paused }
       return withLease(input, async (lease, fence) => {
         const action = chromeAction(input.action)
         if (!action) throw new ChromeFault("invalid")
         if (lease.awaitingObservation) throw new ChromeFault("stale")
         if (input.action.elementID !== undefined && !lease.refs.has(input.action.elementID)) throw new ChromeFault("stale")
         if (!uuid.test(input.callID ?? "") || lease.calls.has(input.callID) || lease.calls.size >= maxCalls) throw new ChromeFault("stale")
-        if (input.action.destructive) {
+        if (input.action.destructive || input.consent !== undefined) {
           const request = input.consent && requireRequest(input.consent)
           if (!request || request.purpose !== "confirm" || request.lease !== lease || request.revision !== input.revision ||
             chromeAction(request.action) !== action || !request.approval ||
@@ -373,7 +373,8 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         lease.calls.add(input.callID)
         let dispatched = false
         try {
-          const result = await platform.perform(lease.target, input.action, fence, () => {
+          const approved = input.consent ? { ...input.action, destructive: true } : input.action
+          const result = await platform.perform(lease.target, approved, fence, () => {
             dispatched = true
             if (input.action.type === "navigate") lease.awaitingObservation = true
           })
@@ -381,15 +382,15 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
           const handoff = result.paused ?? (pauseHandoffs.has(result.refusal) ? result.refusal : undefined)
           if (handoff) {
             pause(lease, handoff)
-            return { outcome: "paused", reason: handoff, revision: lease.revision }
+            return { outcome: "paused", reason: handoff }
           }
-          if (result.refusal) return { outcome: "refused", reason: result.refusal, revision: lease.revision }
+          if (result.refusal) return { outcome: "refused", reason: result.refusal }
           lease.refs.clear()
-          return { ...result, outcome: "applied", revision: lease.revision }
+          return { outcome: "applied" }
         } catch (cause) {
           if (!dispatched) throw cause
           void close(lease, "uncertain").catch(() => {})
-          return { outcome: "uncertain", revision: lease.revision }
+          return { outcome: "uncertain" }
         }
       })
     },

@@ -92,7 +92,8 @@ private actor Worker {
             return Response(id: command.id, generation: command.generation, state: "ok", lease: lease, observation: observation)
         case .perform:
             guard let revision = command.revision, let action = command.action else { throw Refusal.invalidRequest }
-            try WindowHost.perform(target, revision: revision, controlID: command.controlID, action: action, text: command.text, deltaY: command.deltaY) {
+            try WindowHost.perform(target, revision: revision, controlID: command.controlID, action: action, text: command.text, deltaY: command.deltaY,
+                                   confirmed: command.authorization != nil) {
                 try fence.dispatch(lease, target: target, revision: revision)
             }
             do { try fence.check(lease, target: target) } catch { throw Refusal.uncertain }
@@ -125,11 +126,13 @@ private final class Service {
         let action: String
         let controlID: String
         let text: String?
+        let destructive: Bool?
         let expiry: ContinuousClock.Instant
 
         func matches(_ command: Command) -> Bool {
             id == command.authorization && lease == command.lease && target == command.target && revision == command.revision
-                && action == command.action && controlID == command.controlID && text == command.text && expiry > .now
+                && action == command.action && controlID == command.controlID && text == command.text
+                && destructive == command.destructive && expiry > .now
         }
     }
 
@@ -213,7 +216,7 @@ private final class Service {
                     }
                     return
                 }
-                if command.operation == .perform, command.action == "press" || command.destructive == true {
+                if command.operation == .perform, command.action == "press" || command.destructive == true || command.authorization != nil {
                     guard confirmation?.matches(command) == true else { throw Refusal.confirmationRequired }
                     confirmation = nil
                 }
@@ -317,8 +320,10 @@ private final class Service {
     }
 
     private func attach(_ target: InteractionTarget, command: Command) async throws {
-        guard AXIsProcessTrusted() else { throw Refusal.permissionMissing }
         let description = try WindowHost.consentDescription(target)
+        guard AXIsProcessTrusted() || AXIsProcessTrustedWithOptions(
+            [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        ) else { throw Refusal.permissionMissing }
         let lease = try fence.begin(target)
         let app = safeLabel(description.app)
         let title = safeLabel(description.title)
@@ -354,7 +359,7 @@ private final class Service {
 
     private func authorize(_ command: Command, lease: UUID, target: InteractionTarget) async throws {
         guard let revision = command.revision, let controlID = command.controlID, let action = command.action,
-              action == "press" || (action == "replaceText" && command.destructive == true) else { throw Refusal.invalidRequest }
+              action == "press" || action == "replaceText" else { throw Refusal.invalidRequest }
         try fence.check(lease, target: target, revision: revision)
         let label = try await Task.detached { try WindowHost.confirm(target, revision: revision, controlID: controlID, action: action) }.value
         let app = try WindowHost.consentDescription(target).app
@@ -362,7 +367,7 @@ private final class Service {
         try await authenticate("Allow YCoding to \(verb) \(safeLabel(label)) in \(safeLabel(app)), window \(target.windowID)")
         try fence.check(lease, target: target, revision: revision)
         let value = Confirmation(id: UUID(), lease: lease, target: target, revision: revision, action: action,
-            controlID: controlID, text: command.text, expiry: .now.advanced(by: .seconds(60)))
+            controlID: controlID, text: command.text, destructive: command.destructive, expiry: .now.advanced(by: .seconds(60)))
         confirmation = value
         output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, authorization: value.id)) { [fence] in
             (try? fence.check(lease, target: target, revision: revision)) != nil
@@ -426,9 +431,10 @@ struct InteractionService {
             }
             dispatchMain()
         }
-        guard arguments.isEmpty else { _exit(64) }
-        let ownerPID = getppid()
-        guard ownerPID > 1, pipe(STDIN_FILENO), pipe(STDOUT_FILENO) else { _exit(1) }
+        guard arguments.count == 3, arguments.first == "--interaction",
+              let ownerPID = arguments.last.flatMap(Int32.init), ownerPID > 1,
+              let path = arguments.dropFirst().first, path.hasPrefix("/"), path.utf8.count < 104 else { _exit(64) }
+        connectOwner(path, ownerPID: ownerPID)
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         _ = app.setActivationPolicy(.accessory)
@@ -449,11 +455,26 @@ struct InteractionService {
         app.run()
     }
 
-    private static func pipe(_ fd: Int32) -> Bool {
-        var info = stat()
-        guard fstat(fd, &info) == 0 else { return false }
-        let type = info.st_mode & S_IFMT
-        return type == S_IFIFO || type == S_IFSOCK
+    private static func connectOwner(_ path: String, ownerPID: Int32) {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd > STDERR_FILENO else { _exit(1) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        _ = withUnsafeMutableBytes(of: &address.sun_path) { bytes in
+            path.withCString { strlcpy(bytes.baseAddress!.assumingMemoryBound(to: CChar.self), $0, bytes.count) }
+        }
+        let status = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        var peer = pid_t(0)
+        var length = socklen_t(MemoryLayout<pid_t>.size)
+        guard status == 0, getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &length) == 0,
+              length == MemoryLayout<pid_t>.size, peer == ownerPID,
+              dup2(fd, STDIN_FILENO) == STDIN_FILENO, dup2(fd, STDOUT_FILENO) == STDOUT_FILENO else { _exit(1) }
+        Darwin.close(fd)
     }
 
     private static func receive(ownerPID: Int32, fence: InteractionFence, handle: (Command) -> Void) {
@@ -462,7 +483,7 @@ struct InteractionService {
         var generation: UUID?
         var lastID: UInt32 = 0
         let decoder = JSONDecoder()
-        while getppid() == ownerPID {
+        while true {
             let count = bytes.withUnsafeMutableBytes { read(STDIN_FILENO, $0.baseAddress, $0.count) }
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { break }

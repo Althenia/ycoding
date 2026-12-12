@@ -51,8 +51,13 @@ pub struct Options {
     pub executable: PathBuf,
     pub verify: Verify,
 }
+enum Launcher {
+    Bundle,
+    Executable,
+}
 pub struct Adapter {
     options: Options,
+    launcher: Launcher,
     native: Mutex<Option<Native>>,
     offers: Mutex<HashMap<String, Offer>>,
     claims: Mutex<HashMap<String, Arc<Claim>>>,
@@ -175,15 +180,22 @@ impl Adapter {
             })
         });
         let executable = application.join("Contents/MacOS").join(EXECUTABLE);
-        Ok(Self::new(Options {
-            application,
-            executable,
-            verify,
-        }))
+        Ok(Self::with_launcher(
+            Options {
+                application,
+                executable,
+                verify,
+            },
+            Launcher::Bundle,
+        ))
     }
     pub fn new(options: Options) -> Arc<Self> {
+        Self::with_launcher(options, Launcher::Executable)
+    }
+    fn with_launcher(options: Options, launcher: Launcher) -> Arc<Self> {
         Arc::new(Self {
             options,
+            launcher,
             native: Mutex::new(None),
             offers: Mutex::new(HashMap::new()),
             claims: Mutex::new(HashMap::new()),
@@ -290,15 +302,32 @@ impl Adapter {
             return Err(Error("unavailable"));
         }
         let weak = Arc::downgrade(self);
-        let link = Link::start(
-            &self.options.executable,
-            Arc::new(move |event| {
-                if let Some(adapter) = weak.upgrade() {
-                    adapter.event(event);
-                }
-            }),
-        )
-        .await?;
+        let event = Arc::new(move |event| {
+            if let Some(adapter) = weak.upgrade() {
+                adapter.event(event);
+            }
+        });
+        let link = match self.launcher {
+            Launcher::Executable => Link::start(&self.options.executable, event).await?,
+            #[cfg(target_os = "macos")]
+            Launcher::Bundle => {
+                Link::launch(
+                    self.options.application.clone(),
+                    event,
+                    cancel.clone(),
+                    |args| {
+                        crate::platform::computer::macos::run_status_with_timeout(
+                            "/usr/bin/open",
+                            args,
+                            Duration::from_secs(4),
+                        )
+                    },
+                )
+                .await?
+            }
+            #[cfg(not(target_os = "macos"))]
+            Launcher::Bundle => return Err(Error("unavailable")),
+        };
         if !(self.options.verify)(link.pid.to_string(), cancel.clone()).await {
             link.close();
             link.join().await?;
@@ -853,7 +882,7 @@ impl Adapter {
                 fields["target"] = claim.window.clone();
                 fields["lease"] = json!(id);
                 fields["revision"] = json!(stamp);
-                if let Some((_, _, _, receipt, _)) = confirmation {
+                if authorized && let Some((_, _, _, receipt, _)) = confirmation {
                     fields["authorization"] = json!(receipt);
                 }
                 {
@@ -1000,6 +1029,81 @@ struct Link {
     task: maitake_sync::Mutex<Option<TaskHandle<Result<(), Error>>>>,
 }
 impl Link {
+    #[cfg(target_os = "macos")]
+    async fn launch<F: std::future::Future<Output = bool> + 'static>(
+        application: PathBuf,
+        event: Arc<dyn Fn(Value) + Send + Sync>,
+        mut cancel: watch::Receiver<bool>,
+        open: impl FnOnce(Vec<std::ffi::OsString>) -> F + 'static,
+    ) -> Result<Arc<Self>, Error> {
+        use std::os::unix::{fs::DirBuilderExt, io::AsRawFd};
+        crate::exec::spawn_local(async move {
+            let directory = PathBuf::from("/tmp").join(format!("ycoding-{}", uuid()?));
+            let root = directory.clone();
+            crate::exec::spawn_blocking(move || {
+                std::fs::DirBuilder::new().mode(0o700).create(root)
+            })
+            .await
+            .map_err(|_| Error("unavailable"))?
+            .map_err(|_| Error("unavailable"))?;
+            let path = directory.join("interaction.sock");
+            let result = async {
+                let listener = compio::net::UnixListener::bind(&path)
+                    .await
+                    .map_err(|_| Error("unavailable"))?;
+                let args = vec![
+                    "-n".into(),
+                    "-g".into(),
+                    "-a".into(),
+                    application.into_os_string(),
+                    "--args".into(),
+                    "--interaction".into(),
+                    path.clone().into_os_string(),
+                    std::process::id().to_string().into(),
+                ];
+                let connect = async {
+                    if !open(args).await {
+                        return Err(Error("unavailable"));
+                    }
+                    let (stream, _) = listener.accept().await.map_err(|_| Error("unavailable"))?;
+                    let mut pid: libc::pid_t = 0;
+                    let mut size = size_of::<libc::pid_t>() as libc::socklen_t;
+                    if unsafe {
+                        libc::getsockopt(
+                            stream.as_raw_fd(),
+                            libc::SOL_LOCAL,
+                            libc::LOCAL_PEERPID,
+                            (&raw mut pid).cast(),
+                            &mut size,
+                        )
+                    } != 0
+                        || size as usize != size_of::<libc::pid_t>()
+                        || pid <= 1
+                    {
+                        return Err(Error("unavailable"));
+                    }
+                    Ok((pid as u32, stream))
+                };
+                let mut ready = pin!(crate::exec::timeout(Duration::from_secs(6), connect).fuse());
+                let mut stopped = pin!(cancel.wait_for(|v| *v).fuse());
+                futures_util::select_biased! {
+                    _ = stopped => Err(Error("stopped")),
+                    result = ready => result.map_err(|_| Error("unavailable"))?,
+                }
+            }
+            .await;
+            let unlink = crate::exec::fs::remove_file(&path).await;
+            crate::exec::fs::remove_dir(&directory)
+                .await
+                .map_err(|_| Error("cleanup"))?;
+            let (pid, stream) = result?;
+            unlink.map_err(|_| Error("cleanup"))?;
+            let (output, input) = stream.into_split();
+            Self::connected(pid, input, output, event, async { Ok(()) })
+        })
+        .await
+        .map_err(|_| Error("unavailable"))?
+    }
     async fn start(
         executable: &Path,
         event: Arc<dyn Fn(Value) + Send + Sync>,
@@ -1021,17 +1125,53 @@ impl Link {
                 false,
             );
             let pid = child.id().ok_or(Error("unavailable"))?;
-            let mut input = child.stdin.take().ok_or(Error("unavailable"))?;
-            let mut output = child.stdout.take().ok_or(Error("unavailable"))?;
-            let generation = uuid()?;
-            let (requests, receive) = async_channel::bounded::<WireRequest>(4);
-            let (cancel, mut cancelled) = watch::channel(false);
-            let ended = cancel.clone();
-            let task = crate::exec::spawn_local(async move {
-                use compio::{
-                    BufResult,
-                    io::{AsyncRead, AsyncWriteExt},
+            let input = child.stdin.take().ok_or(Error("unavailable"))?;
+            let output = child.stdout.take().ok_or(Error("unavailable"))?;
+            Self::connected(pid, input, output, event, async move {
+                let killed = match child.id() {
+                    None => Ok(()),
+                    Some(pid) => {
+                        #[cfg(unix)]
+                        {
+                            if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+                                let err = std::io::Error::last_os_error();
+                                if err.raw_os_error() == Some(libc::ESRCH) {
+                                    Ok(())
+                                } else {
+                                    Err(Error("cleanup"))
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = pid;
+                            child.start_kill().map_err(|_| Error("cleanup"))
+                        }
+                    }
                 };
+                let waited = child.wait().await.map(|_| ()).map_err(|_| Error("cleanup"));
+                killed.and(waited)
+            })
+        })
+        .await
+        .map_err(|_| Error("unavailable"))?
+    }
+    fn connected(
+        pid: u32,
+        mut input: impl compio::io::AsyncWrite + 'static,
+        mut output: impl compio::io::AsyncRead + 'static,
+        event: Arc<dyn Fn(Value) + Send + Sync>,
+        cleanup: impl std::future::Future<Output = Result<(), Error>> + 'static,
+    ) -> Result<Arc<Self>, Error> {
+        let generation = uuid()?;
+        let (requests, receive) = async_channel::bounded::<WireRequest>(4);
+        let (cancel, mut cancelled) = watch::channel(false);
+        let task = {
+            let ended = cancel.clone();
+            crate::exec::spawn_local(async move {
+                use compio::{BufResult, io::AsyncWriteExt};
                 let (line_tx, line_rx) = async_channel::bounded::<Result<Vec<u8>, ()>>(4);
                 let mut line_task = crate::exec::spawn_local(async move {
                     let mut buf = Vec::new();
@@ -1195,30 +1335,7 @@ impl Link {
                 drop(input);
                 line_task.abort();
                 let _ = line_task.await;
-                let killed = match child.id() {
-                    None => Ok(()),
-                    Some(pid) => {
-                        #[cfg(unix)]
-                        {
-                            if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
-                                let err = std::io::Error::last_os_error();
-                                if err.raw_os_error() == Some(libc::ESRCH) {
-                                    Ok(())
-                                } else {
-                                    Err(Error("cleanup"))
-                                }
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        #[cfg(windows)]
-                        {
-                            let _ = pid;
-                            child.start_kill().map_err(|_| Error("cleanup"))
-                        }
-                    }
-                };
-                let waited = child.wait().await.map(|_| ()).map_err(|_| Error("cleanup"));
+                let result = cleanup.await;
                 for (_, (op, sender)) in waiting {
                     let _ = sender.send(Err(Error(if op == "perform" {
                         "uncertain"
@@ -1229,17 +1346,15 @@ impl Link {
                 }
                 let _ = ended.send_replace(true);
                 event(json!({"state":"disconnected","lease":lease}));
-                killed.and(waited)
-            });
-            Ok(Arc::new(Self {
-                pid,
-                requests,
-                cancel,
-                task: maitake_sync::Mutex::new(Some(task)),
-            }))
-        })
-        .await
-        .map_err(|_| Error("unavailable"))?
+                result
+            })
+        };
+        Ok(Arc::new(Self {
+            pid,
+            requests,
+            cancel,
+            task: maitake_sync::Mutex::new(Some(task)),
+        }))
     }
     async fn request(
         &self,
@@ -1429,6 +1544,94 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn bundle_launch_binds_peer_pid_and_cleans_up_on_success_and_failure() {
+        use compio::io::{AsyncRead, AsyncWriteExt};
+        use std::os::unix::fs::PermissionsExt;
+        for success in [false, true] {
+            let (send, receive) = oneshot::channel();
+            let result = Link::launch(
+                PathBuf::from("/synthetic/YCoding Interaction.app"),
+                Arc::new(|_| {}),
+                super::super::signal(),
+                move |args| async move {
+                    assert_eq!(args.len(), 8);
+                    assert_eq!(
+                        args[..6],
+                        [
+                            "-n",
+                            "-g",
+                            "-a",
+                            "/synthetic/YCoding Interaction.app",
+                            "--args",
+                            "--interaction"
+                        ]
+                    );
+                    assert_eq!(args[7].to_str().unwrap(), std::process::id().to_string());
+                    let path = PathBuf::from(&args[6]);
+                    let directory = path.parent().unwrap().to_owned();
+                    assert_eq!(
+                        crate::exec::fs::metadata(&directory)
+                            .await
+                            .unwrap()
+                            .permissions()
+                            .mode()
+                            & 0o777,
+                        0o700
+                    );
+                    let stream = if success {
+                        Some(compio::net::UnixStream::connect(path).await.unwrap())
+                    } else {
+                        None
+                    };
+                    send.send((directory, stream)).unwrap();
+                    success
+                },
+            )
+            .await;
+            let (directory, stream) = receive.await.unwrap();
+            assert_eq!(
+                crate::exec::fs::metadata(&directory)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            let Some(mut stream) = stream else {
+                assert!(matches!(result, Err(Error("unavailable"))));
+                continue;
+            };
+            let link = result.unwrap();
+            assert_eq!(link.pid, std::process::id());
+            let peer = crate::exec::spawn_local(async move {
+                let compio::BufResult(read, bytes) = stream.read(Vec::with_capacity(1024)).await;
+                let hello: Value = serde_json::from_slice(&bytes[..read.unwrap()]).unwrap();
+                assert_eq!(hello["operation"], "hello");
+                let reply =
+                    json!({"id": hello["id"], "generation": hello["generation"], "state":"ok"});
+                stream
+                    .write_all(format!("{reply}\n").into_bytes())
+                    .await
+                    .0
+                    .unwrap();
+                assert_eq!(stream.read(Vec::with_capacity(1)).await.0.unwrap(), 0);
+            });
+            link.request(
+                "hello",
+                json!({"ownerPID":std::process::id(),"version":2}),
+                super::super::signal(),
+            )
+            .await
+            .unwrap();
+            link.close();
+            link.join().await.unwrap();
+            crate::exec::timeout(Duration::from_secs(2), peer)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
     #[compio::test]
     async fn helper_disconnect_revokes_the_bound_lease_and_notifies_its_lifetime() {
         let executable = executable(
@@ -1502,7 +1705,12 @@ fields=''
 case "$operation" in
 inventory) fields=',"targets":[{{"target":{{"pid":4100,"started":"100:21","bundleID":"local.synthetic.Example","windowID":72}},"label":"Synthetic"}}]';;
 attach|resume) fields=',"lease":"10000000-0000-4000-8000-000000000001"';;
-observe) fields=',"lease":"10000000-0000-4000-8000-000000000001","observation":{{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","controls":[{{"id":"0.1","role":"AXButton","label":"Increment","actions":["press"]}}]}}';;
+observe) fields=',"lease":"10000000-0000-4000-8000-000000000001","observation":{{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","controls":[{{"id":"0.1","role":"AXButton","label":"Increment","actions":["press"]}},{{"id":"0.2","role":"AXTextField","label":"Subject","actions":["replaceText"]}}]}}';;
+perform)
+if [ '{mode}' = overwrite ]; then
+  case "$line" in *'"action":"replaceText"'*'"controlID":"0.2"'*'"text":"New subject"'*) ;; *) exit 1;; esac
+  case "$line" in *'"authorization":"10000000-0000-4000-8000-000000000002"'*) ;; *) state=refused; fields=',"code":"confirmationRequired"';; esac
+fi;;
 authorize)
 authorized=$((authorized + 1))
 if [ '{mode}' = stopped ] || [ '{mode}' = revision ]; then state=refused; fields=',"code":"unverified"'
@@ -1545,7 +1753,23 @@ done"#,
             .await
             .unwrap();
         let observation = authority.observe("ses_confirm", generation).await.unwrap();
-        let action = json!({"platform":"macos","type":"press","elementID":observation["elements"][0]["id"],"destructive":true});
+        let action = if mode == "overwrite" {
+            assert_eq!(observation["elements"][1]["editable"], true);
+            let action = json!({"platform":"macos","type":"setValue","elementID":observation["elements"][1]["id"],"text":"New subject"});
+            let first = authority
+                .perform(
+                    "ses_confirm",
+                    generation,
+                    1,
+                    "10000000-0000-4000-8000-000000000004",
+                    action.clone(),
+                )
+                .await;
+            assert_eq!(first, refused("confirmation_required"));
+            action
+        } else {
+            json!({"platform":"macos","type":"press","elementID":observation["elements"][0]["id"],"destructive":true})
+        };
         assert!(
             authority
                 .confirmation("ses_confirm", generation, 1, action.clone())
@@ -1594,6 +1818,13 @@ done"#,
         std::fs::remove_file(log).unwrap();
         std::fs::remove_file(executable).unwrap();
         (approved, operations)
+    }
+    #[compio::test]
+    async fn helper_requested_overwrite_keeps_the_exact_unflagged_action() {
+        let (approved, operations) = confirm_fixture("overwrite").await;
+        assert_eq!(approved, Ok(()));
+        assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 1);
+        assert_eq!(operations.iter().filter(|op| *op == "perform").count(), 2);
     }
     #[compio::test]
     async fn confirmation_retries_only_pre_authentication_refusals() {

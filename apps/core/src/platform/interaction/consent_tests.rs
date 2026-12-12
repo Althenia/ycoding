@@ -194,6 +194,22 @@ async fn inventory_that_becomes_ready_is_offered_once() {
 }
 
 #[compio::test]
+async fn missing_accessibility_is_not_a_declined_window_grant() {
+    let (authority, native, _, request) = fixture("macos", 0, false);
+    let cancel = native.cancellation(text(&request, "candidateID")).unwrap();
+    native
+        .consent(&request, cancel, |_, _| async {
+            Err(Error("permissionMissing").into())
+        })
+        .await;
+    let status = authority.status("ses_consent");
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["reason"], "permission");
+    assert!(native.pending().is_empty());
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn consent_reasons_are_preserved_and_logged_once() {
     for (key, reason) in [
         ("macos", "not_chosen"),

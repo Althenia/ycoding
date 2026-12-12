@@ -27,7 +27,7 @@ pub trait Launcher: Send + Sync {
         response: Option<&'a Path>,
     ) -> Future<'a, Result<(), NativeError>>;
 }
-async fn run_status_with_timeout(
+pub(crate) async fn run_status_with_timeout(
     program: &'static str,
     args: Vec<std::ffi::OsString>,
     timeout: Duration,

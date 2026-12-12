@@ -264,15 +264,32 @@ enum WindowSafety {
     static func sensitive(role: String, description: String) -> Bool {
         let role = role.lowercased()
         let text = description.lowercased().replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
-        return role.contains("secure") || ["password", "passcode", "passkey", "credential", "captcha", "security code",
-                                          "verification code", "one time", "two factor", "otp", "credit card", "card number",
-                                          "api key", "secret key", "recovery code", "bank account", "payment"].contains { text.contains($0) }
+        let compact = text.filter { !$0.isWhitespace }
+        if role == "axtextfield" || role == "axtextarea" {
+            if text.split(whereSeparator: { !$0.isLetter }).contains("pin") || compact.hasPrefix("pin")
+                || ["cvv", "cvc", "passphrase", "secret", "token"].contains(where: { compact.contains($0) }) { return true }
+        }
+        return role.contains("secure") || ["password", "passcode", "passkey", "credential", "captcha", "securitycode",
+                                          "verificationcode", "onetime", "twofactor", "otp", "creditcard", "cardnumber",
+                                          "apikey", "secretkey", "recoverycode", "bankaccount", "payment"].contains { compact.contains($0) }
     }
 
-    static func canReplace(role: String, description: String, enabled: Bool, writable: Bool) -> Bool {
-        let label = description.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return role == "AXTextField" && enabled && writable && !sensitive(role: role, description: description)
-            && (label == "search" || label == "filter" || label == "find")
+    static func canReplace(role: String, subrole: String, description: String, enabled: Bool, writable: Bool) -> Bool {
+        (role == "AXTextField" || role == "AXTextArea") && enabled && writable
+            && (subrole.isEmpty || subrole == "AXSearchField")
+            && !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !sensitive(role: role, description: description)
+    }
+
+    static func replaceText(role: String, label: String, observed: String, value: String, confirmed: Bool,
+                            read: () -> String?, write: (String) throws -> Void) throws {
+        let search = role == "AXTextField" && ["search", "filter", "find"].contains(label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        guard observed.isEmpty || search || confirmed else { throw Refusal.confirmationRequired }
+        guard let before = read(), before.utf8.elementsEqual(observed.utf8) else { throw Refusal.staleRevision }
+        try write(value)
+        guard let after = read() else { throw Refusal.uncertain }
+        if after.utf8.elementsEqual(value.utf8) { return }
+        throw after.utf8.elementsEqual(before.utf8) ? Refusal.foregroundRequired : Refusal.uncertain
     }
 
     static func canPress(role: String, subrole: String, names: [String], enabled: Bool, actions: [String]) -> Bool {
