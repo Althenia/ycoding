@@ -22,6 +22,43 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.1.4",
+    date: "2026-12-14",
+    title: "Interactive tool results, file previews and workspace browsing",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "In Web, open interactive MCP Apps directly from supported tool results in the conversation.",
+      },
+      {
+        tag: "Added",
+        text: "Preview Session files in your browser, including interactive HTML reports and media you can seek through.",
+      },
+      {
+        tag: "Added",
+        text: "Browse files and folders on the connected machine from Web. Open a workspace outside the recent list or insert a file path into a prompt without uploading the file.",
+      },
+      {
+        tag: "Changed",
+        text: "Projects and Workspaces use split views on larger screens and touch-friendly sheets on phones. Desktop details fit narrower windows.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop Focus keeps final replies, outcomes and failed tools visible. Expand details for one turn or the whole Session, and see where compaction happened and how much context it saved.",
+      },
+      { tag: "Changed", text: "Click Connect once to pair a Chrome profile. You still choose which tab to share." },
+      {
+        tag: "Fixed",
+        text: "Session lists and live updates stay responsive when other subscriptions stall. Reconnecting closes superseded connections.",
+      },
+      {
+        tag: "Fixed",
+        text: "Automatic cleanup leaves worktrees alone when they are in use or their Git references change during cleanup.",
+      },
+    ],
+  },
+  {
     version: "0.1.3",
     date: "2026-12-13",
     title: "Orchestration handback, Goal fallback and Interaction port recovery",
