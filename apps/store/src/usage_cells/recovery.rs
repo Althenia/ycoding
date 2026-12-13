@@ -60,6 +60,12 @@ pub fn on_validated(
     guard
 }
 
+pub(super) enum Step {
+    Pending,
+    Replayed(analytics::facts::Consumed),
+    Ready,
+}
+
 pub(crate) struct Validation {
     listeners: Mutex<Vec<Listener>>,
     complete: AtomicBool,
@@ -72,6 +78,7 @@ struct Progress {
     table: usize,
     after: Vec<u8>,
     damaged: bool,
+    replay_until: Option<i64>,
     coverage: Coverage,
 }
 
@@ -95,10 +102,11 @@ impl Validation {
         self.complete.load(Ordering::Acquire)
     }
 
-    pub(super) fn step(&self, client: &Client) -> Result<bool, Error> {
+    pub(super) fn step(&self, client: &Client) -> Result<Step, Error> {
         if self.complete() {
             return self.check_floor(client);
         }
+        let mut replayed = None;
         let mut cursor = self
             .progress
             .lock()
@@ -111,14 +119,26 @@ impl Validation {
             let snapshot = client.snapshot()?;
             if !recovering(&snapshot)? {
                 if !cursor.inspect(&snapshot)? {
-                    return Ok(false);
+                    return Ok(Step::Pending);
                 }
                 if cursor.damaged {
                     if !cursor.coverage.prove(&snapshot)? {
-                        return Ok(false);
+                        return Ok(Step::Pending);
                     }
                     drop(snapshot);
                     client.submit_background(start)?.wait()?;
+                } else if !analytics::facts::behind_floor(&snapshot, CONSUMER)? {
+                    let position = position(&snapshot)?;
+                    let target = *cursor.replay_until.get_or_insert(position.high_water);
+                    if position.cursor < target {
+                        drop(snapshot);
+                        let consumed =
+                            analytics::facts::consume(client, CONSUMER, BATCH, project_fact)?;
+                        if consumed.position.cursor < target {
+                            return Ok(Step::Replayed(consumed));
+                        }
+                        replayed = Some(consumed);
+                    }
                 }
             }
         }
@@ -131,12 +151,15 @@ impl Validation {
         for (_, callback) in listeners {
             callback();
         }
-        self.check_floor(client)
+        match replayed {
+            Some(consumed) => Ok(Step::Replayed(consumed)),
+            None => self.check_floor(client),
+        }
     }
 
-    fn check_floor(&self, client: &Client) -> Result<bool, Error> {
+    fn check_floor(&self, client: &Client) -> Result<Step, Error> {
         if !analytics::facts::behind_floor(&client.snapshot()?, CONSUMER)? {
-            return Ok(true);
+            return Ok(Step::Ready);
         }
         let mut coverage = self
             .floor
@@ -144,10 +167,10 @@ impl Validation {
             .map_err(|_| Error::Rejected("Usage validation interrupted"))?;
         let snapshot = client.snapshot()?;
         if !analytics::facts::behind_floor(&snapshot, CONSUMER)? {
-            return Ok(true);
+            return Ok(Step::Ready);
         }
         if !recovering(&snapshot)? && !coverage.prove(&snapshot)? {
-            return Ok(false);
+            return Ok(Step::Pending);
         }
         drop(snapshot);
         client
@@ -159,7 +182,7 @@ impl Validation {
             })?
             .wait()?;
         *coverage = Coverage::default();
-        Ok(true)
+        Ok(Step::Ready)
     }
 }
 

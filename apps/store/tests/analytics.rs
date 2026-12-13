@@ -2631,6 +2631,138 @@ fn maintenance_abandons_a_stale_slice_after_privacy_purge() {
 }
 
 #[test]
+fn same_revision_republication_recovers_invalidated_custom_presentations() {
+    use std::sync::Arc;
+    use ycoding_store::analytics::{
+        PresentationChange, UsagePresentation, UsageStageFence, UsageStagePage,
+    };
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = Store::disposable(options(), CATALOG, metadata()).unwrap();
+    let engine = root.engine(&store);
+    let client = store.client();
+    let epoch = Arc::new(Mutex::new(0));
+    let prices = Arc::default();
+    let publish = |name: &str| {
+        let snapshot = client.snapshot().unwrap();
+        let versions = UsageStageFence::versions(&snapshot, &[Facts::NAME]).unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: versions.clone(),
+            epoch: epoch.clone(),
+            expected_epoch: *epoch.lock().unwrap(),
+            price_epochs: Arc::clone(&prices),
+        };
+        drop(snapshot);
+        let build = engine.begin_usage(fence).unwrap();
+        let mut page = UsageStagePage::default();
+        page.projects
+            .push(("project".into(), Some(name.into()), "fixture".into()));
+        engine.append_usage(&build, page).unwrap();
+        engine.publish_usage(build, versions).unwrap();
+        engine.usage_data().unwrap().unwrap().revision.clone()
+    };
+    let (events, changes) = mpsc::channel();
+    engine.observe_presentations(move |change| events.send(change).unwrap());
+    let calls = Arc::new(AtomicU64::new(0));
+    let first = publish("first");
+    let count = calls.clone();
+    let (started, entered) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let invalidate = epoch.clone();
+    let source = client.clone();
+    engine
+        .request_presentation("custom".into(), false, move || {
+            let data = source.analytics().unwrap().usage_data().unwrap().unwrap();
+            match count.fetch_add(1, Ordering::SeqCst) {
+                2 => *invalidate.lock().unwrap() += 1,
+                4 => {
+                    started.send(()).unwrap();
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            Ok(UsagePresentation {
+                revision: data.revision.clone(),
+                as_of: data.as_of,
+                summary: None,
+                reports: vec![],
+                price_refs: vec![],
+            })
+        })
+        .unwrap();
+    let read = || {
+        engine
+            .read_presentation("custom")
+            .unwrap()
+            .unwrap()
+            .revision
+            .clone()
+    };
+    let queued = || assert!(matches!(changes.try_recv(), Ok(PresentationChange::Queued)));
+    let settled = || {
+        assert!(matches!(
+            changes.try_recv(),
+            Ok(PresentationChange::Settled {
+                summary_ready: false
+            })
+        ))
+    };
+    queued();
+    engine.prepare_presentations().unwrap();
+    settled();
+    assert_eq!(read(), first);
+    let mut previous = first;
+    for (name, attempts) in [("before", 1), ("during", 3)] {
+        let current = publish(name);
+        assert_ne!(previous, current);
+        queued();
+        if name == "before" {
+            *epoch.lock().unwrap() += 1;
+        }
+        engine.prepare_presentations().unwrap();
+        assert_eq!(read(), previous);
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        assert!(changes.try_recv().is_err());
+        assert_eq!(publish(name), current);
+        engine.prepare_presentations().unwrap();
+        assert_eq!(read(), current);
+        queued();
+        settled();
+        assert_eq!(publish(name), current);
+        engine.prepare_presentations().unwrap();
+        assert!(changes.try_recv().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), attempts + 1);
+        previous = current;
+    }
+    let current = publish("overlap");
+    queued();
+    std::thread::scope(|scope| {
+        let handle = engine.handle();
+        let draining = scope.spawn(move || handle.prepare_presentations());
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        *epoch.lock().unwrap() += 1;
+        assert_eq!(publish("overlap"), current);
+        assert_eq!(read(), previous);
+        resume.send(()).unwrap();
+        draining.join().unwrap().unwrap();
+    });
+    engine.prepare_presentations().unwrap();
+    assert_eq!(read(), current);
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    queued();
+    settled();
+    assert!(changes.try_recv().is_err());
+}
+
+#[test]
 fn prepared_privacy_fence_allows_ingestion_and_invalidates_on_delete_or_revocation() {
     let root = Root::new();
     let store = root.store();

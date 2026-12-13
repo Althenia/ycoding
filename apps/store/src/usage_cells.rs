@@ -863,11 +863,15 @@ const BATCH: usize = 64;
 const BACKFILL_REQUESTS: usize = 128;
 
 pub fn consume(client: &crate::Client) -> Result<analytics::facts::Consumed, Error> {
-    if !client.usage_validation().step(client)? {
-        return Ok(analytics::facts::Consumed {
-            position: position(&client.snapshot()?)?,
-            changed: false,
-        });
+    match client.usage_validation().step(client)? {
+        recovery::Step::Pending => {
+            return Ok(analytics::facts::Consumed {
+                position: position(&client.snapshot()?)?,
+                changed: false,
+            });
+        }
+        recovery::Step::Replayed(consumed) => return Ok(consumed),
+        recovery::Step::Ready => {}
     }
     {
         let snapshot = client.snapshot()?;
@@ -1020,7 +1024,10 @@ pub fn ready(snapshot: &crate::Snapshot) -> Result<bool, Error> {
     Ok(true)
 }
 pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
-    if !client.usage_validation().step(client)? {
+    if !matches!(
+        client.usage_validation().step(client)?,
+        recovery::Step::Ready
+    ) {
         return Ok(false);
     }
     let complete = {

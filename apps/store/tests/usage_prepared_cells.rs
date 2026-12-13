@@ -1362,6 +1362,132 @@ fn retired_usage_cursor_rebuilds_deleted_and_new_sources_without_false_readiness
 }
 
 #[test]
+fn reopened_usage_waits_for_persisted_requests_before_serving_session_totals() {
+    use ycoding_store::{resources::RequestTable, session::SessionTable, usage_cells};
+
+    let fixture = Fixture::new();
+    let path = fixture.root.join("persisted.redb");
+    let catalog = native::catalog(DatabaseKind::Core);
+    let store =
+        Store::initialize(&path, Options::core(), catalog, Metadata::new([75; 16], 1)).unwrap();
+    while !usage_cells::maintain(&store.client()).unwrap() {}
+    store
+        .submit(|tx| {
+            ycoding_store::project::ProjectTable::insert(
+                tx,
+                &ycoding_store::project::Project {
+                    id: "prj_test".into(),
+                    worktree: "/synthetic".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(tx, &session_record("ses_first"))?;
+            RequestTable::insert(
+                tx,
+                &session_request("ses_first", "prq_first", "fixture", 1, 5, None),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(
+        usage_cells::position(&store.snapshot().unwrap())
+            .unwrap()
+            .behind()
+            > 0
+    );
+    store.shutdown().unwrap();
+
+    let store = Store::open(&path, Options::core(), catalog).unwrap();
+    let client = store.client();
+    while !usage_cells::maintain(&client).unwrap() {}
+    let snapshot = client.snapshot().unwrap();
+    assert!(usage_cells::ready(&snapshot).unwrap());
+    let cells = usage_cells::session_totals(&snapshot, &"ses_first".into()).unwrap();
+    assert_eq!(cells.len(), 1, "ready must include the persisted request");
+    assert_eq!(cells[0].counts[0], 1);
+    assert_eq!(cells[0].amounts[1].to_f64().unwrap(), 5.0);
+    drop(snapshot);
+    store
+        .submit(|tx| {
+            for index in 0..70 {
+                UsageAnalyticsRequestTable::insert(tx, &fact(&format!("startup_{index}"), index))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+    let store = Store::open(&path, Options::core(), catalog).unwrap();
+    let client = store.client();
+    let first = usage_cells::consume(&client).unwrap();
+    assert!(first.changed && first.position.behind() > 0);
+    assert!(!usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    let last = usage_cells::consume(&client).unwrap();
+    assert!(last.changed && last.position.behind() == 0);
+    assert!(usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn unrelated_consumer_progress_keeps_custom_usage_reports_readable() {
+    use std::sync::Arc;
+    use ycoding_store::{
+        analytics::{UsagePresentation, UsageStageFence, facts},
+        usage_cells,
+    };
+
+    let fixture = Fixture::new();
+    let client = fixture.store().client();
+    while !usage_cells::maintain(&client).unwrap() {}
+    let engine = fixture.engine();
+    let snapshot = client.snapshot().unwrap();
+    assert!(usage_cells::ready(&snapshot).unwrap());
+    let delivery = UsageStageFence::capture_delivery(&snapshot, &client)
+        .unwrap()
+        .unwrap();
+    let versions = UsageStageFence::versions(&snapshot, &[usage_cells::CellTable::NAME]).unwrap();
+    drop(snapshot);
+    let build = engine
+        .begin_usage(UsageStageFence {
+            delivery,
+            source_versions: versions.clone(),
+            epoch: Arc::default(),
+            expected_epoch: 0,
+            price_epochs: Arc::default(),
+        })
+        .unwrap();
+    engine.publish_usage(build, versions).unwrap();
+    let data = engine.usage_data().unwrap().unwrap();
+    facts::ensure_consumer(&client, "unrelated").unwrap();
+    engine
+        .request_presentation("custom".into(), false, move || {
+            Ok(UsagePresentation {
+                revision: data.revision.clone(),
+                as_of: data.as_of,
+                summary: None,
+                reports: vec![],
+                price_refs: vec![],
+            })
+        })
+        .unwrap();
+    engine.prepare_presentations().unwrap();
+    assert!(engine.read_presentation("custom").unwrap().is_some());
+    fixture.insert(vec![fact("changed", 1)]);
+    assert!(engine.usage_data().unwrap().is_none());
+}
+
+#[test]
 fn validation_notifies_once_without_commits_and_releases_cancelled_subscriptions() {
     use std::sync::mpsc;
     let fixture = Fixture::new();
