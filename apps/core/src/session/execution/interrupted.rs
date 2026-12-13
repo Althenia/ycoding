@@ -1,4 +1,7 @@
-use crate::session::{key, projector, store::Service};
+use crate::{
+    platform::shell::ledger,
+    session::{key, projector, store::Service},
+};
 use std::ops::Bound;
 use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder,
@@ -6,13 +9,13 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
-    session::{Event, EventTable, MessageTable, NewEvent, SequenceTable},
+    session::{Event, EventTable, MessageTable, NewEvent, SequenceTable, TaskTable},
     tuple_key,
 };
 
 pub(crate) const INVALID_STEP: &str =
     "The interrupted step is invalid. No provider or tool action was retried.";
-const LIFECYCLE_TYPES: &[&str] = &[
+pub(crate) const LIFECYCLE_TYPES: &[&str] = &[
     "session.execution.started.1",
     "session.execution.succeeded.1",
     "session.execution.failed.1",
@@ -22,51 +25,70 @@ const LIFECYCLE_TYPES: &[&str] = &[
 impl Service {
     pub async fn reconcile_interrupted(&self, now: i64) -> Result<usize, Error> {
         let client = self.client.clone();
-        let candidates =
-            crate::exec::spawn_blocking(move || -> Result<Vec<LosslessString>, Error> {
-                const PAGE: usize = 128;
-                let snapshot = client.snapshot()?;
-                let mut cursor: Option<Vec<u8>> = None;
-                let mut candidates = Vec::new();
-                loop {
-                    let sequences = snapshot.scan::<SequenceTable>(
-                        cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        PAGE,
-                    )?;
-                    let next = (sequences.len() == PAGE)
-                        .then(|| key(&sequences.last().unwrap().aggregate_id));
-                    for sequence in sequences {
-                        if latest_in_snapshot(&snapshot, &sequence.aggregate_id, LIFECYCLE_TYPES)?
-                            .is_some_and(|event| {
-                                event.type_.as_str() == Some("session.execution.started.1")
-                            })
-                        {
-                            candidates.push(sequence.aggregate_id);
-                        }
+        let candidates = crate::exec::spawn_blocking(move || -> Result<_, Error> {
+            const PAGE: usize = 128;
+            let snapshot = client.snapshot()?;
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut candidates = Vec::new();
+            loop {
+                let sequences = snapshot.scan::<SequenceTable>(
+                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    PAGE,
+                )?;
+                let next =
+                    (sequences.len() == PAGE).then(|| key(&sequences.last().unwrap().aggregate_id));
+                for sequence in sequences {
+                    if let Some(event) = open_in_snapshot(&snapshot, &sequence.aggregate_id)? {
+                        let task = snapshot.get::<TaskTable>(&key(&sequence.aggregate_id))?;
+                        candidates.push((sequence.aggregate_id, event.seq, task));
                     }
-                    if next.is_none() {
-                        return Ok(candidates);
-                    }
-                    cursor = next;
                 }
-            })
-            .await
-            .map_err(|_| Error::Rejected("interrupted reconciliation scan failed"))??;
+                if next.is_none() {
+                    return Ok(candidates);
+                }
+                cursor = next;
+            }
+        })
+        .await
+        .map_err(|_| Error::Rejected("interrupted reconciliation scan failed"))??;
         if candidates.is_empty() {
             return Ok(0);
         }
+        let owners = ledger::owner_pids(candidates.iter().filter_map(|(_, _, task)| task.as_ref()));
+        let processes = if owners.is_empty() {
+            Some(ledger::ProcessSnapshot::default())
+        } else {
+            match ledger::observe(owners).await {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => {
+                    tracing::warn!("could not verify interrupted child process ownership");
+                    None
+                }
+            }
+        };
         let mut reconciled = 0;
-        for aggregate_id in candidates {
+        for (aggregate_id, seq, task) in candidates {
+            if task.as_ref().is_some_and(|row| {
+                processes
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot.task_owner(row) != ledger::Owner::Absent)
+            }) {
+                continue;
+            }
             let settled = self
                 .client
                 .submit(move |tx| {
                     let lifecycle = latest(tx, &aggregate_id, LIFECYCLE_TYPES)?;
                     let Some(lifecycle) = lifecycle.filter(|event| {
-                        event.type_.as_str() == Some("session.execution.started.1")
+                        event.seq == seq
+                            && event.type_.as_str() == Some("session.execution.started.1")
                     }) else {
                         return Ok(false);
                     };
+                    if tx.get::<TaskTable>(&key(&aggregate_id))? != task {
+                        return Ok(false);
+                    }
                     let step = latest(tx, &aggregate_id, &["session.step.started.1"])?;
                     let closed = latest(
                         tx,
@@ -210,6 +232,11 @@ fn settle_unfinished_tools(
     Ok(())
 }
 
+pub(crate) fn open(tx: &mut Write<'_>, aggregate: &LosslessString) -> Result<bool, Error> {
+    Ok(latest(tx, aggregate, LIFECYCLE_TYPES)?
+        .is_some_and(|event| event.type_.as_str() == Some("session.execution.started.1")))
+}
+
 fn latest(
     tx: &mut Write<'_>,
     aggregate: &LosslessString,
@@ -242,12 +269,11 @@ fn latest(
         .map(|events| events.into_iter().flatten().max_by_key(|event| event.seq))
 }
 
-fn latest_in_snapshot(
+pub(crate) fn open_in_snapshot(
     snapshot: &Snapshot,
     aggregate: &LosslessString,
-    types: &[&str],
 ) -> Result<Option<Event>, Error> {
-    types
+    LIFECYCLE_TYPES
         .iter()
         .map(|type_| {
             let prefix = tuple_key(&[
@@ -272,6 +298,9 @@ fn latest_in_snapshot(
         })
         .collect::<Result<Vec<_>, Error>>()
         .map(|events| events.into_iter().flatten().max_by_key(|event| event.seq))
+        .map(|latest| {
+            latest.filter(|event| event.type_.as_str() == Some("session.execution.started.1"))
+        })
 }
 
 pub(crate) fn requires_repair(snapshot: &Snapshot, id: &LosslessString) -> Result<bool, Error> {

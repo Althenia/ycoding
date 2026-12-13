@@ -287,6 +287,10 @@ impl State {
             .map(|turn| turn.turn_id.as_str())
     }
 
+    pub(crate) fn moving(&self) -> bool {
+        !self.outbox.is_empty() || self.active_turn_id().is_some()
+    }
+
     fn reset_request_inputs(&mut self) {
         self.request_action = 0;
         self.question_index = 0;
@@ -890,6 +894,11 @@ pub(crate) fn disconnected(app: &mut App) {
         pending.in_flight = false;
         pending.retry_at = None;
     }
+}
+
+pub(crate) fn retry_at(app: &App) -> Option<Instant> {
+    let front = app.dot_thread.as_ref()?.outbox.front()?;
+    front.retry_at.filter(|_| app.online && !front.in_flight)
 }
 
 pub(crate) fn due(app: &mut App, now: Instant) -> Option<Op> {

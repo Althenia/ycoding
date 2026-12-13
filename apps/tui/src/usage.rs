@@ -503,7 +503,6 @@ pub(crate) struct Usage {
     report_scroll: Cell<usize>,
     paging: Option<Paging>,
     incidents: Option<Incidents>,
-    serial: u64,
     hits: RefCell<Vec<(usize, usize, usize, Click)>>,
     size: Cell<(usize, usize)>,
     now: Cell<f64>,
@@ -575,7 +574,6 @@ impl Usage {
             report_scroll: Cell::new(0),
             paging: None,
             incidents: None,
-            serial: 0,
             hits: RefCell::new(Vec::new()),
             size: Cell::new((0, 0)),
             now: Cell::new(0.0),
@@ -590,11 +588,10 @@ impl Usage {
             return None;
         }
         self.loading = true;
-        self.dashboard_token += 1;
+        self.dashboard_token = Self::next_serial();
         if !quiet {
             self.refreshing = true;
             self.summary_loading = true;
-            self.failed = false;
         }
         Some(Request::Dashboard {
             token: self.dashboard_token * 2 + u64::from(quiet),
@@ -607,6 +604,15 @@ impl Usage {
             .contains(&kind)
             .then(|| self.refresh(false, true))
             .flatten()
+    }
+
+    pub(crate) fn reconnect(&mut self) -> Vec<Request> {
+        self.queued = false;
+        let mut requests = Vec::new();
+        requests.extend(self.refresh(false, false));
+        requests.extend(self.load_report());
+        requests.extend(self.reload_incidents());
+        requests
     }
 
     fn reports_mounted(&self) -> bool {
@@ -679,7 +685,7 @@ impl Usage {
         let view = self.report_view().filter(|_| self.reports_mounted())?;
         let query = self.report_query(view);
         let key = json!([VIEWS[view], query]).to_string();
-        self.report_token += 1;
+        self.report_token = Self::next_serial();
         if self.report.key == key && self.report.report.is_some() {
             self.report.loading = true;
             self.report.failed = false;
@@ -734,7 +740,7 @@ impl Usage {
                 if token != self.report_token {
                     return Vec::new();
                 }
-                self.settle_stats(query, offset.is_none(), response.result)
+                self.settle_stats(query, offset, response.result)
                     .into_iter()
                     .collect()
             }
@@ -744,7 +750,13 @@ impl Usage {
                     && state.detail_token == token
                 {
                     state.recent = match response.result {
-                        Ok(value) => Load::Ready(value["items"].clone()),
+                        Ok(mut value) => {
+                            let mut items = value["items"].take();
+                            if let Some(rows) = items.as_array_mut() {
+                                rows.truncate(RECENT_LIMIT);
+                            }
+                            Load::Ready(items)
+                        }
                         Err(_) => Load::Failed,
                     };
                 }
@@ -789,10 +801,10 @@ impl Usage {
     fn settle_stats(
         &mut self,
         query: Value,
-        first: bool,
+        offset: Option<u64>,
         result: io::Result<Value>,
     ) -> Option<Request> {
-        let info = match result {
+        let mut info = match result {
             Ok(info) if info["status"] == "preparing" => {
                 self.report_preparing();
                 return None;
@@ -803,15 +815,29 @@ impl Usage {
                 return None;
             }
         };
-        let daily = &info["daily"];
-        let rows = daily["rows"].as_array().cloned().unwrap_or_default();
-        if first {
+        let mut daily = info["daily"].take();
+        let Value::Array(rows) = daily["rows"].take() else {
+            self.report_failed();
+            return None;
+        };
+        let next = daily["nextOffset"].as_u64();
+        let loaded = offset.unwrap_or_default() as usize;
+        if rows.len() > STATS_PAGE_SIZE
+            || loaded.saturating_add(rows.len()) > 52 * 7
+            || next.is_some_and(|at| {
+                rows.is_empty() || at != (loaded + rows.len()) as u64 || at >= 52 * 7
+            })
+        {
+            self.report_failed();
+            return None;
+        }
+        if offset.is_none() {
             if !info["monthly"].is_object() || !info["breakdown"].is_object() {
                 self.report_failed();
                 return None;
             }
             self.paging = Some(Paging {
-                head: daily.clone(),
+                head: daily,
                 rows,
                 revision: info["revision"].clone(),
                 favorite: info["monthly"]["rows"][0]["label"]
@@ -823,13 +849,13 @@ impl Usage {
             let Some(paging) = &mut self.paging else {
                 return None;
             };
-            if info["revision"] != paging.revision {
+            if info["revision"] != paging.revision || paging.rows.len() != loaded {
                 self.report_preparing();
                 return None;
             }
             paging.rows.extend(rows);
         }
-        if let Some(offset) = daily["nextOffset"].as_u64() {
+        if let Some(offset) = next {
             return Some(Request::Stats {
                 token: self.report_token,
                 query,
@@ -842,19 +868,17 @@ impl Usage {
         if let Some(object) = report.as_object_mut() {
             object.remove("nextOffset");
         }
-        self.settle_report(Ok(json!({"status": "ready", "breakdown": report})));
+        self.publish_report(report);
         self.report.stats = Some((paging.favorite, paging.sessions));
         None
     }
 
     fn report_preparing(&mut self) {
         self.paging = None;
-        self.report = Report {
-            key: std::mem::take(&mut self.report.key),
-            preparing: true,
-            ..Report::default()
-        };
-        self.selected = None;
+        self.report.loading = false;
+        self.report.failed = false;
+        self.report.stale = self.report.report.is_some();
+        self.report.preparing = true;
     }
 
     fn report_failed(&mut self) {
@@ -866,16 +890,13 @@ impl Usage {
     }
 
     fn settle_dashboard(&mut self, quiet: bool, result: io::Result<Value>) {
-        let info = match result {
+        let mut info = match result {
             Ok(info) => info,
             Err(_) => {
                 if quiet {
                     self.live_failed = true;
                 } else {
                     self.preparing = false;
-                    self.backfilling = false;
-                    self.quota_preparing = false;
-                    self.quota_error = None;
                     self.summary_loading = false;
                     self.refreshing = false;
                     self.failed = true;
@@ -887,12 +908,8 @@ impl Usage {
             if quiet && self.summary.is_some() {
                 return;
             }
-            self.backfilling = false;
-            self.snapshots.clear();
-            self.summary = None;
-            self.forecast = None;
-            self.quota_preparing = false;
-            self.quota_error = None;
+            self.summary_loading = false;
+            self.refreshing = false;
             self.preparing = true;
             return;
         }
@@ -900,35 +917,33 @@ impl Usage {
         self.summary_loading = false;
         self.live_failed = false;
         if info["status"] != "ready" {
-            self.backfilling = false;
-            self.snapshots.clear();
-            self.summary = None;
-            self.forecast = None;
-            self.quota_preparing = false;
-            self.quota_error = None;
             self.refreshing = false;
             self.failed = true;
             return;
         }
         self.failed = false;
-        self.summary = Some(info["summary"].clone());
+        if info["summary"].is_object() {
+            self.summary = Some(info["summary"].take());
+        }
         self.backfilling = info["backfilling"] == true;
         self.quota_error = None;
         let as_of = info["live"]["asOf"].as_f64().unwrap_or(0.0);
-        if as_of >= self.live_as_of {
+        if info["live"].is_object() && as_of >= self.live_as_of {
             self.live_as_of = as_of;
-            self.live = Some(info["live"].clone());
+            self.live = Some(info["live"].take());
         }
         self.refreshing = false;
-        let quota = &info["quota"];
-        self.snapshots.clear();
-        self.forecast = None;
+        let quota = &mut info["quota"];
         self.quota_preparing = quota["status"] == "preparing";
         if quota["status"] == "error" {
             self.quota_error = Some(wire::field(quota, "message").unwrap_or("").to_owned());
         } else if quota["status"] == "ready" {
-            self.snapshots = quota["providers"].as_array().cloned().unwrap_or_default();
-            self.forecast = Some(quota["forecast"].clone());
+            if let Value::Array(providers) = quota["providers"].take() {
+                self.snapshots = providers;
+                self.forecast = Some(quota["forecast"].take());
+            } else {
+                self.failed = true;
+            }
         }
     }
 
@@ -938,14 +953,26 @@ impl Usage {
                 self.report_preparing();
                 return;
             }
-            Ok(info) if info["status"] == "ready" && info["breakdown"].is_object() => {
-                info["breakdown"].clone()
+            Ok(mut info) if info["status"] == "ready" && info["breakdown"]["rows"].is_array() => {
+                let mut report = info["breakdown"].take();
+                if let Some(rows) = report["rows"].as_array_mut()
+                    && rows.len() > PAGE_SIZE
+                {
+                    rows.truncate(PAGE_SIZE);
+                    report["nextOffset"] =
+                        json!(self.offset_of(self.view).saturating_add(PAGE_SIZE));
+                }
+                report
             }
             _ => {
                 self.report_failed();
                 return;
             }
         };
+        self.publish_report(report);
+    }
+
+    fn publish_report(&mut self, report: Value) {
         let rows = report["rows"].as_array().map_or(&[][..], |v| v);
         let keep = self
             .selected
@@ -1122,6 +1149,7 @@ impl Usage {
             requests.extend(self.load_incidents(true));
         }
         if mounted && !self.reports_mounted() {
+            self.report_token = Self::next_serial();
             self.sorting = None;
             self.page = None;
             self.grouping = None;
@@ -1435,14 +1463,15 @@ impl Usage {
         }
     }
 
-    fn next_serial(&mut self) -> u64 {
-        self.serial += 1;
-        self.serial
+    fn next_serial() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        SERIAL.fetch_add(1, Ordering::Relaxed)
     }
 
     fn load_incidents(&mut self, force: bool) -> Vec<Request> {
         let now = self.now();
-        let token = self.next_serial();
+        let token = Self::next_serial();
         let Some(state) = &mut self.incidents else {
             return Vec::new();
         };
@@ -1495,8 +1524,8 @@ impl Usage {
     }
 
     fn load_detail(&mut self) -> Vec<Request> {
-        let detail = self.next_serial();
-        let clear = self.next_serial();
+        let detail = Self::next_serial();
+        let clear = Self::next_serial();
         let Some(state) = &mut self.incidents else {
             return Vec::new();
         };
@@ -1538,7 +1567,12 @@ impl Usage {
             return Vec::new();
         }
         let report = match result {
-            Ok(report) if report["rows"].is_array() => report,
+            Ok(mut report) if report["rows"].is_array() => {
+                if let Some(rows) = report["rows"].as_array_mut() {
+                    rows.truncate(PAGE_SIZE);
+                }
+                report
+            }
             _ => {
                 state.report.loading = false;
                 state.report.failed = true;
@@ -1619,7 +1653,7 @@ impl Usage {
     }
 
     fn request_clear(&mut self) -> Vec<Request> {
-        let token = self.next_serial();
+        let token = Self::next_serial();
         let Some(state) = &mut self.incidents else {
             return Vec::new();
         };
@@ -2384,11 +2418,7 @@ impl Usage {
         let mut heading = glyphs(&[span("PROVIDER QUOTAS   ", LABEL)]);
         heading.extend(hints(&[("d", link)]));
         blocks.push(Block::Tagged(Tag::Details, heading));
-        let forecast = if self.failed {
-            None
-        } else {
-            self.forecast.as_ref()
-        };
+        let forecast = self.forecast.as_ref();
         let quotas = forecast.and_then(|forecast| forecast["quotas"].as_array());
         if !self.quota_preparing && self.quota_error.is_none() && quotas.is_none() {
             blocks.push(Block::text(&[span("Quota forecasts unavailable", SUBDUED)]));
@@ -2450,7 +2480,15 @@ impl Usage {
         let now = self.now();
         let status = wire::field(snapshot, "status").unwrap_or("");
         let healthy = matches!(status, "available" | "stale");
-        let fresh = if healthy {
+        let fresh = if healthy
+            && (self.failed
+                || self.live_failed
+                || self.quota_error.is_some()
+                || self.quota_preparing
+                || self.preparing)
+        {
+            "stale".into()
+        } else if healthy {
             freshness(snapshot, now)
         } else {
             status.to_owned()
@@ -3096,11 +3134,11 @@ impl Usage {
             return;
         };
         let rows = report["rows"].as_array().map_or(&[][..], |rows| rows);
-        let by_day = |day: &str| {
-            rows.iter()
-                .rev()
-                .find(|row| wire::field(row, "key").is_some_and(|key| key.get(..10) == Some(day)))
-        };
+        let days_by_key = rows
+            .iter()
+            .filter_map(|row| Some((wire::field(row, "key")?.get(..10)?, row)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let by_day = |day: &str| days_by_key.get(day).copied();
         let (start, today) = stats_start(self.now());
         let days = ((today - start) / DAY).floor() as usize + 1;
         let active = (0..days)
@@ -5732,6 +5770,167 @@ mod tests {
         let rows = crate::testing::grid(&frame).rows();
         let (_, legend) = row_of(&rows, "Less");
         assert!(legend.contains("· ▂ ▄ ▆ █ More"), "{legend}");
+    }
+
+    #[test]
+    fn review_tui_reconnect_replaces_interrupted_dashboard_and_rejects_old_reply() {
+        let (mut usage, mut pending) = Usage::open();
+        assert!(usage.event("session.usage.updated").is_none());
+        let mut replacements = usage.reconnect();
+        assert_eq!(replacements.len(), 1);
+        let replacement = replacements.pop().unwrap();
+        usage.apply(Response {
+            request: pending.pop().unwrap(),
+            result: Ok(json!({"status":"ready","summary":{"logical":7}})),
+        });
+        assert!(usage.summary.is_none());
+        let follow = usage.apply(Response {
+            request: replacement,
+            result: Ok(json!({"status":"ready","summary":{"logical":8}})),
+        });
+        assert!(follow.is_empty());
+        assert_eq!(usage.summary.as_ref().unwrap()["logical"], 8);
+        assert!(!usage.loading && !usage.refreshing && !usage.summary_loading);
+        let old = usage.select_view(2).pop().unwrap();
+        let mut replacements = usage.reconnect();
+        assert_eq!(replacements.len(), 2);
+        let report = replacements.pop().unwrap();
+        assert_eq!(report.payload(), old.payload());
+        usage.apply(Response {
+            request: old,
+            result: Err(io::Error::other("retired")),
+        });
+        assert!(usage.report.loading && !usage.report.failed);
+        usage.apply(Response {
+            request: report,
+            result: Ok(json!({"status":"ready", "breakdown":{"rows":[{"key":"current"}]}})),
+        });
+        assert_eq!(usage.selected.as_deref(), Some("current"));
+        assert!(!usage.report.loading);
+    }
+
+    #[test]
+    fn review_tui_unmounted_stats_cannot_continue_paging() {
+        let (mut usage, _) = Usage::open();
+        let stats = VIEWS.iter().position(|name| *name == "stats").unwrap();
+        let request = usage.select_view(stats).pop().unwrap();
+        usage.select_view(0);
+        let follow = usage.apply(Response {
+            request,
+            result: Ok(json!({
+                "status":"ready", "revision":"r1", "daily":{"rows":[{"key":"day"}],"nextOffset":1},
+                "monthly":{"rows":[]}, "breakdown":{"rowCount":1}
+            })),
+        });
+        assert!(
+            follow.is_empty(),
+            "a closed Stats tab must not request the next page"
+        );
+        assert!(usage.paging.is_none());
+        let request = usage.select_view(2).pop().unwrap();
+        usage.select_view(1);
+        usage.apply(Response {
+            request,
+            result: Ok(json!({"status":"ready","breakdown":{"rows":[{"key":"item"}]}})),
+        });
+        assert!(usage.report.report.is_none() && usage.selected.is_none());
+    }
+
+    #[test]
+    fn review_tui_overfull_report_next_page_starts_at_first_omitted_row() {
+        let (mut usage, _) = Usage::open();
+        usage.view = 2;
+        for offset in [0, PAGE_SIZE] {
+            usage.page = Some((usage.view, offset));
+            let request = usage.load_report().unwrap();
+            let rows = (offset..offset + PAGE_SIZE + 7)
+                .map(|n| json!({"key":n.to_string()}))
+                .collect::<Vec<_>>();
+            usage.apply(Response { request, result: Ok(json!({"status":"ready", "breakdown":{"rows":rows,"rowCount":offset+PAGE_SIZE+7}})) });
+            let Some(Request::Report { query, .. }) = usage.report_key(Key::Char(']')) else {
+                panic!("truncated rows must remain reachable");
+            };
+            assert_eq!(query["offset"], offset + PAGE_SIZE);
+        }
+    }
+
+    #[test]
+    fn review_tui_failed_refresh_shows_stale_quota_and_paired_forecast() {
+        for result in [
+            Ok(json!({"status":"error"})),
+            Ok(json!({"status":"ready","quota":{"status":"error","message":"Unavailable"}})),
+            Err(io::Error::other("offline")),
+        ] {
+            let (mut usage, _) = rendered("usage-quota-110x40");
+            let request = usage.refresh(true, false).unwrap();
+            usage.apply(Response { request, result });
+            let frame = usage.frame((110, 40), usage.now(), &Keymap::default());
+            let rows = crate::testing::grid(&frame).rows();
+            row_of(&rows, "OpenAI · work · stale");
+            row_of(&rows, "Quota burn 3.5 percentage points/hour");
+        }
+    }
+
+    #[test]
+    fn stream_performance_usage_bounds_pages_and_rejects_unmounted_results() {
+        let (_, mut pending) = Usage::open();
+        let (mut usage, _) = Usage::open();
+        usage.apply(Response {
+            request: pending.pop().unwrap(),
+            result: Ok(json!({"status":"ready", "summary":{"logical":7}})),
+        });
+        assert!(usage.summary.is_none());
+        usage.view = 2;
+        let request = usage.load_report().unwrap();
+        let rows = (0..PAGE_SIZE + 7)
+            .map(|i| json!({"key":format!("item-{i}")}))
+            .collect::<Vec<_>>();
+        usage.apply(Response {
+            request,
+            result: Ok(json!({"status":"ready", "breakdown":{"rows":rows,"rowCount":PAGE_SIZE+7}})),
+        });
+        let page = usage.report.report.as_ref().unwrap();
+        assert_eq!(page["rows"].as_array().unwrap().len(), PAGE_SIZE);
+        assert_eq!(page["rowCount"], PAGE_SIZE + 7);
+    }
+
+    #[test]
+    fn stream_performance_usage_keeps_matching_report_until_replacement() {
+        let (mut usage, _) = rendered("usage-daily-160x40");
+        let selected = usage.selected.clone();
+        assert!(selected.is_some());
+        let request = usage.load_report().unwrap();
+        usage.apply(Response {
+            request,
+            result: Ok(json!({"status":"preparing"})),
+        });
+        assert_eq!(usage.selected, selected);
+        let frame = usage.frame((160, 40), usage.now(), &Keymap::default());
+        let rows = crate::testing::grid(&frame).rows();
+        row_of(&rows, "Preparing usage...");
+        row_of(&rows, "anthropic/claude-opus-4-1");
+        usage.filters[0] = Some("other".into());
+        usage.load_report().unwrap();
+        assert!(usage.report.report.is_none());
+        assert!(usage.selected.is_none());
+    }
+
+    #[test]
+    fn stream_performance_usage_keeps_quota_with_its_forecast_on_refresh_error() {
+        let (mut usage, _) = rendered("usage-quota-110x40");
+        let forecast = usage.forecast.clone();
+        assert!(!usage.snapshots.is_empty());
+        let request = usage.refresh(true, false).unwrap();
+        usage.apply(Response {
+            request,
+            result: Ok(json!({"status":"error"})),
+        });
+        assert!(!usage.snapshots.is_empty());
+        assert_eq!(usage.forecast, forecast);
+        let frame = usage.frame((110, 40), usage.now(), &Keymap::default());
+        let rows = crate::testing::grid(&frame).rows();
+        row_of(&rows, "Some provider usage could not be refreshed.");
+        row_of(&rows, "5 hours");
     }
 
     #[test]

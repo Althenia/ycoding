@@ -421,7 +421,15 @@ pub fn workspace_rows(
 ) -> AnyElement {
     if state.page == ui::Page::Usage {
         return usage_page::Page {
-            state: state.clone(),
+            state: ui::State {
+                connection: state.connection.clone(),
+                usage: state.usage.clone(),
+                usage_query: state.usage_query.clone(),
+                usage_error: state.usage_error.clone(),
+                usage_clear_pending: state.usage_clear_pending,
+                usage_clear_confirm: state.usage_clear_confirm.clone(),
+                ..Default::default()
+            },
             submit,
             palette,
             animate,
@@ -2189,7 +2197,15 @@ struct ReasoningCode {
     scope: Option<Scope>,
 }
 
+struct HighlightedCode {
+    text: SharedString,
+    language: &'static str,
+    palette: crate::presentation::ShellPalette,
+    spans: Vec<(std::ops::Range<usize>, crate::reasoning_markdown::Style)>,
+}
+
 struct ReasoningCodeState {
+    highlight: std::cell::RefCell<Option<HighlightedCode>>,
     viewport_focus: FocusHandle,
     scroll: ScrollHandle,
     wrapped: bool,
@@ -2201,6 +2217,7 @@ impl RenderOnce for ReasoningCode {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, cx| {
             ReasoningCodeState {
+                highlight: Default::default(),
                 viewport_focus: cx.focus_handle().tab_stop(true),
                 scroll: ScrollHandle::new(),
                 wrapped: false,
@@ -2222,7 +2239,26 @@ impl RenderOnce for ReasoningCode {
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
         let palette = crate::presentation::shell_palette(self.theme, system_dark);
-        let markdown = crate::reasoning_syntax::styled_spans(self.language, &self.text, &palette);
+        let markdown = {
+            let mut saved = controls.highlight.borrow_mut();
+            if let Some(entry) = saved.as_ref().filter(|entry| {
+                entry.text == self.text
+                    && entry.language == self.language
+                    && entry.palette == palette
+            }) {
+                entry.spans.clone()
+            } else {
+                let spans =
+                    crate::reasoning_syntax::styled_spans(self.language, &self.text, &palette);
+                *saved = Some(HighlightedCode {
+                    text: self.text.clone(),
+                    language: self.language,
+                    palette,
+                    spans: spans.clone(),
+                });
+                spans
+            }
+        };
         let wrap_state = state.clone();
         let clipboard = self.text.clone();
         let code_region = format!("{}-code", self.id);

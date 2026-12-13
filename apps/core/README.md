@@ -3830,8 +3830,9 @@ Ordinary admission stops at 1,024 subscriptions. Internal watchers can use
 coordination, MCP event capture and task notifications) use the final eight
 slots via `subscribe_recovery`. Location watchers cannot prevent those owners
 from reattaching before catch-up. Type filters and Session keys
-are limited to 64 KiB each. Two wake workers can expand to 16 when callbacks
-occupy every worker. Extra workers retire after ten idle seconds. Callbacks
+are limited to 64 KiB each. The first admitted subscription starts one wake worker. After the last subscription closes, idle workers retire within ten seconds.
+The pool expands to 16 only when callbacks occupy all workers and another
+wake is pending. Extra workers retire after ten idle seconds. Callbacks
 must signal readiness and return: blocking all 16 delays further wakes, but
 neither holds the writer nor prevents dequeue. Shared buffered payload reservations are capped at 64 MiB per
 Session and 128 MiB per feed. A queued out-of-order delivery counts against

@@ -743,7 +743,6 @@ pub(in crate::gpui_host) fn element(palette: ShellPalette, animate: bool, dim: f
     };
     if animate {
         motion::cycle(
-            layer(Some(0.62)),
             ElementId::Name("living-canvas".into()),
             CYCLE,
             move |delta| layer(Some(delta)),

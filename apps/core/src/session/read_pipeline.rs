@@ -20,6 +20,11 @@ mod tests {
             Metadata::new([72; 16], 1),
         )
         .unwrap();
+        seed(&store);
+        store
+    }
+
+    fn seed(store: &Store) {
         store
             .submit(|tx| {
                 ProjectTable::insert(
@@ -44,8 +49,7 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        workspace_view::consume(&store).unwrap();
-        store
+        workspace_view::consume(store).unwrap();
     }
 
     struct IdleExecution;
@@ -87,7 +91,7 @@ mod tests {
             admitted_seq: 0,
             time_created: 1,
         };
-        assert!(!service.pipeline.state.pending.fits(&[row], 1));
+        assert!((service.pipeline.state.pending.weight)(&vec![row]) > MAX_WARM_BYTES);
     }
 
     #[compio::test]
@@ -574,7 +578,7 @@ mod tests {
     #[compio::test]
     async fn invalidated_large_owner_warms_once_with_bounded_work_and_cold_read_stays_complete() {
         let store = store();
-        let cache = Cache::new(Service::todos_in, |todo| todo.content.len());
+        let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
         let id = session::Id::new("ses_one").unwrap();
         let read = store.read_statement(1024);
         let client = read.client();
@@ -613,6 +617,310 @@ mod tests {
             cache.read(&client.downgrade(), &id).await.unwrap().len(),
             300
         );
+    }
+
+    #[compio::test]
+    async fn cqrs_oversized_collections_reuse_the_fill_until_owner_deletion() {
+        let store = store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let text = "x".repeat(300 * 1024);
+        service
+            .admit(pending::Request {
+                id: session_message::Id::new("msg_large").unwrap(),
+                session_id: id.clone(),
+                input: session_pending::Message::decode(
+                    &parse_json(&format!(
+                        r#"{{"type":"user","data":{{"text":"{text}"}},"delivery":"queue"}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap(),
+                event_id: event::Id::new("evt_large").unwrap(),
+                created: 2,
+            })
+            .await
+            .unwrap();
+        store
+            .submit(move |tx| {
+                TodoTable::insert(
+                    tx,
+                    &rows::Todo {
+                        session_id: "ses_one".into(),
+                        content: text.into(),
+                        status: "pending".into(),
+                        priority: "medium".into(),
+                        position: 0,
+                        time_created: 2,
+                        time_updated: 2,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        service.pipeline.sync().await.unwrap();
+        let pending = service.pending_list_staged_async(&id).await.unwrap();
+        let todos = service.todos_staged_async(&id).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(todos[0].content.len(), 300 * 1024);
+        let pins = std::iter::repeat_with(|| store.snapshot())
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        let again = service.pending_list_staged_async(&id).await;
+        let repeated = service.todos_staged_async(&id).await;
+        let synchronous = (service.pending_list(&id), service.todos(&id));
+        drop(pins);
+        assert_eq!(again.expect("repeated oversized pending miss"), pending);
+        assert_eq!(repeated.expect("repeated oversized todo miss"), todos);
+        assert_eq!(synchronous.0.unwrap(), pending);
+        assert_eq!(synchronous.1.unwrap(), todos);
+        store
+            .submit(|tx| rows::delete(tx, &"ses_one".into()))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(
+            service
+                .pending_list_staged_async(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.todos_staged_async(&id).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn cqrs_cache_admission_charges_the_current_slot_once_and_evicts_by_bytes() {
+        let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
+        let a = session::Id::new("ses_a").unwrap();
+        let b = session::Id::new("ses_b").unwrap();
+        let c = session::Id::new("ses_c").unwrap();
+        let old = cache.slot(&a);
+        cache.admit(&a, &old, CACHE_BYTES);
+        cache.invalidate(&HashSet::from(["ses_a".into()]), false);
+        let current = cache.slot(&a);
+        cache.admit(&a, &current, CACHE_BYTES / 2);
+        cache.admit(&a, &old, usize::MAX);
+        cache.admit(&b, &cache.slot(&b), CACHE_BYTES / 2);
+        assert!(Arc::ptr_eq(&current, &cache.slot(&a)));
+        cache.admit(&c, &cache.slot(&c), 1);
+        let entries = cache.entries.load_full();
+        assert_eq!(entries.len(), 2);
+        assert!(!entries.contains_key(&b));
+        assert_eq!(entries[&a].1, CACHE_BYTES / 2);
+        assert_eq!(entries[&c].1, 1);
+        cache.admit(&b, &cache.slot(&b), usize::MAX);
+        assert!(!cache.entries.load().contains_key(&b));
+    }
+
+    #[compio::test]
+    async fn review_cqrs_pending_flags_follow_commits_during_index_recovery() {
+        let store = store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        service.pipeline.sync().await.unwrap();
+        let pins = std::iter::repeat_with(|| store.snapshot())
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        let insert = |compact: bool| {
+            store
+                .submit(move |tx| {
+                    PendingTable::insert(
+                        tx,
+                        &Pending {
+                            id: if compact { "msg_compact" } else { "msg_steer" }.into(),
+                            session_id: "ses_one".into(),
+                            type_: if compact { "compaction" } else { "user" }.into(),
+                            data: parse_json(if compact {
+                                "{}"
+                            } else {
+                                r#"{"text":"queued"}"#
+                            })
+                            .unwrap(),
+                            delivery: (!compact).then(|| "steer".into()),
+                            admitted_seq: if compact { 2 } else { 1 },
+                            time_created: 2,
+                        },
+                    )
+                })
+                .unwrap()
+        };
+        insert(false).await.unwrap();
+        drop(pins);
+        assert!(service.index_is_degraded());
+        assert!(
+            matches!(service.has_eligible_pending(&id), Ok(true)),
+            "eligibility failed with the index recovering"
+        );
+        assert!(service.has_pending(&id).unwrap());
+        assert!(!service.has_pending_compaction(&id).unwrap());
+        insert(true).await.unwrap();
+        assert!(service.has_pending_compaction(&id).unwrap());
+        assert!(!service.has_eligible_pending(&id).unwrap());
+        store
+            .submit(|tx| rows::delete(tx, &"ses_one".into()))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(!service.has_pending(&id).unwrap());
+        assert!(!service.has_pending_compaction(&id).unwrap());
+        assert!(!service.has_eligible_pending(&id).unwrap());
+        assert!(service.index_is_degraded());
+    }
+
+    #[test]
+    fn cqrs_pending_flags_survive_restart_and_clear_after_compaction_deletion() {
+        let dir =
+            std::env::temp_dir().join(format!("ycoding-pending-flags-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        let store =
+            Store::initialize(&path, Options::core(), catalog, Metadata::new([73; 16], 1)).unwrap();
+        seed(&store);
+        store
+            .submit(|tx| {
+                for seq in 0..=130 {
+                    let compact = seq == 130;
+                    PendingTable::insert(
+                        tx,
+                        &Pending {
+                            id: format!("msg_p{seq}").into(),
+                            session_id: "ses_one".into(),
+                            type_: if compact { "compaction" } else { "user" }.into(),
+                            data: parse_json(if compact {
+                                "{}"
+                            } else {
+                                r#"{"text":"queued"}"#
+                            })
+                            .unwrap(),
+                            delivery: (!compact).then(|| "queue".into()),
+                            admitted_seq: seq,
+                            time_created: 2,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store.shutdown().unwrap();
+        let store = Store::open(&path, Options::core(), catalog).unwrap();
+        let service = Service::new(store.client());
+        let read = store.read_statement(1024);
+        let bounded = Service::new(read.client().clone());
+        let id = session::Id::new("ses_one").unwrap();
+        assert!(bounded.has_pending_compaction(&id).unwrap());
+        assert!(!bounded.has_eligible_pending(&id).unwrap());
+        store
+            .submit(|tx| tx.delete::<PendingTable>(&super::super::key(&"msg_p130".into())))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!bounded.has_pending_compaction(&id).unwrap());
+        assert!(bounded.has_eligible_pending(&id).unwrap());
+        store
+            .submit(|tx| rows::delete(tx, &"ses_one".into()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!bounded.has_eligible_pending(&id).unwrap());
+        drop((service, bounded));
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(read.usage().work, 0, "pending flags scanned owner payloads");
+    }
+
+    #[test]
+    fn review_cqrs_sync_collection_reuses_worker_fill_before_async_repoll() {
+        use std::sync::mpsc;
+
+        struct Completed(mpsc::Sender<()>);
+        impl Wake for Completed {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+
+        static GATE: OnceLock<Mutex<mpsc::Receiver<()>>> = OnceLock::new();
+        let (release, held) = mpsc::channel();
+        GATE.set(Mutex::new(held)).unwrap();
+        let cache = Cache::new(
+            |snapshot, id| {
+                GATE.get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Service::todos_in(snapshot, id)
+            },
+            |rows| rows.len() * size_of::<Todo>(),
+        );
+        let store = store();
+        let id = session::Id::new("ses_one").unwrap();
+        let client = store.client().downgrade();
+        let (notify, ready) = mpsc::channel();
+        let waker = Waker::from(Arc::new(Completed(notify)));
+        let mut staged = pin!(cache.read(&client, &id));
+        assert!(
+            staged
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        release.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pins = std::iter::repeat_with(|| store.snapshot())
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        let sync = cache.read_now(&store.client(), &id);
+        drop(pins);
+        assert!(
+            matches!(sync, Ok(rows) if rows.is_empty()),
+            "sync caller attempted a second Store read"
+        );
+        assert!(staged.now_or_never().unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cqrs_warming_does_not_duplicate_an_inflight_owner_query() {
+        let store = store();
+        store
+            .submit(|tx| {
+                TodoTable::insert(
+                    tx,
+                    &rows::Todo {
+                        session_id: "ses_one".into(),
+                        content: "one".into(),
+                        status: "pending".into(),
+                        priority: "medium".into(),
+                        position: 0,
+                        time_created: 2,
+                        time_updated: 2,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
+        let id = session::Id::new("ses_one").unwrap();
+        cache.slot(&id);
+        cache.invalidate(&HashSet::from(["ses_one".into()]), false);
+        let slot = cache.slot(&id);
+        let mut query = pin!(slot.value.get_or_init(std::future::pending));
+        assert!(
+            query
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let read = store.read_statement(256);
+        cache.warm(read.client());
+        assert_eq!(read.usage().work, 0, "warmer read the query's rows again");
     }
 
     #[compio::test]
@@ -747,16 +1055,19 @@ mod tests {
 }
 use super::{
     cow_btree::CowBTreeMap,
+    diagnostics::{self, StepDiagnostics},
     index::SessionIndex,
+    provider_request::{self, Accounts},
     store::Service,
     todo::Todo,
     workspace_view::{Readiness, StagedViews, readiness_in},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::OnceCell;
+use futures_util::FutureExt;
 use maitake_sync::WaitQueue;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     pin::pin,
     sync::{
@@ -772,8 +1083,10 @@ use ycoding_store::{
     Client, Error, Snapshot, TableSpec, WeakClient,
     analytics::facts::{BackfillTable, CursorTable, FactTable},
     analytics::operations::{self, Metric, Outcome},
+    resources::{DiagnosticRequestTable, RequestTable, UsageTable},
     session::{
-        Pending, PendingTable, TodoTable, TranscriptRebuildTable, TranscriptRetirementTable,
+        DiagnosticMessageTable, MessageTable, Pending, PendingTable, SessionTable, TodoTable,
+        TranscriptRebuildTable, TranscriptRetirementTable,
     },
     workspace_view::ViewTable,
 };
@@ -783,10 +1096,11 @@ const MAX_DIRTY_KEYS: usize = 4096;
 
 type Registry = Vec<(WeakClient, Weak<ReadPipeline>)>;
 type Prepared<T> = Result<Arc<T>, SharedError>;
-type Cached<T> = HashMap<session::Id, Arc<CacheEntry<T>>>;
+type Cached<T> = HashMap<session::Id, (Arc<CacheEntry<T>>, usize)>;
 
 pub struct ReadPipeline {
     state: Arc<State>,
+    pub(super) directory_probes: super::project::DirectoryProbes,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -803,8 +1117,12 @@ struct State {
     staged_gen: AtomicU64,
     failure: ArcSwapOption<Failure>,
     workspaces: ArcSwapOption<WorkspaceState>,
-    pending: Cache<Pending>,
-    todos: Cache<Todo>,
+    pending: Arc<Cache<Vec<Pending>>>,
+    todos: Arc<Cache<Vec<Todo>>>,
+    current_diagnostics: Arc<Cache<diagnostics::Current>>,
+    step_diagnostics: Arc<Cache<Option<StepDiagnostics>>>,
+    accounts: Arc<Cache<Accounts>>,
+    accounts_observed: AtomicU64,
     transcript_cache: super::transcript::Cache,
 }
 
@@ -863,8 +1181,6 @@ struct DirtyState {
 struct Changes {
     views: Keys,
     readiness: bool,
-    pending: Keys,
-    todos: Keys,
 }
 
 #[derive(Default)]
@@ -914,45 +1230,70 @@ impl Changes {
         self.views.merge_into(&mut target.views);
         target.readiness |= self.readiness;
     }
+}
 
-    fn observe(&mut self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
-        self.pending.observe(PendingTable::NAME, tables, keys);
-        self.todos.observe(TodoTable::NAME, tables, keys);
+#[derive(Default)]
+struct Owners {
+    ids: HashSet<LosslessString>,
+    all: bool,
+}
+
+impl Owners {
+    fn observe(&mut self, source: &str, keys: &[(&'static str, Vec<u8>)]) {
+        if self.all {
+            return;
+        }
+        let mut found = false;
+        for (_, raw) in keys.iter().filter(|(name, _)| *name == source) {
+            let Some(id) = first_string(raw) else {
+                self.all = true;
+                return;
+            };
+            found = true;
+            self.ids.insert(id);
+            if self.ids.len() > MAX_DIRTY_KEYS {
+                self.all = true;
+                return;
+            }
+        }
+        self.all = !found;
     }
 }
 
-const MAX_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_WARM_BYTES: usize = 256 * 1024;
+const CACHE_BYTES: usize = CACHE_CAPACITY * MAX_WARM_BYTES;
 
 struct Cache<T> {
     entries: ArcSwap<Cached<T>>,
     clock: AtomicU64,
-    load: fn(&Snapshot, &session::Id) -> Result<Vec<T>, Error>,
+    load: fn(&Snapshot, &session::Id) -> Result<T, Error>,
     weight: fn(&T) -> usize,
 }
 
-#[derive(Default)]
 struct CacheEntry<T> {
-    value: OnceCell<Arc<Vec<T>>>,
+    value: OnceCell<Arc<T>>,
+    dispatch: async_lock::Mutex<()>,
     last_access: AtomicU64,
     warm: AtomicBool,
 }
 
 impl<T: Send + Sync + 'static> Cache<T> {
     fn new(
-        load: fn(&Snapshot, &session::Id) -> Result<Vec<T>, Error>,
+        load: fn(&Snapshot, &session::Id) -> Result<T, Error>,
         weight: fn(&T) -> usize,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             entries: ArcSwap::default(),
             clock: AtomicU64::default(),
             load,
             weight,
-        }
+        })
     }
 
     fn vacant(&self, warm: bool) -> Arc<CacheEntry<T>> {
         Arc::new(CacheEntry {
             value: OnceCell::new(),
+            dispatch: async_lock::Mutex::new(()),
             warm: AtomicBool::new(warm),
             last_access: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)),
         })
@@ -964,7 +1305,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
         }
         let mut current = self.entries.load_full();
         loop {
-            if let Some(entry) = current.get(id) {
+            if let Some((entry, _)) = current.get(id) {
                 entry.last_access.fetch_max(
                     self.clock.fetch_add(1, Ordering::Relaxed),
                     Ordering::Relaxed,
@@ -975,13 +1316,13 @@ impl<T: Send + Sync + 'static> Cache<T> {
             if next.len() >= CACHE_CAPACITY
                 && let Some(oldest) = next
                     .iter()
-                    .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+                    .min_by_key(|(_, (entry, _))| entry.last_access.load(Ordering::Relaxed))
                     .map(|(key, _)| key.clone())
             {
                 next.remove(&oldest);
             }
             let slot = self.vacant(false);
-            next.insert(id.clone(), slot.clone());
+            next.insert(id.clone(), (slot.clone(), 0));
             let previous = self.entries.compare_and_swap(&current, Arc::new(next));
             if Arc::ptr_eq(&previous, &current) {
                 if current.len() >= CACHE_CAPACITY {
@@ -1004,28 +1345,63 @@ impl<T: Send + Sync + 'static> Cache<T> {
                 .filter(|id| all || keys.contains(id.as_lossless()))
             {
                 next.get_or_insert_with(|| current.as_ref().clone())
-                    .insert(id.clone(), self.vacant(true));
+                    .insert(id.clone(), (self.vacant(true), 0));
             }
             next.map_or_else(|| current.clone(), Arc::new)
         });
     }
 
-    fn fits(&self, rows: &[T], capacity: usize) -> bool {
-        let weight = capacity * size_of::<T>() + rows.iter().map(self.weight).sum::<usize>();
-        let fits = weight <= MAX_ENTRY_BYTES;
+    fn admit(&self, id: &session::Id, slot: &Arc<CacheEntry<T>>, bytes: usize) {
         operations::record(
             Metric::SessionViewCachedBytes,
-            weight as u64,
-            if fits { Outcome::Ok } else { Outcome::Busy },
+            bytes as u64,
+            if bytes <= CACHE_BYTES {
+                Outcome::Ok
+            } else {
+                Outcome::Busy
+            },
         );
-        fits
+        self.entries.rcu(|current| {
+            if !current
+                .get(id)
+                .is_some_and(|(entry, _)| Arc::ptr_eq(entry, slot))
+            {
+                return current.clone();
+            }
+            let mut next = current.as_ref().clone();
+            if bytes > CACHE_BYTES {
+                next.remove(id);
+                return Arc::new(next);
+            }
+            next.get_mut(id).expect("owner slot").1 = bytes;
+            let mut total = next
+                .values()
+                .fold(0usize, |sum, (_, size)| sum.saturating_add(*size));
+            if total <= CACHE_BYTES {
+                return Arc::new(next);
+            }
+            let mut victims = current
+                .iter()
+                .filter(|(key, (_, size))| *key != id && *size > 0)
+                .map(|(key, (entry, size))| (entry.last_access.load(Ordering::Relaxed), key, *size))
+                .collect::<Vec<_>>();
+            victims.sort_unstable_by_key(|(access, _, _)| *access);
+            for (_, key, size) in victims {
+                next.remove(key);
+                total = total.saturating_sub(size);
+                if total <= CACHE_BYTES {
+                    break;
+                }
+            }
+            Arc::new(next)
+        });
     }
 
     fn warm(&self, client: &Client) {
         let entries = self.entries.load_full();
         if !entries
             .values()
-            .any(|entry| entry.warm.load(Ordering::Relaxed))
+            .any(|(entry, _)| entry.warm.load(Ordering::Relaxed))
         {
             return;
         }
@@ -1033,40 +1409,56 @@ impl<T: Send + Sync + 'static> Cache<T> {
         let Ok(snapshot) = statement.client().snapshot() else {
             return;
         };
-        for (id, entry) in entries.iter() {
+        for (id, (entry, _)) in entries.iter() {
             if entry.warm.swap(false, Ordering::Relaxed)
-                && !entry.value.is_initialized()
-                && let Ok(rows) = (self.load)(&snapshot, id)
-                && self.fits(&rows, rows.capacity())
+                && let Some(_guard) = entry.dispatch.try_lock()
             {
-                let _ = entry.value.try_set(Arc::new(rows));
+                let _ = entry
+                    .value
+                    .get_or_try_init(|| async {
+                        let rows = (self.load)(&snapshot, id).map_err(|_| ())?;
+                        let bytes = (self.weight)(&rows);
+                        if bytes > MAX_WARM_BYTES {
+                            return Err(());
+                        }
+                        self.admit(id, entry, bytes);
+                        Ok(Arc::new(rows))
+                    })
+                    .now_or_never();
             }
         }
     }
 
-    async fn read(&self, client: &WeakClient, id: &session::Id) -> Result<Arc<Vec<T>>, Error> {
-        client.ensure_open()?;
+    fn query_slot(&self, id: &session::Id) -> Arc<CacheEntry<T>> {
         let slot = self.slot(id);
         operations::record(
             Metric::SessionViewCacheHit,
             u64::from(slot.value.is_initialized()),
             Outcome::Ok,
         );
-        if let Some(rows) = slot.value.get() {
-            return Ok(rows.clone());
-        }
-        let load = self.load;
-        let rows = slot
-            .value
-            .get_or_try_init(|| async {
-                let client = client.upgrade().ok_or(Error::Closed)?;
-                let owner = id.clone();
-                let rows = read_rows(move || {
-                    if !operations::recording() {
-                        return load(&client.snapshot()?, &owner);
-                    }
+        slot
+    }
+
+    fn read_sync(&self, client: &Client, id: &session::Id) -> Result<Arc<T>, Error> {
+        let weak = client.downgrade();
+        weak.ensure_open()?;
+        let slot = self.query_slot(id);
+        let rows = self.fill(client, id, &slot)?;
+        weak.ensure_open()?;
+        Ok(rows)
+    }
+
+    fn fill(
+        &self,
+        client: &Client,
+        id: &session::Id,
+        slot: &Arc<CacheEntry<T>>,
+    ) -> Result<Arc<T>, Error> {
+        slot.value
+            .get_or_try_init_blocking(|| {
+                let rows = if operations::recording() {
                     let statement = client.read_statement(usize::MAX);
-                    let result = load(&statement.client().snapshot()?, &owner);
+                    let result = (self.load)(&statement.client().snapshot()?, id);
                     operations::record(
                         Metric::SessionViewStoreRows,
                         statement.usage().rows as u64,
@@ -1076,27 +1468,45 @@ impl<T: Send + Sync + 'static> Cache<T> {
                             Outcome::Failed
                         },
                     );
-                    result
-                })
-                .await?;
-                if !self.fits(&rows, rows.capacity()) {
-                    self.entries.rcu(|current| {
-                        if current
-                            .get(id)
-                            .is_some_and(|entry| Arc::ptr_eq(entry, &slot))
-                        {
-                            let mut next = current.as_ref().clone();
-                            next.remove(id);
-                            return Arc::new(next);
-                        }
-                        current.clone()
-                    });
-                }
-                Ok::<_, Error>(Arc::new(rows))
+                    result?
+                } else {
+                    (self.load)(&client.snapshot()?, id)?
+                };
+                self.admit(id, slot, (self.weight)(&rows));
+                Ok(Arc::new(rows))
             })
-            .await?;
+            .cloned()
+    }
+
+    fn read_now(&self, client: &Client, id: &session::Id) -> Result<T, Error>
+    where
+        T: Clone,
+    {
+        self.read_sync(client, id).map(Arc::unwrap_or_clone)
+    }
+
+    async fn read(
+        self: &Arc<Self>,
+        client: &WeakClient,
+        id: &session::Id,
+    ) -> Result<Arc<T>, Error> {
         client.ensure_open()?;
-        Ok(rows.clone())
+        let slot = self.query_slot(id);
+        if let Some(rows) = slot.value.get() {
+            return Ok(rows.clone());
+        }
+        let _guard = slot.dispatch.lock().await;
+        client.ensure_open()?;
+        if let Some(rows) = slot.value.get() {
+            return Ok(rows.clone());
+        }
+        let db = client.upgrade().ok_or(Error::Closed)?;
+        let cache = self.clone();
+        let owner = id.clone();
+        let entry = slot.clone();
+        let rows = read_rows(move || cache.fill(&db, &owner, &entry)).await?;
+        client.ensure_open()?;
+        Ok(rows)
     }
 }
 
@@ -1153,7 +1563,6 @@ impl ReadPipeline {
                         ..Keys::default()
                     },
                     readiness: true,
-                    ..Changes::default()
                 },
                 ..DirtyState::default()
             }),
@@ -1165,16 +1574,40 @@ impl ReadPipeline {
             staged_gen: AtomicU64::new(0),
             failure: ArcSwapOption::empty(),
             workspaces: ArcSwapOption::empty(),
-            pending: Cache::new(Service::pending_list_in, |row| {
-                row.id.heap_bytes()
-                    + row.session_id.heap_bytes()
-                    + row.type_.heap_bytes()
-                    + row.delivery.as_ref().map_or(0, LosslessString::heap_bytes)
-                    + row.data.heap_bytes()
+            pending: Cache::new(Service::pending_list_in, |rows| {
+                rows.capacity() * size_of::<Pending>()
+                    + rows
+                        .iter()
+                        .map(|row| {
+                            row.id.heap_bytes()
+                                + row.session_id.heap_bytes()
+                                + row.type_.heap_bytes()
+                                + row.delivery.as_ref().map_or(0, LosslessString::heap_bytes)
+                                + row.data.heap_bytes()
+                        })
+                        .sum::<usize>()
             }),
-            todos: Cache::new(Service::todos_in, |row| {
-                row.content.heap_bytes() + row.status.heap_bytes() + row.priority.heap_bytes()
+            todos: Cache::new(Service::todos_in, |rows| {
+                rows.capacity() * size_of::<Todo>()
+                    + rows
+                        .iter()
+                        .map(|row| {
+                            row.content.heap_bytes()
+                                + row.status.heap_bytes()
+                                + row.priority.heap_bytes()
+                        })
+                        .sum::<usize>()
             }),
+            current_diagnostics: Cache::new(
+                diagnostics::Current::load,
+                diagnostics::Current::weight,
+            ),
+            step_diagnostics: Cache::new(
+                |snapshot, id| diagnostics::read(snapshot, id, None),
+                diagnostics::weight,
+            ),
+            accounts: Cache::new(Accounts::load, Accounts::weight),
+            accounts_observed: AtomicU64::new(client.projection_position()),
             transcript_cache: super::transcript::Cache::default(),
         });
         let observer = Arc::downgrade(&state);
@@ -1183,6 +1616,8 @@ impl ReadPipeline {
                 return false;
             };
             state.transcript_cache.observe(position, tables, keys);
+            state.invalidate_queries(tables, keys);
+            state.accounts_observed.store(position, Ordering::Release);
             if tables.iter().any(|name| {
                 matches!(
                     *name,
@@ -1212,29 +1647,22 @@ impl ReadPipeline {
             {
                 let mut changes = Changes {
                     readiness,
-                    ..Changes::default()
+                    views: Keys::default(),
                 };
-                changes.observe(tables, keys);
                 changes.views.observe(ViewTable::NAME, tables, keys);
                 if tables.contains(&TodoTable::NAME) {
-                    let mut all = changes.todos.all;
-                    let mut owners = HashSet::new();
-                    for raw in &changes.todos.keys {
-                        if let Some(owner) = first_string(raw) {
-                            owners.insert(owner);
-                        } else {
-                            all = true;
-                            break;
-                        }
-                    }
-                    state.todos.invalidate(&owners, all);
+                    let mut owners = Owners::default();
+                    owners.observe(TodoTable::NAME, keys);
+                    state.todos.invalidate(&owners.ids, owners.all);
                 }
                 if tables.contains(&PendingTable::NAME) {
+                    let mut pending = Keys::default();
+                    pending.observe(PendingTable::NAME, tables, keys);
                     let current = pending_owners(&state.index);
                     let previous = state.previous.swap(current.clone());
-                    let mut all = changes.pending.all || previous.is_none() || current.is_none();
+                    let mut all = pending.all || previous.is_none() || current.is_none();
                     let mut owners = HashSet::new();
-                    for raw in &changes.pending.keys {
+                    for raw in &pending.keys {
                         let mut found = false;
                         if let Some(input) = first_string(raw) {
                             for index in [previous.as_ref(), current.as_ref()].into_iter().flatten()
@@ -1299,6 +1727,7 @@ impl ReadPipeline {
         };
         let pipeline = Arc::new(Self {
             state,
+            directory_probes: super::project::DirectoryProbes::default(),
             worker: Mutex::new(worker),
         });
         registry.push((client.downgrade(), Arc::downgrade(&pipeline)));
@@ -1360,8 +1789,55 @@ impl ReadPipeline {
         self.state.pending.read(&self.state.client, id).await
     }
 
+    pub(super) fn pending_now(
+        &self,
+        client: &Client,
+        id: &session::Id,
+    ) -> Result<Vec<Pending>, Error> {
+        self.state.pending.read_now(client, id)
+    }
+
     pub(super) async fn todos(&self, id: &session::Id) -> Result<Arc<Vec<Todo>>, Error> {
         self.state.todos.read(&self.state.client, id).await
+    }
+
+    pub(super) fn todos_now(&self, client: &Client, id: &session::Id) -> Result<Vec<Todo>, Error> {
+        self.state.todos.read_now(client, id)
+    }
+
+    pub(super) fn current_diagnostics(
+        &self,
+        client: &Client,
+        id: &session::Id,
+    ) -> Result<Arc<diagnostics::Current>, Error> {
+        self.state.current_diagnostics.read_sync(client, id)
+    }
+
+    pub(super) fn step_diagnostics(
+        &self,
+        client: &Client,
+        id: &session::Id,
+    ) -> Result<Arc<Option<StepDiagnostics>>, Error> {
+        self.state.step_diagnostics.read_sync(client, id)
+    }
+
+    pub(super) fn accounts(
+        &self,
+        client: &Client,
+        id: &session::Id,
+        digest: &str,
+    ) -> Result<BTreeSet<LosslessString>, Error> {
+        let cache = &self.state.accounts;
+        let weak = client.downgrade();
+        weak.ensure_open()?;
+        let observed = self.state.accounts_observed.load(Ordering::Acquire);
+        let slot = cache.query_slot(id);
+        let accounts = cache.fill(client, id, &slot)?;
+        let result = accounts.matching(client, id, digest, observed, |bytes| {
+            cache.admit(id, &slot, bytes)
+        })?;
+        weak.ensure_open()?;
+        Ok(result)
     }
 
     pub(super) async fn read_transcript<T: Send + 'static>(
@@ -1414,6 +1890,44 @@ impl Wake for State {
 }
 
 impl State {
+    fn invalidate_queries(&self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
+        let mut owners = Owners::default();
+        if tables.contains(&RequestTable::NAME) {
+            owners.observe(provider_request::REQUEST_ORDER, keys);
+            if owners.all {
+                self.accounts.invalidate(&owners.ids, true);
+            } else {
+                let mut reset = HashSet::new();
+                let entries = self.accounts.entries.load_full();
+                for (id, (entry, _)) in entries.iter() {
+                    if owners.ids.contains(id.as_lossless())
+                        && !entry
+                            .value
+                            .get()
+                            .is_some_and(|accounts| accounts.observe(id, keys))
+                    {
+                        reset.insert(id.as_lossless().clone());
+                    }
+                }
+                self.accounts.invalidate(&reset, false);
+            }
+        } else if tables.contains(&DiagnosticRequestTable::NAME) {
+            owners.all = true;
+        }
+        if tables.contains(&MessageTable::NAME) {
+            owners.observe("session_message_session_seq_idx", keys);
+        } else if tables.contains(&DiagnosticMessageTable::NAME) {
+            owners.all = true;
+        }
+        for table in [SessionTable::NAME, UsageTable::NAME] {
+            if tables.contains(&table) {
+                owners.observe(table, keys);
+            }
+        }
+        self.current_diagnostics.invalidate(&owners.ids, owners.all);
+        self.step_diagnostics.invalidate(&owners.ids, owners.all);
+    }
+
     fn enqueue(&self, apply: impl FnOnce(&mut Changes, u64)) -> u64 {
         let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
         if dirty.stopped {

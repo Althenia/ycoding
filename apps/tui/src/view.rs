@@ -13,22 +13,82 @@ use crate::{
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
 const WINDOW: usize = 400;
+const LAYOUT_BYTES: usize = 16 * 1024 * 1024;
 
 struct TranscriptBlock<'a> {
     id: &'a str,
     start: usize,
-    lines: Arc<[Line]>,
+    height: usize,
+    lines: std::cell::OnceCell<Arc<[Line]>>,
+    deferred: Option<DeferredRows<'a>>,
     changes: Vec<Line>,
+}
+
+enum RowSource<'a> {
+    Cached(Arc<Value>),
+    Uncached(Cow<'a, Value>),
+}
+
+struct DeferredRows<'a> {
+    app: &'a App,
+    source: RowSource<'a>,
+    root: bool,
+    closing: bool,
+    now: u64,
+    width: usize,
+    selected: Option<crate::find::Match>,
+    latest: Option<(&'a str, &'a str)>,
 }
 
 impl TranscriptBlock<'_> {
     fn len(&self) -> usize {
-        self.lines.len() + self.changes.len()
+        self.height + self.changes.len()
+    }
+
+    fn rows(&self) -> &Arc<[Line]> {
+        self.lines.get_or_init(|| {
+            let rows = self.deferred.as_ref().unwrap();
+            let (message, restore) = match &rows.source {
+                RowSource::Cached(value) => {
+                    let cache = rows.app.transcript_layout.borrow();
+                    let entry = cache
+                        .messages
+                        .get(self.id)
+                        .filter(|entry| Arc::ptr_eq(&entry.message, value));
+                    if let Some(entry) = entry
+                        && entry.lines.len() == self.height
+                    {
+                        return Arc::clone(&entry.lines);
+                    }
+                    (value.as_ref(), entry.is_some())
+                }
+                RowSource::Uncached(value) => (value.as_ref(), false),
+            };
+            let lines: Arc<[Line]> = message_lines(
+                rows.app,
+                message,
+                (rows.root, rows.closing),
+                rows.now,
+                rows.width,
+                (rows.selected.as_ref(), rows.latest),
+                &mut Default::default(),
+            )
+            .into();
+            let mut cache = rows.app.transcript_layout.borrow_mut();
+            #[cfg(test)]
+            {
+                cache.constructed += 1;
+            }
+            if restore {
+                cache.restore(self.id, &lines);
+            }
+            lines
+        })
     }
 }
 
@@ -41,12 +101,17 @@ struct TranscriptLayout<'a> {
 
 impl<'a> TranscriptLayout<'a> {
     fn push(&mut self, id: &'a str, lines: Arc<[Line]>, changes: Vec<Line>) {
-        let block = TranscriptBlock {
+        self.push_block(TranscriptBlock {
             id,
             start: self.len,
-            lines,
+            height: lines.len(),
+            lines: lines.into(),
+            deferred: None,
             changes,
-        };
+        });
+    }
+
+    fn push_block(&mut self, block: TranscriptBlock<'a>) {
         if block.len() > 0 {
             self.len += block.len();
             self.blocks.push(block);
@@ -71,7 +136,7 @@ impl<'a> TranscriptLayout<'a> {
             .iter()
             .flat_map(move |block| {
                 block
-                    .lines
+                    .rows()
                     .iter()
                     .chain(&block.changes)
                     .skip(start.saturating_sub(block.start))
@@ -85,8 +150,110 @@ impl<'a> TranscriptLayout<'a> {
 pub(crate) struct TranscriptCache {
     context: Option<LayoutContext<'static>>,
     messages: BTreeMap<String, CachedMessage>,
+    limit: usize,
+    bytes: usize,
+    sequence: u64,
     #[cfg(test)]
     constructed: usize,
+}
+
+fn line_storage(lines: &[Line], shared: &mut terminal::SharedBytes) -> usize {
+    std::mem::size_of_val(lines)
+        + lines
+            .iter()
+            .map(|line| line.heap_bytes(shared))
+            .sum::<usize>()
+}
+
+impl TranscriptCache {
+    fn remove(&mut self, id: &str) -> Option<CachedMessage> {
+        let entry = self.messages.remove(id)?;
+        self.bytes -= entry.bytes;
+        Some(entry)
+    }
+
+    fn prune(&mut self, window: &[&Value]) {
+        let present = window
+            .iter()
+            .filter_map(|message| field(message, "id"))
+            .collect::<BTreeSet<_>>();
+        self.messages.retain(|id, entry| {
+            let keep = present.contains(id.as_str());
+            if !keep {
+                self.bytes -= entry.bytes;
+            }
+            keep
+        });
+    }
+
+    fn make_room(&mut self, bytes: usize) -> bool {
+        if self.bytes + bytes <= self.limit {
+            return true;
+        }
+        let keys = self
+            .messages
+            .values()
+            .map(|entry| entry.bytes - entry.line_bytes - entry.markdown_bytes)
+            .sum::<usize>();
+        if keys + bytes > self.limit {
+            return false;
+        }
+        let mut entries = self
+            .messages
+            .values_mut()
+            .filter(|entry| entry.markdown_bytes > 0 || entry.line_bytes > 0)
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|entry| entry.sequence);
+        for entry in &mut entries {
+            self.bytes -= entry.markdown_bytes;
+            entry.bytes -= entry.markdown_bytes;
+            entry.markdown_bytes = 0;
+            entry.markdown = Default::default();
+            if self.bytes + bytes <= self.limit {
+                return true;
+            }
+        }
+        for entry in entries {
+            self.bytes -= entry.line_bytes;
+            entry.bytes -= entry.line_bytes;
+            entry.line_bytes = 0;
+            entry.lines = Arc::default();
+            if self.bytes + bytes <= self.limit {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn restore(&mut self, id: &str, lines: &Arc<[Line]>) {
+        let bytes = line_storage(lines, &mut Default::default());
+        if self.make_room(bytes) {
+            let entry = self.messages.get_mut(id).unwrap();
+            self.sequence += 1;
+            entry.sequence = self.sequence;
+            entry.lines = Arc::clone(lines);
+            entry.line_bytes = bytes;
+            entry.bytes += bytes;
+            self.bytes += bytes;
+        }
+    }
+}
+
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => {
+            std::mem::size_of_val(items.as_slice()) + items.iter().map(value_bytes).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            fields.len() * size_of::<(String, Value)>()
+                + fields
+                    .iter()
+                    .map(|(name, value)| name.len() + value_bytes(value))
+                    .sum::<usize>()
+        }
+        _ => 0,
+    }
 }
 
 /// Every App input a cached row depends on. Each frame borrows it from the App and clones
@@ -112,6 +279,24 @@ struct LayoutContext<'a> {
 }
 
 impl LayoutContext<'_> {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.directory.len()
+            + self.theme.len()
+            + value_bytes(&self.title)
+            + [&self.models, &self.providers, &self.agents]
+                .into_iter()
+                .map(|items| {
+                    std::mem::size_of_val(items.as_ref())
+                        + items.iter().map(value_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.shells.capacity() * size_of::<String>()
+            + self.shells.iter().map(String::capacity).sum::<usize>()
+            + self.expanded.len() * size_of::<Hit>()
+            + self.expanded.iter().map(Hit::heap_bytes).sum::<usize>()
+    }
+
     fn into_owned(self) -> LayoutContext<'static> {
         LayoutContext {
             width: self.width,
@@ -135,7 +320,12 @@ impl LayoutContext<'_> {
 }
 
 struct CachedMessage {
-    message: Value,
+    bytes: usize,
+    markdown_bytes: usize,
+    line_bytes: usize,
+    height: usize,
+    sequence: u64,
+    message: Arc<Value>,
     closing: bool,
     time: Option<u64>,
     receipt: Option<(String, Color, bool)>,
@@ -181,8 +371,7 @@ pub(crate) fn captured_picker_rows(
     rows
 }
 
-fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
-    let latest_todo = crate::message::latest_todo(&app.transcript.messages);
+fn interleaved(app: &App) -> Vec<&Value> {
     let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
     for entry in crate::recall::resident_entries(app) {
         let created = entry["time"]["created"].as_u64().unwrap_or_default();
@@ -212,24 +401,38 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         });
         messages.insert(at, entry);
     }
-    let anchor = app.transcript.anchor.as_ref().and_then(|anchor| {
-        messages
-            .iter()
-            .position(|message| field(message, "id") == Some(&anchor.id))
-    });
-    let first = if app
-        .transcript
-        .anchor
-        .as_ref()
-        .is_some_and(|anchor| anchor.id == HISTORY_STATUS)
-    {
-        0
-    } else {
-        anchor.map_or(messages.len().saturating_sub(WINDOW), |index| {
-            index.saturating_sub(WINDOW / 2)
-        })
+    messages
+}
+
+fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
+    let resident = &app.transcript.messages;
+    let interleaved = (!app.recall.entries.is_empty()).then(|| interleaved(app));
+    let count = interleaved.as_ref().map_or(resident.len(), Vec::len);
+    let message = |index: usize| match &interleaved {
+        Some(all) => all[index],
+        None => &resident[index],
     };
-    let last = (first + WINDOW).min(messages.len());
+    let start = match app.transcript.anchor.as_ref() {
+        Some(anchor) if anchor.id == HISTORY_STATUS => 0,
+        anchor => anchor
+            .and_then(|anchor| {
+                (0..count)
+                    .rev()
+                    .find(|&i| field(message(i), "id") == Some(&anchor.id))
+            })
+            .map_or(count.saturating_sub(WINDOW), |index| {
+                index.saturating_sub(WINDOW / 2)
+            }),
+    };
+    let end = (start + WINDOW).min(count);
+    let base = (0..=start)
+        .rev()
+        .find(|&i| i < end && message(i)["type"] == "user")
+        .unwrap_or(0);
+    let messages = (base..end).map(message).collect::<Vec<_>>();
+    let first = start - base;
+    let last = messages.len();
+    let latest_todo = std::cell::OnceCell::new();
     let replaced_activations = messages[first..last]
         .iter()
         .filter(|message| message["type"] == "recall")
@@ -238,7 +441,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let root = app.transcript.info["parentID"].is_null();
     let closing = (!app.transcript.running)
         .then(|| {
-            messages
+            resident
                 .iter()
                 .rev()
                 .find(|message| message["type"] == "assistant")
@@ -271,24 +474,22 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let mut cache = app.transcript_layout.borrow_mut();
     if cache.context.as_ref() != Some(&context) {
         cache.messages.clear();
-        cache.context = Some(context.into_owned());
+        cache.bytes = 0;
+        cache.limit = LAYOUT_BYTES.saturating_sub(context.bytes());
+        cache.context = (cache.limit > 0).then(|| context.into_owned());
     }
-    if cache.messages.len() > WINDOW * 2 {
-        let present = messages[first..last]
-            .iter()
-            .filter_map(|message| field(message, "id"))
-            .collect::<BTreeSet<_>>();
-        cache.messages.retain(|id, _| present.contains(id.as_str()));
-    }
+    let mut pruned = false;
+    let mut measured = VecDeque::new();
+    let mut measured_bytes = 0;
     let mut result = TranscriptLayout {
-        first,
-        at_end: last == messages.len(),
+        first: start,
+        at_end: end == count,
         len: 0,
         blocks: Vec::with_capacity(last - first + 1),
     };
     let history = if app.paging {
         Some("Loading older history…")
-    } else if first > 0 {
+    } else if start > 0 {
         Some("Earlier loaded history available")
     } else if app.transcript.before.is_some() {
         Some("Load older history")
@@ -310,26 +511,20 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             captured.entry(id).or_default().push(group);
         }
     }
-    let base = messages[..first]
-        .iter()
-        .rposition(|message| message["type"] == "user")
-        .unwrap_or(0);
     let plan = crate::sheet::plan(
-        &messages[base..last],
+        &messages,
         &app.expanded_changes,
         app.sheets.details,
         app.transcript.running,
     );
-    for (index, &original) in messages.iter().enumerate().take(last).skip(first) {
+    let mut disclosures = plan.disclosures.iter().peekable();
+    for (index, (&original, shown)) in messages.iter().zip(plan.shown).enumerate().skip(first) {
         let Some(id) = field(original, "id") else {
             continue;
         };
         let mut after = Vec::new();
-        for disclosure in plan
-            .disclosures
-            .iter()
-            .filter(|disclosure| disclosure.after + base == index)
-        {
+        while disclosures.next_if(|item| item.after < index).is_some() {}
+        if let Some(disclosure) = disclosures.next_if(|item| item.after == index) {
             after.push(Line::new("", Ink::Normal));
             after.push(
                 Line::new(
@@ -349,16 +544,17 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 .action(crate::sheet::details_hit(&disclosure.unit)),
             );
         }
-        let message = match &plan.shown[index - base] {
+        let source = match shown {
             crate::sheet::Shown::Hidden => {
                 let mut changes = captured_lines(app, &captured, id, width);
                 changes.extend(after);
                 result.push(id, Arc::new([]), changes);
                 continue;
             }
-            crate::sheet::Shown::Filtered(filtered) => filtered,
-            crate::sheet::Shown::Whole => original,
+            crate::sheet::Shown::Filtered(filtered) => Cow::Owned(filtered),
+            crate::sheet::Shown::Whole => Cow::Borrowed(original),
         };
+        let message = source.as_ref();
         if message["type"] == "skill" && replaced_activations.contains(id) {
             continue;
         }
@@ -366,36 +562,38 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         let selected = active.as_ref().filter(|found| found.message == id);
         let still = app.transcript.still || !app.settings.animations();
         let sending = message["type"] == "user" && app.is_submission_sending(id);
-        let time =
-            crate::message::clock_dependent(message, still, &app.shells, sending).then_some(now);
+        let time = crate::message::clock_sample(message, still, &app.shells, sending, now);
         let receipt = (message["type"] == "user").then(|| {
             let receipt = crate::message::receipt(app, message, now, still);
             (receipt.label, receipt.color, receipt.retry)
         });
-        let todo_key = message["content"]
+        let has_todo = message["content"]
             .as_array()
-            .is_some_and(|parts| parts.iter().any(crate::message::completed_todo))
-            .then(|| {
-                (
-                    latest_todo.is_some(),
-                    latest_todo
-                        .and_then(|(message, part)| (message == id).then(|| part.to_owned())),
-                )
-            });
+            .is_some_and(|parts| parts.iter().any(crate::message::completed_todo));
+        let latest = if has_todo {
+            *latest_todo.get_or_init(|| crate::message::latest_todo(resident))
+        } else {
+            None
+        };
+        let todo_key = has_todo.then(|| {
+            (
+                latest.is_some(),
+                latest.and_then(|(message, part)| (message == id).then(|| part.to_owned())),
+            )
+        });
         let cached = cache.messages.get(id).filter(|entry| {
             message["type"] != "compaction"
-                && entry.message == *message
+                && entry.message.as_ref() == message
                 && entry.closing == closing
                 && entry.time == time
                 && entry.receipt == receipt
                 && entry.todo_key == todo_key
                 && entry.active_part.as_deref() == selected.map(|found| found.part.as_str())
         });
-        let lines = if let Some(entry) = cached {
-            Arc::clone(&entry.lines)
+        let (height, source) = if let Some(entry) = cached {
+            (entry.height, RowSource::Cached(Arc::clone(&entry.message)))
         } else {
             let mut markdown = cache
-                .messages
                 .remove(id)
                 .map(|entry| entry.markdown)
                 .unwrap_or_default();
@@ -405,34 +603,115 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                 (root, closing),
                 now,
                 width,
-                (selected, latest_todo),
+                (selected, latest),
                 &mut markdown,
             )
             .into();
-            cache.messages.insert(
-                id.into(),
-                CachedMessage {
-                    message: message.clone(),
-                    closing,
-                    time,
-                    receipt,
-                    active_part: selected.map(|found| found.part.clone()),
-                    todo_key,
-                    markdown,
-                    lines: Arc::clone(&lines),
-                },
-            );
+            let mut shared = terminal::SharedBytes::default();
+            let key_bytes = size_of::<(String, CachedMessage)>()
+                + size_of::<Value>()
+                + id.len()
+                + value_bytes(message)
+                + receipt.as_ref().map_or(0, |(text, _, _)| text.capacity())
+                + selected.map_or(0, |found| found.part.len())
+                + todo_key
+                    .as_ref()
+                    .and_then(|(_, part)| part.as_ref())
+                    .map_or(0, String::capacity);
+            let rendered_bytes = line_storage(&lines, &mut shared);
+            let mut line_bytes = rendered_bytes;
+            let mut markdown_bytes = markdown.heap_bytes(&mut shared);
+            if key_bytes <= cache.limit {
+                if !pruned
+                    && (cache.bytes + key_bytes + line_bytes + markdown_bytes > cache.limit
+                        || cache.messages.len() >= WINDOW * 2)
+                {
+                    cache.prune(&messages[first..]);
+                    pruned = true;
+                }
+                if !cache.make_room(key_bytes + line_bytes) {
+                    line_bytes = 0;
+                }
+                if line_bytes == 0
+                    || cache.bytes + key_bytes + line_bytes + markdown_bytes > cache.limit
+                {
+                    markdown = Default::default();
+                    markdown_bytes = 0;
+                }
+                let bytes = key_bytes + line_bytes + markdown_bytes;
+                if cache.bytes + bytes <= cache.limit && cache.messages.len() < WINDOW * 2 {
+                    cache.sequence += 1;
+                    let sequence = cache.sequence;
+                    cache.bytes += bytes;
+                    cache.messages.insert(
+                        id.into(),
+                        CachedMessage {
+                            bytes,
+                            markdown_bytes,
+                            line_bytes,
+                            height: lines.len(),
+                            sequence,
+                            message: Arc::new(message.clone()),
+                            closing,
+                            time,
+                            receipt,
+                            active_part: selected.map(|found| found.part.clone()),
+                            todo_key,
+                            markdown,
+                            lines: if line_bytes > 0 {
+                                Arc::clone(&lines)
+                            } else {
+                                Arc::default()
+                            },
+                        },
+                    );
+                }
+            }
             #[cfg(test)]
             {
                 cache.constructed += 1;
             }
-            lines
+            let height = lines.len();
+            let source = match cache.messages.get(id) {
+                Some(entry) => RowSource::Cached(Arc::clone(&entry.message)),
+                None => {
+                    if height > 0 && cache.bytes + rendered_bytes <= cache.limit {
+                        measured_bytes += rendered_bytes;
+                        measured.push_back((result.blocks.len(), lines, rendered_bytes));
+                    }
+                    RowSource::Uncached(source)
+                }
+            };
+            while cache.bytes + measured_bytes > cache.limit {
+                let (_, _, bytes) = measured.pop_front().unwrap();
+                measured_bytes -= bytes;
+            }
+            (height, source)
         };
         let mut changes = captured_lines(app, &captured, id, width);
         changes.extend(after);
-        result.push(id, lines, changes);
+        result.push_block(TranscriptBlock {
+            id,
+            start: result.len,
+            height,
+            lines: Default::default(),
+            deferred: Some(DeferredRows {
+                app,
+                source,
+                root,
+                closing,
+                now,
+                width,
+                selected: selected.cloned(),
+                latest,
+            }),
+            changes,
+        });
     }
-    if last == messages.len() {
+    for (index, lines, _) in measured {
+        result.blocks[index].lines = lines.into();
+    }
+    if result.at_end {
         let still = app.transcript.still || !app.settings.animations();
         for pending in &app.transcript.pending {
             let Some(id) = field(pending, "id") else {
@@ -900,7 +1179,7 @@ pub(crate) fn chat_rows(app: &App, size: (usize, usize)) -> usize {
     chat_geometry(app, size).1
 }
 
-fn chat_geometry(app: &App, size: (usize, usize)) -> (usize, usize) {
+pub(crate) fn chat_geometry(app: &App, size: (usize, usize)) -> (usize, usize) {
     if size.1 >= 14 {
         let layout = SessionGeometry::new(app, size);
         return (layout.content_width, layout.chat_rows());
@@ -924,7 +1203,16 @@ pub(crate) fn message_starts(app: &App, size: (usize, usize)) -> (Vec<(String, u
 }
 
 pub(crate) fn scroll(app: &mut App, size: (usize, usize), back: bool, step: Option<usize>) -> bool {
-    let (width, rows) = chat_geometry(app, size);
+    let geometry = chat_geometry(app, size);
+    scroll_chat(app, geometry, back, step)
+}
+
+pub(crate) fn scroll_chat(
+    app: &mut App,
+    (width, rows): (usize, usize),
+    back: bool,
+    step: Option<usize>,
+) -> bool {
     let rows = rows.max(1);
     let layout = transcript(app, width);
     let current = transcript_start(app, &layout, rows);
@@ -960,6 +1248,13 @@ pub(crate) struct TranscriptViewport {
 }
 
 pub(crate) fn transcript_viewport(app: &App, size: (usize, usize)) -> Option<TranscriptViewport> {
+    viewport_layout(app, size).map(|(viewport, _)| viewport)
+}
+
+fn viewport_layout(
+    app: &App,
+    size: (usize, usize),
+) -> Option<(TranscriptViewport, TranscriptLayout<'_>)> {
     if size.1 < 14
         || app.dot_thread.is_some()
         || app.frontend_route().is_some()
@@ -980,15 +1275,24 @@ pub(crate) fn transcript_viewport(app: &App, size: (usize, usize)) -> Option<Tra
         });
         layout.chat_rows().saturating_sub(questions)
     };
+    if rows == 0 {
+        return None;
+    }
     let all = transcript(app, layout.content_width);
-    (rows > 0 && all.len > 0).then(|| TranscriptViewport {
-        top: layout.header_rows + layout.sibling_rows,
-        rows,
-        start: transcript_start(app, &all, rows),
-        columns: transcript_columns(app, size),
-        offset: track(app, size.0).start,
-        width: layout.content_width,
-    })
+    if all.len == 0 {
+        return None;
+    }
+    Some((
+        TranscriptViewport {
+            top: layout.header_rows + layout.sibling_rows,
+            rows,
+            start: transcript_start(app, &all, rows),
+            columns: transcript_columns(app, size),
+            offset: track(app, size.0).start,
+            width: layout.content_width,
+        },
+        all,
+    ))
 }
 
 fn resolve_point(layout: &TranscriptLayout<'_>, point: &Point) -> Option<usize> {
@@ -1061,7 +1365,7 @@ pub(crate) fn transcript_point(
     (row, col): (usize, usize),
     clamp: bool,
 ) -> Option<Point> {
-    let viewport = transcript_viewport(app, size)?;
+    let (viewport, layout) = viewport_layout(app, size)?;
     let last_col = viewport.columns.end.checked_sub(1)?;
     let bottom = viewport.top + viewport.rows;
     let inside = (viewport.top..bottom).contains(&row) && viewport.columns.contains(&col);
@@ -1075,7 +1379,6 @@ pub(crate) fn transcript_point(
     } else {
         (row, col.clamp(viewport.columns.start, last_col))
     };
-    let layout = transcript(app, viewport.width);
     let index = viewport.start + row - viewport.top;
     if index >= layout.len {
         return clamp
@@ -1086,10 +1389,9 @@ pub(crate) fn transcript_point(
 }
 
 pub(crate) fn visible_messages(app: &App, size: (usize, usize)) -> Vec<(String, usize)> {
-    let Some(viewport) = transcript_viewport(app, size) else {
+    let Some((viewport, layout)) = viewport_layout(app, size) else {
         return Vec::new();
     };
-    let layout = transcript(app, viewport.width);
     let mut seen = BTreeSet::new();
     (0..viewport.rows)
         .filter_map(|row| {
@@ -1101,22 +1403,20 @@ pub(crate) fn visible_messages(app: &App, size: (usize, usize)) -> Vec<(String, 
 }
 
 pub(crate) fn rendered_message(app: &App, size: (usize, usize), id: &str) -> Vec<Line> {
-    let Some(viewport) = transcript_viewport(app, size) else {
+    let Some((viewport, layout)) = viewport_layout(app, size) else {
         return Vec::new();
     };
-    let layout = transcript(app, viewport.width);
     layout
         .blocks
         .iter()
         .filter(|block| block.id == id)
-        .flat_map(|block| block.lines.iter().chain(&block.changes).cloned())
+        .flat_map(|block| block.rows().iter().chain(&block.changes).cloned())
         .map(|line| displayed(line, &viewport))
         .collect()
 }
 
 pub(crate) fn transcript_line(app: &App, size: (usize, usize), point: &Point) -> Option<Line> {
-    let viewport = transcript_viewport(app, size)?;
-    let layout = transcript(app, viewport.width);
+    let (viewport, layout) = viewport_layout(app, size)?;
     let index = resolve_point(&layout, point)?;
     layout
         .visible(index, 1)
@@ -1129,8 +1429,7 @@ pub(crate) fn transcript_paragraph(
     size: (usize, usize),
     point: &Point,
 ) -> Option<(Point, Point)> {
-    let viewport = transcript_viewport(app, size)?;
-    let layout = transcript(app, viewport.width);
+    let (viewport, layout) = viewport_layout(app, size)?;
     let index = resolve_point(&layout, point)?;
     let line = |at: usize| {
         layout
@@ -1172,8 +1471,7 @@ pub(crate) fn transcript_text(
     if anchors.size != size {
         return None;
     }
-    let viewport = transcript_viewport(app, size)?;
-    let layout = transcript(app, viewport.width);
+    let (viewport, layout) = viewport_layout(app, size)?;
     let (a, b) = ordered_points(&layout, anchors)?;
     let lines = layout
         .visible(a.0, b.0 - a.0 + 1)
@@ -1202,10 +1500,9 @@ fn highlight_transcript(
     else {
         return;
     };
-    let Some(viewport) = transcript_viewport(app, size) else {
+    let Some((viewport, layout)) = viewport_layout(app, size) else {
         return;
     };
-    let layout = transcript(app, viewport.width);
     let Some((a, b)) = ordered_points(&layout, anchors) else {
         return;
     };
@@ -4731,7 +5028,7 @@ mod tests {
                 .find(|block| block.id == "msg_image")
                 .unwrap();
             let line = image
-                .lines
+                .rows()
                 .iter()
                 .find(|line| line.text.contains("[Image 1]"))
                 .unwrap();
@@ -4749,7 +5046,7 @@ mod tests {
             );
             assert!(
                 image
-                    .lines
+                    .rows()
                     .iter()
                     .any(|line| line.text.contains("clipboard.png"))
             );
@@ -4936,7 +5233,7 @@ mod tests {
         let expected = Anchor {
             id: "evt_recall".into(),
             line: recall_block
-                .lines
+                .rows()
                 .iter()
                 .position(|line| line.text.contains("trigger prompt"))
                 .unwrap(),
@@ -5406,6 +5703,447 @@ mod tests {
     }
 
     #[test]
+    fn review_shared_layout_image_slices_charge_each_allocation_once() {
+        use crate::graphics::{Picture, Slice, store::Image};
+        let rows = || {
+            let image = Image::new(Arc::from(vec![42; 4096]));
+            Slice::rows(Picture::Ready(image), "chart", 0, 8, 2, [0; 3])
+                .map(|slice| {
+                    let mut line = Line::new("", Ink::Normal);
+                    line.images.push(slice);
+                    line
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = rows();
+        let second = rows();
+        let mut shared = terminal::SharedBytes::default();
+        let initial = first[0].heap_bytes(&mut shared);
+        assert_eq!(
+            initial - first[1].heap_bytes(&mut shared),
+            4096 + "chart".len()
+        );
+        assert_eq!(second[0].heap_bytes(&mut shared), initial);
+    }
+
+    #[test]
+    fn endurance_layout_unfit_key_cannot_displace_warm_tail() {
+        let mut app = crate::browse::sample();
+        app.sheets.details = true;
+        app.transcript.running = true;
+        let payload = "x".repeat(64 * 1024);
+        let message = |id: &str| json!({"id":id,"type":"assistant","metadata":{"payload":payload},"content":[{"type":"text","text":id}]});
+        app.transcript.messages = vec![message("tail")];
+        transcript(&app, 100);
+        let tail = Arc::clone(&app.transcript_layout.borrow().messages["tail"].lines);
+        let warm = app.transcript_layout.borrow().bytes;
+        let limit = 96 * 1024;
+        assert!(warm < limit);
+        app.transcript_layout.borrow_mut().limit = limit;
+        app.transcript.messages.insert(0, message("large"));
+        for _ in 0..2 {
+            let before = app.transcript_layout.borrow().constructed;
+            let layout = transcript(&app, 100);
+            assert!(
+                layout
+                    .visible(0, layout.len)
+                    .any(|line| line.text.contains("large"))
+            );
+            let cache = app.transcript_layout.borrow();
+            assert_eq!(
+                cache.constructed - before,
+                1,
+                "an uncached visible message must reuse its measured rows in the same paint"
+            );
+            assert!(
+                Arc::ptr_eq(&tail, &cache.messages["tail"].lines),
+                "the incoming key cannot fit even without any resident lines"
+            );
+            assert_eq!(cache.bytes, warm);
+        }
+        app.transcript
+            .messages
+            .splice(0..0, (0..40).map(|n| message(&format!("older-{n}"))));
+        let layout = transcript(&app, 100);
+        let held = layout
+            .blocks
+            .iter()
+            .filter_map(|block| block.lines.get())
+            .map(|lines| line_storage(lines, &mut Default::default()))
+            .sum::<usize>();
+        assert!(held + warm <= limit);
+        assert!(
+            layout
+                .visible(0, 4)
+                .any(|line| line.text.contains("older-0"))
+        );
+        assert!(Arc::ptr_eq(&tail, layout.blocks.last().unwrap().rows()));
+    }
+
+    #[test]
+    fn endurance_layout_unfit_restore_preserves_visible_rows() {
+        let mut app = crate::browse::sample();
+        app.sheets.details = true;
+        app.transcript.running = true;
+        app.transcript.messages = vec![
+            json!({"id":"old","type":"assistant","content":[{"type":"text","text":"Old formatted paragraph.\n\n".repeat(48)}]}),
+            json!({"id":"tail","type":"assistant","metadata":{"payload":"x".repeat(128*1024)},"content":[{"type":"text","text":"tail"}]}),
+        ];
+        transcript(&app, 100);
+        let mut cache = app.transcript_layout.borrow_mut();
+        let tail = Arc::clone(&cache.messages["tail"].lines);
+        let limit = cache.messages["tail"].bytes + 16 * 1024;
+        assert!(cache.messages["old"].line_bytes > 16 * 1024);
+        assert!(cache.messages["old"].bytes - cache.messages["old"].markdown_bytes < limit);
+        *cache = TranscriptCache {
+            context: cache.context.take(),
+            limit,
+            ..Default::default()
+        };
+        drop(cache);
+        transcript(&app, 100);
+        let cache = app.transcript_layout.borrow();
+        assert!(cache.messages["old"].lines.is_empty());
+        assert_eq!(cache.messages["tail"].lines, tail);
+        let warm = Arc::clone(&cache.messages["tail"].lines);
+        drop(cache);
+        let layout = transcript(&app, 100);
+        assert!(
+            layout
+                .visible(0, 4)
+                .any(|line| line.text.contains("Old formatted paragraph"))
+        );
+        let cache = app.transcript_layout.borrow();
+        assert!(
+            Arc::ptr_eq(&warm, &cache.messages["tail"].lines),
+            "a restore that cannot fit beside the keys must not evict the tail"
+        );
+    }
+
+    #[test]
+    fn endurance_layout_cold_blocks_release_evicted_lines_before_first_paint() {
+        let mut app = crate::browse::sample();
+        app.sheets.details = true;
+        app.transcript.running = true;
+        app.transcript.messages.clear();
+        transcript(&app, 100);
+        app.transcript_layout.borrow_mut().limit = 384 * 1024;
+        app.transcript.messages = (0..24).map(|i| json!({"id":format!("m{i}"),"type":"assistant","content":[{"type":"text","text":format!("History {i}\n\n{}", "Synthetic paragraph with **styled** text.\n\n".repeat(40))}]})).collect();
+        let layout = transcript(&app, 100);
+        let cache = app.transcript_layout.borrow();
+        assert!(
+            cache
+                .messages
+                .values()
+                .any(|entry| entry.height > 0 && entry.lines.is_empty())
+        );
+        let held = layout
+            .blocks
+            .iter()
+            .filter_map(|block| block.lines.get())
+            .map(|lines| line_storage(lines, &mut Default::default()))
+            .sum::<usize>();
+        assert!(
+            held <= cache.limit,
+            "cold layout pins {held} bytes after evicting older rows"
+        );
+        drop(cache);
+        assert!(
+            layout
+                .visible(0, 10)
+                .any(|line| line.text.contains("History 0"))
+        );
+        assert!(
+            layout
+                .visible(layout.blocks.last().unwrap().start, 10)
+                .any(|line| line.text.contains("History 23"))
+        );
+        assert_eq!(layout.anchor_at(layout.blocks[7].start).unwrap().id, "m7");
+    }
+
+    #[test]
+    fn endurance_layout_reuses_completed_history_beyond_the_byte_limit() {
+        let mut app = crate::browse::sample();
+        app.transcript.running = true;
+        app.transcript.clock = Some(10_000);
+        app.presentation_time = Some(10_000);
+        let size = (150, 50);
+        let body = (0..600)
+            .map(|n| {
+                format!("Line {n:06} synthetic **native** response with \x60sample\x60 text.\n\n")
+            })
+            .collect::<String>();
+        app.transcript.messages = (0..20).flat_map(|n| [
+            json!({"id":format!("u{n}"),"type":"user","text":"next", "time":{"created":1,"consumed":1}}),
+            json!({"id":format!("a{n}"),"type":"assistant","content":[{"type":"text","text":format!("Cycle {n}\n\n{body}")}], "time":{"created":2,"completed":3},"finish":"stop"})
+        ]).collect();
+        app.transcript.messages.extend([
+            json!({"id":"prompt","type":"user","text":"continue","time":{"created":4,"consumed":4}}),
+            json!({"id":"live","type":"assistant","content":[{"type":"text"}],"time":{"created":5}}),
+        ]);
+        let id = app.id.clone().unwrap();
+        let append = |app: &mut App, text: &str| {
+            let event = json!({"type":"session.text.delta","sourceEpoch":"epoch","data":{"sessionID":id,"assistantMessageID":"live","ordinal":0,"delta":text}});
+            app.transcript.event(&id, "epoch", &event);
+        };
+        append(&mut app, "Active tail");
+        let initial = frame(&app, size);
+        let built = app.transcript_layout.borrow().constructed;
+        assert!(
+            initial
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Active tail"))
+        );
+        assert_eq!(initial, frame(&app, size));
+        assert_eq!(
+            app.transcript_layout.borrow().constructed,
+            built,
+            "an unchanged tail must not reconstruct over-budget history"
+        );
+        for n in 1..=3 {
+            append(&mut app, &format!("\n\nUpdate {n}"));
+            scroll(&mut app, size, true, Some(3));
+            scroll(&mut app, size, false, Some(3));
+            assert!(
+                frame(&app, size)
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains(&format!("Update {n}")))
+            );
+            let cache = app.transcript_layout.borrow();
+            assert_eq!(cache.constructed, built + n);
+            assert!(cache.bytes <= cache.limit);
+        }
+        let (starts, start) = message_starts(&app, size);
+        let first = starts.iter().find(|(id, _)| id == "a0").unwrap().1;
+        scroll(&mut app, size, true, Some(start - first));
+        let old = frame(&app, size);
+        let row = old
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Line 000000"))
+            .unwrap();
+        let point = transcript_point(&app, size, (row, 8), false).unwrap();
+        assert_eq!(point.id, "a0");
+        let (anchor, head) = transcript_paragraph(&app, size, &point).unwrap();
+        let copy = transcript_text(&app, size, &Anchors { anchor, head, size }).unwrap();
+        assert!(
+            copy.contains("Line 000000 synthetic native response with sample text."),
+            "{copy}"
+        );
+        let built = app.transcript_layout.borrow().constructed;
+        assert_eq!(frame(&app, size), old);
+        assert_eq!(app.transcript_layout.borrow().constructed, built);
+        scroll(&mut app, size, false, Some(start - first));
+        assert!(app.transcript.anchor.is_none());
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Update 3"))
+        );
+        let cache = app.transcript_layout.borrow();
+        assert!(cache.bytes <= cache.limit);
+        assert_eq!(
+            cache.bytes,
+            cache
+                .messages
+                .values()
+                .map(|entry| entry.bytes)
+                .sum::<usize>()
+        );
+    }
+
+    fn shared_table_app() -> App {
+        let mut app = crate::browse::sample();
+        app.sheets.details = true;
+        app.transcript.running = true;
+        app.transcript.messages.clear();
+        transcript(&app, 36);
+        let table = format!(
+            "| Key | Value |\n| --- | --- |\n{}",
+            "| widget | synthetic record |\n".repeat(256)
+        );
+        app.transcript.messages.push(
+            json!({"id":"table", "type":"assistant", "content":[{"type":"text", "text":table}]}),
+        );
+        app
+    }
+
+    #[test]
+    fn review_shared_layout_table_fits_fixed_budget_and_reuses_rows() {
+        let app = shared_table_app();
+        let budget = 1536 * 1024;
+        app.transcript_layout.borrow_mut().limit = budget;
+        let lines = Arc::clone(transcript(&app, 36).blocks[0].rows());
+        let sources = lines
+            .iter()
+            .filter_map(|line| match &line.copy {
+                terminal::CopyMeta::TableRow { markdown, .. } => Some(markdown),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(sources.len() * sources[0].len() > budget);
+        assert!(sources.iter().all(|source| Arc::ptr_eq(source, sources[0])));
+        let cache = app.transcript_layout.borrow();
+        assert!(
+            cache.messages.contains_key("table"),
+            "one shared table must fit the layout budget"
+        );
+        assert!(cache.bytes <= budget);
+        drop(cache);
+        assert!(Arc::ptr_eq(&lines, transcript(&app, 36).blocks[0].rows()));
+        assert_eq!(app.transcript_layout.borrow().constructed, 1);
+    }
+
+    #[test]
+    fn review_shared_layout_table_reuses_rows_after_markdown_eviction() {
+        let mut app = shared_table_app();
+        let lines = Arc::clone(transcript(&app, 36).blocks[0].rows());
+        let source = lines
+            .iter()
+            .find_map(|line| match &line.copy {
+                terminal::CopyMeta::TableRow { markdown, .. } => Some(markdown),
+                _ => None,
+            })
+            .unwrap();
+        let cache = app.transcript_layout.borrow();
+        let entry = &cache.messages["table"];
+        assert!(entry.markdown_bytes > 0);
+        assert_eq!(
+            entry
+                .markdown
+                .heap_bytes(&mut terminal::SharedBytes::default()),
+            entry.markdown_bytes + source.len()
+        );
+        let line_bytes = entry.bytes - entry.markdown_bytes;
+        let used = cache.bytes;
+        drop(cache);
+        app.transcript_layout.borrow_mut().limit = used;
+        app.transcript.messages.push(
+            json!({"id":"tail", "type":"assistant", "content":[{"type":"text", "text":"next"}]}),
+        );
+        for _ in 0..2 {
+            let layout = transcript(&app, 36);
+            let cache = app.transcript_layout.borrow();
+            assert!(Arc::ptr_eq(&lines, layout.blocks[0].rows()));
+            assert_eq!(cache.messages["table"].markdown_bytes, 0);
+            assert_eq!(cache.bytes, line_bytes + cache.messages["tail"].bytes);
+            assert_eq!(cache.constructed, 2);
+        }
+    }
+
+    #[test]
+    fn review_layout_bytes_bounds_cached_payloads_and_markdown_without_redrawing_the_tail() {
+        let mut app = crate::browse::sample();
+        app.sheets.details = true;
+        app.transcript.clock = Some(10_000);
+        for n in 0..30 {
+            app.transcript.messages = vec![json!({"id":format!("old-{n}"), "type":"assistant",
+                "content":[{"type":"text","text":"settled"}], "metadata":{"payload":"x".repeat(512*1024)}})];
+            transcript(&app, 100);
+        }
+        app.transcript.messages = vec![json!({"id":"tail", "type":"assistant",
+            "content":[{"type":"text","text":"visible words ".repeat(4096)}]})];
+        let first = transcript(&app, 100);
+        let cache = app.transcript_layout.borrow();
+        let retained = cache
+            .messages
+            .values()
+            .map(|entry| {
+                entry.message["metadata"]["payload"]
+                    .as_str()
+                    .map_or(0, str::len)
+                    + entry.markdown.glyph_storage()
+            })
+            .sum::<usize>();
+        assert!(
+            retained <= 16 * 1024 * 1024,
+            "payloads and Markdown glyphs alone retained {retained} bytes"
+        );
+        assert!(cache.messages.contains_key("tail"));
+        assert!(cache.messages["tail"].markdown.glyph_storage() > 0);
+        assert!(cache.bytes <= cache.limit);
+        assert_eq!(
+            cache.bytes,
+            cache
+                .messages
+                .values()
+                .map(|entry| entry.bytes)
+                .sum::<usize>()
+        );
+        let built = cache.constructed;
+        drop(cache);
+        let again = transcript(&app, 100);
+        assert_eq!(app.transcript_layout.borrow().constructed, built);
+        assert!(Arc::ptr_eq(
+            first.blocks.last().unwrap().rows(),
+            again.blocks.last().unwrap().rows()
+        ));
+        assert_eq!(
+            first.visible(0, first.len).collect::<Vec<_>>(),
+            again.visible(0, again.len).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn review_layout_bytes_overflow_does_not_evict_a_warm_tail_or_hide_uncached_rows() {
+        let mut app = crate::browse::sample();
+        app.sheets.details = true;
+        app.transcript.clock = Some(10_000);
+        app.transcript.messages = vec![
+            json!({"id":"tail", "type":"assistant", "content":[{"type":"text", "text":"stable"}]}),
+        ];
+        let tail = Arc::clone(transcript(&app, 100).blocks.last().unwrap().rows());
+        let budget = app.transcript_layout.borrow().bytes;
+        app.transcript_layout.borrow_mut().limit = budget;
+        app.transcript.messages.insert(0, json!({"id":"uncached", "type":"assistant", "metadata":{"payload":"x".repeat(budget)}, "content":[{"type":"text", "text":"oversized"}]}));
+        for _ in 0..2 {
+            let layout = transcript(&app, 100);
+            assert!(
+                layout
+                    .visible(0, layout.len)
+                    .any(|line| line.text.contains("oversized"))
+            );
+            assert!(Arc::ptr_eq(&tail, layout.blocks.last().unwrap().rows()));
+            let cache = app.transcript_layout.borrow();
+            assert_eq!(cache.bytes, budget);
+            assert!(!cache.messages.contains_key("uncached"));
+        }
+    }
+
+    #[test]
+    fn stream_performance_reuses_reasoning_within_one_motion_sample() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.sheets.details = true;
+        app.transcript.running = true;
+        app.presentation_time = Some(10_000);
+        app.transcript.clock = Some(10_000);
+        app.transcript.messages = vec![
+            json!({"id":"reason","type":"assistant","content":[{"type":"reasoning","text":"thinking"}]}),
+        ];
+        let size = (110, 40);
+        let first = frame(&app, size);
+        assert_eq!(app.transcript_layout.borrow().constructed, 1);
+        app.transcript.clock = Some(10_035);
+        assert_eq!(first, frame(&app, size));
+        assert_eq!(app.transcript_layout.borrow().constructed, 1);
+        app.transcript.clock = Some(10_000 + crate::ink::STEP_MS);
+        let next = frame(&app, size);
+        assert_ne!(first, next);
+        assert_eq!(app.transcript_layout.borrow().constructed, 2);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(next, frame(&app, size));
+    }
+
+    #[test]
     fn finished_shell_rows_reuse_layout_while_active_shell_rows_advance() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -5415,6 +6153,7 @@ mod tests {
             crate::launch::Selection::Exact("ses_test".into()),
         );
         app.sheets.details = true;
+        app.presentation_time = Some(2_100);
         app.transcript.clock = Some(2_100);
         app.transcript.running = true;
         app.transcript.messages = vec![
@@ -5471,6 +6210,7 @@ mod tests {
         );
         app.sheets.details = true;
         app.transcript.running = true;
+        app.presentation_time = Some(10_000);
         app.transcript.clock = Some(10_000);
         app.transcript.messages = vec![
             json!({"id":"reason","type":"assistant","content":[{"type":"reasoning","text":"thinking"}]}),
@@ -5561,6 +6301,7 @@ mod tests {
             crate::launch::Selection::Exact("ses_test".into()),
         );
         app.sheets.details = true;
+        app.presentation_time = Some(10_000);
         app.transcript.clock = Some(10_000);
         app.transcript.running = true;
         app.transcript.messages = vec![json!({

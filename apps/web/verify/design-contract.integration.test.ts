@@ -48,13 +48,13 @@ describe("web design contract inventory", () => {
           title: main.querySelector("h1")?.textContent?.trim() ?? "",
           notFound: main.querySelector(".not-found__card") !== null,
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
-          activeNav: document.querySelector('nav[aria-label="Primary"] .nav__link--active')?.textContent?.trim() ?? "",
+          activeNav: [...document.querySelectorAll('nav[aria-label="Primary"] .nav__link--active')].map(link => link.getAttribute('aria-current') === 'page' ? link.textContent.trim() : 'missing aria-current').join(', '),
         }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, title: (decodeString)(record["title"]), notFound: (decodeBoolean)(record["notFound"]), overflow: (decodeBoolean)(record["overflow"]), activeNav: (decodeString)(record["activeNav"]) } })
       expect({ path, ...rendered }).toMatchObject({ path, notFound: false, overflow: false })
       expect({ path, title: rendered.title }).toEqual({ path, title: expect.any(String) })
       expect(rendered.title.length).toBeGreaterThan(0)
-      expect(rendered.activeNav).toBe(path === "/" ? "Home" : path.startsWith("/docs") ? "Documentation" : "Changelog")
+      expect(rendered.activeNav, path).toBe(path === "/" ? "Home" : path === "/docs/installation" ? "Install" : path.startsWith("/docs") ? "Docs" : "Changelog")
     }
     await page.navigate(url("/not-a-route"))
     expect(await page.evaluate(`document.querySelector("#main .not-found__card") !== null`)).toBe(true)
@@ -217,11 +217,16 @@ describe("web design contract inventory", () => {
     await page.close()
   }, 30_000)
 
-  test("fills the desk between gutters for data screens and the Focus, and centers the Settings track at 64rem", async () => {
+  test("fills the desk between gutters for data screens and the Focus host, and centers the Settings and Focus tracks at 64rem", async () => {
     const page = await requireBrowser().openPage()
     for (const width of [1599, 1600, 1920, 2000, 2560]) {
       await page.setViewport(width, 1000)
-      for (const [view, selector] of [["sessions", ".app--sessions .workspace__scroll > .route-panel--active"], ["usage", ".app--usage .workspace__scroll > .route-panel--active"], ["settings", ".app--settings .workspace__scroll > .route-panel--active > .pane"], ["chat", ".conversation-pane"]] as const) {
+      for (const [view, selector] of [
+        ["sessions", ".app--sessions .workspace__scroll > .route-panel--active"],
+        ["usage", ".app--usage .workspace__scroll > .route-panel--active"],
+        ["settings", ".app--settings .workspace__scroll > .route-panel--active > .management-layout > .pane"],
+        ["chat", '.workspace__scroll > .remote-conversation-view.route-panel--active > .conversation-pane[data-session-view="focus"]'],
+      ] as const) {
         await page.navigate(url(`/verify/remote.html?view=${view}`))
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.workspace__scroll') !== null`); attempt += 1) await Bun.sleep(50)
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector(${JSON.stringify(selector)}) !== null`); attempt += 1) await Bun.sleep(50)
@@ -244,9 +249,22 @@ describe("web design contract inventory", () => {
         expect(geometry.overflow, `${view} ${width}`).toBe(false)
         if (view !== "settings" && view !== "chat") expect(geometry.startAligned, `${view} ${width}`).toBe(true)
         expect(geometry.gutter, `${view} ${width}`).toBe(width >= 1600 ? 48 : 40)
-        if (view === "settings") {
-          expect(geometry.width, `${view} ${width}`).toBeLessThanOrEqual(1024)
+        if (view === "settings" || view === "chat") {
           expect(geometry.centered, `${view} ${width}`).toBe(true)
+          if (view === "settings") {
+            expect(geometry.width, `${view} ${width}`).toBeLessThanOrEqual(1024)
+            expect(await page.evaluate(`(() => {
+              const panel = document.querySelector('.app--settings .route-panel--active')
+              const pane = panel.querySelector('.management-layout > .pane').getBoundingClientRect()
+              const heading = panel.querySelector('.page-head').getBoundingClientRect()
+              const sections = [...panel.querySelectorAll('.settings > .settings__section')]
+              const aligned = box => Math.abs(box.left - pane.left) <= 1 && Math.abs(box.right - pane.right) <= 1
+              return pane.width > 0 && aligned(heading) && sections.length > 0 && sections.every(section => aligned(section.getBoundingClientRect()))
+            })()`, decodeBoolean), `Settings heading and sections ${width}`).toBe(true)
+          } else {
+            expect(geometry.width, `Focus ${width}`).toBe(Math.min(1024, geometry.available))
+            expect(await page.evaluate(`document.querySelector('.remote-conversation-view.route-panel--active').getBoundingClientRect().width`, decodeNumber), `Focus host ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)
+          }
           continue
         }
         expect(geometry.width, `${view} ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)

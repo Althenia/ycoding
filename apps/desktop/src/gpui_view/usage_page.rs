@@ -1562,8 +1562,7 @@ fn render(
                         let row_focus = row_focus.clone();
                         let scroll = scroll.clone();
                         let position = row_focus
-                            .iter()
-                            .position(|(row, _)| *row == index)
+                            .binary_search_by_key(&index, |(row, _)| *row)
                             .expect("retained rows have a focus handle");
                         let focus = row_focus[position].1.clone();
                         action_button_with_context(

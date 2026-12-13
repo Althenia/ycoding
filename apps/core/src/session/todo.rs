@@ -4,8 +4,9 @@ use ycoding_schema::{
     DomainEncode, JsonValue, LosslessString, ObjectEncoder, session, session_todo, stringify_json,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, TableSpec,
+    Error, KeyPart, TableSpec,
     session::{SessionTable, Todo as TodoRow, TodoState, TodoStateTable, TodoTable},
+    tuple_key,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -17,11 +18,13 @@ pub struct Todo {
 
 impl Service {
     pub fn todos(&self, id: &session::Id) -> Result<Vec<Todo>, Error> {
-        Self::todos_in(&self.client.snapshot()?, id)
+        self.pipeline.todos_now(&self.client, id)
     }
 
     pub async fn todos_staged_async(&self, id: &session::Id) -> Result<Vec<Todo>, Error> {
-        Ok(self.pipeline.todos(id).await?.as_ref().clone())
+        Ok(std::sync::Arc::unwrap_or_clone(
+            self.pipeline.todos(id).await?,
+        ))
     }
 
     pub(super) fn todos_in(
@@ -86,21 +89,33 @@ impl Service {
                         message: "Session not found",
                     });
                 }
-                for stale in tx.index_range::<TodoTable>(
-                    "session_todo_session_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&primary),
-                        order: IndexOrder::Ascending,
-                        after: None,
-                        limit: usize::MAX,
-                    },
-                )? {
-                    tx.delete::<TodoTable>(&TodoTable::primary_key(&stale.record))?;
+                let position_key =
+                    |position| tuple_key(&[KeyPart::String(&session_id), KeyPart::I64(position)]);
+                let mut tail = rows.len() as i64;
+                while tx.delete::<TodoTable>(&position_key(tail))? {
+                    tail += 1;
+                }
+                let end = super::usage_read::upper(&primary);
+                let first = position_key(0);
+                let rest = position_key(tail);
+                for (start, stop) in [(&primary, &first), (&rest, &end)] {
+                    loop {
+                        let stale = tx.scan::<TodoTable>(
+                            Bound::Included(start),
+                            Bound::Excluded(stop),
+                            128,
+                        )?;
+                        let done = stale.len() < 128;
+                        for row in stale {
+                            tx.delete::<TodoTable>(&TodoTable::primary_key(&row))?;
+                        }
+                        if done {
+                            break;
+                        }
+                    }
                 }
                 for (todo, position) in &rows {
-                    TodoTable::insert(
+                    TodoTable::put(
                         tx,
                         &TodoRow {
                             session_id: session_id.clone(),

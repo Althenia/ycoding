@@ -5,6 +5,8 @@ import {
   decodeLossless,
   encodeLossless,
   FrameSchema,
+  EventRecordSchema,
+  TrackEventFragmentSchema,
   ControlSchema,
   ResultSchema,
   ScopeSchema,
@@ -230,12 +232,16 @@ type TrackPublisher = {
   readonly agentRequestID: number
   receiptID?: string
   received?: bigint
+  fragmentOpen?: boolean
 }
 type LiveTrackUpstream =
   | TrackPublisher
   | { readonly mode: "legacy"; readonly agentRequestID?: string; readonly subscriptionID?: string; readonly epoch?: string }
 const maxResetDeltasPerBrowserTrack = 16
 const maxTrackFrameBytes: number = WireLimit.SERVER_FRAME_BYTES
+const maxPendingBytes: number = WireLimit.EVENT_WINDOW_BYTES
+const maxPieceBytes: number = WireLimit.BULK_PIECE_BYTES
+const maxRecordBytes: number = WireLimit.BULK_MESSAGE_BYTES
 type BrowserSubscribe = Extract<MoqTrackEvent, { type: "subscribe" }>
 type FanoutReceipt = {
   readonly ordinal: bigint
@@ -247,7 +253,17 @@ type FanoutReceipt = {
 type DeliveryLedger = {
   sent: bigint
   bytes: number
+  sourceBytes: number
+  waitingSince?: number
   readonly pending: { bytes: number; since: number; receipt?: FanoutReceipt }[]
+  readonly queued: QueuedDelivery[]
+}
+type DeliveryPiece = { bytes: Uint8Array; last: boolean }
+type QueuedDelivery = {
+  readonly frame: Frame
+  readonly receipt: FanoutReceipt
+  pieces?: Generator<DeliveryPiece, undefined>
+  next?: DeliveryPiece
 }
 type LiveTrackBrowser = {
   readonly requestID: number
@@ -284,6 +300,8 @@ type Peer = {
   subscriptions: Map<string, PeerSubscription>
   outgoingBulk: Set<string>
   trackDeliveries: Map<string, DeliveryLedger>
+  lastDelivery?: string
+  resuming?: Promise<void>
 }
 type Admission = {
   peer: Peer
@@ -374,14 +392,92 @@ export function createRelay(deps: RelayDeps) {
   function releaseTrackSlot(count: number) {
     if (count > 0) budget.release(count * RelayLimits.forwardingMetadataBytes)
   }
-  function reserveDelivery(browser: Peer, ledger: DeliveryLedger, size: number) {
-    if (ledger.bytes + size > browser.connection.budgets.trackEventWindowBytes) return false
+  function deliverySlots(browser: Peer) {
     let slots = browser.connection.budgets.eventQueueCount
-    for (const active of browser.trackDeliveries.values()) slots -= active.pending.length
-    if (slots <= 0 || !reserveTrackSlot(1)) return false
-    if (browser.connection.reserveDynamicSend(size)) return true
-    releaseTrackSlot(1)
-    return false
+    for (const active of browser.trackDeliveries.values()) slots -= active.pending.length + active.queued.length
+    return slots
+  }
+  function queueDelivery(browser: Peer, id: string, frame: Frame, receipt: FanoutReceipt) {
+    const ledger: DeliveryLedger = browser.trackDeliveries.get(id) ?? { sent: 0n, bytes: 0, sourceBytes: 0, pending: [], queued: [] }
+    if (ledger.sourceBytes + receipt.bytes > browser.connection.budgets.trackEventWindowBytes ||
+        deliverySlots(browser) <= 0 || !budget.reserve(deliveryReservation(receipt.bytes))) return false
+    receipt.waiting++
+    ledger.sourceBytes += receipt.bytes
+    ledger.queued.push({ frame, receipt })
+    browser.trackDeliveries.set(id, ledger)
+    return true
+  }
+  function deliveryReservation(size: number) {
+    return RelayLimits.forwardingMetadataBytes + size * 3
+  }
+  function drainDelivery(browser: Peer, track: LiveTrack, downstream: LiveTrackBrowser) {
+    const id = downstream.receiptID
+    const ledger = id && browser.trackDeliveries.get(id)
+    if (!id || !ledger) return false
+    const input = ledger.queued[0]
+    if (!input) return false
+    const connectionID = browser.identity.connectionID
+    const cap = browser.connection.dynamicEventWindow
+    input.pieces ??= deliveryPieces(input.frame, browser.connection.connectionEpoch, id, ledger.sent + 1n, cap)
+    input.next ??= input.pieces.next().value
+    const piece = input.next
+    if (!piece) {
+      deps.publishDone?.(connectionID, downstream.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "event exceeds delivery window")
+      removeBrowserFromLiveTrack(track, connectionID, downstream.requestID)
+      pruneLiveTrackIfEmpty(track)
+      return false
+    }
+    const size = piece.bytes.byteLength
+    if ((deps.trackPendingBytes?.(connectionID, downstream.requestID) ?? 0) + size > maxPendingBytes) {
+      evictSlowTrackBrowser(track, connectionID, downstream)
+      pruneLiveTrackIfEmpty(track)
+      return false
+    }
+    if (ledger.bytes + size > cap || (!piece.last && deliverySlots(browser) <= 0) ||
+        !browser.connection.reserveDynamicSend(size)) {
+      ledger.waitingSince ??= deps.monotonic()
+      return false
+    }
+    if (!reserveTrackSlot(1)) {
+      browser.connection.releaseDynamicSend(size)
+      evictSlowTrackBrowser(track, connectionID, downstream)
+      pruneLiveTrackIfEmpty(track)
+      return false
+    }
+    if (!deps.sendTrack?.(connectionID, downstream.requestID, piece.bytes, { subgroup: 0, priority: 1 })) {
+      browser.connection.releaseDynamicSend(size)
+      releaseTrackSlot(1)
+      removeBrowserFromLiveTrack(track, connectionID, downstream.requestID)
+      pruneLiveTrackIfEmpty(track)
+      return false
+    }
+    ledger.sent++
+    ledger.waitingSince = undefined
+    ledger.bytes += size
+    ledger.pending.push({ bytes: size, since: deps.monotonic(), receipt: piece.last ? input.receipt : undefined })
+    browser.lastDelivery = id
+    input.next = undefined
+    if (piece.last) {
+      ledger.queued.shift()
+      budget.release(deliveryReservation(input.receipt.bytes))
+    }
+    return true
+  }
+  async function resumeDeliveries(browser: Peer) {
+    if (!alive(browser) || ![...browser.trackDeliveries.values()].some((ledger) => ledger.queued.length)) return
+    const source = agent
+    if (!source || !(await authorize(source)) || !(await authorize(browser)) || source !== agent || !alive(source)) return
+    const connectionID = browser.identity.connectionID
+    const ready = [...liveTracks.values()].flatMap((track) => {
+      const downstream = track.browsers.get(connectionID)
+      return downstream?.receiptID ? [{ track, downstream }] : []
+    })
+    const skip = ready.findIndex((entry) => entry.downstream.receiptID === browser.lastDelivery) + 1
+    ready.push(...ready.splice(0, skip))
+    while (ready.length) {
+      const current = ready.shift()!
+      if (drainDelivery(browser, current.track, current.downstream)) ready.push(current)
+    }
   }
   function settleDelivery(receipt: FanoutReceipt, consumed: boolean) {
     receipt.waiting--
@@ -393,13 +489,18 @@ export function createRelay(deps: RelayDeps) {
   }
   function creditDelivery(browser: Peer, ledger: DeliveryLedger, through: bigint) {
     const credited = ledger.sent - BigInt(ledger.pending.length)
-    if (through <= credited || through > ledger.sent) return
+    if (through <= credited || through > ledger.sent) return false
     const released = ledger.pending.splice(0, Number(through - credited))
     const bytes = released.reduce((sum, item) => sum + item.bytes, 0)
     ledger.bytes -= bytes
     browser.connection.releaseDynamicSend(bytes)
     releaseTrackSlot(released.length)
-    for (const item of released) if (item.receipt) settleDelivery(item.receipt, true)
+    for (const item of released) {
+      if (!item.receipt) continue
+      ledger.sourceBytes -= item.receipt.bytes
+      settleDelivery(item.receipt, true)
+    }
+    return true
   }
   function releaseDelivery(browserID: string, downstream: LiveTrackBrowser) {
     if (!downstream.receiptID) return
@@ -410,6 +511,19 @@ export function createRelay(deps: RelayDeps) {
     if (ledger.bytes) browser.connection.releaseDynamicSend(ledger.bytes)
     releaseTrackSlot(ledger.pending.length)
     for (const item of ledger.pending) if (item.receipt) settleDelivery(item.receipt, false)
+    for (const input of ledger.queued) {
+      budget.release(deliveryReservation(input.receipt.bytes))
+      settleDelivery(input.receipt, false)
+    }
+    if (ledger.bytes && !browser.resuming && [...browser.trackDeliveries.values()].some((active) => active.queued.length)) {
+      const resume = Promise.resolve().then(() => resumeDeliveries(browser)).finally(() => {
+        browser.resuming = undefined
+        deliveries.delete(resume)
+        flushAll()
+      })
+      browser.resuming = resume
+      deliveries.add(resume)
+    }
   }
   function deleteLiveTrack(trackKey: string) {
     const entry = liveTracks.get(trackKey)
@@ -445,9 +559,19 @@ export function createRelay(deps: RelayDeps) {
     return false
   }
   function pruneLiveTrackIfEmpty(entry: LiveTrack) {
-    if (liveTracks.get(entry.track) !== entry || entry.pendingBrowsers.size > 0 || entry.browsers.size > 0) return
+    if (liveTracks.get(entry.track) !== entry || entry.browsers.size > 0) return
+    if (entry.pendingBrowsers.size && entry.state === "pending") return
     if (entry.upstream?.mode === "tracks" && agent && alive(agent)) {
       deps.unsubscribeTrack?.(agent.identity.connectionID, entry.upstream.agentRequestID)
+      for (const [connectionID, pending] of entry.pendingBrowsers) {
+        const peer = peers.get(connectionID)
+        if (!peer || !alive(peer)) continue
+        const authKey = `${connectionID}:${pending.requestID}`
+        pendingAuthSubscribes.add(authKey)
+        const event: BrowserSubscribe = { type: "subscribe", track: entry.track, requestID: pending.requestID, receiptID: pending.receiptID }
+        const rejoin = resumeTrackSubscribe(peer, event, authKey).finally(() => deliveries.delete(rejoin))
+        deliveries.add(rejoin)
+      }
     }
     if (entry.upstream?.mode === "legacy" && entry.upstream.agentRequestID && agent && alive(agent))
       decisions(agent, agent.connection.cancel(entry.upstream.agentRequestID, deps.monotonic()))
@@ -459,13 +583,21 @@ export function createRelay(deps: RelayDeps) {
   function trackStallStart(browserID: string, downstream: LiveTrackBrowser) {
     const pending = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
     downstream.stalledSince = pending === 0 ? undefined : downstream.stalledSince ?? deps.monotonic()
-    const oldest = downstream.receiptID ? peers.get(browserID)?.trackDeliveries.get(downstream.receiptID)?.pending[0] : undefined
-    return Math.min(downstream.stalledSince ?? Infinity, oldest?.since ?? Infinity)
+    const ledger = downstream.receiptID ? peers.get(browserID)?.trackDeliveries.get(downstream.receiptID) : undefined
+    return Math.min(downstream.stalledSince ?? Infinity, ledger?.pending[0]?.since ?? Infinity, ledger?.waitingSince ?? Infinity)
+  }
+  function incompleteDelivery(track: LiveTrack, browser: Peer, active: LiveTrackBrowser) {
+    return (track.upstream?.mode === "tracks" && track.upstream.fragmentOpen === true) ||
+      Boolean(active.receiptID && browser.trackDeliveries.get(active.receiptID)?.queued.length)
   }
   function endTrackBrowsers(liveTrack: LiveTrack, code: number, reason: string) {
     for (const [browserID, active] of liveTrack.browsers) {
       const browser = peers.get(browserID)
       if (!browser || !alive(browser)) continue
+      if (code === MOQ_PUBLISH_DONE_TRACK_ENDED && incompleteDelivery(liveTrack, browser, active)) {
+        deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "incomplete delivery")
+        continue
+      }
       deps.publishDone?.(browserID, active.requestID, code, reason)
       if (!active.receiptID) decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
     }
@@ -1880,7 +2012,6 @@ export function createRelay(deps: RelayDeps) {
     liveTrack: LiveTrack, subgroup: number, bytes: Uint8Array, frame: Frame | undefined, receipt?: FanoutReceipt,
   ) {
     const priority = subgroup === 0 ? 1 : 2
-    const maxQueued: number = WireLimit.EVENT_WINDOW_BYTES
     for (const [browserID, downstream] of [...liveTrack.browsers]) {
       const browser = peers.get(browserID)
       if (!browser || !alive(browser)) {
@@ -1893,13 +2024,8 @@ export function createRelay(deps: RelayDeps) {
           (downstream.resetDeltas?.length ?? 0) >= maxResetDeltasPerBrowserTrack)) continue
       const pendingBefore = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
       const receiptID = downstream.receiptID
-      const ledger: DeliveryLedger | undefined = receiptID
-        ? browser.trackDeliveries.get(receiptID) ?? { sent: 0n, bytes: 0, pending: [] }
-        : undefined
-      const outgoing = receiptID && ledger
-        ? deliveryFrame(frame, browser.connection.connectionEpoch, receiptID, subgroup === 0 ? ledger.sent + 1n : undefined)
-        : bytes
       if (subgroup > 0) {
+        const outgoing = receiptID ? deliveryFrame(frame, browser.connection.connectionEpoch, receiptID) : bytes
         if (pendingBefore === 0 && outgoing) {
           deps.sendTrack?.(browserID, downstream.requestID, outgoing, { subgroup, priority })
           if (!deps.trackPendingBytes?.(browserID, downstream.requestID)) continue
@@ -1909,37 +2035,30 @@ export function createRelay(deps: RelayDeps) {
         downstream.resetDeltas.push(subgroup)
         continue
       }
-      if (!outgoing) {
+      if (receiptID && (!frame || !receipt)) {
         deps.publishDone?.(browserID, downstream.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "invalid event batch")
         removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
         continue
       }
-      const size = outgoing.byteLength
-      if (pendingBefore + size > maxQueued || (ledger && !reserveDelivery(browser, ledger, size))) {
+      if (!receiptID && pendingBefore + bytes.byteLength > maxPendingBytes) {
         evictSlowTrackBrowser(liveTrack, browserID, downstream)
         continue
       }
-      if (!deps.sendTrack?.(browserID, downstream.requestID, outgoing, { subgroup, priority })) {
-        if (ledger) {
-          browser.connection.releaseDynamicSend(size)
-          releaseTrackSlot(1)
+      if (receiptID && frame && receipt) {
+        if (!queueDelivery(browser, receiptID, frame, receipt)) {
+          evictSlowTrackBrowser(liveTrack, browserID, downstream)
+          continue
         }
+        while (drainDelivery(browser, liveTrack, downstream)) continue
+      } else if (!deps.sendTrack?.(browserID, downstream.requestID, bytes, { subgroup, priority })) {
         continue
-      }
-      const now = deps.monotonic()
-      if (receiptID && ledger) {
-        ledger.sent++
-        ledger.bytes += size
-        if (receipt) receipt.waiting++
-        ledger.pending.push({ bytes: size, since: now, receipt })
-        browser.trackDeliveries.set(receiptID, ledger)
       }
       const pendingAfter = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
-      if (pendingAfter > maxQueued) {
+      if (pendingAfter > maxPendingBytes) {
         evictSlowTrackBrowser(liveTrack, browserID, downstream)
         continue
       }
-      if (pendingAfter > 0) downstream.stalledSince ??= now
+      if (pendingAfter > 0) downstream.stalledSince ??= deps.monotonic()
       else downstream.stalledSince = undefined
     }
     pruneLiveTrackIfEmpty(liveTrack)
@@ -2009,17 +2128,7 @@ export function createRelay(deps: RelayDeps) {
     acceptedInterests.set(subscriptionID, scope)
     liveTrack.state = "active"
     liveTrack.upstream = { mode: "legacy", subscriptionID, epoch }
-    for (const [browserID, pending] of [...liveTrack.pendingBrowsers]) {
-      liveTrack.pendingBrowsers.delete(browserID)
-      const browser = peers.get(browserID)
-      if (!browser || !alive(browser)) {
-        releaseTrackSlot(1)
-        continue
-      }
-      liveTrack.browsers.set(browserID, pending)
-      deps.acceptTrack?.(browserID, pending.requestID, 1)
-    }
-    pruneLiveTrackIfEmpty(liveTrack)
+    acceptPendingBrowsers(liveTrack)
   }
   async function events(peer: Peer, entry: Extract<Decision, { type: "events" }>, fromTrackID?: string) {
     if (!(await authorize(peer)) || entry.ordinal === undefined) return
@@ -2250,21 +2359,19 @@ export function createRelay(deps: RelayDeps) {
     if (
       alive(peer) &&
       received.frame?.body.case === "control" &&
-      received.frame.body.value.kind.case === "credit" &&
-      received.frame.body.value.kind.value.trackId
+      received.frame.body.value.kind.case === "credit"
     ) {
       const credit = received.frame.body.value.kind.value
-      const ledger = peer.trackDeliveries.get(credit.trackId)
-      if (ledger && credit.ledger === LedgerClass.EVENT) creditDelivery(peer, ledger, credit.consumedThrough)
-      for (const item of [...forwards])
-        if (
-          item.to === peer &&
-          item.handedTrackID === credit.trackId &&
-          item.handedLedger === credit.ledger &&
-          item.handed !== undefined &&
-          item.handed <= credit.consumedThrough
-        )
-          releaseForward(item)
+      const ledger = credit.trackId && peer.trackDeliveries.get(credit.trackId)
+      const released = credit.trackId && !credit.trackId.startsWith("delivery:")
+        ? [...forwards].filter((item) => item.to === peer && item.handedTrackID === credit.trackId &&
+            item.handedLedger === credit.ledger && item.handed !== undefined && item.handed <= credit.consumedThrough)
+        : []
+      for (const item of released) releaseForward(item)
+      if (credit.ledger === LedgerClass.EVENT && (ledger
+        ? creditDelivery(peer, ledger, credit.consumedThrough)
+        : released.length || received.decisions.some((entry) => entry.type === "eventBatchReleased" && entry.consumed)))
+        await resumeDeliveries(peer)
     }
     if (
       !established &&
@@ -2616,6 +2723,14 @@ export function createRelay(deps: RelayDeps) {
       return
     }
     pendingAuthSubscribes.delete(authKey)
+    const previous = liveTracks.get(track)
+    const replacing = previous?.browsers.get(connectionID)
+    if (previous?.upstream?.mode === "tracks" && previous.browsers.size === 1 && replacing &&
+        (previous.upstream.fragmentOpen || (replacing.receiptID && peer.trackDeliveries.get(replacing.receiptID)?.sourceBytes))) {
+      deps.publishDone?.(connectionID, replacing.requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "superseded")
+      removeBrowserFromLiveTrack(previous, connectionID, replacing.requestID)
+      pruneLiveTrackIfEmpty(previous)
+    }
     const existing = liveTracks.get(track)
     const alreadyMember = existing !== undefined && (existing.browsers.has(connectionID) || existing.pendingBrowsers.has(connectionID))
     const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
@@ -2632,17 +2747,16 @@ export function createRelay(deps: RelayDeps) {
       }
       const prevActive = existing.browsers.get(connectionID)
       if (prevActive) {
-        deps.publishDone?.(connectionID, prevActive.requestID, MOQ_PUBLISH_DONE_TRACK_ENDED, "superseded")
+        const code = incompleteDelivery(existing, peer, prevActive) ? MOQ_PUBLISH_DONE_TOO_FAR_BEHIND : MOQ_PUBLISH_DONE_TRACK_ENDED
+        deps.publishDone?.(connectionID, prevActive.requestID, code, "superseded")
+        existing.browsers.delete(connectionID)
         releaseDelivery(connectionID, prevActive)
-        existing.browsers.set(connectionID, downstream)
-        deps.acceptTrack?.(connectionID, requestID, 1)
-        return
       }
-      if (!reserveTrackSlot(1)) {
+      if (!prevActive && !reserveTrackSlot(1)) {
         deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "limit")
         return
       }
-      if (existing.state === "active") {
+      if (existing.state === "active" && !(existing.upstream?.mode === "tracks" && existing.upstream.fragmentOpen)) {
         existing.browsers.set(connectionID, downstream)
         deps.acceptTrack?.(connectionID, requestID, 1)
         if (existing.upstream?.mode === "legacy") {
@@ -2752,10 +2866,25 @@ export function createRelay(deps: RelayDeps) {
       }
       await new Promise<void>((resolve) => agentWaiters.add(resolve))
     }
+    await resumeTrackSubscribe(peer, event, authKey)
+  }
+  async function resumeTrackSubscribe(peer: Peer, event: BrowserSubscribe, authKey: string) {
     await inLane(ingressLane(peer.identity.connectionID), async () => {
       if (pendingAuthSubscribes.has(authKey) && alive(peer)) await handleBrowserSubscribe(peer, event)
     })
     flushAll()
+  }
+  function acceptPendingBrowsers(liveTrack: LiveTrack) {
+    for (const [browserID, pending] of liveTrack.pendingBrowsers) {
+      liveTrack.pendingBrowsers.delete(browserID)
+      if (!alivePeer(browserID)) {
+        releaseTrackSlot(1)
+        continue
+      }
+      liveTrack.browsers.set(browserID, pending)
+      deps.acceptTrack?.(browserID, pending.requestID, 1)
+    }
+    pruneLiveTrackIfEmpty(liveTrack)
   }
   async function receiveTrackEvent(connectionID: string, event: MoqTrackEvent) {
     const peer = peers.get(connectionID)
@@ -2800,17 +2929,7 @@ export function createRelay(deps: RelayDeps) {
         return
       }
       liveTrack.state = "active"
-      for (const [browserID, pending] of [...liveTrack.pendingBrowsers]) {
-        liveTrack.pendingBrowsers.delete(browserID)
-        const browser = peers.get(browserID)
-        if (!browser || !alive(browser)) {
-          releaseTrackSlot(1)
-          continue
-        }
-        liveTrack.browsers.set(browserID, pending)
-        deps.acceptTrack?.(browserID, pending.requestID, 1)
-      }
-      pruneLiveTrackIfEmpty(liveTrack)
+      acceptPendingBrowsers(liveTrack)
       flushAll()
       return
     }
@@ -2879,9 +2998,10 @@ export function createRelay(deps: RelayDeps) {
       return
     }
     const reliable = trackFrame.subgroup === 0
-    const frame = reliable || [...liveTrack.browsers.values()].some((item) => item.receiptID)
+    const decoded = reliable || [...liveTrack.browsers.values()].some((item) => item.receiptID)
       ? decodeTrackFrame(trackFrame.bytes)
       : undefined
+    const frame = decoded?.frame
     const batch = frame?.body.case === "eventBatch" ? frame.body.value : undefined
     const keyed = batch?.subscriptionId.startsWith("delivery:")
     const key = `delivery:${trackFrame.wireRequestID ?? trackFrame.requestID}`
@@ -2907,8 +3027,13 @@ export function createRelay(deps: RelayDeps) {
     const legacyBytes = keyed && frame && batch && [...liveTrack.browsers.values()].some((browser) => !browser.receiptID)
       ? encodeStrict(FrameSchema, { ...frame, body: { case: "eventBatch", value: { ...batch, subscriptionId: `track:${liveTrack.track}` } } })
       : trackFrame.bytes
+    if (reliable && decoded?.fragmentOpen) upstream.fragmentOpen = true
     await fanOutTrackBytes(liveTrack, trackFrame.subgroup, legacyBytes, frame, receipt)
     if (receipt && peer === agent && alive(peer) && liveTracks.get(liveTrack.track) === liveTrack) {
+      if (upstream.fragmentOpen && !decoded?.fragmentOpen) {
+        upstream.fragmentOpen = undefined
+        acceptPendingBrowsers(liveTrack)
+      }
       if (!reserveTrackSlot(1)) return fail()
       liveTrack.receipts ??= []
       liveTrack.receipts.push(receipt)
@@ -2954,7 +3079,7 @@ export function createRelay(deps: RelayDeps) {
           const pending = deps.trackPendingBytes?.(browserID, browser.requestID) ?? 0
           const ledger = browser.receiptID ? peers.get(browserID)?.trackDeliveries.get(browser.receiptID) : undefined
           if (pending === 0) browser.stalledSince = undefined
-          if (pending > 0 || browser.stalledSince !== undefined || ledger?.pending.length) return undefined
+          if (pending > 0 || browser.stalledSince !== undefined || ledger?.pending.length || ledger?.queued.length) return undefined
           browsers.push([browserID, {
             requestID: browser.requestID,
             ...(browser.receiptID ? { receiptID: browser.receiptID, sent: ledger?.sent ?? 0n } : {}),
@@ -3071,7 +3196,7 @@ export function createRelay(deps: RelayDeps) {
           if (!browser || browser.identity.role !== "client" || browser.trackDeliveries.has(item.receiptID) ||
               item.receiptID !== `delivery:${item.requestID}` || typeof item.sent !== "bigint" || item.sent < 0n)
             throw new Error("relay snapshot")
-          browser.trackDeliveries.set(item.receiptID, { sent: item.sent, bytes: 0, pending: [] })
+          browser.trackDeliveries.set(item.receiptID, { sent: item.sent, bytes: 0, sourceBytes: 0, pending: [], queued: [] })
         }
         liveTracks.set(savedTrack.track, liveTrack)
         if (savedTrack.upstream.mode === "tracks")
@@ -3330,9 +3455,74 @@ function wireTrackID(scope: Scope | undefined, subscriptionID: string, isLog: bo
 }
 function decodeTrackFrame(bytes: Uint8Array) {
   try {
-    return decodeCompatible(FrameSchema, bytes)
+    const frame = decodeCompatible(FrameSchema, bytes)
+    if (frame.body.case === "eventBatch") {
+      for (const record of frame.body.value.events) {
+        if (record.event?.typeName !== TrackEventFragmentSchema.typeName) continue
+        const piece = decodeCompatible(TrackEventFragmentSchema, record.event.payload)
+        if (frame.body.value.events.length !== 1 || record.durable || !piece.data.length || piece.data.length > maxPieceBytes ||
+            piece.totalBytes > maxRecordBytes || piece.offset + piece.data.length > piece.totalBytes) return undefined
+        return { frame, fragmentOpen: piece.offset + piece.data.length < piece.totalBytes }
+      }
+    }
+    return { frame, fragmentOpen: false }
   } catch {
     return undefined
+  }
+}
+function* deliveryPieces(frame: Frame, epoch: string, id: string, ordinal: bigint, window: number): Generator<DeliveryPiece, undefined> {
+  if (frame.body.case !== "eventBatch" || !frame.body.value.events.length) return
+  const cap = Math.min(window, WireLimit.EVENT_BATCH_BYTES, WireLimit.SERVER_FRAME_BYTES)
+  const whole = deliveryFrame(frame, epoch, id, ordinal)
+  if (whole && whole.length <= cap) {
+    yield { bytes: whole, last: true }
+    return
+  }
+  const batch = frame.body.value
+  for (const [index, record] of batch.events.entries()) {
+    if (!record.event) return
+    const last = index === batch.events.length - 1
+    const single = (item: typeof record) => deliveryFrame({
+      ...frame, body: { case: "eventBatch", value: { ...batch, events: [item] } },
+    }, epoch, id, ordinal)
+    if (batch.events.length > 1) {
+      const bytes = single(record)
+      if (bytes && bytes.length <= cap) {
+        yield { bytes, last }
+        ordinal++
+        continue
+      }
+    }
+    const fragment = record.event.typeName === TrackEventFragmentSchema.typeName
+      ? decodeCompatible(TrackEventFragmentSchema, record.event.payload) : undefined
+    const data = fragment?.data ?? encodeStrict(EventRecordSchema, record)
+    const totalBytes = fragment?.totalBytes ?? data.length
+    if (!data.length || totalBytes > maxRecordBytes) return
+    let offset = 0
+    let pieceCap = Math.min(maxPieceBytes, cap)
+    while (offset < data.length) {
+      let count = Math.min(data.length - offset, pieceCap)
+      for (;;) {
+        if (count <= 0) return
+        const piece = create(TrackEventFragmentSchema, {
+          totalBytes, offset: (fragment?.offset ?? 0) + offset, data: data.subarray(offset, offset + count),
+        })
+        const bytes = single(create(EventRecordSchema, {
+          eventId: record.eventId, createdMs: record.createdMs,
+          event: { typeName: TrackEventFragmentSchema.typeName, payload: encodeStrict(TrackEventFragmentSchema, piece) },
+        }))
+        if (!bytes) return
+        if (bytes.length <= cap) {
+          pieceCap = count
+          offset += count
+          yield { bytes, last: last && offset === data.length }
+          ordinal++
+          break
+        }
+        if (count <= 1) return
+        count = Math.max(1, count - (bytes.length - cap))
+      }
+    }
   }
 }
 function deliveryFrame(frame: Frame | undefined, connectionEpoch: string, subscriptionId: string, deliveryOrdinal?: bigint) {

@@ -787,13 +787,43 @@ pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered
     }
 }
 
-fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
-    let Some(page) = app
-        .composer
+fn subagent_page(app: &App) -> Option<&crate::composer::Page> {
+    app.composer
         .page
         .as_ref()
-        .filter(|page| app.id.as_deref() == Some(page.parent.as_str()))
-    else {
+        .filter(|page| app.id.as_ref() == Some(&page.parent))
+}
+
+fn has_question(task: &Value) -> bool {
+    field(&task["question"], "text").is_some_and(|text| !text.trim().is_empty())
+}
+
+pub(crate) fn subagent_clock_visible(app: &App, width: usize) -> bool {
+    if !matches!(app.modal, crate::session::Modal::None)
+        || placement(app, width).is_none()
+        || !app.settings.builtin_enabled("internal:sidebar-subagents")
+    {
+        return false;
+    }
+    let Some(page) = subagent_page(app) else {
+        return false;
+    };
+    (app.rail.expanded.contains(&Section::Subagents)
+        || page.summary["waiting"].as_u64().map_or_else(
+            || page.tasks.iter().any(has_question),
+            |waiting| waiting > 0,
+        ))
+        && page.tasks.iter().any(|task| {
+            !has_question(task)
+                && matches!(
+                    field(task, "state"),
+                    Some("starting" | "running" | "cancelling")
+                )
+        })
+}
+
+fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
+    let Some(page) = subagent_page(app) else {
         return;
     };
     let count = |key: &str, test: &dyn Fn(&Value) -> bool| {
@@ -801,13 +831,11 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
             .as_u64()
             .unwrap_or_else(|| page.tasks.iter().filter(|task| test(task)).count() as u64)
     };
-    let question =
-        |task: &Value| field(&task["question"], "text").is_some_and(|text| !text.trim().is_empty());
     let total = count("total", &|_| true);
     if page.tasks.is_empty() && total == 0 {
         return;
     }
-    let waiting = count("waiting", &question);
+    let waiting = count("waiting", &has_question);
     let running = count("running", &|task| task["state"] == "running");
     let mut summary = format!("{running}/{total} running");
     if waiting > 0 {
@@ -825,16 +853,11 @@ fn subagents(builder: &mut Builder, app: &App, expanded: bool) {
         return;
     }
     builder.blank();
-    subagent_tasks(builder, page, total, &question);
+    subagent_tasks(builder, page, total);
     builder.blank();
 }
 
-fn subagent_tasks(
-    builder: &mut Builder,
-    page: &crate::composer::Page,
-    total: u64,
-    question: &impl Fn(&Value) -> bool,
-) {
+fn subagent_tasks(builder: &mut Builder, page: &crate::composer::Page, total: u64) {
     let pinned = page
         .tasks
         .iter()
@@ -849,7 +872,7 @@ fn subagent_tasks(
         .iter()
         .filter(|task| !task["pinnedAt"].is_number());
     for task in pinned.iter().copied().chain(remaining) {
-        let blocked = question(task);
+        let blocked = has_question(task);
         let description = field(task, "description").unwrap_or_default().trim();
         let label = format!("{} {description}", if blocked { "?" } else { "◦" });
         let label = if label.trim().is_empty() {

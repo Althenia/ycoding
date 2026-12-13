@@ -1,16 +1,84 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde_json::Value;
-use ycoding_client::live_deltas::{DeltaPart, LiveOverlay};
+use ycoding_client::live_deltas::{DeltaKey, DeltaPart, LiveOverlay};
 
 use crate::ui;
 
 const MAX_ORDINAL_PARTS: usize = 64;
 
+fn event_parts(value: &Value) -> Option<(&str, &str, &Value)> {
+    let event = value
+        .get("event")
+        .filter(|event| event.is_object())
+        .unwrap_or(value);
+    let raw_kind = event
+        .get("type")
+        .or_else(|| event.get("typeName"))
+        .and_then(Value::as_str)?;
+    let kind = raw_kind.strip_suffix(".1").unwrap_or(raw_kind);
+    let payload = event
+        .get("properties")
+        .or_else(|| event.get("data"))
+        .or_else(|| event.get("payload"))
+        .unwrap_or(event);
+    let session_id = payload
+        .get("sessionID")
+        .or_else(|| payload.get("session_id"))
+        .or_else(|| {
+            value
+                .get("durable")
+                .or_else(|| event.get("durable"))
+                .and_then(|durable| {
+                    durable
+                        .get("aggregateID")
+                        .or_else(|| durable.get("aggregate_id"))
+                })
+        })
+        .and_then(Value::as_str)?;
+
+    Some((kind, session_id, payload))
+}
+
+pub(crate) fn is_fragment(value: &Value) -> bool {
+    matches!(
+        event_parts(value),
+        Some((
+            "session.text.delta"
+                | "session.reasoning.delta"
+                | "session.tool.input.delta"
+                | "session.tool.progress",
+            _,
+            _
+        ))
+    )
+}
+
+pub(crate) fn settles_fragment(value: &Value, selected: &str) -> bool {
+    let Some((kind, session, _)) = event_parts(value) else {
+        return false;
+    };
+    session == selected
+        && matches!(
+            kind,
+            "session.text.ended"
+                | "session.reasoning.ended"
+                | "session.tool.input.ended"
+                | "session.tool.called"
+                | "session.tool.success"
+                | "session.tool.failed"
+                | "session.step.ended"
+                | "session.step.failed"
+                | "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+        )
+}
+
 #[derive(Default)]
 pub(crate) struct TranscriptOverlay {
     inner: LiveOverlay,
-    active_messages: BTreeMap<String, BTreeSet<String>>,
+    active_messages: BTreeMap<String, BTreeMap<String, Vec<DeltaKey>>>,
     tool_names: BTreeMap<(String, String, String), String>,
     tool_executed: BTreeMap<(String, String, String), bool>,
 }
@@ -23,92 +91,27 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn observe_event(&mut self, value: &Value, selected: Option<&str>) -> bool {
-        let event = value
-            .get("event")
-            .filter(|event| event.is_object())
-            .unwrap_or(value);
-        let Some(raw_kind) = event
-            .get("type")
-            .or_else(|| event.get("typeName"))
-            .and_then(Value::as_str)
-        else {
+        let Some((kind, session_id, payload)) = event_parts(value) else {
             return false;
         };
-        let kind = raw_kind.strip_suffix(".1").unwrap_or(raw_kind);
-        let payload = event
-            .get("properties")
-            .or_else(|| event.get("data"))
-            .or_else(|| event.get("payload"))
-            .unwrap_or(event);
-        let Some(session_id) = payload
-            .get("sessionID")
-            .or_else(|| payload.get("session_id"))
-            .or_else(|| {
-                value.get("durable").and_then(|durable| {
-                    durable
-                        .get("aggregateID")
-                        .or_else(|| durable.get("aggregate_id"))
-                })
-            })
-            .and_then(Value::as_str)
-        else {
+        if selected != Some(session_id) {
             return false;
-        };
-
+        }
         match kind {
-            "session.text.delta" => {
-                let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
-                else {
+            "session.text.delta" | "session.reasoning.delta" => {
+                let (Some(message_id), Some(ordinal), Some(delta)) = (
+                    payload.get("assistantMessageID").and_then(Value::as_str),
+                    payload.get("ordinal").and_then(Value::as_u64),
+                    payload.get("delta").and_then(Value::as_str),
+                ) else {
                     return false;
                 };
-                let Some(ordinal) = payload.get("ordinal").and_then(Value::as_u64) else {
-                    return false;
+                let part = if kind == "session.text.delta" {
+                    DeltaPart::Text(ordinal as usize)
+                } else {
+                    DeltaPart::Reasoning(ordinal as usize)
                 };
-                let Some(delta) = payload.get("delta").and_then(Value::as_str) else {
-                    return false;
-                };
-                if self
-                    .inner
-                    .apply_delta(
-                        session_id,
-                        message_id,
-                        DeltaPart::Text(ordinal as usize),
-                        delta,
-                        false,
-                    )
-                    .is_some()
-                {
-                    self.track_message(session_id, message_id);
-                    return selected == Some(session_id);
-                }
-                false
-            }
-            "session.reasoning.delta" => {
-                let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
-                else {
-                    return false;
-                };
-                let Some(ordinal) = payload.get("ordinal").and_then(Value::as_u64) else {
-                    return false;
-                };
-                let Some(delta) = payload.get("delta").and_then(Value::as_str) else {
-                    return false;
-                };
-                if self
-                    .inner
-                    .apply_delta(
-                        session_id,
-                        message_id,
-                        DeltaPart::Reasoning(ordinal as usize),
-                        delta,
-                        false,
-                    )
-                    .is_some()
-                {
-                    self.track_message(session_id, message_id);
-                    return selected == Some(session_id);
-                }
-                false
+                self.apply_fragment(session_id, message_id, part, delta)
             }
             "session.tool.input.started" => {
                 if let (Some(message_id), Some(call_id), Some(name)) = (
@@ -139,21 +142,12 @@ impl TranscriptOverlay {
                 let Some(delta) = payload.get("delta").and_then(Value::as_str) else {
                     return false;
                 };
-                if self
-                    .inner
-                    .apply_delta(
-                        session_id,
-                        message_id,
-                        DeltaPart::ToolInput(call_id.to_owned()),
-                        delta,
-                        false,
-                    )
-                    .is_some()
-                {
-                    self.track_message(session_id, message_id);
-                    return selected == Some(session_id);
-                }
-                false
+                self.apply_fragment(
+                    session_id,
+                    message_id,
+                    DeltaPart::ToolInput(call_id.to_owned()),
+                    delta,
+                )
             }
             "session.tool.progress" => {
                 let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
@@ -174,21 +168,12 @@ impl TranscriptOverlay {
                     );
                 }
                 let progress = tool_progress_text(payload);
-                if self
-                    .inner
-                    .apply_delta(
-                        session_id,
-                        message_id,
-                        DeltaPart::ToolProgress(call_id.to_owned()),
-                        &progress,
-                        true,
-                    )
-                    .is_some()
-                {
-                    self.track_message(session_id, message_id);
-                    return selected == Some(session_id);
-                }
-                false
+                self.apply_fragment(
+                    session_id,
+                    message_id,
+                    DeltaPart::ToolProgress(call_id.to_owned()),
+                    &progress,
+                )
             }
             "session.text.ended" => {
                 if let (Some(message_id), Some(ordinal)) = (
@@ -253,7 +238,7 @@ impl TranscriptOverlay {
             | "session.execution.failed"
             | "session.execution.interrupted" => {
                 if let Some(messages) = self.active_messages.remove(session_id) {
-                    for message_id in messages {
+                    for message_id in messages.into_keys() {
                         self.inner.settle_message(session_id, &message_id);
                     }
                 }
@@ -341,13 +326,15 @@ impl TranscriptOverlay {
         let Some(message_ids) = self.active_messages.get(session_id) else {
             return;
         };
-        for message_id in message_ids {
-            let buffers: Vec<(&DeltaPart, &str)> =
-                self.inner.message_buffers(session_id, message_id).collect();
-            if buffers.is_empty() {
+        for (message_id, order) in message_ids {
+            let mut buffers = order
+                .iter()
+                .filter_map(|key| self.inner.buffer(key).map(|content| (&key.part, content)))
+                .peekable();
+            if buffers.peek().is_none() {
                 continue;
             }
-            let position = if let Some(index) = messages.iter().position(|m| m.id == *message_id) {
+            let position = if let Some(index) = messages.iter().rposition(|m| m.id == *message_id) {
                 index
             } else {
                 messages.push(ui::Message {
@@ -386,15 +373,15 @@ impl TranscriptOverlay {
                     }
                 }
             }
-            message.text = message
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    ui::MessagePart::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            message.text.clear();
+            let mut separator = "";
+            for part in &message.parts {
+                if let ui::MessagePart::Text(text) = part {
+                    message.text.push_str(separator);
+                    message.text.push_str(text);
+                    separator = "\n";
+                }
+            }
         }
     }
 
@@ -413,11 +400,38 @@ impl TranscriptOverlay {
         self.tool_executed.clear();
     }
 
-    fn track_message(&mut self, session_id: &str, message_id: &str) {
-        self.active_messages
+    fn apply_fragment(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        part: DeltaPart,
+        delta: &str,
+    ) -> bool {
+        let replace = matches!(part, DeltaPart::ToolProgress(_));
+        if self
+            .inner
+            .apply_delta(session_id, message_id, part.clone(), delta, replace)
+            .is_none()
+        {
+            return false;
+        }
+        if self
+            .active_messages
+            .get(session_id)
+            .and_then(|messages| messages.get(message_id))
+            .is_some_and(|order| order.iter().rev().any(|key| key.part == part))
+        {
+            return true;
+        }
+        let order = self
+            .active_messages
             .entry(session_id.to_owned())
             .or_default()
-            .insert(message_id.to_owned());
+            .entry(message_id.to_owned())
+            .or_default();
+        order.retain(|key| self.inner.buffer(key).is_some());
+        order.push(DeltaKey::new(session_id, message_id, part));
+        true
     }
 
     fn settle_message(&mut self, session_id: &str, message_id: &str) {
@@ -430,6 +444,8 @@ impl TranscriptOverlay {
         }
         self.tool_names
             .retain(|(sid, mid, _), _| sid != session_id || mid != message_id);
+        self.tool_executed
+            .retain(|(sid, mid, _), _| sid != session_id || mid != message_id);
     }
 }
 
@@ -441,7 +457,7 @@ fn apply_text_part(parts: &mut Vec<ui::MessagePart>, ordinal: usize, content: &s
     for part in parts.iter_mut() {
         if let ui::MessagePart::Text(existing) = part {
             if seen == ordinal {
-                *existing = content.to_owned();
+                content.clone_into(existing);
                 return;
             }
             seen += 1;
@@ -611,6 +627,47 @@ fn tool_progress_text(payload: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_desktop_coalesced_parts_keep_first_seen_order_across_publications() {
+        let mut overlay = TranscriptOverlay::default();
+        let mut messages = Vec::new();
+        for (kind, ordinal, delta) in [
+            ("session.reasoning.delta.1", 0, "Checking"),
+            ("session.text.delta.1", 0, "First"),
+            ("session.reasoning.delta.1", 0, " inputs"),
+            ("session.reasoning.delta.1", 1, "Verifying"),
+            ("session.text.delta.1", 1, "Second"),
+        ] {
+            let event = json!({"type":kind,"data":{"sessionID":"ses_1","assistantMessageID":"msg_1","ordinal":ordinal,"delta":delta}});
+            assert!(overlay.observe_event(&event, Some("ses_1")));
+        }
+        for _ in 0..2 {
+            overlay.apply_to_messages("ses_1", &mut messages);
+            assert_eq!(messages.len(), 1);
+            let parts = &messages[0].parts;
+            assert!(
+                matches!(parts.as_slice(), [
+                ui::MessagePart::Reasoning(check), ui::MessagePart::Text(first),
+                ui::MessagePart::Reasoning(verify), ui::MessagePart::Text(second),
+            ] if check.text == "Checking inputs" && first == "First" && verify.text == "Verifying" && second == "Second"),
+                "{parts:?}"
+            );
+            assert_eq!(messages[0].text, "First\nSecond");
+        }
+    }
+
+    #[test]
+    fn stream_performance_background_fragments_do_not_occupy_the_selected_overlay() {
+        let mut overlay = TranscriptOverlay::default();
+        let fragment = |id| json!({"type":"session.text.delta.1","data":{"sessionID":id,"assistantMessageID":"msg_1","ordinal":0,"delta":"part"}});
+        assert!(overlay.observe_event(&fragment("selected"), Some("selected")));
+        assert!(!overlay.observe_event(&fragment("other"), Some("selected")));
+        assert!(!overlay.has_live_messages("other"));
+        let mut messages = Vec::new();
+        overlay.apply_to_messages("selected", &mut messages);
+        assert_eq!(messages[0].text, "part");
+    }
 
     #[test]
     fn shell_activity_is_safe_before_and_after_the_input_finishes_streaming() {

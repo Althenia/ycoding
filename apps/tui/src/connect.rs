@@ -1179,6 +1179,13 @@ pub(crate) fn settle(app: &mut App, response: Response) {
     }
 }
 
+pub(crate) fn poll_at(app: &mut App) -> Option<std::time::Instant> {
+    match &current(app)?.stage {
+        Stage::Authorize(authorize) => crate::authorize::poll_at(authorize),
+        _ => None,
+    }
+}
+
 pub(crate) fn due(app: &mut App) -> Option<crate::services::Request> {
     match &mut current(app)?.stage {
         Stage::Authorize(authorize) => crate::authorize::due(authorize),

@@ -2,11 +2,49 @@ import { expect, test } from "bun:test"
 import { applySessionEvent, createSessionView, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { foldRecallEvents } from "../presentation/cue-recall"
-import { transcriptRows } from "./transcript-rows"
+import { outputFirstMessages, promptUnits } from "./prompt-units"
+import { transcriptHistory, transcriptRows, type TranscriptRow } from "./transcript-rows"
 
 const decision = (requestID: string, created: number, reply: GuardrailDecisionView["reply"] = "reject"): GuardrailDecisionView => ({ sessionID: "ses_a", requestID, created, reply })
 const user = (id: string, created: number): Extract<RemoteMessageView, { kind: "user" }> => ({ kind: "user", id, created, text: id, state: "consumed" })
 const keys = (messages: readonly RemoteMessageView[], decisions: readonly GuardrailDecisionView[]) => transcriptRows(messages, decisions).map((row) => row.id)
+
+test("a streamed tail changes only its own rendered message across 100 folded prompt units", () => {
+  const history = Array.from({ length: 100 }, (_, index) => [user(`u${index}`, index * 2 + 1), {
+    kind: "assistant", id: `a${index}`, created: index * 2 + 2, completed: index * 2 + 3,
+    parts: [{ kind: "reasoning", ordinal: 0, text: "thinking" }, { kind: "text", ordinal: 1, text: `**Reply ${index}**` }],
+  }] as const).flat()
+  const tail = { kind: "assistant", id: "tail", created: 202, parts: [{ kind: "text", ordinal: 0, text: "One" }] } as const
+  const view = { ...createSessionView("ses_a"), messages: [...history, user("last", 201), tail] }
+  const render = (messages: readonly RemoteMessageView[], previous: readonly TranscriptRow[] = [], expand = false) => {
+    const shaped = outputFirstMessages(messages, promptUnits(messages, "running"), (id) => expand && id === "u1")
+    return transcriptRows(shaped.messages, [], shaped.details, previous)
+  }
+  const first = render(view.messages)
+  const changed = applySessionEvent(view, { type: "session.text.delta", data: { assistantMessageID: "tail", ordinal: 0, delta: " two" } }, 203)
+  const next = render(changed.messages, first)
+  expect(next.at(-1)).toMatchObject({ kind: "message", message: { parts: [{ text: "One two" }] } })
+  expect(next.filter((row, i) => row.kind === "message" && row !== first[i]).map((row) => row.id)).toEqual(["tail"])
+  expect(next.slice(0, 300).every((row, i) => row === first[i])).toBe(true)
+  const expanded = render([user("older", 0), ...changed.messages], next, true)
+  expect(expanded.find((row) => row.id === "a1")).toMatchObject({ message: { parts: [{ kind: "reasoning" }, { kind: "text" }] } })
+  expect(expanded.find((row) => row.id === "a50")).toBe(next.find((row) => row.id === "a50"))
+  expect(render(changed.messages, next)).toBe(next)
+})
+
+test("closed prompt history survives deltas and pending input but not earlier edits, promotion or trimming", () => {
+  const first = user("first", 1)
+  const active = user("active", 2)
+  const text = (value: string): RemoteMessageView => ({ kind: "assistant", id: "reply", created: 3, parts: [{ kind: "text", ordinal: 0, text: value }] })
+  const queued = user("queued", 4)
+  const earlier = transcriptHistory([first, active, text("one")], [])
+  expect(earlier).toEqual([first])
+  const current = [first, active, text("one two")]
+  expect(transcriptHistory([...current, { ...queued, state: "pending" }], earlier)).toBe(earlier)
+  expect(transcriptHistory([{ ...first, text: "changed" }, active], earlier)).toEqual([{ ...first, text: "changed" }])
+  expect(transcriptHistory([...current, queued], earlier)).toEqual(current)
+  expect(transcriptHistory([active, text("one two")], earlier)).toEqual([])
+})
 
 test("places hydrated rejections before later messages and leaves queued input last", () => {
   expect(keys([user("before", 1), user("later", 9), { ...user("queued", 2), kind: "user", text: "queued", state: "pending" }], [decision("one", 3), decision("two", 4)]))

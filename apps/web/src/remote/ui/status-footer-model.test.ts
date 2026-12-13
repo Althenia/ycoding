@@ -35,6 +35,22 @@ describe("Session activity and the processing glow (root DESIGN.md R23, R24)", (
 })
 
 describe("status footer items", () => {
+  test("streaming and draft updates keep footer items mounted while actual meter and team changes publish", () => {
+    const view = session({ autonomy, status: "running" })
+    const family = team()
+    const before = footerStatus(view, family)
+    const streamed = footerStatus({ ...view, messages: [{ kind: "assistant", id: "a", created: 3, parts: [{ kind: "text", text: "More", ordinal: 0 }] }] }, family, undefined, before)
+    expect(streamed).toBe(before)
+    expect(footerStatus(view, family, undefined, streamed)).toBe(before)
+    const next = footerStatus(view, team({ shells: [] }), undefined, streamed)
+    expect(next.meters).toBe(before.meters)
+    expect(next.tail[0]).toBe(before.tail[0])
+    expect(next.tail.find((item) => item.key === "shells")?.text).toBe("shells 0")
+    const updated = footerStatus({ ...view, model, contextWindow: { model, used: 1, limit: 2 } }, team({ shells: [] }), undefined, next)
+    expect(updated.tail).toBe(next.tail)
+    expect(updated.meters[0]?.text).toBe("ctx 50%")
+  })
+
   test("identity lists agent, model, approval, execution and Goal off as plain-text items and omits what is unreported", () => {
     expect(footerIdentity(session({ autonomy }), { agent: "build", model: "Model A · high" })).toEqual([
       { key: "agent", text: "build", tone: "lead" },

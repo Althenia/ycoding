@@ -207,6 +207,71 @@ fn commit_observer_registration_during_event_commit_does_not_block_publication()
 }
 
 #[test]
+fn idle_observer_destructor_does_not_own_shutdown() {
+    struct Capture(Mutex<mpsc::Receiver<()>>);
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+    }
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([3; 16], 1),
+    )
+    .unwrap();
+    let (release, held) = mpsc::channel();
+    let capture = Capture(Mutex::new(held));
+    store.observe_events(move |_| {
+        let _ = &capture;
+        true
+    });
+    let start = std::time::Instant::now();
+    store.shutdown().unwrap();
+    drop(release);
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn late_observer_progresses_after_idle_workers_have_retired() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([3; 16], 1),
+    )
+    .unwrap();
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (release, held) = mpsc::sync_channel(1);
+    let held = Mutex::new(held);
+    store.observe_events(move |_| {
+        entered.send(()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(15));
+        false
+    });
+    store
+        .submit(|tx| session::append(tx, &event("early"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (send, seen) = mpsc::sync_channel(1);
+    store.observe_events(move |batch| send.send(batch[0].id.clone()).is_ok());
+    assert!(matches!(
+        seen.recv_timeout(Duration::from_secs(6)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    store
+        .submit(|tx| session::append(tx, &event("late"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let result = seen.recv_timeout(Duration::from_secs(1));
+    release.send(()).unwrap();
+    assert_eq!(result.unwrap(), "late".into());
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn stalled_observers_do_not_gate_receipts_or_other_observers() {
     for stall_commit in [false, true] {
         let store = Store::disposable(
@@ -351,5 +416,45 @@ fn stalled_observer_does_not_own_store_shutdown() {
     assert!(
         start.elapsed() < Duration::from_secs(2),
         "observer still owns shutdown"
+    );
+}
+
+#[test]
+fn observer_reuse_across_sequential_registration_churn() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([1; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let mut threads = std::collections::HashSet::new();
+    for n in 0..32 {
+        let (tx, rx) = mpsc::channel();
+        let lease = client
+            .observe_event_batches(
+                move |events| {
+                    tx.send((std::thread::current().id(), events[0].seq))
+                        .unwrap();
+                    true
+                },
+                || panic!("unexpected gap"),
+            )
+            .unwrap();
+        client
+            .submit(move |tx| session::append(tx, &event(&format!("churn-{n}")), None))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let (worker, seq) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(seq, n);
+        threads.insert(worker);
+        assert!(client.drain_observers(Duration::from_secs(2)));
+        drop(lease);
+    }
+    assert!(
+        threads.len() <= 2,
+        "sequential work used {} threads",
+        threads.len()
     );
 }

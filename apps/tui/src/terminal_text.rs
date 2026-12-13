@@ -13,6 +13,9 @@ pub(crate) fn safe_multiline(text: &str) -> String {
 
 /// Whether `safe` or `safe_multiline` would change `text`.
 pub(crate) fn needs_escape(text: &str) -> bool {
+    if text.is_ascii() {
+        return text.bytes().any(|byte| byte.is_ascii_control());
+    }
     text.chars().any(|ch| ch.is_control() || BIDI.contains(&ch))
 }
 

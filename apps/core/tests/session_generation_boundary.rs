@@ -190,6 +190,276 @@ fn tokens(history: &GenerationSpeedHistory) -> Vec<i64> {
 }
 
 #[test]
+fn cqrs_diagnostics_reuse_only_the_matching_owner_and_recheck_compaction() {
+    use ycoding_store::resources::{Usage, UsageTable};
+
+    let store = support::store();
+    let service = Service::new(store.client());
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    timeline(&store, "ses_gen", &tested(), None);
+    let session = id("ses_gen");
+    let current = || service.current_diagnostics(&session, &activity).unwrap();
+    let first = current().unwrap();
+    assert_eq!(
+        tokens(first.generation_speed.as_ref().unwrap()),
+        [100, 200, 400]
+    );
+    let usage = |owner: &str, logical| Usage {
+        session_id: owner.into(),
+        model_key: "test".into(),
+        model: Document::from_domain(&tested()).unwrap(),
+        logical,
+        physical: logical,
+        helpers: 0,
+        continued: 0,
+        fallback: 0,
+        cost: None,
+        input: 1,
+        output: 2,
+        reasoning: 0,
+        cache_read: 0,
+        cache_write: 0,
+    };
+    let unrelated = usage("ses_two", 1);
+    store
+        .submit(move |tx| UsageTable::insert(tx, &unrelated))
+        .unwrap()
+        .wait()
+        .unwrap();
+    Step::new("ses_two", 1, "other", 99).insert(&store);
+    message(&store, "ses_two", "other", "assistant", 0, "test");
+    let pins = std::iter::repeat_with(|| store.snapshot())
+        .map_while(Result::ok)
+        .collect::<Vec<_>>();
+    let reused = service.current_diagnostics(&session, &activity);
+    drop(pins);
+    assert_eq!(
+        reused.expect("unrelated write evicted diagnostics"),
+        Some(first)
+    );
+    let own = usage("ses_gen", 3);
+    store
+        .submit(move |tx| UsageTable::insert(tx, &own))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(current().unwrap().requests.unwrap().logical.get(), 3);
+    store
+        .submit(|tx| RequestTable::put(tx, &Step::new("ses_gen", 3, "a3", 500).row()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        tokens(&current().unwrap().generation_speed.unwrap()),
+        [100, 200, 500]
+    );
+    let marker = Message {
+        id: "msg_compact".into(), session_id: "ses_gen".into(), type_: "compaction".into(),
+        seq: 4, time_created: 4, time_updated: 4,
+        data: parse_json(r#"{"status":"completed","reason":"manual","summary":"s","recent":"r","time":{"created":4}}"#).unwrap(),
+    };
+    store
+        .submit(move |tx| MessageTable::insert(tx, &marker))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(current().is_none());
+    message(&store, "ses_gen", "new", "assistant", 5, "other");
+    assert_eq!(current().unwrap().model, other());
+    store
+        .submit(|tx| ycoding_store::session::delete(tx, &"ses_gen".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(current().is_none());
+}
+
+#[test]
+fn final_review_provider_accounts_never_mix_atomic_request_deletions() {
+    use std::{
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    use ycoding_store::TableSpec;
+
+    let store = support::store();
+    let mut a = Step::new("ses_one", 1, "a", 100).row();
+    let mut b = Step::new("ses_one", 2, "b", 100).row();
+    a.connection_identity_digest = Some("synthetic-a".into());
+    b.connection_identity_digest = a.connection_identity_digest.clone();
+    let keys = [RequestTable::primary_key(&a), RequestTable::primary_key(&b)];
+    let mut dirty = a.clone();
+    dirty.attempts += 1;
+    store
+        .submit(move |tx| {
+            RequestTable::insert(tx, &a)?;
+            RequestTable::insert(tx, &b)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let (entered, observed) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let held = Mutex::new(held);
+    store.observe_projections(move |_, keys, _, _| {
+        if keys
+            .iter()
+            .filter(|(name, _)| *name == RequestTable::NAME)
+            .count()
+            < 2
+        {
+            return true;
+        }
+        entered.send(()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        false
+    });
+    let sessions = Service::new(store.client());
+    let owner = id("ses_one");
+    let both = sessions.provider_accounts(&owner, "synthetic-a").unwrap();
+    assert_eq!(
+        both,
+        ["msg_ses_one_a".into(), "msg_ses_one_b".into()].into()
+    );
+    store
+        .submit(move |tx| RequestTable::put(tx, &dirty))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let deleted = store
+        .submit(move |tx| {
+            for key in keys {
+                RequestTable::delete(tx, &key)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    let during = sessions.provider_accounts(&owner, "synthetic-a");
+    release.send(()).unwrap();
+    deleted.wait().unwrap();
+    let during = during.unwrap();
+    assert!(
+        during.is_empty() || during == both,
+        "mixed request snapshots: {during:?}"
+    );
+    assert!(
+        sessions
+            .provider_accounts(&owner, "synthetic-a")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn review_cqrs_provider_account_updates_do_not_rescan_previous_steps() {
+    use ycoding_store::TableSpec;
+
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    let owner = id("ses_one");
+    store
+        .submit(|tx| {
+            for ordinal in 1..=128 {
+                let mut row = Step::new("ses_one", ordinal, "old", 100).row();
+                row.connection_identity_digest = Some("synthetic-a".into());
+                RequestTable::insert(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let previous = sessions.provider_accounts(&owner, "synthetic-a").unwrap();
+    assert_eq!(previous, ["msg_ses_one_old".into()].into());
+    let read = store.read_statement(32);
+    let bounded = Service::new(read.client().clone());
+    let mut new = Step::new("ses_one", 129, "new", 100).row();
+    new.connection_identity_digest = Some("synthetic-a".into());
+    let key = RequestTable::primary_key(&new);
+    store
+        .submit(move |tx| RequestTable::insert(tx, &new))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let current = bounded.provider_accounts(&owner, "synthetic-a");
+    assert_eq!(
+        current.expect("one Step rescanned the owner's request history"),
+        ["msg_ses_one_old".into(), "msg_ses_one_new".into()].into()
+    );
+    store
+        .submit(move |tx| {
+            let mut row = tx.get::<RequestTable>(&key)?.unwrap();
+            row.connection_identity_digest = Some("synthetic-b".into());
+            RequestTable::put(tx, &row)?;
+            RequestTable::delete(
+                tx,
+                &RequestTable::primary_key(&Step::new("ses_one", 1, "old", 100).row()),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        bounded.provider_accounts(&owner, "synthetic-a").unwrap(),
+        previous
+    );
+    assert_eq!(
+        bounded.provider_accounts(&owner, "synthetic-b").unwrap(),
+        ["msg_ses_one_new".into()].into()
+    );
+    assert!(read.usage().work <= 32);
+}
+
+#[test]
+fn cqrs_provider_accounts_share_a_session_fill_and_follow_request_moves() {
+    use ycoding_store::TableSpec;
+
+    let store = support::store();
+    let service = Service::new(store.client());
+    let mut row = Step::new("ses_one", 1, "a0", 100).row();
+    row.connection_identity_digest = Some("synthetic-a".into());
+    let key = RequestTable::primary_key(&row);
+    store
+        .submit(move |tx| RequestTable::insert(tx, &row))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let accounts = |owner: &str, digest: &str| service.provider_accounts(&id(owner), digest);
+    let first = accounts("ses_one", "synthetic-a").unwrap();
+    assert_eq!(first, ["msg_ses_one_a0".into()].into());
+    assert!(accounts("ses_two", "synthetic-a").unwrap().is_empty());
+    let pins = std::iter::repeat_with(|| store.snapshot())
+        .map_while(Result::ok)
+        .collect::<Vec<_>>();
+    let other_digest = accounts("ses_one", "synthetic-b");
+    drop(pins);
+    assert!(
+        other_digest
+            .expect("digest triggered another collection scan")
+            .is_empty()
+    );
+    let moved = key.clone();
+    store
+        .submit(move |tx| {
+            let mut row = tx.get::<RequestTable>(&moved)?.unwrap();
+            row.session_id = "ses_two".into();
+            RequestTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(accounts("ses_one", "synthetic-a").unwrap().is_empty());
+    assert_eq!(accounts("ses_two", "synthetic-a").unwrap(), first);
+    store
+        .submit(move |tx| RequestTable::delete(tx, &key))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(accounts("ses_two", "synthetic-a").unwrap().is_empty());
+}
+
+#[test]
 fn prepared_diagnostics_keep_sparse_samples_without_loading_source_history() {
     let store = support::store();
     timeline(&store, "ses_gen", &tested(), None);

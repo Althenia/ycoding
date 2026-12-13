@@ -3,7 +3,15 @@ use super::{
     index::{SessionEntry, SessionKey},
     store::Service,
 };
-use std::{cmp::Reverse, collections::BTreeSet, ops::Bound, path::Path, sync::Arc};
+use async_lock::Semaphore;
+use futures_util::{StreamExt, stream};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap},
+    ops::Bound,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+};
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, project as contract, schema::NonNegativeInt,
 };
@@ -23,6 +31,80 @@ pub struct InventoryQuery {
 pub struct InventoryPage {
     pub data: Vec<contract::InventoryEntry>,
     pub next: Option<contract::InventoryAnchor>,
+}
+
+const PROBE_CONCURRENCY: usize = 8;
+
+#[derive(Default)]
+struct DirectoryProbe {
+    dispatch: Arc<async_lock::Mutex<()>>,
+    result: OnceLock<bool>,
+}
+
+pub(super) struct DirectoryProbes {
+    active: Mutex<HashMap<String, Weak<DirectoryProbe>>>,
+    permits: Arc<Semaphore>,
+    #[cfg(test)]
+    stat_gate: Option<Arc<Mutex<()>>>,
+}
+
+impl Default for DirectoryProbes {
+    fn default() -> Self {
+        Self {
+            active: Mutex::default(),
+            permits: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
+            #[cfg(test)]
+            stat_gate: None,
+        }
+    }
+}
+
+impl DirectoryProbes {
+    fn flight(&self, path: &str) -> Arc<DirectoryProbe> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(probe) = active.get(path).and_then(Weak::upgrade)
+            && probe.result.get().is_none()
+        {
+            return probe;
+        }
+        let probe = Arc::new(DirectoryProbe::default());
+        if active.len() >= 128 {
+            active.retain(|_, probe| probe.strong_count() > 0);
+        }
+        if active.len() < 128 && path.len() <= 4096 {
+            active.insert(path.to_owned(), Arc::downgrade(&probe));
+        }
+        probe
+    }
+
+    async fn available(&self, path: &str) -> Result<bool, Error> {
+        let probe = self.flight(path);
+        let dispatch = probe.dispatch.lock_arc().await;
+        if let Some(result) = probe.result.get() {
+            return Ok(*result);
+        }
+        let permit = self.permits.acquire_arc().await;
+        let path = path.to_owned();
+        #[cfg(test)]
+        let gate = self.stat_gate.clone();
+        crate::exec::spawn_blocking(move || {
+            let _dispatch = dispatch;
+            let _permit = permit;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                drop(gate.lock().unwrap());
+            }
+            *probe.result.get_or_init(|| Path::new(&path).is_dir())
+        })
+        .await
+        .map_err(|error| {
+            if error.is_overloaded() {
+                Error::QueueFull
+            } else {
+                Error::Closed
+            }
+        })
+    }
 }
 
 type Place = (LosslessString, LosslessString);
@@ -340,19 +422,25 @@ impl Service {
         &self,
         query: &InventoryQuery,
     ) -> Result<InventoryPage, Error> {
-        let page = self.index_snapshot()?.projects.page(query)?;
-        if page.data.is_empty() {
-            return Ok(page);
+        let mut page = self.index_snapshot()?.projects.page(query)?;
+        let mut paths = HashMap::<String, Vec<usize>>::new();
+        for (index, item) in page.data.iter().enumerate() {
+            paths
+                .entry(text(item.directory.as_lossless()))
+                .or_default()
+                .push(index);
         }
-        crate::exec::spawn_blocking(move || check_availability(page))
-            .await
-            .map_err(|error| {
-                if error.is_overloaded() {
-                    Error::QueueFull
-                } else {
-                    Error::Closed
-                }
-            })
+        let probes = &self.pipeline.directory_probes;
+        let mut results = stream::iter(paths)
+            .map(|(path, indices)| async move { (indices, probes.available(&path).await) })
+            .buffer_unordered(PROBE_CONCURRENCY);
+        while let Some((indices, available)) = results.next().await {
+            let available = available?;
+            for index in indices {
+                page.data[index].available = available;
+            }
+        }
+        Ok(page)
     }
 }
 
@@ -419,8 +507,11 @@ fn inventory_page<'a>(
 }
 
 fn check_availability(mut page: InventoryPage) -> InventoryPage {
+    let mut seen = HashMap::new();
     for item in &mut page.data {
-        item.available = Path::new(&text(item.directory.as_lossless())).is_dir();
+        item.available = *seen
+            .entry(text(item.directory.as_lossless()))
+            .or_insert_with_key(|path| Path::new(path).is_dir());
     }
     page
 }
@@ -538,5 +629,51 @@ fn nonnegative(value: i64) -> Result<NonNegativeInt, Error> {
 }
 
 fn text(value: &LosslessString) -> String {
-    String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>())
+    value.as_str().map_or_else(
+        || String::from_utf16_lossy(value.as_utf16_units().expect("UTF-16 text")),
+        str::to_owned,
+    )
+}
+
+#[compio::test]
+async fn final_review_completed_directory_stat_expires_before_caller_repoll() {
+    use std::{
+        pin::pin,
+        sync::mpsc,
+        task::{Context, Wake, Waker},
+        time::Duration,
+    };
+
+    struct Completed(mpsc::Sender<()>);
+    impl Wake for Completed {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("ycoding-stat-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.to_str().unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let probes = DirectoryProbes {
+        stat_gate: Some(gate.clone()),
+        ..Default::default()
+    };
+    let (notify, ready) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Completed(notify)));
+    let mut first = pin!(probes.available(path));
+    {
+        let _hold = gate.lock().unwrap();
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    let (second, first) = futures_util::join!(probes.available(path), first);
+    assert!(first.unwrap());
+    assert!(!second.unwrap(), "later query reused a completed stat");
 }

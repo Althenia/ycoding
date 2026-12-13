@@ -79,6 +79,72 @@ export type CoordinationChange = { readonly reached: true } | CoordinationFailur
 export type IncidentGuidanceQueryInput = RemoteIncidentGuidanceInput & { readonly sessionID?: string }
 
 type DashboardInput = RemoteUsageDashboardInput
+type ReportChange = readonly [string, UsageSection<UsageReport> | undefined]
+type DashboardView = {
+  input: DashboardInput
+  keys: string[]
+  visible: boolean
+  waiting: boolean
+  trailing: boolean
+  readonly flights: Set<{ readonly restore: () => void; readonly publication: boolean; readonly supersededBy: (keys: readonly string[]) => boolean }>
+}
+
+const dashboardView = (): DashboardView => ({ input: {}, keys: [], visible: false, waiting: false, trailing: false, flights: new Set() })
+const reportLimit = 32
+const reportByteLimit = 2 * 1024 * 1024
+const encoder = new TextEncoder()
+
+function dashboardCache() {
+  const main = dashboardView()
+  const stats = dashboardView()
+  const sizes = new Map<string, number>()
+  const payloadBytes = new WeakMap<UsageReport, number>()
+  let bytes = 1
+  let lastBreakdown: string | undefined
+  const weight = (key: string, section: UsageSection<UsageReport>) => {
+    if (!section.data) return encoder.encode(JSON.stringify({ [key]: section })).byteLength - 1
+    const payload = payloadBytes.get(section.data) ?? encoder.encode(JSON.stringify(section.data)).byteLength
+    payloadBytes.set(section.data, payload)
+    return encoder.encode(JSON.stringify({ [key]: { ...section, data: 0 } })).byteLength - 2 + payload
+  }
+  const touch = (key: string) => {
+    const size = sizes.get(key)
+    if (size === undefined) return
+    sizes.delete(key)
+    sizes.set(key, size)
+  }
+  const update = (reports: UsageStage["reports"], changes: readonly ReportChange[]) => {
+    let next: Record<string, UsageSection<UsageReport>> | undefined
+    for (const [key, section] of changes) {
+      next ??= { ...reports }
+      bytes -= sizes.get(key) ?? 0
+      sizes.delete(key)
+      if (section === undefined) {
+        delete next[key]
+        continue
+      }
+      next[key] = section
+      const size = weight(key, section)
+      sizes.set(key, size)
+      bytes += size
+    }
+    const breakdown = main.keys.find((key) => key.startsWith("breakdown:"))
+    const selected = breakdown && (next ?? reports)[breakdown]
+    if (!main.visible || !breakdown || selected && selected.phase === "unsupported") lastBreakdown = undefined
+    if (main.visible && selected && selected.data && selected.phase !== "unsupported") lastBreakdown = breakdown
+    for (const [key, size] of sizes) {
+      if (sizes.size <= reportLimit && bytes <= reportByteLimit) break
+      if ((next ?? reports)[key]?.phase === "loading" || key === lastBreakdown || main.visible && main.keys.includes(key) || stats.visible && stats.keys.includes(key)) continue
+      next ??= { ...reports }
+      delete next[key]
+      sizes.delete(key)
+      bytes -= size
+    }
+    return next ?? reports
+  }
+  return { main, stats, update, touch, pending: new Map<string, Promise<void>>() }
+}
+
 export type UsageResult<T> = { readonly status: "ready"; readonly data: T } | { readonly status: "unsupported" }
 
 export type UsageRead<T> = { readonly status: "idle" | "loading" | "ready" | "unsupported" | "error"; readonly data?: T; readonly message?: string }
@@ -182,45 +248,69 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   const usageStageOwner = (options: ReturnType<typeof usageStage>) =>
     client.getQueryCache().build<UsageStage, Error, UsageStage, QueryKey>(client, options)
 
-  type Settlement = {
-    selection?: { readonly key: string }
-    active?: { readonly restore: () => void }
-    waiting?: boolean
-    readonly pending: Map<string, Promise<void>>
-  }
-  const settlements = new WeakMap<object, Settlement>()
+  const dashboards = new WeakMap<object, ReturnType<typeof dashboardCache>>()
   const usageReportKeys = (input: DashboardInput) => usageReportSlots.flatMap((slot) => {
     const report = input[slot]
     return report === undefined ? [] : [usageStageReportKey(slot, report)]
   })
-  const settlementFor = (owner: object): Settlement => {
-    const stored = settlements.get(owner)
+  const dashboardFor = (owner: object) => {
+    const stored = dashboards.get(owner)
     if (stored !== undefined) return stored
-    const next = { pending: new Map<string, Promise<void>>() }
-    settlements.set(owner, next)
+    const next = dashboardCache()
+    dashboards.set(owner, next)
     return next
   }
 
-  const selectUsageDashboardInput = (scope: QueryScope, input: DashboardInput) => {
+  const selectUsageDashboardInput = (scope: QueryScope, input: DashboardInput, stats = false) => {
     const owner = usageStageOwner(usageStage(scope))
-    const settlement = settlementFor(owner)
-    const key = JSON.stringify(usageReportKeys(input))
-    if (settlement.selection?.key === key) return false
-    settlement.selection = { key }
-    const previous = settlement.active
-    const waiting = settlement.waiting === true
-    settlement.active = undefined
-    settlement.waiting = false
-    previous?.restore()
-    return previous !== undefined || waiting
+    const cache = dashboardFor(owner)
+    const view = stats ? cache.stats : cache.main
+    const keys = usageReportKeys(input)
+    view.visible = true
+    keys.forEach(cache.touch)
+    if (keys.length === view.keys.length && keys.every((key, i) => view.keys[i] === key)) return false
+    const superseded = view.waiting || view.trailing || [...view.flights].some((flight) => flight.publication)
+    view.input = input
+    view.keys = keys
+    view.waiting = false
+    view.trailing = false
+    const flights = [...view.flights].filter((flight) => flight.supersededBy(keys))
+    flights.forEach((flight) => view.flights.delete(flight))
+    flights.forEach((flight) => flight.restore())
+    const current = owner.state.data
+    if (current) {
+      const reports = cache.update(current.reports, [])
+      if (reports !== current.reports) owner.setData({ ...current, reports })
+    }
+    return superseded
+  }
+
+  const releaseUsageDashboard = (scope: QueryScope, stats: boolean) => {
+    const owner = client.getQueryCache().find<UsageStage>({ queryKey: remoteKeys.usageStage(scope), exact: true })
+    const cache = owner && dashboards.get(owner)
+    if (!owner || !cache) return
+    const view = stats ? cache.stats : cache.main
+    view.visible = false
+    view.trailing = false
+    const current = owner.state.data
+    if (!current) return
+    const reports = cache.update(current.reports, [])
+    if (reports !== current.reports) owner.setData({ ...current, reports })
   }
 
   const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle" | "publication" | "stats" | "stats-publication", target?: UsageSectionName): Promise<void> => {
     const options = usageStage(scope)
     const owner = usageStageOwner(options)
     const active = () => client.getQueryCache().find({ queryKey: options.queryKey, exact: true }) === owner
-    const settlement = reason === "settle" ? settlementFor(owner) : undefined
-    if (settlement?.active !== undefined || settlement?.waiting === true) return
+    const cache = dashboardFor(owner)
+    const stats = reason === "stats" || reason === "stats-publication"
+    const view = stats ? cache.stats : cache.main
+    if (reason !== "settle" && reason !== "retry") selectUsageDashboardInput(scope, reason === "filter" ? { ...view.input, ...input } : input, stats)
+    if (reason === "settle" && (view.flights.size > 0 || view.waiting)) return
+    if ((reason === "publication" || reason === "stats-publication") && (view.flights.size > 0 || view.waiting)) {
+      view.trailing = true
+      return
+    }
     const current = owner.state.data ?? { reports: {} }
     const wants = (section: UsageSectionName, previous: UsageSection<unknown> | undefined) => {
       if (target !== undefined && section !== target || previous?.phase === "loading") return false
@@ -231,67 +321,68 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const overview = includeSummary && wants("overview", current.overview)
     const quota = includeSummary && wants("quota", current.quota)
     const reports = usageReportSlots.flatMap((slot) => {
-      const report = input[slot]
+      const report = input[slot] ?? (reason === "filter" ? view.input[slot] : undefined)
       if (report === undefined || report.limit !== undefined && (!Number.isInteger(report.limit) || report.limit < 1 || report.limit > 200)) return []
       const key = usageStageReportKey(slot, report)
+      if (!input[slot] && current.reports[key]) return []
       return wants(slot, current.reports[key]) ? [{ slot, key, report }] : []
     })
     if (!overview && !quota && reports.length === 0) return
 
     const refresh = reason === "entry" || reason === "refresh" || reason === "filter" || reason === "stats" || reason === "retry" && reports.length > 0
     const requestKey = JSON.stringify(reports.map(({ key }) => key))
-    const pendingRead = refresh ? undefined : settlements.get(owner)?.pending.get(requestKey)
+    const pendingRead = reason === "settle" ? cache.pending.get(requestKey) : undefined
     if (pendingRead !== undefined) {
-      const selection = settlement?.selection
-      if (settlement !== undefined) settlement.waiting = true
+      const selection = view.keys
+      view.waiting = true
       await pendingRead
-      if (!active() || settlement?.selection !== selection) return
-      if (settlement !== undefined) settlement.waiting = false
+      if (!active() || view.keys !== selection) return
+      view.waiting = false
       await loadUsageDashboard(scope, input, reason, target)
       return
     }
-    const flight = settlement === undefined ? undefined : {
+    const previousOverview = current.overview
+    const previousQuota = current.quota
+    const previousReports = reports.map(({ key }) => [key, current.reports[key]] as const)
+    const controller = reason === "filter" || stats ? new AbortController() : undefined
+    const flight = {
+      publication: reason === "settle" || reason === "publication" || reason === "entry" || reason === "refresh",
+      supersededBy: (keys: readonly string[]) => reason !== "retry" || reports.some(({ key }) => !keys.includes(key)),
       restore: () => {
-        const pending = owner.state.data ?? current
-        const restored = reports.flatMap(({ key }) => {
-          const value = current.reports[key]
-          return value === undefined ? [] : [[key, value] as const]
-        })
+        controller?.abort()
+        const pending = owner.state.data!
         owner.setData({
-          overview: overview ? current.overview : pending.overview,
-          quota: quota ? current.quota : pending.quota,
-          reports: { ...pending.reports, ...Object.fromEntries(restored) },
+          overview: overview ? previousOverview : pending.overview,
+          quota: quota ? previousQuota : pending.quota,
+          reports: cache.update(pending.reports, previousReports),
         })
       },
     }
-    const finished = flight === undefined ? undefined : Promise.withResolvers<void>()
-    if (settlement !== undefined && flight !== undefined && finished !== undefined) {
-      settlement.active = flight
-      settlement.pending.set(requestKey, finished.promise)
-    }
+    view.flights.add(flight)
+    const finished = reason === "settle" ? Promise.withResolvers<void>() : undefined
+    if (finished) cache.pending.set(requestKey, finished.promise)
 
     const loading = <T>(previous: UsageSection<T> | undefined): UsageSection<T> => ({ ...previous, phase: "loading", message: undefined })
     owner.setData({
       overview: overview ? loading(current.overview) : current.overview,
       quota: quota ? loading(current.quota) : current.quota,
-      reports: { ...current.reports, ...Object.fromEntries(reports.map(({ key }) => [key, loading(current.reports[key])])) },
+      reports: cache.update(current.reports, previousReports.map(([key, section]) => [key, loading(section)])),
     })
 
     const request = Object.fromEntries(reports.map(({ slot, report }) => [slot, report]))
+    const read = (refresh: boolean) => link.request(scope, "usage.dashboard", { input: { ...request, refresh }, ...(controller ? { signal: controller.signal } : {}) })
     const since = link.recoveries()
     const outcome = await (async () => {
-      const first = await link.request(scope, "usage.dashboard", { input: { ...request, refresh } })
-      if (reason === "settle" || !isUnknown(first)) return first
-      if (!await link.recovered(scope, since) || !active()) return first
-      return link.request(scope, "usage.dashboard", { input: { ...request, refresh: false } })
+      const first = await read(refresh)
+      if (reason === "settle" || !isUnknown(first) || !view.flights.has(flight)) return first
+      if (!await link.recovered(scope, since) || !active() || !view.flights.has(flight)) return first
+      return read(false)
     })().catch((error: unknown): RemoteRequestOutcome => ({ status: "failed", error: { code: "internal_error", message: error instanceof Error ? error.message : "Usage could not be loaded." } }))
-    if (settlement !== undefined) {
-      settlement.pending.delete(requestKey)
-      finished?.resolve()
-      if (settlement.active !== flight) return
-      settlement.active = undefined
+    if (finished) {
+      cache.pending.delete(requestKey)
+      finished.resolve()
     }
-    if (!active()) return
+    if (!view.flights.delete(flight) || !active()) return
 
     const unreadable = { phase: "error", message: "The device returned unreadable usage data." } as const
     const raw = outcome.status === "ok" && usageRecord(outcome.value) ? outcome.value.data : undefined
@@ -302,7 +393,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       : usageRecord(raw) && raw.status === "preparing" ? { phase: "preparing" } as const
       : usageRecord(raw) && raw.status === "error" && typeof raw.message === "string" ? { phase: "error", message: raw.message } as const
       : failure
-    const pending = owner.state.data ?? current
+    const pending = owner.state.data!
     const publication = reason === "settle" && data !== undefined
     const live = (overview || publication) && data !== undefined ? readDashboardLive(data.value.live) : undefined
     const base = data === undefined ? common : live === undefined || !validUsageSummary(data.value.summary) ||
@@ -312,7 +403,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const nextQuota = data === undefined ? common : readQuota === undefined ? unreadable
       : readQuota.status === "preparing" ? { phase: "preparing" } as const
       : readQuota.status === "error" ? { phase: "error", message: readQuota.message } as const
-      : { phase: "ready", asOf: data.asOf, data: readQuota } as const
+      : { phase: "ready", asOf: readQuota.forecast.asOf, data: readQuota } as const
     const olderBatch = data !== undefined && pending.overview?.asOf !== undefined &&
       data.asOf < pending.overview.asOf && data.revision !== pending.overview.revision
     const updates = reports.map(({ slot, key, report }) => {
@@ -337,9 +428,12 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       overview: nextOverview,
       quota: quota || (publication && readQuota !== undefined && pending.quota?.phase !== "loading")
         ? settleUsageSection<UsageQuota>(pending.quota, nextQuota) : pending.quota,
-      reports: { ...pending.reports, ...Object.fromEntries(updates), ...Object.fromEntries(stale.map(({ key, previous }) => [key, { ...previous, phase: "preparing" as const }])) },
+      reports: cache.update(pending.reports, [...updates, ...stale.map(({ key, previous }) => [key, { ...previous, phase: "preparing" }] as const)]),
     })
-    if (stale.length > 0) await loadUsageDashboard(scope, Object.fromEntries(stale.map(({ slot, report }) => [slot, report])), "settle")
+    if (view.trailing && view.flights.size === 0) {
+      view.trailing = false
+      await loadUsageDashboard(scope, view.input, stats ? "stats-publication" : "publication")
+    } else if (stale.length > 0) await loadUsageDashboard(scope, Object.fromEntries(stale.map(({ slot, report }) => [slot, report])), "settle")
   }
 
   const unsupportedIncident = (outcome: RemoteRequestOutcome) => outcome.status === "failed" && outcome.error.code === "unknown_operation"
@@ -647,7 +741,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
 
   return {
     coordination, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
-    usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, loadUsageDashboard, refreshUsage, retryUsageReport,
+    usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, releaseUsageDashboard, loadUsageDashboard, refreshUsage, retryUsageReport,
     incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
     monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces,
   }

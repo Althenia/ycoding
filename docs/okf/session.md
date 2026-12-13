@@ -23,10 +23,9 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-13T13:19:21Z'
+  at: '2026-12-13T13:49:12Z'
 verified: []
 ---
-
 
 ## Durable Admission
 
@@ -58,7 +57,7 @@ The TUI resolves a lost autonomy reply by checking the requested stored settings
 
 ## Restart
 
-Shell recovery verifies process ownership and settlement before changing the ledger. Permission failures do not establish exit. Current macOS records retain fractional start times; older entries have only whole-second precision.[^runtime-doc]
+Shell recovery verifies process ownership and settlement before changing the ledger. Permission failures do not establish exit. Unchanged unresolved shell claims can be rechecked in the background; a retry cannot signal a leaderless group without a verified surviving member. A nonlocal child keeps its question until any prior owner is confirmed absent and the previous execution has settled. An unsettled execution protects its family from automatic deletion and its own compacted history from pruning. Current macOS records retain fractional start times; older entries have only whole-second precision.[^runtime-doc]
 
 After a restart the YCoding runtime settles interrupted executions as history without replaying provider requests or tool calls; in managed service mode, active root Goals run one goal-decision inspection pass and receive one restart continuation from projected history under the owner-resume gates.[^arch-doc] YCoding startup also wakes a Project member that has eligible admitted input, while other admitted inputs wait for the next wake.[^arch-doc]
 
@@ -70,7 +69,7 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 Focus shows the delivery mark below the user bubble. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
 
-YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
+YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] Each TUI transcript layout bounds retained row and Markdown data by weight (16 MiB) and count (800 entries), and can retain measured heights without the rendered rows. Messages too large to cache still render.[^runtime-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
 
 A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
 

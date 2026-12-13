@@ -214,42 +214,51 @@ pub(crate) fn plan(
                 continue;
             }
             let parts = message["content"].as_array().map_or(&[][..], Vec::as_slice);
-            let kept = parts
-                .iter()
-                .enumerate()
-                .filter(|(at, part)| match field(part, "type") {
-                    Some("text") => answer == Some((index, *at)),
-                    Some("reasoning") => false,
-                    Some("tool") => {
-                        outcome_tool(part) && (!active || settled(part) || delegated(part))
-                    }
-                    _ => true,
-                })
-                .map(|(_, part)| part.clone())
-                .collect::<Vec<_>>();
-            let visible_parts = |items: &[Value]| {
-                items
-                    .iter()
-                    .filter(|part| match field(part, "type") {
-                        Some("text" | "reasoning") => {
-                            !field(part, "text").unwrap_or_default().trim().is_empty()
-                        }
-                        Some("tool") => crate::message::tool_visible(part, true),
-                        _ => true,
-                    })
-                    .count()
+            let keep = |at: usize, part: &Value| match field(part, "type") {
+                Some("text") => answer == Some((index, at)),
+                Some("reasoning") => false,
+                Some("tool") => outcome_tool(part) && (!active || settled(part) || delegated(part)),
+                _ => true,
             };
-            hidden += visible_parts(parts).saturating_sub(visible_parts(&kept));
-            if open || kept.len() == parts.len() {
+            let mut filtered = false;
+            for (at, part) in parts.iter().enumerate() {
+                if keep(at, part) {
+                    continue;
+                }
+                filtered = true;
+                let visible = match field(part, "type") {
+                    Some("text" | "reasoning") => {
+                        !field(part, "text").unwrap_or_default().trim().is_empty()
+                    }
+                    Some("tool") => crate::message::tool_visible(part, true),
+                    _ => true,
+                };
+                hidden += usize::from(visible);
+            }
+            if open || !filtered {
                 continue;
             }
+            let kept: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .filter(|(at, part)| keep(*at, part))
+                .map(|(_, part)| part.clone())
+                .collect();
             plan.shown[index] =
                 if kept.is_empty() && message["error"].is_null() && closing != Some(index) {
                     Shown::Hidden
                 } else {
-                    let mut filtered = message.clone();
-                    filtered["content"] = Value::Array(kept);
-                    Shown::Filtered(filtered)
+                    let mut filtered = serde_json::Map::new();
+                    if let Some(object) = message.as_object() {
+                        filtered.extend(
+                            object
+                                .iter()
+                                .filter(|(key, _)| key.as_str() != "content")
+                                .map(|(key, value)| (key.clone(), value.clone())),
+                        );
+                    }
+                    filtered.insert("content".into(), Value::Array(kept));
+                    Shown::Filtered(Value::Object(filtered))
                 };
         }
         if hidden > 0 {
@@ -326,8 +335,12 @@ fn delegated(part: &Value) -> bool {
 }
 
 pub(crate) fn live(messages: &[&Value]) -> Option<Live> {
-    let span = spans(messages).pop()?;
-    let unit = &messages[span.start..span.end];
+    let start = messages
+        .iter()
+        .rposition(|message| message["type"] == "user")
+        .unwrap_or(0);
+    let unit = &messages[start..];
+    let first = unit.first()?;
     let current = unit
         .iter()
         .rev()
@@ -350,7 +363,7 @@ pub(crate) fn live(messages: &[&Value]) -> Option<Live> {
         .flatten()
         .max();
     Some(Live {
-        started: messages[span.start]["time"]["created"].as_u64(),
+        started: first["time"]["created"].as_u64(),
         steps: unit
             .iter()
             .filter(|message| message["type"] == "assistant")

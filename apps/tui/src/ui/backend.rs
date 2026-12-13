@@ -1,10 +1,13 @@
 use super::{Scene, ansi, images::Images, screen::Screen};
 use crate::terminal::{Frame, Key, safe};
-use futures_util::{FutureExt as _, StreamExt as _, select_biased, stream::BoxStream};
+use futures_util::{
+    FutureExt as _, StreamExt as _, future::Either, select_biased, stream::BoxStream,
+};
 use iocraft::{Canvas, ElementExt as _, TerminalBackend, TerminalEvent, element};
 use std::{
     io::{self, Write as _},
     sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
@@ -461,7 +464,13 @@ pub(crate) struct Event {
     pub keys: Vec<Key>,
 }
 
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
 pub(crate) struct Terminal {
+    paint_at: Option<Instant>,
+    stream_after: Option<Instant>,
+    stream_pending: bool,
+    feed_turn: bool,
     core: Arc<Mutex<Core>>,
     scenes: see::sync::Sender<Arc<Scene>>,
     input: async_channel::Receiver<io::Result<Vec<Key>>>,
@@ -501,7 +510,7 @@ impl Terminal {
         state.set_geometry(geometry());
         let core = Arc::new(Mutex::new(state));
         lock(&core).acquire()?;
-        let (keys, receiver) = async_channel::unbounded();
+        let (keys, receiver) = async_channel::bounded(64);
         let reader = compio::runtime::spawn(read(input, keys, core.clone()));
         let (scenes, feed) = see::sync::channel(Arc::new(Scene::default()));
         let overlay = Arc::new(Overlay { core: core.clone() });
@@ -522,6 +531,10 @@ impl Terminal {
                 .await
         });
         Ok(Self {
+            paint_at: Some(Instant::now()),
+            stream_after: None,
+            stream_pending: false,
+            feed_turn: false,
             core,
             scenes,
             input: receiver,
@@ -539,27 +552,71 @@ impl Terminal {
         lock(&self.core).geometry
     }
 
-    pub async fn event(&mut self, ticks: &mut compio::time::Interval) -> io::Result<Event> {
-        if self.renderer.is_finished() {
-            return Err(io::Error::other("the terminal renderer stopped"));
-        }
+    pub fn input_pending(&self) -> bool {
+        !self.input.is_empty()
+    }
+
+    pub async fn event_or<T>(
+        &mut self,
+        maintenance: Option<Instant>,
+        feed: impl Future<Output = T>,
+    ) -> Either<io::Result<Event>, T> {
+        let next = if self.feed_turn {
+            select_biased! {
+                item = feed.fuse() => Either::Right(item),
+                event = self.event(maintenance).fuse() => Either::Left(event),
+            }
+        } else {
+            select_biased! {
+                event = self.event(maintenance).fuse() => Either::Left(event),
+                item = feed.fuse() => Either::Right(item),
+            }
+        };
+        self.feed_turn = matches!(next, Either::Left(_));
+        next
+    }
+
+    pub async fn event(&mut self, maintenance: Option<Instant>) -> io::Result<Event> {
+        let deadline = self.paint_at.into_iter().chain(maintenance).min();
         select_biased! {
+            result = (&mut self.renderer).fuse() => Err(match result {
+                Ok(Err(error)) => error,
+                _ => io::Error::other("the terminal renderer stopped"),
+            }),
             keys = self.input.recv().fuse() => {
                 let mut keys = keys.map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed"))??;
-                while let Ok(next) = self.input.try_recv() {
+                while keys.len() < 64 && let Ok(next) = self.input.try_recv() {
                     keys.extend(next?);
                 }
-                Ok(Event { keys, tick: ticks.tick().now_or_never().is_some() })
+                self.paint_at = Some(Instant::now());
+                Ok(Event { keys, tick: maintenance.is_some_and(|at| Instant::now() >= at) })
             },
-            _ = ticks.tick().fuse() => Ok(Event { tick: true, keys: Vec::new() }),
+            _ = wait_until(deadline).fuse() => Ok(Event { tick: maintenance.is_some_and(|at| Instant::now() >= at), keys: Vec::new() }),
         }
     }
 
-    pub fn paint_due(&mut self) -> bool {
-        true
+    pub fn request_paint(&mut self, at: Instant) {
+        self.paint_at = Some(self.paint_at.map_or(at, |pending| pending.min(at)));
+    }
+
+    pub fn coalesce(&mut self) {
+        self.request_paint(Instant::now() + FRAME_INTERVAL);
+    }
+
+    pub fn coalesce_stream(&mut self) {
+        self.stream_pending = true;
+        self.request_paint(self.stream_after.unwrap_or_else(Instant::now));
+    }
+
+    pub fn paint_due(&self) -> bool {
+        self.paint_at.is_some_and(|at| Instant::now() >= at)
     }
 
     pub fn draw(&mut self, frame: Frame) -> io::Result<()> {
+        self.paint_at = None;
+        if std::mem::take(&mut self.stream_pending) {
+            self.stream_after = Some(Instant::now() + FRAME_INTERVAL);
+        }
         let _ = self.scenes.send_if_modified(|scene| {
             if scene.frame == frame {
                 return false;
@@ -612,6 +669,7 @@ impl Terminal {
         lock(&self.core).release();
         let result = run();
         lock(&self.core).acquire()?;
+        self.request_paint(Instant::now());
         self.scenes.send_modify(|_| {});
         Ok(result)
     }
@@ -854,6 +912,7 @@ impl Input {
 
 async fn wait_until(deadline: Option<std::time::Instant>) {
     match deadline {
+        Some(deadline) if deadline <= Instant::now() => (),
         Some(deadline) => compio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
@@ -892,6 +951,163 @@ mod tests {
         core.multiplexer = Multiplexer::None;
         core.depth = crate::ink::Depth::True;
         (core, written)
+    }
+
+    #[compio::test]
+    async fn review_tui_input_backlog_yields_feed_after_one_packet() -> io::Result<()> {
+        let (mut state, _) = core();
+        state.active = false;
+        let (keys, input) = async_channel::unbounded();
+        let (scenes, _latest) = see::sync::channel(Arc::new(Scene::default()));
+        let mut term = Terminal {
+            paint_at: None,
+            stream_after: None,
+            stream_pending: false,
+            feed_turn: false,
+            core: Arc::new(Mutex::new(state)),
+            scenes,
+            input,
+            _reader: compio::runtime::spawn(std::future::pending()),
+            renderer: compio::runtime::spawn(std::future::pending()),
+        };
+        for key in ['a', 'b', 'c'] {
+            keys.try_send(Ok(vec![Key::Char(key); 64])).unwrap();
+        }
+        for key in ['a', 'b', 'c'] {
+            let Either::Left(packet) = term.event_or(None, std::future::ready(())).await else {
+                panic!("queued input takes priority after one stream packet");
+            };
+            assert_eq!(packet?.keys, vec![Key::Char(key); 64]);
+            assert!(
+                matches!(
+                    term.event_or(None, std::future::ready(())).await,
+                    Either::Right(())
+                ),
+                "feed must be eligible even with more input queued"
+            );
+        }
+        Ok(())
+    }
+
+    #[compio::test]
+    async fn stream_cadence_leads_immediately_and_input_preempts_a_single_trailing_frame()
+    -> io::Result<()> {
+        let (mut state, _) = core();
+        state.active = false;
+        let (keys, input) = async_channel::unbounded();
+        let (scenes, latest) = see::sync::channel(Arc::new(Scene::default()));
+        let mut term = Terminal {
+            paint_at: None,
+            stream_after: None,
+            stream_pending: false,
+            feed_turn: false,
+            core: Arc::new(Mutex::new(state)),
+            scenes,
+            input,
+            _reader: compio::runtime::spawn(std::future::pending()),
+            renderer: compio::runtime::spawn(std::future::pending()),
+        };
+        let mut frame = Frame {
+            width: 80,
+            ..Frame::default()
+        };
+        term.draw(frame.clone())?;
+        term.coalesce_stream();
+        assert!(
+            term.paint_due(),
+            "the first stream update must not wait for a wheel or a full frame interval"
+        );
+        frame.cursor = Some((1, 1));
+        term.draw(frame.clone())?;
+        assert_eq!(latest.borrow().frame, frame);
+        let trailing = term.stream_after.unwrap();
+        term.coalesce_stream();
+        term.coalesce_stream();
+        assert_eq!(term.paint_at, Some(trailing));
+        let wheel = Key::Wheel {
+            up: true,
+            row: 2,
+            col: 4,
+        };
+        keys.try_send(Ok(vec![wheel.clone()])).unwrap();
+        assert_eq!(term.event(None).await?.keys, [wheel]);
+        assert!(term.paint_due());
+        frame.cursor = Some((2, 1));
+        term.draw(frame.clone())?;
+        assert_eq!(latest.borrow().frame, frame);
+        assert_eq!(term.paint_at, None);
+        let after_wheel = term.stream_after;
+        keys.try_send(Ok(vec![Key::Char('a')])).unwrap();
+        assert_eq!(term.event(None).await?.keys, [Key::Char('a')]);
+        frame.cursor = Some((3, 1));
+        term.draw(frame.clone())?;
+        assert_eq!(term.stream_after, after_wheel);
+        assert_eq!(term.paint_at, None);
+        term.stream_after = Some(Instant::now());
+        term.coalesce_stream();
+        assert!(term.paint_due());
+        frame.cursor = Some((4, 1));
+        term.draw(frame.clone())?;
+        term.coalesce_stream();
+        term.coalesce_stream();
+        let trailing = compio::time::timeout(Duration::from_secs(1), term.event(None))
+            .await
+            .unwrap()?;
+        assert!(trailing.keys.is_empty() && !trailing.tick && term.paint_due());
+        frame.cursor = Some((5, 1));
+        term.draw(frame.clone())?;
+        assert_eq!(latest.borrow().frame, frame);
+        assert_eq!(term.paint_at, None);
+        Ok(())
+    }
+
+    #[compio::test]
+    async fn stream_performance_idle_scene_needs_no_frame_until_input() -> io::Result<()> {
+        let (mut state, _) = core();
+        state.active = false;
+        let (keys, input) = async_channel::unbounded();
+        let (scenes, latest) = see::sync::channel(Arc::new(Scene::default()));
+        let mut term = Terminal {
+            paint_at: Some(Instant::now()),
+            stream_after: None,
+            stream_pending: false,
+            feed_turn: false,
+            core: Arc::new(Mutex::new(state)),
+            scenes,
+            input,
+            _reader: compio::runtime::spawn(std::future::pending()),
+            renderer: compio::runtime::spawn(std::future::pending()),
+        };
+        let mut frame = Frame {
+            width: 80,
+            cursor: Some((2, 1)),
+            ..Frame::default()
+        };
+        assert!(term.paint_due());
+        term.draw(frame.clone())?;
+        assert_eq!(latest.borrow().frame, frame);
+        assert!(
+            !term.paint_due(),
+            "an idle wake must not build another frame"
+        );
+        let maintenance = term.event(Some(Instant::now())).await?;
+        assert!(maintenance.tick && maintenance.keys.is_empty());
+        assert!(!term.paint_due());
+        term.coalesce();
+        let first = term.paint_at;
+        term.coalesce();
+        assert_eq!(term.paint_at, first);
+        keys.try_send(Ok(vec![Key::Char('界')])).unwrap();
+        assert_eq!(term.event(None).await?.keys, [Key::Char('界')]);
+        assert!(term.paint_due());
+        frame.cursor = Some((4, 1));
+        term.draw(frame.clone())?;
+        assert_eq!(latest.borrow().frame, frame);
+        assert!(!term.paint_due());
+        keys.try_send(Ok(Vec::new())).unwrap();
+        assert!(term.event(None).await?.keys.is_empty());
+        assert!(term.paint_due(), "a resize packet can be empty");
+        Ok(())
     }
 
     fn canvas(text: &str) -> Canvas {

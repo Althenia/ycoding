@@ -1,4 +1,4 @@
-use super::{key, removal, store::Service};
+use super::{execution::interrupted, key, removal, store::Service};
 use crate::resources::config::Configuration;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -256,6 +256,7 @@ trait ReadStore {
         index: &str,
         query: IndexQuery<'_>,
     ) -> Result<Vec<IndexEntry<T::Record>>, Error>;
+    fn execution_open(&mut self, id: &LosslessString) -> Result<bool, Error>;
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error>;
 }
 
@@ -279,6 +280,10 @@ impl ReadStore for Write<'_> {
         query: IndexQuery<'_>,
     ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
         Write::index_range::<T>(self, index, query)
+    }
+
+    fn execution_open(&mut self, id: &LosslessString) -> Result<bool, Error> {
+        interrupted::open(self, id)
     }
 
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
@@ -306,6 +311,10 @@ impl ReadStore for Snapshot {
         query: IndexQuery<'_>,
     ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
         Snapshot::index_range::<T>(self, index, query)
+    }
+
+    fn execution_open(&mut self, id: &LosslessString) -> Result<bool, Error> {
+        Ok(interrupted::open_in_snapshot(self, id)?.is_some())
     }
 
     fn family(&mut self, root: &LosslessString) -> Result<Vec<LosslessString>, Error> {
@@ -382,6 +391,7 @@ fn exempt<R: ReadStore + ?Sized>(
             || row.time_pinned.is_some()
             || row.time_suspended.is_some()
             || goal_active(row.autonomy.as_ref())
+            || store.execution_open(member)?
         {
             return Ok(true);
         }

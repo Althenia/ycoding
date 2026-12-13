@@ -14,6 +14,8 @@ mod paging;
 pub use paging::paging_journey;
 mod review;
 pub use review::review_journey;
+mod scroll;
+pub use scroll::scroll_journey;
 
 const REFERENCE: (u16, u16) = (1440, 900);
 
@@ -47,6 +49,7 @@ pub(crate) fn probing() -> bool {
 }
 
 pub(super) fn start_frame() {
+    scroll::render_started();
     WIRES.with(|wires| wires.borrow_mut().clear());
     PAINTS.with(|paints| paints.borrow_mut().clear());
     GEOMETRY.with(|geometry| {
@@ -1184,6 +1187,85 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
     capture_frames(scene_name, output, viewport, None)
 }
 
+fn scene_window(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("YCoding Desktop".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn require_visible(window: &Window) -> Result<(), String> {
+    if window.is_window_active() && window.is_visible() {
+        return Ok(());
+    }
+    Err(format!(
+        "Motion scene requires an active, visible AppKit window (active={}, visibility={:?})",
+        window.is_window_active(),
+        window.visibility()
+    ))
+}
+
+async fn activate_scene(
+    handle: gpui::WindowHandle<Root>,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _observers = handle
+        .update(cx, |root, window, cx| {
+            let desktop = root.0.as_ref()?;
+            let native = desktop
+                .composer
+                .native_window()
+                .cast::<objc2::runtime::AnyObject>();
+            if native.is_null() {
+                return None;
+            }
+            let ready = move |window: &Window| {
+                if window.is_window_active() && window.is_visible() {
+                    let _ = tx.try_send(());
+                }
+            };
+            ready(window);
+            let activated = ready.clone();
+            let activation =
+                cx.observe_window_activation(window, move |_, window, _| activated(window));
+            let visibility =
+                cx.observe_window_visibility(window, move |_, _, window, _| ready(window));
+            unsafe {
+                let _: () = objc2::msg_send![native, orderFrontRegardless];
+            }
+            window.activate_window();
+            Some((activation, visibility))
+        })
+        .map_err(|error| error.to_string())?
+        .ok_or("Motion scene has no native window")?;
+    let timeout = cx.background_executor().timer(Duration::from_secs(5));
+    let _ = futures_util::future::select(Box::pin(rx.recv()), timeout).await;
+    handle
+        .update(cx, |_, window, _| require_visible(window))
+        .map_err(|error| error.to_string())?
+}
+
+fn draw_scene(
+    handle: gpui::AnyWindowHandle,
+    animated: bool,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    cx.update_window(handle, |_, window, cx| {
+        if animated {
+            require_visible(window)?;
+        }
+        window.refresh();
+        window.draw(cx).clear(cx);
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?
+}
+
 /// Writes `frame-NNN.png` for each of `frames` advancing animation clock values spaced `frame_ms`
 /// apart (the pulse clock is driven directly, never by wall time) before the normal capture.
 pub fn capture_frames(
@@ -1224,19 +1306,21 @@ pub fn capture_frames(
         MIRROR_COMPOSER.set(true);
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
+        let capture_result = result.clone();
+        cx.on_app_quit(move |_| {
+            if let Err(error) = &*capture_result.borrow() {
+                eprintln!("Visual scene capture failed: {error}");
+                std::process::exit(1);
+            }
+            std::future::ready(())
+        })
+        .detach();
         let app: Rc<dyn Application> = Rc::new(Fixture(Arc::new(scene.state())));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
         let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("YCoding Desktop".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            scene_window(bounds),
             move |window, cx| {
                 cx.new(|cx| {
                     window.resize(window_size);
@@ -1315,10 +1399,14 @@ pub fn capture_frames(
             }
         };
         cx.activate(true);
-        if animated {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
-        }
         cx.spawn(async move |cx| {
+            if animated && let Err(error) = activate_scene(window, cx).await
+                .and_then(|()| draw_scene(window.into(), true, cx))
+            {
+                *result.borrow_mut() = Err(error);
+                cx.update(|cx| cx.quit());
+                return;
+            }
             cx.background_executor()
                 .timer(Duration::from_millis(750))
                 .await;
@@ -1347,7 +1435,6 @@ pub fn capture_frames(
                     cx.update(|cx| cx.quit());
                     return;
                 }
-                cx.background_executor().timer(Duration::from_millis(200)).await;
             }
             if scene == Scene::AtelierFocusDetails {
                 let _ = window.update(cx, |root, window, _| {
@@ -1420,6 +1507,13 @@ pub fn capture_frames(
                     }
                 }
                 motion::set_clock(None);
+            }
+            if (animated || scene == Scene::AtelierFloating)
+                && let Err(error) = draw_scene(companion.map_or(window.into(), Into::into), animated, cx)
+            {
+                *result.borrow_mut() = Err(error);
+                cx.update(|cx| cx.quit());
+                return;
             }
             let capture = window.update(cx, |root, window, cx| {
                 let desktop = root.0.as_ref()?;
@@ -1557,6 +1651,8 @@ pub fn capture_frames(
                         Ok(())
                     },
                 );
+            } else if let Err(error) = capture {
+                *result.borrow_mut() = Err(format!("capture fixture window: {error}"));
             }
             cx.update(|cx| cx.quit());
         })

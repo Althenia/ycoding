@@ -1,5 +1,5 @@
 use super::retired_input;
-use super::{key, store::Service};
+use super::{index::PendingKind, key, store::Service};
 use std::ops::Bound;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
@@ -109,29 +109,17 @@ impl Service {
             })?
             .await
     }
-    pub(crate) fn has_pending(&self, id: &session::Id) -> Result<bool, Error> {
-        let snapshot = self.client.snapshot()?;
-        let prefix = key(id.as_lossless());
-        Ok(!snapshot
-            .index_range::<PendingTable>(
-                "session_pending_session_admitted_seq_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: None,
-                    limit: 1,
-                },
-            )?
-            .is_empty())
-    }
 
-    pub fn has_eligible_pending(&self, id: &session::Id) -> Result<bool, Error> {
+    fn pending_kind(&self, id: &session::Id, any: bool) -> Result<Option<PendingKind>, Error> {
+        match self.index_snapshot() {
+            Ok(snapshot) => return Ok(snapshot.status.pending_kind(id.as_lossless())),
+            Err(error) if super::index::is_recovering(&error) => {}
+            Err(error) => return Err(error),
+        }
         let snapshot = self.client.snapshot()?;
         let prefix = key(id.as_lossless());
         let mut after = None;
-        let mut eligible = false;
+        let mut kind = None;
         loop {
             let rows = snapshot.index_range::<PendingTable>(
                 "session_pending_session_admitted_seq_idx",
@@ -141,66 +129,37 @@ impl Service {
                     prefix: Some(&prefix),
                     order: IndexOrder::Ascending,
                     after: after.as_ref(),
-                    limit: 128,
+                    limit: if any { 1 } else { 128 },
                 },
             )?;
-            if rows
-                .iter()
-                .any(|row| row.record.type_.as_str() == Some("compaction"))
-            {
-                return Ok(false);
+            kind = kind.max(rows.iter().map(|row| PendingKind::of(&row.record)).max());
+            if any || kind == Some(PendingKind::Compaction) || rows.len() < 128 {
+                return Ok(kind);
             }
-            if rows.is_empty() {
-                return Ok(eligible);
-            }
-            eligible |= rows.iter().any(|row| {
-                matches!(
-                    row.record
-                        .delivery
-                        .as_ref()
-                        .and_then(|delivery| delivery.as_str()),
-                    Some("steer" | "queue")
-                )
-            });
             after = rows.last().map(|row| row.cursor.clone());
         }
     }
 
+    pub(crate) fn has_pending(&self, id: &session::Id) -> Result<bool, Error> {
+        Ok(self.pending_kind(id, true)?.is_some())
+    }
+
+    pub fn has_eligible_pending(&self, id: &session::Id) -> Result<bool, Error> {
+        Ok(self.pending_kind(id, false)? == Some(PendingKind::Deliverable))
+    }
+
     pub fn has_pending_compaction(&self, id: &session::Id) -> Result<bool, Error> {
-        let snapshot = self.client.snapshot()?;
-        let prefix = key(id.as_lossless());
-        let mut after = None;
-        loop {
-            let rows = snapshot.index_range::<PendingTable>(
-                "session_pending_session_admitted_seq_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: 128,
-                },
-            )?;
-            if rows
-                .iter()
-                .any(|row| row.record.type_.as_str() == Some("compaction"))
-            {
-                return Ok(true);
-            }
-            let Some(last) = rows.last() else {
-                return Ok(false);
-            };
-            after = Some(last.cursor.clone());
-        }
+        Ok(self.pending_kind(id, false)? == Some(PendingKind::Compaction))
     }
 
     pub fn pending_list(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
-        Self::pending_list_in(&self.client.snapshot()?, id)
+        self.pipeline.pending_now(&self.client, id)
     }
 
     pub async fn pending_list_staged_async(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
-        Ok(self.pipeline.pending(id).await?.as_ref().clone())
+        Ok(std::sync::Arc::unwrap_or_clone(
+            self.pipeline.pending(id).await?,
+        ))
     }
 
     pub(super) fn pending_list_in(
@@ -244,8 +203,10 @@ impl Service {
 
     pub async fn promote_steers(&self, id: &session::Id, now: i64) -> Result<usize, Error> {
         let steers = self
-            .pending_list(id)?
-            .into_iter()
+            .pipeline
+            .pending(id)
+            .await?
+            .iter()
             .filter(|pending| {
                 pending
                     .delivery
@@ -253,10 +214,11 @@ impl Service {
                     .and_then(|delivery| delivery.as_str())
                     == Some("steer")
             })
+            .map(|pending| pending.id.clone())
             .collect::<Vec<_>>();
         let mut promoted = 0;
         for pending in steers {
-            match self.promote_input(id, &pending.id, now).await? {
+            match self.promote_input(id, &pending, now).await? {
                 Promotion::Promoted => promoted += 1,
                 Promotion::Reconciled | Promotion::Rejected => {}
                 Promotion::Missing => break,
@@ -266,17 +228,24 @@ impl Service {
     }
 
     pub async fn promote_next_queued(&self, id: &session::Id, now: i64) -> Result<bool, Error> {
-        let Some(pending) = self.pending_list(id)?.into_iter().find(|pending| {
-            pending
-                .delivery
-                .as_ref()
-                .and_then(|delivery| delivery.as_str())
-                == Some("queue")
-        }) else {
+        let Some(pending) = self
+            .pipeline
+            .pending(id)
+            .await?
+            .iter()
+            .find(|pending| {
+                pending
+                    .delivery
+                    .as_ref()
+                    .and_then(|delivery| delivery.as_str())
+                    == Some("queue")
+            })
+            .map(|pending| pending.id.clone())
+        else {
             return Ok(false);
         };
         Ok(matches!(
-            self.promote_input(id, &pending.id, now).await?,
+            self.promote_input(id, &pending, now).await?,
             Promotion::Promoted | Promotion::Reconciled
         ))
     }

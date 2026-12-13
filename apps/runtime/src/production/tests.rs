@@ -4274,8 +4274,273 @@ async fn fixture_composition_registers_the_project_tool_and_fails_closed_until_t
     locations.close().unwrap();
 }
 
+#[cfg(target_os = "macos")]
+mod shell_retry {
+    use super::*;
+    use ycoding_core::ycoding_store::{
+        TableSpec,
+        resources::{Shell, ShellTable},
+    };
+
+    async fn deferred(f: &Fixture, count: usize) -> Arc<Maintenance> {
+        let blocker = Shell {
+            id: "shl_blocked".into(),
+            session_id: None,
+            pid: 2_000_000_020,
+            process_started: None,
+            owner_pid: i64::from(std::process::id()),
+            owner_started: "".into(),
+            notice_pending: 0,
+            time_created: 1,
+            time_lost: None,
+            start_seq: -1,
+        };
+        let key = ShellTable::primary_key(&blocker);
+        f.store
+            .submit(move |tx| {
+                ShellTable::insert(tx, &blocker)?;
+                for index in 0..count {
+                    ShellTable::insert(
+                        tx,
+                        &Shell {
+                            id: format!("shl_deferred_{index}").into(),
+                            owner_pid: 2_000_000_021,
+                            owner_started: "former".into(),
+                            ..blocker.clone()
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let report = ledger::Ledger::new(f.client())
+            .reconcile(Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(report.needs_retry());
+        f.store
+            .submit(move |tx| tx.delete::<ShellTable>(&key))
+            .unwrap()
+            .await
+            .unwrap();
+        let maintenance = Maintenance::new(&f.factory);
+        *maintenance.shell_recovery.lock().unwrap() = Some(report);
+        maintenance
+    }
+
+    fn remaining(f: &Fixture) -> usize {
+        use std::ops::Bound;
+        f.store
+            .snapshot()
+            .unwrap()
+            .scan::<ShellTable>(Bound::Unbounded, Bound::Unbounded, 130)
+            .unwrap()
+            .len()
+    }
+
+    #[compio::test]
+    async fn review_recovery_retries_unchanged_shells_after_snapshot_overload() {
+        struct RetryLog(async_channel::Sender<()>);
+        impl std::io::Write for RetryLog {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if String::from_utf8_lossy(bytes).contains("shell ledger retry") {
+                    let _ = self.0.try_send(());
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let f = fixture("{}", "{}");
+        let maintenance = deferred(&f, 1).await;
+        let (failed, failure) = async_channel::bounded(1);
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || RetryLog(failed.clone()))
+                .finish(),
+        );
+        let (settled, done) = async_channel::bounded(1);
+        f.store.observe_projections(move |tables, _, _, _| {
+            if tables.contains(&ShellTable::NAME) {
+                let _ = settled.try_send(());
+            }
+            true
+        });
+        maintenance.spawn(
+            f.sessions(),
+            f.locations(),
+            f.factory.clone(),
+            Arc::new(runner::WallClock),
+            Arc::new(Vec::new),
+        );
+        let pins = std::iter::repeat_with(|| f.store.transcript_snapshot())
+            .map_while(Result::ok)
+            .collect::<Vec<_>>();
+        ycoding_core::exec::timeout(Duration::from_secs(5), failure.recv())
+            .await
+            .expect("first retry did not encounter snapshot pressure")
+            .unwrap();
+        drop(pins);
+        let recovered = ycoding_core::exec::timeout(Duration::from_secs(5), done.recv()).await;
+        maintenance.stop().await.unwrap();
+        assert!(
+            matches!(recovered, Ok(Ok(()))),
+            "snapshot overload abandoned the deferred shell"
+        );
+        assert_eq!(remaining(&f), 0);
+    }
+
+    #[compio::test]
+    async fn review_recovery_shutdown_interrupts_shell_receipt_wait_before_next_batch() {
+        let f = fixture("{}", "{}");
+        let maintenance = deferred(&f, 129).await;
+        let (started, first) = async_channel::bounded(1);
+        let (release, gate) = std::sync::mpsc::channel();
+        let gate = Mutex::new(gate);
+        f.store.observe_projections(move |tables, _, _, _| {
+            if !tables.contains(&ShellTable::NAME) {
+                return true;
+            }
+            let _ = started.try_send(());
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            false
+        });
+        maintenance.spawn(
+            f.sessions(),
+            f.locations(),
+            f.factory.clone(),
+            Arc::new(runner::WallClock),
+            Arc::new(Vec::new),
+        );
+        ycoding_core::exec::timeout(Duration::from_secs(5), first.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let stopped = ycoding_core::exec::timeout(Duration::from_secs(1), maintenance.stop()).await;
+        release.send(()).unwrap();
+        maintenance.stop().await.unwrap();
+        f.store.submit(|_| Ok(())).unwrap().await.unwrap();
+        assert!(
+            matches!(stopped, Ok(Ok(()))),
+            "shutdown waited on the outstanding shell receipt"
+        );
+        assert_eq!(remaining(&f), 1, "shutdown allowed a second shell batch");
+    }
+}
+
+fn isolated_startup(name: &str) -> bool {
+    const CHILD: &str = "YCODING_PRODUCTION_STARTUP_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let path = format!("{}::{name}", module_path!());
+    let test = path.split_once("::").unwrap().1;
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
+        "isolated startup failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    false
+}
+
+#[test]
+#[cfg(unix)]
+fn startup_recovery_keeps_unverifiable_shell_claims_and_serves_independent_sessions() {
+    use ycoding_core::ycoding_store::{
+        TableSpec,
+        resources::{Shell, ShellTable},
+    };
+
+    if !isolated_startup(
+        "startup_recovery_keeps_unverifiable_shell_claims_and_serves_independent_sessions",
+    ) {
+        return;
+    }
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let _engine = runtime.block_on(ANALYTICS_ENGINE.lock());
+    let f = fixture("{}", "{}");
+    let client = f.store.client();
+    let shell = Shell {
+        id: "shl_unverifiable".into(),
+        session_id: Some("ses_unverifiable".into()),
+        pid: 2_000_000_020,
+        process_started: Some("leader".into()),
+        owner_pid: i64::from(std::process::id()),
+        owner_started: "".into(),
+        notice_pending: 1,
+        time_created: 1,
+        time_lost: None,
+        start_seq: -1,
+    };
+    let pending = shell.clone();
+    client
+        .submit(move |tx| {
+            let mut session = catalog_fixture::record("ses_unverifiable");
+            session.time_updated = crate::ids::now_millis();
+            SessionTable::insert(tx, &session)?;
+            ShellTable::insert(tx, &pending)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let result = owner::ProductionOwner::scope(&runtime, |owner| {
+        runtime.block_on(async {
+            let configuration = f.factory.options.clone();
+            let core = Core::production(
+                &owner,
+                client.clone(),
+                Production {
+                    analytics: configuration.roots.data.join("analytics"),
+                    configuration,
+                    catalog: models_dev::Options {
+                        source: "https://models.dev".into(),
+                        cache: f.roots.cache.join("models.json"),
+                        file: None,
+                        bundled: Some(parse_json(MODELS).unwrap()),
+                        fetch: false,
+                        user_agent: "test".into(),
+                    },
+                    steer: None,
+                    ripgrep: "rg".into(),
+                    meeting: false,
+                },
+            )
+            .await
+            .unwrap();
+            for id in ["ses_one", "ses_unverifiable"] {
+                let id = session::Id::new(id).unwrap();
+                assert!(core.sessions.get(&id).unwrap().is_some());
+            }
+            assert!(core.execution.active().is_empty());
+            let after = client
+                .snapshot()
+                .unwrap()
+                .get::<ShellTable>(&ShellTable::primary_key(&shell))
+                .unwrap();
+            core.shutdown().await.unwrap();
+            assert_eq!(after, Some(shell));
+        })
+    });
+    result.body.unwrap();
+    result.cleanup.result().unwrap();
+}
+
 #[test]
 fn startup_preserves_project_member_whose_location_is_missing() {
+    if !isolated_startup("startup_preserves_project_member_whose_location_is_missing") {
+        return;
+    }
     let runtime = compio::runtime::Runtime::new().unwrap();
     let _engine = runtime.block_on(ANALYTICS_ENGINE.lock());
     let f = fixture("{}", "{}");

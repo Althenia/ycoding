@@ -4,6 +4,9 @@ use unicode_width::UnicodeWidthStr as _;
 pub(crate) use crate::terminal_text::{safe, safe_multiline};
 
 pub(crate) fn cell_width(text: &str) -> usize {
+    if text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        return text.len();
+    }
     text.graphemes(true).map(|grapheme| grapheme.width()).sum()
 }
 
@@ -88,6 +91,22 @@ pub(crate) enum Hit {
     },
 }
 
+impl Hit {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::SubagentTask { id, .. } => id.capacity(),
+            Self::Change { message, path } => {
+                message.capacity() + path.as_ref().map_or(0, String::capacity)
+            }
+            Self::Toggle {
+                message,
+                part,
+                target,
+            } => message.capacity() + part.capacity() + target.capacity(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LinkSpan {
     pub cols: std::ops::Range<usize>,
@@ -119,7 +138,32 @@ pub(crate) enum CopyMeta {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct SharedBytes(std::collections::BTreeSet<*const u8>);
+
+impl SharedBytes {
+    pub(crate) fn charge(&mut self, bytes: &[u8]) -> usize {
+        if self.0.insert(bytes.as_ptr()) {
+            bytes.len()
+        } else {
+            0
+        }
+    }
+}
+
 impl CopyMeta {
+    pub(crate) fn heap_bytes(&self, shared: &mut SharedBytes) -> usize {
+        match self {
+            Self::TableRow {
+                markdown, cells, ..
+            } => {
+                shared.charge(markdown.as_bytes())
+                    + cells.capacity() * size_of::<std::ops::Range<usize>>()
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn shifted(&self, offset: usize) -> Self {
         match self {
             Self::TableRow {
@@ -172,6 +216,39 @@ pub(crate) struct Line {
 }
 
 impl Line {
+    pub(crate) fn heap_bytes(&self, shared: &mut SharedBytes) -> usize {
+        self.text.capacity()
+            + self.hit.as_ref().map_or(0, Hit::heap_bytes)
+            + self.links.capacity() * size_of::<LinkSpan>()
+            + self
+                .links
+                .iter()
+                .map(|link| link.url.capacity())
+                .sum::<usize>()
+            + self.spans.capacity() * size_of::<(crate::style::ContentStyle, String)>()
+            + self
+                .spans
+                .iter()
+                .map(|(_, text)| text.capacity())
+                .sum::<usize>()
+            + self.skill_dollars.capacity() * size_of::<usize>()
+            + self.copy.heap_bytes(shared)
+            + self.images.capacity() * size_of::<crate::graphics::Slice>()
+            + self
+                .images
+                .iter()
+                .map(|slice| {
+                    use crate::graphics::Picture;
+                    shared.charge(slice.label.as_bytes())
+                        + match &slice.picture {
+                            Picture::Ready(image) => shared.charge(image.bytes()),
+                            Picture::Attachment(id) => id.capacity(),
+                            Picture::Missing(label) => shared.charge(label.as_bytes()),
+                        }
+                })
+                .sum::<usize>()
+    }
+
     pub fn new(text: impl Into<String>, ink: Ink) -> Self {
         Self {
             node: None,
@@ -513,6 +590,18 @@ pub(crate) fn highlight_skills(
 }
 
 pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crate::style::ContentStyle, String)> {
+    let mut result = Vec::with_capacity(width);
+    visit_cells(line, width, |_, style, text| {
+        result.push((style, text.to_owned()))
+    });
+    result
+}
+
+pub(crate) fn visit_cells(
+    line: &Line,
+    width: usize,
+    mut visit: impl FnMut(usize, crate::style::ContentStyle, &str),
+) {
     use crate::style::{Attribute, ContentStyle};
     let (fg, bg) = colors(line.ink);
     let mut base = ContentStyle {
@@ -520,21 +609,31 @@ pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crate::style::ContentStyl
         background_color: Some(bg),
         ..ContentStyle::default()
     };
-    let mut result = Vec::with_capacity(width);
+    let mut col = 0;
     let mut put = |style: ContentStyle, text: &str| {
         let escaped = crate::terminal_text::needs_escape(text).then(|| safe(text));
-        for part in escaped.as_deref().unwrap_or(text).graphemes(true) {
+        let text = escaped.as_deref().unwrap_or(text);
+        if text.is_ascii() {
+            let n = text.len().min(width - col);
+            for index in 0..n {
+                visit(col + index, style, &text[index..index + 1]);
+            }
+            col += n;
+            return n == text.len();
+        }
+        for part in text.graphemes(true) {
             let cells = part.width();
             if cells == 0 {
                 continue;
             }
-            if result.len() + cells > width {
+            if col + cells > width {
                 return false;
             }
-            result.push((style, part.to_owned()));
-            for _ in 1..cells {
-                result.push((style, String::new()));
+            visit(col, style, part);
+            for offset in 1..cells {
+                visit(col + offset, style, "");
             }
+            col += cells;
         }
         true
     };
@@ -555,10 +654,9 @@ pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crate::style::ContentStyl
     }
     let mut fill = base;
     fill.attributes = Default::default();
-    while result.len() < width {
-        result.push((fill, " ".into()));
+    for index in col..width {
+        visit(index, fill, " ");
     }
-    result
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1497,8 +1595,6 @@ impl Decoder {
         keys
     }
 }
-
-pub(crate) const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(35);
 
 pub(crate) fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

@@ -1,8 +1,13 @@
-use std::{cell::Cell, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Div, ElementId, IntoElement, ParentElement as _,
-    Styled as _, ease_out_quint, pulsating_between, px,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, Div, Element, ElementId,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
+    Styled as _, Window, ease_out_quint, pulsating_between, px,
 };
 
 pub(crate) const QUICK: Duration = Duration::from_millis(140);
@@ -34,8 +39,106 @@ fn loop_delta(period: Duration) -> Option<f32> {
     }
 }
 
-fn pulse_delta() -> Option<f32> {
-    loop_delta(PULSE_PERIOD)
+struct Repeating {
+    id: ElementId,
+    element: AnyElement,
+    interval: Duration,
+    visible: Option<Rc<Cell<bool>>>,
+}
+
+impl Element for Repeating {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.element.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.element.paint(window, cx);
+        if !bounds.intersects(&window.content_mask().bounds)
+            || cx.reduce_motion()
+            || self.visible.as_ref().is_some_and(|visible| !visible.get())
+        {
+            return;
+        }
+        let Some(id) = id else { return };
+        window.with_element_state(id, |wake: Option<(Instant, gpui::Task<()>)>, window| {
+            let now = cx.background_executor().now();
+            if let Some(wake) = wake.filter(|(due, _)| *due > now) {
+                return ((), wake);
+            }
+            let due = now + self.interval;
+            let view = window.current_view();
+            let task = window.spawn(cx, async move |cx| {
+                loop {
+                    let delay = due.saturating_duration_since(cx.background_executor().now());
+                    if delay.is_zero() {
+                        break;
+                    }
+                    cx.background_executor().timer(delay).await;
+                }
+                let _ = cx.update(|_, cx| cx.notify(view));
+            });
+            ((), (due, task))
+        });
+    }
+}
+
+fn repeating(
+    id: ElementId,
+    period: Duration,
+    fps: f32,
+    visible: Option<Rc<Cell<bool>>>,
+    frame: impl FnOnce(f32) -> AnyElement,
+) -> AnyElement {
+    count();
+    if let Some(delta) = loop_delta(period) {
+        return frame(delta);
+    }
+    let samples = period.as_secs_f32() * fps;
+    Repeating {
+        id,
+        visible,
+        element: frame((phase(period) * samples).floor() / samples),
+        interval: Duration::from_secs_f32(1. / fps),
+    }
+    .into_any()
 }
 
 pub(crate) fn begin_frame() {
@@ -101,17 +204,13 @@ pub(super) fn running_dot(dot: Div, color: u32, phase: impl Fn() -> f32 + 'stati
 }
 
 pub(crate) fn breathe(dot: Div, id: ElementId, running: Option<u32>) -> AnyElement {
-    count();
-    let period = Duration::from_millis(1760);
-    let frame = move |dot: Div, delta| match running {
-        Some(color) => running_dot(dot, color, move || delta),
-        None => dot.opacity(pulsating_between(0.45, 1.)(delta)),
-    };
-    if let Some(delta) = loop_delta(period) {
-        return frame(dot, delta).into_any_element();
-    }
-    dot.with_animation(id, Animation::new(period).repeat().with_max_fps(15.), frame)
+    repeating(id, Duration::from_millis(1760), 15., None, move |delta| {
+        match running {
+            Some(color) => running_dot(dot, color, move || delta),
+            None => dot.opacity(pulsating_between(0.45, 1.)(delta)),
+        }
         .into_any_element()
+    })
 }
 
 pub(crate) fn enter(
@@ -151,12 +250,16 @@ pub(super) fn draw_in(
     id: ElementId,
     frame: impl Fn(f32) -> gpui::Canvas<()> + 'static,
 ) -> AnyElement {
-    count();
     initial
         .with_animation(
             id,
             Animation::new(Duration::from_millis(400)).with_max_fps(30.),
-            move |_, delta| frame(delta),
+            move |_, delta| {
+                if delta < 1. {
+                    count();
+                }
+                frame(delta)
+            },
         )
         .into_any_element()
 }
@@ -164,62 +267,84 @@ pub(super) fn draw_in(
 pub(super) const PULSE_PERIOD: Duration = Duration::from_millis(2000);
 
 pub(crate) fn pulse(
-    initial: gpui::Canvas<()>,
     id: ElementId,
-    frame: impl Fn(f32) -> gpui::Canvas<()> + 'static,
+    visible: Option<Rc<Cell<bool>>>,
+    frame: impl FnOnce(f32) -> gpui::Canvas<()>,
 ) -> AnyElement {
-    count();
     PULSING.set(PULSING.get() + 1);
-    if let Some(delta) = pulse_delta() {
-        return frame(delta).into_any_element();
-    }
-    initial
-        .with_animation(
-            id,
-            Animation::new(PULSE_PERIOD).repeat().with_max_fps(30.),
-            move |_, delta| frame(delta),
-        )
-        .into_any_element()
+    repeating(id, PULSE_PERIOD, 30., visible, |delta| {
+        frame(delta).into_any_element()
+    })
 }
 
-pub(crate) fn cycle(
-    initial: gpui::Canvas<()>,
+pub(crate) fn cycle<E: IntoElement>(
     id: ElementId,
     period: Duration,
-    frame: impl Fn(f32) -> gpui::Canvas<()> + 'static,
+    frame: impl FnOnce(f32) -> E,
 ) -> AnyElement {
-    count();
-    if let Some(delta) = loop_delta(period) {
-        return frame(delta).into_any_element();
-    }
-    initial
-        .with_animation(
-            id,
-            Animation::new(period).repeat().with_max_fps(30.),
-            move |_, delta| frame(delta),
-        )
-        .into_any_element()
+    repeating(id, period, 30., None, |delta| {
+        frame(delta).into_any_element()
+    })
 }
 
 pub(crate) fn pulse_sheet(
     sheet: Div,
     id: ElementId,
-    frame: impl Fn(Div, f32) -> Div + 'static,
+    frame: impl FnOnce(Div, f32) -> Div,
 ) -> AnyElement {
-    count();
     PULSING.set(PULSING.get() + 1);
-    if let Some(delta) = pulse_delta() {
-        return frame(sheet, delta).into_any_element();
-    }
-    sheet
-        .with_animation(
-            id,
-            Animation::new(PULSE_PERIOD).repeat().with_max_fps(30.),
-            frame,
-        )
-        .into_any_element()
+    cycle(id, PULSE_PERIOD, |delta| frame(sheet, delta))
 }
 
 pub(crate) fn breath(delta: f32) -> f32 {
     0.5 - 0.5 * (delta * std::f32::consts::TAU).cos()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, Render, Window, div, prelude::*, px, size};
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    #[gpui::test]
+    fn stream_performance_clipped_running_dots_sleep_until_visible(cx: &mut gpui::TestAppContext) {
+        struct Row(Rc<Cell<usize>>, bool);
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size(px(40.)).relative().overflow_hidden().child(
+                    div()
+                        .absolute()
+                        .top(px(if self.1 { 0. } else { 80. }))
+                        .child(super::breathe(
+                            div().size(px(8.)),
+                            "dot".into(),
+                            Some(0x123456),
+                        )),
+                )
+            }
+        }
+        let frames = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(120.), px(120.)), |_, _| Row(frames.clone(), false));
+        cx.run_until_parked();
+        let initial = frames.get();
+        assert!(initial > 0);
+        cx.executor().advance_clock(Duration::from_millis(85));
+        cx.run_until_parked();
+        assert_eq!(
+            frames.get(),
+            initial,
+            "fully clipped dot scheduled another frame"
+        );
+        window
+            .update(cx, |row, _, cx| {
+                row.1 = true;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visible = frames.get();
+        cx.executor().advance_clock(Duration::from_millis(85));
+        cx.run_until_parked();
+        assert!(frames.get() > visible, "visible dot stopped breathing");
+    }
 }

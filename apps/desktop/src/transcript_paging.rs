@@ -1,5 +1,8 @@
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::{INVALID_DATA, WorkspaceError, array, field, text};
 
@@ -9,7 +12,7 @@ pub(crate) struct Page {
     pub epoch: String,
     pub watermark: Option<u64>,
     pub before: Option<String>,
-    pub messages: Vec<Value>,
+    pub messages: Arc<Vec<Value>>,
     pub head: Option<Head>,
     pub recovered: bool,
     pub older_rows: usize,
@@ -75,7 +78,7 @@ impl Page {
             epoch: epoch.into(),
             watermark,
             before,
-            messages,
+            messages: Arc::new(messages),
             head,
             recovered: false,
             older_rows: 0,
@@ -134,14 +137,12 @@ impl Page {
             .max();
         if let Some(boundary) = boundary {
             self.head = None;
-            self.messages = self
-                .messages
-                .drain(..)
-                .enumerate()
-                .filter_map(|(index, message)| {
-                    (index > boundary || message["type"] == "compaction").then_some(message)
-                })
-                .collect();
+            let mut index = 0;
+            Arc::make_mut(&mut self.messages).retain(|message| {
+                let keep = index > boundary || message["type"] == "compaction";
+                index += 1;
+                keep
+            });
         }
         if self.messages.iter().any(|message| {
             (message["type"] == "compaction" && message["status"] == "completed")
@@ -190,8 +191,8 @@ impl Page {
                     .cloned()
                     .collect();
                 next.older_rows = prefix.len();
-                prefix.append(&mut next.messages);
-                next.messages = prefix;
+                prefix.append(Arc::make_mut(&mut next.messages));
+                next.messages = Arc::new(prefix);
                 next.before = current.before.clone();
             }
         }
@@ -219,7 +220,7 @@ impl Page {
             .iter()
             .filter_map(|message| message["id"].as_str().map(|id| (id, message)))
             .collect();
-        for message in &mut older.messages {
+        for message in Arc::make_mut(&mut older.messages) {
             if let Some(found) = message["id"].as_str().and_then(|id| current.get(id)) {
                 *message = (*found).clone();
             }
@@ -234,7 +235,7 @@ impl Page {
                 .iter()
                 .filter(|id| !current.contains_key(id.as_str()))
                 .count();
-        older.messages.extend(
+        Arc::make_mut(&mut older.messages).extend(
             self.messages
                 .iter()
                 .filter(|message| message["id"].as_str().is_some_and(|id| !ids.contains(id)))
@@ -260,10 +261,11 @@ mod tests {
             epoch: "epoch".into(),
             watermark: Some(watermark),
             before: before.map(str::to_owned),
-            messages: ids
-                .iter()
-                .map(|id| json!({"id":id,"type":"user","text":id}))
-                .collect(),
+            messages: Arc::new(
+                ids.iter()
+                    .map(|id| json!({"id":id,"type":"user","text":id}))
+                    .collect(),
+            ),
             head: None,
             recovered: false,
             older_rows: 0,
@@ -304,7 +306,7 @@ mod tests {
         let mut recovered = page(&["m2", "m3", "m4"], Some("c1"), 11);
         recovered.recovered = true;
         recovered.older_rows = 1;
-        recovered.messages[0]["text"] = json!("new content");
+        Arc::make_mut(&mut recovered.messages)[0]["text"] = json!("new content");
         let refreshed = Page::refresh(Some(&loaded), recovered).unwrap();
         assert_eq!(refreshed.messages.len(), 3);
         assert_eq!(refreshed.messages[0]["text"], "new content");
@@ -315,12 +317,12 @@ mod tests {
     fn duplicate_messages_keep_the_resident_version_and_compaction_stops_paging() {
         let current = page(&["m3", "m4"], Some("c3"), 10);
         let mut prior = page(&["m1", "m3"], Some("c1"), 4);
-        prior.messages[1]["text"] = json!("stale");
+        Arc::make_mut(&mut prior.messages)[1]["text"] = json!("stale");
         let loaded = current.older(prior).unwrap();
         assert_eq!(loaded.messages[1]["text"], "m3");
         assert_eq!(loaded.watermark, Some(10));
         let mut next = page(&["m3", "m4", "m5"], Some("ignored"), 12);
-        next.messages.insert(2, json!({"id":"cmp","type":"compaction","status":"completed","boundary":{"messageID":"m3"}}));
+        Arc::make_mut(&mut next.messages).insert(2, json!({"id":"cmp","type":"compaction","status":"completed","boundary":{"messageID":"m3"}}));
         let compacted = Page::refresh(Some(&loaded), next).unwrap();
         assert_eq!(
             compacted

@@ -633,7 +633,7 @@ export class BinaryRelayAdapter {
       this.#protocolDeadline = undefined
       this.#protocolTimer = undefined
       this.#relay.sweep()
-      this.ctx.waitUntil(this.#armAlarm())
+      this.ctx.waitUntil(Promise.all([this.#armAlarm(), this.#relay.settleDeliveries()]))
     }, Math.max(0, Math.ceil(deadline - performance.now())))
   }
 }

@@ -405,6 +405,8 @@ impl Desktop {
         cx.text_system()
             .add_fonts(vec![std::borrow::Cow::Borrowed(gpui_input::PIXEL)])
             .map_err(|error| error.to_string())?;
+        let (wake, changes) = async_channel::bounded(1);
+        let watching = application.watch(wake.clone());
         let state = application.snapshot();
         let (sender, receiver) = async_channel::unbounded();
         let completion_keys = Rc::new(RefCell::new(CompletionKeys::default()));
@@ -487,6 +489,11 @@ impl Desktop {
         window.focus(&initial_focus, cx);
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
+            .detach();
+        let tick = wake.clone();
         let events = cx.spawn_in(window, async move |root, cx| {
             while let Ok(action) = receiver.recv().await {
                 if root
@@ -496,6 +503,9 @@ impl Desktop {
                             root.handle(action, window, cx);
                             root.page_find();
                             root.update_inputs();
+                            if root.next_tick(watching).is_some() {
+                                let _ = tick.try_send(());
+                            }
                             cx.notify();
                         }
                     })
@@ -506,32 +516,43 @@ impl Desktop {
             }
         });
         let snapshots = cx.spawn_in(window, async move |root, cx| {
+            let mut timeout = Some(Duration::ZERO);
+            let mut next_frame = cx.background_executor().now();
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                if root
-                    .update_in(cx, |root, window, cx| {
-                        if let Some(root) = &mut root.0 {
-                            if root.refresh(window, cx) {
-                                root.update_inputs();
-                                cx.notify();
-                            }
-                            root.page_find();
-                            root.poll_remote();
-                            root.service_tick();
-                            if root.pairing_identity().is_some_and(|(_, _, pairing)| {
-                                !pairing.active_at(management::now_ms())
-                            }) {
-                                root.clear_pairing_disclosure();
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .is_err()
-                {
+                if let Some(delay) = timeout {
+                    let timer = cx.background_executor().timer(delay);
+                    let _ =
+                        futures_util::future::select(std::pin::pin!(changes.recv()), timer).await;
+                } else if changes.recv().await.is_err() {
                     break;
                 }
+                let delay = next_frame.saturating_duration_since(cx.background_executor().now());
+                if !delay.is_zero() {
+                    cx.background_executor().timer(delay).await;
+                    let _ = changes.try_recv();
+                }
+                next_frame = cx.background_executor().now() + ui::STREAM_FRAME;
+                let Ok(Some(next)) = root.update_in(cx, |root, window, cx| {
+                    let root = root.0.as_mut()?;
+                    if root.refresh(window, cx) {
+                        root.update_inputs();
+                        cx.notify();
+                    }
+                    root.page_find();
+                    root.poll_remote();
+                    root.service_tick();
+                    if root
+                        .pairing_identity()
+                        .is_some_and(|(_, _, pairing)| !pairing.active_at(management::now_ms()))
+                    {
+                        root.clear_pairing_disclosure();
+                        cx.notify();
+                    }
+                    Some(root.next_tick(watching))
+                }) else {
+                    break;
+                };
+                timeout = next;
             }
         });
         let (attention, attention_notice) =
@@ -662,7 +683,7 @@ impl Desktop {
             focus_updates_on_settings_entry: false,
             companion,
             companion_window: None,
-            attention_output: AttentionOutput::new(attention),
+            attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
             attention_scope: (0, None),
             notice: attention_notice,
@@ -900,8 +921,8 @@ impl Desktop {
                         window.refresh();
                     });
                 });
-            } else if self.state.chat.transcript != snapshot.chat.transcript
-                && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
+            } else if self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
+                && self.state.chat.transcript != snapshot.chat.transcript
             {
                 self.scroll.scroll_to_bottom();
             }
@@ -3208,6 +3229,26 @@ impl Desktop {
         window.focus(&self.composer.focus_handle(cx), cx);
     }
 
+    fn next_tick(&self, watching: bool) -> Option<Duration> {
+        if !watching || self.composing || self.inputs.get("find").is_some_and(Input::is_composing) {
+            return Some(Duration::from_millis(80));
+        }
+        let expires = self.pairing_identity().map(|(_, _, pairing)| {
+            Duration::from_millis(pairing.expires_at.saturating_sub(management::now_ms()))
+        });
+        let remote = (self.system == Some(management::Tab::RemotePairing)
+            && self.state.remote_pending.is_none()
+            && self.state.connection.revision().is_some())
+        .then(|| {
+            self.remote_poll
+                .saturating_duration_since(std::time::Instant::now())
+        });
+        [expires, remote, self.service_delay()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     fn poll_remote(&mut self) {
         let now = std::time::Instant::now();
         if self.system == Some(management::Tab::RemotePairing)
@@ -3433,8 +3474,10 @@ impl Desktop {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let palette = presentation::shell_palette(self.appearance.theme, dark);
-        let animate =
-            self.appearance.animations && !cx.reduce_motion() && window.is_window_active();
+        let animate = self.appearance.animations
+            && !cx.reduce_motion()
+            && window.is_window_active()
+            && window.is_visible();
         gpui_view::begin_frame(palette, animate);
         let presentation::ShellPalette {
             canvas: background,

@@ -95,6 +95,37 @@ pub(crate) struct MarkdownCache {
 }
 
 impl MarkdownCache {
+    pub(crate) fn heap_bytes(&self, shared: &mut terminal::SharedBytes) -> usize {
+        let mut bytes = self.theme.capacity()
+            + self.parts.capacity() * size_of::<Option<(String, Vec<MarkdownRow>)>>();
+        for (text, rows) in self.parts.iter().flatten() {
+            bytes += text.capacity() + rows.capacity() * size_of::<MarkdownRow>();
+            for row in rows {
+                bytes += row.glyphs.capacity() * size_of::<Glyph>()
+                    + row
+                        .glyphs
+                        .iter()
+                        .map(|glyph| glyph.0.capacity())
+                        .sum::<usize>()
+                    + row.links.capacity() * size_of::<terminal::LinkSpan>()
+                    + row
+                        .links
+                        .iter()
+                        .map(|link| link.url.capacity())
+                        .sum::<usize>()
+                    + row.copy.heap_bytes(shared)
+                    + match &row.image {
+                        Some(ImageTarget::Url(url) | ImageTarget::Attachment(url)) => {
+                            url.capacity()
+                        }
+                        Some(ImageTarget::Data(image)) => shared.charge(image.bytes()),
+                        None => 0,
+                    };
+            }
+        }
+        bytes
+    }
+
     fn rows(&mut self, index: usize, text: &str, width: usize, theme: &str) -> &[MarkdownRow] {
         if self.width != width || self.theme != theme {
             self.parts.clear();
@@ -118,6 +149,16 @@ impl MarkdownCache {
             }
         }
         &self.parts[index].as_ref().unwrap().1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glyph_storage(&self) -> usize {
+        self.parts
+            .iter()
+            .flatten()
+            .flat_map(|(_, rows)| rows)
+            .map(|row| std::mem::size_of_val(row.glyphs.as_slice()))
+            .sum()
     }
 
     #[cfg(test)]
@@ -4758,54 +4799,64 @@ pub(crate) struct Assistant<'a> {
     pub still: bool,
 }
 
-pub(crate) fn clock_dependent(
+pub(crate) fn clock_sample(
     message: &Value,
     still: bool,
     shells: &[crate::shell::Shell],
     sending: bool,
-) -> bool {
-    match field(message, "type") {
+    now: u64,
+) -> Option<u64> {
+    let mut sample = crate::ink::sample(now);
+    let animated = match field(message, "type") {
         Some("user") => !still && sending,
-        Some("shell") => field(message, "status").unwrap_or("running") == "running",
-        Some("compaction") => true,
+        Some("shell") => {
+            return (field(message, "status").unwrap_or("running") == "running").then_some(now);
+        }
+        Some("compaction") => return Some(now),
         Some("assistant") => message["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| match field(part, "type") {
-                Some("reasoning") => {
-                    !still
-                        && !part["time"]["completed"].is_number()
-                        && !message["time"]["completed"].is_number()
-                }
-                Some("tool") => {
-                    let status = field(&part["state"], "status").unwrap_or("completed");
-                    let name = display(field(part, "name").unwrap_or_default());
-                    if !matches!(status, "completed" | "error")
-                        || background_shell(part, name, status, shells)
-                    {
-                        return true;
+            let mut motion = false;
+            for part in parts {
+                motion |= match field(part, "type") {
+                    Some("reasoning") => {
+                        !still
+                            && !part["time"]["completed"].is_number()
+                            && !message["time"]["completed"].is_number()
                     }
-                    if still || status == "error" {
-                        return false;
+                    Some("tool") => {
+                        let status = field(&part["state"], "status").unwrap_or("completed");
+                        let name = display(field(part, "name").unwrap_or_default());
+                        if !matches!(status, "completed" | "error")
+                            || background_shell(part, name, status, shells)
+                        {
+                            sample = now;
+                            return true;
+                        }
+                        if still || status == "error" {
+                            continue;
+                        }
+                        let input = &part["state"]["input"];
+                        match name {
+                            "write" | "read" => field(input, "path").is_none(),
+                            "glob" | "grep" => field(input, "pattern").is_none(),
+                            "lsp" => field(input, "action").is_none(),
+                            "webfetch" => field(input, "url").is_none(),
+                            "websearch" => field(input, "query").is_none(),
+                            "question" => input["questions"].as_array().is_none_or(|questions| {
+                                !questions
+                                    .iter()
+                                    .any(|question| field(question, "question").is_some())
+                            }),
+                            _ => false,
+                        }
                     }
-                    let input = &part["state"]["input"];
-                    match name {
-                        "write" | "read" => field(input, "path").is_none(),
-                        "glob" | "grep" => field(input, "pattern").is_none(),
-                        "lsp" => field(input, "action").is_none(),
-                        "webfetch" => field(input, "url").is_none(),
-                        "websearch" => field(input, "query").is_none(),
-                        "question" => input["questions"].as_array().is_none_or(|questions| {
-                            !questions
-                                .iter()
-                                .any(|question| field(question, "question").is_some())
-                        }),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            })
+                    _ => false,
+                };
+            }
+            motion
         }),
         _ => false,
-    }
+    };
+    animated.then_some(sample)
 }
 
 enum Row<'a> {

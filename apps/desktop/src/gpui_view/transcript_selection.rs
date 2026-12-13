@@ -63,6 +63,7 @@ struct Feedback {
 }
 
 struct Model {
+    view: Option<gpui::EntityId>,
     frame: u64,
     reorder: bool,
     segments: HashMap<SharedString, Segment>,
@@ -87,6 +88,7 @@ struct Model {
 impl Default for Model {
     fn default() -> Self {
         Self {
+            view: None,
             frame: 0,
             reorder: false,
             segments: HashMap::new(),
@@ -582,7 +584,9 @@ impl TranscriptUi {
             model.feedback_sequence = model.feedback_sequence.wrapping_add(1);
             model.feedback_sequence
         };
-        cx.refresh_windows();
+        if let Some(view) = self.model.borrow().view {
+            cx.notify(view);
+        }
         let model = self.model.clone();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(FEEDBACK_LIFETIME).await;
@@ -590,8 +594,9 @@ impl TranscriptUi {
                 let mut model = model.borrow_mut();
                 if model.feedback_sequence == sequence {
                     model.feedback = None;
-                    drop(model);
-                    cx.refresh_windows();
+                    if let Some(view) = model.view {
+                        cx.notify(view);
+                    }
                 }
             });
         })
@@ -702,8 +707,10 @@ pub(crate) fn tracker(ui: &TranscriptUi) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
         move |_, (), window, cx| {
+            let view = window.current_view();
+            model.borrow_mut().view = Some(view);
             if model.borrow_mut().finish_frame() {
-                cx.defer(|cx| cx.refresh_windows());
+                cx.defer(move |cx| cx.notify(view));
             }
             let moves = model.clone();
             let viewport = scroll.clone();
@@ -769,7 +776,12 @@ fn spawn_autoscroll(
                     }
                     let mut offset = scroll.offset();
                     let limit = f32::from(scroll.max_offset().y);
-                    offset.y = px((f32::from(offset.y) - velocity).clamp(-limit, 0.));
+                    let next = px((f32::from(offset.y) - velocity).clamp(-limit, 0.));
+                    if next == offset.y {
+                        state.autoscroll = false;
+                        return false;
+                    }
+                    offset.y = next;
                     scroll.set_offset(offset);
                     window.refresh();
                     true
@@ -1193,7 +1205,7 @@ impl RenderOnce for TranscriptText {
                     }
                     _ => return,
                 }
-                cx.refresh_windows();
+                window.refresh();
                 cx.stop_propagation();
             })
     }
@@ -1296,7 +1308,6 @@ pub(crate) fn message_overlay(
             Rc::new(move |cx| {
                 ui.copy(markdown.clone(), cx);
                 ui.close_overlay();
-                cx.refresh_windows();
             }),
         ));
     }
@@ -1331,7 +1342,9 @@ pub(crate) fn message_overlay(
                         message_id: message_id.clone(),
                         action: PendingInputAction::Remove,
                     });
-                    cx.refresh_windows();
+                    if let Some(view) = ui.model.borrow().view {
+                        cx.notify(view);
+                    }
                 }),
             ));
         }
@@ -1398,6 +1411,34 @@ pub(crate) fn feedback_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn stream_performance_drag_at_scroll_limit_releases_timer(cx: &mut gpui::TestAppContext) {
+        let model = Rc::new(RefCell::new(Model {
+            dragging: true,
+            autoscroll: true,
+            pointer: Some(gpui::point(px(1.), px(-10.))),
+            ..Default::default()
+        }));
+        let window = cx.add_window(|window, cx| {
+            spawn_autoscroll(
+                model.clone(),
+                ScrollHandle::new(),
+                window.window_handle(),
+                cx,
+            );
+            gpui::Empty
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(AUTOSCROLL_TICK + Duration::from_millis(2));
+        cx.run_until_parked();
+        assert!(!model.borrow().autoscroll);
+        assert!(model.borrow().dragging);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
 
     #[test]
     fn word_range_groups_alphanumerics_whitespace_and_punctuation() {

@@ -12,6 +12,35 @@ struct Quiet;
 
 #[cfg(unix)]
 #[compio::test]
+async fn startup_recovery_does_not_claim_a_populated_group_without_a_birth_identity() {
+    #[derive(Debug)]
+    struct Unverified(u32);
+    impl tree::GroupSystem for Unverified {
+        fn read(&self, pid: u32, grouped: bool) -> tree::Members<'_> {
+            assert_eq!((pid, grouped), (42, true));
+            Box::pin(async move {
+                Ok(vec![tree::Member {
+                    pid: self.0,
+                    pgid: 42,
+                    started: "unknown".into(),
+                }])
+            })
+        }
+        fn signal(&self, _: i32, _: KillSignal) -> io::Result<()> {
+            panic!("unverified group must not be signalled")
+        }
+    }
+    for member in [42, 43] {
+        let mut group = tree::Group::recorded(Arc::new(Unverified(member)), 42, None);
+        assert!(matches!(
+            group.escalate(KillOptions::default()).await,
+            Err(tree::CleanupError::Observation(_))
+        ));
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
 async fn ownership_signal_esrch_closes_the_group_before_pid_reuse() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

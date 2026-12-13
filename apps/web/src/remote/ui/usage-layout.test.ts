@@ -103,6 +103,13 @@ test("quota refresh keeps a content-sized target and a reduced-motion busy indic
 
 const cost = await Bun.file(new URL("./usage-cost.css", import.meta.url)).text()
 
+test("ahead-of-pace invalidation targets only the quota progress bar fill, never generic spans", async () => {
+  const page = await Bun.file(new URL("./usage.tsx", import.meta.url)).text()
+  expect(css).not.toContain(".usage-window:has(.usage-pace--ahead) .usage-meter > span")
+  expect(rule(".usage-window:has(.usage-pace--ahead) .usage-meter > .usage-meter__fill")).toContain("background: var(--yc-warning-ink)")
+  expect(page).toMatch(/<div class="usage-meter" role="progressbar"[^>]*><span class="usage-meter__fill" style=\{\{ width: `\$\{quota\(\)\.fill\}%`/)
+})
+
 test("an exhausted window takes the danger role on its meter, figures and pace word without extra motion", () => {
   expect(css).toContain(".usage-window--exhausted .usage-meter > span { background: var(--yc-danger-ink); }")
   expect(css).toContain(".usage-window--exhausted .usage-window__top b { color: var(--yc-danger-ink); }")

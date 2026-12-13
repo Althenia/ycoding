@@ -95,6 +95,15 @@ export function UsagePage(props: { readonly active?: boolean }) {
   let enteredScope: string | undefined
   let disconnected = false
   let enteredInput: ReturnType<typeof reports> | undefined
+  let supersededSettlement = false
+  createEffect(() => {
+    const scope = remote.scope()
+    if (scope && props.active !== false) onCleanup(() => remote.queries.releaseUsageDashboard(scope, false))
+  })
+  createEffect(() => {
+    const scope = remote.scope()
+    if (scope && props.active !== false && statsOpen()) onCleanup(() => remote.queries.releaseUsageDashboard(scope, true))
+  })
   createEffect(() => {
     const input = reports()
     const scope = remote.scope()
@@ -110,6 +119,7 @@ export function UsagePage(props: { readonly active?: boolean }) {
       return
     }
     if (!disconnected && enteredScope === key && enteredInput === input) return
+    if (untrack(() => remote.queries.selectUsageDashboardInput(scope, input))) supersededSettlement = true
     const reason = enteredScope !== key || disconnected ? "entry" : "filter"
     disconnected = false
     const requested = reason === "entry" ? input : Object.fromEntries(usageReportSlots.flatMap((slot) => {
@@ -179,7 +189,6 @@ export function UsagePage(props: { readonly active?: boolean }) {
   createEffect(() => loadStats())
   let settlementScope: string | undefined
   let settledRevision = inventoryRevision()
-  let supersededSettlement = false
   createEffect(() => {
     const scope = remote.scope()
     const revision = inventoryRevision()
@@ -191,7 +200,6 @@ export function UsagePage(props: { readonly active?: boolean }) {
     }
     if (scope === undefined || activeScope === undefined || !connected()) return
     const input = reports()
-    if (untrack(() => remote.queries.selectUsageDashboardInput(scope, input))) supersededSettlement = true
     if (revision === settledRevision && !supersededSettlement) return
     const phases = usagePhases()
     if (phases.includes("loading")) return
@@ -589,7 +597,7 @@ function QuotaRow(props: { readonly window: () => UsageWindow; readonly now: num
   return <div class="usage-window" classList={{ "usage-window--exhausted": exhausted() }}><div class="usage-window__top"><span><strong>{props.window().label}</strong><Show when={quota().used}> <b>{quota().used} used</b></Show><Show when={quota().limit}> of {quota().limit}</Show><Show when={quota().remaining && !quota().used}> <b>{quota().remaining} remaining</b></Show></span>
       <Show when={exhausted()} fallback={<Show when={quota().pace}><span class={`usage-pace usage-pace--${quota().pace === "Ahead of pace" ? "ahead" : quota().pace === "Below pace" ? "below" : "on"}`}>{quota().pace?.toLowerCase()}</span></Show>}><span class="usage-pace usage-pace--exhausted">exhausted</span></Show>
     </div>
-    <Show when={quota().fill !== undefined}><div class="usage-meter" role="progressbar" aria-label={`${props.window().label} used`} aria-valuenow={quota().fill} aria-valuemin="0" aria-valuemax="100"><span style={{ width: `${quota().fill}%` }} /></div></Show>
+    <Show when={quota().fill !== undefined}><div class="usage-meter" role="progressbar" aria-label={`${props.window().label} used`} aria-valuenow={quota().fill} aria-valuemin="0" aria-valuemax="100"><span class="usage-meter__fill" style={{ width: `${quota().fill}%` }} /></div></Show>
     <div class="usage-window__details"><Show when={quota().reset}><span>{quota().reset}</span></Show><Show when={quota().remaining && quota().used}><span>{quota().remaining} {props.window().unit === "usd" ? "remaining" : "left"}</span></Show><Show when={props.window().unlimited}><span>Unlimited</span></Show></div>
     <Show when={props.forecast} fallback={<p class="usage-window__details">Forecast {props.forecastState === "loading" || props.forecastState === "idle" ? "loading" : "unavailable"}{props.forecastState === "unsupported" ? " · Update YCoding on this machine" : props.forecastState === "error" ? " · lookup failed; refresh quotas to retry" : props.forecastState === "ready" ? " · No matching quota observation" : ""}</p>}>{(value) => <QuotaForecastStatus forecast={value()} asOf={props.forecastAsOf ?? props.now} />}</Show>
   </div>

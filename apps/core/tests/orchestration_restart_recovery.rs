@@ -116,8 +116,8 @@ fn harness_with(store: Store) -> Harness {
 pub(crate) async fn resumed_store(store: Store) -> (Store, session::Id) {
     let harness = harness_with(store);
     let child = running(&harness, "call_provider_recovery").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     assert_eq!(recover(&harness).await, 1);
     assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
     assert!(harness.sessions.pending_list(&child).unwrap().is_empty());
@@ -441,8 +441,8 @@ async fn decide(
 async fn held(harness: &Harness, call: &str) -> (session::Id, Item) {
     let child = running(harness, call).await;
     tool(harness, &child, &format!("{call}_write"), "write", true).await;
-    crash(harness).await;
     dead_owner(harness, &child).await;
+    crash(harness).await;
     assert_eq!(recover(harness).await, 1);
     let mut open = items(harness, &child);
     assert_eq!(open.len(), 1);
@@ -454,8 +454,8 @@ async fn an_interrupted_child_without_uncertain_tools_resumes_once_from_projecte
     let harness = harness();
     let child = running(&harness, "call_resume").await;
     finished_tool(&harness, &child, "call_read").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     let revision = task_row(&harness.store, &child).revision;
     let steps = provider_starts(&harness.store, &child);
     let calls = tool_calls(&harness.store, &child);
@@ -512,8 +512,8 @@ async fn an_interrupted_child_without_uncertain_tools_resumes_once_from_projecte
 async fn a_second_restart_before_the_recovered_step_completes_loses_the_child_without_resuming() {
     let harness = harness();
     let child = running(&harness, "call_again").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     assert_eq!(recover(&harness).await, 1);
     assert_eq!(harness.recorder.resumed().len(), 1);
 
@@ -525,8 +525,8 @@ async fn a_second_restart_before_the_recovered_step_completes_loses_the_child_wi
         "",
     )
     .await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     assert_eq!(recover(&harness).await, 1);
 
     assert_eq!(state(&harness, &child), State::Lost);
@@ -546,8 +546,8 @@ async fn a_second_restart_before_the_recovered_step_completes_loses_the_child_wi
 async fn a_completed_recovery_step_allows_a_later_restart_to_resume_again() {
     let harness = harness();
     let child = running(&harness, "call_progress").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     assert_eq!(recover(&harness).await, 1);
 
     event(
@@ -577,8 +577,8 @@ async fn a_completed_recovery_step_allows_a_later_restart_to_resume_again() {
         &format!(r#","assistantMessageID":"{assistant}","finish":"tool-calls","cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}"#),
     )
     .await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     assert_eq!(recover(&harness).await, 1);
 
     assert_eq!(state(&harness, &child), State::Running);
@@ -590,8 +590,8 @@ async fn streaming_tool_inputs_fail_unexecuted_before_the_child_resumes() {
     let harness = harness();
     let child = running(&harness, "call_streaming").await;
     tool(&harness, &child, "call_partial", "edit", false).await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
 
     assert_eq!(recover(&harness).await, 1);
 
@@ -611,6 +611,44 @@ async fn streaming_tool_inputs_fail_unexecuted_before_the_child_resumes() {
 }
 
 #[compio::test]
+async fn review_recovery_parent_send_keeps_uncertain_tool_held_for_recovery() {
+    let harness = harness();
+    let child = running(&harness, "call_held_send").await;
+    tool(&harness, &child, "call_unknown_effect", "write", true).await;
+    let mut row = task_row(&harness.store, &child);
+    row.owner_pid = Some(i64::from(std::process::id()));
+    row.owner_started = Some("".into());
+    harness
+        .store
+        .submit(move |tx| TaskTable::put(tx, &row))
+        .unwrap()
+        .await
+        .unwrap();
+    crash(&harness).await;
+    assert!(events(&harness.store, &child, "session.execution.failed.1").is_empty());
+    let input = session_message::Id::new("msg_held_send").unwrap();
+    harness
+        .orchestration
+        .send(&id("ses_one"), &child, &input, "follow up", "steer")
+        .await
+        .unwrap();
+    assert!(harness.sessions.pending(&input).unwrap().is_some());
+    assert!(
+        harness.recorder.woken().is_empty(),
+        "parent send woke an unresolved child"
+    );
+    dead_owner(&harness, &child).await;
+    crash(&harness).await;
+    assert_eq!(recover(&harness).await, 1);
+    assert_eq!(items(&harness, &child).len(), 1);
+    assert_eq!(tool_calls(&harness.store, &child), 1);
+    assert_eq!(provider_starts(&harness.store, &child), 1);
+    assert!(harness.recorder.woken().is_empty());
+    assert!(harness.recorder.resumed().is_empty());
+    assert!(harness.sessions.pending(&input).unwrap().is_some());
+}
+
+#[compio::test]
 async fn uncertain_dispatched_tools_hold_the_child_for_a_review_box_recovery_decision() {
     let harness = harness();
     let child = running(&harness, "call_uncertain").await;
@@ -618,8 +656,8 @@ async fn uncertain_dispatched_tools_hold_the_child_for_a_review_box_recovery_dec
     tool(&harness, &child, "call_write", "write", true).await;
     tool(&harness, &child, "call_shell", "bash", true).await;
     tool(&harness, &child, "call_partial", "edit", false).await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     let revision = task_row(&harness.store, &child).revision;
     let calls = tool_calls(&harness.store, &child);
     let steps = provider_starts(&harness.store, &child);
@@ -1079,8 +1117,8 @@ async fn a_continued_hold_is_not_reopened_by_a_later_restart() {
         "",
     )
     .await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
 
     assert_eq!(recover(&harness).await, 1);
 
@@ -1152,8 +1190,8 @@ async fn live_owners_root_sessions_and_unrelated_children_are_never_recovered() 
         "",
     )
     .await;
-    crash(&harness).await;
     dead_owner(&harness, &settled).await;
+    crash(&harness).await;
     let live_before = task_row(&harness.store, &live);
     let settled_before = task_row(&harness.store, &settled);
     let root_before = harness
@@ -1192,8 +1230,8 @@ async fn live_owners_root_sessions_and_unrelated_children_are_never_recovered() 
 async fn resumption_preserves_the_child_permission_ceiling_and_parent_ownership() {
     let harness = harness();
     let child = running(&harness, "call_ceiling").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     let session = |harness: &Harness| {
         harness
             .store
@@ -1216,6 +1254,67 @@ async fn resumption_preserves_the_child_permission_ceiling_and_parent_ownership(
     assert_eq!(row.agent, "explore".into());
     assert!(harness.orchestration.get(&id("ses_two"), &child).is_err());
     assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
+}
+
+#[compio::test]
+async fn final_review_answer_preserves_a_question_until_its_interrupted_owner_is_settled() {
+    let harness = harness();
+    let child = running(&harness, "call_held_question").await;
+    let asked = harness
+        .orchestration
+        .question(&child, "Which database?", None)
+        .await
+        .unwrap();
+    let mut row = task_row(&harness.store, &child);
+    row.owner_pid = Some(i64::from(std::process::id()));
+    row.owner_started = Some("".into());
+    harness
+        .store
+        .submit(move |tx| TaskTable::put(tx, &row))
+        .unwrap()
+        .await
+        .unwrap();
+    crash(&harness).await;
+    assert!(events(&harness.store, &child, "session.execution.failed.1").is_empty());
+    let before = task_row(&harness.store, &child);
+    let woken = harness.recorder.woken();
+    let answer = async || {
+        harness
+            .orchestration
+            .answer(
+                &id("ses_one"),
+                &child,
+                &asked.question.id,
+                Some("Postgres"),
+                None,
+            )
+            .await
+    };
+    assert!(
+        matches!(
+            answer().await,
+            Err(ycoding_core::session::orchestration::Error::Conflict(_))
+        ),
+        "answer consumed an unresolved child's question"
+    );
+    assert_eq!(task_row(&harness.store, &child), before);
+    assert!(harness.sessions.pending_list(&child).unwrap().is_empty());
+    assert_eq!(harness.recorder.woken(), woken);
+    dead_owner(&harness, &child).await;
+    assert!(matches!(
+        answer().await,
+        Err(ycoding_core::session::orchestration::Error::Conflict(_))
+    ));
+    assert_eq!(state(&harness, &child), State::Waiting);
+    assert!(harness.sessions.pending_list(&child).unwrap().is_empty());
+    crash(&harness).await;
+    answer().await.unwrap();
+    assert_eq!(state(&harness, &child), State::Running);
+    assert_eq!(harness.sessions.pending_list(&child).unwrap().len(), 1);
+    assert_eq!(
+        harness.recorder.woken()[woken.len()..],
+        [text(child.as_lossless())]
+    );
 }
 
 #[compio::test]
@@ -1350,8 +1449,8 @@ async fn an_interrupted_child_with_a_final_answer_and_no_pending_work_completes_
         &format!(r#","assistantMessageID":"{assistant}","finish":"stop","cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}"#),
     )
     .await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
 
     assert_eq!(recover(&harness).await, 1);
 
@@ -1415,8 +1514,8 @@ async fn a_closed_executor_leaves_the_durable_resumption_for_the_next_restart_to
     let harness = harness();
     *harness.recorder.closed.lock().unwrap() = true;
     let child = running(&harness, "call_closed").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
 
     assert_eq!(recover(&harness).await, 1);
     assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
@@ -1432,8 +1531,8 @@ async fn a_closed_executor_leaves_the_durable_resumption_for_the_next_restart_to
 async fn a_process_listing_failure_defers_recovery_without_changes() {
     let harness = harness();
     let child = running(&harness, "call_unlisted").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     let before = task_row(&harness.store, &child);
 
     let recovered = harness
@@ -1591,8 +1690,8 @@ async fn an_already_aborted_dispatched_tool_still_requires_human_recovery() {
             assistant_id(&child)
         ),
     ).await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
     let failures = events(&harness.store, &child, "session.tool.failed.1").len();
 
     assert_eq!(recover(&harness).await, 1);
@@ -1610,8 +1709,8 @@ async fn an_already_aborted_dispatched_tool_still_requires_human_recovery() {
 async fn a_task_that_changes_during_process_discovery_is_not_recovered() {
     let harness = harness();
     let child = running(&harness, "call_fence").await;
-    crash(&harness).await;
     dead_owner(&harness, &child).await;
+    crash(&harness).await;
 
     let recovered = harness
         .orchestration
@@ -1673,6 +1772,7 @@ async fn an_unidentifiable_step_is_isolated_without_replaying_the_child() {
         "",
     )
     .await;
+    dead_owner(&harness, &child).await;
     let settled = harness.sessions.reconcile_interrupted(80).await;
     assert!(
         settled.is_ok(),
@@ -1698,7 +1798,6 @@ async fn an_unidentifiable_step_is_isolated_without_replaying_the_child() {
         })
         .await
         .unwrap();
-    dead_owner(&harness, &child).await;
     recover(&harness).await;
     assert!(harness.recorder.woken().is_empty());
     assert!(harness.recorder.resumed().is_empty());

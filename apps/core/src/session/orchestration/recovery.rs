@@ -43,8 +43,7 @@ impl Service {
         &self,
         processes: Option<&ledger::ProcessSnapshot>,
     ) -> Result<usize, Error> {
-        self.recover_restart_inner(processes, ledger::processes)
-            .await
+        self.recover_restart_inner(processes, ledger::observe).await
     }
 
     pub async fn recover_restart_with_processes<P, F>(&self, processes: P) -> Result<usize, Error>
@@ -52,7 +51,8 @@ impl Service {
         P: FnOnce() -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
-        self.recover_restart_inner(None, |_| processes()).await
+        self.recover_restart_inner(None, |_| async move { processes().await.map(Into::into) })
+            .await
     }
 
     async fn recover_restart_inner<P, F>(
@@ -62,7 +62,7 @@ impl Service {
     ) -> Result<usize, Error>
     where
         P: FnOnce(std::collections::BTreeSet<u32>) -> F,
-        F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
+        F: std::future::Future<Output = std::io::Result<ledger::ProcessSnapshot>>,
     {
         let client = self.sessions.client.clone();
         let rows =
@@ -87,8 +87,8 @@ impl Service {
             return Ok(0);
         }
         let owned;
-        let processes: &[ledger::Process] = match snapshot {
-            Some(snapshot) => snapshot.as_slice(),
+        let processes = match snapshot {
+            Some(snapshot) => snapshot,
             None => match processes(ledger::owner_pids(&rows)).await {
                 Ok(processes) => {
                     owned = processes;
@@ -102,7 +102,7 @@ impl Service {
         };
         let mut recovered = 0;
         for row in rows {
-            if ledger::alive(processes, row.owner_pid, row.owner_started.as_ref()) {
+            if processes.task_owner(&row) != ledger::Owner::Absent {
                 continue;
             }
             let child_id = session_id(&row.session_id)?;
@@ -164,6 +164,16 @@ impl Service {
                 created,
             )
         };
+        let lifecycle = latest_event(
+            &snapshot,
+            &row.session_id,
+            crate::session::execution::interrupted::LIFECYCLE_TYPES,
+        )?;
+        if lifecycle.as_ref().and_then(|event| event.type_.as_str())
+            == Some("session.execution.started.1")
+        {
+            return Ok(None);
+        }
         if crate::session::execution::interrupted::requires_repair(&snapshot, &row.session_id)? {
             return self
                 .commit_restart(
@@ -189,16 +199,6 @@ impl Service {
                 )
                 .await;
         }
-        let lifecycle = latest_event(
-            &snapshot,
-            &row.session_id,
-            &[
-                "session.execution.started.1",
-                "session.execution.succeeded.1",
-                "session.execution.failed.1",
-                "session.execution.interrupted.1",
-            ],
-        )?;
         let interrupted = match lifecycle.as_ref().and_then(|event| event.type_.as_str()) {
             Some("session.execution.failed.1") => lifecycle
                 .as_ref()
@@ -660,7 +660,7 @@ fn unchanged(before: &Task, after: &Task) -> bool {
         && before.owner_started == after.owner_started
 }
 
-fn restart_event(row: &Task, change: Change, label: &str, created: i64) -> NewEvent {
+pub(super) fn restart_event(row: &Task, change: Change, label: &str, created: i64) -> NewEvent {
     NewEvent {
         id: format!(
             "evt_task_restart_{label}_{}_{}",
@@ -891,6 +891,165 @@ mod tests {
             .await
             .unwrap();
         child
+    }
+
+    #[compio::test]
+    #[cfg(target_os = "macos")]
+    async fn startup_recovery_defers_interrupted_children_with_live_or_denied_owners() {
+        use crate::platform::process::macos::tests::{DENIED, GONE};
+
+        let live = ledger::identify(std::process::id()).await.unwrap();
+        let denied = ledger::Process {
+            pid: DENIED as u32,
+            pgid: DENIED as u32,
+            started: "owner".into(),
+        };
+        for owner in [denied, live] {
+            let store = crate::test_support::store();
+            let sessions = store::Service::new(store.client());
+            let child = seed_running_task(&sessions, &owner).await;
+            for id in ["ses_one", "ses_two"] {
+                sessions
+                    .publish(NewEvent {
+                        id: format!("evt_start_{id}").into(),
+                        aggregate_id: id.into(),
+                        created: 1,
+                        type_: "session.execution.started.1".into(),
+                        data: ObjectEncoder::new().field("sessionID", id).finish(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let latest = |id: &str| {
+                latest_event(
+                    &store.client().snapshot().unwrap(),
+                    &id.into(),
+                    &["session.execution.started.1", "session.execution.failed.1"],
+                )
+                .unwrap()
+                .unwrap()
+            };
+            assert_eq!(sessions.reconcile_interrupted(2).await.unwrap(), 1);
+            assert_eq!(
+                latest("ses_one").type_.as_str(),
+                Some("session.execution.failed.1")
+            );
+            assert_eq!(
+                latest("ses_two").type_.as_str(),
+                Some("session.execution.started.1")
+            );
+            let service = Service::new(sessions.clone(), Arc::new(NoopExecution));
+            let exited = ledger::ProcessSnapshot::default();
+            assert_eq!(
+                service
+                    .recover_restart_with_snapshot(Some(&exited))
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(
+                service
+                    .reconcile_stale_with_snapshot(Some(&exited))
+                    .await
+                    .unwrap(),
+                0
+            );
+            store
+                .submit(move |tx| {
+                    let mut task = tx.get::<TaskTable>(&key(child.as_lossless()))?.unwrap();
+                    task.owner_pid = Some(i64::from(GONE));
+                    TaskTable::put(tx, &task)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(sessions.reconcile_interrupted(3).await.unwrap(), 1);
+            assert_eq!(latest("ses_two").created, 3);
+            assert_eq!(sessions.reconcile_interrupted(4).await.unwrap(), 0);
+            assert_eq!(
+                service
+                    .reconcile_stale_with_snapshot(Some(&exited))
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[compio::test]
+    #[cfg(target_os = "macos")]
+    async fn startup_recovery_isolates_managed_child_owner_denial() {
+        isolated_owner_recovery(true).await;
+    }
+
+    #[compio::test]
+    #[cfg(target_os = "macos")]
+    async fn startup_recovery_isolates_stale_child_owner_denial() {
+        isolated_owner_recovery(false).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn isolated_owner_recovery(managed: bool) {
+        use crate::platform::process::macos::tests::{DENIED, GONE};
+
+        let store = crate::test_support::store();
+        let sessions = store::Service::new(store.client());
+        let service = Service::new(sessions.clone(), Arc::new(NoopExecution));
+        let denied = ledger::Process {
+            pid: DENIED as u32,
+            pgid: DENIED as u32,
+            started: "owner".into(),
+        };
+        let child = seed_running_task(&sessions, &denied).await;
+        let get = |id: &str| {
+            store
+                .client()
+                .snapshot()
+                .unwrap()
+                .get::<TaskTable>(&key(&id.into()))
+                .unwrap()
+                .unwrap()
+        };
+        let pending = get(child.as_lossless().as_str().unwrap());
+        let mut peer = pending.clone();
+        peer.session_id = "ses_peer".into();
+        peer.invocation_id = Some("inv_peer".into());
+        peer.input_id = "msg_peer".into();
+        peer.owner_pid = Some(i64::from(GONE));
+        store
+            .submit(move |tx| {
+                SessionTable::insert(tx, &crate::test_support::record("ses_peer"))?;
+                TaskTable::insert(tx, &peer)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let recover = async |snapshot: Option<&ledger::ProcessSnapshot>| {
+            if managed {
+                service
+                    .recover_restart_with_snapshot(snapshot)
+                    .await
+                    .unwrap()
+            } else {
+                service
+                    .reconcile_stale_with_snapshot(snapshot)
+                    .await
+                    .unwrap()
+            }
+        };
+        let clear = ledger::ProcessSnapshot::default();
+        assert_eq!(
+            recover(None).await,
+            1,
+            "denial stranded an independent child"
+        );
+        assert_eq!(get("ses_two"), pending);
+        let settled = get("ses_peer");
+        assert_eq!(settled.state.as_str(), Some("lost"));
+        assert_eq!(recover(Some(&clear)).await, 1);
+        assert_eq!(get("ses_two").state.as_str(), Some("lost"));
+        assert_eq!(recover(Some(&clear)).await, 0);
+        assert_eq!(get("ses_peer"), settled);
     }
 
     #[compio::test]

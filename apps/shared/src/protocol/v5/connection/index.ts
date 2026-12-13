@@ -1893,6 +1893,10 @@ export class Connection {
     return [...decisions, ...this.flushCredits(now)]
   }
 
+  get dynamicEventWindow() {
+    return Math.min(this.trackWindowCap(LedgerClass.EVENT), Math.floor(this.classWindowCap(LedgerClass.EVENT) / 2))
+  }
+
   reserveDynamicSend(bytes: number): boolean {
     if (this.phase !== "established" || !this.tracksEnabled || !Number.isSafeInteger(bytes) || bytes < 1) return false
     const kind = LedgerClass.EVENT

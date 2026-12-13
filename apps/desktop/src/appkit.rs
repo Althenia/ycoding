@@ -260,12 +260,13 @@ pub(crate) struct AttentionOutput {
     attention_sound: Id,
     pub authorization: attention::NotificationAuthorization,
     notification_pending: Vec<attention::Kind>,
+    wake: async_channel::Sender<()>,
     notification_sender: mpsc::Sender<NotificationResult>,
     notification_receiver: mpsc::Receiver<NotificationResult>,
 }
 
 impl AttentionOutput {
-    pub fn new(settings: preferences::Attention) -> Self {
+    pub fn new(settings: preferences::Attention, wake: async_channel::Sender<()>) -> Self {
         let (notification_sender, notification_receiver) = mpsc::channel();
         Self {
             settings,
@@ -273,6 +274,7 @@ impl AttentionOutput {
             attention_sound: NIL,
             authorization: Default::default(),
             notification_pending: Vec::new(),
+            wake,
             notification_sender,
             notification_receiver,
         }
@@ -315,10 +317,12 @@ impl AttentionOutput {
         if request == NIL {
             return false;
         }
+        let wake = self.wake.clone();
         let sender = self.notification_sender.clone();
         let completion = block2::RcBlock::new(move |error: Id| {
             if error != NIL {
                 let _ = sender.send(NotificationResult::Failed);
+                let _ = wake.try_send(());
             }
         });
         msg!(center, c"addNotificationRequest:withCompletionHandler:", request => Id, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);
@@ -404,6 +408,7 @@ impl AttentionOutput {
                                 Some("Attention notification could not be delivered.".into());
                             return;
                         }
+                        let wake = self.wake.clone();
                         let sender = self.notification_sender.clone();
                         let completion = block2::RcBlock::new(
                             move |allowed: objc2::runtime::Bool, error: Id| {
@@ -413,6 +418,7 @@ impl AttentionOutput {
                                     NotificationResult::Failed
                                 };
                                 let _ = sender.send(result);
+                                let _ = wake.try_send(());
                             },
                         );
                         msg!(center, c"requestAuthorizationWithOptions:completionHandler:", 4usize => usize, block2::RcBlock::as_ptr(&completion).cast::<c_void>() => Id);

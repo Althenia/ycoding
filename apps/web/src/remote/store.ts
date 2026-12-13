@@ -298,7 +298,7 @@ export type RemoteStoreOptions = {
   readonly schedule?: (callback: () => void, ms: number) => () => void
   /** Wake-up sources for an offline machine; default to the browser's document and window. */
   readonly document?: Pick<Document, "hidden" | "addEventListener" | "removeEventListener">
-  readonly window?: Pick<Window, "addEventListener" | "removeEventListener">
+  readonly window?: Pick<Window, "addEventListener" | "removeEventListener"> & Partial<AnimationFrameProvider>
   readonly now?: () => number
   readonly monotonicNow?: () => number
   /** Holds the remembered machine; defaults to browser storage. */
@@ -564,7 +564,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const monotonicNow = options.monotonicNow ?? (() => performance.now())
   const latency = createLatencyDiagnostics(now)
   const storage = options.storage ?? browserStorage()
-  const batchMs = options.batchMs ?? defaultBatchMs
+  const browser = options.window ?? (typeof window === "undefined" ? undefined : window)
   const createMessageID = options.createMessageID ?? defaultMessageID
   const deviceName = (deviceID: string) => {
     const device = container.state.devices.find((entry) => entry.id === deviceID)
@@ -682,11 +682,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     teamShellRead = undefined
   }
   let selectedEconomicsRead: { readonly owner: RemoteTransport; readonly token: number; readonly rootID: string; readonly childID: string } | undefined
-  /**
-   * Generation of the backend Session-list context. A list read may publish only
-   * while it still describes the generation it was issued for, and every
-   * connection change or Session invalidation starts a new generation.
-   */
   let sessionsToken = 0
   let sessionPages: { readonly rows: readonly SessionInfoView[]; readonly previous?: string; readonly next?: string }[] = []
   let sessionListAnchor: string | undefined
@@ -1316,7 +1311,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
+  const discardBatch = () => {
+    cancelBatch?.()
+    cancelBatch = undefined
+    queued = []
+  }
+
   const flush = () => {
+    cancelBatch?.()
     cancelBatch = undefined
     const items = queued
     queued = []
@@ -1508,11 +1510,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     queued.push({ sessionID, event })
     // Background tabs can suspend the timer. Drain in wire order at the frame limit.
-    if (queued.length >= RemoteLimits.maxEventBatch) {
-      cancelBatch?.()
-      flush()
-    } else {
-      cancelBatch ??= schedule(flush, batchMs)
+    if (queued.length >= RemoteLimits.maxEventBatch) return flush()
+    if (cancelBatch === undefined) {
+      const drain = () => { if (cancelBatch === cancel) flush() }
+      const frame = options.batchMs === undefined && !pageDocument()?.hidden && browser?.cancelAnimationFrame
+        ? browser.requestAnimationFrame?.(drain) : undefined
+      const stop = schedule(drain, options.batchMs ?? defaultBatchMs)
+      const cancel = () => {
+        stop()
+        if (frame !== undefined) browser?.cancelAnimationFrame?.(frame)
+      }
+      cancelBatch = cancel
     }
   }
 
@@ -1960,9 +1968,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     lastStatusKind = status.kind
     if (status.kind === "closed") {
       cancelSnapshotWork()
-      cancelBatch?.()
-      cancelBatch = undefined
-      queued = []
+      discardBatch()
       stopFormRead()
       clearSubscriptionResubscribe()
       subscriptionLossRetries.delete(owner)
@@ -3122,13 +3128,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const selectedWorkspaceID = groups.some((group) => group.id === container.state.selectedWorkspaceID)
       ? container.state.selectedWorkspaceID : groups[0]?.id
     const sameWorkspace = selectedWorkspaceID === container.state.selectedWorkspaceID
+    const pageToken = sameWorkspace ? token : ++sessionsToken
     if (!sameWorkspace) sessionPages = []
     setState({ ...recoveredConnection(owner), sessionGroups: groups, selectedWorkspaceID,
       carouselSessions: container.state.carouselSessions?.map((row) => ({ ...row, workspaceName: groups.find((group) =>
         group.projectID === row.projectID && group.directory === row.directory && group.workspaceID === row.workspaceID)?.name ?? row.workspaceName })),
-      ...(sameWorkspace ? {} : { sessions: [], advertised: [], sessionListNotice: undefined, sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false }),
+      ...(sameWorkspace ? {} : { sessions: [], advertised: [], sessionListNotice: undefined, sessionRowsStale: false, sessionPageLoading: false, sessionPaginationLoading: false, sessionHasNext: false, sessionHasPrevious: false }),
       sessionListStatus: selectedWorkspaceID === undefined ? "ready" : sameWorkspace && container.state.sessionListStatus === "ready" ? "ready" : "loading" })
-    if (selectedWorkspaceID !== undefined) await loadSessions(token)
+    if (selectedWorkspaceID !== undefined) await loadSessions(pageToken)
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
   }
 
@@ -3162,12 +3169,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (teamWatching && container.state.team !== undefined && container.state.team.shellStatus !== "unsupported")
       void loadTeamShells(owner, selectionToken, container.state.team.rootID)
     if (container.state.sessionListStatus === "ready" || (container.state.carouselSessions?.length ?? 0) > 0) {
-      carouselRevision += 1
       carouselRefreshPending = true
     }
     cancelSearch?.()
     cancelSearch = undefined
-    sessionsToken += 1
     void refreshSessionGroups(owner)
     const sessionID = container.state.activeSessionID
     if (sessionID !== undefined && selectionReadyToken === selectionToken && subscribedSessionID === sessionID) {
@@ -3193,6 +3198,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const selectSession = async (sessionID: string, verified?: SessionInfoView) => {
+    if (sessionID !== container.state.activeSessionID) discardBatch()
     cancelSnapshotWork()
     clearSubscriptionResubscribe()
     resetSubscriptionLossRetries(transport)
@@ -3425,10 +3431,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (verifyingAdmission && outcome.status === "failed" && outcome.error.code !== "unknown_operation") await resyncSelected()
           continue
         }
-        if (queued.length > 0) {
-          cancelBatch?.()
-          flush()
-        }
+        if (queued.length > 0) flush()
         if (container.state.view?.sourceEpoch !== epoch) continue
         const applied = container.state.view?.watermark
         if (outcome.watermark === undefined || applied === undefined || outcome.watermark <= applied) {
@@ -3909,7 +3912,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         openRootInfo = undefined
       }
       subscribedSessionID = undefined
-      queued = []
+      discardBatch()
       sessionsToken += 1
       for (const jobID of Array.from(compactionWaiters.keys())) settleCompaction(jobID, "unknown")
       endScope({
@@ -4030,14 +4033,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const watchOfflineWakeups = () => {
     if (stopOfflineWakeups !== undefined) return
-    const page = options.document ?? (typeof document === "undefined" ? undefined : document)
-    const network = options.window ?? (typeof window === "undefined" ? undefined : window)
+    const page = pageDocument()
     const visible = () => { if (!page?.hidden) wakeOfflineMachine() }
     page?.addEventListener("visibilitychange", visible)
-    network?.addEventListener("online", wakeOfflineMachine)
+    browser?.addEventListener("online", wakeOfflineMachine)
     stopOfflineWakeups = () => {
       page?.removeEventListener("visibilitychange", visible)
-      network?.removeEventListener("online", wakeOfflineMachine)
+      browser?.removeEventListener("online", wakeOfflineMachine)
     }
   }
 
@@ -4377,7 +4379,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       lastCarouselReload = -Infinity
       // The new socket starts with no subscriptions, no alerts, and no list of its own.
       subscribedSessionID = undefined
-      queued = []
+      discardBatch()
       sessionsToken += 1
       const retainedTeam = sameDevice && container.state.team !== undefined
         ? { ...container.state.team, pageLoading: false, refreshing: false, sideChatLoading: false, economicsUnsupported: false, accountingUnsupported: false }
@@ -4494,7 +4496,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             subscribedSessionID = undefined
             cancelSnapshotWork()
             syncInteraction()
-            cancelBatch?.()
             flush()
             clearSubscriptionResubscribe()
             const attempt = nextSubscriptionLossAttempt(created, sessionID)
@@ -5542,11 +5543,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", officeVisibility)
       sealed = undefined
       cancelSearch?.()
-      cancelBatch?.()
+      discardBatch()
       cancelStatusReload?.()
       cancelStatusReload = undefined
       sessionPages = []
-      cancelBatch = undefined
       clearSubscriptionResubscribe()
       resetSubscriptionLossRetries(transport)
       transport?.close(1000, "disposed")

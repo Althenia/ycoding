@@ -4,7 +4,6 @@ use crate::{
     ui::Terminal,
     wire::{self, field},
 };
-use compio::time::Interval;
 use futures_util::{FutureExt as _, select};
 use serde_json::{Value, json};
 use std::{
@@ -487,12 +486,12 @@ fn metadata_frame((width, height): (usize, usize), loading: bool) -> Frame {
 
 async fn load_metadata(
     term: &mut Terminal,
-    ticks: &mut Interval,
     attach: &Attachment<'_>,
 ) -> io::Result<Option<(Value, Binding)>> {
     let read = || Box::pin(attach.info("pty.get", attach.target.info_request()));
     let mut pending = Some(read());
     let mut painted = None;
+    term.request_paint(Instant::now());
     loop {
         if term.paint_due() {
             let size = term.size()?;
@@ -508,13 +507,14 @@ async fn load_metadata(
                 }
             }.fuse() => {
                 pending = None;
+                term.request_paint(Instant::now());
                 if let Ok((info, binding)) = result
                     && dimensions(&info).is_ok()
                 {
                     return Ok(Some((info, binding)));
                 }
             }
-            event = term.event(ticks).fuse() => {
+            event = term.event(None).fuse() => {
                 let size = term.size()?;
                 for key in event?.keys {
                     let key = key.into_key();
@@ -592,7 +592,6 @@ impl Retry {
 
 pub(crate) async fn run(
     term: &mut Terminal,
-    ticks: &mut Interval,
     client: &Client,
     location: &Location,
     owner: &str,
@@ -607,7 +606,7 @@ pub(crate) async fn run(
         },
     };
     let mut events = crate::projects::subscribe(client).await;
-    let Some((mut info, mut binding)) = load_metadata(term, ticks, &attach).await? else {
+    let Some((mut info, mut binding)) = load_metadata(term, &attach).await? else {
         return Ok(());
     };
     let (rows, cols) = dimensions(&info)?;
@@ -626,6 +625,7 @@ pub(crate) async fn run(
     let mut painted_output = None;
     let mut selection = OutputSelection::default();
     let mut copy_toast = None;
+    term.request_paint(Instant::now());
     loop {
         if term.paint_due() {
             let size = term.size()?;
@@ -650,8 +650,19 @@ pub(crate) async fn run(
             selection.highlight(&mut next);
             crate::actions::present_toast(copy_toast.as_ref(), &mut next, size);
             term.draw(next)?;
+            if let Some(toast) = &copy_toast {
+                if toast.until > Instant::now() {
+                    term.request_paint(toast.until);
+                } else {
+                    copy_toast = None;
+                }
+            }
             painted_controls = Some((size, binding, ready, copy));
         }
+        let retry_at = match retry {
+            Retry::Scheduled(at) => Some(at),
+            _ => None,
+        };
         select! {
             incoming = async {
                 match events.as_mut() {
@@ -676,6 +687,7 @@ pub(crate) async fn run(
                 let Some(live) = event.as_ref().and_then(|event| lifecycle(event, &attach.target, client.source_epoch())) else {
                     continue;
                 };
+                term.request_paint(Instant::now());
                 match live {
                     PtyLifecycle::Refresh if !exited && !unavailable && refresh_read.is_none() => {
                         refresh_read = Some(read_info());
@@ -737,6 +749,7 @@ pub(crate) async fn run(
                     && accepts_update(binding, next_binding)
                     && let Ok(next_size) = dimensions(&next)
                 {
+                    term.request_paint(Instant::now());
                     if emulator.screen().size() != next_size {
                         emulator.screen_mut().set_size(next_size.0, next_size.1);
                         selection = OutputSelection::default();
@@ -765,6 +778,7 @@ pub(crate) async fn run(
                     && next_binding.generation == binding.generation
                     && field(&next, "status") == Some("exited")
                 {
+                    term.request_paint(Instant::now());
                     info = next;
                 }
             }
@@ -776,6 +790,7 @@ pub(crate) async fn run(
             }.fuse() => {
                 connecting = None;
                 let (next, label) = connection_result(opened);
+                term.request_paint(Instant::now());
                 socket = next;
                 status = label.into();
                 if socket.is_none() && !exited && !unavailable {
@@ -788,6 +803,7 @@ pub(crate) async fn run(
                     None => std::future::pending().await,
                 }
             }.fuse() => {
+                term.coalesce();
                 let result=match event {
                     Ok(bytes)=>retry.apply_output(&mut replay, &mut emulator, &bytes),
                     Err(_)=>{retry.schedule(Duration::from_secs(1));Err(io::Error::other("Unable to connect to terminal"))},
@@ -803,7 +819,7 @@ pub(crate) async fn run(
                 else if replay.ended() {status="Terminal ended".into();socket=None;}
                 else if replay.synchronized() && !exited {status="Synchronized".into();}
             }
-            event = term.event(ticks).fuse() => {
+            event = term.event(retry_at).fuse() => {
                 let event=event?;
                 let size=term.size()?;
                 if painted_controls.is_some_and(|(painted_size, _, _, _)| painted_size != size) {
@@ -812,6 +828,7 @@ pub(crate) async fn run(
                 }
                 let mut keys=event.keys;
                 if event.tick && retry.due() {
+                    term.request_paint(Instant::now());
                     retry.clear();
                     if socket.is_none() && connecting.is_none() && !replay.ended() && !exited && !unavailable {keys.push(Key::Char('r'));}
                 }

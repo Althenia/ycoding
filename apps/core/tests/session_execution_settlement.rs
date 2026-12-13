@@ -725,13 +725,56 @@ async fn human_recovery_holds_block_execution_without_rejecting_durable_input_or
 }
 
 #[compio::test]
+async fn review_recovery_coordinator_cannot_replace_an_unresolved_child_lifecycle() {
+    let _execution = EXECUTION_TESTS.lock().await;
+    let parent = seed("ses_held_execution_parent");
+    let child = task(&parent, "running").await;
+    publish(&child, "session.execution.started.1", json!({})).await;
+    let key = tuple_key(&[KeyPart::String(child.as_lossless())]);
+    WORLD
+        .client
+        .submit(move |tx| {
+            let mut row = tx.get::<TaskTable>(&key)?.unwrap();
+            row.owner_pid = Some(i64::from(std::process::id()));
+            row.owner_started = Some("".into());
+            TaskTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    WORLD.sessions.reconcile_interrupted(25).await.unwrap();
+    let removal = WORLD
+        .sessions
+        .remove_idle(&parent, 864_000_000, 259_200_000, Vec::new)
+        .await
+        .unwrap();
+    assert!(
+        removal.members.is_empty(),
+        "retention deleted a family with an unresolved execution"
+    );
+    let input = child_prompt(&child, "msg_unresolved_execution", false).await;
+    WORLD.execution.coordinator().wake(&child).unwrap();
+    idle(&child).await;
+    assert_eq!(calls(&child), 0);
+    assert!(WORLD.sessions.pending(&input).unwrap().is_some());
+    assert_eq!(
+        events(&child, "session.execution.started.1").len(),
+        1,
+        "the original execution must remain open"
+    );
+    assert!(events(&child, "session.execution.succeeded.1").is_empty());
+    assert!(events(&child, "session.execution.interrupted.1").is_empty());
+    assert!(events(&child, "session.execution.failed.1").is_empty());
+    assert_eq!(task_state(&child), "running");
+}
+
+#[compio::test]
 async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_owned_and_active() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_recovery_active_parent");
     let child = task(&parent, "running").await;
     publish(&child, "session.execution.started.1", json!({})).await;
     publish(&child, "session.step.started.1", json!({"assistantMessageID": "msg_recovery_active", "agent": "reviewer", "model": {"providerID": "test", "id": "test"}})).await;
-    WORLD.sessions.reconcile_interrupted(25).await.unwrap();
     let key = tuple_key(&[KeyPart::String(child.as_lossless())]);
     WORLD
         .client
@@ -744,6 +787,7 @@ async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_
         .unwrap()
         .await
         .unwrap();
+    WORLD.sessions.reconcile_interrupted(25).await.unwrap();
     let started = Arc::new(Semaphore::new(0));
     let entered = started.clone();
     WORLD.scripts.actions.lock().unwrap().insert(

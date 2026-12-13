@@ -53,7 +53,7 @@ export function fitFooter(row: HTMLElement, fitControls?: () => void) {
  */
 export function StatusFooterTail(props: StatusFooterActions & { readonly context: boolean; readonly session?: boolean }): JSX.Element {
   const remote = useRemote()
-  const status = () => props.session === false ? footerStatus(undefined, undefined) : footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model)
+  const status = createMemo<ReturnType<typeof footerStatus>>((previous) => props.session === false ? footerStatus(undefined, undefined) : footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model, previous))
   const running = () => status().tail.filter((item) => item.key === "subagents" || item.key === "shells")
   return <>
     <For each={status().tail.filter((item) => item.key === "defer")}>{(item) => <Item item={item} />}</For>
@@ -86,10 +86,10 @@ export function StatusFooter(props: StatusFooterActions & { readonly session: bo
     if (!selected) return remote.state().selectedSessionInfo?.modelLabel
     return [footerModelName(selected, speeds()?.base), selected.profile, selected.variant && effortLabel(selected.variant).toLowerCase()].filter(Boolean).join(" ")
   }
-  const identity = () => props.session ? footerIdentity(remote.state().view, {
+  const identity = createMemo<readonly FooterItem[]>((previous) => props.session ? footerIdentity(remote.state().view, {
     agent: remote.state().view?.agent ?? remote.state().selectedSessionInfo?.agent,
     model: modelLabel(),
-  }) : []
+  }, previous) : [])
   let footer!: HTMLElement
   onMount(() => fitFooter(footer))
   return <footer ref={footer} class="status-footer status-footer--standalone" aria-label="Session status">

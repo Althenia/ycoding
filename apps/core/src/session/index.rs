@@ -637,6 +637,45 @@ impl OrdersPartition {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PendingKind {
+    Other,
+    Deliverable,
+    Compaction,
+}
+
+impl PendingKind {
+    pub(super) fn of(row: &ycoding_store::session::Pending) -> Self {
+        if row.type_.as_str() == Some("compaction") {
+            Self::Compaction
+        } else if matches!(
+            row.delivery.as_ref().and_then(LosslessString::as_str),
+            Some("steer" | "queue")
+        ) {
+            Self::Deliverable
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PendingInputs {
+    ids: CowBTreeMap<LosslessString, PendingKind>,
+    compactions: usize,
+    deliverable: usize,
+}
+
+impl PendingInputs {
+    fn remove(&mut self, id: &LosslessString) {
+        match self.ids.remove(id) {
+            Some(PendingKind::Compaction) => self.compactions -= 1,
+            Some(PendingKind::Deliverable) => self.deliverable -= 1,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct StatusPartition {
     pub active_goal_sessions: CowBTreeSet<LosslessString>,
@@ -652,7 +691,7 @@ pub struct StatusPartition {
     pub durable_waiting: CowBTreeSet<LosslessString>,
     execution_markers: CowBTreeMap<LosslessString, ExecutionMarker>,
     pub(super) pending_by_id: CowBTreeMap<LosslessString, LosslessString>,
-    pending_ids_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+    pending_inputs: CowBTreeMap<LosslessString, PendingInputs>,
     lost_shell_records: CowBTreeMap<LosslessString, LostShellRecord>,
     lost_shells_by_session: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
 }
@@ -665,19 +704,43 @@ impl StatusPartition {
             || !self.pending_sessions.is_empty()
     }
 
-    fn insert_pending(&mut self, pending_id: LosslessString, session_id: LosslessString) {
-        if let Some(old_sid) = self.pending_by_id.get(&pending_id).cloned()
+    pub(super) fn pending_kind(&self, id: &LosslessString) -> Option<PendingKind> {
+        let inputs = self.pending_inputs.get(id)?;
+        Some(if inputs.compactions > 0 {
+            PendingKind::Compaction
+        } else if inputs.deliverable > 0 {
+            PendingKind::Deliverable
+        } else {
+            PendingKind::Other
+        })
+    }
+
+    fn insert_pending(&mut self, row: ycoding_store::session::Pending) {
+        let kind = PendingKind::of(&row);
+        let pending_id = row.id;
+        let session_id = row.session_id;
+        if let Some(old_sid) = self
+            .pending_by_id
+            .insert(pending_id.clone(), session_id.clone())
             && old_sid != session_id
         {
             self.remove_pending_from_session(&old_sid, &pending_id);
         }
-        self.pending_by_id
-            .insert(pending_id.clone(), session_id.clone());
-        insert_into_cow_set_map(
-            &mut self.pending_ids_by_session,
-            session_id.clone(),
-            pending_id,
-        );
+        if !self.pending_inputs.contains_key(&session_id) {
+            self.pending_inputs
+                .insert(session_id.clone(), PendingInputs::default());
+        }
+        let inputs = self
+            .pending_inputs
+            .get_mut(&session_id)
+            .expect("pending owner");
+        inputs.remove(&pending_id);
+        match kind {
+            PendingKind::Compaction => inputs.compactions += 1,
+            PendingKind::Deliverable => inputs.deliverable += 1,
+            PendingKind::Other => {}
+        }
+        inputs.ids.insert(pending_id, kind);
         self.pending_sessions.insert(session_id);
     }
 
@@ -690,23 +753,23 @@ impl StatusPartition {
     }
 
     fn remove_pending_from_session(&mut self, sid: &LosslessString, pending_id: &LosslessString) {
-        let empty = if let Some(set) = self.pending_ids_by_session.get_mut(sid) {
-            set.remove(pending_id);
-            set.is_empty()
+        let empty = if let Some(inputs) = self.pending_inputs.get_mut(sid) {
+            inputs.remove(pending_id);
+            inputs.ids.is_empty()
         } else {
             false
         };
         if empty {
-            self.pending_ids_by_session.remove(sid);
+            self.pending_inputs.remove(sid);
             self.pending_sessions.remove(sid);
         }
     }
 
     fn remove_all_pending_for_session(&mut self, sid: &LosslessString) -> bool {
-        let Some(ids) = self.pending_ids_by_session.remove(sid) else {
+        let Some(inputs) = self.pending_inputs.remove(sid) else {
             return self.pending_sessions.remove(sid);
         };
-        for pending_id in &ids {
+        for pending_id in inputs.ids.keys() {
             self.pending_by_id.remove(pending_id);
         }
         self.pending_sessions.remove(sid);
@@ -2048,7 +2111,7 @@ impl SessionIndex {
 
         if self.support.pending {
             visit::<PendingTable>(&db_snap, |row| {
-                status.insert_pending(row.id, row.session_id);
+                status.insert_pending(row);
                 Ok(())
             })?;
         }
@@ -2488,7 +2551,7 @@ impl SessionIndex {
                 };
                 match db_snap.get::<PendingTable>(raw_key)? {
                     Some(row) => {
-                        Arc::make_mut(&mut next.status).insert_pending(row.id, row.session_id);
+                        Arc::make_mut(&mut next.status).insert_pending(row);
                         durable_outstanding_dirty = true;
                     }
                     None => {

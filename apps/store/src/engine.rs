@@ -228,6 +228,7 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::JobTable::NAME,
     crate::resources::ShellTable::NAME,
     crate::resources::RequestTable::NAME,
+    crate::resources::UsageTable::NAME,
 ];
 
 pub struct Store {
@@ -1190,9 +1191,10 @@ impl Client {
                 Err(Error::WriterPanicked)
             });
             let settle = move |result: Result<R, Error>,
-                               durable: Result<(), Error>,
+                               durable: Result<Option<Instant>, Error>,
                                database: &Arc<Database>,
                                state: &WriteState| {
+                let committed = durable.as_ref().ok().copied().flatten();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     durable
                         .and(result)
@@ -1210,13 +1212,17 @@ impl Client {
                     started.elapsed().as_micros() as u64,
                     measured(&result),
                 );
-                if catch_unwind(AssertUnwindSafe(|| owned_completion.complete(result))).is_err() {
+                if catch_unwind(AssertUnwindSafe(|| {
+                    owned_completion.complete(result, committed)
+                }))
+                .is_err()
+                {
                     state.fence();
                 }
             };
             match result {
                 Ok((value, None)) if !batch.needs_flush && !snapshot => {
-                    settle(Ok(value), Ok(()), batch.database, batch.state);
+                    settle(Ok(value), Ok(None), batch.database, batch.state);
                 }
                 Ok((value, changes)) => {
                     if changes.is_some() {
@@ -1229,7 +1235,7 @@ impl Client {
                         }),
                     });
                 }
-                Err(error) => settle(Err(error), Ok(()), batch.database, batch.state),
+                Err(error) => settle(Err(error), Ok(None), batch.database, batch.state),
             }
         });
         self.0.queue.push(
@@ -1357,13 +1363,20 @@ struct Completion<R> {
     ready: Condvar,
 }
 impl<R> Completion<R> {
-    fn complete(&self, result: Result<R, Error>) {
+    fn complete(&self, result: Result<R, Error>, committed: Option<Instant>) {
         let waker = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.result = Some(result);
             state.waker.take()
         };
         self.ready.notify_all();
+        if let Some(committed) = committed {
+            operations::record(
+                Metric::StoreCommitReceiptMicros,
+                committed.elapsed().as_micros() as u64,
+                Outcome::Ok,
+            );
+        }
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -1553,7 +1566,7 @@ struct Changes {
     usage_structure: bool,
 }
 
-type Settle = Box<dyn FnOnce(Result<(), Error>, &Arc<Database>, &WriteState)>;
+type Settle = Box<dyn FnOnce(Result<Option<Instant>, Error>, &Arc<Database>, &WriteState)>;
 
 struct PendingWrite {
     changes: Option<Changes>,
@@ -1599,6 +1612,7 @@ impl WriteBatch<'_> {
             }
             return;
         }
+        let committed = Instant::now();
         let bumped = self
             .pending
             .iter_mut()
@@ -1612,10 +1626,11 @@ impl WriteBatch<'_> {
         }
         self.state.stabilize();
         for write in self.pending.drain(..) {
+            let dirty = write.changes.is_some();
             if let Some(changes) = write.changes {
                 self.state.publish(changes);
             }
-            (write.settle)(Ok(()), self.database, self.state);
+            (write.settle)(Ok(dirty.then_some(committed)), self.database, self.state);
         }
     }
 }
@@ -1686,6 +1701,7 @@ impl WriteState {
                 )
             });
         }
+        let dispatch = Instant::now();
         if !changes.tables.is_empty() {
             observers
                 .commits
@@ -1694,6 +1710,11 @@ impl WriteState {
         if !changes.events.is_empty() {
             observers.events.offer(Notice::events(changes.events));
         }
+        operations::record(
+            Metric::StoreDispatchMicros,
+            dispatch.elapsed().as_micros() as u64,
+            Outcome::Ok,
+        );
     }
 
     fn transact<R>(
@@ -2157,9 +2178,16 @@ impl Write<'_> {
                 }
                 table.insert(storage_key.as_slice(), primary)?;
             }
-            if T::NAME == crate::session::MessageTable::NAME
-                && index.name == "session_message_session_seq_idx"
-            {
+            if matches!(
+                (T::NAME, index.name),
+                (
+                    crate::session::MessageTable::NAME,
+                    "session_message_session_seq_idx"
+                ) | (
+                    crate::resources::RequestTable::NAME,
+                    "session_provider_request_session_request_idx"
+                )
+            ) {
                 if let Some(key) = previous {
                     self.changed_keys.push((index.name, key));
                 }

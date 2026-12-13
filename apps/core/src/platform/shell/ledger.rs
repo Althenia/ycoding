@@ -7,7 +7,7 @@ use super::super::process::{Command, RunOptions};
 #[cfg(not(target_os = "macos"))]
 use std::io::Read;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     ops::Bound,
     sync::{Arc, OnceLock},
@@ -25,37 +25,75 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 const STARTED_TYPE: &str = "session.execution.started.1";
 const PAGE_SIZE: usize = 128;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Owner {
+    Absent,
+    Live,
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProcessSnapshot(Vec<Process>);
+pub struct ProcessSnapshot {
+    processes: Vec<Process>,
+    observed: Option<BTreeSet<u32>>,
+}
 
 impl ProcessSnapshot {
     pub fn new(processes: Vec<Process>) -> Self {
-        Self(processes)
+        Self {
+            processes,
+            ..Self::default()
+        }
     }
 
     pub fn as_slice(&self) -> &[Process] {
-        &self.0
+        &self.processes
     }
 
     pub fn into_vec(self) -> Vec<Process> {
-        self.0
+        self.processes
+    }
+
+    pub(crate) fn owner(&self, pid: Option<i64>, started: Option<&LosslessString>) -> Owner {
+        let Some(pid) = pid.and_then(valid_pid) else {
+            return Owner::Absent;
+        };
+        if self
+            .observed
+            .as_ref()
+            .is_some_and(|scope| !scope.contains(&pid))
+        {
+            return Owner::Unknown;
+        }
+        let Some(process) = self.processes.iter().find(|process| process.pid == pid) else {
+            return Owner::Absent;
+        };
+        match started.map(LosslessString::as_str) {
+            Some(None | Some("")) => Owner::Unknown,
+            Some(Some(start)) if process.matches_start(start) => Owner::Live,
+            _ => Owner::Absent,
+        }
+    }
+
+    pub(crate) fn task_owner(&self, row: &Task) -> Owner {
+        self.owner(row.owner_pid, row.owner_started.as_ref())
     }
 }
 
 impl From<Vec<Process>> for ProcessSnapshot {
     fn from(processes: Vec<Process>) -> Self {
-        Self(processes)
+        Self::new(processes)
     }
 }
 
 impl AsRef<[Process]> for ProcessSnapshot {
     fn as_ref(&self) -> &[Process] {
-        &self.0
+        self.as_slice()
     }
 }
 
-pub(crate) fn owner_pids(rows: &[Task]) -> BTreeSet<u32> {
-    rows.iter()
+pub(crate) fn owner_pids<'a>(rows: impl IntoIterator<Item = &'a Task>) -> BTreeSet<u32> {
+    rows.into_iter()
         .filter_map(|row| valid_pid(row.owner_pid?))
         .collect()
 }
@@ -79,17 +117,42 @@ pub async fn processes(owners: BTreeSet<u32>) -> io::Result<Vec<Process>> {
 }
 
 #[cfg(target_os = "macos")]
-async fn shell_processes(rows: &[Shell]) -> io::Result<Vec<Process>> {
-    let owners = rows
-        .iter()
-        .filter_map(|row| valid_pid(row.owner_pid))
-        .collect();
-    processes(owners).await
+pub(crate) async fn observe(owners: BTreeSet<u32>) -> io::Result<ProcessSnapshot> {
+    crate::exec::spawn_blocking(move || {
+        let mut processes = Vec::new();
+        let mut observed = BTreeSet::new();
+        let requested = owners.len();
+        for pid in owners {
+            match macos::member(pid) {
+                Ok(Some(process)) => processes.push(process),
+                Ok(None) => (),
+                Err(_) => continue,
+            }
+            observed.insert(pid);
+        }
+        if observed.len() < requested {
+            tracing::warn!(
+                count = requested - observed.len(),
+                "process owner observation unavailable"
+            );
+        }
+        ProcessSnapshot {
+            processes,
+            observed: Some(observed),
+        }
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) async fn observe(_: BTreeSet<u32>) -> io::Result<ProcessSnapshot> {
+    shell_processes().await.map(ProcessSnapshot::new)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub async fn processes(owners: BTreeSet<u32>) -> io::Result<Vec<Process>> {
-    Ok(shell_processes(&[])
+    Ok(shell_processes()
         .await?
         .into_iter()
         .filter(|process| owners.contains(&process.pid))
@@ -97,7 +160,7 @@ pub async fn processes(owners: BTreeSet<u32>) -> io::Result<Vec<Process>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn shell_processes(_: &[Shell]) -> io::Result<Vec<Process>> {
+async fn shell_processes() -> io::Result<Vec<Process>> {
     let mut command = Command::new("ps", ["-axo", "pid=,pgid=,lstart="]);
     command.stdin = process::Input::Ignore;
     command.env.insert("LC_ALL".into(), "C".into());
@@ -141,6 +204,16 @@ pub fn alive(snapshot: &[Process], pid: Option<i64>, started: Option<&LosslessSt
                 .iter()
                 .any(|item| i64::from(item.pid) == pid && item.matches_start(started))
         })
+}
+
+pub(crate) fn locally_owned(task: &Task) -> bool {
+    task.owner_pid.is_none_or(|pid| {
+        current_owner().is_some_and(|owner| {
+            i64::from(owner.pid) == pid
+                && task.owner_started.as_ref().and_then(LosslessString::as_str)
+                    == Some(owner.started.as_str())
+        })
+    })
 }
 
 pub(crate) fn current_owner() -> Option<&'static Process> {
@@ -188,7 +261,7 @@ pub async fn identify(pid: u32) -> Option<Process> {
 
 #[cfg(not(target_os = "macos"))]
 pub async fn identify(pid: u32) -> Option<Process> {
-    shell_processes(&[])
+    shell_processes()
         .await
         .ok()?
         .into_iter()
@@ -198,10 +271,55 @@ pub async fn identify(pid: u32) -> Option<Process> {
 #[derive(Clone)]
 pub struct Ledger(Client);
 
+#[derive(Clone, Debug)]
+struct Pending {
+    row: Shell,
+    start_seq: i64,
+    #[cfg(unix)]
+    witnesses: Option<tree::VerifiedMembers>,
+}
+
+struct RetryGroups {
+    client: Client,
+    versions: Option<ycoding_store::Versions>,
+}
+
+impl std::fmt::Debug for RetryGroups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RetryGroups")
+    }
+}
+
+impl GroupSystem for RetryGroups {
+    fn read(&self, pid: u32, grouped: bool) -> process::Members<'_> {
+        NativeGroupSystem.read(pid, grouped)
+    }
+
+    fn signal(&self, target: i32, signal: process::KillSignal) -> io::Result<()> {
+        if !self
+            .versions
+            .as_ref()
+            .is_some_and(|versions| self.client.versions_current(versions))
+        {
+            return Err(io::Error::other(
+                "shell claims changed during reconciliation",
+            ));
+        }
+        NativeGroupSystem.signal(target, signal)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Reconciliation {
     pub process_list_unavailable: bool,
     pub signal_failures: Vec<(LosslessString, String)>,
+    retry: Vec<Pending>,
+}
+
+impl Reconciliation {
+    pub fn needs_retry(&self) -> bool {
+        !self.retry.is_empty()
+    }
 }
 
 impl Ledger {
@@ -325,46 +443,56 @@ impl Ledger {
         system: Arc<dyn GroupSystem>,
     ) -> io::Result<(Reconciliation, Option<ProcessSnapshot>)> {
         let client = self.0.clone();
-        let (pending, stale_keys) =
-            crate::exec::spawn_blocking(move || -> Result<(Vec<Shell>, Vec<Vec<u8>>), Error> {
-                let snapshot = client.snapshot()?;
-                let mut cursor: Option<Vec<u8>> = None;
-                let mut pending = Vec::new();
-                let mut stale_keys = Vec::new();
-                loop {
-                    let page = snapshot.scan::<ShellTable>(
-                        cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        PAGE_SIZE,
-                    )?;
-                    let next = (page.len() == PAGE_SIZE)
-                        .then(|| ShellTable::primary_key(page.last().unwrap()));
-                    for row in page {
-                        if row.time_lost.is_none() {
-                            pending.push(row);
-                            continue;
-                        }
-                        let unacknowledged = match &row.session_id {
-                            Some(id) => {
-                                snapshot.get::<SessionTable>(&key(id))?.is_some()
-                                    && !terminal(snapshot.get::<TaskTable>(&key(id))?)
-                                    && latest_start_in_snapshot(&snapshot, id)? <= row.start_seq
+        let (pending, stale_keys) = crate::exec::spawn_blocking(move || -> Result<_, Error> {
+            let snapshot = client.snapshot()?;
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut pending = Vec::new();
+            let mut stale_keys = Vec::new();
+            loop {
+                let page = snapshot.scan::<ShellTable>(
+                    cursor.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    PAGE_SIZE,
+                )?;
+                let next = (page.len() == PAGE_SIZE)
+                    .then(|| ShellTable::primary_key(page.last().unwrap()));
+                for row in page {
+                    if row.time_lost.is_none() {
+                        let start_seq = match &row.session_id {
+                            Some(id) if row.notice_pending != 0 => {
+                                latest_start_in_snapshot(&snapshot, id)?
                             }
-                            None => false,
+                            _ => -1,
                         };
-                        if !unacknowledged {
-                            stale_keys.push(ShellTable::primary_key(&row));
+                        pending.push(Pending {
+                            row,
+                            start_seq,
+                            #[cfg(unix)]
+                            witnesses: None,
+                        });
+                        continue;
+                    }
+                    let unacknowledged = match &row.session_id {
+                        Some(id) => {
+                            snapshot.get::<SessionTable>(&key(id))?.is_some()
+                                && !terminal(snapshot.get::<TaskTable>(&key(id))?)
+                                && latest_start_in_snapshot(&snapshot, id)? <= row.start_seq
                         }
+                        None => false,
+                    };
+                    if !unacknowledged {
+                        stale_keys.push(ShellTable::primary_key(&row));
                     }
-                    if next.is_none() {
-                        return Ok((pending, stale_keys));
-                    }
-                    cursor = next;
                 }
-            })
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+                if next.is_none() {
+                    return Ok((pending, stale_keys));
+                }
+                cursor = next;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
         if !stale_keys.is_empty() {
             let mut stale = stale_keys.into_iter();
             loop {
@@ -400,67 +528,201 @@ impl Ledger {
                     .map_err(io::Error::other)?;
             }
         }
+        self.settle_pending(pending, BTreeSet::new(), grace, system)
+            .await
+            .map_err(io::Error::other)
+    }
+
+    pub async fn retry(
+        &self,
+        previous: &Reconciliation,
+        grace: Duration,
+    ) -> Result<Reconciliation, Error> {
+        let client = self.0.clone();
+        let candidates = previous.retry.clone();
+        let (pending, protected, system) =
+            crate::exec::spawn_blocking(move || -> Result<_, Error> {
+                let snapshot = client.snapshot()?;
+                let mut candidates = candidates
+                    .into_iter()
+                    .map(|claim| (claim.row.id.clone(), claim))
+                    .collect::<BTreeMap<_, _>>();
+                let mut pending = Vec::new();
+                let mut protected = BTreeSet::new();
+                let mut after = None;
+                loop {
+                    let page = snapshot.scan::<ShellTable>(
+                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                        Bound::Unbounded,
+                        PAGE_SIZE,
+                    )?;
+                    let done = page.len() < PAGE_SIZE;
+                    after = page.last().map(ShellTable::primary_key);
+                    for row in page {
+                        if row.time_lost.is_some() {
+                            continue;
+                        }
+                        if let Some(claim) = candidates.remove(&row.id)
+                            && claim.row == row
+                        {
+                            #[cfg(unix)]
+                            let claim = Pending {
+                                witnesses: Some(claim.witnesses.unwrap_or_default()),
+                                ..claim
+                            };
+                            pending.push(claim);
+                        } else if let Some(pid) = valid_pid(row.pid) {
+                            protected.insert(pid);
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                let versions = snapshot.versions(&[ShellTable::NAME]);
+                Ok((pending, protected, RetryGroups { client, versions }))
+            })
+            .await
+            .map_err(|error| {
+                if error.is_overloaded() {
+                    Error::QueueFull
+                } else {
+                    Error::Rejected("shell retry scan failed")
+                }
+            })??;
+        self.settle_pending(pending, protected, grace, Arc::new(system))
+            .await
+            .map(|(report, _)| report)
+    }
+
+    async fn settle_pending(
+        &self,
+        pending: Vec<Pending>,
+        mut protected: BTreeSet<u32>,
+        grace: Duration,
+        system: Arc<dyn GroupSystem>,
+    ) -> Result<(Reconciliation, Option<ProcessSnapshot>), Error> {
         let mut report = Reconciliation::default();
         if pending.is_empty() {
             return Ok((report, None));
         }
-        let snapshot = match shell_processes(&pending).await {
+        let owners = pending
+            .iter()
+            .filter_map(|claim| valid_pid(claim.row.owner_pid))
+            .collect();
+        let snapshot = match observe(owners).await {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 report.process_list_unavailable = true;
+                report.retry = pending;
                 return Ok((report, None));
             }
         };
-        #[cfg(unix)]
-        let mut work = crate::exec::JoinSet::new();
+        let mut groups = BTreeMap::<u32, Vec<Pending>>::new();
+        let mut unknown = BTreeSet::new();
         let mut orphaned = Vec::new();
-        for row in pending {
-            if alive(&snapshot, Some(row.owner_pid), Some(&row.owner_started)) {
-                continue;
+        for claim in pending {
+            let row = &claim.row;
+            let pid = valid_pid(row.pid).filter(|pid| *pid > 1);
+            let owner = snapshot.owner(Some(row.owner_pid), Some(&row.owner_started));
+            match owner {
+                Owner::Live => {
+                    protected.extend(pid);
+                    continue;
+                }
+                Owner::Unknown => {
+                    unknown.extend(pid);
+                    report.process_list_unavailable = true;
+                    report.retry.push(claim);
+                    continue;
+                }
+                Owner::Absent => (),
             }
-            let Some(pid) = valid_pid(row.pid).filter(|pid| *pid > 1) else {
-                orphaned.push(row);
+            let Some(pid) = pid else {
+                orphaned.push(claim);
                 continue;
             };
-            if !cfg!(target_os = "macos") && !survivors(&row, &snapshot) {
-                orphaned.push(row);
+            if !cfg!(target_os = "macos")
+                && !snapshot.as_slice().iter().any(|item| item.pgid == pid)
+            {
+                orphaned.push(claim);
                 continue;
             }
-            #[cfg(windows)]
-            {
-                let _ = (pid, grace, &system);
+            groups.entry(pid).or_default().push(claim);
+        }
+        for pid in unknown {
+            if let Some(claims) = groups.remove(&pid) {
+                report.retry.extend(claims);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = (grace, system);
+            for claim in groups.into_values().flatten() {
                 report.signal_failures.push((
-                    row.id,
+                    claim.row.id,
                     "POSIX shell reconciliation is unavailable on Windows".into(),
                 ));
             }
-            #[cfg(unix)]
-            {
-                let system = system.clone();
-                work.spawn(async move {
-                    let started = row
-                        .process_started
-                        .as_ref()
-                        .and_then(LosslessString::as_str)
-                        .map(str::to_owned);
-                    let result = tree::Group::recorded(system, pid, started)
-                        .escalate(process::KillOptions {
-                            signal: process::KillSignal::Term,
-                            force_kill_after: Some(grace),
-                        })
-                        .await;
-                    (row, result)
-                });
-            }
         }
         #[cfg(unix)]
-        while let Some(result) = work.join_next().await {
-            let (row, result) = result.map_err(io::Error::other)?;
-            match result {
-                Ok(()) => orphaned.push(row),
-                Err(tree::CleanupError::Observation(_)) => report.process_list_unavailable = true,
-                Err(tree::CleanupError::Signal(error)) => {
-                    report.signal_failures.push((row.id, error.to_string()))
+        {
+            use futures_util::{StreamExt, stream};
+            let mut cleanup = stream::iter(groups)
+                .map(|(pid, mut claims)| {
+                    let system = system.clone();
+                    let protected = protected.contains(&pid);
+                    async move {
+                        let birth = &claims[0].row.process_started;
+                        let matching = claims
+                            .iter()
+                            .all(|claim| claim.row.process_started == *birth);
+                        let conflict = protected || !matching;
+                        let started = birth
+                            .as_ref()
+                            .filter(|_| matching)
+                            .and_then(LosslessString::as_str)
+                            .map(str::to_owned);
+                        let mut group = tree::Group::recorded(system, pid, started);
+                        group.witnesses = claims[0].witnesses.clone();
+                        let result = if conflict {
+                            match group.populated().await {
+                                Ok(false) => Ok(()),
+                                _ => Err(tree::CleanupError::Observation(io::Error::other(
+                                    "Conflicting process ownership",
+                                ))),
+                            }
+                        } else {
+                            group
+                                .escalate(process::KillOptions {
+                                    signal: process::KillSignal::Term,
+                                    force_kill_after: Some(grace),
+                                })
+                                .await
+                        };
+                        if !conflict && result.is_err() {
+                            for claim in &mut claims {
+                                claim.witnesses.clone_from(&group.witnesses);
+                            }
+                        }
+                        (claims, result)
+                    }
+                })
+                .buffer_unordered(PAGE_SIZE);
+            while let Some((claims, result)) = cleanup.next().await {
+                match result {
+                    Ok(()) => orphaned.extend(claims),
+                    Err(error) => {
+                        match error {
+                            tree::CleanupError::Observation(_) => {
+                                report.process_list_unavailable = true
+                            }
+                            tree::CleanupError::Signal(error) => report
+                                .signal_failures
+                                .push((claims[0].row.id.clone(), error.to_string())),
+                        }
+                        report.retry.extend(claims);
+                    }
                 }
             }
         }
@@ -472,7 +734,10 @@ impl Ledger {
             }
             self.0
                 .submit(move |tx| {
-                    for mut row in batch {
+                    for Pending {
+                        mut row, start_seq, ..
+                    } in batch
+                    {
                         let primary = ShellTable::primary_key(&row);
                         if tx.get::<ShellTable>(&primary)?.as_ref() != Some(&row) {
                             continue;
@@ -482,20 +747,21 @@ impl Ledger {
                             && !terminal(tx.get::<TaskTable>(&key(owner))?)
                         {
                             row.time_lost = Some(super::super::now() as i64);
-                            row.start_seq = latest_start(tx, owner)?;
+                            row.start_seq = start_seq;
                             ShellTable::put(tx, &row)?;
                         } else {
                             tx.delete::<ShellTable>(&primary)?;
                         }
                     }
                     Ok(())
-                })
-                .map_err(io::Error::other)?
-                .await
-                .map_err(io::Error::other)?;
+                })?
+                .await?;
+            if !orphaned.as_slice().is_empty() {
+                crate::exec::yield_now().await;
+            }
         }
-        let complete = (!cfg!(target_os = "macos") && !report.process_list_unavailable)
-            .then(|| ProcessSnapshot::new(snapshot));
+        let complete =
+            (!cfg!(target_os = "macos") && !report.process_list_unavailable).then_some(snapshot);
         Ok((report, complete))
     }
 }
@@ -683,6 +949,156 @@ mod tests {
             .sweep(Duration::from_millis(10))
             .await;
         assert_eq!(exited.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[compio::test]
+    #[cfg(target_os = "macos")]
+    async fn review_recovery_only_settles_conflicting_births_when_the_group_is_empty() {
+        #[derive(Debug)]
+        struct System(bool);
+        impl GroupSystem for System {
+            fn read(&self, pid: u32, grouped: bool) -> process::Members<'_> {
+                assert_eq!((pid, grouped), (42, true));
+                Box::pin(async move {
+                    Ok(if self.0 {
+                        vec![Process {
+                            pid,
+                            pgid: pid,
+                            started: "started".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    })
+                })
+            }
+            fn signal(&self, _: i32, _: process::KillSignal) -> io::Result<()> {
+                panic!("a conflicting group must never be signalled")
+            }
+        }
+        let store = crate::test_support::store();
+        let ledger = Ledger::new(store.client());
+        let row = Shell {
+            owner_pid: i64::from(macos::tests::GONE),
+            ..orphan()
+        };
+        let alias = Shell {
+            id: "shl_alias".into(),
+            process_started: Some("different".into()),
+            ..row.clone()
+        };
+        store
+            .submit(move |tx| {
+                ShellTable::insert(tx, &row)?;
+                ShellTable::insert(tx, &alias)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let (held, _) = ledger
+            .reconcile_with_system(Duration::ZERO, Arc::new(System(true)))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows::<ShellTable>(&store.snapshot().unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+        let (empty, _) = ledger
+            .reconcile_with_system(Duration::ZERO, Arc::new(System(false)))
+            .await
+            .unwrap();
+        assert!(
+            rows::<ShellTable>(&store.snapshot().unwrap())
+                .unwrap()
+                .is_empty(),
+            "empty group left conflicting claims stranded"
+        );
+        assert!(held.needs_retry());
+        assert!(!empty.needs_retry());
+        assert!(!empty.process_list_unavailable);
+    }
+
+    #[compio::test]
+    #[cfg(target_os = "macos")]
+    async fn startup_recovery_deduplicates_failed_cleanup_and_rechecks_pid_reuse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct System {
+            signals: AtomicUsize,
+            reused: bool,
+        }
+        impl GroupSystem for System {
+            fn read(&self, pid: u32, grouped: bool) -> process::Members<'_> {
+                assert_eq!((pid, grouped), (42, true));
+                Box::pin(async move {
+                    Ok(vec![Process {
+                        pid,
+                        pgid: pid,
+                        started: if self.reused {
+                            "replacement"
+                        } else {
+                            "started"
+                        }
+                        .into(),
+                    }])
+                })
+            }
+            fn signal(&self, target: i32, signal: process::KillSignal) -> io::Result<()> {
+                assert!(!self.reused);
+                assert_eq!((target, signal), (-42, process::KillSignal::Term));
+                self.signals.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+        }
+        let store = crate::test_support::store();
+        let ledger = Ledger::new(store.client());
+        let row = Shell {
+            owner_pid: 2_000_000_000,
+            ..orphan()
+        };
+        let alias = Shell {
+            id: "shl_alias".into(),
+            ..row.clone()
+        };
+        let pending = [row, alias];
+        let insert = pending.clone();
+        store
+            .client()
+            .submit(move |tx| {
+                for row in insert {
+                    ShellTable::insert(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        for reused in [false, true] {
+            let system = Arc::new(System {
+                reused,
+                ..System::default()
+            });
+            let (report, _) = ledger
+                .reconcile_with_system(Duration::ZERO, system.clone())
+                .await
+                .unwrap();
+            assert_eq!(system.signals.load(Ordering::Relaxed), usize::from(!reused));
+            assert_eq!(report.signal_failures.is_empty(), reused);
+            assert_eq!(report.needs_retry(), !reused);
+            assert!(!report.process_list_unavailable);
+            let snapshot = store.client().snapshot().unwrap();
+            for row in &pending {
+                assert_eq!(
+                    snapshot
+                        .get::<ShellTable>(&ShellTable::primary_key(row))
+                        .unwrap()
+                        .as_ref(),
+                    (!reused).then_some(row)
+                );
+            }
+        }
     }
 
     #[compio::test]

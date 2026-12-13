@@ -28,6 +28,7 @@ use std::{
 pub const CORE_JOB_QUEUE_CAPACITY: usize = 4096;
 pub const BLOCKING_THREAD_LIMIT: usize = 512;
 const BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(60);
+const BURST_KEEP_ALIVE: Duration = Duration::from_secs(5);
 const CORE_HEARTBEAT: Duration = Duration::from_millis(100);
 const CORE_RESPONSIVE_LAG: Duration = Duration::from_millis(250);
 const READ_UNCLAIMED: u8 = 0;
@@ -43,6 +44,7 @@ enum CachedHttpClient {
 }
 
 thread_local! {
+    static COMPOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_CORE: RefCell<Option<Arc<CoreState>>> = const { RefCell::new(None) };
     static HTTP_CLIENTS: RefCell<HashMap<u64, CachedHttpClient>> = RefCell::new(HashMap::new());
 }
@@ -1464,10 +1466,28 @@ struct BlockingPool {
     progress_ms: AtomicU64,
     rejecting_since_ms: AtomicU64,
     read_workers: Option<AtomicUsize>,
+    worker_name: &'static str,
 }
 
-static BLOCKING: LazyLock<Arc<BlockingPool>> =
-    LazyLock::new(|| BlockingPool::new(BLOCKING_THREAD_LIMIT, CORE_JOB_QUEUE_CAPACITY));
+static BLOCKING: LazyLock<Arc<BlockingPool>> = LazyLock::new(|| {
+    BlockingPool::new(
+        available_parallelism()
+            .saturating_mul(4)
+            .clamp(32, BLOCKING_THREAD_LIMIT),
+        CORE_JOB_QUEUE_CAPACITY,
+    )
+});
+static COMPOSITION_BLOCKING: LazyLock<Arc<BlockingPool>> = LazyLock::new(|| {
+    Arc::new(BlockingPool {
+        worker_name: "ycoding-compose-blocking",
+        ..BlockingPool::with_epoch(available_parallelism().clamp(2, 4), 64, Instant::now())
+    })
+});
+
+pub fn bind_composition_thread() {
+    COMPOSING.set(true);
+}
+
 static READ_BLOCKING: LazyLock<Arc<BlockingPool>> = LazyLock::new(|| {
     Arc::new(BlockingPool {
         read_workers: Some(AtomicUsize::new(0)),
@@ -1485,6 +1505,7 @@ static READ_BLOCKING: LazyLock<Arc<BlockingPool>> = LazyLock::new(|| {
 /// blocking work and short bursts stay healthy.
 pub fn blocking_pool_stalled(bound: Duration) -> bool {
     BLOCKING.stalled(bound)
+        || LazyLock::get(&COMPOSITION_BLOCKING).is_some_and(|pool| pool.stalled(bound))
 }
 
 pub fn read_blocking_pool_stalled(bound: Duration) -> bool {
@@ -1512,6 +1533,7 @@ impl BlockingPool {
             progress_ms: AtomicU64::new(0),
             rejecting_since_ms: AtomicU64::new(0),
             read_workers: None,
+            worker_name: "ycoding-blocking",
         }
     }
 
@@ -1580,7 +1602,7 @@ impl BlockingPool {
                 "ycoding-read-blocking-{}",
                 next.fetch_add(1, Ordering::Relaxed)
             ),
-            None => "ycoding-blocking".into(),
+            None => self.worker_name.into(),
         };
         match thread::Builder::new().name(name).spawn(move || pool.work()) {
             Ok(_) => Ok(id),
@@ -1619,10 +1641,15 @@ impl BlockingPool {
                 self.rejecting_since_ms.store(0, Ordering::Release);
                 continue;
             }
+            let keep_alive = if queue.idle < 2 {
+                BLOCKING_KEEP_ALIVE
+            } else {
+                BURST_KEEP_ALIVE
+            };
             queue.idle += 1;
             let (next, wait) = self
                 .ready
-                .wait_timeout(queue, BLOCKING_KEEP_ALIVE)
+                .wait_timeout(queue, keep_alive)
                 .unwrap_or_else(|error| error.into_inner());
             queue = next;
             queue.idle -= 1;
@@ -1647,7 +1674,14 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    submit_blocking(&BLOCKING, f)
+    submit_blocking(
+        if COMPOSING.get() {
+            &COMPOSITION_BLOCKING
+        } else {
+            &BLOCKING
+        },
+        f,
+    )
 }
 
 pub fn try_spawn_read_blocking<F, T>(f: F) -> Result<TaskHandle<T>, DispatchError>
@@ -2542,6 +2576,13 @@ mod tests {
             .unwrap();
         assert_eq!(value, 7);
         pool.shutdown();
+    }
+
+    #[test]
+    fn stream_performance_blocking_admission_scales_with_available_cores() {
+        assert!((32..=available_parallelism().saturating_mul(4).max(32)).contains(&BLOCKING.limit));
+        assert!(BLOCKING.limit >= READ_BLOCKING.limit);
+        assert!(BLOCKING.limit <= BLOCKING_THREAD_LIMIT);
     }
 
     #[test]

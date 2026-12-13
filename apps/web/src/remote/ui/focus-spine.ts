@@ -24,12 +24,14 @@ function rowKind(row: TranscriptRow): SpineKind | undefined {
   return tools.length > 0 ? "tool" : undefined
 }
 
-/** One spine node per transcript event row, keyed by row ID; Details toggles and notices carry the thread without a node. */
-export function spineMarks(rows: readonly TranscriptRow[]): ReadonlyMap<string, SpineMark> {
-  return new Map(rows.flatMap((row) => {
-    const kind = rowKind(row)
-    return kind === undefined ? [] : [[row.id, { kind }] as const]
-  }))
+const marks: Record<SpineKind, SpineMark> = {
+  prompt: { kind: "prompt" }, reply: { kind: "reply" }, tool: { kind: "tool" },
+  subagent: { kind: "subagent" }, gate: { kind: "gate" }, error: { kind: "error" },
+}
+
+export function spineMark(row: TranscriptRow): SpineMark | undefined {
+  const kind = rowKind(row)
+  return kind === undefined ? undefined : marks[kind]
 }
 
 /** The spine's "now" segment flows only while the Focus view is visible and the Session runs or waits on the user. */

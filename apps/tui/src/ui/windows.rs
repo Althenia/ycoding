@@ -161,7 +161,7 @@ pub(super) enum Chunk {
 /// bytes. It reads only while raw mode is active, so a suspended child owns the console.
 pub(super) fn reader() -> io::Result<async_channel::Receiver<io::Result<Chunk>>> {
     let console = console()?;
-    let (sender, receiver) = async_channel::unbounded();
+    let (sender, receiver) = async_channel::bounded(64);
     std::thread::Builder::new()
         .name("ycoding-console-input".into())
         .spawn(move || {

@@ -193,6 +193,79 @@ fn lone_surrogates_compare_as_replacement_scalars_with_lossless_tiebreaks() {
 }
 
 #[compio::test]
+async fn cqrs_shared_directory_availability_tracks_changes_without_a_store_write() {
+    let (store, service) = setup();
+    let root = std::env::temp_dir().join(format!("ycoding-availability-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.to_str().unwrap().to_owned();
+    store
+        .submit(move |tx| {
+            for id in ["prj_a", "prj_b"] {
+                ProjectTable::insert(tx, &project(id, &path))?;
+                DirectoryTable::insert(tx, &directory(id, &path, 1))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let q = query(2);
+    let (first, concurrent) = futures_util::join!(
+        service.project_inventory_staged_async(&q),
+        service.project_inventory_staged_async(&q)
+    );
+    let first = first.unwrap();
+    assert_eq!(first.data, concurrent.unwrap().data);
+    assert_eq!(first.data.len(), 2);
+    assert!(first.data.iter().all(|entry| entry.available));
+    std::fs::remove_dir(&root).unwrap();
+    let next = service.project_inventory_staged_async(&q).await.unwrap();
+    assert_eq!(next.data.len(), 2);
+    assert!(next.data.iter().all(|entry| !entry.available));
+}
+
+#[cfg(unix)]
+#[test]
+fn review_cqrs_availability_does_not_spin_on_a_saturated_poll_driver() {
+    use std::{sync::mpsc, time::Duration};
+
+    let (store, service) = setup();
+    let path = std::env::temp_dir().to_str().unwrap().to_owned();
+    store
+        .submit(move |tx| {
+            ProjectTable::insert(tx, &project("prj_a", &path))?;
+            DirectoryTable::insert(tx, &directory("prj_a", &path, 1))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let mut proactor = compio::driver::ProactorBuilder::new();
+    proactor
+        .driver_type(compio::driver::DriverType::Poll)
+        .thread_pool_limit(1)
+        .force_reuse_thread_pool();
+    let pool = proactor.create_or_get_thread_pool();
+    let runtime = compio::runtime::Runtime::builder()
+        .with_proactor(proactor)
+        .build()
+        .unwrap();
+    let (started, entered) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    pool.dispatch(move || {
+        started.send(()).unwrap();
+        let _ = held.recv_timeout(Duration::from_secs(2));
+    })
+    .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let page = runtime.block_on(service.project_inventory_staged_async(&query(1)));
+    assert!(
+        release.send(()).is_ok(),
+        "directory metadata blocked the poll driver until its worker was freed"
+    );
+    assert!(page.unwrap().data[0].available);
+}
+
+#[compio::test]
 async fn project_availability_is_independent_of_the_store_read_pool() {
     let (store, service) = setup();
     store

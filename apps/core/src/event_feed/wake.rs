@@ -43,7 +43,7 @@ use std::{
     time::Duration,
 };
 
-const BASE_WORKERS: usize = 2;
+const BASE_WORKERS: usize = 1;
 const MAX_WORKERS: usize = 16;
 
 #[derive(Default)]
@@ -51,6 +51,7 @@ struct Pending {
     ready: VecDeque<u64>,
     notices: HashMap<u64, (Weak<Queue>, u64)>,
     workers: usize,
+    subscriptions: usize,
     running: usize,
     stopped: bool,
 }
@@ -70,13 +71,16 @@ impl Work {
                 return;
             }
             let Some(id) = state.ready.pop_front() else {
-                if state.workers > BASE_WORKERS {
+                if state.workers > BASE_WORKERS || state.subscriptions == 0 {
                     let (next, idle) = self
                         .ready
                         .wait_timeout(state, Duration::from_secs(10))
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state = next;
-                    if idle.timed_out() && state.ready.is_empty() && state.workers > BASE_WORKERS {
+                    if idle.timed_out()
+                        && state.ready.is_empty()
+                        && (state.workers > BASE_WORKERS || state.subscriptions == 0)
+                    {
                         state.workers -= 1;
                         return;
                     }
@@ -92,13 +96,15 @@ impl Work {
                 continue;
             };
             state.running += 1;
-            let grow = state.running == state.workers && state.workers < MAX_WORKERS;
+            let grow = !state.ready.is_empty()
+                && state.running == state.workers
+                && state.workers < MAX_WORKERS;
             if grow {
                 state.workers += 1;
             }
             drop(state);
             if grow {
-                self.start();
+                self.grow();
             }
             if let Some(queue) = queue.upgrade() {
                 notify(id, &queue, position);
@@ -111,14 +117,18 @@ impl Work {
         }
     }
 
-    fn start(self: &Arc<Self>) {
+    fn start(self: &Arc<Self>) -> std::io::Result<()> {
         let work = self.clone();
-        if let Err(error) = thread::Builder::new()
+        thread::Builder::new()
             .name("ycoding-feed-wake".into())
-            .spawn(move || work.run())
-        {
+            .spawn(move || work.run())?;
+        Ok(())
+    }
+
+    fn grow(self: &Arc<Self>) {
+        if let Err(error) = self.start() {
             lock(&self.state).workers -= 1;
-            tracing::error!(%error,"feed wake worker unavailable");
+            tracing::error!(%error, "feed wake worker unavailable");
         }
     }
 }
@@ -128,17 +138,28 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    #[cfg(test)]
+    pub(super) fn workers(&self) -> usize {
+        lock(&self.work.state).workers
+    }
+
     pub(super) fn new() -> Self {
-        let work = Arc::new(Work::default());
-        lock(&work.state).workers = BASE_WORKERS;
-        for _ in 0..BASE_WORKERS {
-            work.start();
+        Self {
+            work: Arc::default(),
         }
-        Self { work }
     }
 
     pub(super) fn available(&self) -> bool {
-        lock(&self.work.state).workers > 0
+        let mut state = lock(&self.work.state);
+        if state.workers == 0 {
+            if let Err(error) = self.work.start() {
+                tracing::error!(%error, "feed wake worker unavailable");
+                return false;
+            }
+            state.workers = 1;
+        }
+        state.subscriptions += 1;
+        true
     }
 
     pub(super) fn schedule(&self, id: u64, queue: &Arc<Queue>, position: u64) {
@@ -149,12 +170,22 @@ impl Pool {
             .is_none()
         {
             state.ready.push_back(id);
-            self.work.ready.notify_one();
+            if state.running == state.workers && state.workers < MAX_WORKERS {
+                state.workers += 1;
+                drop(state);
+                self.work.grow();
+            } else {
+                self.work.ready.notify_one();
+            }
         }
     }
 
     pub(super) fn cancel(&self, id: u64) {
         let mut state = lock(&self.work.state);
+        state.subscriptions -= 1;
+        if state.subscriptions == 0 {
+            self.work.ready.notify_all();
+        }
         if state.notices.remove(&id).is_some() {
             state.ready.retain(|&queued| queued != id);
             if state.running == 0 && state.ready.is_empty() {
@@ -185,4 +216,13 @@ impl Drop for Pool {
         drop(state);
         self.work.ready.notify_all();
     }
+}
+
+#[test]
+fn stream_performance_unsubscribed_feed_has_no_wake_threads() {
+    let pool = Pool::new();
+    assert_eq!(lock(&pool.work.state).workers, 0);
+    assert!(pool.available());
+    assert!(pool.available());
+    assert_eq!(lock(&pool.work.state).workers, 1);
 }

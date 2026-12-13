@@ -26,7 +26,7 @@ use std::{
 use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     event_feed::Feed,
-    platform::git,
+    platform::{git, shell::ledger},
     process::guardrails::{Limits, Settings},
     resources::{
         agent, attachment_store, auth,
@@ -483,16 +483,19 @@ impl Core {
         };
         let shell_fut = async {
             let started = Instant::now();
-            let (reconciled, processes) =
-                ycoding_core::platform::shell::ledger::Ledger::new(client.clone())
-                    .reconcile_and_snapshot(ycoding_core::platform::shell::ledger::TERMINATE_GRACE)
-                    .await
-                    .map_err(|_| unavailable("shell ledger"))?;
+            let (reconciled, processes) = ledger::Ledger::new(client.clone())
+                .reconcile_and_snapshot(ledger::TERMINATE_GRACE)
+                .await
+                .map_err(|_| unavailable("shell ledger"))?;
             if reconciled.process_list_unavailable || !reconciled.signal_failures.is_empty() {
-                return Err(unavailable("shell process reconciliation"));
+                tracing::warn!(
+                    observation_unavailable = reconciled.process_list_unavailable,
+                    signal_failures = reconciled.signal_failures.len(),
+                    "shell process reconciliation deferred unresolved claims"
+                );
             }
             crate::launch::startup_stage("shell_ledger", started);
-            Ok::<_, Failure>(processes)
+            Ok::<_, Failure>((reconciled, processes))
         };
         let sleep_fut = async {
             let keep_awake = ycoding_core::platform::keep_awake::Service::open(lid_path).await;
@@ -545,15 +548,16 @@ impl Core {
                 remote,
             ))
         })();
-        let (global, settings, process_snapshot, keep_awake, autonomy, remote) = match phase1 {
-            Ok(values) => values,
-            Err(error) => {
-                if let Some(keep_awake) = keep_awake_cleanup {
-                    keep_awake.close().await;
+        let (global, settings, (shell_recovery, process_snapshot), keep_awake, autonomy, remote) =
+            match phase1 {
+                Ok(values) => values,
+                Err(error) => {
+                    if let Some(keep_awake) = keep_awake_cleanup {
+                        keep_awake.close().await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let feed = events.clone();
         let antigravity = globals.antigravity.clone();
         let factory = Arc::new(Factory {
@@ -864,6 +868,12 @@ impl Core {
         });
         let browser = factory.globals.browser.clone();
         let maintenance = Maintenance::new(&factory);
+        if shell_recovery.needs_retry() {
+            *maintenance
+                .shell_recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(shell_recovery);
+        }
         let events_key = factory.options.roots.data.join("mcp-events-native.key");
         started.maintenance = Some(maintenance.clone());
         maintenance.subscribe(
@@ -3595,6 +3605,7 @@ fn schedule_settled(pending: &mut Deadlines, created: i64, id: session::Id) -> b
 
 pub(crate) struct Maintenance {
     stop: watch::Sender<bool>,
+    shell_recovery: Mutex<Option<ledger::Reconciliation>>,
     startup: Mutex<Option<TaskHandle<Result<(), Failure>>>>,
     task: Mutex<Option<TaskHandle<()>>>,
     telemetry: Mutex<Option<TaskHandle<()>>>,
@@ -3613,6 +3624,7 @@ impl Maintenance {
     fn new(factory: &Factory) -> Arc<Self> {
         Arc::new(Self {
             stop: watch::channel(false).0,
+            shell_recovery: Mutex::new(None),
             startup: Mutex::new(None),
             task: Mutex::new(None),
             telemetry: Mutex::new(None),
@@ -3837,6 +3849,13 @@ impl Maintenance {
         let eviction_stopped = self.stop.subscribe();
         let memory_stopped = self.stop.subscribe();
         let settle_stopped = self.stop.subscribe();
+        let mut shell_stopped = self.stop.subscribe();
+        let shell_recovery = self
+            .shell_recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let shells = ledger::Ledger::new(factory.client.clone());
         let (deadlines, mut due) = watch::channel(Deadlines::default());
         let deadlines = Arc::new(deadlines);
         let updates = Arc::downgrade(&deadlines);
@@ -4090,7 +4109,41 @@ impl Maintenance {
                     }
                 }
             };
-            futures_util::join!(retention, eviction, memory, settled);
+            let retry_shells = async move {
+                use ycoding_core::ycoding_store::Error;
+                let Some(mut report) = shell_recovery else {
+                    return;
+                };
+                let mut delay = Duration::from_secs(1);
+                while report.needs_retry() {
+                    if ycoding_core::exec::timeout(delay, shell_stopped.wait_for(|stop| *stop))
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    let result = futures_util::select_biased! {
+                        _ = shell_stopped.wait_for(|stop| *stop).fuse() => return,
+                        result = shells.retry(&report, ledger::TERMINATE_GRACE).fuse() => result,
+                    };
+                    match result {
+                        Ok(next) => report = next,
+                        Err(
+                            Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded,
+                        ) => {
+                            tracing::warn!("shell ledger retry deferred by store pressure");
+                        }
+                        Err(_) => {
+                            tracing::error!(
+                                "shell ledger retry failed; retaining unresolved claims"
+                            );
+                            return;
+                        }
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(60));
+                }
+            };
+            futures_util::join!(retention, eviction, memory, settled, retry_shells);
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }

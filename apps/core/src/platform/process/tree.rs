@@ -1,3 +1,5 @@
+#[cfg(all(test, target_os = "macos"))]
+use super::macos::tests::libc;
 use super::{KillOptions, KillSignal};
 use futures_channel::oneshot;
 #[cfg(unix)]
@@ -147,11 +149,17 @@ impl From<CleanupError> for io::Error {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VerifiedMembers(Arc<std::collections::BTreeMap<u32, String>>);
+
+#[cfg(unix)]
 pub(crate) struct Group {
     system: Arc<dyn GroupSystem>,
     leader: u32,
     grouped: bool,
     original: Option<String>,
+    recorded: bool,
+    pub(crate) witnesses: Option<VerifiedMembers>,
     closed: bool,
 }
 
@@ -173,6 +181,8 @@ impl Group {
             leader,
             grouped,
             original,
+            recorded: false,
+            witnesses: None,
             closed: false,
         })
     }
@@ -191,6 +201,8 @@ impl Group {
             leader,
             grouped: true,
             original: started,
+            recorded: true,
+            witnesses: None,
             closed: false,
         }
     }
@@ -205,6 +217,15 @@ impl Group {
         )
         .await??;
         let original = self.original.as_deref();
+        if self.recorded
+            && original.is_none_or(str::is_empty)
+            && snapshot.iter().any(|member| member.pgid == self.leader)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Missing recorded process birth identity",
+            ));
+        }
         self.closed = if self.grouped {
             !owns_group(&snapshot, self.leader, original)
         } else {
@@ -213,6 +234,25 @@ impl Group {
                     && original.is_some_and(|start| member.matches_start(start))
             })
         };
+        if self.recorded && !self.closed {
+            if snapshot.iter().any(|member| member.pid == self.leader) {
+                let descendants = snapshot
+                    .into_iter()
+                    .filter(|member| member.pgid == self.leader && member.pid != self.leader)
+                    .map(|member| (member.pid, member.started))
+                    .collect();
+                self.witnesses = Some(VerifiedMembers(Arc::new(descendants)));
+            } else if let Some(previous) = &self.witnesses
+                && !snapshot.iter().any(|member| {
+                    member.pgid == self.leader
+                        && previous.0.get(&member.pid) == Some(&member.started)
+                })
+            {
+                return Err(io::Error::other(
+                    "process group has no verified surviving member",
+                ));
+            }
+        }
         Ok(!self.closed)
     }
 

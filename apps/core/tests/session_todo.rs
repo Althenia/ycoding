@@ -74,6 +74,26 @@ async fn an_update_replaces_the_list_in_input_order_and_bumps_the_state_revision
 }
 
 #[compio::test]
+async fn review_cqrs_large_todo_replacement_preserves_transaction_work_budget() {
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    let owner = id("ses_one");
+    let rows = vec![todo("first", "pending", "medium"); 13_100];
+    sessions.update_todos(&owner, &rows).await.unwrap();
+    let replacement = vec![todo("replacement", "completed", "low"); rows.len()];
+    let result = sessions.update_todos(&owner, &replacement).await;
+    assert!(result.is_ok(), "replacement failed: {result:?}");
+    let current = sessions.todos(&owner).unwrap();
+    assert_eq!(current.len(), replacement.len());
+    assert!(
+        current
+            .iter()
+            .all(|row| row.content.as_str() == Some("replacement"))
+    );
+    assert_eq!(state(&store, "ses_one").unwrap().revision, 2);
+}
+
+#[compio::test]
 async fn the_state_digest_is_the_sha256_of_the_ordered_rows_as_javascript_serializes_them() {
     let store = support::store();
     let sessions = Service::new(store.client());

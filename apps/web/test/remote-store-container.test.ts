@@ -1,15 +1,24 @@
 import { expect, test } from "bun:test"
+import type { RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import { createRemoteHttp } from "../src/remote/http"
-import { createRemoteStore } from "../src/remote/store"
+import { createRemoteStore, type RemoteStoreOptions } from "../src/remote/store"
+import { createRemoteStoreClock } from "./remote-store-clock"
 import type { RemoteTransportHandlers } from "../src/remote/transport"
-import { fixtureSnapshot } from "./wire-peer"
+import { fixtureSession, fixtureSnapshot } from "./wire-peer"
 
-function connectedStore(onCompact?: (input: Readonly<Record<string, unknown>> | undefined) => Promise<never>) {
+function connectedStore(
+  onCompact?: (input: Readonly<Record<string, unknown>> | undefined) => Promise<never>,
+  timing: Pick<RemoteStoreOptions, "schedule" | "window" | "document" | "batchMs"> = { batchMs: 0 },
+  inventory?: {
+    readonly groups: () => Promise<readonly RemoteWorkspaceInfo[]>
+    readonly list?: (workspace: string) => Promise<readonly ReturnType<typeof fixtureSession>[]>
+  },
+) {
   const handlers = new Map<string, RemoteTransportHandlers>()
   const requests: string[] = []
   const store = createRemoteStore({
     http: createRemoteHttp(),
-    batchMs: 0,
+    ...timing,
     createTransport: (deviceID, callbacks) => {
       handlers.set(deviceID, callbacks)
       return {
@@ -19,6 +28,10 @@ function connectedStore(onCompact?: (input: Readonly<Record<string, unknown>> | 
         status: () => ({ kind: "open" }),
         request: async (operation, request) => {
           requests.push(operation)
+          if (operation === "workspace.list" && request?.input?.sessionsOnly && inventory)
+            return { status: "ok", value: { data: await inventory.groups() } }
+          if (operation === "session.list" && typeof request?.input?.workspace === "string" && inventory?.list)
+            return { status: "ok", value: { data: { data: await inventory.list(request.input.workspace), cursor: {} } } }
           if (operation === "session.compact" && onCompact) return onCompact(request?.input)
           if (operation === "event.subscribe") return { status: "ok" as const, value: { subscription_id: `sub-${request?.sessionID}` } }
           if (operation === "session.snapshot")
@@ -35,6 +48,117 @@ function connectedStore(onCompact?: (input: Readonly<Record<string, unknown>> | 
 }
 
 const todo = (content: string) => ({ type: "todo.updated", data: { sessionID: "ses_a", todos: [{ content, status: "pending", priority: "high" }] } })
+
+test("ongoing inventory invalidations publish each current workspace read and queue just one successor", async () => {
+  const clock = createRemoteStoreClock()
+  const reads = Array.from({ length: 3 }, () => Promise.withResolvers<string>())
+  let count = 0
+  const { store, handlers } = connectedStore(undefined, { schedule: clock.schedule }, {
+    groups: async () => [{ id: "wsp_a", directory: "/fixture", projectID: "prj_a", name: await reads[count++]!.promise }],
+  })
+  try {
+    store.connect("dev_1")
+    await Bun.sleep(0)
+    for (const [index, read] of reads.entries()) {
+      expect(count).toBe(index + 1)
+      if (index < 2) {
+        for (let n = 0; n < 3; n++) handlers.get("dev_1")?.onSessions?.()
+        await clock.advanceBy(750)
+      }
+      expect(count).toBe(index + 1)
+      read.resolve(`Workspace ${index}`)
+      await Bun.sleep(0)
+      expect(store.state().sessionGroups[0]?.name).toBe(`Workspace ${index}`)
+    }
+    expect(count).toBe(3)
+  } finally { store.dispose() }
+})
+
+test("removing a workspace during its standalone list read loads the replacement before the old reply", async () => {
+  const clock = createRemoteStoreClock()
+  const a = { id: "wsp_a", directory: "/a", projectID: "prj_a" }
+  const b = { id: "wsp_b", directory: "/work", projectID: "prj_fixture" }
+  const pending = Promise.withResolvers<ReturnType<typeof fixtureSession>[]>()
+  const workspaces: string[] = []
+  let groups = [b, a]
+  const { store, handlers } = connectedStore(undefined, { schedule: clock.schedule }, {
+    groups: async () => groups,
+    list: async (workspace) => {
+      workspaces.push(workspace)
+      if (workspace === a.id) return pending.promise
+      return [fixtureSession(workspaces.length === 1 ? "ses_initial" : "ses_b")]
+    },
+  })
+  try {
+    store.connect("dev_1")
+    await Bun.sleep(0)
+    expect(store.state().sessions.map((row) => row.id)).toEqual(["ses_initial"])
+    store.selectWorkspace(a.id)
+    expect(workspaces).toEqual([b.id, a.id])
+    groups = [b]
+    handlers.get("dev_1")?.onSessions?.()
+    await Bun.sleep(0)
+    expect(store.state().selectedWorkspaceID).toBe(b.id)
+    expect(workspaces).toEqual([b.id, a.id, b.id])
+    expect(store.state().sessionListStatus).toBe("ready")
+    expect(store.state().sessions.map((row) => row.id)).toEqual(["ses_b"])
+    pending.resolve([fixtureSession("ses_a")])
+    await Bun.sleep(0)
+    expect(store.state().sessions.map((row) => row.id)).toEqual(["ses_b"])
+    expect(store.state().sessionPageLoading).toBe(false)
+    expect(store.state().sessionPaginationLoading).toBe(false)
+  } finally { pending.resolve([]); store.dispose() }
+})
+
+test("visible events share the next frame, suspended frames drain once and hidden batches stay ordered", async () => {
+  const clock = createRemoteStoreClock()
+  const page = Object.assign(new EventTarget(), { hidden: false })
+  const frames = new Map<number, FrameRequestCallback>()
+  let frame = 0
+  const window = Object.assign(new EventTarget(), {
+    requestAnimationFrame: (callback: FrameRequestCallback) => { frames.set(++frame, callback); return frame },
+    cancelAnimationFrame: (id: number) => { frames.delete(id) },
+  })
+  const { store, handlers } = connectedStore(undefined, { schedule: clock.schedule, document: page, window })
+  try {
+    store.connect("dev_1")
+    await store.selectSession("ses_a")
+    const send = (label: string) => handlers.get("dev_1")?.onEvents?.("ses_a", [todo(label)])
+    const seen: string[] = []
+    store.subscribe(() => {
+      const text = store.state().todos?.[0]?.content
+      if (text) seen.push(text)
+    })
+    send("first")
+    send("frame")
+    expect(frames.size).toBe(1)
+    expect(seen).toEqual([])
+    frames.get(frame)!(8)
+    frames.delete(frame)
+    expect(seen).toEqual(["frame"])
+    send("suspended")
+    const delayed = frames.get(frame)!
+    page.hidden = true
+    await clock.advanceBy(100)
+    expect(frames.size).toBe(0)
+    expect(seen).toEqual(["frame", "suspended"])
+    send("hidden")
+    delayed(120)
+    expect(frames.size).toBe(0)
+    expect(seen).toEqual(["frame", "suspended"])
+    await clock.advanceBy(24)
+    expect(seen.at(-1)).toBe("hidden")
+    page.hidden = false
+    for (let i = 0; i < 64; i++) send(`batch-${i}`)
+    expect(seen).toEqual(["frame", "suspended", "hidden", "batch-63"])
+    expect(frames.size).toBe(0)
+    send("retired")
+    store.connect("dev_2")
+    expect(frames.size).toBe(0)
+    await clock.advanceBy(100)
+    expect(seen).not.toContain("retired")
+  } finally { store.dispose() }
+})
 
 test("a synthetic streaming burst preserves delta order with one publication and no extra reads", async () => {
   const { store, handlers, requests } = connectedStore()

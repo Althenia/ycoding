@@ -142,6 +142,8 @@ fn parse_range(value: &str) -> Option<(u64, u64)> {
 }
 
 const INCIDENT_PAGE_SIZE: u64 = 50;
+const REPORT_PAGE_SIZE: usize = 100;
+const OVERVIEW_MODELS: usize = 8;
 const INCIDENT_RANGE_ERROR: &str = "Enter valid UTC timestamps with From before Through.";
 
 pub(crate) fn incident_bounds(
@@ -659,7 +661,7 @@ impl Query {
                 let size = if self.view == View::Incidents {
                     INCIDENT_PAGE_SIZE
                 } else {
-                    100
+                    REPORT_PAGE_SIZE as u64
                 };
                 self.offset = self.offset.saturating_sub(size);
             }
@@ -803,7 +805,7 @@ impl Query {
                 "from": from, "to": to,
             });
             payload["breakdown"] = json!({
-                "group": "model", "offset": 0, "limit": 8, "sort": self.sort_key(),
+                "group": "model", "offset": 0, "limit": OVERVIEW_MODELS, "sort": self.sort_key(),
                 "order": if self.ascending() { "asc" } else { "desc" },
                 "from": from, "to": to,
             });
@@ -812,7 +814,7 @@ impl Query {
             let mut query = json!({
                 "group": group,
                 "offset": self.offset,
-                "limit": if self.view == View::Stats { 200 } else { 100 },
+                "limit": if self.view == View::Stats { 200 } else { REPORT_PAGE_SIZE },
                 "sort": self.sort_key(),
                 "order": if self.ascending() { "asc" } else { "desc" },
             });
@@ -854,7 +856,8 @@ pub(crate) fn invalidated(value: Option<&Value>) -> bool {
         event
             .get("type")
             .or_else(|| event.get("typeName"))
-            .and_then(Value::as_str),
+            .and_then(Value::as_str)
+            .map(|kind| kind.strip_suffix(".1").unwrap_or(kind)),
         Some(
             "server.connected"
                 | "session.usage.updated"
@@ -877,7 +880,10 @@ pub(crate) fn invalidated(value: Option<&Value>) -> bool {
                         | "INDEX_SESSION_STATE_FAILED"
                 )
             ) || matches!(
-                event.get("event_type").and_then(Value::as_str),
+                event
+                    .get("event_type")
+                    .and_then(Value::as_str)
+                    .map(|kind| kind.strip_suffix(".1").unwrap_or(kind)),
                 Some(
                     "session.usage.updated"
                         | "session.execution.started"
@@ -922,10 +928,13 @@ pub(crate) async fn read(
         .unwrap_or_default()
         .as_millis() as u64;
     let (operation, input) = query.operation(refresh, now);
-    let result = workspace
+    let mut result = workspace
         .read(&lease, operation, machine(), input.clone())
         .await?;
-    let mut value = field(&result, "data")?.clone();
+    let mut value = result
+        .get_mut("data")
+        .ok_or(crate::workspace::INVALID_DATA)?
+        .take();
     // Stats spans a year and may require two bounded daily pages. Keep the
     // original summary and discard mixed revisions if new usage arrives.
     if query.view == View::Stats && value["status"] == "ready" {
@@ -962,6 +971,7 @@ pub(crate) async fn read(
         }
     }
     let mut report = present(query, &value, now);
+    drop(value);
     if let Some(target) = &query.accounting
         && report
             .rows
@@ -2188,6 +2198,7 @@ fn ledger(value: &Value, now: u64) -> Ledger {
         Vec::new()
     };
     let models = entries(&value["breakdown"]["rows"])
+        .take(OVERVIEW_MODELS)
         .filter_map(|row| {
             Some(ModelSpend {
                 name: identity(&row["model"]).or_else(|| text(row, "label").map(str::to_owned))?,
@@ -2219,6 +2230,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             return report;
         }
         report.rows = entries(&value["rows"])
+            .take(INCIDENT_PAGE_SIZE as usize)
             .filter_map(|incident| {
                 let target = IncidentTarget {
                     provider: text(incident, "providerID")?.into(),
@@ -2298,7 +2310,12 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         || uses_quota && providers.iter().any(|item| item["status"] == "stale")
     {
         Freshness::Stale
-    } else if missing {
+    } else if missing
+        || (query.view == View::Overview
+            && value["breakdown"]["rows"]
+                .as_array()
+                .is_some_and(|rows| rows.len() > OVERVIEW_MODELS))
+    {
         Freshness::Partial
     } else if query.view == View::Usage && quota["status"] == "preparing" {
         Freshness::Loading
@@ -2333,6 +2350,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         Freshness::Unknown
     };
     if missing {
+        report.preparing = true;
         report.status = Some("Preparing requested reports…".into());
     }
     match query.view {
@@ -2486,6 +2504,16 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             report.next = breakdown["nextOffset"]
                 .as_u64()
                 .filter(|next| *next > query.offset);
+            if breakdown["rows"]
+                .as_array()
+                .is_some_and(|rows| rows.len() > REPORT_PAGE_SIZE)
+            {
+                let next = query.offset.saturating_add(REPORT_PAGE_SIZE as u64);
+                report.next = (next > query.offset).then_some(next);
+                if report.freshness != Freshness::Stale {
+                    report.freshness = Freshness::Partial;
+                }
+            }
             if breakdown.is_object() {
                 if breakdown["rowCount"] == 0
                     && breakdown["rows"].as_array().is_some_and(Vec::is_empty)
@@ -2510,7 +2538,7 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                 ));
                 report
                     .rows
-                    .extend(entries(&breakdown["rows"]).filter_map(|entry| {
+                    .extend(entries(&breakdown["rows"]).take(REPORT_PAGE_SIZE).filter_map(|entry| {
                         let retained_key = text(entry, "key").filter(|_| !request_accounting);
                         let rendered = entry["label"].as_str();
                         let name = match (group, retained_key, rendered) {
@@ -3547,6 +3575,26 @@ mod tests {
                 view == View::Models,
             );
         }
+    }
+
+    #[test]
+    fn stream_performance_usage_retains_at_most_the_requested_page() {
+        let query = Query {
+            view: View::Sessions,
+            ..Default::default()
+        };
+        let rows = (0..101)
+            .map(|i| json!({"key":format!("ses_{i}"),"logical":1}))
+            .collect::<Vec<_>>();
+        let report = present(
+            &query,
+            &json!({"status":"ready","breakdown":{"rows":rows,"rowCount":101}}),
+            0,
+        );
+        assert_eq!(report.rows.len(), 101, "total and 100 retained rows");
+        assert_eq!(report.rows[100].detail.as_ref().unwrap().key, "ses_99");
+        assert_eq!(report.next, Some(100));
+        assert_eq!(report.freshness, Freshness::Partial);
     }
 
     #[test]

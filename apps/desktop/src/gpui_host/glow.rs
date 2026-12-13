@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AnimationExt as _, AnyElement, Bounds, BoxShadow, Corners, Div, ElementId, FontWeight, Pixels,
-    canvas, div, point, prelude::*, px, rgb,
+    AnyElement, Bounds, BoxShadow, Corners, Div, ElementId, FontWeight, Pixels, canvas, div, point,
+    prelude::*, px, rgb,
 };
 
 use super::{motion, shell};
@@ -108,10 +108,9 @@ pub(crate) fn around(card: Div, glow: Glow, palette: ShellPalette) -> AnyElement
     let strength = halo_strength(palette);
     let halo = match glow {
         Glow::Flowing => motion::cycle(
-            layer(motion::phase(PERIOD), strength).size_full(),
             ElementId::Name("composer-glow".into()),
             PERIOD,
-            move |_| layer(motion::phase(PERIOD), strength).size_full(),
+            move |delta| layer(delta, strength).size_full(),
         ),
         Glow::Static => layer(0.25, strength).size_full().into_any_element(),
         Glow::Off => return card.into_any_element(),
@@ -157,17 +156,7 @@ pub(crate) fn working(glow: Glow, palette: ShellPalette) -> AnyElement {
             }))
     };
     match glow {
-        Glow::Flowing => {
-            let id = ElementId::Name("working-shimmer".into());
-            motion::count();
-            letters(motion::phase(PERIOD))
-                .with_animation(
-                    id,
-                    gpui::Animation::new(PERIOD).repeat().with_max_fps(30.),
-                    move |_, _| letters(motion::phase(PERIOD)),
-                )
-                .into_any_element()
-        }
+        Glow::Flowing => motion::cycle(ElementId::Name("working-shimmer".into()), PERIOD, letters),
         Glow::Static => letters(0.).into_any_element(),
         Glow::Off => div()
             .flex_none()

@@ -17,6 +17,18 @@ test("the design system owns cursor values for existing web interactions", async
   })
 })
 
+test("control labels own their cursor without making :has() invalidate every descendant", async () => {
+  const sheet = await readStylesheet("base.css")
+  const assignments = sheet.rules.filter(rule => rule.declarations.cursor !== undefined)
+  expect(assignments.filter(rule => rule.header.includes(":has(") && rule.header.endsWith(" *"))).toEqual([])
+  const action = assignments.find(rule => rule.header.includes('label:has(input[type="checkbox"], input[type="radio"])'))
+  expect(action?.declarations.cursor).toBe("var(--yc-cursor-action)")
+  expect(action?.header).toContain('input[type="checkbox"], input[type="radio"], input[type="file"]')
+  expect(declarationsWhere(sheet, rule => rule.header === ':where(:disabled, [aria-disabled="true"], label:has(:disabled), [inert])').cursor).toBe("var(--yc-cursor-disabled)")
+  expect(declarationsWhere(sheet, rule => rule.header.startsWith(":where(a[href], button, summary,") && rule.header.endsWith(" *")).cursor).toBe("inherit")
+  expect(declarationsWhere(sheet, rule => rule.header === ':where(:disabled:not(fieldset), [aria-disabled="true"], [inert]) *').cursor).toBe("inherit")
+})
+
 test("only the shared foundation assigns cursor roles, never component stylesheets", async () => {
   const files = await Array.fromAsync(new Bun.Glob("**/*.css").scan({ cwd: new URL("../", import.meta.url).pathname }))
   const assignments = (await Promise.all(files.map(async (file) => {

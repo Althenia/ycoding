@@ -1505,6 +1505,31 @@ pub(crate) enum TranscriptBlock {
     },
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn reply_blocks(message: &crate::ui::Message) -> Vec<TranscriptBlock> {
+    use crate::ui::MessagePart;
+    let visible = message
+        .parts
+        .iter()
+        .filter(|part| matches!(part, MessagePart::Text(_) | MessagePart::Attachment { .. }));
+    let text = if visible.clone().next().is_some() {
+        visible
+            .filter_map(|part| transcript_part(part, false))
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        message.text.clone()
+    };
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![TranscriptBlock::Text {
+        index: 0,
+        text: bounded_transcript_text(&text),
+    }]
+}
+
 pub(crate) fn transcript_blocks(
     message: &crate::ui::Message,
     presentation: crate::presentation::Presentation,

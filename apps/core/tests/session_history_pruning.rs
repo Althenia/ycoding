@@ -691,6 +691,28 @@ async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
         before
     );
 
+    checkpoint::publish(
+        &service,
+        "ses_running",
+        "session.execution.started.1",
+        2,
+        "",
+    )
+    .await;
+    let deferred = service.prune_history(2, none, image_limit).await.unwrap();
+    assert!(deferred.failures.is_empty());
+    assert_eq!(
+        deferred.pruned.messages, 0,
+        "history pruning ignored an unsettled execution"
+    );
+    checkpoint::publish(
+        &service,
+        "ses_running",
+        "session.execution.succeeded.1",
+        2,
+        "",
+    )
+    .await;
     let resumed = service.prune_history(2, none, image_limit).await.unwrap();
     assert!(resumed.pruned.messages > 0);
     assert!(counts(&store, "ses_running").0 < running_before.0);

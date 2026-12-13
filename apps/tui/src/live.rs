@@ -26,7 +26,12 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
     if !shown(app) {
         return Vec::new();
     }
-    let messages = app.transcript.messages.iter().collect::<Vec<_>>();
+    let resident = &app.transcript.messages;
+    let start = resident
+        .iter()
+        .rposition(|message| message["type"] == "user")
+        .unwrap_or(0);
+    let messages = resident[start..].iter().collect::<Vec<_>>();
     let Some(live) = crate::sheet::live(&messages) else {
         return Vec::new();
     };

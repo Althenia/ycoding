@@ -1,5 +1,6 @@
 use super::{ARCHIVE, PARENT, PULSE, checkpoint, now, support};
-use prost::Message;
+use futures_util::FutureExt;
+use prost::{Message, Name};
 use std::{
     io::Write,
     net::SocketAddr,
@@ -15,19 +16,26 @@ use ycoding_core::{
         session_message::{Compaction, Info},
     },
 };
-use ycoding_moq::{PublishDoneCode, PublishDoneStatus, TrackEvent};
-use ycoding_protocol::{connection::Budgets, decode_strict, v5};
-use ycoding_runtime::Core;
+use ycoding_moq::{PublishDoneCode, PublishDoneStatus, TrackEvent, TrackReceiver};
+use ycoding_protocol::{
+    connection::{Budgets, Decision, Outcome},
+    decode_strict, limits, v5,
+};
+use ycoding_runtime::{Core, LocalAuth, standard};
 
 const WINDOW: u64 = 4096;
 const PULSES: usize = 16;
 
 pub async fn open(address: SocketAddr) -> Client {
+    open_window(address, WINDOW).await
+}
+
+async fn open_window(address: SocketAddr, window: u64) -> Client {
     let client = Client::open_with(
         address,
         &[],
         Budgets {
-            event_window_bytes: WINDOW,
+            event_window_bytes: window,
             credit_bytes: 1,
             ..Budgets::default()
         },
@@ -36,8 +44,218 @@ pub async fn open(address: SocketAddr) -> Client {
     .unwrap();
     assert!(client.established);
     let (connection, track, _) = client.connection.event_delivery_limits();
-    assert_eq!((connection, track), (WINDOW, WINDOW));
+    assert_eq!(connection, window);
+    assert_eq!(
+        track,
+        window.min(Budgets::default().track_event_window_bytes)
+    );
     client
+}
+
+async fn small_reads_and_cancel(client: &mut Client, session: &str) {
+    let id = client.send("health.get", support::machine(), vec![]).await;
+    let cancelled = client.connection.cancel_request(&id, client.now()).unwrap();
+    assert!(
+        matches!(cancelled.as_slice(), [Decision::Settled {request_id, outcome: Outcome::Unknown}] if request_id == &id)
+    );
+    client.pump().await;
+    let request = v5::SessionGetRequest {
+        params: v5::SessionGetRequestParams {
+            session_id: text(session),
+        },
+    };
+    let result: v5::SessionGetResult = success(
+        client
+            .call(
+                "session.get",
+                session_scope(session),
+                request.encode_to_vec(),
+            )
+            .await,
+    );
+    assert_eq!(units(&result.data.id), session);
+    let health: v5::HealthGetResult =
+        success(client.call("health.get", support::machine(), vec![]).await);
+    assert!(health.data.healthy);
+}
+
+async fn replay(client: &Client, session: &str) -> TrackReceiver {
+    let mut receiver = client
+        .socket
+        .carrier
+        .subscribe_receipted_track(format!("session/{session}/log/replay"))
+        .unwrap();
+    receiver.take_accepted().unwrap().await.unwrap();
+    receiver
+}
+
+async fn next_replay(client: &mut Client, receiver: &mut TrackReceiver) -> Option<TrackEvent> {
+    let mut receive = std::pin::pin!(receiver.recv().fuse());
+    loop {
+        futures_util::select_biased! {
+            event = receive => return event,
+            () = client.step().fuse() => {},
+        }
+        assert!(client.close.is_none());
+    }
+}
+
+async fn receive_record(
+    client: &mut Client,
+    receiver: &mut TrackReceiver,
+    session: &str,
+    ordinal: u64,
+) -> (v5::EventRecord, u64) {
+    let Some(TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    }) = next_replay(client, receiver).await
+    else {
+        panic!("expected reliable replay ordinal {ordinal}")
+    };
+    let frame = decode_strict::<v5::Frame>(&payload).unwrap();
+    assert_eq!(frame.connection_epoch.as_ref(), Some(&client.epoch));
+    assert_eq!(frame.delivery_ordinal, Some(ordinal));
+    let Some(v5::frame::Body::EventBatch(mut batch)) = frame.body else {
+        panic!("expected replay batch")
+    };
+    assert_eq!(
+        batch.subscription_id,
+        format!("delivery:{}", receiver.receipt_id().unwrap())
+    );
+    assert_eq!(batch.source_epoch, client.source_epoch);
+    assert_eq!(batch.scope, session_scope(session));
+    assert_eq!(batch.events.len(), 1);
+    let bytes = payload.len() as u64;
+    client
+        .connection
+        .admit_dynamic_event(&batch.subscription_id, ordinal, bytes)
+        .unwrap();
+    (batch.events.pop().unwrap(), bytes)
+}
+
+#[compio::test]
+async fn withheld_credit_keeps_late_replay_and_control_moving() {
+    let session = "ses_pressure_replay";
+    support::insert_session(session, "/project", None).await;
+    let text = "r".repeat(super::TOOL_BYTES);
+    let event = checkpoint::event(
+        session,
+        "session.synthetic.1",
+        now(),
+        &format!(r#","text":"{text}""#),
+    );
+    support::world()
+        .store
+        .submit(move |tx| {
+            ycoding_core::ycoding_store::session::append(tx, &event, None)?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut settings = support::services(LocalAuth::disabled(), true);
+    settings.budgets.delivery_timeout_ms = 5000;
+    let server = support::start(settings, standard().unwrap()).await;
+    for window in [4096, 16384, 65536, limits::EVENT_WINDOW_BYTES] {
+        let mut client = open_window(server.address(), window).await;
+        let start = Instant::now();
+        let transfer = async {
+            let mut slow = replay(&client, session).await;
+            let (first, parked) = receive_record(&mut client, &mut slow, session, 1).await;
+            assert_eq!(first.event.type_name, v5::TrackEventFragment::full_name());
+            let mut healthy = replay(&client, session).await;
+            assert_ne!(healthy.receipt_id(), slow.receipt_id());
+            let id = format!("delivery:{}", healthy.receipt_id().unwrap());
+            small_reads_and_cancel(&mut client, session).await;
+            let control = start.elapsed();
+            let mut assembled = Vec::new();
+            let mut ordinal = 0;
+            let mut complete = false;
+            loop {
+                ordinal += 1;
+                let (record, bytes) =
+                    receive_record(&mut client, &mut healthy, session, ordinal).await;
+                assert!(parked + bytes <= window);
+                if !complete {
+                    assert_eq!(record.event_id, first.event_id);
+                    assert_eq!(record.event.type_name, v5::TrackEventFragment::full_name());
+                    assert!(record.durable.is_none());
+                    let piece =
+                        decode_strict::<v5::TrackEventFragment>(&record.event.payload).unwrap();
+                    assert_eq!(piece.offset as usize, assembled.len());
+                    assert!(
+                        !piece.data.is_empty()
+                            && piece.data.len() <= limits::BULK_PIECE_BYTES as usize
+                    );
+                    assembled.extend_from_slice(&piece.data);
+                    assert!(assembled.len() <= piece.total_bytes as usize);
+                    if assembled.len() == piece.total_bytes as usize {
+                        let event = decode_strict::<v5::EventRecord>(&assembled).unwrap();
+                        assert_eq!(event.event_id, first.event_id);
+                        assert_eq!(event.durable.unwrap().sequence, 0);
+                        let Some(v5::session_log_item::Kind::Value25(item)) =
+                            decode_strict::<v5::SessionLogItem>(&event.event.payload)
+                                .unwrap()
+                                .kind
+                        else {
+                            panic!("missing synthetic replay")
+                        };
+                        assert_eq!(units(&item.data.text), text);
+                        complete = true;
+                    }
+                } else {
+                    assert!(matches!(
+                        decode_strict::<v5::SessionLogItem>(&record.event.payload)
+                            .unwrap()
+                            .kind,
+                        Some(v5::session_log_item::Kind::Value52(_))
+                    ));
+                }
+                client
+                    .connection
+                    .consume_dynamic_events(&id, ordinal, bytes, client.now())
+                    .unwrap();
+                client.pump().await;
+                if record.durable.is_some() {
+                    break;
+                }
+            }
+            assert!(matches!(
+                next_replay(&mut client, &mut healthy).await,
+                Some(TrackEvent::Done {
+                    code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+                    ..
+                })
+            ));
+            eprintln!(
+                "window={window} parked={parked} control_cancel_us={} replay_us={} frames={ordinal}",
+                control.as_micros(),
+                start.elapsed().as_micros()
+            );
+            slow.unsubscribe();
+        };
+        exec::timeout(Duration::from_secs(3), transfer)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{window} byte window: late replay or control waited for slow credit/expiry")
+            });
+        small_reads_and_cancel(&mut client, session).await;
+    }
+    let mut tiny = open_window(server.address(), 64).await;
+    let mut rejected = replay(&tiny, session).await;
+    assert!(matches!(
+        exec::timeout(Duration::from_secs(1), rejected.recv())
+            .await
+            .unwrap(),
+        Some(TrackEvent::Done {
+            code: PublishDoneStatus::Known(PublishDoneCode::InternalError),
+            ..
+        })
+    ));
+    small_reads_and_cancel(&mut tiny, session).await;
+    drop(tiny);
+    server.shutdown().await.unwrap();
 }
 
 pub async fn snapshot(client: &mut Client, name: &str) -> v5::SessionProjection {
@@ -181,12 +399,13 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
     for receiver in [&mut slow, &mut healthy] {
         receiver.take_accepted().unwrap().await.unwrap();
     }
+    let start = Instant::now();
     checkpoint::publish(
         &core.sessions,
         ARCHIVE,
         "session.synthetic.1",
         now(),
-        r#","text":"parked""#,
+        &format!(r#","text":"parked {}""#, "s".repeat(WINDOW as usize)),
     )
     .await;
     let Some(TrackEvent::Frame {
@@ -202,16 +421,30 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
         panic!("missing initial batch")
     };
     assert!(first.subscription_id.starts_with("delivery:"));
+    assert_eq!(
+        first.events[0].event.type_name,
+        v5::TrackEventFragment::full_name()
+    );
     let mut parked = payload.len() as u64;
+    client
+        .connection
+        .admit_dynamic_event(&first.subscription_id, 1, parked)
+        .unwrap();
     let mut captures = Vec::new();
     let mut ready = Some(ready);
     for sequence in 0..PULSES {
         if sequence == PULSES / 2 {
             assert!(captures.len() > WINDOW as usize);
+            small_reads_and_cancel(&mut client, PULSE).await;
+            eprintln!(
+                "uncredited={parked} healthy_control_cancel_us={}",
+                start.elapsed().as_micros()
+            );
+            assert!(
+                start.elapsed() < Duration::from_millis(1500),
+                "healthy pulses waited for slow expiry"
+            );
             ready.take().unwrap().send(()).unwrap();
-            let health: v5::HealthGetResult =
-                success(client.call("health.get", support::machine(), vec![]).await);
-            assert!(health.data.healthy);
             let mut ordinal = 1;
             exec::timeout(Duration::from_secs(10), async {
                 loop {
@@ -223,6 +456,14 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
                             ordinal += 1;
                             let frame = decode_strict::<v5::Frame>(&payload).unwrap();
                             assert_eq!(frame.delivery_ordinal, Some(ordinal));
+                            client
+                                .connection
+                                .admit_dynamic_event(
+                                    &first.subscription_id,
+                                    ordinal,
+                                    payload.len() as u64,
+                                )
+                                .unwrap();
                             parked += payload.len() as u64;
                             assert!(parked <= WINDOW, "uncredited delivery of {parked} bytes");
                         }
@@ -237,6 +478,11 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
             })
             .await
             .expect("uncredited track did not end");
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            client
+                .connection
+                .retire_dynamic_events(&first.subscription_id)
+                .unwrap();
             eprintln!("negotiated={WINDOW} uncredited={parked} frames={ordinal} end=TooFarBehind");
         }
         checkpoint::publish(

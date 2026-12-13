@@ -328,6 +328,7 @@ impl Composition {
         let task = std::thread::Builder::new()
             .name("ycoding-composition".into())
             .spawn(move || {
+                ycoding_core::exec::bind_composition_thread();
                 let inbox = Inbox(jobs_rx);
                 let runtime = compio::runtime::Runtime::new();
                 match runtime {
@@ -1205,6 +1206,23 @@ mod tests {
             ),
             std::time::Duration::from_secs(300)
         );
+    }
+
+    #[test]
+    fn composition_nested_work_does_not_queue_behind_location_callers() {
+        let composition = Composition::start().unwrap();
+        let worker = composition
+            .handle
+            .block_on(async {
+                ycoding_core::exec::spawn_blocking(|| {
+                    std::thread::current().name().unwrap().to_owned()
+                })
+                .await
+                .unwrap()
+            })
+            .unwrap();
+        composition.close().unwrap();
+        assert_eq!(worker, "ycoding-compose-blocking");
     }
 
     #[test]

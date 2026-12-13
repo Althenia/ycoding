@@ -710,16 +710,19 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const sendMutation = () => remote.state().mutations.find((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.id === props.message().id && mutation.sessionID === remote.state().activeSessionID)
   const unadmittedIDs = createMemo(() => new Set(remote.state().mutations.filter((mutation) => mutation.kind === "prompt" || mutation.kind === "command").map((mutation) => mutation.id)))
   const canUndoEdit = () => canUndoOrEditMessage(props.message(), unadmittedIDs())
-  const receipt = () => {
+  const receipt = createMemo(() => {
     const message = props.message()
+    if (message.kind !== "user" && steer() === undefined) return undefined
+    if (message.kind === "user" && message.state === "consumed") return promptReceipt(message.state, message.delivery)
     const processing = latestPromptProcessing(selectedView()?.status, selectedView()?.messages ?? [], message.id)
     if (steer() !== undefined && message.kind === "synthetic") return dotSteerReceipt(message.pending, message.delivery, processing)
     return promptReceipt(userState(message), userDelivery(message), sendMutation(), processing)
-  }
-  const promptTime = () => {
+  }, undefined, { equals: (prior, next) => prior?.state === next?.state && prior?.label === next?.label && prior?.detail === next?.detail })
+  const promptTime = createMemo(() => {
+    if (!receipt()) return undefined
     const message = props.message()
     return "created" in message && typeof message.created === "number" ? new Date(message.created).toLocaleTimeString(undefined, { timeStyle: "short" }) : undefined
-  }
+  })
   const receiptTitle = () => {
     const time = promptTime()
     return time === undefined ? receipt()?.detail : `${receipt()?.detail} · ${time}`

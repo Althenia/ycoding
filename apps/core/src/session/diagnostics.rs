@@ -2,8 +2,9 @@ use super::{key, store::Service};
 use std::ops::Bound;
 use ycoding_ai::cache;
 use ycoding_schema::{
-    DomainDecode, JsonPath, LosslessString, ObjectDecoder, model, money, schema::NonNegativeInt,
-    session, session_cache_diagnostics as cache_diagnostics, session_message, token_usage,
+    DomainDecode, DomainEncode, JsonPath, LosslessString, ObjectDecoder, model, money,
+    schema::NonNegativeInt, session, session_cache_diagnostics as cache_diagnostics,
+    session_message, token_usage,
 };
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
@@ -11,9 +12,15 @@ use ycoding_store::{
     tuple_key,
 };
 
+#[derive(Clone)]
 pub struct StepDiagnostics {
     pub info: cache_diagnostics::Info,
     pub occupancy: Option<NonNegativeInt>,
+}
+
+pub(super) struct Current {
+    step: Option<StepDiagnostics>,
+    reverted: bool,
 }
 
 impl Service {
@@ -58,19 +65,36 @@ impl Service {
         id: &session::Id,
         activity: &crate::generation_activity::Service,
     ) -> Result<Option<cache_diagnostics::Info>, Error> {
-        let snapshot = self.client.snapshot()?;
-        let Some(row) =
-            snapshot.get::<ycoding_store::session::SessionTable>(&key(id.as_lossless()))?
-        else {
+        let cached = self.pipeline.current_diagnostics(&self.client, id)?;
+        let Some(step) = &cached.step else {
             return Ok(None);
         };
-        let boundary = row
-            .revert
-            .as_ref()
-            .map(|revert| revert.domain())
-            .transpose()?
-            .map(|revert: ycoding_schema::session_revert::Revert| revert.message_id);
-        diagnostics_in(&snapshot, id, boundary.as_ref(), activity)
+        let mut info = step.info.clone();
+        if !cached.reverted
+            && let Some((model, live)) = activity.current(id)
+        {
+            if let Some(speed) = &mut info.generation_speed
+                && speed.model.as_ref() == Some(&model)
+            {
+                speed.live = Some(
+                    cache_diagnostics::GenerationLive::decode(&live)
+                        .map_err(super::projector::record_error)?,
+                );
+            } else {
+                let snapshot = self.client.snapshot()?;
+                let current = Current::load(&snapshot, id)?;
+                let Some(step) = current.step else {
+                    return Ok(None);
+                };
+                info = step.info;
+                if !current.reverted
+                    && let Some(speed) = active_speed_for_session(&snapshot, id, activity)?
+                {
+                    info.generation_speed = Some(speed);
+                }
+            }
+        }
+        Ok(Some(info))
     }
 
     pub fn diagnostics(
@@ -79,11 +103,52 @@ impl Service {
         boundary: Option<&session_message::Id>,
         activity: &crate::generation_activity::Service,
     ) -> Result<Option<cache_diagnostics::Info>, Error> {
+        if boundary.is_none() && activity.current(id).is_none() {
+            return Ok(self.step_diagnostics(id)?.map(|step| step.info));
+        }
         diagnostics_in(&self.client.snapshot()?, id, boundary, activity)
     }
 
     pub fn step_diagnostics(&self, id: &session::Id) -> Result<Option<StepDiagnostics>, Error> {
-        read(&self.client.snapshot()?, id, None)
+        Ok(self
+            .pipeline
+            .step_diagnostics(&self.client, id)?
+            .as_ref()
+            .clone())
+    }
+}
+
+pub(super) fn weight(step: &Option<StepDiagnostics>) -> usize {
+    size_of::<Option<StepDiagnostics>>()
+        + step
+            .as_ref()
+            .map_or(0, |step| step.info.encode().heap_bytes())
+}
+
+impl Current {
+    pub(super) fn weight(&self) -> usize {
+        weight(&self.step)
+    }
+
+    pub(super) fn load(snapshot: &Snapshot, id: &session::Id) -> Result<Self, Error> {
+        let Some(row) =
+            snapshot.get::<ycoding_store::session::SessionTable>(&key(id.as_lossless()))?
+        else {
+            return Ok(Self {
+                step: None,
+                reverted: false,
+            });
+        };
+        let boundary = row
+            .revert
+            .as_ref()
+            .map(|revert| revert.domain())
+            .transpose()?
+            .map(|revert: ycoding_schema::session_revert::Revert| revert.message_id);
+        Ok(Self {
+            step: read(snapshot, id, boundary.as_ref())?,
+            reverted: boundary.is_some(),
+        })
     }
 }
 
@@ -134,7 +199,7 @@ pub(crate) fn active_speed_for_session(
     Ok(Some(history))
 }
 
-fn read(
+pub(super) fn read(
     snapshot: &Snapshot,
     id: &session::Id,
     boundary: Option<&session_message::Id>,

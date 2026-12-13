@@ -954,7 +954,7 @@ impl Workspace {
     ) -> Result<Transcript, WorkspaceError> {
         let mut messages = Vec::new();
         let mut model_usage = Vec::new();
-        let items = &page.messages;
+        let items = page.messages.as_slice();
         let context = crate::companion::context_report(items);
         for message in items {
             let id = text(message, "id")?.to_owned();

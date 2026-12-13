@@ -817,7 +817,9 @@ fn backfill_admission_page(
 }
 
 fn eligible(tx: &mut Write<'_>, target: &Target, active: &[session::Id]) -> Result<bool, Error> {
-    if active.iter().any(|id| id.as_lossless() == &target.session) {
+    if active.iter().any(|id| id.as_lossless() == &target.session)
+        || super::execution::interrupted::open(tx, &target.session)?
+    {
         return Ok(false);
     }
     let session_key = key(&target.session);

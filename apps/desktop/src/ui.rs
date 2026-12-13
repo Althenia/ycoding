@@ -5,9 +5,14 @@ pub use crate::dot_thread::{
     DotThreadSummary, DotThreadView, DotTurn, DotTurnItem,
 };
 
+pub(crate) const STREAM_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
 pub trait Application {
     fn submit(&self, intent: Intent) -> Result<(), &'static str>;
     fn snapshot(&self) -> Arc<State>;
+    fn watch(&self, _wake: async_channel::Sender<()>) -> bool {
+        false
+    }
     fn drain_attention(&self) -> (Connection, Vec<serde_json::Value>);
     fn shutdown(&self);
 }

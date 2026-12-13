@@ -674,10 +674,9 @@ impl Transcript {
         if field(data, "sessionID") != Some(session) {
             return Event::Ignored;
         }
-        let message_index = self
-            .messages
-            .iter()
-            .position(|message| message["type"] == "assistant" && field(message, "id") == Some(id));
+        let message_index = self.messages.iter().rposition(|message| {
+            message["type"] == "assistant" && field(message, "id") == Some(id)
+        });
         if message_index.is_some_and(|index| !self.messages[index]["time"]["completed"].is_null()) {
             self.overlay.settle_message(session, id);
             self.overlay_messages.remove(id);
@@ -691,24 +690,17 @@ impl Transcript {
                 };
                 let part_kind = fragment_kind(kind);
                 let delta_part = fragment_delta_part(part_kind, ordinal);
-                let key = DeltaKey::new(session, id, delta_part.clone());
-                if self.overlay.is_part_settled(&key) {
-                    return Event::Ignored;
-                }
+                let key = DeltaKey::new(session, id, delta_part);
                 if let Some(index) = message_index
                     && let Some(part) =
                         fragment_part(&mut self.messages[index]["content"], part_kind, ordinal)
                     && snapshot_fragment_settled(part)
                     && self.overlay.buffer(&key).is_none()
                 {
-                    self.overlay.settle_part(session, id, delta_part);
+                    self.overlay.settle_part(session, id, key.part);
                     return Event::Ignored;
                 }
-                let Some(buffered) = self
-                    .overlay
-                    .apply_delta(session, id, delta_part, delta, false)
-                    .map(str::to_owned)
-                else {
+                let Some((buffered, before)) = append_delta(&mut self.overlay, key, delta) else {
                     return Event::Ignored;
                 };
                 self.overlay_messages.insert(id.to_owned());
@@ -716,7 +708,7 @@ impl Transcript {
                     && let Some(part) =
                         fragment_part(&mut self.messages[index]["content"], part_kind, ordinal)
                 {
-                    part["text"] = Value::String(buffered);
+                    update_buffer(&mut part["text"], buffered, before);
                 }
                 Event::Applied
             }
@@ -726,10 +718,7 @@ impl Transcript {
                     return Event::Ignored;
                 };
                 let delta_part = DeltaPart::ToolInput(call_id.to_owned());
-                let key = DeltaKey::new(session, id, delta_part.clone());
-                if self.overlay.is_part_settled(&key) {
-                    return Event::Ignored;
-                }
+                let key = DeltaKey::new(session, id, delta_part);
                 if let Some(index) = message_index
                     && let Some(part) = tool_part(&mut self.messages[index]["content"], call_id)
                     && matches!(
@@ -740,11 +729,7 @@ impl Transcript {
                     self.overlay.settle_tool_input(session, id, call_id);
                     return Event::Ignored;
                 }
-                let Some(buffered) = self
-                    .overlay
-                    .apply_delta(session, id, delta_part, delta, false)
-                    .map(str::to_owned)
-                else {
+                let Some((buffered, before)) = append_delta(&mut self.overlay, key, delta) else {
                     return Event::Ignored;
                 };
                 self.overlay_messages.insert(id.to_owned());
@@ -752,7 +737,7 @@ impl Transcript {
                     && let Some(part) = tool_part(&mut self.messages[index]["content"], call_id)
                     && part["state"]["status"] == "streaming"
                 {
-                    part["state"]["rawInput"] = Value::String(buffered);
+                    update_buffer(&mut part["state"]["rawInput"], buffered, before);
                 }
                 Event::Applied
             }
@@ -777,7 +762,6 @@ impl Transcript {
                 let Some(buffered) = self
                     .overlay
                     .apply_delta(session, id, delta_part, &encoded, true)
-                    .map(str::to_owned)
                 else {
                     return Event::Ignored;
                 };
@@ -786,7 +770,7 @@ impl Transcript {
                     && let Some(part) = tool_part(&mut self.messages[index]["content"], call_id)
                     && part["state"]["status"] == "running"
                 {
-                    apply_tool_progress_json(part, &buffered);
+                    apply_tool_progress_json(part, buffered);
                 }
                 Event::Applied
             }
@@ -986,15 +970,35 @@ fn snapshot_fragment_settled(part: &Value) -> bool {
     field(part, "text").is_some() || !part["time"]["completed"].is_null()
 }
 
+fn append_delta<'a>(
+    overlay: &'a mut LiveOverlay,
+    key: DeltaKey,
+    delta: &str,
+) -> Option<(&'a str, usize)> {
+    let before = overlay.buffer(&key).map_or(0, str::len);
+    let buffered = overlay.apply_delta(key.session_id, key.message_id, key.part, delta, false)?;
+    (buffered.len() > before).then_some((buffered, before))
+}
+
+fn update_buffer(target: &mut Value, buffered: &str, before: usize) {
+    if let Value::String(text) = target
+        && text.len() == before
+    {
+        text.push_str(&buffered[before..]);
+    } else {
+        *target = Value::String(buffered.to_owned());
+    }
+}
+
 fn apply_tool_progress_json(target: &mut Value, encoded: &str) {
-    let Ok(progress) = serde_json::from_str::<Value>(encoded) else {
+    let Ok(mut progress) = serde_json::from_str::<Value>(encoded) else {
         return;
     };
     if progress["content"].is_array() {
-        target["state"]["content"] = progress["content"].clone();
+        target["state"]["content"] = progress["content"].take();
     }
     if progress["structured"].is_object() {
-        target["state"]["structured"] = progress["structured"].clone();
+        target["state"]["structured"] = progress["structured"].take();
     }
 }
 
@@ -1257,6 +1261,44 @@ mod tests {
         assert_eq!(
             app.transcript.coverage("ses_a", "epoch_a").unwrap().oldest,
             "msg_retained"
+        );
+    }
+
+    #[test]
+    fn review_tui_full_delta_buffer_does_not_request_unchanged_frames() {
+        let mut app = stream_app();
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                stream_page(10, json!([{"type":"text","text":""}]), false),
+            )
+            .unwrap();
+        let mut event = json!({"type":"session.text.delta","sourceEpoch":"epoch_a","data":{
+            "sessionID":"ses_a","assistantMessageID":"msg_reply","ordinal":0,"delta":"x".repeat(1024*1024-1)
+        }});
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &event),
+            Event::Applied
+        );
+        event["data"]["delta"] = json!("界");
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &event),
+            Event::Ignored
+        );
+        event["data"]["delta"] = json!("ab");
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &event),
+            Event::Applied
+        );
+        let text = app.transcript.messages.last().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(text.len(), 1024 * 1024);
+        assert!(text.ends_with('a'));
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &event),
+            Event::Ignored
         );
     }
 

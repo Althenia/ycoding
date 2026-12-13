@@ -75,6 +75,7 @@ test("public links and actual remote composer controls consume the shared cursor
     await wait(page, `document.querySelector('.composer__input') !== null`)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).cursor`)).toBe("text")
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__attach')).cursor`)).toBe("pointer")
+    await page.evaluate(`window.responseSnapshot([], [], false)`)
     await page.evaluate(`(() => { const input=document.querySelector('.composer__input'); input.value=''; input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'})); })()`)
     await wait(page, `document.querySelector('.mini-composer__send')?.disabled === true`)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.mini-composer__send')).cursor`)).toBe("not-allowed")

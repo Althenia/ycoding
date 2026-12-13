@@ -42,7 +42,29 @@ pub enum ApplicationError {
     Workspace(#[from] WorkspaceError),
 }
 
-type Snapshot = Arc<Mutex<Arc<ui::State>>>;
+#[derive(Clone, Default)]
+struct Snapshot {
+    state: Arc<Mutex<Arc<ui::State>>>,
+    wake: Arc<std::sync::OnceLock<async_channel::Sender<()>>>,
+}
+
+impl std::ops::Deref for Snapshot {
+    type Target = Mutex<Arc<ui::State>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl Snapshot {
+    fn edit<'a>(&self, state: &'a mut Arc<ui::State>) -> &'a mut ui::State {
+        if let Some(wake) = self.wake.get() {
+            let _ = wake.try_send(());
+        }
+        Arc::make_mut(state)
+    }
+}
+
 type NativeCommand = (Option<connection::Selection>, Arc<Lifecycle>);
 
 struct ControllerWorker {
@@ -121,6 +143,10 @@ impl Application for DesktopApplication {
         lock(&self.snapshot).clone()
     }
 
+    fn watch(&self, wake: async_channel::Sender<()>) -> bool {
+        self.snapshot.wake.set(wake).is_ok()
+    }
+
     fn drain_attention(&self) -> (ui::Connection, Vec<Value>) {
         let mut snapshot = lock(&self.snapshot);
         if snapshot.attention_events.is_empty() {
@@ -159,7 +185,7 @@ fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 fn update(snapshot: &Snapshot, update: impl FnOnce(&mut ui::State)) {
-    update(Arc::make_mut(&mut lock(snapshot)));
+    update(snapshot.edit(&mut lock(snapshot)));
 }
 
 struct OutboxEntry {
@@ -561,6 +587,8 @@ async fn run(
     let mut cursor = None;
     let mut recent_models_path = None;
     let mut restoring = true;
+    let mut frame = std::pin::pin!(futures_util::future::Fuse::terminated());
+    let mut frame_owner: Option<(u64, String)> = None;
     let mut preferences = match Preferences::load(&preferences_path) {
         Ok(preferences) => {
             update(&snapshot, |state| {
@@ -594,6 +622,7 @@ async fn run(
             ),
             Job(Box<Option<Result<Job, crate::runtime::TaskError>>>),
             Retry,
+            StreamFrame,
         }
         let event = {
             let mut intent_fut = std::pin::pin!(commands.recv().fuse());
@@ -621,6 +650,7 @@ async fn run(
             );
             futures_util::select_biased! {
                 intent = intent_fut => LoopEvent::Intent(Box::new(intent)),
+                _ = frame => LoopEvent::StreamFrame,
                 notice = notice_fut => LoopEvent::Notice(notice),
                 completion = job_fut => LoopEvent::Job(Box::new(completion)),
                 _ = retry_fut => LoopEvent::Retry,
@@ -688,7 +718,7 @@ async fn run(
                                         *id == token && *prior != content
                                     })
                                 {
-                                    Arc::make_mut(&mut state).inspector = Some((token, content));
+                                    snapshot.edit(&mut state).inspector = Some((token, content));
                                 }
                             })
                             .await;
@@ -896,7 +926,7 @@ async fn run(
                             {
                                 continue;
                             }
-                            let chat = &mut Arc::make_mut(&mut state).chat;
+                            let chat = &mut snapshot.edit(&mut state).chat;
                             let ui::Read::Ready(messages) = &chat.transcript else {
                                 continue;
                             };
@@ -1125,7 +1155,7 @@ async fn run(
                         }
                         let mut state = lock(&snapshot);
                         let Some(generation) = claim_transcript_page(
-                            Arc::make_mut(&mut state),
+                            snapshot.edit(&mut state),
                             revision,
                             &session_id,
                             &cursor,
@@ -1165,7 +1195,7 @@ async fn run(
                         if !allowed {
                             continue;
                         }
-                        if let ui::Read::Ready(team) = &mut Arc::make_mut(&mut state).team {
+                        if let ui::Read::Ready(team) = &mut snapshot.edit(&mut state).team {
                             team.value.paging = ui::Read::Loading;
                         }
                         let workspace = workspace.clone();
@@ -2621,7 +2651,7 @@ async fn run(
                                         view.companion_activity_dirty = true;
                                         let refresh_policy = {
                                             let mut state = lock(&snapshot);
-                                            let data = Arc::make_mut(&mut state).companion.as_mut();
+                                            let data = snapshot.edit(&mut state).companion.as_mut();
                                             data.and_then(|data| {
                                                 data.observe_autonomy(None)
                                                     .then(|| data.owner.clone())
@@ -2656,50 +2686,43 @@ async fn run(
                                     | connection::Event::SessionEnded(_) => unreachable!(),
                                 };
                                 if let Some(ref event_value) = value {
-                                    let overlay_changed = lock(&view.live_overlay)
-                                        .observe_event(event_value, view.selected.as_deref());
+                                    if crate::live_overlay::is_fragment(event_value) {
+                                        let changed = lock(&view.live_overlay)
+                                            .observe_event(event_value, view.selected.as_deref());
+                                        if changed && let Some(id) = &view.selected {
+                                            if frame_owner.is_none() {
+                                                frame.set(
+                                                    crate::runtime::sleep(ui::STREAM_FRAME).fuse(),
+                                                );
+                                                frame_owner = Some((revision, id.clone()));
+                                            }
+                                            invalidate_head(&snapshot, revision, id, None);
+                                        }
+                                        continue;
+                                    }
                                     let durable = event_value
                                         .get("durable")
                                         .or_else(|| event_value["event"].get("durable"));
                                     if let Some(id) = view.selected.as_deref()
-                                        && (overlay_changed
-                                            || durable.is_some_and(|position| {
-                                                position
-                                                    .get("aggregateID")
-                                                    .or_else(|| position.get("aggregate_id"))
-                                                    .and_then(Value::as_str)
-                                                    == Some(id)
-                                            }))
+                                        && let Some(position) = durable
+                                        && position
+                                            .get("aggregateID")
+                                            .or_else(|| position.get("aggregate_id"))
+                                            .and_then(Value::as_str)
+                                            == Some(id)
+                                        && let Some(seq) = position["seq"].as_u64()
                                     {
-                                        publish(&workspace, &snapshot, revision, |state| {
-                                            if let Some(history) = &mut state.chat.transcript_pages
-                                                && history.page.session == id
-                                                && (overlay_changed
-                                                    || durable.and_then(|position| {
-                                                        position["seq"].as_u64()
-                                                    }) > history.page.watermark)
-                                            {
-                                                history.page.head = None;
-                                            }
-                                        });
+                                        invalidate_head(&snapshot, revision, id, Some(seq));
                                     }
-                                    if overlay_changed
-                                        && let Some(selected_id) = view.selected.as_deref()
+                                    if frame_owner.as_ref().is_some_and(|(_, id)| {
+                                        crate::live_overlay::settles_fragment(event_value, id)
+                                    }) && let Some((owner, id)) = frame_owner.take()
                                     {
-                                        publish(&workspace, &snapshot, revision, |state| {
-                                            if state.chat.selected_session.as_deref()
-                                                == Some(selected_id)
-                                                && let ui::Read::Ready(messages) =
-                                                    &mut state.chat.transcript
-                                                && messages.revision == revision
-                                            {
-                                                lock(&view.live_overlay).apply_to_messages(
-                                                    selected_id,
-                                                    &mut messages.value,
-                                                );
-                                            }
-                                        });
+                                        frame.set(futures_util::future::Fuse::terminated());
+                                        publish_stream(&workspace, &snapshot, &view, owner, &id);
                                     }
+                                    lock(&view.live_overlay)
+                                        .observe_event(event_value, view.selected.as_deref());
                                 }
                                 if let Some(flow) = &mut view.interaction
                                     && flow.view.owner.revision == revision
@@ -2708,13 +2731,12 @@ async fn run(
                                 {
                                     flow.changed(generation.as_ref());
                                 }
-                                pending_reads
-                                    .union(invalidation(value.as_ref(), view.selected.as_deref()));
-                                if lock(&snapshot).page == ui::Page::Usage
-                                    && crate::usage::invalidated(value.as_ref())
-                                {
-                                    pending_reads.page = true;
+                                let mut reads =
+                                    invalidation(value.as_ref(), view.selected.as_deref());
+                                if lock(&snapshot).page == ui::Page::Usage {
+                                    reads.page = crate::usage::invalidated(value.as_ref());
                                 }
+                                pending_reads.union(reads);
                                 if lock(&snapshot).companion.as_ref().is_some_and(|data| {
                                     companion_activity_event(value.as_ref(), data)
                                 }) {
@@ -2734,7 +2756,7 @@ async fn run(
                                     )
                                 }) {
                                     let mut state = lock(&snapshot);
-                                    let data = Arc::make_mut(&mut state).companion.as_mut();
+                                    let data = snapshot.edit(&mut state).companion.as_mut();
                                     data.and_then(|data| {
                                         data.observe_autonomy(value.as_ref())
                                             .then(|| data.owner.clone())
@@ -3783,7 +3805,18 @@ async fn run(
                 }
                 _ => {}
             },
+            LoopEvent::StreamFrame => {
+                if let Some((revision, id)) = frame_owner.take() {
+                    publish_stream(&workspace, &snapshot, &view, revision, &id);
+                }
+            }
             LoopEvent::Retry => {}
+        }
+        if frame_owner.as_ref().is_some_and(|(revision, id)| {
+            workspace.revision() != Some(*revision) || view.selected.as_ref() != Some(id)
+        }) {
+            frame_owner = None;
+            frame.set(futures_util::future::Fuse::terminated());
         }
         pump_outbox(&workspace, &snapshot, &mut view, &mut jobs);
         pump_dot_outbox(&workspace, &snapshot, &mut view, &mut jobs);
@@ -4117,7 +4150,7 @@ fn start_companion(
             children.sort_unstable();
             children.dedup();
         }
-        Arc::make_mut(&mut state).companion = Some(loading);
+        snapshot.edit(&mut state).companion = Some(loading);
         (previous, children)
     };
     let slot = &mut view.companion_reads[request.query.slot()];
@@ -4167,7 +4200,7 @@ fn sync_interaction(
     let next = view.interaction.as_ref().map(|flow| &flow.view);
     let mut state = lock(snapshot);
     if state.interaction.as_ref() != next {
-        Arc::make_mut(&mut state).interaction = next.cloned();
+        snapshot.edit(&mut state).interaction = next.cloned();
     }
 }
 
@@ -5181,6 +5214,44 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
     });
 }
 
+fn invalidate_head(snapshot: &Snapshot, revision: u64, id: &str, seq: Option<u64>) {
+    let mut state = lock(snapshot);
+    if state.connection.revision() == Some(revision)
+        && let Some(history) = &state.chat.transcript_pages
+        && history.page.session == id
+        && history.page.head.is_some()
+        && (seq.is_none() || seq > history.page.watermark)
+        && let Some(history) = &mut snapshot.edit(&mut state).chat.transcript_pages
+    {
+        history.page.head = None;
+    }
+}
+
+fn publish_stream(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &View,
+    revision: u64,
+    id: &str,
+) {
+    if workspace.revision() != Some(revision) || view.selected.as_deref() != Some(id) {
+        return;
+    }
+    let mut state = lock(snapshot);
+    if state.connection.revision() != Some(revision)
+        || state.chat.selected_session.as_deref() != Some(id)
+        || !matches!(&state.chat.transcript, ui::Read::Ready(messages) if messages.revision == revision)
+    {
+        return;
+    }
+    let overlay = lock(&view.live_overlay);
+    if overlay.has_live_messages(id)
+        && let ui::Read::Ready(messages) = &mut snapshot.edit(&mut state).chat.transcript
+    {
+        overlay.apply_to_messages(id, &mut messages.value);
+    }
+}
+
 fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     let Some(value) = value else {
         return Reads::ALL;
@@ -5230,14 +5301,7 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     ) {
         return Reads::default();
     }
-    if matches!(
-        kind,
-        "session.text.delta"
-            | "session.reasoning.delta"
-            | "session.tool.input.delta"
-            | "session.tool.progress"
-    ) && session.is_some()
-    {
+    if crate::live_overlay::is_fragment(value) {
         return Reads::default();
     }
     let rail = kind.starts_with("session.") || kind.starts_with("session_");
@@ -6004,12 +6068,18 @@ async fn refresh_with_overlay(
             return;
         }
         if request.page == ui::Page::Usage {
-            let query = lock(&snapshot).usage_query.clone();
-            publish(&workspace, &snapshot, request.revision, |state| {
-                if state.page == ui::Page::Usage && !matches!(state.usage, ui::Read::Ready(_)) {
-                    state.usage = ui::Read::Loading;
+            let query = {
+                let mut state = lock(&snapshot);
+                if state.page != ui::Page::Usage
+                    || state.connection.revision() != Some(request.revision)
+                {
+                    return;
                 }
-            });
+                if !matches!(state.usage, ui::Read::Ready(_) | ui::Read::Loading) {
+                    snapshot.edit(&mut state).usage = ui::Read::Loading;
+                }
+                state.usage_query.clone()
+            };
             let mut result = crate::usage::read(
                 &workspace,
                 request.revision,
@@ -6021,7 +6091,22 @@ async fn refresh_with_overlay(
             publish(&workspace, &snapshot, request.revision, |state| {
                 if state.page == ui::Page::Usage && state.usage_query == query {
                     match (&mut state.usage, &mut result) {
+                        (ui::Read::Ready(prior), Ok(next))
+                            if prior.revision == request.revision
+                                && (next.value.preparing
+                                    || next.value.freshness
+                                        == crate::usage::Freshness::Unavailable)
+                                && (!prior.value.preparing || next.value.rows.is_empty())
+                                && (!prior.value.rows.is_empty()
+                                    || prior.value.ledger.is_some()) =>
+                        {
+                            prior.value.freshness = crate::usage::Freshness::Stale;
+                            prior.value.status = next.value.status.take();
+                            prior.value.guidance_clear = None;
+                            state.usage_clear_confirm = None;
+                        }
                         (ui::Read::Ready(prior), Err(_)) if prior.revision == request.revision => {
+                            prior.value.freshness = crate::usage::Freshness::Stale;
                             prior.value.status = Some("Refresh failed · showing stale data".into());
                             prior.value.guidance_clear = None;
                             state.usage_clear_confirm = None;
@@ -6205,11 +6290,10 @@ fn publish(
     action: impl FnOnce(&mut ui::State),
 ) {
     if workspace.revision() == Some(revision) {
-        update(snapshot, |state| {
-            if state.connection.revision() == Some(revision) {
-                action(state);
-            }
-        });
+        let mut state = lock(snapshot);
+        if state.connection.revision() == Some(revision) {
+            action(snapshot.edit(&mut state));
+        }
     }
 }
 
@@ -6277,7 +6361,7 @@ fn sync_chat_outbox(view: &View, snapshot: &Snapshot) {
         .unwrap_or_default();
     let mut state = lock(snapshot);
     if state.chat.outbox != projected {
-        Arc::make_mut(&mut state).chat.outbox = projected;
+        snapshot.edit(&mut state).chat.outbox = projected;
     }
 }
 
@@ -6308,7 +6392,7 @@ fn sync_dot_outbox(view: &View, snapshot: &Snapshot) {
         .dot_thread
         .as_ref()
         .is_some_and(|dot| dot.outbox != projected || dot.sending != sending);
-    if changed && let Some(dot) = &mut Arc::make_mut(&mut state).dot_thread {
+    if changed && let Some(dot) = &mut snapshot.edit(&mut state).dot_thread {
         dot.outbox = projected;
         dot.sending = sending;
     }
@@ -8569,6 +8653,66 @@ mod workspace_page_tests {
     use super::*;
     use crate::preferences::Mode;
 
+    #[test]
+    fn stream_performance_versioned_fragments_do_not_request_canonical_reads() {
+        for kind in [
+            "session.text.delta.1",
+            "session.reasoning.delta.1",
+            "session.tool.input.delta.1",
+            "session.tool.progress.1",
+        ] {
+            let event = json!({"event":{"typeName":kind,"properties":{"sessionID":"ses_live"}}});
+            let reads = invalidation(Some(&event), Some("ses_live"));
+            assert!(
+                !reads.chat
+                    && !reads.page
+                    && !reads.rail
+                    && !reads.transcript
+                    && !reads.transcript_history,
+                "{kind}"
+            );
+        }
+        let boundary = json!({"type":"session.step.ended.1","data":{"sessionID":"ses_live"}});
+        assert!(invalidation(Some(&boundary), Some("ses_live")).chat);
+    }
+
+    #[test]
+    fn stream_performance_rejected_publication_preserves_the_visible_snapshot() {
+        let workspace = Workspace::default();
+        let client =
+            workspace_support::Script::new(|_| Box::pin(async { panic!("no read expected") }));
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let prior = lock(&snapshot).clone();
+        publish(&workspace, &snapshot, 2, |_| panic!("not ready"));
+        assert!(Arc::ptr_eq(&prior, &lock(&snapshot)));
+    }
+
+    #[test]
+    fn stream_performance_controller_wakes_once_for_the_latest_snapshot() {
+        let app = DesktopApplication {
+            commands: Mutex::new(None),
+            snapshot: Snapshot::default(),
+            worker: Mutex::new(None),
+        };
+        let (wake, changes) = async_channel::bounded(1);
+        assert!(app.watch(wake));
+        let initial = app.snapshot();
+        assert!(changes.is_empty());
+        for index in 0..64 {
+            update(&app.snapshot, |state| {
+                state.notice = Some(index.to_string())
+            });
+        }
+        changes.try_recv().unwrap();
+        assert!(changes.is_empty());
+        assert!(initial.notice.is_none());
+        assert_eq!(app.snapshot().notice.as_deref(), Some("63"));
+        update(&app.snapshot, |state| state.notice = None);
+        changes.try_recv().unwrap();
+        assert!(app.snapshot().notice.is_none());
+    }
+
     #[compio::test]
     async fn background_text_fragments_do_not_refresh_visible_session_or_rail() {
         let client = workspace_support::Script::new(|_| {
@@ -8710,7 +8854,8 @@ mod workspace_page_tests {
             revision: 1,
             value: Vec::new(),
         });
-        let snapshot = Arc::new(Mutex::new(Arc::new(state)));
+        let snapshot = Snapshot::default();
+        *lock(&snapshot) = Arc::new(state);
 
         mark_connection(
             &snapshot,
@@ -8861,7 +9006,7 @@ mod workspace_page_tests {
                 session: "ses_selected".into(),
                 epoch: "ep_1".into(),
                 watermark: Some(1),
-                messages: vec![],
+                messages: Arc::default(),
                 head: None,
                 recovered: false,
                 older_rows: 0,
@@ -8911,7 +9056,8 @@ mod workspace_page_tests {
             notice: "Saving".into(),
         });
         state.companion = Some(companion::Snapshot::new(owner));
-        let snapshot = Arc::new(Mutex::new(Arc::new(state)));
+        let snapshot = Snapshot::default();
+        *lock(&snapshot) = Arc::new(state);
 
         mark_connection(
             &snapshot,
@@ -9095,7 +9241,8 @@ mod workspace_page_tests {
             generation: 0,
             notices: ui::Read::Ready(vec![]),
         });
-        let snapshot = Arc::new(Mutex::new(Arc::new(state)));
+        let snapshot = Snapshot::default();
+        *lock(&snapshot) = Arc::new(state);
 
         let task = crate::runtime::spawn(refresh(
             workspace.clone(),
@@ -11008,6 +11155,147 @@ mod workspace_page_tests {
         let state = lock(&snapshot);
         assert!(matches!(&state.usage, ui::Read::Ready(report)
             if report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2))));
+    }
+
+    async fn assert_retained_usage_breakdown(
+        response: fn(&ycoding_protocol::v5::Request) -> Value,
+    ) {
+        use workspace_support::{assert_request_data, operation, success};
+        let client = workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "usage.dashboard");
+                assert_request_data(
+                    &request,
+                    json!({"payload":{"breakdown":{"group":"session","offset":0,"limit":100,"sort":"tokens","order":"desc"}}}),
+                );
+                let value = response(&request);
+                Ok(success(request, json!({"data":value})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Usage;
+            state.usage_query.view = crate::usage::View::Sessions;
+            let value = crate::usage::present(
+                &state.usage_query,
+                &json!({
+                    "status":"ready","asOf":5,"revision":"confirmed",
+                    "breakdown":{"rows":[{"key":"ses_confirmed","logical":2}],"rowCount":2,"nextOffset":1,"total":{"logical":3}}
+                }),
+                6,
+            );
+            assert_eq!(value.rows[1].label, "Session ses_confirmed");
+            state.usage = ui::Read::Ready(ui::AtRevision { revision: 2, value });
+        });
+        refresh_with_usage(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Usage,
+            },
+            false,
+            None,
+        )
+        .await;
+        assert_eq!(client.calls().len(), 1);
+        let state = lock(&snapshot);
+        let ui::Read::Ready(report) = &state.usage else {
+            panic!("lost confirmed Usage")
+        };
+        assert_eq!(
+            report.value.rows.len(),
+            2,
+            "lost confirmed breakdown: {:?}",
+            report.value.status
+        );
+        assert_eq!(report.value.rows[1].label, "Session ses_confirmed");
+        assert_eq!(report.value.next, Some(1));
+        assert_eq!(report.value.freshness, crate::usage::Freshness::Stale);
+        assert!(report.value.status.is_some());
+        assert!(report.value.guidance_clear.is_none());
+    }
+
+    #[compio::test]
+    async fn review_desktop_missing_breakdown_retains_matching_usage_rows() {
+        assert_retained_usage_breakdown(dashboard_response).await;
+    }
+
+    #[compio::test]
+    async fn review_desktop_dashboard_error_retains_matching_usage_rows() {
+        assert_retained_usage_breakdown(
+            |_| json!({"status":"error","message":"Usage unavailable"}),
+        )
+        .await;
+    }
+
+    #[compio::test]
+    async fn stream_performance_usage_preparation_retains_only_matching_confirmed_rows() {
+        use workspace_support::{operation, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "usage.dashboard");
+                let value = dashboard_response(&request);
+                Ok(success(request, json!({"data":value})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        update(&snapshot, |state| state.page = ui::Page::Usage);
+        for force in [false, true] {
+            refresh_with_usage(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        page: true,
+                        ..Reads::default()
+                    },
+                    selected: None,
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Usage,
+                },
+                force,
+                None,
+            )
+            .await;
+        }
+        assert_eq!(client.calls().len(), 2);
+        let state = lock(&snapshot);
+        let ui::Read::Ready(report) = &state.usage else {
+            panic!("lost confirmed Usage")
+        };
+        assert_eq!(report.value.freshness, crate::usage::Freshness::Stale);
+        assert_eq!(report.value.ledger.as_ref().unwrap().steps, Some(2));
+        assert!(report.value.guidance_clear.is_none());
     }
 
     #[compio::test]

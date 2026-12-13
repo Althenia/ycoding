@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantPart, RemoteMessageView } from "../projection"
-import { spineLive, spineMarks } from "./focus-spine"
+import { spineLive, spineMark } from "./focus-spine"
 import { promptUnits } from "./prompt-units"
 import type { TranscriptRow } from "./transcript-rows"
 
@@ -26,16 +26,25 @@ const rows: readonly TranscriptRow[] = [
 ]
 
 describe("Focus spine", () => {
+  test("streamed reply text retains its spine node until the outcome changes", () => {
+    const reply = (text: string, error?: string) => spineMark(row(assistant("tail", [{ kind: "text", ordinal: 0, text }], error)))
+    expect(reply("One two")).toBe(reply("One"))
+    expect(reply("One two", "Failed")).toEqual({ kind: "error" })
+    expect(reply("")).toBeUndefined()
+  })
+
   test("each event row gets one node of its kind, and Details, exploration-only and notice rows carry the thread without one", () => {
-    const marks = spineMarks(rows)
-    expect([...marks].map(([id, mark]) => [id, mark.kind])).toEqual([
+    expect(rows.flatMap((item) => {
+      const mark = spineMark(item)
+      return mark ? [[item.id, mark.kind]] : []
+    })).toEqual([
       ["u1", "prompt"], ["a_reply", "reply"], ["a_tool", "tool"], ["a_sub", "subagent"], ["a_fail", "error"], ["a_error", "error"],
       ["sh_ok", "tool"], ["sh_bad", "error"], ["decision:g1", "gate"], ["u2", "prompt"],
     ])
   })
 
   test("the continuous chat marks prompts without numbering them", () => {
-    expect(spineMarks(rows).get("u2")).toEqual({ kind: "prompt" })
+    expect(spineMark(rows.at(-1)!)).toEqual({ kind: "prompt" })
   })
 
   test("the now segment flows only while visible, active and running or waiting", () => {

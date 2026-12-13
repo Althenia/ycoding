@@ -9,11 +9,11 @@ use crate::{
     ui::Terminal,
     view, wire,
 };
-use compio::time::{Interval, interval, sleep, timeout};
+use compio::time::{interval, sleep, timeout};
 use futures_util::{
     FutureExt as _, StreamExt as _,
-    future::{AbortHandle, Aborted, abortable},
-    select, select_biased,
+    future::{AbortHandle, Aborted, Either, abortable},
+    select,
     stream::FuturesUnordered,
 };
 use serde_json::{Value, json};
@@ -3806,29 +3806,36 @@ impl App {
         }
     }
 
-    pub(crate) fn drag_tick(&mut self, size: (usize, usize)) {
+    pub(crate) fn drag_tick(&mut self, size: (usize, usize)) -> bool {
         let Some(press) = &self.pointer else {
-            return;
+            return false;
         };
         if !matches!(press.target, PointerTarget::Transcript { .. })
             || press.size != size
             || !press.moved
         {
-            return;
+            return false;
         }
         let (row, col) = press.last;
         let Some(viewport) = view::transcript_viewport(self, size) else {
-            return;
+            return false;
         };
         let up = row < viewport.top;
+        let before = self.transcript.anchor.clone();
         if up || row >= viewport.top + viewport.rows {
             view::scroll(self, size, up, Some(1));
         }
         if let Some(point) = view::transcript_point(self, size, (row, col), true)
             && let Some(selection) = &mut self.text_selection
+            && selection
+                .transcript
+                .as_ref()
+                .is_some_and(|anchors| anchors.head != point)
         {
             selection.extend(point);
+            return true;
         }
+        before != self.transcript.anchor
     }
 
     fn message_menu_at(
@@ -4463,7 +4470,10 @@ impl App {
                             .saturating_sub(crate::rail::columns(*placement, dimensions.0))
                             && body.contains(&row)
                     });
-                    if rail.is_none() && row >= header + view::chat_rows(self, dimensions) {
+                    let chat = rail
+                        .is_none()
+                        .then(|| view::chat_geometry(self, dimensions));
+                    if chat.is_some_and(|(_, rows)| row >= header + rows) {
                         return Action::None;
                     }
                     let multiplier = if self.settings.scroll_acceleration() {
@@ -4520,7 +4530,8 @@ impl App {
                         };
                         return Action::None;
                     }
-                    if view::scroll(self, dimensions, up, Some(step))
+                    if let Some(geometry) = chat
+                        && view::scroll_chat(self, geometry, up, Some(step))
                         && self.transcript.before.is_some()
                     {
                         return Action::Older;
@@ -8850,12 +8861,9 @@ pub(crate) async fn run(
     app.remote_runtime = target.is_remote();
     app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
     app.actions.models = Some(crate::cycle::load());
-    let mut ticks = interval(terminal::FRAME_INTERVAL);
     let mut connected_once = false;
     loop {
-        let Some(client) =
-            while_waiting(&mut terminal, &mut ticks, &mut app, target.connect()).await?
-        else {
+        let Some(client) = while_waiting(&mut terminal, &mut app, target.connect()).await? else {
             return Ok(());
         };
         let client = match client {
@@ -8870,7 +8878,7 @@ pub(crate) async fn run(
                     return Err(error);
                 }
                 app.disconnected(&error.to_string());
-                if while_waiting(&mut terminal, &mut ticks, &mut app, sleep(RECONNECT))
+                if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
                     .await?
                     .is_none()
                 {
@@ -8884,7 +8892,6 @@ pub(crate) async fn run(
         let latest = app.selection == Selection::Latest;
         let mut opened = while_waiting(
             &mut terminal,
-            &mut ticks,
             &mut app,
             open(&client, requested.clone(), exact.clone(), latest),
         )
@@ -8899,7 +8906,6 @@ pub(crate) async fn run(
             app.landing();
             opened = while_waiting(
                 &mut terminal,
-                &mut ticks,
                 &mut app,
                 open(&client, requested, None, false),
             )
@@ -8914,7 +8920,7 @@ pub(crate) async fn run(
                 }
                 let _ = client.close("session open failed").await;
                 app.disconnected(&error.to_string());
-                if while_waiting(&mut terminal, &mut ticks, &mut app, sleep(RECONNECT))
+                if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
                     .await?
                     .is_none()
                 {
@@ -8967,7 +8973,7 @@ pub(crate) async fn run(
         if let Some(refused) = refused {
             app.status(refused, true);
         }
-        let flow = connected(&mut terminal, &mut ticks, &mut app, &client, feed).await;
+        let flow = connected(&mut terminal, &mut app, &client, feed).await;
         let _ = match &flow {
             Ok(Flow::Lost(reason)) => client.close(&format!("link lost: {reason}")).await,
             _ => client.shutdown().await,
@@ -8979,7 +8985,7 @@ pub(crate) async fn run(
             }
             Flow::Lost(_) => {
                 app.disconnected("Connection lost · retaining this view and draft");
-                if while_waiting(&mut terminal, &mut ticks, &mut app, sleep(RECONNECT))
+                if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
                     .await?
                     .is_none()
                 {
@@ -8999,19 +9005,19 @@ fn terminal_refusal(error: &io::Error) -> bool {
 
 async fn while_waiting<F: Future>(
     terminal: &mut Terminal,
-    ticks: &mut Interval,
     app: &mut App,
     future: F,
 ) -> io::Result<Option<F::Output>> {
     let future = future.fuse();
     let mut future = std::pin::pin!(future);
+    terminal.request_paint(Instant::now());
     loop {
         select! {
             output = future.as_mut() => return Ok(Some(output)),
-            event = terminal.event(ticks).fuse() => {
+            event = terminal.event(None).fuse() => {
                 let event=event?;
                 app.expire_upload_reconnect(Instant::now());
-                if event.tick && (app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false) {app.attention_player.apply(crate::attention::Effect::Stop);}
+                if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
                 let dimensions=terminal.size()?;
                 app.presentation_time.get_or_insert_with(epoch_millis);
                 for key in event.keys {
@@ -9139,12 +9145,137 @@ impl RenderTelemetry {
     }
 }
 
+fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant> {
+    let time = app.presentation_time();
+    let mut next = [
+        app.actions.toast.as_ref().map(|toast| toast.until),
+        app.quit_confirmation.map(|(until, _)| until),
+        app.leader.map(|at| at + Duration::from_secs(2)),
+        app.leader.map(|at| at + app.settings.leader_timeout()),
+        app.reconnect_overlay_at.filter(|_| !app.online),
+        app.receipt
+            .as_ref()
+            .and_then(|receipt| match receipt.state {
+                SendState::AwaitingUploadReconnect(until) => Some(until),
+                _ => None,
+            }),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|at| *at > now)
+    .min();
+    let mut schedule = |ms| {
+        let at = now + Duration::from_millis(ms);
+        next = Some(next.map_or(at, |other| at.min(other)));
+    };
+    let step = crate::ink::STEP_MS;
+    if let Some(age) = app.reconnect_overlay_age(now) {
+        if app.settings.animations() {
+            schedule(step - age.as_millis() as u64 % step);
+        }
+        return next;
+    }
+    if matches!(app.modal, Modal::Image(_) | Modal::Scrap) {
+        return next;
+    }
+    if matches!(app.modal, Modal::None)
+        && crate::intro::moving(app, size)
+        && let Some(start) = app.home_intro.started
+    {
+        schedule(step - time.saturating_sub(start) % step);
+    }
+    if let Modal::Projects(projects) = &app.modal {
+        schedule(5000 - time.saturating_sub(projects.clock) % 5000);
+    }
+    if let Modal::Workspaces(state) = &app.modal {
+        let selected = state.entries.get(state.selected).filter(|_| size.0 >= 120);
+        for entry in state.entries.iter().take(size.1).chain(selected) {
+            let age = time.saturating_sub(entry.active);
+            let unit = match age {
+                ..3_600_000 => 60_000,
+                3_600_000..86_400_000 => 3_600_000,
+                _ => 86_400_000,
+            };
+            schedule(unit - age % unit);
+        }
+    }
+    if app.settings.animations() && !app.transcript.still {
+        if app
+            .rail
+            .transition
+            .is_some_and(|(_, start)| time.saturating_sub(start) < 150)
+        {
+            schedule(35);
+        }
+        let moving = match &app.modal {
+            Modal::Sessions(_) => crate::switcher::moving(app),
+            Modal::DotThreads(_) => app
+                .switcher
+                .dot_threads
+                .iter()
+                .any(|thread| thread.status.as_deref() == Some("active")),
+            Modal::Workspaces(state) => state.loading,
+            Modal::Projects(state) => state.items.iter().flatten().any(|project| {
+                project
+                    .roster()
+                    .any(|(_, member)| member.state == crate::projects::State::Running)
+            }),
+            Modal::Swarm(_) => app
+                .rail_swarm
+                .as_ref()
+                .and_then(|swarm| swarm.data["nodes"].as_array())
+                .is_some_and(|nodes| {
+                    nodes.iter().any(|node| {
+                        matches!(wire::field(node, "state"), Some("starting" | "running"))
+                    })
+                }),
+            _ => false,
+        };
+        if moving
+            || app.transcript.running
+            || app.has_unsent_submissions()
+            || !app.decisions.is_empty()
+            || app
+                .dot_thread
+                .as_ref()
+                .is_some_and(crate::dot_thread::State::moving)
+            || matches!(app.actions.fork, Some(crate::fork::Picker::Forking))
+            || app
+                .composer
+                .page
+                .as_ref()
+                .is_some_and(|page| page.tasks.iter().any(|task| task["state"] == "running"))
+        {
+            schedule(step - time % step);
+        }
+    }
+    if app.transcript.running
+        || app.shells.iter().any(|shell| shell.status() == "running")
+        || matches!(app.modal, Modal::ShellOutput { .. } | Modal::Shells(_))
+        || crate::composer::visible(app).is_some()
+        || crate::rail::subagent_clock_visible(app, size.0)
+    {
+        schedule(1000 - time % 1000);
+    }
+    if app.id.is_none()
+        || matches!(
+            app.modal,
+            Modal::Usage(_) | Modal::Sessions(_) | Modal::Projects(_)
+        )
+    {
+        schedule(60_000 - time % 60_000);
+    }
+    next
+}
+
 fn present(
     terminal: &mut Terminal,
     app: &mut App,
     size: (usize, usize),
     measure: bool,
 ) -> io::Result<Option<Duration>> {
+    let now = Instant::now();
+    app.presentation_time.get_or_insert_with(epoch_millis);
     if app.id.is_some() {
         app.sheets.adapt(size.0);
     }
@@ -9152,16 +9283,16 @@ fn present(
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
-    if terminal.paint_due() {
-        let started = measure.then(Instant::now);
-        if app.id.is_none() {
-            app.home_intro.begin(app.presentation_time());
-        }
-        terminal.draw(view::frame(app, size))?;
-        app.presentation_time = None;
-        return Ok(started.map(|started| started.elapsed()));
+    let started = measure.then(Instant::now);
+    if app.id.is_none() {
+        app.home_intro.begin(app.presentation_time());
     }
-    Ok(None)
+    terminal.draw(view::frame(app, size))?;
+    if let Some(at) = next_visual(app, size, now) {
+        terminal.request_paint(at);
+    }
+    app.presentation_time = None;
+    Ok(started.map(|started| started.elapsed()))
 }
 
 async fn resolve_session_location(client: &Client, id: &str) -> io::Result<(Location, Value)> {
@@ -10248,7 +10379,6 @@ fn on_session_switched(
 
 async fn apply_transition(
     terminal: &mut Terminal,
-    ticks: &mut Interval,
     app: &mut App,
     client: &Client,
     jobs: &mut JoinSet<Reply>,
@@ -10269,7 +10399,6 @@ async fn apply_transition(
                 } else {
                     let Some(resolved) = while_waiting(
                         terminal,
-                        ticks,
                         app,
                         resolve_switch(client, &id, &state.bound_location),
                     )
@@ -10305,8 +10434,7 @@ async fn apply_transition(
             };
             if requested != state.bound_location {
                 let Some(resolved) =
-                    while_waiting(terminal, ticks, app, resolve_location(client, &requested))
-                        .await?
+                    while_waiting(terminal, app, resolve_location(client, &requested)).await?
                 else {
                     return Ok(Some(Flow::Quit));
                 };
@@ -10339,7 +10467,7 @@ async fn apply_transition(
                 let target = app.location.clone();
                 app.location = before;
                 let Some(resolved) =
-                    while_waiting(terminal, ticks, app, resolve_location(client, &target)).await?
+                    while_waiting(terminal, app, resolve_location(client, &target)).await?
                 else {
                     return Ok(Some(Flow::Quit));
                 };
@@ -10384,7 +10512,6 @@ async fn apply_transition(
 
 async fn connected(
     terminal: &mut Terminal,
-    ticks: &mut Interval,
     app: &mut App,
     client: &Client,
     mut feed: EventFeed,
@@ -10473,6 +10600,9 @@ async fn connected(
     if matches!(app.modal, Modal::Sessions(_)) {
         refresh_switcher(&mut state, &mut jobs, client, app, true);
     }
+    if let Modal::Usage(usage) = &mut app.modal {
+        usage_jobs(&mut jobs, client, &app.location, usage.reconnect());
+    }
     for (id, attention) in &mut app.attention.states {
         let key = (id.clone(), attention.initial_generation());
         if app
@@ -10484,7 +10614,11 @@ async fn connected(
         }
     }
     let mut attention_settings = app.settings.attention().clone();
-    let mut paint_pending: Option<(usize, usize)> = None;
+    terminal.request_paint(Instant::now());
+    let mut drag_at = None;
+    let mut burst = 0;
+    let zed = std::env::var("ZED_TERM").as_deref() == Ok("true")
+        || std::env::var("TERM_PROGRAM").is_ok_and(|value| value.eq_ignore_ascii_case("zed"));
     app.read_autonomy_defaults |= app.uncertain.iter().any(|identity| {
         matches!(identity, Identity::AutonomyDefault(..))
             && app
@@ -10493,6 +10627,18 @@ async fn connected(
                 .is_some_and(|fence| fence.source_epoch == app.epoch)
     });
     loop {
+        if burst >= 32 {
+            burst = 0;
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+        }
         feed.set_sessions(desired_sessions(app));
         if std::mem::take(&mut app.read_autonomy_defaults) {
             app.autonomy_defaults_revision = app.autonomy_defaults_revision.wrapping_add(1);
@@ -10507,7 +10653,7 @@ async fn connected(
         match settle_session_sync(app, &mut state) {
             SyncSettle::Pending => {}
             SyncSettle::Settled => {
-                paint_pending = Some(terminal.size()?);
+                terminal.request_paint(Instant::now());
             }
             SyncSettle::Lost(reason) => return Ok(Flow::Lost(reason)),
         }
@@ -10542,6 +10688,9 @@ async fn connected(
         }
         if attention_settings != *app.settings.attention() {
             attention_settings = app.settings.attention().clone();
+            if attention_settings["enabled"] == false || attention_settings["sound"] == false {
+                app.attention_player.apply(crate::attention::Effect::Stop);
+            }
             app.attention.available();
         }
         app.attention
@@ -10922,7 +11071,8 @@ async fn connected(
             });
             app.fresh = false;
         }
-        if let Some(op) = crate::dot_thread::due(app, Instant::now()) {
+        let dispatch_at = Instant::now();
+        if let Some(op) = crate::dot_thread::due(app, dispatch_at) {
             let client = client.clone();
             let location = app.location.clone();
             jobs.spawn(async move {
@@ -10969,7 +11119,7 @@ async fn connected(
                     admit(app, &mut jobs, client, state.session_gen, prompt)?;
                 }
             } else {
-                match app.prepare_retry_head(Instant::now()) {
+                match app.prepare_retry_head(dispatch_at) {
                     OutboxDispatch::None => {}
                     OutboxDispatch::Sync => {
                         if state.sync.is_none() {
@@ -11005,32 +11155,51 @@ async fn connected(
                 }
             }
         }
-        if let Some(dimensions) = paint_pending.take()
-            && !matches!(app.busy, Some(Mutation::Woken))
-        {
+        if terminal.paint_due() {
+            let dimensions = terminal.size()?;
             let now = Instant::now();
             let measure = render_telemetry.ready(app.services.telemetry, now);
             if let Some(duration) = present(terminal, app, dimensions, measure)? {
                 render_telemetry.send(&mut jobs, client, duration, now);
             }
             fetch_pictures(app, &mut jobs, client);
+            if app.pointer.as_ref().is_some_and(|press| {
+                press.moved
+                    && press.size == dimensions
+                    && matches!(press.target, PointerTarget::Transcript { .. })
+            }) {
+                drag_at.get_or_insert(now + Duration::from_millis(35));
+            } else {
+                drag_at = None;
+            }
         }
         let mut transition: Option<Transition> = None;
-        let mut paint_after: Option<(usize, usize)> = None;
         let retry_at = state
             .sync_retry
             .at
             .filter(|_| state.sync.is_none() && !app.fresh && app.id.is_some());
-        select_biased! {
-            _ = async {
-                if let Some(at) = retry_at {
-                    sleep(at.saturating_duration_since(Instant::now())).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }.fuse() => {
-                state.needs_sync |= state.sync_retry.ready(Instant::now(), state.sync.is_some(), app.fresh, app.id.is_some());
-            }
+        let poll_editor =
+            zed && !app.editor_connected && !app.editor_loading && app.settings.editor_context();
+        let output_at = (matches!(app.modal, Modal::ShellOutput { .. })
+            && state.loading_shell != Some(app.shell_serial)
+            && app.id.is_some())
+        .then_some(state.next_output);
+        let maintenance = [
+            Some(next_refresh),
+            retry_at,
+            drag_at,
+            output_at,
+            poll_editor.then_some(next_editor),
+            app.send_retry_at.filter(|at| *at > dispatch_at),
+            app.pending_create_retry_at.filter(|at| *at > dispatch_at),
+            crate::services::dots_refresh_at(app),
+            crate::connect::poll_at(app),
+            crate::dot_thread::retry_at(app),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        select! {
             event = async {
                 match editor_rx.recv().await {
                     Ok(event) => event,
@@ -11038,7 +11207,7 @@ async fn connected(
                 }
             }.fuse() => {
                 if event["directory"].as_str() != Some(app.location.directory.as_str()) { continue; }
-                paint_pending = Some(terminal.size()?);
+                terminal.coalesce();
                 if event["method"]=="editor.connected" {app.editor_connected=true;}
                 if event["method"]=="editor.disconnected" {
                     app.editor_connected=false;
@@ -11051,290 +11220,579 @@ async fn connected(
                     app.update_editor_selection(Some(selection));
                 }
             }
-            event = feed.next().fuse() => {
-                paint_pending = Some(terminal.size()?);
-                match event {
-                    Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
-                    Feed::Refused(reason) => return Ok(Flow::Refused(reason)),
-                    Feed::IndexGap => {
-                        app.forms_fresh = false;
-                        state.needs_forms = true;
-                    }
-                    Feed::IndexResubscribed => {
-                        crate::switcher::disconnected(app);
-                        if matches!(app.modal, Modal::Sessions(_)) {
-                            refresh_switcher(&mut state, &mut jobs, client, app, true);
+            event = terminal.event_or(maintenance, feed.next()).fuse() => match event {
+                Either::Right(event) => {
+                    let mut pending = Some(event);
+                    let until = Instant::now() + Duration::from_millis(3);
+                    while let Some(event) = pending.take() {
+                        burst += 1;
+                        if !matches!(event, Feed::IndexEvent(_) | Feed::SessionEvent { .. }) {
+                            terminal.coalesce();
                         }
-                        app.forms_fresh = false;
-                        state.needs_forms = true;
-                        state.needs_mcp = true;
-                        state.needs_chrome = true;
-                        app.attention.reconnect();
-                        app.shell_sync.invalidate();
-                        if let Some(swarm) = &mut app.rail_swarm {
-                            swarm.invalidate();
-                        }
-                        state.project_snapshot = None;
-                        if app.inline_projects.is_some() || app.rail_swarm.is_some() {
-                            state.project_reads = state.project_reads.wrapping_add(1);
-                            state.project_read_due = true;
-                        }
-                        if let Modal::Usage(usage) = &mut app.modal
-                            && let Some(request) = usage.event("server.connected")
-                        {
-                            let client = client.clone();
-                            let location = app.location.clone();
-                            jobs.spawn(async move {
-                                Reply::Usage(crate::usage::read(&client, &location, request).await)
-                            });
-                        }
-                        continue;
-                    }
-                    Feed::SessionCovered(id) | Feed::SessionResubscribed(id) => {
-                        if app.id.as_deref() == Some(id.as_str()) {
-                            app.resubscribed();
-                            state.sync = None;
-                            state.sync_retry.reset();
-                            state.buffered = Backlog::default();
-                            state.needs_sync = true;
-                            for (_, read) in &mut state.decision_reads {
-                                read.invalidate();
+                        match event {
+                            Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
+                            Feed::Refused(reason) => return Ok(Flow::Refused(reason)),
+                            Feed::IndexGap => {
+                                app.forms_fresh = false;
+                                state.needs_forms = true;
                             }
-                            state.changes_dirty = true;
-                        } else if app.decision_draft.as_ref().is_some_and(|draft| {
-                            draft.request.identity.owner_session() == Some(id.as_str())
-                                || draft.request.identity.child_session() == Some(id.as_str())
-                        }) || app.child_answer_owner.as_ref().is_some_and(|owner| {
-                            owner.session == id || owner.question.target.child == id
-                        }) {
-                            for (_, read) in &mut state.decision_reads {
-                                read.invalidate();
+                            Feed::IndexResubscribed => {
+                                crate::switcher::disconnected(app);
+                                if matches!(app.modal, Modal::Sessions(_)) {
+                                    refresh_switcher(&mut state, &mut jobs, client, app, true);
+                                }
+                                app.forms_fresh = false;
+                                state.needs_forms = true;
+                                state.needs_mcp = true;
+                                state.needs_chrome = true;
+                                app.attention.reconnect();
+                                app.shell_sync.invalidate();
+                                if let Some(swarm) = &mut app.rail_swarm {
+                                    swarm.invalidate();
+                                }
+                                state.project_snapshot = None;
+                                if app.inline_projects.is_some() || app.rail_swarm.is_some() {
+                                    state.project_reads = state.project_reads.wrapping_add(1);
+                                    state.project_read_due = true;
+                                }
+                                if let Modal::Usage(usage) = &mut app.modal {
+                                    usage_jobs(&mut jobs, client, &app.location, usage.event("server.connected"));
+                                }
+                                continue;
                             }
-                            app.composer.dirty = true;
-                        }
-                        continue;
-                    }
-                    Feed::SessionGap(id) => {
-                        if app.id.as_deref() == Some(id.as_str()) {
-                            app.resubscribed();
-                            state.sync = None;
-                            state.sync_retry.reset();
-                            state.buffered = Backlog::default();
-                            state.needs_sync = true;
-                        }
-                        continue;
-                    }
-                    Feed::SessionEnded { session, reason } => {
-                        if app.id.as_deref() == Some(session.as_str()) {
-                            app.resubscribed();
-                            state.sync = None;
-                            state.sync_retry.reset();
-                            state.buffered = Backlog::default();
-                            state.needs_sync = false;
-                            app.session_sync_error = Some(format!("Session stream closed: {reason}"));
-                        }
-                        continue;
-                    }
-                    Feed::IndexEvent(value) => {
-                        let Ok(raw) = wire::decode(value) else {
-                            return Ok(Flow::Lost("event could not be decoded"));
-                        };
-                        if wire::field(&raw, "sourceEpoch").is_some_and(|source| source != app.epoch) {
-                            return Ok(Flow::Lost("runtime source changed"));
-                        }
-                        let (event, notice_kind, notice_session) = if is_index_notice(&raw) {
-                            let kind = wire::field(&raw, "kind").map(str::to_owned);
-                            let session = wire::field(&raw, "session_id").map(str::to_owned);
-                            (normalize_index_notice(&raw, &app.epoch), kind, session)
-                        } else {
-                            (raw, None, None)
-                        };
-                        if decision::location_form_changed(&event, &state.bound_location) {
-                            app.forms_fresh = false;
-                            state.needs_forms = true;
-                        }
-                        if crate::switcher::observe(app, &event) {
-                            refresh_switcher(&mut state, &mut jobs, client, app, true);
-                        }
-                        let reads = app.project_event(&event);
-                        if matches!(
-                            notice_kind.as_deref(),
-                            Some(
-                                "INDEX_NOTICE_CHROME_INVALIDATED"
-                                    | "INDEX_NOTICE_PROJECT_INVALIDATED"
-                            )
-                        ) || matches!(
-                            wire::field(&event, "type"),
-                            Some(
-                                "vcs.branch.updated"
-                                    | "agent.updated"
-                                    | "command.updated"
-                                    | "skill.updated"
-                            )
-                        ) {
-                            state.needs_chrome = true;
-                        }
-                        if notice_kind.as_deref() == Some("INDEX_NOTICE_MCP_INVALIDATED")
-                            || matches!(
-                                wire::field(&event, "type"),
-                                Some("mcp.status.changed" | "mcp.tools.changed")
-                            )
-                        {
-                            state.needs_mcp = true;
-                        }
-                        if notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED") {
-                            if notice_session.is_none()
-                                || notice_session.as_deref() == app.id.as_deref()
-                            {
-                                app.shell_sync.mark();
+                            Feed::SessionCovered(id) | Feed::SessionResubscribed(id) => {
+                                if app.id.as_deref() == Some(id.as_str()) {
+                                    app.resubscribed();
+                                    state.sync = None;
+                                    state.sync_retry.reset();
+                                    state.buffered = Backlog::default();
+                                    state.needs_sync = true;
+                                    for (_, read) in &mut state.decision_reads {
+                                        read.invalidate();
+                                    }
+                                    state.changes_dirty = true;
+                                } else if app.decision_draft.as_ref().is_some_and(|draft| {
+                                    draft.request.identity.owner_session() == Some(id.as_str())
+                                        || draft.request.identity.child_session() == Some(id.as_str())
+                                }) || app.child_answer_owner.as_ref().is_some_and(|owner| {
+                                    owner.session == id || owner.question.target.child == id
+                                }) {
+                                    for (_, read) in &mut state.decision_reads {
+                                        read.invalidate();
+                                    }
+                                    app.composer.dirty = true;
+                                }
+                                continue;
                             }
-                        } else if matches!(
-                            wire::field(&event, "type"),
-                            Some("shell.created" | "shell.exited" | "shell.deleted")
-                        ) {
-                            app.shell_sync.mark();
-                        }
-                        if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED")
-                            && notice_session.as_deref() == app.id.as_deref()
-                        {
-                            state.needs_accounting = true;
-                        }
-                        if wire::field(&event, "type") == Some("server.connected") {
-                            app.attention.available();
-                        }
-                        if let (Modal::Usage(usage), Some(kind)) =
-                            (&mut app.modal, wire::field(&event, "type"))
-                            && let Some(request) = usage.event(kind)
-                        {
-                            let client = client.clone();
-                            let location = app.location.clone();
-                            jobs.spawn(async move {
-                                Reply::Usage(crate::usage::read(&client, &location, request).await)
-                            });
-                        }
-                        if reads.route {
-                            let client = client.clone();
-                            jobs.spawn(async move {
-                                compio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                Reply::Projects(crate::projects::load(&client).await)
-                            });
-                        }
-                        notification_event(app, &event);
-                        if reads.attention {
-                            state.project_reads = state.project_reads.wrapping_add(1);
-                            state.project_read_due = true;
-                        }
-                    }
-                    Feed::SessionEvent { session, event } => {
-                        let Ok(event) = wire::decode(event) else {
-                            if app.id.as_deref() == Some(session.as_str()) {
-                                state.needs_sync = true;
+                            Feed::SessionGap(id) => {
+                                if app.id.as_deref() == Some(id.as_str()) {
+                                    app.resubscribed();
+                                    state.sync = None;
+                                    state.sync_retry.reset();
+                                    state.buffered = Backlog::default();
+                                    state.needs_sync = true;
+                                }
+                                continue;
                             }
-                            continue;
-                        };
-                        if wire::field(&event, "sourceEpoch").is_some_and(|source| source != app.epoch) {
-                            return Ok(Flow::Lost("runtime source changed"));
-                        }
-                        if wire::field(&event, "type") == Some("server.connected") {
-                            continue;
-                        }
-                        if decision::location_form_changed(&event, &state.bound_location) {
-                            app.forms_fresh = false;
-                            state.needs_forms = true;
-                        }
-                        if wire::field(&event, "type") == Some("coordination.subagent.request.blocked")
-                        {
-                            let reads = app.project_event(&event);
-                            if reads.route {
-                                let client = client.clone();
-                                jobs.spawn(async move {
-                                    compio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                    Reply::Projects(crate::projects::load(&client).await)
-                                });
+                            Feed::SessionEnded { session, reason } => {
+                                if app.id.as_deref() == Some(session.as_str()) {
+                                    app.resubscribed();
+                                    state.sync = None;
+                                    state.sync_retry.reset();
+                                    state.buffered = Backlog::default();
+                                    state.needs_sync = false;
+                                    app.session_sync_error = Some(format!("Session stream closed: {reason}"));
+                                }
+                                continue;
                             }
-                            if reads.attention {
-                                state.project_reads = state.project_reads.wrapping_add(1);
-                                state.project_read_due = true;
+                            Feed::IndexEvent(value) => {
+                                let Ok(raw) = wire::decode(value) else {
+                                    return Ok(Flow::Lost("event could not be decoded"));
+                                };
+                                if wire::field(&raw, "sourceEpoch").is_some_and(|source| source != app.epoch) {
+                                    return Ok(Flow::Lost("runtime source changed"));
+                                }
+                                let (event, notice_kind, notice_session) = if is_index_notice(&raw) {
+                                    let kind = wire::field(&raw, "kind").map(str::to_owned);
+                                    let session = wire::field(&raw, "session_id").map(str::to_owned);
+                                    (normalize_index_notice(&raw, &app.epoch), kind, session)
+                                } else {
+                                    (raw, None, None)
+                                };
+                                if !matches!(notice_kind.as_deref(), Some("INDEX_NOTICE_USAGE_UPDATED" | "INDEX_NOTICE_CHROME_INVALIDATED" | "INDEX_NOTICE_MCP_INVALIDATED" | "INDEX_NOTICE_SHELL_CHANGED")) {
+                                    terminal.coalesce();
+                                }
+                                if decision::location_form_changed(&event, &state.bound_location) {
+                                    app.forms_fresh = false;
+                                    state.needs_forms = true;
+                                }
+                                if crate::switcher::observe(app, &event) {
+                                    refresh_switcher(&mut state, &mut jobs, client, app, true);
+                                }
+                                let reads = app.project_event(&event);
+                                if matches!(
+                                    notice_kind.as_deref(),
+                                    Some(
+                                        "INDEX_NOTICE_CHROME_INVALIDATED"
+                                            | "INDEX_NOTICE_PROJECT_INVALIDATED"
+                                    )
+                                ) || matches!(
+                                    wire::field(&event, "type"),
+                                    Some(
+                                        "vcs.branch.updated"
+                                            | "agent.updated"
+                                            | "command.updated"
+                                            | "skill.updated"
+                                    )
+                                ) {
+                                    state.needs_chrome = true;
+                                }
+                                if notice_kind.as_deref() == Some("INDEX_NOTICE_MCP_INVALIDATED")
+                                    || matches!(
+                                        wire::field(&event, "type"),
+                                        Some("mcp.status.changed" | "mcp.tools.changed")
+                                    )
+                                {
+                                    state.needs_mcp = true;
+                                }
+                                if notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED") {
+                                    if notice_session.is_none()
+                                        || notice_session.as_deref() == app.id.as_deref()
+                                    {
+                                        app.shell_sync.mark();
+                                    }
+                                } else if matches!(
+                                    wire::field(&event, "type"),
+                                    Some("shell.created" | "shell.exited" | "shell.deleted")
+                                ) {
+                                    app.shell_sync.mark();
+                                }
+                                if notice_kind.as_deref() == Some("INDEX_NOTICE_USAGE_UPDATED")
+                                    && notice_session.as_deref() == app.id.as_deref()
+                                {
+                                    state.needs_accounting = true;
+                                }
+                                if wire::field(&event, "type") == Some("server.connected") {
+                                    app.attention.available();
+                                }
+                                if let (Modal::Usage(usage), Some(kind)) =
+                                    (&mut app.modal, wire::field(&event, "type"))
+                                {
+                                    usage_jobs(&mut jobs, client, &app.location, usage.event(kind));
+                                }
+                                if reads.route {
+                                    let client = client.clone();
+                                    jobs.spawn(async move {
+                                        compio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                        Reply::Projects(crate::projects::load(&client).await)
+                                    });
+                                }
+                                notification_event(app, &event);
+                                if reads.attention {
+                                    state.project_reads = state.project_reads.wrapping_add(1);
+                                    state.project_read_due = true;
+                                }
                             }
-                        } else if wire::field(&event, "type") == Some("session.task.updated")
-                            && let Some(swarm) = &mut app.rail_swarm
-                        {
-                            swarm.event(&event);
-                        }
-                        if app.id.as_deref() != Some(session.as_str()) {
-                            let kind = wire::field(&event, "type").unwrap_or_default();
-                            if kind.starts_with("session.review.")
-                                || (kind == "session.task.updated"
-                                    && wire::field(&event["data"], "parentID") == app.id.as_deref())
-                            {
-                                app.apply_decision_event(&event);
-                            }
-                            if let Some(changed) = decision::Kind::for_event(kind) {
-                                for (decision_kind, read) in &mut state.decision_reads {
-                                    if *decision_kind == changed {
+                            Feed::SessionEvent { session, event } => {
+                                let Ok(event) = wire::decode(event) else {
+                                    if app.id.as_deref() == Some(session.as_str()) {
+                                        state.needs_sync = true;
+                                    }
+                                    continue;
+                                };
+                                if wire::field(&event, "sourceEpoch").is_some_and(|source| source != app.epoch) {
+                                    return Ok(Flow::Lost("runtime source changed"));
+                                }
+                                if wire::field(&event, "type") == Some("server.connected") {
+                                    continue;
+                                }
+                                if is_ephemeral_delta(&event) {
+                                    if app.id.as_deref() != Some(session.as_str()) || !crate::transcript::belongs_to(&session, &event) {
+                                        continue;
+                                    }
+                                    if state.sync.is_some() {
+                                        state.buffered.hold(event);
+                                    } else if app.transcript.event(&session, &app.epoch, &event) == Event::Applied
+                                        && !matches!(app.modal, Modal::Usage(_) | Modal::Image(_) | Modal::Scrap)
+                                    {
+                                        terminal.coalesce_stream();
+                                    }
+                                    if burst < 32 && Instant::now() < until && !terminal.input_pending() && !terminal.paint_due() {
+                                        pending = feed.next().now_or_never();
+                                    }
+                                    continue;
+                                }
+                                terminal.coalesce();
+                                if decision::location_form_changed(&event, &state.bound_location) {
+                                    app.forms_fresh = false;
+                                    state.needs_forms = true;
+                                }
+                                if wire::field(&event, "type") == Some("coordination.subagent.request.blocked")
+                                {
+                                    let reads = app.project_event(&event);
+                                    if reads.route {
+                                        let client = client.clone();
+                                        jobs.spawn(async move {
+                                            compio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                            Reply::Projects(crate::projects::load(&client).await)
+                                        });
+                                    }
+                                    if reads.attention {
+                                        state.project_reads = state.project_reads.wrapping_add(1);
+                                        state.project_read_due = true;
+                                    }
+                                } else if wire::field(&event, "type") == Some("session.task.updated")
+                                    && let Some(swarm) = &mut app.rail_swarm
+                                {
+                                    swarm.event(&event);
+                                }
+                                if app.id.as_deref() != Some(session.as_str()) {
+                                    let kind = wire::field(&event, "type").unwrap_or_default();
+                                    if kind.starts_with("session.review.")
+                                        || (kind == "session.task.updated"
+                                            && wire::field(&event["data"], "parentID") == app.id.as_deref())
+                                    {
+                                        app.apply_decision_event(&event);
+                                    }
+                                    if let Some(changed) = decision::Kind::for_event(kind) {
+                                        for (decision_kind, read) in &mut state.decision_reads {
+                                            if *decision_kind == changed {
+                                                read.invalidate();
+                                            }
+                                        }
+                                    }
+                                    if kind == "session.task.updated" {
+                                        app.composer.dirty = true;
+                                    }
+                                    continue;
+                                }
+                                app.prediction_event(&event);
+                                let belongs = crate::transcript::belongs_to(&session, &event);
+                                let kind = wire::field(&event, "type").unwrap_or_default();
+                                let autonomy = belongs
+                                    && kind == "session.autonomy.updated"
+                                    && (event["data"]["effectiveChanged"] == true
+                                        || ["permissions", "guardrails", "answers", "defer", "execution"]
+                                            .iter()
+                                            .any(|key| app.autonomy[*key] != event["data"]["state"][*key]));
+                                let changed = decision::Kind::for_event(kind);
+                                let decision_event = belongs
+                                    || kind.starts_with("session.review.")
+                                    || (kind == "session.task.updated"
+                                        && wire::field(&event["data"], "parentID")
+                                            == Some(session.as_str()));
+                                if decision_event {
+                                    app.apply_decision_event(&event);
+                                    for (kind, read) in &mut state.decision_reads {
+                                        if !autonomy && changed != Some(*kind) {
+                                            continue;
+                                        }
                                         read.invalidate();
                                     }
                                 }
-                            }
-                            if kind == "session.task.updated" {
-                                app.composer.dirty = true;
-                            }
-                            continue;
-                        }
-                        app.prediction_event(&event);
-                        let belongs = crate::transcript::belongs_to(&session, &event);
-                        let kind = wire::field(&event, "type").unwrap_or_default();
-                        let autonomy = belongs
-                            && kind == "session.autonomy.updated"
-                            && (event["data"]["effectiveChanged"] == true
-                                || ["permissions", "guardrails", "answers", "defer", "execution"]
-                                    .iter()
-                                    .any(|key| app.autonomy[*key] != event["data"]["state"][*key]));
-                        let changed = decision::Kind::for_event(kind);
-                        let decision_event = belongs
-                            || kind.starts_with("session.review.")
-                            || (kind == "session.task.updated"
-                                && wire::field(&event["data"], "parentID")
-                                    == Some(session.as_str()));
-                        if decision_event {
-                            app.apply_decision_event(&event);
-                            for (kind, read) in &mut state.decision_reads {
-                                if !autonomy && changed != Some(*kind) {
-                                    continue;
+                                if autonomy {
+                                    app.fresh = false;
                                 }
-                                read.invalidate();
+                                state.needs_accounting |= app.accounting_event(&event);
+                                if wire::field(&event["data"], "sessionID") == app.id.as_deref()
+                                    && wire::field(&event, "type") == Some("todo.updated")
+                                    && let Some(todos) = event["data"]["todos"].as_array()
+                                {
+                                    app.todos = todos.clone();
+                                }
+                                if matches!(
+                                    wire::field(&event, "type"),
+                                    Some("session.tool.success" | "session.task.updated")
+                                ) {
+                                    state.changes_dirty = true;
+                                }
+                                app.observe_event(&event);
+                                if state.sync.is_some() {
+                                    if belongs {
+                                        state.buffered.hold(event);
+                                    }
+                                } else if !apply_event(app, &event, &mut state.needs_sync) {
+                                    return Ok(Flow::Lost("event could not be applied"));
+                                }
                             }
-                        }
-                        if autonomy {
-                            app.fresh = false;
-                        }
-                        state.needs_accounting |= app.accounting_event(&event);
-                        if wire::field(&event["data"], "sessionID") == app.id.as_deref()
-                            && wire::field(&event, "type") == Some("todo.updated")
-                            && let Some(todos) = event["data"]["todos"].as_array()
-                        {
-                            app.todos = todos.clone();
-                        }
-                        if matches!(
-                            wire::field(&event, "type"),
-                            Some("session.tool.success" | "session.task.updated")
-                        ) {
-                            state.changes_dirty = true;
-                        }
-                        app.observe_event(&event);
-                        if state.sync.is_some() {
-                            if belongs {
-                                state.buffered.hold(event);
-                            }
-                        } else if !apply_event(app, &event, &mut state.needs_sync) {
-                            return Ok(Flow::Lost("event could not be applied"));
                         }
                     }
                 }
-            }
+                Either::Left(event) => {
+                    let event=event?;
+                    let dimensions=terminal.size()?;
+                    if event.tick {
+                        let now = Instant::now();
+                        state.needs_sync |= state.sync_retry.ready(now, state.sync.is_some(), app.fresh, app.id.is_some());
+                        if drag_at.is_some_and(|at| now >= at) {
+                            drag_at = None;
+                            if app.drag_tick(dimensions) { terminal.request_paint(now); }
+                        }
+                        if poll_editor && now>=next_editor {
+                            next_editor=Instant::now()+Duration::from_secs(3);
+                            app.editor_loading=true;
+                            let directory=app.location.directory.clone();
+                            jobs.spawn_blocking(move || {
+                                let result=ycoding_client::editor::zed_selection(std::path::Path::new(&directory));
+                                Reply::Editor(directory,result)
+                            });
+                        }
+                        if Instant::now()>=next_refresh {
+                            next_refresh=Instant::now()+Duration::from_secs(10);
+                            for (_, read) in &mut state.decision_reads {read.retry_failed();}
+                            state.needs_forms |= !app.forms_fresh && !state.reading_forms;
+                            if app.transcript.running {state.changes_dirty=true;}
+                            if state.sync_retry.attempts == 0 && !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
+                            if state.sync_retry.attempts == 0 && matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
+                            if matches!(app.modal,Modal::Sessions(_)) {
+                                refresh_switcher(&mut state,&mut jobs,client,app,false);
+                            }
+                        }
+                    }
+                    if !event.keys.is_empty() { app.presentation_time = Some(epoch_millis()); }
+                    for key in event.keys {
+                        let action=app.edit(key,dimensions);
+                        match action {
+                            Action::Quit=>return Ok(Flow::Quit),
+                            Action::Switch(id) if app.id.as_ref()!=Some(&id)=>{
+                                transition=Some(Transition::Switch(id));
+                                break;
+                            }
+                            Action::Switch(_)=>{app.dot_thread=None; app.modal=Modal::None;},
+                            Action::DotThread(op)=>{
+                                let client=client.clone(); let location=app.location.clone();
+                                jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
+                            }
+                            Action::List=>{
+                                refresh_switcher(&mut state,&mut jobs,client,app,true);
+                            }
+                            Action::Manage(op)=>{
+                                let client=client.clone(); let location=app.location.clone();
+                                let location_gen=state.location_gen;
+                                let known=crate::switcher::known_roots(app);
+                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op,known).await)});
+                            }
+                            Action::Integrations=>{
+                                let client=client.clone(); let location=app.location.clone();
+                                let location_gen=state.location_gen;
+                                jobs.spawn(async move {Reply::Integrations(location_gen,wire::read(&client,"integration.list",Scope::Location(location),json!({"query":{}})).await)});
+                            }
+                            Action::Autonomy=>{
+                                if matches!(app.modal,Modal::Approval(_)) {
+                                    app.read_autonomy_defaults = true;
+                                }
+                                if let Some(owner)=app.id.clone() {
+                                    let client=client.clone();
+                                    let session_gen=state.session_gen;
+                                    jobs.spawn(async move {Reply::Autonomy(session_gen,owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                                }
+                            },
+                            Action::Models=>{
+                                let client=client.clone();let place=app.location.clone();
+                                let location_gen=state.location_gen;
+                                jobs.spawn(async move {Reply::Models(location_gen,crate::model::refresh_provider_catalog(&client,&place).await)});
+                            }
+                            Action::Terminals=>if let Some(owner)=app.id.clone(){
+                                let location=app.location.clone();let client=client.clone();
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {Reply::Terminals(session_gen,crate::inspector::list(&client,&owner,&location).await)});
+                            },
+                            Action::Inspect(pty)=>if let Some(owner)=app.id.clone(){
+                                let result = crate::inspector::run(terminal,client,&app.location,&owner,&pty).await;
+                                terminal.request_paint(Instant::now());
+                                app.presentation_time = None;
+                                match result {
+                                    Ok(())=>{
+                                        app.modal=Modal::None;
+                                        transition=Some(Transition::Resume { before_location: None });
+                                        break;
+                                    }
+                                    Err(error)=>app.status(error.to_string(),true),
+                                }
+                            },
+                            Action::Shells=>app.shell_sync.invalidate(),
+                            Action::VerifyKill if app.can_write()=>if let (Some(id),Modal::ShellOutput{shell,..})=(app.id.clone(),&app.modal) {
+                                let owner=app.shell_serial;
+                                let shell=shell.clone();
+                                let client=client.clone();
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {let verified=shell::verify(&client,&id,&shell).await; Reply::VerifyKill(session_gen,owner,shell,verified)});
+                            },
+                            Action::Output=>state.next_output=Instant::now(),
+                            Action::Usage(requests)=>usage_jobs(&mut jobs,client,&app.location,requests),
+                            Action::Changes=>state.changes_dirty=true,
+                            Action::Mcp=>state.needs_mcp=true,
+                            Action::Service(requests)=>service_jobs(&mut jobs,client,&app.location,requests),
+                            Action::AntigravityLogin=>{
+                                let requests=crate::connect::login(terminal,app)?;
+                                service_jobs(&mut jobs,client,&app.location,requests);
+                            }
+                            Action::McpToggle(server,operation)=>{
+                                let client=client.clone();let location=app.location.clone();
+                                let location_gen=state.location_gen;
+                                jobs.spawn(async move {
+                                    let result=crate::mcp::toggle_server(&client,&location,&server,operation).await;
+                                    Reply::McpToggle(location_gen,server,result)
+                                });
+                            }
+                            Action::History(op)=>{
+                                let client=client.clone();let location=app.location.clone();let id=app.id.clone();
+                                jobs.spawn(async move {Reply::History(crate::history::perform(&client,&location,id,op).await)});
+                            }
+                            Action::Clip(clip)=>{
+                                let result=terminal.copy(&clip.text);
+                                crate::history::copied(app,&clip,result);
+                            }
+                            Action::Copy(text)=>copy_selection(terminal,app,&text),
+                            Action::ClipboardText=>{
+                                jobs.spawn(async move {
+                                    let result = compio::runtime::spawn_blocking(crate::clipboard::read_text)
+                                        .await.map_err(io::Error::from).and_then(|result|result);
+                                    Reply::ClipboardText(result)
+                                });
+                            }
+                            Action::Clipboard=>{
+                                let serial=app.clipboard_serial;let epoch=app.epoch.clone();let id=app.id.clone();
+                                jobs.spawn(async move {
+                                    let result = compio::runtime::spawn_blocking(|| crate::clipboard::read_with(crate::clipboard::read))
+                                        .await.map_err(io::Error::from).and_then(|result|result);
+                                    Reply::Clipboard(serial,epoch,id,result)
+                                });
+                            }
+                            Action::OpenUrl(url)=>{
+                                let directory=app.session_directory().to_owned();
+                                let remote=app.remote_runtime;
+                                jobs.spawn_blocking(move || Reply::Link(crate::services::open_link(&url,std::path::Path::new(&directory),remote)));
+                            }
+                            Action::Attachment(digest,serial)=>if let Some(id)=app.id.clone() {
+                                let client=client.clone();let epoch=app.epoch.clone();
+                                jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
+                            },
+                            Action::Refresh=>{
+                                state.sync_retry.reset();
+                                state.needs_sync|=app.id.is_some();
+                                for (_, read) in &mut state.decision_reads {read.invalidate();}
+                                app.fresh &= app.id.is_none();
+                                state.needs_forms=true;
+                                app.forms_fresh=false;
+                            }
+                            Action::RefreshForms=>{
+                                state.needs_forms=true;
+                                app.forms_fresh=false;
+                            }
+                            Action::Older if !app.paging && state.sync.is_none() && app.fresh=>{
+                                if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
+                                    let client=client.clone(); app.paging=true;
+                                    let session_gen=state.session_gen;
+                                    let cache = app.snapshot_cache.clone();
+                                    jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
+                                }
+                            }
+                            Action::Send(_)=>{},
+                            Action::RetrySend if app.can_write()=>{
+                                if let Some(session)=app.id.clone() && let Some(receipt)=app.retry_receipt() {
+                                    launch_submission(app,&mut jobs,client,state.session_gen,session,receipt,false);
+                                }
+                            },
+                            Action::Create(Some(_))=>{},
+                            Action::Create(None) if app.can_write()=>{
+                                begin_session_creation(app, &mut jobs, client, state.session_gen, None)?;
+                            }
+                            Action::Control(identity,call,label)=>{
+                                if !app.control_ready(&identity,&call) {app.status("Waiting for fresh state; nothing was sent",false);continue;}
+                                if app.uncertain.contains(&identity) {app.status("Outcome is uncertain; this operation will not be repeated",true);continue;}
+                                app.track_autonomy_write(&identity);
+                                let mutation=if let Identity::ChildAnswer(target)=&identity {
+                                    let Some(owner)=app.child_answer_owner.clone().filter(|owner|owner.question.target==*target && app.current_child_answer(owner) && !app.child_answer_blocked()) else {continue;};
+                                    let Some(text) = call.request["payload"]["text"].as_str() else { continue; };
+                                    Mutation::ChildAnswer { owner, revision: app.child_answer_revision, text: text.to_owned() }
+                                } else {Mutation::Control(identity,label)};
+                                app.busy=Some(mutation.clone());
+                                write(&mut jobs,client,state.session_gen,mutation,call);
+                            }
+                            Action::Composer(op)=>{
+                                let client=client.clone();
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {Reply::Composer(session_gen,crate::composer::perform(&client,op).await)});
+                            }
+                            Action::Drafting(op)=>{
+                                if let crate::drafting::Op::Prediction { session, .. } = &op {
+                                    app.prediction.rearm(session);
+                                }
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
+                            }
+                            Action::Editor=>crate::drafting::edit_draft(app,terminal),
+                            Action::Act(op)=>if let Some(id)=app.id.clone() {
+                                let client=client.clone();
+                                let session_gen=state.session_gen;
+                                let version=crate::actions::goal_version(app,&op);
+                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(session_gen,id,op,result)});
+                            },
+                            Action::Create(None)=>app.status("Waiting for Location or Session state; no Session was created",false),
+                            Action::Home(directory)=>{
+                                transition=Some(Transition::Home(directory));
+                                break;
+                            }
+                            Action::Landing=>{
+                                transition=Some(Transition::Landing);
+                                break;
+                            }
+                            Action::Projects=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
+                            }
+                            Action::InlineProjectWrite(mut write)=>{
+                                if let Some((owner,project))=app.inline_projects.as_ref().and_then(|inline| inline.current.as_ref().zip(inline.project_ref())) {
+                                    let (owner,project)=(owner.clone(),project.id.clone());
+                                    let epoch=app.inline_project_epoch;
+                                    let client=client.clone();
+                                    jobs.spawn(async move {
+                                        let result=crate::projects::execute(&client,&mut write).await;
+                                        Reply::InlineProjectWrite(epoch,owner,project,write,result)
+                                    });
+                                }
+                            }
+                            Action::ProjectWrite(write)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {
+                                    let mut write=write;
+                                    let result=crate::projects::execute(&client,&mut write).await;
+                                    Reply::ProjectWrite(write,result)
+                                });
+                            }
+                            Action::Workspaces(load)=>workspace_jobs(&mut jobs,client,load),
+                            Action::Navigate(op)=>{
+                                let client=client.clone();
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {Reply::Navigate(session_gen,crate::navigate::perform(&client,op).await)});
+                            }
+                            Action::System(op)=>{
+                                if matches!(op, crate::system::Op::Telemetry(true)) { app.services.telemetry = false; }
+                                let client=client.clone();
+                                jobs.spawn(async move {Reply::System(crate::system::perform(&client,op).await)});
+                            }
+                            Action::Skills(op)=>{
+                                let client=client.clone();
+                                let location_gen=state.location_gen;
+                                jobs.spawn(async move {Reply::Skills(location_gen,crate::skills::perform(&client,op).await)});
+                            }
+                            Action::Suspend=>terminal.background()?,
+                            Action::WorkspaceWrite(write,project,directory)=>{
+                                let client=client.clone();let location=app.location.clone();
+                                jobs.spawn(async move {
+                                    let result=crate::workspaces::write(&client,write,&project,&directory,&location).await;
+                                    Reply::WorkspaceWrite(write,project,directory,result)
+                                });
+                            }
+                            _=>{}
+                        }
+                    }
+                }
+            },
             result = app.updates.next().fuse() => {
                 crate::updates::settle(app, result);
-                paint_after = Some(terminal.size()?);
+                terminal.request_paint(Instant::now());
             }
             _ = remote_poll.tick().fuse() => {
                 let requests = app.services.remote.refresh();
@@ -11352,6 +11810,13 @@ async fn connected(
                     Some(Err(compio::runtime::JoinError::Cancelled)) => continue,
                     _ => return Ok(Flow::Lost("background job failed")),
                 };
+                let visible = match &result {
+                    Reply::RenderTelemetry | Reply::AttentionInitial | Reply::EditorSocketClosed => false,
+                    Reply::Service(response) => !app.services.remote.unchanged(response),
+                    Reply::Usage(_) => matches!(app.modal, Modal::Usage(_)),
+                    _ => true,
+                };
+                if visible { terminal.coalesce(); }
                 match result {
                     Reply::Uploaded(attempt,result)=>{
                         if app.current_upload(attempt) && result.as_ref().is_err_and(|error| error.kind()==io::ErrorKind::ConnectionAborted) {
@@ -11559,10 +12024,7 @@ async fn connected(
                         workspaces.apply_recent(generation,directory,result);
                     },
                     Reply::Usage(response)=>if let Modal::Usage(usage)=&mut app.modal {
-                        for request in usage.apply(response) {
-                            let client=client.clone();let location=app.location.clone();
-                            jobs.spawn(async move {Reply::Usage(crate::usage::read(&client,&location,request).await)});
-                        }
+                        usage_jobs(&mut jobs,client,&app.location,usage.apply(response));
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
                     Reply::Autonomy(session_gen,owner,result)=>{
@@ -11924,296 +12386,16 @@ async fn connected(
                         }
                     }
                 }
-                paint_pending = Some(terminal.size()?);
-            }
-            event = terminal.event(ticks).fuse() => {
-                let event=event?;
-                let dimensions=terminal.size()?;
-                if event.tick {
-                    app.drag_tick(dimensions);
-                    if app.settings.attention()["enabled"] == false || app.settings.attention()["sound"] == false {app.attention_player.apply(crate::attention::Effect::Stop);}
-                    if Instant::now()>=next_editor && !app.editor_connected && !app.editor_loading && app.settings.editor_context() && (std::env::var("ZED_TERM").as_deref()==Ok("true") || std::env::var("TERM_PROGRAM").is_ok_and(|value|value.eq_ignore_ascii_case("zed"))) {
-                        next_editor=Instant::now()+Duration::from_secs(3);
-                        app.editor_loading=true;
-                        let directory=app.location.directory.clone();
-                        jobs.spawn_blocking(move || {
-                            let result=ycoding_client::editor::zed_selection(std::path::Path::new(&directory));
-                            Reply::Editor(directory,result)
-                        });
-                    }
-                    if Instant::now()>=next_refresh {
-                        next_refresh=Instant::now()+Duration::from_secs(10);
-                        for (_, read) in &mut state.decision_reads {read.retry_failed();}
-                        state.needs_forms |= !app.forms_fresh && !state.reading_forms;
-                        if app.transcript.running {state.changes_dirty=true;}
-                        if state.sync_retry.attempts == 0 && !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
-                        if state.sync_retry.attempts == 0 && matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
-                        if matches!(app.modal,Modal::Sessions(_)) {
-                            refresh_switcher(&mut state,&mut jobs,client,app,false);
-                        }
-                    }
-                }
-                app.presentation_time.get_or_insert_with(epoch_millis);
-                for key in event.keys {
-                    let action=app.edit(key,dimensions);
-                    match action {
-                        Action::Quit=>return Ok(Flow::Quit),
-                        Action::Switch(id) if app.id.as_ref()!=Some(&id)=>{
-                            transition=Some(Transition::Switch(id));
-                            break;
-                        }
-                        Action::Switch(_)=>{app.dot_thread=None; app.modal=Modal::None;},
-                        Action::DotThread(op)=>{
-                            let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
-                        }
-                        Action::List=>{
-                            refresh_switcher(&mut state,&mut jobs,client,app,true);
-                        }
-                        Action::Manage(op)=>{
-                            let client=client.clone(); let location=app.location.clone();
-                            let location_gen=state.location_gen;
-                            let known=crate::switcher::known_roots(app);
-                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op,known).await)});
-                        }
-                        Action::Integrations=>{
-                            let client=client.clone(); let location=app.location.clone();
-                            let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Integrations(location_gen,wire::read(&client,"integration.list",Scope::Location(location),json!({"query":{}})).await)});
-                        }
-                        Action::Autonomy=>{
-                            if matches!(app.modal,Modal::Approval(_)) {
-                                app.read_autonomy_defaults = true;
-                            }
-                            if let Some(owner)=app.id.clone() {
-                                let client=client.clone();
-                                let session_gen=state.session_gen;
-                                jobs.spawn(async move {Reply::Autonomy(session_gen,owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
-                            }
-                        },
-                        Action::Models=>{
-                            let client=client.clone();let place=app.location.clone();
-                            let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Models(location_gen,crate::model::refresh_provider_catalog(&client,&place).await)});
-                        }
-                        Action::Terminals=>if let Some(owner)=app.id.clone(){
-                            let location=app.location.clone();let client=client.clone();
-                            let session_gen=state.session_gen;
-                            jobs.spawn(async move {Reply::Terminals(session_gen,crate::inspector::list(&client,&owner,&location).await)});
-                        },
-                        Action::Inspect(pty)=>if let Some(owner)=app.id.clone(){
-                            match crate::inspector::run(terminal,ticks,client,&app.location,&owner,&pty).await {
-                                Ok(())=>{
-                                    app.modal=Modal::None;
-                                    transition=Some(Transition::Resume { before_location: None });
-                                    break;
-                                }
-                                Err(error)=>app.status(error.to_string(),true),
-                            }
-                        },
-                        Action::Shells=>app.shell_sync.invalidate(),
-                        Action::VerifyKill if app.can_write()=>if let (Some(id),Modal::ShellOutput{shell,..})=(app.id.clone(),&app.modal) {
-                            let owner=app.shell_serial;
-                            let shell=shell.clone();
-                            let client=client.clone();
-                            let session_gen=state.session_gen;
-                            jobs.spawn(async move {let verified=shell::verify(&client,&id,&shell).await; Reply::VerifyKill(session_gen,owner,shell,verified)});
-                        },
-                        Action::Output=>state.next_output=Instant::now(),
-                        Action::Usage(requests)=>for request in requests {
-                            let client=client.clone();let location=app.location.clone();
-                            jobs.spawn(async move {Reply::Usage(crate::usage::read(&client,&location,request).await)});
-                        },
-                        Action::Changes=>state.changes_dirty=true,
-                        Action::Mcp=>state.needs_mcp=true,
-                        Action::Service(requests)=>service_jobs(&mut jobs,client,&app.location,requests),
-                        Action::AntigravityLogin=>{
-                            let requests=crate::connect::login(terminal,app)?;
-                            service_jobs(&mut jobs,client,&app.location,requests);
-                        }
-                        Action::McpToggle(server,operation)=>{
-                            let client=client.clone();let location=app.location.clone();
-                            let location_gen=state.location_gen;
-                            jobs.spawn(async move {
-                                let result=crate::mcp::toggle_server(&client,&location,&server,operation).await;
-                                Reply::McpToggle(location_gen,server,result)
-                            });
-                        }
-                        Action::History(op)=>{
-                            let client=client.clone();let location=app.location.clone();let id=app.id.clone();
-                            jobs.spawn(async move {Reply::History(crate::history::perform(&client,&location,id,op).await)});
-                        }
-                        Action::Clip(clip)=>{
-                            let result=terminal.copy(&clip.text);
-                            crate::history::copied(app,&clip,result);
-                        }
-                        Action::Copy(text)=>copy_selection(terminal,app,&text),
-                        Action::ClipboardText=>{
-                            jobs.spawn(async move {
-                                let result = compio::runtime::spawn_blocking(crate::clipboard::read_text)
-                                    .await.map_err(io::Error::from).and_then(|result|result);
-                                Reply::ClipboardText(result)
-                            });
-                        }
-                        Action::Clipboard=>{
-                            let serial=app.clipboard_serial;let epoch=app.epoch.clone();let id=app.id.clone();
-                            jobs.spawn(async move {
-                                let result = compio::runtime::spawn_blocking(|| crate::clipboard::read_with(crate::clipboard::read))
-                                    .await.map_err(io::Error::from).and_then(|result|result);
-                                Reply::Clipboard(serial,epoch,id,result)
-                            });
-                        }
-                        Action::OpenUrl(url)=>{
-                            let directory=app.session_directory().to_owned();
-                            let remote=app.remote_runtime;
-                            jobs.spawn_blocking(move || Reply::Link(crate::services::open_link(&url,std::path::Path::new(&directory),remote)));
-                        }
-                        Action::Attachment(digest,serial)=>if let Some(id)=app.id.clone() {
-                            let client=client.clone();let epoch=app.epoch.clone();
-                            jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
-                        },
-                        Action::Refresh=>{
-                            state.sync_retry.reset();
-                            state.needs_sync|=app.id.is_some();
-                            for (_, read) in &mut state.decision_reads {read.invalidate();}
-                            app.fresh &= app.id.is_none();
-                            state.needs_forms=true;
-                            app.forms_fresh=false;
-                        }
-                        Action::RefreshForms=>{
-                            state.needs_forms=true;
-                            app.forms_fresh=false;
-                        }
-                        Action::Older if !app.paging && state.sync.is_none() && app.fresh=>{
-                            if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
-                                let client=client.clone(); app.paging=true;
-                                let session_gen=state.session_gen;
-                                let cache = app.snapshot_cache.clone();
-                                jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
-                            }
-                        }
-                        Action::Send(_)=>{},
-                        Action::RetrySend if app.can_write()=>{
-                            if let Some(session)=app.id.clone() && let Some(receipt)=app.retry_receipt() {
-                                launch_submission(app,&mut jobs,client,state.session_gen,session,receipt,false);
-                            }
-                        },
-                        Action::Create(Some(_))=>{},
-                        Action::Create(None) if app.can_write()=>{
-                            begin_session_creation(app, &mut jobs, client, state.session_gen, None)?;
-                        }
-                        Action::Control(identity,call,label)=>{
-                            if !app.control_ready(&identity,&call) {app.status("Waiting for fresh state; nothing was sent",false);continue;}
-                            if app.uncertain.contains(&identity) {app.status("Outcome is uncertain; this operation will not be repeated",true);continue;}
-                            app.track_autonomy_write(&identity);
-                            let mutation=if let Identity::ChildAnswer(target)=&identity {
-                                let Some(owner)=app.child_answer_owner.clone().filter(|owner|owner.question.target==*target && app.current_child_answer(owner) && !app.child_answer_blocked()) else {continue;};
-                                let Some(text) = call.request["payload"]["text"].as_str() else { continue; };
-                                Mutation::ChildAnswer { owner, revision: app.child_answer_revision, text: text.to_owned() }
-                            } else {Mutation::Control(identity,label)};
-                            app.busy=Some(mutation.clone());
-                            write(&mut jobs,client,state.session_gen,mutation,call);
-                        }
-                        Action::Composer(op)=>{
-                            let client=client.clone();
-                            let session_gen=state.session_gen;
-                            jobs.spawn(async move {Reply::Composer(session_gen,crate::composer::perform(&client,op).await)});
-                        }
-                        Action::Drafting(op)=>{
-                            if let crate::drafting::Op::Prediction { session, .. } = &op {
-                                app.prediction.rearm(session);
-                            }
-                            let client=client.clone();
-                            jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
-                        }
-                        Action::Editor=>crate::drafting::edit_draft(app,terminal),
-                        Action::Act(op)=>if let Some(id)=app.id.clone() {
-                            let client=client.clone();
-                            let session_gen=state.session_gen;
-                            let version=crate::actions::goal_version(app,&op);
-                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(session_gen,id,op,result)});
-                        },
-                        Action::Create(None)=>app.status("Waiting for Location or Session state; no Session was created",false),
-                        Action::Home(directory)=>{
-                            transition=Some(Transition::Home(directory));
-                            break;
-                        }
-                        Action::Landing=>{
-                            transition=Some(Transition::Landing);
-                            break;
-                        }
-                        Action::Projects=>{
-                            let client=client.clone();
-                            jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
-                        }
-                        Action::InlineProjectWrite(mut write)=>{
-                            if let Some((owner,project))=app.inline_projects.as_ref().and_then(|inline| inline.current.as_ref().zip(inline.project_ref())) {
-                                let (owner,project)=(owner.clone(),project.id.clone());
-                                let epoch=app.inline_project_epoch;
-                                let client=client.clone();
-                                jobs.spawn(async move {
-                                    let result=crate::projects::execute(&client,&mut write).await;
-                                    Reply::InlineProjectWrite(epoch,owner,project,write,result)
-                                });
-                            }
-                        }
-                        Action::ProjectWrite(write)=>{
-                            let client=client.clone();
-                            jobs.spawn(async move {
-                                let mut write=write;
-                                let result=crate::projects::execute(&client,&mut write).await;
-                                Reply::ProjectWrite(write,result)
-                            });
-                        }
-                        Action::Workspaces(load)=>workspace_jobs(&mut jobs,client,load),
-                        Action::Navigate(op)=>{
-                            let client=client.clone();
-                            let session_gen=state.session_gen;
-                            jobs.spawn(async move {Reply::Navigate(session_gen,crate::navigate::perform(&client,op).await)});
-                        }
-                        Action::System(op)=>{
-                            if matches!(op, crate::system::Op::Telemetry(true)) { app.services.telemetry = false; }
-                            let client=client.clone();
-                            jobs.spawn(async move {Reply::System(crate::system::perform(&client,op).await)});
-                        }
-                        Action::Skills(op)=>{
-                            let client=client.clone();
-                            let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Skills(location_gen,crate::skills::perform(&client,op).await)});
-                        }
-                        Action::Suspend=>terminal.background()?,
-                        Action::WorkspaceWrite(write,project,directory)=>{
-                            let client=client.clone();let location=app.location.clone();
-                            jobs.spawn(async move {
-                                let result=crate::workspaces::write(&client,write,&project,&directory,&location).await;
-                                Reply::WorkspaceWrite(write,project,directory,result)
-                            });
-                        }
-                        _=>{}
-                    }
-                }
-                paint_after = Some(dimensions);
             }
         }
         if let Some(transition) = transition {
-            if let Some(flow) = apply_transition(
-                terminal, ticks, app, client, &mut jobs, &mut state, transition,
-            )
-            .await?
+            if let Some(flow) =
+                apply_transition(terminal, app, client, &mut jobs, &mut state, transition).await?
             {
                 return Ok(flow);
             }
             feed.set_sessions(desired_sessions(app));
-            paint_after = None;
-            paint_pending = Some(terminal.size()?);
-        }
-        if let Some(dimensions) = paint_after {
-            let now = Instant::now();
-            let measure = render_telemetry.ready(app.services.telemetry, now);
-            if let Some(duration) = present(terminal, app, dimensions, measure)? {
-                render_telemetry.send(&mut jobs, client, duration, now);
-            }
-            fetch_pictures(app, &mut jobs, client);
+            terminal.request_paint(Instant::now());
         }
     }
 }
@@ -12222,6 +12404,21 @@ pub(crate) fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+fn usage_jobs(
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    location: &Location,
+    requests: impl IntoIterator<Item = crate::usage::Request>,
+) {
+    for request in requests {
+        let client = client.clone();
+        let location = location.clone();
+        jobs.spawn(
+            async move { Reply::Usage(crate::usage::read(&client, &location, request).await) },
+        );
+    }
 }
 
 fn service_jobs(
@@ -12624,6 +12821,91 @@ mod sheet_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_tui_workspaces_refreshes_relative_time_without_motion() {
+        let mut app = crate::browse::sample();
+        app.presentation_time = Some(120_020);
+        app.settings.update(&["animations"], json!(false)).unwrap();
+        let (mut workspaces, _) = crate::workspaces::Workspaces::new();
+        let entry = crate::workspaces::Entry::parse(&json!({
+            "projectID":"proj","projectWorktree":"/fixture","directory":"/fixture",
+            "sessions":1,"timeActive":60_000,"available":true
+        }))
+        .unwrap();
+        workspaces.apply_page(1, false, Ok((vec![entry], None)), false);
+        app.modal = Modal::Workspaces(Box::new(workspaces));
+        let now = Instant::now();
+        assert_eq!(
+            next_visual(&app, (160, 40), now),
+            Some(now + Duration::from_millis(59_980))
+        );
+    }
+
+    #[test]
+    fn review_tui_running_child_keeps_elapsed_time_on_idle_parent() {
+        let mut app = crate::browse::sample();
+        app.presentation_time = Some(10_020);
+        app.settings.update(&["animations"], json!(false)).unwrap();
+        app.sheets.view = crate::sheet::View::Focus;
+        app.rail.open = true;
+        app.rail.toggle_section(crate::rail::Section::Subagents);
+        let parent = app.id.clone().unwrap();
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(
+                parent.clone(),
+                true,
+                0,
+                Ok((
+                    json!({"data":[{
+                        "sessionID":"ses_worker", "parentID":parent, "description":"Worker",
+                        "state":"running", "time":{"created":1}
+                    }]}),
+                    Default::default(),
+                )),
+            ),
+        );
+        assert!(
+            crate::rail::render(&app, 50, 50., 60)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Worker"))
+        );
+        let now = Instant::now();
+        assert_eq!(
+            next_visual(&app, (160, 60), now),
+            Some(now + Duration::from_millis(980))
+        );
+        app.rail.toggle_section(crate::rail::Section::Subagents);
+        assert_eq!(next_visual(&app, (160, 60), now), None);
+    }
+
+    #[test]
+    fn stream_performance_static_session_sleeps_and_expiry_preempts_motion() {
+        let mut app = crate::browse::sample();
+        app.transcript.still = false;
+        app.presentation_time = Some(10_020);
+        let now = Instant::now();
+        let size = (110, 40);
+        assert_eq!(next_visual(&app, size, now), None);
+        app.transcript.running = true;
+        assert_eq!(
+            next_visual(&app, size, now),
+            Some(now + Duration::from_millis(230))
+        );
+        let until = now + Duration::from_millis(90);
+        app.quit_confirmation = Some((until, true));
+        assert_eq!(next_visual(&app, size, now), Some(until));
+        app.quit_confirmation = None;
+        app.settings.update(&["animations"], json!(false)).unwrap();
+        assert_eq!(
+            next_visual(&app, size, now),
+            Some(now + Duration::from_millis(980))
+        );
+        app.transcript.running = false;
+        assert_eq!(next_visual(&app, size, now), None);
+    }
 
     #[test]
     fn snapshot_retry_backoff_is_bounded_and_rearms_sync_at_the_deadline() {

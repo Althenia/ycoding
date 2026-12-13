@@ -587,6 +587,10 @@ pub struct TrackReceiver {
 }
 
 impl TrackReceiver {
+    pub fn queued_events(&self) -> (usize, usize) {
+        (self.durable.len(), self.delta.len())
+    }
+
     pub fn receipt_id(&self) -> Option<u64> {
         self.request_id.as_ref()?.get().copied()
     }

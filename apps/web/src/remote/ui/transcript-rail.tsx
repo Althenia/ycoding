@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, type JSX } from "solid-js"
+import { For, Show, createMemo, createSelector, createSignal, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import "./transcript-nav.css"
 
@@ -27,12 +27,26 @@ export type FolioDot = "done" | "running" | "failed"
 export type PromptTick = { readonly id: string; readonly text: string; readonly dots: readonly FolioDot[] }
 
 /** One tick per prompt with a dot for every event between it and the next prompt; events before the first prompt are dropped. */
-export function promptTicks<T>(items: readonly T[], prompt: (item: T) => { readonly id: string; readonly text: string } | undefined, events: (item: T) => readonly FolioDot[]): readonly PromptTick[] {
-  const heads = items.flatMap((item, index) => {
+export function promptTicks<T>(items: readonly T[], prompt: (item: T) => { readonly id: string; readonly text: string } | undefined, events: (item: T) => readonly FolioDot[], previous: readonly PromptTick[] = []): readonly PromptTick[] {
+  const ticks: PromptTick[] = []
+  let current: { readonly id: string; readonly text: string; readonly dots: FolioDot[] } | undefined
+  const finish = () => {
+    if (!current) return
+    const prior = previous[ticks.length]
+    const same = prior?.id === current.id && prior.text === current.text && prior.dots.length === current.dots.length && current.dots.every((dot, index) => prior.dots[index] === dot)
+    ticks.push(same ? prior : current)
+  }
+  for (const item of items) {
     const head = prompt(item)
-    return head ? [{ ...head, index }] : []
-  })
-  return heads.map((head, order) => ({ id: head.id, text: head.text, dots: items.slice(head.index + 1, heads[order + 1]?.index ?? items.length).flatMap(events) }))
+    if (!head) {
+      current?.dots.push(...events(item))
+      continue
+    }
+    finish()
+    current = { ...head, dots: [] }
+  }
+  finish()
+  return previous.length === ticks.length && ticks.every((tick, index) => tick === previous[index]) ? previous : ticks
 }
 
 export const FOLIO_DOTS = 5
@@ -69,6 +83,7 @@ export function PromptRail(props: { readonly prompts: readonly PromptTick[]; rea
   const [tooltipTop, setTooltipTop] = createSignal(0)
   const ids = createMemo(() => props.prompts.map((prompt) => prompt.id), [], { equals: (previous, next) => previous.length === next.length && previous.every((id, index) => id === next[index]) })
   const previews = createMemo(() => new Map(props.prompts.map((prompt) => [prompt.id, prompt] as const)))
+  const inView = createSelector<ReadonlySet<string>, string>(() => props.visible, (id, visible) => visible.has(id))
   const preview = (id: string) => promptPreview(previews().get(id)?.text ?? "")
   const dots = (id: string) => previews().get(id)?.dots ?? []
   let railSlot: HTMLDivElement | undefined
@@ -80,7 +95,12 @@ export function PromptRail(props: { readonly prompts: readonly PromptTick[]; rea
     <Show when={ids().length > 0}>
       <nav class="transcript-navigation__rail" aria-label="Conversation prompts">
         <header class="transcript-navigation__map-head"><span>Prompt map</span><span>{ids().length}</span></header>
-        <ol class="transcript-navigation__ticks"><For each={ids()}>{(id) => <li><button type="button" class="transcript-navigation__tick" classList={{ "transcript-navigation__tick--visible": props.visible.has(id) }} aria-label={`Go to prompt: ${preview(id)}`} aria-current={props.visible.has(id) ? "location" : undefined} onMouseEnter={(event) => revealPrompt(id, event.currentTarget)} onMouseLeave={(event) => { if (document.activeElement !== event.currentTarget) setHovered(undefined) }} onFocus={(event) => revealPrompt(id, event.currentTarget)} onBlur={() => setHovered(undefined)} onClick={() => props.onSelect(id)}><span class="transcript-navigation__tick-mark" aria-hidden="true" /><span class="transcript-navigation__tick-title" aria-hidden="true">{preview(id)}</span><Show when={dots(id).length > 0}><span class="transcript-navigation__dots" aria-hidden="true"><For each={dots(id).slice(-FOLIO_DOTS)}>{(dot) => <span class="transcript-navigation__dot" data-dot={dot} />}</For></span></Show></button></li>}</For></ol>
+        <ol class="transcript-navigation__ticks"><For each={ids()}>{(id) => {
+          const tick = createMemo(() => previews().get(id))
+          const title = createMemo(() => promptPreview(tick()?.text ?? ""))
+          const recent = createMemo(() => tick()?.dots.slice(-FOLIO_DOTS) ?? [])
+          return <li><button type="button" class="transcript-navigation__tick" classList={{ "transcript-navigation__tick--visible": inView(id) }} aria-label={`Go to prompt: ${title()}`} aria-current={inView(id) ? "location" : undefined} onMouseEnter={(event) => revealPrompt(id, event.currentTarget)} onMouseLeave={(event) => { if (document.activeElement !== event.currentTarget) setHovered(undefined) }} onFocus={(event) => revealPrompt(id, event.currentTarget)} onBlur={() => setHovered(undefined)} onClick={() => props.onSelect(id)}><span class="transcript-navigation__tick-mark" aria-hidden="true" /><span class="transcript-navigation__tick-title" aria-hidden="true">{title()}</span><Show when={recent().length > 0}><span class="transcript-navigation__dots" aria-hidden="true"><For each={recent()}>{(dot) => <span class="transcript-navigation__dot" data-dot={dot} />}</For></span></Show></button></li>
+        }}</For></ol>
       </nav>
       <Show when={hovered()}>{(id) => <div class="transcript-navigation__tooltip" role="tooltip" style={{ top: `${tooltipTop()}px` }}>{preview(id())}<Show when={folioSummary(dots(id()))}>{(summary) => <span class="transcript-navigation__tooltip-meta">{summary()}</span>}</Show></div>}</Show>
     </Show>

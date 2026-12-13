@@ -89,7 +89,10 @@ test("the phone Goal control keeps one width whether or not it shows an iteratio
 test("the status group carries no transient status slot and an in-flight goal shows its progress inside the Goal control", () => {
   expect(source).not.toMatch(/session-status__slot|goal-setting/)
   expect(sheet.rules.some((rule) => /session-status__slot|goal-setting/.test(rule.header))).toBe(false)
-  expect(baseRule('.session-status__goal-trigger:has(.session-status__goal-progress) > :not(.session-status__goal-progress)')).toMatchObject({ visibility: "hidden" })
+  expect(sheet.rules.filter(rule => rule.header.includes(".session-status__goal-trigger:has("))).toEqual([])
+  expect(source).toContain('data-goal-progress={requestLabel() ? "" : undefined}')
+  expect(source).toMatch(/<Show when=\{requestLabel\(\)\}>\s*<span class="session-status__goal-progress"/)
+  expect(baseRule('.session-status__goal-trigger[data-goal-progress] > :not(.session-status__goal-progress)')).toMatchObject({ visibility: "hidden" })
   expect(baseRule(".session-status__goal-progress")).toMatchObject({ position: "absolute", inset: "0" })
 })
 

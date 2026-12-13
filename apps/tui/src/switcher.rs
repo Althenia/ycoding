@@ -506,6 +506,10 @@ fn waiting(app: &App, session: &Value) -> bool {
         && field(session, "id").is_some_and(|id| app.switcher.waiting.contains(id))
 }
 
+pub(crate) fn moving(app: &App) -> bool {
+    !app.switcher.running.is_empty()
+}
+
 fn running(app: &App, session: &Value) -> bool {
     session["time"]["archived"].is_null()
         && field(session, "id").is_some_and(|id| app.switcher.running.contains(id))

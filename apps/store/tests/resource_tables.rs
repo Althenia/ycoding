@@ -2334,3 +2334,50 @@ fn an_aborted_cascade_leaves_every_link_and_payload_unchanged() {
     assert_eq!(after, before);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn projection_reports_request_owners_and_usage_keys_even_on_in_place_updates() {
+    let store = store();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    store.observe_projections(move |_, keys, _, _| {
+        sender.send(keys.to_vec()).unwrap();
+        true
+    });
+    let index = "session_provider_request_session_request_idx";
+    let owner = |n| {
+        (
+            index,
+            tuple_key(&[KeyPart::String(&"s".into()), KeyPart::I64(n)]),
+        )
+    };
+    let usage_key = (
+        resources::UsageTable::NAME,
+        resources::UsageTable::primary_key(&usage()),
+    );
+    for n in [0, 0, 1] {
+        store
+            .submit(move |tx| {
+                resources::RequestTable::put(tx, &request("request", n))?;
+                resources::UsageTable::put(tx, &usage())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let keys = receiver.try_recv().unwrap();
+        assert!(keys.contains(&usage_key));
+        assert!(keys.contains(&owner(0)));
+        assert!(keys.contains(&owner(n)));
+    }
+    store
+        .submit(|tx| {
+            tx.delete::<resources::RequestTable>(&resources::RequestTable::primary_key(&request(
+                "request", 1,
+            )))?;
+            tx.delete::<resources::UsageTable>(&resources::UsageTable::primary_key(&usage()))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let keys = receiver.try_recv().unwrap();
+    assert!(keys.contains(&owner(1)) && keys.contains(&usage_key));
+}

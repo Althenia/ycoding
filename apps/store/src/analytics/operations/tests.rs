@@ -806,3 +806,109 @@ fn provider_context_cohorts_separate_auth_and_guidance_without_account_labels() 
         ]
     );
 }
+
+#[test]
+fn stream_performance_commit_phases_have_distinct_histories() {
+    let root = Root::new();
+    let start = 10 * DAY_MS;
+    let mut db = root.open("1.0.0", "test", start);
+    for label in [
+        "store_commit_receipt_micros",
+        "store_dispatch_micros",
+        "store_observer_lag_micros",
+    ] {
+        let metric = Metric::parse(label).unwrap();
+        assert_ne!(metric, Metric::StoreWriteMicros);
+        assert_eq!(metric.unit(), "microseconds");
+        assert_eq!(metric.as_str(), label);
+        append(
+            &mut db,
+            (1..=100).map(|n| sample(metric, start + n, n, Outcome::Ok, 0)),
+        );
+    }
+    let report = db.report(start + 100, 0).unwrap();
+    assert_eq!(report.rows.len(), 3);
+    for row in report.rows {
+        assert_eq!(row.samples, 100);
+        assert!((row.p99.unwrap() - 99.01).abs() < 1e-10);
+    }
+}
+
+thread_local! {
+    static PHASES: std::cell::RefCell<Vec<Metric>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record_phase(metric: Metric) {
+    if matches!(
+        metric,
+        Metric::StoreObserverLagMicros
+            | Metric::StoreDispatchMicros
+            | Metric::StoreCommitReceiptMicros
+    ) {
+        PHASES.with_borrow_mut(|phases| {
+            if phases.len() == 2 {
+                phases.remove(0);
+            }
+            phases.push(metric);
+        });
+    }
+}
+
+#[test]
+fn stream_performance_receipt_sample_precedes_waker_and_observer_runs() {
+    use std::{
+        pin::Pin,
+        task::{Context, Wake, Waker},
+    };
+    struct Woken(mpsc::Sender<Vec<Metric>>);
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.send(PHASES.take()).unwrap();
+        }
+    }
+    let store = crate::Store::disposable(
+        crate::Options::core(),
+        crate::native::catalog(crate::native::DatabaseKind::Core),
+        crate::Metadata::new([3; 16], 1),
+    )
+    .unwrap();
+    let (delivered, received) = mpsc::channel();
+    store.observe_events(move |_| delivered.send(PHASES.take()).is_ok());
+    let (release, blocked) = mpsc::channel();
+    let mut receipt = store
+        .submit(move |tx| {
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            crate::session::append(
+                tx,
+                &crate::session::NewEvent {
+                    id: "sample".into(),
+                    aggregate_id: "session".into(),
+                    created: 1,
+                    type_: "test.event.1".into(),
+                    data: ycoding_schema::JsonValue::Null,
+                },
+                None,
+            )
+        })
+        .unwrap();
+    let (send, woken) = mpsc::channel();
+    let waker = Waker::from(Arc::new(Woken(send)));
+    assert!(
+        Pin::new(&mut receipt)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        woken.recv_timeout(Duration::from_secs(5)).unwrap(),
+        [
+            Metric::StoreDispatchMicros,
+            Metric::StoreCommitReceiptMicros
+        ]
+    );
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        [Metric::StoreObserverLagMicros]
+    );
+    store.shutdown().unwrap();
+}

@@ -137,22 +137,24 @@ impl Service {
             .into_iter()
             .map(|entry| entry.message)
             .collect::<Vec<_>>();
-        let accounts = resolved
-            .account_identity
-            .as_deref()
-            .map(|digest| self.store.provider_accounts(id, digest))
-            .transpose()
-            .map_err(Error::Store)?
-            .unwrap_or_default();
-        let states = self
-            .store
-            .provider_states(
-                id,
-                &resolved.model.provider.0,
-                &resolved.selection.id,
-                &accounts,
-            )
-            .map_err(Error::Store)?;
+        let store = self.store.clone();
+        let owner = id.clone();
+        let account = resolved.account_identity.clone();
+        let provider = resolved.model.provider.0.clone();
+        let model = resolved.selection.id.clone();
+        let lookup = super::read_pipeline::read_rows(move || {
+            let accounts = account
+                .as_deref()
+                .map(|digest| store.provider_accounts(&owner, digest))
+                .transpose()?
+                .unwrap_or_default();
+            let states = store.provider_states(&owner, &provider, &model, &accounts)?;
+            Ok((accounts, states))
+        });
+        let (accounts, states) = futures_util::select_biased! {
+            _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled),
+            result = lookup.fuse() => result.map_err(Error::Store)?,
+        };
         let replay = Replay {
             model: selected,
             metadata_key: resolved

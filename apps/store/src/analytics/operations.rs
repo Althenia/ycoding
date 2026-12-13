@@ -85,6 +85,9 @@ labels!(Metric {
     ProjectionWorkMicros => "projection_work_micros",
     StoreReadMicros => "store_read_micros",
     StoreWriteMicros => "store_write_micros",
+    StoreCommitReceiptMicros => "store_commit_receipt_micros",
+    StoreDispatchMicros => "store_dispatch_micros",
+    StoreObserverLagMicros => "store_observer_lag_micros",
     StoreBytes => "store_bytes",
     AgentTask => "agent_task",
     ToolMicros => "tool_micros",
@@ -336,6 +339,9 @@ impl Metric {
             | Self::ProjectionWorkMicros
             | Self::StoreReadMicros
             | Self::StoreWriteMicros
+            | Self::StoreCommitReceiptMicros
+            | Self::StoreDispatchMicros
+            | Self::StoreObserverLagMicros
             | Self::ToolMicros
             | Self::RecallMicros
             | Self::CompactionMicros
@@ -454,6 +460,9 @@ impl Metric {
             Self::StoreCommitOverlap
             | Self::StoreReadMicros
             | Self::StoreWriteMicros
+            | Self::StoreCommitReceiptMicros
+            | Self::StoreDispatchMicros
+            | Self::StoreObserverLagMicros
             | Self::StoreBytes => IncidentClass::Store,
             Self::RecallQueryEmbeddingMicros
             | Self::RecallSemanticScoringMicros
@@ -553,6 +562,8 @@ pub fn latest() -> Option<Arc<Report>> {
 }
 
 pub fn record(metric: Metric, value: u64, outcome: Outcome) {
+    #[cfg(test)]
+    tests::record_phase(metric);
     record_workload(metric, value, outcome, 0, 0);
 }
 

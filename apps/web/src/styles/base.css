@@ -56,7 +56,7 @@ html {
   cursor: var(--yc-cursor-action);
 }
 
-:where(a[href], button, summary, [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], label:has(input[type="checkbox"], input[type="radio"])) * {
+:where(a[href], button, summary, [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"]) * {
   cursor: inherit;
 }
 
@@ -110,7 +110,7 @@ dialog[inert]::backdrop {
   cursor: var(--yc-cursor-disabled);
 }
 
-:where(:disabled:not(fieldset), [aria-disabled="true"], label:has(:disabled), [inert]) * {
+:where(:disabled:not(fieldset), [aria-disabled="true"], [inert]) * {
   cursor: inherit;
 }
 

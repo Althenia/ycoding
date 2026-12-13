@@ -1018,7 +1018,7 @@ impl Feed {
         subscriber_limit: usize,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Subscriber, u64), ResumeError> {
-        if self.0.observation.get().is_none() || !self.0.wakes.available() {
+        if self.0.observation.get().is_none() {
             return Err(ResumeError::Capacity);
         }
         let max_bytes = self.0.max_subscriber_bytes;
@@ -1057,6 +1057,9 @@ impl Feed {
             } else {
                 VecDeque::new()
             };
+            if !self.0.wakes.available() {
+                return Err(ResumeError::Capacity);
+            }
             let id = state.next_entry;
             state.next_entry += 1;
             state.entries.insert(
@@ -1549,6 +1552,20 @@ mod tests {
         }
         assert_eq!(durable_items.len(), 1);
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn rejected_subscription_leaves_no_worker_behind() {
+        let store = disposable_store();
+        let feed = Feed::attach_internal(&store.client(), 10, 10, 512, 512, UsagePublisher::new());
+        assert!(matches!(
+            feed.subscribe(Scope::Global, Some(20), || {}),
+            Err(ResumeError::Ahead { .. })
+        ));
+        assert_eq!(feed.0.wakes.workers(), 0);
+        let subscriber = feed.subscribe(Scope::Global, None, || {}).unwrap();
+        assert_eq!(feed.0.wakes.workers(), 1);
+        drop(subscriber);
     }
 
     #[test]

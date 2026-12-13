@@ -5,13 +5,17 @@ use super::{
     usage_activity,
     usage_attribution::{self, Attribution},
 };
-use std::{ops::Bound, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+    sync::{Arc, Mutex, PoisonError},
+};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, model,
     provider_request, session, stringify_json, token_usage, usage_anchor,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
+    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     resources::{
         DiagnosticRequest, DiagnosticRequestTable, Request, RequestTable, Usage,
         UsageAnalyticsRequest, UsageAnalyticsRequestTable, UsageTable,
@@ -19,6 +23,182 @@ use ycoding_store::{
     session::{Document, JobTable, SessionTable, TaskTable},
     tuple_key,
 };
+
+pub(super) const REQUEST_ORDER: &str = "session_provider_request_session_request_idx";
+
+const MAX_REQUEST_CHANGES: usize = 128;
+
+pub(super) struct Accounts {
+    index: Mutex<AccountIndex>,
+    changed: Mutex<Vec<i64>>,
+}
+
+type AccountBinding = (LosslessString, LosslessString);
+
+#[derive(Default)]
+struct AccountIndex {
+    requests: BTreeMap<i64, AccountBinding>,
+    assistants: BTreeMap<AccountBinding, usize>,
+    bytes: usize,
+}
+
+impl AccountIndex {
+    fn replace(&mut self, number: i64, mapping: Option<AccountBinding>) {
+        if self.requests.get(&number) == mapping.as_ref() {
+            return;
+        }
+        if let Some(previous) = self.requests.remove(&number) {
+            let count = self.assistants.get_mut(&previous).expect("indexed account");
+            self.bytes -= previous.0.heap_bytes() + previous.1.heap_bytes();
+            *count -= 1;
+            if *count == 0 {
+                self.assistants.remove(&previous);
+            }
+        }
+        if let Some(binding) = mapping {
+            self.bytes += binding.0.heap_bytes() + binding.1.heap_bytes();
+            *self.assistants.entry(binding.clone()).or_default() += 1;
+            self.requests.insert(number, binding);
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.bytes * 2
+            + (self.requests.len() + self.assistants.len()) * size_of::<(i64, AccountBinding)>() * 2
+            + MAX_REQUEST_CHANGES * size_of::<i64>()
+    }
+
+    fn load(snapshot: &Snapshot, session: &session::Id) -> Result<Self, Error> {
+        let mut index = Self::default();
+        let mut after = None;
+        loop {
+            let page = ycoding_store::resources::requests(
+                snapshot,
+                session.as_lossless(),
+                IndexOrder::Ascending,
+                after.as_ref(),
+                128,
+            )?;
+            let done = page.len() < 128;
+            after = page.last().map(|row| row.cursor.clone());
+            for entry in page {
+                let row = entry.record;
+                index.replace(
+                    row.request,
+                    row.connection_identity_digest.zip(row.assistant_message_id),
+                );
+            }
+            if done {
+                break;
+            }
+        }
+        Ok(index)
+    }
+
+    fn refresh(
+        &mut self,
+        snapshot: Snapshot,
+        owner: &session::Id,
+        observed: u64,
+        mut changes: Vec<i64>,
+    ) -> Result<(), Error> {
+        if snapshot.projection_position() != Some(observed) {
+            *self = Self::load(&snapshot, owner)?;
+            return Ok(());
+        }
+        changes.sort_unstable();
+        changes.dedup();
+        let updates = changes
+            .into_iter()
+            .map(|number| {
+                let row = ycoding_store::resources::request_by_number(
+                    &snapshot,
+                    owner.as_lossless(),
+                    number,
+                )?;
+                Ok((
+                    number,
+                    row.and_then(|row| {
+                        row.connection_identity_digest.zip(row.assistant_message_id)
+                    }),
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        drop(snapshot);
+        for (number, mapping) in updates {
+            self.replace(number, mapping);
+        }
+        Ok(())
+    }
+}
+
+impl Accounts {
+    pub(super) fn load(snapshot: &Snapshot, session: &session::Id) -> Result<Self, Error> {
+        Ok(Self {
+            index: Mutex::new(AccountIndex::load(snapshot, session)?),
+            changed: Mutex::default(),
+        })
+    }
+
+    pub(super) fn weight(&self) -> usize {
+        self.index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .weight()
+    }
+
+    pub(super) fn observe(&self, owner: &session::Id, keys: &[(&'static str, Vec<u8>)]) -> bool {
+        let prefix = key(owner.as_lossless());
+        let mut changed = self.changed.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, raw) in keys.iter().filter(|(name, _)| *name == REQUEST_ORDER) {
+            let Some(suffix) = raw.strip_prefix(prefix.as_slice()) else {
+                continue;
+            };
+            let Some(bytes) = suffix
+                .strip_prefix(&[2])
+                .and_then(|bytes| bytes.try_into().ok())
+            else {
+                return false;
+            };
+            if changed.len() == MAX_REQUEST_CHANGES {
+                return false;
+            }
+            changed.push(i64::from_be_bytes(bytes) ^ i64::MIN);
+        }
+        true
+    }
+
+    pub(super) fn matching(
+        &self,
+        client: &Client,
+        owner: &session::Id,
+        digest: &str,
+        observed: u64,
+        admit: impl FnOnce(usize),
+    ) -> Result<BTreeSet<LosslessString>, Error> {
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        let changes = self
+            .changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !changes.is_empty() {
+            let count = changes.len();
+            index.refresh(client.snapshot()?, owner, observed, changes)?;
+            self.changed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain(..count);
+            admit(index.weight());
+        }
+        Ok(index
+            .assistants
+            .range((LosslessString::from(digest), LosslessString::from(""))..)
+            .take_while(|((account, _), _)| account.as_str() == Some(digest))
+            .map(|((_, assistant), _)| assistant.clone())
+            .collect())
+    }
+}
 
 #[derive(Clone)]
 pub struct Begin {
@@ -38,7 +218,18 @@ pub(crate) fn summary_in(
     let prefix = key(id.as_lossless());
     let end = super::usage_read::upper(&prefix);
     let mut after = None;
-    let mut rows = Vec::new();
+    let mut models = Vec::new();
+    let mut logical = 0i64;
+    let mut physical = 0i64;
+    let mut helpers = 0i64;
+    let mut continued = 0i64;
+    let mut fallback = 0i64;
+    let mut input = 0i64;
+    let mut output = 0i64;
+    let mut reasoning = 0i64;
+    let mut cache_read = 0i64;
+    let mut cache_write = 0i64;
+    let mut cost = None;
     loop {
         let page = snapshot.scan::<UsageTable>(
             after
@@ -57,15 +248,26 @@ pub(crate) fn summary_in(
             KeyPart::String(&last.model_key),
         ]));
         let finished = page.len() < 128;
-        rows.extend(page);
+        for row in page {
+            logical += row.logical;
+            physical += row.physical;
+            helpers += row.helpers;
+            continued += row.continued;
+            fallback += row.fallback;
+            input += row.input;
+            output += row.output;
+            reasoning += row.reasoning;
+            cache_read += row.cache_read;
+            cache_write += row.cache_write;
+            if let Some(amount) = row.cost {
+                *cost.get_or_insert(0.0) += amount;
+            }
+            models.push((row.model.domain()?, row));
+        }
         if finished {
             break;
         }
     }
-    let mut models = rows
-        .iter()
-        .map(|row| Ok((row.model.domain()?, row)))
-        .collect::<Result<Vec<_>, Error>>()?;
     let compare = |left: &LosslessString, right: &LosslessString| {
         crate::platform::filesystem::collation::compare(
             &left.code_units().collect::<Vec<_>>(),
@@ -123,24 +325,17 @@ pub(crate) fn summary_in(
             )
             .finish()
     };
-    let sum = |value: fn(&Usage) -> i64| rows.iter().map(value).sum::<i64>() as f64;
     let last = newest_request(snapshot, "session_diagnostic_request_step_idx", &prefix)?;
     let last = last.as_ref();
     provider_request::Summary::decode(
         &ObjectEncoder::new()
             .field("scope", &JsonValue::String("session".into()))
-            .field("logical", &sum(|row| row.logical))
-            .field("physical", &sum(|row| row.physical))
-            .field("helpers", &sum(|row| row.helpers))
-            .field("continued", &sum(|row| row.continued))
-            .field("fallback", &sum(|row| row.fallback))
-            .optional(
-                "cost",
-                &rows
-                    .iter()
-                    .any(|row| row.cost.is_some())
-                    .then(|| rows.iter().filter_map(|row| row.cost).sum::<f64>()),
-            )
+            .field("logical", &(logical as f64))
+            .field("physical", &(physical as f64))
+            .field("helpers", &(helpers as f64))
+            .field("continued", &(continued as f64))
+            .field("fallback", &(fallback as f64))
+            .optional("cost", &cost)
             .optional(
                 "models",
                 &(!models.is_empty()).then(|| {
@@ -174,13 +369,7 @@ pub(crate) fn summary_in(
             )
             .field(
                 "tokens",
-                &tokens(
-                    rows.iter().map(|row| row.input).sum(),
-                    rows.iter().map(|row| row.output).sum(),
-                    rows.iter().map(|row| row.reasoning).sum(),
-                    rows.iter().map(|row| row.cache_read).sum(),
-                    rows.iter().map(|row| row.cache_write).sum(),
-                ),
+                &tokens(input, output, reasoning, cache_read, cache_write),
             )
             .optional(
                 "latestInvalidation",
@@ -325,33 +514,8 @@ impl Service {
         &self,
         session: &session::Id,
         digest: &str,
-    ) -> Result<std::collections::BTreeSet<LosslessString>, Error> {
-        let snapshot = self.client.snapshot()?;
-        let mut accounts = std::collections::BTreeSet::new();
-        let mut after = None;
-        loop {
-            let page = ycoding_store::resources::requests(
-                &snapshot,
-                session.as_lossless(),
-                IndexOrder::Ascending,
-                after.as_ref(),
-                128,
-            )?;
-            let Some(last) = page.last() else {
-                return Ok(accounts);
-            };
-            after = Some(last.cursor.clone());
-            accounts.extend(page.into_iter().filter_map(|entry| {
-                (entry
-                    .record
-                    .connection_identity_digest
-                    .as_ref()
-                    .and_then(|value| value.as_str())
-                    == Some(digest))
-                .then_some(entry.record.assistant_message_id)
-                .flatten()
-            }));
-        }
+    ) -> Result<BTreeSet<LosslessString>, Error> {
+        self.pipeline.accounts(&self.client, session, digest)
     }
 
     pub async fn begin_provider_request(&self, begin: &Begin) -> Result<Pending, Error> {
@@ -403,7 +567,7 @@ impl Service {
                 let mut after = None;
                 loop {
                     let page = tx.index_range::<RequestTable>(
-                        "session_provider_request_session_request_idx",
+                        REQUEST_ORDER,
                         IndexQuery {
                             lower: Bound::Unbounded,
                             upper: Bound::Unbounded,

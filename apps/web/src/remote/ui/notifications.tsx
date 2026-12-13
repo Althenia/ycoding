@@ -271,20 +271,20 @@ export function ToastLayer(props: { readonly sessionID: string | undefined; read
     })
   })
   const outcomes = createMemo(() => (remote.state().mutationToasts ?? []).filter((toast) => toast.sessionID === props.sessionID).reverse().slice(0, maxToasts))
-  let layer: HTMLElement | undefined
-  const clearHeader = () => {
-    const bottoms = Array.from(document.querySelectorAll("[data-toast-clearance]"), (element) => element.getBoundingClientRect().bottom)
-    if (bottoms.length > 0) layer?.style.setProperty("--yc-toast-offset", `${Math.max(...bottoms)}px`)
+  const measureLayer = (layer: HTMLElement) => {
+    const clearHeader = () => {
+      const bottoms = Array.from(document.querySelectorAll("[data-toast-clearance]"), (element) => element.getBoundingClientRect().bottom)
+      if (bottoms.length > 0) layer.style.setProperty("--yc-toast-offset", `${Math.max(...bottoms)}px`)
+    }
+    createEffect(() => {
+      if (outcomes().length + queue().length > 0) clearHeader()
+    })
+    window.addEventListener("resize", clearHeader)
+    onCleanup(() => window.removeEventListener("resize", clearHeader))
   }
-  createEffect(() => {
-    outcomes().length + queue().length
-    clearHeader()
-  })
-  window.addEventListener("resize", clearHeader)
-  onCleanup(() => window.removeEventListener("resize", clearHeader))
   return (
     <Show when={outcomes().length + queue().length > 0}>
-      <aside ref={layer} class="yc-toasts" role="status" aria-live="polite" aria-label="Toasts">
+      <aside ref={measureLayer} class="yc-toasts" role="status" aria-live="polite" aria-label="Toasts">
         <For each={outcomes()}>{(toast) => <OutcomeToast toast={toast} />}</For>
         <For each={queue().slice(0, maxToasts - outcomes().length).map((entry) => entry.id)}>{(id) => <NoticeToast notification={() => remote.state().notifications.find((entry) => entry.id === id) ?? queue().find((entry) => entry.id === id)!} onOpenSession={props.onOpenSession} onDismiss={(dismissed) => setQueue((current) => current.filter((entry) => entry.id !== dismissed))} />}</For>
       </aside>

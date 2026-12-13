@@ -978,7 +978,18 @@ async fn webtransport_stalled_delta_reader_does_not_block_durable_or_sibling_tra
     for ordinal in 0..5u64 {
         assert!(noisy_pub.send(frame(ordinal, 256)));
     }
-    sleep(Duration::from_millis(50)).await;
+    timeout(WAIT, async {
+        for probe in 5u64.. {
+            let (durable, delta) = noisy_rx.queued_events();
+            if durable >= 5 && delta > 0 {
+                break;
+            }
+            assert!(responder.send(frame(probe, 128)));
+            expect_frames(&mut initiator, probe..probe + 1, 128).await;
+        }
+    })
+    .await
+    .expect("durable frames must reach the receiver while the delta queue is unread");
     for ordinal in 0..5u64 {
         assert_eq!(
             next_track_event(&mut noisy_rx).await,

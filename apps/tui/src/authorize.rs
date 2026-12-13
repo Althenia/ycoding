@@ -511,6 +511,15 @@ pub(crate) fn due(authorize: &mut Authorize) -> Option<crate::services::Request>
     Some(wrap_request(request))
 }
 
+pub(crate) fn poll_at(authorize: &Authorize) -> Option<Instant> {
+    let poll = match &authorize.step {
+        Step::Auto(auto) => &auto.poll,
+        Step::Command(step) => &step.poll,
+        _ => return None,
+    };
+    poll.next.filter(|_| !poll.busy)
+}
+
 fn ready(poll: &Poll) -> bool {
     !poll.busy && poll.next.is_none_or(|next| Instant::now() >= next)
 }

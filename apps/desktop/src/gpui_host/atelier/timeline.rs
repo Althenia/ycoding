@@ -63,10 +63,11 @@ fn thread(window: &mut Window, points: &[(f32, f32)], color: u32, glow: bool) {
     stroke_line(window, points, 1.25, rgb(color).into());
 }
 
-fn tip(window: &mut Window, from: (f32, f32), to: (f32, f32), color: u32, motion: Motion) {
+fn tip(window: &mut Window, from: (f32, f32), to: (f32, f32), color: u32, motion: Motion) -> bool {
     let reach = to.1 - from.1;
-    if reach <= 0. {
-        return;
+    let mask = window.content_mask().bounds.dilate(px(14.));
+    if reach <= 0. || px(to.1) < mask.top() || px(from.1) > mask.bottom() {
+        return false;
     }
     stroke_line(
         window,
@@ -91,6 +92,7 @@ fn tip(window: &mut Window, from: (f32, f32), to: (f32, f32), color: u32, motion
         shell::alpha(color, 0.12 + 0.16 * motion.breath),
     );
     disc(window, to, 3.6, rgb(color).into());
+    true
 }
 
 fn fork_curve(from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
@@ -110,7 +112,8 @@ fn paint_graph(
     tops: &[f32],
     palette: ShellPalette,
     motion: Motion,
-) {
+) -> bool {
+    let mut active = false;
     #[cfg(feature = "visual-fixture")]
     super::super::visual_fixture::record_paint("timeline");
     let origin = (f32::from(bounds.left()), f32::from(bounds.top()));
@@ -147,7 +150,7 @@ fn paint_graph(
             false,
         );
         if line.running {
-            tip(
+            active |= tip(
                 window,
                 at(root, solid),
                 at(root, bottom),
@@ -196,7 +199,7 @@ fn paint_graph(
                     .max();
                 let solid = row_y(last.unwrap_or(lane.fork));
                 thread(window, &[at(x, begin), at(x, solid)], color, true);
-                tip(window, at(x, solid), at(x, bottom), color, motion);
+                active |= tip(window, at(x, solid), at(x, bottom), color, motion);
             }
         }
     }
@@ -206,6 +209,11 @@ fn paint_graph(
         let x = lane_x(row.lane);
         let y = row_y(index);
         let node = at(x, y);
+        let mask = window.content_mask().bounds.dilate(px(16.));
+        if px(node.1) < mask.top() || px(node.1) > mask.bottom() {
+            continue;
+        }
+        active |= row.event == Event::Gate;
         let state_color = row
             .state
             .map_or(palette.secondary_ink, |state| color_of(state, palette));
@@ -261,6 +269,7 @@ fn paint_graph(
             Event::Reply => disc(window, node, 4.5, rgb(palette.ink).into()),
         }
     }
+    active
 }
 
 fn kicker_color(event: Event, state: Option<Phase>, palette: ShellPalette) -> u32 {
@@ -302,13 +311,23 @@ impl Desktop {
         let tops = Rc::new(RefCell::new(vec![0.; line.rows.len()]));
         let positions = tops.clone();
         let graph = Rc::new(line.clone());
+        let visible = Rc::new(Cell::new(false));
+        let painted = visible.clone();
         let painter = move |motion: Motion| {
+            let active = painted.clone();
             let graph = graph.clone();
             let positions = positions.clone();
             drawing(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    paint_graph(window, bounds, &graph, &positions.borrow(), palette, motion);
+                    active.set(paint_graph(
+                        window,
+                        bounds,
+                        &graph,
+                        &positions.borrow(),
+                        palette,
+                        motion,
+                    ));
                 },
             )
             .absolute()
@@ -317,8 +336,8 @@ impl Desktop {
         let threads = if animate {
             let frame = painter.clone();
             motion::pulse(
-                painter(CALM),
                 ElementId::Name(format!("timeline-threads-{unit}").into()),
+                Some(visible),
                 move |delta| {
                     frame(Motion {
                         progress: 1.,

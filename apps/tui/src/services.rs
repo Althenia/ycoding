@@ -82,6 +82,10 @@ pub(crate) struct RemoteState {
 }
 
 impl RemoteState {
+    pub(crate) fn unchanged(&self, response: &Response) -> bool {
+        matches!(response, Response::Remote(_, None, Ok(value)) if value == &self.status && self.read_failure.is_none() && !self.enabling)
+    }
+
     fn state(&self) -> &str {
         wire::field(&self.status, "state").unwrap_or("off")
     }
@@ -765,6 +769,14 @@ impl Dots {
         }
         Request::Dots(serial, op)
     }
+}
+
+pub(crate) fn dots_refresh_at(app: &mut App) -> Option<Instant> {
+    if !app.online || app.services.dots_write.is_some() {
+        return None;
+    }
+    let dots = current_dots(&mut app.modal)?;
+    dots.refresh_at.filter(|_| dots.request.is_none())
 }
 
 pub(crate) fn dots_due(app: &mut App) -> Option<Request> {

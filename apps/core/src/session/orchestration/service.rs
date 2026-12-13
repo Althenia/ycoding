@@ -56,9 +56,10 @@ const RESTART_LOST: &str =
 
 const AUTO_VIA: &str = "auto-answer";
 
-type ReconciliationStates = BTreeMap<usize, Weak<maitake_sync::Mutex<bool>>>;
+type ReconciliationState = maitake_sync::Mutex<Option<BTreeSet<(LosslessString, i64)>>>;
+type ReconciliationStates = BTreeMap<usize, Weak<ReconciliationState>>;
 
-fn reconciliation_state(client: &ycoding_store::Client) -> Arc<maitake_sync::Mutex<bool>> {
+fn reconciliation_state(client: &ycoding_store::Client) -> Arc<ReconciliationState> {
     static STATES: OnceLock<Mutex<ReconciliationStates>> = OnceLock::new();
     let mut states = STATES
         .get_or_init(Mutex::default)
@@ -69,7 +70,7 @@ fn reconciliation_state(client: &ycoding_store::Client) -> Arc<maitake_sync::Mut
     if let Some(state) = states.get(&key).and_then(Weak::upgrade) {
         return state;
     }
-    let state = Arc::new(maitake_sync::Mutex::new(false));
+    let state = Arc::new(maitake_sync::Mutex::new(None));
     states.insert(key, Arc::downgrade(&state));
     let retained = state.clone();
     client.observe_shutdown(move || drop(retained));
@@ -292,7 +293,7 @@ pub struct Service {
     autonomy: autonomy::Service,
     locks: Arc<Mutex<BTreeMap<LosslessString, Arc<maitake_sync::Mutex<()>>>>>,
     held: Arc<Mutex<BTreeMap<LosslessString, Reservation>>>,
-    reconciled: Arc<maitake_sync::Mutex<bool>>,
+    reconciled: Arc<ReconciliationState>,
     reviews: Option<crate::tools::policy::Reviews>,
     locate_questions: Option<LocateQuestions>,
     reviewed_questions: Arc<Mutex<BTreeSet<(LosslessString, LosslessString)>>>,
@@ -431,18 +432,10 @@ impl Service {
                 "Wait for the child's lifecycle transition before selecting a model".into(),
             ));
         }
-        if let Some(owner_pid) = row.owner_pid {
-            let owner = ledger::current_owner();
-            let foreign = owner.is_none_or(|owner| {
-                i64::from(owner.pid) != owner_pid
-                    || row.owner_started.as_ref().map(LosslessString::as_str)
-                        != Some(Some(owner.started.as_str()))
-            });
-            if foreign {
-                return Err(Error::Conflict(
-                    "The child is owned by another runtime process".into(),
-                ));
-            }
+        if !ledger::locally_owned(&row) {
+            return Err(Error::Conflict(
+                "The child is owned by another runtime process".into(),
+            ));
         }
         let parent = self
             .sessions
@@ -929,7 +922,7 @@ impl Service {
         )?;
         let wake = self.admit(child_id, message_id, input, caused_by).await?;
         if state == "running" {
-            if wake {
+            if wake && ledger::locally_owned(&row) {
                 self.execution.wake(child_id)?;
             }
             if !self
@@ -1202,10 +1195,32 @@ impl Service {
         };
         let event_id = random_event_id()?.as_lossless().clone();
         let question = question_id.0.clone();
+        let unresolved = ycoding_store::Error::Domain {
+            kind: "question_ownership",
+            message: "Wait for the child's previous execution to settle before answering",
+        };
+        let local = row.owner_pid.is_some() && ledger::locally_owned(row);
+        if !local
+            && row.owner_pid.is_some()
+            && !ledger::observe(ledger::owner_pids([row]))
+                .await
+                .is_ok_and(|snapshot| snapshot.task_owner(row) == ledger::Owner::Absent)
+        {
+            return Err(unresolved);
+        }
+        let owner_pid = row.owner_pid;
+        let owner_started = row.owner_started.clone();
         self.sessions
             .client
             .submit(move |tx| {
                 let child = child_id.as_lossless();
+                let task = tx.get::<TaskTable>(&key(child))?;
+                if task.as_ref().is_some_and(|task| {
+                    task.owner_pid != owner_pid || task.owner_started != owner_started
+                }) || (!local && crate::session::execution::interrupted::open(tx, child)?)
+                {
+                    return Err(tx.reject(unresolved));
+                }
                 if let Some(automatic) = &automatic {
                     let authority = match autonomy::inherited_in_tx(tx, &child_id) {
                         Ok(authority) => Some(authority),
@@ -1234,7 +1249,6 @@ impl Service {
                     .get::<SessionTable>(&key(child))?
                     .and_then(|row| row.model)
                     .map(|document| document.value().clone());
-                let task = tx.get::<TaskTable>(&key(child))?;
                 let open = task.as_ref().is_some_and(|task| {
                     task.state.as_str() == Some("waiting")
                         && task.question_id.as_ref() == Some(&question)
@@ -1760,7 +1774,7 @@ impl Service {
             }
             Err(error) if review_fold::is_changed(&error) => escalated("stale-assessment"),
             Err(ycoding_store::Error::Domain {
-                kind: "authority_changed",
+                kind: "authority_changed" | "question_ownership",
                 ..
             }) => escalated("stale-assessment"),
             Err(ycoding_store::Error::Domain {
@@ -2114,8 +2128,7 @@ impl Service {
         &self,
         processes: Option<&ledger::ProcessSnapshot>,
     ) -> Result<usize, Error> {
-        self.reconcile_stale_inner(processes, ledger::processes)
-            .await
+        self.reconcile_stale_inner(processes, ledger::observe).await
     }
 
     pub async fn reconcile_stale_with_processes<P, F>(&self, processes: P) -> Result<usize, Error>
@@ -2123,7 +2136,8 @@ impl Service {
         P: FnOnce() -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
-        self.reconcile_stale_inner(None, |_| processes()).await
+        self.reconcile_stale_inner(None, |_| async move { processes().await.map(Into::into) })
+            .await
     }
 
     async fn reconcile_stale_inner<P, F>(
@@ -2133,17 +2147,30 @@ impl Service {
     ) -> Result<usize, Error>
     where
         P: FnOnce(std::collections::BTreeSet<u32>) -> F,
-        F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
+        F: std::future::Future<Output = std::io::Result<ledger::ProcessSnapshot>>,
     {
-        let mut reconciled = self.reconciled.lock().await;
-        if *reconciled {
+        let mut remaining = self.reconciled.lock().await;
+        if remaining.as_ref().is_some_and(BTreeSet::is_empty) {
             return Ok(0);
         }
+        let retry = remaining.clone();
         let client = self.sessions.client.clone();
         let rows = crate::exec::spawn_blocking(
             move || -> Result<Vec<ycoding_store::session::Task>, ycoding_store::Error> {
-                let mut rows = client
-                    .snapshot()?
+                let snapshot = client.snapshot()?;
+                if let Some(retry) = retry {
+                    let mut rows = Vec::new();
+                    for (id, revision) in retry {
+                        if let Some(row) = snapshot.get::<TaskTable>(&key(&id))?
+                            && row.revision == revision
+                            && ACTIVE.contains(&state_of(&row).as_str())
+                        {
+                            rows.push(row);
+                        }
+                    }
+                    return Ok(rows);
+                }
+                let mut rows = snapshot
                     .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
                     .into_iter()
                     .filter(|row| ACTIVE.contains(&state_of(row).as_str()))
@@ -2155,12 +2182,12 @@ impl Service {
         .await
         .map_err(|_| ycoding_store::Error::Rejected("stale task scan failed"))??;
         if rows.is_empty() {
-            *reconciled = true;
+            *remaining = Some(BTreeSet::new());
             return Ok(0);
         }
         let owned;
-        let snapshot: &[ledger::Process] = match snapshot {
-            Some(snapshot) => snapshot.as_slice(),
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
             None => match processes(ledger::owner_pids(&rows)).await {
                 Ok(snapshot) => {
                     owned = snapshot;
@@ -2170,33 +2197,68 @@ impl Service {
                     tracing::warn!(
                         "could not list processes; active child tasks were not reconciled"
                     );
+                    *remaining = Some(
+                        rows.into_iter()
+                            .map(|row| (row.session_id, row.revision))
+                            .collect(),
+                    );
                     return Ok(0);
                 }
             },
         };
         let mut lost = 0;
+        let mut deferred = BTreeSet::new();
         for row in &rows {
-            if (row.state.as_str() == Some("waiting")
+            if row.state.as_str() == Some("waiting")
                 && row.question_id.is_some()
                 && row.question.is_some()
-                && row.question_time.is_some())
-                || ledger::alive(snapshot, row.owner_pid, row.owner_started.as_ref())
+                && row.question_time.is_some()
             {
                 continue;
             }
+            match snapshot.task_owner(row) {
+                ledger::Owner::Absent => (),
+                ledger::Owner::Live => continue,
+                ledger::Owner::Unknown => {
+                    deferred.insert((row.session_id.clone(), row.revision));
+                    continue;
+                }
+            }
             let child_id = session_id(&row.session_id)?;
             let _guard = self.lock(&row.session_id).await;
-            self.publish(
-                &child_id,
-                Change::Lost {
-                    excerpt: Some(RESTART_LOST.into()),
-                },
-                Some(restart_lost_id(&row.session_id, row.revision + 1)),
-            )
-            .await?;
-            lost += 1;
+            let expected = row.clone();
+            let committed = self
+                .sessions
+                .client
+                .submit(move |tx| {
+                    if tx.get::<TaskTable>(&key(&expected.session_id))?.as_ref() != Some(&expected)
+                        || crate::session::execution::interrupted::open(tx, &expected.session_id)?
+                    {
+                        return Ok(false);
+                    }
+                    let change = Change::Lost {
+                        excerpt: Some(RESTART_LOST.into()),
+                    };
+                    projector::append(
+                        tx,
+                        &super::recovery::restart_event(&expected, change, "lost", now()),
+                    )?;
+                    Ok(true)
+                })?
+                .await?;
+            if committed {
+                self.release_reservation(&child_id);
+                ycoding_store::analytics::operations::record(
+                    ycoding_store::analytics::operations::Metric::AgentTask,
+                    1,
+                    ycoding_store::analytics::operations::Outcome::Failed,
+                );
+                lost += 1;
+            } else {
+                deferred.insert((row.session_id.clone(), row.revision));
+            }
         }
-        *reconciled = true;
+        *remaining = Some(deferred);
         Ok(lost)
     }
 
@@ -2800,7 +2862,7 @@ fn answer_error(child_id: &session::Id, error: ycoding_store::Error) -> Error {
             text(child_id.as_lossless())
         )),
         ycoding_store::Error::Domain {
-            kind: "question_closed",
+            kind: "question_closed" | "question_ownership",
             message,
         } => Error::Conflict(message.into()),
         error => Error::Store(error),

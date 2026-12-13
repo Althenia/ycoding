@@ -58,37 +58,52 @@ impl Desktop {
             .retain(|field, _| !field.starts_with("service-"));
     }
 
-    pub(super) fn service_tick(&mut self) {
+    fn pending_authorization(&self) -> Option<(u64, &ui::ServiceAttempt)> {
         if self.system != Some(management::Tab::Providers)
             || self.state.system_busy
-            || self.state.service_review_required
             || self.dialog
+            || self.state.service_review_required
         {
-            return;
+            return None;
         }
-        let Some(attempt) = self
+        let attempt = self
             .state
             .service_attempt
             .as_ref()
-            .filter(|attempt| active_authorization(attempt))
-        else {
-            self.services.next_poll = None;
+            .filter(|attempt| active_authorization(attempt))?;
+        let revision = self.state.connection.revision()?;
+        self.system_current(revision, &self.system_source())
+            .then_some((revision, attempt))
+    }
+
+    pub(super) fn service_delay(&self) -> Option<Duration> {
+        self.pending_authorization()?;
+        Some(self.services.next_poll.map_or(Duration::ZERO, |next| {
+            next.saturating_duration_since(std::time::Instant::now())
+        }))
+    }
+
+    pub(super) fn service_tick(&mut self) {
+        let Some((revision, attempt)) = self.pending_authorization() else {
+            if self
+                .state
+                .service_attempt
+                .as_ref()
+                .is_none_or(|attempt| !active_authorization(attempt))
+            {
+                self.services.next_poll = None;
+            }
             return;
         };
-        let Some(revision) = self.state.connection.revision() else {
-            return;
-        };
-        if !self.system_current(revision, &self.system_source()) {
-            return;
-        }
         let now = std::time::Instant::now();
         if self.services.next_poll.is_none_or(|next| now >= next) {
+            let id = attempt.id.clone();
             self.services.next_poll = Some(now + Duration::from_secs(2));
             self.write(Intent::ChangeService {
                 revision,
                 source: self.system_source(),
                 change: ServiceChange::Attempt {
-                    id: attempt.id.clone(),
+                    id,
                     action: AttemptAction::Refresh,
                     code: None,
                 },

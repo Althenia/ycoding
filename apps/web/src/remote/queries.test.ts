@@ -485,6 +485,123 @@ describe("usage dashboard staging", () => {
   const monthly = usageStageReportKey("monthly", input.monthly)
   const breakdown = usageStageReportKey("breakdown", input.breakdown)
 
+  const page = (index: number) => ({ breakdown: {
+    group: "session", offset: index * 25, limit: 25, from: 1 + index % 7, to: 1000 + index % 11,
+    providerID: `provider-${index % 3}`, profile: `profile-${index % 5}`, modelID: `model-${index % 4}`,
+    sort: index % 2 ? "tokens" : "cost", order: index % 3 ? "asc" : "desc",
+  } } as const)
+  const pageKey = (index: number) => usageStageReportKey("breakdown", page(index).breakdown)
+  const pageAnswer = (index: number, suffix = "") => answer({ ...ready, breakdown: {
+    group: "session", total: metrics, rowCount: 12_500,
+    rows: Array.from({ length: 25 }, (_, row) => ({ ...metrics, key: `${index}:${row}`, label: `Row ${index}:${row}${suffix}` })),
+  } })
+
+  test("500 varied 25-row pages bound retained reports, reuse recent pages and refetch evicted inputs", async () => {
+    const { calls, queries, snapshot } = dashboard((n) => pageAnswer(n === 501 ? 0 : n - 1))
+    const visit = (index: number) => {
+      const selected = { ...input, ...page(index) }
+      queries.selectUsageDashboardInput(scope, selected)
+      return queries.loadUsageDashboard(scope, index === 0 && !snapshot() ? selected : page(index), snapshot() ? "filter" : "entry")
+    }
+    for (let i = 0; i < 500; i++) {
+      await visit(i)
+      expect(calls[i]?.request?.input).toEqual({ ...(i === 0 ? input : {}), ...page(i), refresh: true })
+      expect(snapshot()?.reports[pageKey(i)]?.data?.rows[0]?.key).toBe(`${i}:0`)
+    }
+    const reports = snapshot()!.reports
+    const rows = Object.values(reports).reduce((sum, section) => sum + (section.data?.rows.length ?? 0), 0)
+    console.info(`Usage 500x25 retained: ${Object.keys(reports).length} reports, ${rows} rows, ${new TextEncoder().encode(JSON.stringify(reports)).byteLength} bytes`)
+    expect(rows).toBeLessThanOrEqual(32 * 25)
+    expect(Object.keys(reports).length).toBeLessThanOrEqual(32)
+    expect(reports[daily]?.phase).toBe("ready")
+    expect(reports[monthly]?.phase).toBe("ready")
+    expect(reports[pageKey(0)]).toBeUndefined()
+    await visit(498)
+    expect(calls).toHaveLength(500)
+    await visit(0)
+    expect(calls.map((call) => call.operation).every((operation) => operation === "usage.dashboard")).toBe(true)
+    expect(calls).toHaveLength(501)
+    expect(calls[500]?.request?.input).toEqual({ ...page(0), refresh: true })
+    expect(snapshot()?.reports[pageKey(0)]?.data?.rows[0]?.key).toBe("0:0")
+  })
+
+  test("all dashboard views share a byte budget without evicting selected or last good rows", async () => {
+    const { queries, snapshot } = dashboard((n) => n === 2 ? answer({ status: "preparing" }) : pageAnswer(n - 1, "界".repeat(6000)))
+    await queries.loadUsageDashboard(scope, page(0), "entry")
+    queries.selectUsageDashboardInput(scope, page(1))
+    await queries.loadUsageDashboard(scope, page(1), "filter")
+    for (let i = 2; i < 10; i++) await queries.loadUsageDashboard(scope, page(i), "stats")
+    const reports = snapshot()!.reports
+    const bytes = new TextEncoder().encode(JSON.stringify(reports)).byteLength
+    console.info(`Usage large labels retained: ${Object.keys(reports).length} reports, ${bytes} bytes`)
+    expect(bytes).toBeLessThanOrEqual(2 * 1024 * 1024)
+    expect(reports[pageKey(0)]?.phase).toBe("ready")
+    expect(reports[pageKey(1)]?.phase).toBe("preparing")
+    expect(reports[pageKey(2)]).toBeUndefined()
+    expect(reports[pageKey(9)]?.phase).toBe("ready")
+  })
+
+  test("superseded publication and filter answers cannot replace newer reports, live or quota", async () => {
+    const stale = Promise.withResolvers<RemoteRequestOutcome>()
+    const { queries, snapshot } = dashboard((n) => n === 2 || n === 3 ? stale.promise : pageAnswer(n === 1 ? 0 : 2))
+    queries.selectUsageDashboardInput(scope, page(0))
+    await queries.loadUsageDashboard(scope, page(0), "entry")
+    const publication = queries.loadUsageDashboard(scope, page(0), "publication")
+    queries.selectUsageDashboardInput(scope, page(1))
+    const filter = queries.loadUsageDashboard(scope, page(1), "filter")
+    queries.selectUsageDashboardInput(scope, page(2))
+    await queries.loadUsageDashboard(scope, page(2), "filter")
+    stale.resolve(answer({ ...ready, asOf: 10, revision: "obsolete", quota: { status: "error", message: "obsolete" } }))
+    await Promise.all([publication, filter])
+    expect(snapshot()?.overview?.revision).toBe("r1")
+    expect(snapshot()?.quota?.phase).toBe("ready")
+    expect(snapshot()?.reports[pageKey(0)]?.phase).toBe("ready")
+    expect(snapshot()?.reports[pageKey(1)]).toBeUndefined()
+    expect(snapshot()?.reports[pageKey(2)]?.phase).toBe("ready")
+  })
+
+  test("continuous same-generation publications commit each answer and coalesce one trailing read", async () => {
+    const reads = Array.from({ length: 3 }, () => Promise.withResolvers<RemoteRequestOutcome>())
+    const { calls, queries, snapshot } = dashboard((n) => n === 1 ? answer(ready) : reads[n - 2]!.promise)
+    await queries.loadUsageDashboard(scope, input, "entry")
+    const publish = () => queries.loadUsageDashboard(scope, input, "publication")
+    const readsDone = [publish()]
+    for (const [index, read] of reads.entries()) {
+      if (index < 2) readsDone.push(publish(), publish(), publish())
+      expect(calls).toHaveLength(index + 2)
+      read.resolve(answer({ ...ready, revision: `next-${index}` }))
+      await Bun.sleep(0)
+      expect(snapshot()?.reports[breakdown]?.revision).toBe(`next-${index}`)
+    }
+    await Promise.all(readsDone)
+    expect(calls.slice(1).map((call) => call.request?.input)).toEqual(reads.map(() => ({ ...input, refresh: false })))
+  })
+
+  test("sorting the breakdown preserves an independent quota retry and its late successful answer", async () => {
+    const retry = Promise.withResolvers<RemoteRequestOutcome>()
+    const sorted = { ...input, breakdown: { ...input.breakdown, sort: "steps" } } as const
+    const { queries, snapshot, calls } = dashboard((n) => n === 1 ? answer({ ...ready, quota: { status: "error", message: "Unavailable" } })
+      : n === 2 ? retry.promise : answer({ ...ready, breakdown: { ...ready.breakdown, rowCount: 7 } }))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    const quota = queries.loadUsageDashboard(scope, input, "retry", "quota")
+    queries.selectUsageDashboardInput(scope, sorted)
+    await queries.loadUsageDashboard(scope, { breakdown: sorted.breakdown }, "filter")
+    expect(snapshot()?.quota?.phase).toBe("loading")
+    retry.resolve(answer({ ...ready, quota: { ...ready.quota, forecast: { ...ready.quota.forecast, asOf: 11 } } }))
+    await quota
+    expect(snapshot()?.quota).toMatchObject({ phase: "ready", data: { forecast: { asOf: 11 } } })
+    expect(snapshot()?.reports[usageStageReportKey("breakdown", sorted.breakdown)]?.data?.rowCount).toBe(7)
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { refresh: false }, { breakdown: sorted.breakdown, refresh: true }])
+  })
+
+  test("a newer quota observation publishes independently of the accounting clock", async () => {
+    const { queries, snapshot } = dashboard((n) => answer(n === 1 ? ready : { ...ready, asOf: 3, revision: "older", quota: { ...ready.quota, forecast: { ...ready.quota.forecast, asOf: 8 } } }))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "publication")
+    expect(snapshot()?.overview?.revision).toBe("r1")
+    expect(snapshot()?.quota?.data?.forecast.asOf).toBe(8)
+  })
+
   test("each entry and main Refresh send one forced dashboard read; observing and invalidating the cache alone send nothing", async () => {
     const { calls, client, queries, snapshot } = dashboard(() => answer(ready))
     const observer = new QueryObserver(client, queries.usageStage(scope))

@@ -745,13 +745,15 @@ fn retry_failed_pending(
         .retry(id, has_task, &current))
 }
 
+type OpenDrains = BTreeMap<session::Id, Option<Arc<dyn Runner>>>;
+
 struct RuntimeDrain {
     store: Service,
     locations: Arc<dyn Locations>,
     jobs: job::Jobs,
     steer: Option<Arc<dyn autonomy::Steer>>,
     orchestration: orchestration::Service,
-    active: Arc<Mutex<std::collections::BTreeMap<session::Id, Arc<dyn Runner>>>>,
+    active: Arc<Mutex<OpenDrains>>,
     status: Arc<OnceLock<event_feed::Feed>>,
     successors: Arc<Mutex<SuccessorDrain>>,
 }
@@ -763,6 +765,13 @@ impl Drain for RuntimeDrain {
         let successors = self.successors.clone();
         Box::pin(async move {
             let id = request.session_id.clone();
+            if !active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .contains_key(&id)
+            {
+                return Ok(());
+            }
             let force = request.force;
             let runner = crate::exec::spawn_blocking(move || -> Result<Option<Arc<dyn Runner>>, Error> {
             successors
@@ -791,16 +800,9 @@ impl Drain for RuntimeDrain {
                     );
                     return Ok(None);
                 }
-                if let Some(owner_pid) = task.owner_pid
-                    && ledger::current_owner().is_none_or(|owner| {
-                        i64::from(owner.pid) != owner_pid
-                            || task.owner_started.as_ref().and_then(LosslessString::as_str)
-                                != Some(owner.started.as_str())
-                    })
-                {
+                if !ledger::locally_owned(&task) {
                     tracing::warn!(
                         sessionID = %String::from_utf16_lossy(&id.as_lossless().code_units().collect::<Vec<_>>()),
-                        ownerPid = owner_pid,
                         "Session drain skipped for a managed task claimed by another process"
                     );
                     return Ok(None);
@@ -817,18 +819,25 @@ impl Drain for RuntimeDrain {
             active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(request.session_id.clone(), runner.clone());
+                .insert(request.session_id.clone(), Some(runner.clone()));
             runner.drain(request).await
         })
     }
 
     fn started(&self, id: session::Id) -> RunFuture {
         let store = self.store.clone();
+        let active = self.active.clone();
         let orchestration = self.orchestration.clone();
         let status = self.status.clone();
         Box::pin(async move {
             recovery_gate(&store, &id)?;
-            lifecycle(&store, &id, None).await?;
+            if !lifecycle(&store, &id, None).await? {
+                return Ok(());
+            }
+            active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(id.clone(), None);
             publish_status(&store, &status, &id);
             orchestration
                 .dispatch_restart_losses(&id)
@@ -855,14 +864,16 @@ impl Drain for RuntimeDrain {
         let orchestration = self.orchestration.clone();
         let successors = self.successors.clone();
         Box::pin(async move {
-            if matches!(&outcome, Err(Error::Runner(error)) if error.r#type.as_str() == Some("recovery_required"))
-            {
-                return Ok(());
-            }
-            let runner = active
+            let Some(runner) = active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .remove(&id);
+                .remove(&id)
+            else {
+                let mut successors = successors.lock().unwrap_or_else(|error| error.into_inner());
+                successors.woken.remove(&id);
+                successors.clear(&id);
+                return Ok(());
+            };
             let outcome = match runner {
                 Some(runner) => runner
                     .settled(id.clone(), outcome.clone())
@@ -1234,7 +1245,7 @@ async fn lifecycle(
     store: &Service,
     id: &session::Id,
     terminal: Option<Terminal>,
-) -> Result<(), ycoding_store::Error> {
+) -> Result<bool, ycoding_store::Error> {
     let mut data = ObjectEncoder::new().field("sessionID", id);
     let turn = Execution::global().and_then(|execution| execution.coordinator.app_turn(id));
     if let Some(turn) = &turn {
@@ -1268,9 +1279,16 @@ async fn lifecycle(
     };
     let clear_suspended = !matches!(terminal, Some(Terminal::Interrupted(_)));
     let withdraw = matches!(terminal, Some(Terminal::Interrupted(InterruptReason::User)));
+    let starting = terminal.is_none();
     store
         .client
         .submit(move |tx| {
+            if starting
+                && let Some(task) = tx.get::<TaskTable>(&super::key(&event.aggregate_id))?
+                && (!ledger::locally_owned(&task) || interrupted::open(tx, &event.aggregate_id)?)
+            {
+                return Ok(false);
+            }
             if withdraw && let Some(turn) = &turn {
                 super::pending::withdraw_app_turn_in(tx, &event.aggregate_id, turn, event.created)?;
             }
@@ -1282,7 +1300,7 @@ async fn lifecycle(
                 ycoding_store::session::SessionTable::put(tx, &row)?;
             }
             super::projector::append(tx, &event)?;
-            Ok(())
+            Ok(true)
         })?
         .await
 }

@@ -57,7 +57,7 @@ pub(super) fn brief(state: &State, now: u64) -> Option<Brief> {
                     .filter(|text| !text.trim().is_empty())
                     .map(move |text| (text, message.created))
             })
-            .last()
+            .next_back()
     });
     Some(Brief {
         session_id: row.id.clone(),
@@ -67,7 +67,7 @@ pub(super) fn brief(state: &State, now: u64) -> Option<Brief> {
         reply: reply.map(|(text, created)| {
             let text = view::safe_text(text.trim());
             Reply {
-                text: if text.chars().count() > REPLY_CHARS {
+                text: if text.chars().nth(REPLY_CHARS).is_some() {
                     text.chars().take(REPLY_CHARS).chain(['…']).collect()
                 } else {
                     text
@@ -300,13 +300,32 @@ impl CompanionWindow {
                 }
             }
         });
+        let mut previous = std::sync::Weak::new();
+        let mut chrome = None;
+        let subscription = cx.observe(&root, move |_, root, cx| {
+            let Some(desktop) = root.read(cx).0.as_ref() else {
+                cx.notify();
+                return;
+            };
+            let next = std::sync::Arc::downgrade(&desktop.state);
+            let display = (
+                desktop.appearance,
+                desktop.atelier_view,
+                desktop.mirror_inputs(),
+            );
+            if !previous.ptr_eq(&next) || chrome != Some(display) {
+                previous = next;
+                chrome = Some(display);
+                cx.notify();
+            }
+        });
         Self {
             root: root.downgrade(),
             main,
             sender,
             field,
             notice: None,
-            _root: cx.observe(&root, |_, _, cx| cx.notify()),
+            _root: subscription,
             _submits: submits,
         }
     }
@@ -366,7 +385,10 @@ impl Render for CompanionWindow {
         let palette = crate::presentation::shell_palette(desktop.appearance.theme, dark);
         crate::gpui_view::begin_frame(
             palette,
-            desktop.appearance.animations && !cx.reduce_motion() && window.is_window_active(),
+            desktop.appearance.animations
+                && !cx.reduce_motion()
+                && window.is_window_active()
+                && window.is_visible(),
         );
         let brief = brief(&desktop.state, shell::now_ms());
         let execution = brief

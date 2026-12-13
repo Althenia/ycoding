@@ -65,6 +65,20 @@ test("ticks only user prompts, in order, each holding the events up to the next 
   expect(promptTicks(rows.filter((row) => row.kind !== "user"), pick, events)).toEqual([])
 })
 
+test("reply tokens retain the whole prompt rail and a tool transition changes only its own tick", () => {
+  type Row = { readonly id: string; readonly prompt?: string; readonly status?: string; readonly text?: string }
+  const rows: readonly Row[] = [{ id: "u1", prompt: "First" }, { id: "u2", prompt: "Next" }, { id: "tool", status: "running" }, { id: "reply", text: "One" }]
+  const pick = (row: Row) => row.prompt ? { id: row.id, text: row.prompt } : undefined
+  const events = (row: Row) => row.status === "running" ? ["running" as const] : row.status === "done" ? ["done" as const] : []
+  const before = promptTicks(rows, pick, events)
+  const changed = rows.map((row) => row.id === "reply" ? { ...row, text: "One two" } : row)
+  const streamed = promptTicks(changed, pick, events, before)
+  expect(streamed).toBe(before)
+  const finished = promptTicks(changed.map((row) => row.id === "tool" ? { ...row, status: "done" } : row), pick, events, streamed)
+  expect(finished[0]).toBe(before[0])
+  expect(finished[1]).toEqual({ id: "u2", text: "Next", dots: ["done"] })
+})
+
 test("a folio summary counts running, failed and done events", () => {
   expect(folioSummary(["done", "failed", "done", "running"])).toBe("1 running · 1 failed · 2 done")
   expect(folioSummary([])).toBe("")

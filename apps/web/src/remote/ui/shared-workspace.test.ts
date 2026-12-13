@@ -214,7 +214,9 @@ test("companion exposes Running separately from Activity when supplied", () => {
 })
 
 test("shared conversation and composer compositions render their semantic containers", () => {
-  const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Hello", receipt: "Sent" }))
+  let receipts = 0
+  const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Hello", get receipt() { receipts += 1; return "Sent" } }))
+  expect(receipts).toBe(1)
   expect(user).toContain('class="transcript-message transcript-message--user"')
   expect(user).toContain('class="transcript-message__bubble"')
   expect(user).toContain('class="transcript-message__receipt"')

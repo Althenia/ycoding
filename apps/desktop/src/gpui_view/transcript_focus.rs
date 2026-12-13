@@ -146,6 +146,7 @@ fn entries<'a>(
     notices: &'a [ui::TranscriptNotice],
     presentation: Presentation,
     gates: &[&'a ui::PendingRequest],
+    details: bool,
 ) -> Vec<Entry<'a>> {
     #[cfg(test)]
     tests::PROJECTIONS.update(|count| count + 1);
@@ -161,7 +162,14 @@ fn entries<'a>(
             out.push(Entry::Prompt(message));
             continue;
         }
-        let blocks = crate::view::transcript_blocks(message, separate);
+        let blocks = if details {
+            crate::view::transcript_blocks(message, separate)
+        } else {
+            crate::view::reply_blocks(message)
+        };
+        if !details && blocks.is_empty() {
+            continue;
+        }
         let lead_text = blocks
             .iter()
             .position(|block| matches!(block, TranscriptBlock::Text { .. }));
@@ -955,7 +963,7 @@ pub fn focus_sheet(
         .map_or((&[][..], 0, None), |(messages, actionable)| {
             (messages.value.as_slice(), messages.revision, actionable)
         });
-    let mut list = entries(values, records, presentation, &gates);
+    let mut list = entries(values, records, presentation, &gates, details);
     let outgoing = state
         .chat
         .pending_prompts(values)
@@ -1318,8 +1326,8 @@ pub fn focus_sheet(
                 let caret = (stream_tail == Some(position)).then(|| {
                     if live.stream {
                         motion::pulse(
-                            shimmer(palette, RESTING),
                             ElementId::Name(format!("focus-shimmer-{}", message.id).into()),
+                            None,
                             move |delta| shimmer(palette, beat(delta)),
                         )
                     } else {

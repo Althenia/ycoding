@@ -123,20 +123,19 @@ impl Component for Surface {
             images.begin_frame();
         }
         for (y, line) in frame.lines.iter().enumerate() {
-            let cells = terminal::cells(line, frame.width);
-            let marked = |col: usize| {
-                cells
-                    .get(col)
-                    .is_some_and(|(style, _)| style.attributes.has(crate::style::Attribute::Hidden))
-            };
-            for (x, (style, text)) in cells.iter().enumerate() {
+            let mut marked = (!line.images.is_empty()).then(|| vec![false; frame.width]);
+            terminal::visit_cells(line, frame.width, |x, style, text| {
                 if let Some(background) = style.background_color {
                     canvas.set_background_color(x as isize, y as isize, 1, 1, color(background));
                 }
-                if !text.is_empty() && !style.attributes.has(crate::style::Attribute::Hidden) {
-                    canvas.set_text(x as isize, y as isize, text, text_style(style));
+                let hidden = style.attributes.has(crate::style::Attribute::Hidden);
+                if let Some(cells) = &mut marked {
+                    cells[x] = hidden;
                 }
-            }
+                if !text.is_empty() && !hidden {
+                    canvas.set_text(x as isize, y as isize, text, text_style(&style));
+                }
+            });
             if let Some(images) = &self.images {
                 if let Some(mark) = line.mark {
                     images.draw(
@@ -150,7 +149,13 @@ impl Component for Surface {
                 for slice in &line.images {
                     let start = usize::from(slice.col);
                     let visible = (start..start + usize::from(slice.cols))
-                        .map(marked)
+                        .map(|col| {
+                            marked
+                                .as_ref()
+                                .and_then(|cells| cells.get(col))
+                                .copied()
+                                .unwrap_or(false)
+                        })
                         .collect::<Vec<_>>();
                     if visible.iter().any(|&shown| shown) {
                         images.draw(

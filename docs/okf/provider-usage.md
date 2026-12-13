@@ -22,7 +22,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-13T05:34:49Z'
+  at: '2026-12-13T09:17:50Z'
 verified: []
 ---
 
@@ -79,6 +79,8 @@ The machine monitoring row `provider_quota_refresh` samples worker outcomes when
 ## Terminal Presentation
 
 The Usage screen renders one section per available configured provider, with one section per stored profile for a multi-profile provider, and it never combines account-level percentages.[^guardrail-ops]
+
+A long-lived Web Usage scope evicts inactive reports in least-recently-used order above 32 entries or 2 MiB of serialized data. Selected reports, pending reads and the last visible breakdown stay available during changes. A breakdown sort does not cancel a quota retry.[^runtime-doc]
 
 The footer usage action of a YCoding Session and `<leader>Shift+U` open the Usage screen.[^guardrail-ops]
 

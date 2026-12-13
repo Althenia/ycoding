@@ -32,6 +32,8 @@
 .management-layout h2[id]:focus { color:var(--yc-accent-ink); }
 @media (min-width:1024px) {
   .management-layout { grid-template-columns:13rem minmax(0, 1fr); gap:var(--yc-space-6); }
+  .app--settings .management-layout { grid-template-columns:13rem minmax(0, 1fr) 13rem; }
+  .app--settings .page-head { max-inline-size:calc(100% - 2 * (13rem + var(--yc-space-6))); }
   .management-index { position:sticky; inset-block-start:var(--yc-space-3); flex-direction:column; max-block-size:calc(100dvh - 12rem); }
   .management-index__title { display:block; }
   .management-index button { min-block-size:var(--yc-control-h-dense); }

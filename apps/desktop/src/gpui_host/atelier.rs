@@ -327,23 +327,20 @@ impl Desktop {
             };
             let gate_key = newest.as_ref().map(|(key, _)| key);
             let geometry: Geometry = Default::default();
-            self.atelier_sheets.retain(|id, _| {
-                board.groups.iter().any(|group| {
-                    group
-                        .lanes
-                        .iter()
-                        .any(|(_, entries)| entries.iter().any(|placed| &placed.id == id))
-                })
-            });
+            let mut sheets = HashSet::new();
             for placed in board
                 .groups
                 .iter()
                 .flat_map(|group| group.lanes.iter().flat_map(|(_, entries)| entries))
             {
-                self.atelier_sheets
-                    .entry(placed.id.clone())
-                    .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                sheets.insert(placed.id.as_str());
+                if !self.atelier_sheets.contains_key(&placed.id) {
+                    self.atelier_sheets
+                        .insert(placed.id.clone(), cx.focus_handle().tab_stop(true));
+                }
             }
+            self.atelier_sheets
+                .retain(|id, _| sheets.contains(id.as_str()));
             let stage_width = ((width - 2. * gutter).max(1.)) * scale;
             let last = board.groups.len().saturating_sub(1);
             let mut dock = dock;
@@ -602,23 +599,6 @@ impl Desktop {
             );
         }
         let dock = self.decision_dock(palette, window, cx);
-        let mut display = state.clone();
-        if !self.atelier_details
-            && let Read::Ready(messages) = &mut display.chat.transcript
-        {
-            messages.value.retain_mut(|message| {
-                if message.from_user {
-                    return true;
-                }
-                message.parts.retain(|part| {
-                    matches!(
-                        part,
-                        ui::MessagePart::Text(_) | ui::MessagePart::Attachment { .. }
-                    )
-                });
-                !message.text.is_empty() || !message.parts.is_empty()
-            });
-        }
         let tx = self.sender.clone();
         let save = Rc::new(move |revision, session, message, digest| {
             let _ = tx.try_send(Action::Save(revision, session, message, digest));
@@ -638,7 +618,7 @@ impl Desktop {
                     .child({
                         self.transcript_ui.inset_next_bottom(0.);
                         gpui_view::focus_sheet(
-                            &display,
+                            state,
                             &units,
                             self.atelier_details,
                             {
@@ -841,7 +821,7 @@ impl Desktop {
                     .shadow(super::shell::glass(palette))
                     .child(kicker("MINIMAP", palette).text_size(px(10.)))
                     .child(map)
-                    .on_click(move |event, _, cx| {
+                    .on_click(move |event, window, cx| {
                         let location = event.position();
                         let shapes = shapes.borrow();
                         if let Some((id, _)) =
@@ -860,7 +840,7 @@ impl Desktop {
                                 offset.y = (offset.y + view.top() - card.top() + px(24.))
                                     .clamp(-max.y, px(0.));
                                 scroller.set_offset(offset);
-                                cx.refresh_windows();
+                                window.refresh();
                             }
                             cx.stop_propagation();
                         }
@@ -2103,6 +2083,7 @@ fn wires(
     wires: Rc<[Wire]>,
     palette: ShellPalette,
     motion: Motion,
+    visible: Option<Rc<Cell<bool>>>,
 ) -> gpui::Canvas<()> {
     drawing(
         |_, _, _| (),
@@ -2117,6 +2098,18 @@ fn wires(
                 let Some((from, to)) = geometry.get(&link.from).zip(geometry.get(&link.to)) else {
                     continue;
                 };
+                if !from
+                    .union(to)
+                    .dilate(px(BOW + 12.))
+                    .intersects(&window.content_mask().bounds)
+                {
+                    continue;
+                }
+                if (*working || link.tone == atelier::Tone::Pending)
+                    && let Some(visible) = &visible
+                {
+                    visible.set(true);
+                }
                 if link.tone == atelier::Tone::Pending {
                     let curve = pending_curve(&link.from, from, to);
                     #[cfg(feature = "visual-fixture")]
@@ -2207,6 +2200,13 @@ fn chronology(
                 ];
                 #[cfg(feature = "visual-fixture")]
                 super::visual_fixture::record_wire(&format!("sequence:{from}>{to}"), &points);
+                if !a
+                    .union(b)
+                    .dilate(px(18.))
+                    .intersects(&window.content_mask().bounds)
+                {
+                    continue;
+                }
                 let color: gpui::Hsla = rgb(palette.subtle).into();
                 stroke_line(window, &points, 1.5, color);
                 disc(window, points[0], 3., color);
@@ -2272,7 +2272,7 @@ fn flowing_wires(
     pulse: Option<BoardPulse>,
 ) -> AnyElement {
     if !animate || links.is_empty() {
-        return wires(geometry, links, palette, CALM).into_any_element();
+        return wires(geometry, links, palette, CALM, None).into_any_element();
     }
     if !pulses(&links, animate) {
         let id = links
@@ -2286,6 +2286,7 @@ fn flowing_wires(
                 links.clone(),
                 palette,
                 Motion { progress, ..CALM },
+                None,
             )
         };
         return super::motion::draw_in(
@@ -2294,9 +2295,10 @@ fn flowing_wires(
             frame,
         );
     }
+    let visible = Rc::new(Cell::new(false));
     super::motion::pulse(
-        wires(geometry.clone(), links.clone(), palette, CALM),
         gpui::ElementId::Name("atelier-board-wires".into()),
+        Some(visible.clone()),
         move |delta| {
             if let Some(phase) = &pulse {
                 let steps = super::motion::PULSE_PERIOD.as_secs_f32() * 15.;
@@ -2312,6 +2314,7 @@ fn flowing_wires(
                     breath: super::motion::breath(delta),
                     cycle: Some(delta),
                 },
+                Some(visible),
             )
         },
     )

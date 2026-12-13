@@ -7,6 +7,7 @@ import { applySessionEvent, createSessionView, type PendingRequestView, type Rem
 import { createRemoteStore, type PendingMutation } from "../store"
 import { MiniComposer } from "./composer"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
+import { ToastLayer } from "./notifications"
 import { ReviewItemCard } from "./review-box"
 import { foldRecallEvents } from "../presentation/cue-recall"
 
@@ -27,6 +28,16 @@ function render(view: () => JSX.Element, running = false, mutations: readonly Pe
 const user: RemoteMessageView = { kind: "user", id: "msg_user", text: "Review the change", state: "consumed", delivery: "queue", created: 1 }
 const assistant: RemoteMessageView = { kind: "assistant", id: "msg_agent", created: 2, completed: 5, agent: "build", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
 const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1])
+
+test("an empty toast layer does not attach a header measurement listener", () => {
+  const measurements: string[] = []
+  const html = render(() => {
+    Object.assign(window, { addEventListener: (name: string) => measurements.push(name), removeEventListener: () => {} })
+    return <ToastLayer sessionID="ses_a" onOpenSession={() => {}} />
+  })
+  expect(html).not.toContain("yc-toasts")
+  expect(measurements).toEqual([])
+})
 
 for (const state of ["unknown", "failed"] as const) test(`${state} model switch shows its held receipt and manual recovery without changing the editor`, () => {
   const label = state === "unknown" ? "Model switch unconfirmed" : "Model switch refused"

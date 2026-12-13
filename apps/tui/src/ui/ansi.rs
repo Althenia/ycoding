@@ -41,15 +41,13 @@ fn glyphs(canvas: &Canvas, y: usize, depth: Depth) -> Vec<Glyph<'_>> {
     let mut x = 0;
     while x < canvas.width() {
         let Some(cell) = canvas.cell(x, y) else { break };
-        let (text, width) = match cell.text() {
-            Some(text) if text.width() > 0 => (text, text.width()),
-            Some(_) | None => (" ", 1),
-        };
-        let width = width.min(canvas.width() - x);
+        let text = cell.text().unwrap_or(" ");
+        let measured = text.width();
+        let width = measured.max(1).min(canvas.width() - x);
         row.push(Glyph {
             x,
             width,
-            text: if width == text.width() { text } else { " " },
+            text: if width == measured { text } else { " " },
             pen: pen(cell, depth),
             link: cell.hyperlink.as_ref(),
         });
@@ -206,6 +204,9 @@ pub(crate) fn diff(prev: Option<&Canvas>, next: &Canvas, depth: Depth, out: &mut
     }
     let mut link: Option<&Arc<str>> = None;
     for y in 0..next.height() {
+        if prev.is_some() && (0..next.width()).all(|x| !changed(prev, next, x, y)) {
+            continue;
+        }
         let row = glyphs(next, y, depth);
         for (start, end) in spans(prev, next, y, &row) {
             let _ = write!(out, "\x1b[{};{}H", y + 1, row[start].x + 1);
