@@ -69,3 +69,12 @@ bun script/build-interaction-macos.ts "$stage/YCoding Interaction.app"
 ```
 
 `build-desktop-release.sh` then takes `YCODING_RELEASE_RUNTIME_DIR="$stage/release-runtime"`, the receipt digest and `--sign-identity=f1e7c84dcbf980e9bfd3aa046f56111796a7d363`, and signs the Desktop app through the contract. A local receipt records `source.tag` and the workstation toolchain in schema `ycoding.local-release-runtime.receipt/1`; the signed bytes follow the same contract as a release run.
+
+Keep the runtime receipt outside the CLI payload. Put the verified runtime, signed CLI as `ycoding`, Chrome host and Interaction app in a fresh `$bin` directory. Pass that directory to the extension builder, which creates `ycoding-chrome-extension` itself. Set `$desktop` to the Desktop build output directory. Use fresh archive and release directories so the finalizer checks both inventories and the shared runtime before publication.
+
+```sh
+bun script/chrome-extension.ts "$bin"
+bun script/release-archive.ts create darwin-arm64 "$RELEASE_VERSION" "$bin" "$archives"
+bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$desktop/YCoding Desktop.app" "$archives"
+bun script/release-archive.ts finalize "$RELEASE_VERSION" "$archives" "$release"
+```

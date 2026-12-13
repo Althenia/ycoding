@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { copyChromeExtension } from "./chrome-extension"
 
 const script = path.join(import.meta.dir, "release-archive.ts")
 const version = "0.12.0"
@@ -44,6 +45,18 @@ async function nativeDesktopFixture(root: string, release: string, runtime = run
 function zipDesktop(source: string, archive: string) {
   expect(Bun.spawnSync(["zip", "-qry", archive, desktop], { cwd: path.dirname(source) }).exitCode).toBe(0)
 }
+
+test("extension staging rejects a second extension directory before writing files", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-extension-stage-"))
+  try {
+    const extension = await copyChromeExtension(root)
+    expect(await Bun.file(path.join(extension, "manifest.json")).exists()).toBe(true)
+    await expect(copyChromeExtension(extension)).rejects.toThrow("bin directory")
+    expect(await fs.readdir(extension)).not.toContain("ycoding-chrome-extension")
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
 
 test("0.15.1 packages the signed native layout without a separate Desktop archive", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-initial-archive-"))

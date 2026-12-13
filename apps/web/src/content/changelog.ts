@@ -29,6 +29,10 @@ export const RELEASES: readonly ReleaseEntry[] = [
     changes: [
       {
         tag: "Fixed",
+        text: "On Apple Silicon, ycoding update and the shell installer now accept the 0.1.3 archives. The CLI can launch its bundled runtime after installation.",
+      },
+      {
+        tag: "Fixed",
         text: "Subagent handbacks wake the parent Session reliably and harden child notification delivery.",
       },
       {

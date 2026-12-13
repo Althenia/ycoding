@@ -5,6 +5,8 @@ import { interactionExtensionDirectory, interactionExtensionFiles } from "./rele
 export const chromeExtensionSource = path.resolve(import.meta.dir, "../extensions/interaction-chrome")
 
 export async function copyChromeExtension(binDirectory: string) {
+  if (path.basename(path.resolve(binDirectory)) === interactionExtensionDirectory)
+    throw new Error(`Pass the bin directory that contains ${interactionExtensionDirectory}`)
   const destination = path.resolve(binDirectory, interactionExtensionDirectory)
   const bundle = await Bun.build({
     entrypoints: [path.join(chromeExtensionSource, "service-worker.js")],
