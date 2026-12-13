@@ -8824,6 +8824,7 @@ mod workspace_page_tests {
             revision: 1,
             value: Some(companion::ContextReport {
                 used: 1200,
+                estimated_window: false,
                 limit: 8000,
                 breakdown: vec![("System", 1200)],
                 retained_messages: 1,

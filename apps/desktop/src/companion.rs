@@ -244,6 +244,28 @@ pub struct Context {
     pub sections: Vec<Section>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl Section {
+    pub(crate) fn tasks(&self) -> Result<Vec<(&str, &str)>, &str> {
+        use crate::ui::DisplayValue;
+        let DisplayValue::List(items) = self.data.as_ref().map_err(String::as_str)? else {
+            return Err("Task list not reported");
+        };
+        items
+            .iter()
+            .map(|item| {
+                if let DisplayValue::Fields(fields) = item
+                    && let Some(DisplayValue::Text(status)) = fields.get("status")
+                    && let Some(DisplayValue::Text(content)) = fields.get("content")
+                {
+                    return Ok((status.as_str(), content.as_str()));
+                }
+                Err("Task details not reported")
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionPolicy {
     pub configured_modes: Option<crate::ui::AutonomyModes>,
@@ -481,6 +503,7 @@ impl GuardrailHistory {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextReport {
     pub used: u64,
+    pub estimated_window: bool,
     pub limit: u64,
     pub breakdown: Vec<(&'static str, u64)>,
     pub retained_messages: usize,
@@ -510,6 +533,8 @@ pub struct StepCache {
     pub reasoning: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    pub read_reported: bool,
+    pub write_reported: bool,
     pub hit_tenths: Option<u16>,
 }
 
@@ -626,6 +651,23 @@ pub struct Turn {
     pub id: String,
     pub kind: String,
     pub files: Vec<FileChange>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Turn {
+    pub(crate) fn label(&self, number: usize) -> String {
+        let subject = self
+            .files
+            .iter()
+            .filter_map(|file| file.path.rsplit(['/', '\\']).next())
+            .find(|name| !name.trim().is_empty() && *name != self.id)
+            .unwrap_or(match self.kind.as_str() {
+                "user" => "User",
+                "assistant" => "Assistant",
+                _ => "Synthetic",
+            });
+        format!("Turn {number} · {}", crate::view::safe_text(subject))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1102,6 +1144,96 @@ mod tests {
     }
 
     #[test]
+    fn changes_turn_scope_uses_captured_subject_or_ordinal_and_kind() {
+        let mut turn = Turn {
+            id: "msg_internal".into(),
+            kind: "user".into(),
+            files: Vec::new(),
+        };
+        assert_eq!(turn.label(1), "Turn 1 · User");
+        turn.files.push(FileChange {
+            path: "book/Illustrated guide cover and inside panel captions".into(),
+            patch: String::new(),
+            additions: 0,
+            deletions: 0,
+        });
+        assert_eq!(
+            turn.label(3),
+            "Turn 3 · Illustrated guide cover and inside panel captions"
+        );
+    }
+
+    #[test]
+    fn context_usage_summary_keeps_session_totals_cost_coverage_and_missing_data_distinct() {
+        use serde_json::json;
+
+        let usage = Section::usage(Ok(json!({
+            "scope":"session", "physical":3, "logical":3,
+            "tokens":{"input":40000.0,"output":15000,"reasoning":9000,
+                "cache":{"read":59000,"write":1000}},
+            "cost":1.2, "models":[{"cost":1.2},{}]
+        })));
+        assert_eq!(usage.label, "Session usage");
+        assert_eq!(
+            usage.data,
+            Ok(crate::pending::display(json!({
+                "Reported tokens":"124,000", "Cost":"$1.20 · incomplete"
+            })))
+        );
+        let missing = Section::usage(Ok(json!({"scope":"session"})));
+        assert_eq!(
+            missing.data,
+            Ok(crate::pending::display(json!({
+                "Reported tokens":"Not reported", "Cost":"Not reported"
+            })))
+        );
+        let mut summary = json!({
+            "scope":"session", "physical":1, "logical":1, "helpers":0, "fallback":0, "continued":0,
+            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}
+        });
+        assert_eq!(Section::usage(Ok(summary.clone())).data, missing.data);
+        summary["cacheReadReported"] = json!(true);
+        summary["cost"] = json!(0.0);
+        assert_eq!(
+            Section::usage(Ok(summary)).data,
+            Ok(crate::pending::display(json!({
+                "Reported tokens":"0", "Cost":"$0.00"
+            })))
+        );
+        assert!(
+            Section::usage(Err(crate::workspace::INVALID_DATA))
+                .data
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn context_tasks_keep_empty_failed_and_cancelled_states_separate() {
+        use serde_json::json;
+
+        let mut section = Section {
+            label: "Session tasks",
+            data: Err("Connection lost".into()),
+        };
+        assert_eq!(section.tasks(), Err("Connection lost"));
+        section.data = Ok(crate::pending::display(json!([])));
+        assert_eq!(section.tasks(), Ok(vec![]));
+        section.data = Ok(crate::pending::display(json!([
+            {"content":"Gather captions","status":"completed"},
+            {"content":"Print","status":"cancelled"}
+        ])));
+        assert_eq!(
+            section.tasks(),
+            Ok(vec![
+                ("completed", "Gather captions"),
+                ("cancelled", "Print")
+            ])
+        );
+        section.data = Ok(crate::pending::display(json!([{}])));
+        assert!(section.tasks().is_err());
+    }
+
+    #[test]
     fn context_usage_section_names_the_summary_scope() {
         use serde_json::json;
 
@@ -1125,6 +1257,36 @@ mod tests {
     }
 
     #[test]
+    fn latest_response_without_tokens_does_not_inherit_earlier_cache() {
+        use serde_json::json;
+
+        let messages = [
+            json!({"type":"assistant","tokens":{
+                "input":10,"output":2,"reasoning":1,"cache":{"read":30,"write":0}
+            }}),
+            json!({"type":"assistant"}),
+        ];
+        assert!(step_cache(&messages[..1]).is_some());
+        assert_eq!(step_cache(&messages), None);
+    }
+
+    #[test]
+    fn latest_response_cache_accepts_integer_valued_wire_doubles() {
+        let messages = [serde_json::json!({
+            "type":"assistant",
+            "tokens":{"input":8000.0,"output":620.0,"reasoning":120.0,
+                "cache":{"read":24000.0,"write":0.0}},
+            "diagnostics":{"providerCache":{"readReported":true,"writeReported":true}}
+        })];
+        let cache = step_cache(&messages).unwrap();
+        assert_eq!(cache.hit_tenths, Some(750));
+        assert_eq!(cache.uncached_input, 8000);
+        assert_eq!(cache.output, 620);
+        assert_eq!(cache.reasoning, 120);
+        assert!(cache.write_reported);
+    }
+
+    #[test]
     fn step_cache_reports_only_the_latest_response_and_preserves_missing_ratios() {
         use serde_json::{Value, json};
 
@@ -1141,6 +1303,8 @@ mod tests {
                 reasoning: 200,
                 cache_read: 8000,
                 cache_write: 0,
+                read_reported: true,
+                write_reported: false,
                 hit_tenths: Some(667),
             })
         );
@@ -1164,6 +1328,7 @@ mod tests {
         latest["tokens"]["cache"]["read"] = json!(7);
         latest["diagnostics"]["providerCache"]["readReported"] = json!(false);
         assert_eq!(step_cache(&items).unwrap().cache_read, 7);
+        assert!(!step_cache(&items).unwrap().read_reported);
         assert_eq!(step_cache(&items).unwrap().hit_tenths, None);
         assert!(step_cache(&[]).is_none());
     }
@@ -1422,6 +1587,7 @@ mod tests {
         .unwrap();
         let mut transcript = fixture["transcript"].as_array().unwrap().clone();
         let report = context_report(&transcript).unwrap().unwrap();
+        assert!(report.estimated_window);
         assert_eq!(Some(report.used), fixture["reported"].as_u64());
         assert_eq!(Some(report.limit), fixture["limit"].as_u64());
         assert_eq!(
@@ -1451,6 +1617,21 @@ mod tests {
     }
 
     #[test]
+    fn context_later_response_without_window_does_not_label_old_estimates_as_current() {
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/context-window-journey.json"
+        ))
+        .unwrap();
+        let messages = fixture["transcript"].as_array_mut().unwrap();
+        messages.push(serde_json::json!({
+            "type":"assistant", "model":{"id":"synthetic", "providerID":"synthetic"}
+        }));
+        let report = context_report(messages).unwrap().unwrap();
+        assert!(report.stale.is_some());
+        assert_eq!(report.estimated_tokens(), None);
+    }
+
+    #[test]
     fn context_report_prefers_ycoding_context_used_and_ignores_non_completed_compaction() {
         use serde_json::json;
 
@@ -1463,12 +1644,13 @@ mod tests {
                 "reasoning": 10_000,
                 "cache": {"read": 700_000, "write": 50_000}
             },
-            "metadata": {"ycoding.contextUsed": 450_000},
+            "metadata": {"ycoding.contextUsed": 450_000.0},
             "diagnostics": {"contextLimit": 500_000}
         })];
         let report = context_report(&items).unwrap().unwrap();
         assert_eq!(report.variant.as_deref(), Some("high"));
         assert_eq!(report.used, 450_000);
+        assert!(!report.estimated_window);
         assert_eq!(report.limit, 500_000);
         assert_eq!(report.stale, None);
 

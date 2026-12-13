@@ -8,6 +8,7 @@ import { actionableDecisions } from "../decision-dock"
 import type { AtelierViewStore } from "./atelier-view"
 import { boardGates } from "./board-gates"
 import { FileChangeCard } from "./file-change-card"
+import { FocusInspector } from "./focus-inspector"
 import { promptUnits } from "./prompt-units"
 import { relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
 import "./reading-room.css"
@@ -112,35 +113,33 @@ function ReaderEvidence(props: { readonly room: ReadingRoom }): JSX.Element {
   const room = props.room
   const files = createMemo(() => {
     const changes = remote.state().view?.capturedChanges ?? []
-    if (!room.timeline()) return changes
     const current = room.current()
     if (!current?.messageID) return []
     const linked = changes.filter(file => file.placementMessageID === current.messageID)
     return current.kind === "artifact" ? linked.filter((_, index) => current.id === `artifact:${current.messageID}:${index}`) : linked
   })
-  const checks = createMemo(() => room.events().filter(node => node.check && (!room.timeline() || node.unitID === room.current()?.unitID)))
-  const activity = createMemo(() => room.events().filter(node => node.kind === "tool" || node.kind === "fork" || node.kind === "merge"))
+  const checks = createMemo(() => room.events().filter(node => node.check && node.unitID === room.current()?.unitID))
   const rows = (nodes: readonly TimelineNode[]) => <ul class="reader-evidence__events"><For each={nodes}>{node => <li data-state={node.state}>
     <span>{node.label}</span><span>{node.state}</span><Show when={node.summary}><small>{node.summary}</small></Show>
   </li>}</For></ul>
   return <div class="reader-evidence">
-    <Show when={room.timeline()}><Show when={room.current()} fallback={<p>No event selected.</p>}>{node => <>
+    <Show when={room.current()} fallback={<p>No event selected.</p>}>{node => <>
       <CustomSelect label="Selected event" value={node().id} placeholder="Select an event" onChange={room.select}
         options={room.events().map(item => ({ value: item.id, label: item.label, detail: item.summary }))} />
       <p>{[node().at === undefined ? undefined : relativeStamp(node().at!), node().state, node().summary].filter(Boolean).join(" · ")}</p>
-    </>}</Show></Show>
-    <Show when={files().length} fallback={<Show when={!room.timeline()}><p>No captured changes reported for this Session.</p></Show>}>
+    </>}</Show>
+    <Show when={files().length}>
       <FileChangeCard inCompanion previewFirst files={files} />
     </Show>
     <Show when={checks().length}><section><h3>Checks</h3>{rows(checks())}</section></Show>
-    <Show when={!room.timeline() && activity().length}><section><h3>Activity</h3>{rows(activity())}</section></Show>
     <Show when={room.current()}>{node => <button class="button button--ghost" type="button" onClick={() => room.open(node())}>Open in Focus<Icon name="arrow-right" size={16} /></button>}</Show>
   </div>
 }
 
 export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessions: () => JSX.Element; readonly newChat: () => JSX.Element }): JSX.Element {
   const room = props.room
-  const content = (side: Side) => side === "sessions" ? props.sessions() : <ReaderEvidence room={room} />
+  const content = (side: Side) => side === "sessions" ? props.sessions() :
+    <Show when={room.timeline()} fallback={<FocusInspector room={room} />}><ReaderEvidence room={room} /></Show>
   return <For each={["sessions", "changes"] as const}>{side => <Show when={room.opened(side)}>
     <Show when={!room.phone()} fallback={<Modal class="overlay--sheet reader-sheet" label={room.label(side)} returnFocus={room.trigger(side)!} onClose={() => room.close(side)}>
       <div id={`reader-${side}`} class="reader-panel__body">{content(side)}</div>
@@ -151,9 +150,9 @@ export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessi
         event.stopPropagation()
         room.close(side)
       }}>
-        <header><h2>{room.label(side)}</h2><Show when={side === "sessions"}>{props.newChat()}</Show>
+        <Show when={side === "sessions" || room.timeline()}><header><h2>{room.label(side)}</h2><Show when={side === "sessions"}>{props.newChat()}</Show>
           <button class="reader-panel__collapse" type="button" aria-label={`Collapse ${room.label(side)}`} onClick={() => room.close(side)}><Icon name="panel-left" size={16} /></button>
-        </header>
+        </header></Show>
         <div class="reader-panel__body">{content(side)}</div>
       </aside>
     </Show>

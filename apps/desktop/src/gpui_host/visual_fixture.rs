@@ -8,6 +8,7 @@ pub use usage_journey::usage_journey;
 mod plugins;
 pub use plugins::plugins_recovery;
 
+mod focus;
 mod pages;
 mod paging;
 pub use paging::paging_journey;
@@ -533,6 +534,7 @@ impl Scene {
                 revision: 1,
                 value: Some(model::ContextReport {
                     used: 84_000,
+                    estimated_window: false,
                     limit: 200_000,
                     breakdown: Vec::new(),
                     retained_messages: 2,
@@ -1190,6 +1192,12 @@ pub fn capture_frames(
     viewport: Option<&str>,
     frames: Option<(usize, f64)>,
 ) -> Result<(), String> {
+    if let Some(scene) = scene_name.strip_prefix("focus-") {
+        if frames.is_some() {
+            return Err("Focus inspector scenes capture single native frames".into());
+        }
+        return focus::capture(scene, output, viewport);
+    }
     let (base, animated) = scene_name
         .strip_suffix("-motion")
         .map_or((scene_name, false), |base| (base, true));
@@ -1245,6 +1253,9 @@ pub fn capture_frames(
                             if let Some(Some(view)) = scene.atelier() {
                                 desktop.atelier_view = view;
                             }
+                            if scene == Scene::ContextBreakdown {
+                                desktop.companion.expanded.push("Estimated input");
+                            }
                             if scene == Scene::AtelierModel {
                                 desktop.pane = Pane::Models;
                                 if let Read::Ready(catalog) = &desktop.state.models {
@@ -1267,6 +1278,10 @@ pub fn capture_frames(
                             desktop.atelier_details = scene == Scene::AtelierFocusDetails;
                             desktop.reading.left = matches!(scene,Scene::ReadingSessions|Scene::ReadingBoth);
                             desktop.reading.right = matches!(scene,Scene::ReadingChanges|Scene::ReadingBoth|Scene::ReadingInspector|Scene::ReadingOutcomes);
+                            if matches!(scene, Scene::ReadingChanges | Scene::ReadingBoth) {
+                                desktop.companion.path = crate::captured_origin::current(&desktop.state)
+                                    .and_then(|origins| origins.groups.first()).map(|group| group.path.clone());
+                            }
                             desktop.reading.menu = scene==Scene::ReadingMenu;
                             if matches!(scene, Scene::AtelierSlash | Scene::AtelierSlashBoard | Scene::AtelierSlashTimeline | Scene::AtelierSlashHome) {
                                 let draft = if scene == Scene::AtelierSlashHome { "/session" } else { "/" };

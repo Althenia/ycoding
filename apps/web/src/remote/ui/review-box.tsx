@@ -58,7 +58,7 @@ export function ReviewBox(props: { readonly review: () => SessionView["review"];
       <div class="review-box__layout" classList={{ "review-box__layout--detail": detail() }}>
         <ul class="review-box__list"><For each={items().map((item) => item.itemID)}>{(id) => {
           const item = () => items().find((entry) => entry.itemID === id)!
-          return <li><button type="button" data-review-row={id} aria-pressed={selected() === id} onClick={(event) => { selectedIndex = items().findIndex((entry) => entry.itemID === id); setSelected(id); setDetail(true); const trigger = event.currentTarget; queueMicrotask(() => { const back = document.querySelector<HTMLButtonElement>(".review-box__back"); if (back?.getClientRects().length) back.focus(); else trigger.focus() }) }}><strong>{kindLabel[item().kind]}</strong><span>{attribution(item())}</span><span>{summary(item())}</span></button></li>
+          return <li><button type="button" data-review-row={id} aria-pressed={selected() === id} onClick={(event) => { selectedIndex = items().findIndex((entry) => entry.itemID === id); setSelected(id); setDetail(true); const trigger = event.currentTarget; queueMicrotask(() => { const back = document.querySelector<HTMLButtonElement>(".review-box__back"); if (back?.getClientRects().length) back.focus(); else trigger.focus() }) }}><strong>{kindLabel[item().kind]}</strong><span>{attribution(item())}</span><span>{reviewSummary(item())}</span></button></li>
         }}</For></ul>
         <div class="review-box__details">
           <Show when={selected()}><button type="button" class="button button--secondary button--small review-box__back" onClick={back}>Back to review list</button></Show>
@@ -70,7 +70,7 @@ export function ReviewBox(props: { readonly review: () => SessionView["review"];
   )
 }
 
-function summary(item: ReviewItemView) {
+export function reviewSummary(item: ReviewItemView) {
   if (item.kind === "guardrail") return `${item.action} · ${item.detail}`
   if (item.kind === "permission") return permissionDisplay(item).action
   if (item.kind === "subagent_question") return item.text

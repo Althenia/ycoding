@@ -28,6 +28,9 @@ pub(super) enum Action {
     Refresh,
     RetryContextReport(Owner),
     Read(Query),
+    Review(RequestKey),
+    SubmitReviewText(RequestKey),
+    ChildDetails(String),
     Shell(Option<String>),
     File(Option<String>),
     Turn(Option<String>),
@@ -45,6 +48,7 @@ pub(super) enum Action {
 pub(super) struct Panel {
     pub state: Companion,
     pub docked: bool,
+    reading: bool,
     pub focus: FocusHandle,
     toggle: FocusHandle,
     full_toggle: FocusHandle,
@@ -55,10 +59,11 @@ pub(super) struct Panel {
     running_children: bool,
     children: Vec<String>,
     shell: Option<String>,
-    path: Option<String>,
-    turn: Option<String>,
+    pub(super) path: Option<String>,
+    pub(super) turn: Option<String>,
+    pub(super) expanded_child: Option<String>,
     full: bool,
-    expanded: Vec<&'static str>,
+    pub(super) expanded: Vec<&'static str>,
     guardrail_details: Vec<usize>,
     goal_baseline: Option<(String, String)>,
     autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
@@ -75,6 +80,7 @@ impl Panel {
         Self {
             state: Companion::startup(presentation, width),
             docked: Companion::docked(width),
+            reading: false,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
             full_toggle: cx.focus_handle().tab_stop(true),
@@ -87,6 +93,7 @@ impl Panel {
             shell: None,
             path: None,
             turn: None,
+            expanded_child: None,
             full: false,
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
@@ -124,8 +131,16 @@ impl Desktop {
         })
     }
 
+    pub(super) fn inspector_open(&self) -> bool {
+        self.companion.state.open || self.companion.reading
+    }
+
     fn companion_running(&self) -> bool {
-        self.companion.owner.is_some()
+        (self.companion.owner.is_some()
+            || matches!(
+                self.state.connection.phase,
+                ui::ConnectionPhase::Reconnecting
+            ))
             && (self.companion.running_children
                 || self
                     .state
@@ -156,7 +171,7 @@ impl Desktop {
         category: ui::AutonomyCategory,
         reset: bool,
     ) -> Option<Intent> {
-        if !self.companion.state.open
+        if !self.inspector_open()
             || self.visible_companion_tab() != Tab::Context
             || !self.companion.expanded.contains(&POLICY_TITLE)
         {
@@ -199,11 +214,11 @@ impl Desktop {
     }
 
     fn read_companion(&mut self, query: Query) {
-        if (self.companion.state.open
+        if (self.inspector_open()
             || (matches!(query, Query::Activity | Query::Context) && self.atelier_workspace()))
             && let Some(owner) = &self.companion.owner
         {
-            if query == Query::Context && self.companion.state.open {
+            if query == Query::Context && self.inspector_open() {
                 self.companion.guardrail_details.clear();
             }
             self.write(Intent::ReadCompanion(Request {
@@ -223,7 +238,7 @@ impl Desktop {
         }
         for query in [
             Some(Query::Activity),
-            self.atelier_workspace().then_some(Query::Context),
+            (self.atelier_workspace() && tab != Tab::Context).then_some(Query::Context),
             match tab {
                 Tab::Activity | Tab::Running => Some(Query::Bridges),
                 Tab::Review => None,
@@ -253,15 +268,9 @@ impl Desktop {
                 changes: Read::Ready(changes),
                 ..
             }) = self.companion_data()
+            && let Some(entry) = changes.turns.iter().find(|entry| &entry.id == turn)
         {
-            return Some(
-                changes
-                    .turns
-                    .iter()
-                    .find(|entry| &entry.id == turn)
-                    .map(|entry| entry.files.as_slice())
-                    .unwrap_or_default(),
-            );
+            return Some(&entry.files);
         }
         view::displayable(&self.state.chat.files, &self.state.connection).map(Vec::as_slice)
     }
@@ -285,6 +294,14 @@ impl Desktop {
         if self.companion.docked != docked {
             self.companion.docked = docked;
             self.hide_companion_preview();
+        }
+        let reading = self.atelier_view == crate::atelier::View::Focus
+            && self.reading.right
+            && self.atelier_workspace();
+        let entering = reading && !self.companion.reading;
+        self.companion.reading = reading;
+        if entering && !self.companion.state.open {
+            self.companion.state.tab = Tab::Changes;
         }
         let owner = Owner::current(&self.state);
         if self.companion.owner != owner {
@@ -323,6 +340,7 @@ impl Desktop {
                 }
                 self.companion.running_children = false;
                 self.companion.children.clear();
+                self.companion.expanded_child = None;
                 self.companion.shell = None;
                 self.companion.path = None;
                 self.companion.turn = None;
@@ -333,13 +351,18 @@ impl Desktop {
                 self.companion.guardrail_details.clear();
             }
             self.read_companion_tab(same_session && self.companion.owner.is_some());
+        } else if entering {
+            self.read_companion_tab(false);
         }
         if let Some(Snapshot {
             activity: Read::Ready(activity),
             ..
         }) = self.companion_data()
         {
-            let running = activity.active_total > 0
+            let running = activity
+                .children
+                .iter()
+                .any(|child| child.status == "running")
                 || activity
                     .shells
                     .iter()
@@ -359,6 +382,10 @@ impl Desktop {
             }
         }
         if self.companion.state.tab == Tab::Running
+            && !matches!(
+                self.state.connection.phase,
+                ui::ConnectionPhase::Reconnecting
+            )
             && !self.companion_running()
             && (self.companion.owner.is_none()
                 || matches!(
@@ -382,8 +409,21 @@ impl Desktop {
         if self.state.page != Page::Chat {
             return;
         }
-        let was_open = self.companion.state.open;
+        let was_open = self.inspector_open();
         let previous = self.visible_companion_tab();
+        let action = if self.companion.reading && !self.companion.state.open {
+            match action {
+                Action::Toggle | Action::Close => {
+                    self.reading_action(super::reading::Action::Right, window, cx);
+                    return;
+                }
+                Action::Show(tab) => Action::Tab(tab),
+                Action::Context => Action::Tab(Tab::Context),
+                other => other,
+            }
+        } else {
+            action
+        };
         let change = match action {
             Action::Toggle => Some(self.companion.state.toggle()),
             Action::Close => Some(self.companion.state.set_open(false)),
@@ -394,9 +434,6 @@ impl Desktop {
             Action::Show(tab) => Some(self.companion.state.show(tab)),
             Action::Tab(tab) => {
                 self.companion.state.select(tab, self.companion_running());
-                if tab != previous {
-                    window.focus(&self.companion.focus, cx);
-                }
                 None
             }
             Action::Refresh => {
@@ -419,6 +456,25 @@ impl Desktop {
             }
             Action::Read(query) => {
                 self.read_companion(query);
+                None
+            }
+            Action::Review(key) => {
+                if was_open && previous == Tab::Review {
+                    self.open_inspector_review(key, window, cx);
+                }
+                None
+            }
+            Action::SubmitReviewText(key) => {
+                if self.inspector_review_open()
+                    && !self.field_text("request-field-0").trim().is_empty()
+                {
+                    self.submit_form(key, window, cx);
+                }
+                None
+            }
+            Action::ChildDetails(id) => {
+                self.companion.expanded_child =
+                    (self.companion.expanded_child.as_ref() != Some(&id)).then_some(id);
                 None
             }
             Action::Shell(shell) => {
@@ -456,6 +512,7 @@ impl Desktop {
                 None
             }
             Action::Turn(turn) => {
+                self.companion.expanded.retain(|label| *label != "Scope");
                 self.companion.turn = turn;
                 if self.companion_full_changes() {
                     self.companion
@@ -469,6 +526,9 @@ impl Desktop {
             }
             Action::FullChanges => {
                 self.companion.full = !self.companion.full;
+                if self.companion.reading {
+                    self.companion.state.open = self.companion.full;
+                }
                 self.companion.patch_layout = None;
                 if self.companion_full_changes() {
                     self.reveal_selected_patch();
@@ -539,7 +599,7 @@ impl Desktop {
                         window,
                         cx,
                         move |root, _, _| {
-                            if root.companion.state.open
+                            if root.inspector_open()
                                 && root.visible_companion_tab() == Tab::Context
                                 && root.policy_draft_matches(&change)
                                 && crate::companion::policy_intent(&root.state, &owner, change)
@@ -571,7 +631,7 @@ impl Desktop {
         if let Some(change) = change {
             self.handle(super::Action::Presentation(change), window, cx);
         }
-        let open = self.companion.state.open;
+        let open = self.inspector_open();
         let tab = self.visible_companion_tab();
         if (was_open && !open) || tab != previous {
             self.reset_goal_draft();
@@ -614,6 +674,7 @@ impl Desktop {
         action: Action,
     ) -> gpui::Stateful<Div> {
         self.button(id, label, selected, super::Action::Companion(action))
+            .bg(rgb(gpui_view::frame_palette().sheet))
     }
 
     pub(super) fn companion_toggle_focus(&self) -> &gpui::FocusHandle {
@@ -629,6 +690,11 @@ impl Desktop {
     ) -> gpui::Stateful<Div> {
         let tab = self.visible_companion_tab();
         let full = self.companion_full_changes();
+        let available = if full || available <= 440. {
+            available
+        } else {
+            320.
+        };
         if full {
             let prefs = self.appearance.diff;
             let layout = (available, prefs);
@@ -692,7 +758,14 @@ impl Desktop {
             match tab {
                 Tab::Activity | Tab::Running => self.companion_activity(data, tab, palette),
                 Tab::Review => self.companion_review(window, cx),
-                Tab::Changes => self.companion_changes(data, palette, available),
+                Tab::Changes => {
+                    let changes = self.companion_changes(data, palette, available);
+                    if self.companion.reading && !full {
+                        self.recorded_activity(changes, palette)
+                    } else {
+                        changes
+                    }
+                }
                 Tab::Context => self.companion_context(data, palette, goal_field),
             }
         };
@@ -701,6 +774,7 @@ impl Desktop {
             &self.companion.focus,
             Surface {
                 selected: tab,
+                narrow: !full && available < 400.,
                 running: self.companion_running(),
                 review_count: crate::view::visible(
                     &self.state.chat.requests,
@@ -727,55 +801,95 @@ impl Desktop {
 
     fn companion_review(&mut self, window: &mut Window, cx: &mut App) -> Div {
         let palette = self.window_palette(window);
-        let mut body = column()
-            .gap_2()
-            .child(panels::caps("Decision queue", palette));
+        let mut body = column().child(panels::caps("Decision queue", palette));
         let requests = match &self.state.chat.requests {
             Read::Unavailable => return body.child("Reviews unavailable."),
             Read::Loading => return body.child("Loading reviews…"),
-            Read::Failed(error) => return body.child(view::safe_text(error)),
-            Read::Ready(requests)
-                if self.state.connection.revision() == Some(requests.revision) =>
-            {
-                requests.clone()
-            }
-            Read::Ready(_) => return body.child("Reviews unavailable."),
+            Read::Failed(error) => return body.child(status(error, true)),
+            Read::Ready(requests) => requests.clone(),
         };
-        let reviews: Vec<_> = requests
+        let current = self.state.connection.revision() == Some(requests.revision);
+        if !current {
+            if !matches!(
+                self.state.connection.phase,
+                ui::ConnectionPhase::Reconnecting
+            ) {
+                return body.child("Reviews unavailable.");
+            }
+            body = body.child("Reconnecting · Last confirmed");
+        }
+        let mut reviews = requests
             .value
             .iter()
             .filter(|item| matches!(item.kind, ui::RequestKind::Review(_)))
-            .collect();
-        if reviews.is_empty() {
+            .peekable();
+        if reviews.peek().is_none() {
             return body.child("No pending reviews.");
         }
         for item in reviews {
             let key = gpui_view::RequestKey::new(requests.revision, item);
-            let label = gpui_view::request_label(item);
-            body = body.child(
-                column()
-                    .min_w_0()
-                    .child(
-                        self.button(
-                            format!("review-{}-{}", item.owner_session_id, item.id),
-                            &label,
-                            Some(
-                                self.request
-                                    .as_ref()
-                                    .is_some_and(|editor| editor.key == key),
-                            ),
-                            super::Action::OpenRequest(key),
-                        ),
-                    )
-                    .child(view::display(&item.details)),
+            let selected = self.inspector_review_open()
+                && self
+                    .request
+                    .as_ref()
+                    .is_some_and(|editor| editor.key == key);
+            let owner = self
+                .state
+                .chat
+                .session
+                .iter()
+                .chain(
+                    view::displayable(&self.state.sessions, &self.state.connection)
+                        .into_iter()
+                        .flat_map(|rail| &rail.items),
+                )
+                .find(|row| row.id == item.owner_session_id)
+                .map_or(item.owner_session_id.as_str(), |row| row.title.as_str());
+            let label = format!(
+                "{} · {}",
+                view::request_kind_label(&item.kind),
+                view::safe_text(owner)
             );
-        }
-        if self
-            .request
-            .as_ref()
-            .is_some_and(|editor| matches!(editor.item.kind, ui::RequestKind::Review(_)))
-        {
-            body = body.child(self.request_panel(window, cx));
+            let id = format!("review-{}-{}", item.owner_session_id, item.id);
+            let title = view::safe_text(&item.title);
+            let mut row = column()
+                .gap_1()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(palette.divider));
+            if current {
+                let action = if selected {
+                    super::Action::CloseRequest
+                } else {
+                    super::Action::Companion(Action::Review(key))
+                };
+                row = row.child(
+                    self.button(
+                        id,
+                        format!("{} {label}", if selected { "⌄" } else { "›" }),
+                        None,
+                        action,
+                    )
+                    .bg(rgb(palette.sheet))
+                    .aria_label(format!("{label} · {title}"))
+                    .aria_expanded(selected)
+                    .min_h(px(28.))
+                    .px_0()
+                    .text_color(rgb(palette.ink)),
+                );
+            } else {
+                row = row.child(label);
+            }
+            if selected && current {
+                row = row.child(title).child(self.request_panel(window, cx));
+            } else {
+                row = row.child(title).child(shell::state_label(
+                    "Waiting",
+                    shell::Tone::Waiting,
+                    palette,
+                ));
+            }
+            body = body.child(row);
         }
         body
     }
@@ -793,37 +907,43 @@ impl Desktop {
             .items_center()
             .justify_between()
             .gap_2()
-            .px(px(20.))
-            .pt(px(if running { 16. } else { 12. }))
+            .px_3()
+            .pt_1()
             .pb(px(4.))
-            .child(
-                panels::caps(
-                    if running {
-                        "Running work"
-                    } else {
-                        "Activity timeline"
-                    },
-                    palette,
-                )
-                .min_w_0(),
-            )
-            .child(
-                shell::text_action(
-                    self.companion_button(
-                        "refresh-companion-activity",
-                        "Refresh",
-                        None,
-                        Action::Refresh,
-                    ),
-                    palette,
-                )
-                .flex_none(),
+            .child(panels::caps(if running { "Live work" } else { "History" }, palette).min_w_0())
+            .min_h(px(40.))
+            .when_else(
+                matches!(
+                    self.state.connection.phase,
+                    ui::ConnectionPhase::Reconnecting
+                ),
+                |row| {
+                    row.child(
+                        div()
+                            .scene_probe("companion-reconnecting")
+                            .id("companion-reconnecting")
+                            .role(Role::Status)
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child("Reconnecting · Last confirmed"),
+                    )
+                },
+                |row| {
+                    row.child(
+                        shell::text_action(
+                            self.companion_button(
+                                "refresh-companion-activity",
+                                "Refresh",
+                                None,
+                                Action::Refresh,
+                            ),
+                            palette,
+                        )
+                        .flex_none(),
+                    )
+                },
             );
-        let mut body = column()
-            .gap_2()
-            .px(px(20.))
-            .pt(px(if running { 8. } else { 16. }))
-            .pb(px(16.));
+        let mut body = column().gap_2().px_3().pt_1().pb(px(16.));
         if !running && self.companion.docked {
             body = body.when_some(self.interaction_preview(), |body, preview| {
                 body.child(preview)
@@ -859,7 +979,12 @@ impl Desktop {
                         if group == "Other reported states" && members.is_empty() {
                             continue;
                         }
-                        if !running {
+                        if running {
+                            body = body.child(panels::caps(
+                                &format!("{} active loaded", members.len()),
+                                palette,
+                            ));
+                        } else {
                             body = body.child(panels::caps(
                                 &format!("{group} · {} loaded", members.len()),
                                 palette,
@@ -886,22 +1011,69 @@ impl Desktop {
                                 }
                                 _ => (palette.secondary_ink, palette.tertiary_ink),
                             };
-                            let row = column()
+                            let expanded =
+                                self.companion.expanded_child.as_ref() == Some(&child.session_id);
+                            let marker = if expanded { "⌄" } else { "›" };
+                            let sender = self.sender.clone();
+                            let id = child.session_id.clone();
+                            let summary = div()
+                                .flex()
+                                .min_w_0()
+                                .gap_2()
+                                .items_start()
+                                .child(marker)
+                                .child(div().min_w_0().flex_1().child(child_title.clone()))
+                                .when(!running, |row| {
+                                    row.child(shell::state_mark(child_status.clone(), ink, dot))
+                                });
+                            let toggle = gpui_view::action_button_with_body(
+                                format!("companion-child-{}", child.session_id),
+                                summary,
+                                format!("{child_title} · {child_status}"),
+                                None,
+                                Rc::new(move || {
+                                    let _ = sender.try_send(super::Action::Companion(
+                                        Action::ChildDetails(id.clone()),
+                                    ));
+                                }),
+                            )
+                            .bg(rgb(palette.sheet))
+                            .aria_expanded(expanded)
+                            .min_h(px(28.))
+                            .px_0()
+                            .hover(move |style| style.bg(rgb(palette.hover)));
+                            let mut row = column()
                                 .gap_1()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(6.))
-                                .bg(rgb(palette.sheet))
-                                .border_1()
+                                .border_t_1()
                                 .border_color(rgb(palette.divider))
-                                .when(group == "Active", |row| {
-                                    row.border_color(rgb(palette.accent_graphic))
-                                })
-                                .child(
+                                .py_1()
+                                .child(toggle);
+                            if running {
+                                row = row.child(shell::state_mark(child_status, ink, dot));
+                            }
+                            if expanded {
+                                for value in [&child.agent, &child.model].into_iter().flatten() {
+                                    row = row.child(
+                                        shell::mono()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.secondary_ink))
+                                            .child(view::safe_text(value)),
+                                    );
+                                }
+                            }
+                            if running || expanded {
+                                for value in
+                                    [&child.progress, &child.question].into_iter().flatten()
+                                {
+                                    row = row.child(view::safe_text(value));
+                                }
+                            }
+                            if expanded {
+                                row = row.child(
                                     shell::text_action(
                                         self.companion_button(
-                                            format!("companion-child-{}", child.session_id),
-                                            child_title.clone(),
+                                            format!("open-companion-child-{}", child.session_id),
+                                            "Open child session",
                                             None,
                                             Action::Navigate(
                                                 owner.clone(),
@@ -909,39 +1081,18 @@ impl Desktop {
                                                     child.session_id.clone(),
                                                 ),
                                             ),
-                                        )
-                                        .aria_label(format!("{child_title} · {child_status}")),
+                                        ),
                                         palette,
                                     )
                                     .px_0(),
-                                )
-                                .child(shell::state_mark(child_status, ink, dot))
-                                .when_some(child.agent.as_ref(), |body, agent| {
-                                    body.child(
-                                        shell::mono()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(palette.current_ink))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(format!("◆ {}", view::safe_text(agent))),
-                                    )
-                                })
-                                .when_some(child.model.as_ref(), |body, model| {
-                                    body.child(
-                                        shell::mono()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(palette.secondary_ink))
-                                            .child(view::safe_text(model)),
-                                    )
-                                })
-                                .when_some(child.progress.as_ref(), |body, progress| {
-                                    body.child(view::safe_text(progress))
-                                })
-                                .when_some(child.question.as_ref(), |body, question| {
-                                    body.child(view::safe_text(question))
-                                });
+                                );
+                            }
                             body = body.child(row);
                         }
                     }
+                }
+                if let Some(data) = data {
+                    body = self.more_activity(body, data);
                 }
                 body = body.child(panels::caps("Shells", palette));
                 let shells = activity
@@ -956,19 +1107,48 @@ impl Desktop {
                         "No attributed shells in the loaded results."
                     });
                 }
-                for shell in shells {
-                    body = body
-                        .child(self.companion_button(
+                for (index, shell) in shells.into_iter().enumerate() {
+                    let open = !running && self.companion.shell.as_ref() == Some(&shell.id);
+                    let label = format!("Shell {} · {}", index + 1, view::safe_text(&shell.status));
+                    let action = if running {
+                        "Open output"
+                    } else if open {
+                        "⌄"
+                    } else {
+                        "›"
+                    };
+                    let sender = self.sender.clone();
+                    let selection = (!open).then(|| shell.id.clone());
+                    let line = div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().child(label.clone()))
+                        .child(div().text_color(rgb(palette.current_ink)).child(action));
+                    body = body.child(
+                        gpui_view::action_button_with_body(
                             format!("companion-shell-{}", shell.id),
+                            line,
                             format!(
-                                "{} · {}",
-                                view::safe_text(&shell.id),
-                                view::safe_text(&shell.status)
+                                "{label} · {} shell output",
+                                if open { "Close" } else { "Open" }
                             ),
-                            Some(self.companion.shell.as_ref() == Some(&shell.id)),
-                            Action::Shell(Some(shell.id.clone())),
-                        ))
-                        .child(view::safe_text(&shell.directory));
+                            None,
+                            Rc::new(move || {
+                                let _ = sender.try_send(super::Action::Companion(Action::Shell(
+                                    selection.clone(),
+                                )));
+                            }),
+                        )
+                        .bg(rgb(palette.sheet))
+                        .aria_expanded(open)
+                        .px_0()
+                        .min_h(px(32.))
+                        .border_t_1()
+                        .border_color(rgb(palette.divider))
+                        .hover(move |style| style.bg(rgb(palette.hover))),
+                    );
                 }
                 if activity.unattributed_shell_count > 0 {
                     body = body.child(format!(
@@ -976,14 +1156,9 @@ impl Desktop {
                         activity.unattributed_shell_count
                     ));
                 }
-                if let Some(data) = data {
-                    body = self.more_activity(body, data);
-                }
-                if !running {
-                    body = self.loaded_children(body, activity);
-                }
             }
             Some(Read::Failed(error)) => body = body.child(status(error, true)),
+            Some(Read::Unavailable) => body = body.child("Activity unavailable."),
             _ => {
                 body = body.child(status(
                     if running {
@@ -1008,13 +1183,29 @@ impl Desktop {
                 Some(Read::Ready(shell)) if &shell.id == id => {
                     body = body
                         .child(view::safe_text(&shell.command))
-                        .child(view::safe_text(&shell.directory))
-                        .child(view::safe_text(&shell.status))
-                        .child(format!("Started: {}", shell.started))
-                        .when_some(shell.completed, |body, value| {
-                            body.child(format!("Completed: {value}"))
+                        .child(
+                            shell::mono()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(view::safe_text(&shell.directory)),
+                        )
+                        .child({
+                            let mut details = format!(
+                                "{} · Started: {}",
+                                view::safe_text(&shell.status),
+                                shell.started
+                            );
+                            if let Some(end) = shell.completed {
+                                details.push_str(&format!(" · Completed: {end}"));
+                            }
+                            if let Some(pid) = shell.pid {
+                                details.push_str(&format!(" · PID: {pid}"));
+                            }
+                            shell::mono()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(details)
                         })
-                        .when_some(shell.pid, |body, value| body.child(format!("PID: {value}")))
                         .when_some(shell.exit, |body, value| {
                             body.child(format!("Exit code: {value}"))
                         })
@@ -1060,14 +1251,31 @@ impl Desktop {
                 _ => body = body.child(status("Reading shell output…", false)),
             }
         }
-        body = body
-            .child(panels::caps("Bridge activity", palette))
-            .child(self.companion_button(
-                "refresh-bridges",
-                "Refresh bridges",
-                None,
-                Action::Read(Query::Bridges),
-            ));
+        if !running && let Some(Read::Ready(activity)) = data.map(|data| &data.activity) {
+            body = self.loaded_children(body, activity);
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+                .child(panels::caps("Bridge activity", palette))
+                .child(
+                    shell::text_action(
+                        self.companion_button(
+                            "refresh-bridges",
+                            "Refresh bridges",
+                            None,
+                            Action::Read(Query::Bridges),
+                        ),
+                        palette,
+                    )
+                    .px_0(),
+                ),
+        );
         match data.map(|data| &data.bridges) {
             Some(Read::Ready(sections)) => {
                 for section in sections {
@@ -1075,20 +1283,23 @@ impl Desktop {
                 }
             }
             Some(Read::Failed(error)) => body = body.child(status(error, true)),
+            Some(Read::Unavailable) => body = body.child("Bridge status unavailable."),
             _ => body = body.child(status("Reading bridge status…", false)),
         }
-        column()
-            .child(heading)
-            .child(body.child(view::connection_status(&self.state.connection)))
+        column().child(heading).child(
+            body.when(self.state.connection.revision().is_none(), |body| {
+                body.child(view::connection_status(&self.state.connection))
+            }),
+        )
     }
 
     fn loaded_children(&self, mut body: Div, activity: &crate::workspace::Activity) -> Div {
-        let Some(owner) = &self.companion.owner else {
+        let Some(owner) = self.companion_data().map(|data| &data.owner) else {
             return body;
         };
         let rows = view::displayable(&self.state.sessions, &self.state.connection);
         if let Some(rail) = rows {
-            body = body.child(title("Child Sessions"));
+            body = body.child(panels::caps("Child Sessions", gpui_view::frame_palette()));
             let mut count = 0;
             for row in rail
                 .items
@@ -1125,7 +1336,7 @@ impl Desktop {
             if count == 0 {
                 body = body.child("No additional child Sessions in the loaded list.");
             }
-            body.child("Only loaded Sessions and current execution status are shown.")
+            body
         } else if let Read::Failed(error) = &self.state.sessions {
             body.child(status(error, true))
         } else {
@@ -1140,7 +1351,6 @@ impl Desktop {
         if let Read::Ready(activity) = &data.activity
             && let Some(cursor) = &activity.subagent_next
         {
-            body = body.child("More subagents may be available.");
             if data.more == Read::Loading {
                 body = body.child(status("Reading more subagents…", false));
             } else {
@@ -1155,6 +1365,86 @@ impl Desktop {
         body
     }
 
+    fn inspector_disclosure(
+        &self,
+        key: &'static str,
+        caption: &str,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Stateful<Div> {
+        let open = self.companion.expanded.contains(&key);
+        let selector = matches!(key, "Scope" | "View");
+        let sender = self.sender.clone();
+        let id = match key {
+            "Scope" => "companion-scope",
+            "View" => "companion-changes-view",
+            "Estimated input" => "companion-estimated-input",
+            "Latest response cache" => "companion-cache",
+            "Guardrail decisions" => "companion-guardrails",
+            POLICY_TITLE => "companion-policy",
+            "Retained transcript messages" => "companion-retained-transcript",
+            _ => key,
+        };
+        let line = div()
+            .flex()
+            .min_w_0()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .when(selector, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(key),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(selector, |text| text.text_right())
+                    .child(caption.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(if open || selector { "▾" } else { "▸" }),
+            );
+        gpui_view::action_button_with_body(
+            id.into(),
+            line,
+            if selector {
+                format!("{key}: {caption}")
+            } else {
+                caption.to_owned()
+            },
+            None,
+            Rc::new(move || {
+                let _ = sender.try_send(super::Action::Companion(Action::Disclosure(key)));
+            }),
+        )
+        .bg(rgb(palette.sheet))
+        .aria_expanded(open)
+        .w_full()
+        .min_w_0()
+        .min_h(px(if selector { 34. } else { 40. }))
+        .flex()
+        .items_center()
+        .px_0()
+        .rounded_none()
+        .border_t_1()
+        .border_color(rgb(palette.subtle))
+        .when(selector, |button| {
+            button
+                .px_3()
+                .bg(rgb(palette.recess))
+                .border_1()
+                .border_color(rgb(palette.field_edge))
+        })
+        .hover(move |style| style.bg(rgb(palette.hover)))
+    }
+
     fn companion_changes(
         &self,
         data: Option<&Snapshot>,
@@ -1162,10 +1452,53 @@ impl Desktop {
         available: f32,
     ) -> Div {
         let full = self.companion_full_changes();
-        let mut body = column().gap_2().child(title("Captured changes"))
-            .child(self.companion_button("full-companion-changes",if full { "Compact changes view" } else { "Open full changes page" },None,Action::FullChanges).track_focus(&self.companion.full_toggle))
-            .child(self.companion_button("refresh-companion-changes","Refresh changes",None,Action::Refresh))
-            .child("Captured changes belong to this Session. Turn filters cover loaded captured inputs.");
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                shell::text_action(
+                    self.companion_button(
+                        "refresh-companion-changes",
+                        "Refresh",
+                        None,
+                        Action::Refresh,
+                    )
+                    .aria_label("Refresh changes"),
+                    palette,
+                )
+                .px_0(),
+            )
+            .child(
+                shell::text_action(
+                    self.companion_button(
+                        "full-companion-changes",
+                        if full {
+                            "Compact changes view"
+                        } else {
+                            "Open full changes page"
+                        },
+                        None,
+                        Action::FullChanges,
+                    )
+                    .track_focus(&self.companion.full_toggle),
+                    palette,
+                )
+                .px_0(),
+            );
+        let mut body = column()
+            .gap_1()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(panels::caps("Captured changes", palette))
+                    .child(actions),
+            );
         let prefs = self.appearance.diff;
         let files_width = crate::companion::full_diff_navigation_width(prefs.view, available - 1.);
         let display = PatchDisplay {
@@ -1175,98 +1508,106 @@ impl Desktop {
                 available - 1. - files_width
             } else {
                 // Compact content has two 12-point insets and a leading border.
-                available.min(320.) - 25.
+                available - 25.
             },
             palette,
         };
-        let sender = self.sender.clone();
-        body = body.child(changes_display_controls(
-            prefs,
-            full,
-            Rc::new(move |change| {
-                let _ = sender.try_send(super::Action::Presentation(change));
-            }),
-        ));
-        let mut filters = column();
-        let mut missing_turn = false;
+        let mut filters = column().gap_0();
+        let mut selected_turn = false;
+        let mut scope = "Entire Session".to_owned();
+        let show_turns = full || self.companion.expanded.contains(&"Scope");
         match data.map(|data| &data.changes) {
             Some(Read::Ready(changes)) => {
-                if changes.partial {
-                    body = body.child(status(
-                        "Turn filters cover the first 50 captured inputs.",
-                        false,
-                    ));
+                let selected = changes
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, turn)| self.companion.turn.as_ref() == Some(&turn.id));
+                if let Some((index, entry)) = selected {
+                    selected_turn = true;
+                    scope = entry.label(index + 1);
+                } else if self.companion.turn.is_some() {
+                    body = body.child(status("Turn unavailable · Entire Session", false));
                 }
-                if !changes.turns.is_empty() {
+                if show_turns {
                     filters = filters.child(self.companion_button(
                         "all-companion-changes",
                         "Entire Session",
-                        Some(self.companion.turn.is_none()),
+                        Some(!selected_turn),
                         Action::Turn(None),
                     ));
-                    for entry in &changes.turns {
+                    for (index, entry) in changes.turns.iter().enumerate().rev() {
                         let selected = self.companion.turn.as_ref() == Some(&entry.id);
-                        filters = filters.child(self.companion_button(
-                            format!("companion-turn-{}", entry.id),
-                            format!(
-                                "{} · {}",
-                                view::safe_text(&entry.kind),
-                                view::safe_text(&entry.id)
-                            ),
-                            Some(selected),
-                            Action::Turn(Some(entry.id.clone())),
-                        ));
+                        filters = filters.child(
+                            self.companion_button(
+                                format!("companion-turn-{index}"),
+                                entry.label(index + 1),
+                                Some(selected),
+                                Action::Turn(Some(entry.id.clone())),
+                            )
+                            .min_w_0()
+                            .min_h(px(32.))
+                            .border_t_1()
+                            .border_color(rgb(palette.subtle))
+                            .when(selected, |row| row.bg(rgb(palette.selected))),
+                        );
                     }
                 }
-                missing_turn = self
-                    .companion
-                    .turn
-                    .as_ref()
-                    .is_some_and(|id| !changes.turns.iter().any(|entry| &entry.id == id));
+                if changes.partial {
+                    filters = filters.child(status("First 50 captured inputs", false));
+                }
             }
             Some(Read::Failed(error)) => {
-                body = body.child(status(
-                    &format!("Turn filters could not be read. Showing Session changes. {error}"),
-                    true,
-                ))
+                body = body.child(
+                    status(
+                        &format!("Filters failed · {error}. Showing Session changes."),
+                        true,
+                    )
+                    .text_color(rgb(palette.danger_ink)),
+                );
             }
-            _ => body = body.child(status("Reading captured turns…", false)),
-        }
-        match &self.state.chat.files {
-            Read::Ready(_)
-                if view::displayable(&self.state.chat.files, &self.state.connection).is_some() => {}
-            Read::Failed(error) => {
-                body = body.child(status(error, true));
-            }
-            _ => {
-                body = body.child(status("Reading captured changes…", false));
+            Some(Read::Loading) => body = body.child(status("Reading captured turns…", false)),
+            Some(Read::Unavailable) | None => {
+                body = body.child(status("Turn filters unavailable · Entire Session", false));
             }
         }
-        let empty = if missing_turn {
-            "This turn is no longer available."
-        } else if self.companion.turn.is_some() {
+        if !full {
+            body = body.child(self.inspector_disclosure("Scope", &scope, palette));
+            if show_turns {
+                body = body.child(filters);
+            }
+            let view = match prefs.view {
+                presentation::DiffView::Auto => "Automatic",
+                presentation::DiffView::Split => "Split",
+                presentation::DiffView::Unified => "Unified",
+            };
+            body = body.child(self.inspector_disclosure("View", view, palette));
+            if self.companion.expanded.contains(&"View") {
+                body = body.child(self.companion_diff_controls(false));
+            }
+            body = body.child(
+                panels::caps("Changed files", palette)
+                    .mt_2()
+                    .pt_3()
+                    .pb_1()
+                    .border_t_1()
+                    .border_color(rgb(palette.subtle)),
+            );
+            return self.compact_changes(body, display, selected_turn);
+        }
+        body = body.child(self.companion_diff_controls(true));
+        if self.captured_files().is_none() {
+            body = body.child(match &self.state.chat.files {
+                Read::Failed(error) => status(error, true),
+                Read::Loading => status("Reading captured changes…", false),
+                _ => status("Captured changes unavailable.", false),
+            });
+        }
+        let empty = if selected_turn {
             "No captured changes for this turn."
         } else {
             "No captured file changes."
         };
-        if !full {
-            body = body.child(filters);
-            if let Some(files) = self.captured_files() {
-                if files.is_empty() {
-                    body = body.child(empty);
-                }
-                for file in files {
-                    body = self.change_row(
-                        body,
-                        file,
-                        &file.path,
-                        self.companion.path.as_deref(),
-                        Some(display),
-                    );
-                }
-            }
-            return body;
-        }
         let mut choices = column().child(title("Changed files")).child(filters);
         let mut patch_groups = Vec::new();
         if let Some(files) = self.captured_files() {
@@ -1294,7 +1635,7 @@ impl Desktop {
                 ));
             } else {
                 for file in files {
-                    choices = self.change_row(choices, file, &file.path, selected, None);
+                    choices = self.change_row(choices, file, &file.path, selected);
                 }
             }
             for file in patches {
@@ -1353,7 +1694,7 @@ impl Desktop {
             if let Some(path) = node.path.as_deref()
                 && let Some(file) = files.get(path)
             {
-                rows = self.change_row(rows, file, &node.name, selected, None);
+                rows = self.change_row(rows, file, &node.name, selected);
             }
             if !node.children.is_empty() {
                 if node.path.is_none() {
@@ -1371,22 +1712,19 @@ impl Desktop {
         file: &crate::workspace::FileChange,
         label: &str,
         selected: Option<&str>,
-        compact: Option<PatchDisplay>,
     ) -> Div {
         let path = &file.path;
-        let selected = selected == Some(path.as_str());
-        let label = format!(
-            "{} · +{} −{}",
-            view::safe_text(label),
-            file.additions,
-            file.deletions
-        );
         body.child(
             self.companion_button(
                 format!("companion-file-{path}"),
-                label,
-                Some(selected),
-                Action::File((!selected || compact.is_none()).then(|| path.clone())),
+                format!(
+                    "{} · +{} −{}",
+                    view::safe_text(label),
+                    file.additions,
+                    file.deletions
+                ),
+                Some(selected == Some(path.as_str())),
+                Action::File(Some(path.clone())),
             )
             .aria_label(format!(
                 "{} · +{} −{}",
@@ -1395,9 +1733,151 @@ impl Desktop {
                 file.deletions
             )),
         )
-        .when_some(compact.filter(|_| selected), |body, display| {
-            body.child(display_patch(path, &file.patch, display))
-        })
+    }
+
+    fn companion_diff_controls(&self, full: bool) -> impl IntoElement + use<> {
+        let sender = self.sender.clone();
+        changes_display_controls(
+            self.appearance.diff,
+            full,
+            Rc::new(move |change| {
+                let _ = sender.try_send(super::Action::Presentation(change));
+                if !full {
+                    let _ = sender.try_send(super::Action::Companion(Action::Disclosure("View")));
+                }
+            }),
+        )
+    }
+
+    fn compact_changes(&self, mut body: Div, display: PatchDisplay, selected_turn: bool) -> Div {
+        if let Some(files) = self.captured_files() {
+            if files.is_empty() {
+                return body.child(if selected_turn {
+                    "No captured changes for this turn."
+                } else {
+                    "No captured file changes."
+                });
+            }
+            for file in files {
+                body = body.child(self.compact_change_row(
+                    display,
+                    &file.path,
+                    &file.patch,
+                    Some((file.additions, file.deletions)),
+                ));
+            }
+            return body;
+        }
+        if let Read::Failed(error) = &self.state.chat.files {
+            body = body.child(status(error, true).text_color(rgb(display.palette.danger_ink)));
+        }
+        let Some(origins) = crate::captured_origin::current(&self.state) else {
+            return match &self.state.chat.captured_origins {
+                Read::Failed(error) => body.child(status(error, true)),
+                _ if matches!(self.state.chat.files, Read::Failed(_)) => body,
+                Read::Loading => body.child(status("Reading captured changes…", false)),
+                _ if matches!(self.state.chat.files, Read::Loading) => {
+                    body.child(status("Reading captured changes…", false))
+                }
+                _ => body.child(status("Captured changes unavailable.", false)),
+            };
+        };
+        if origins.partial {
+            body = body.child(status("Partial capture", false));
+        }
+        if origins.groups.is_empty() {
+            return body.child("No captured file changes.");
+        }
+        for group in &origins.groups {
+            if group.files.is_empty() {
+                body = body.child(self.compact_change_row(
+                    display,
+                    &group.path,
+                    "",
+                    Some((group.additions, group.deletions)),
+                ));
+            }
+            for file in &group.files {
+                let patch = file.patch.as_deref();
+                body = body.child(self.compact_change_row(
+                    display,
+                    &file.path,
+                    patch.unwrap_or_default(),
+                    patch.map(crate::atelier::count_patch),
+                ));
+            }
+        }
+        body
+    }
+
+    fn compact_change_row(
+        &self,
+        display: PatchDisplay,
+        path: &str,
+        patch: &str,
+        counts: Option<(u64, u64)>,
+    ) -> Div {
+        let palette = display.palette;
+        let open = self.companion.path.as_deref() == Some(path);
+        let sender = self.sender.clone();
+        let selection = (!open).then(|| path.to_owned());
+        let mut name = view::safe_text(path);
+        let mut line = div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(if open { "⌄" } else { "›" }),
+            )
+            .child(div().flex_1().min_w_0().child(name.clone()));
+        if let Some((added, removed)) = counts {
+            name.push_str(&format!(" · +{added} −{removed}"));
+            line = line.child(
+                shell::mono()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.success_ink))
+                            .child(format!("+{added}")),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(palette.danger_ink))
+                            .child(format!("−{removed}")),
+                    ),
+            );
+        }
+        let button = gpui_view::action_button_with_body(
+            format!("companion-file-{path}"),
+            line,
+            name,
+            None,
+            Rc::new(move || {
+                let _ = sender.try_send(super::Action::Companion(Action::File(selection.clone())));
+            }),
+        )
+        .bg(rgb(palette.sheet))
+        .aria_expanded(open)
+        .min_w_0()
+        .px_0()
+        .py_2()
+        .rounded_none()
+        .hover(move |style| style.bg(rgb(palette.hover)));
+        column()
+            .gap_0()
+            .border_t_1()
+            .border_color(rgb(palette.subtle))
+            .child(button)
+            .when(open, |body| {
+                body.child(display_patch(path, patch, display).scene_probe("reading-patch"))
+            })
     }
 
     fn companion_context(
@@ -1406,105 +1886,200 @@ impl Desktop {
         palette: presentation::ShellPalette,
         goal_field: Option<AnyElement>,
     ) -> Div {
-        let transcript =
-            view::displayable(&self.state.chat.context_transcript, &self.state.connection);
-        let mut body = column()
-            .gap_2()
-            .child(title("Context"))
-            .child(self.companion_button(
-                "refresh-context",
-                "Refresh insights",
-                None,
-                Action::Read(Query::Context),
-            ));
-        body = match &self.state.chat.context {
-            Read::Ready(_)
-                if view::displayable(&self.state.chat.context, &self.state.connection)
-                    .is_some() =>
-            {
-                match view::displayable(&self.state.chat.context, &self.state.connection).unwrap() {
-                    Some(report) if report.stale.is_none() => {
-                        let active = column()
-                            .gap_1()
-                            .child(title("Active window"))
-                            .child(format!(
-                                "{} of {} tokens · {} remaining",
-                                report.used,
-                                report.limit,
-                                report.limit.saturating_sub(report.used)
-                            ))
-                            .child(format!(
-                                "Latest response · {}/{}",
-                                view::safe_text(&report.provider),
-                                view::safe_text(&report.model),
-                            ));
-                        body.child(estimated_context_section(report, active, palette))
-                    }
-                    Some(report) => body.child(status(report.stale.unwrap_or_default(), false)),
-                    None => body.child("No response has reported context usage."),
-                }
-            }
-            Read::Failed(error) => {
-                let mut failure = body.child(status(error, true));
-                if let Some(owner) = &self.companion.owner
-                    && self.opening_session.is_none()
-                    && owner.can_retry_context_report(&self.state)
-                {
-                    failure = failure.child(self.companion_button(
-                        "retry-context-report",
-                        "Refresh context",
-                        None,
-                        Action::RetryContextReport(owner.clone()),
-                    ));
-                }
-                failure
-            }
-            _ => body.child(status("Reading context usage…", false)),
+        const ESTIMATE: &str = "Estimated input";
+        const CACHE: &str = "Latest response cache";
+        const GUARDRAILS: &str = "Guardrail decisions";
+        const RETAINED: &str = "Retained transcript messages";
+        let chat = &self.state.chat;
+        let transcript = view::displayable(&chat.context_transcript, &self.state.connection);
+        let header = |label: &str, action| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .child(panels::caps(label, palette))
+                .child(shell::text_action(action, palette).px_0())
         };
-        if let Some(cache) = transcript.and_then(|data| data.cache.as_ref()) {
-            body = body.child(step_cache_diagnostics(cache));
-        }
-        match data.map(|data| &data.context) {
-            Some(Read::Ready(context)) => {
-                body = body.child(self.companion_guardrail_history(&context.guardrails));
-                for section in &context.sections {
-                    body = self.companion_section(
-                        body,
-                        section,
-                        matches!(
-                            section.label,
-                            "Diagnostics" | "Loaded child task costs" | "Compaction history"
-                        ),
+        let mut body = column()
+            .gap_0()
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .child(header(
+                "Active window",
+                self.companion_button(
+                    "refresh-context",
+                    "Refresh insights",
+                    None,
+                    Action::Read(Query::Context),
+                ),
+            ));
+        match view::displayable(&chat.context, &self.state.connection) {
+            Some(Some(report)) => {
+                if let Some(reason) = report.stale {
+                    body = body.child(
+                        status(&format!("STALE · {reason}"), false)
+                            .text_color(rgb(palette.warning_ink))
+                            .py_2(),
                     );
+                } else {
+                    body = body.child(active_window(report, palette));
+                    if let Some(total) = report.estimated_tokens() {
+                        let count = u64::try_from(total)
+                            .map_or_else(|_| total.to_string(), crate::team::count);
+                        body = body.child(self.inspector_disclosure(
+                            ESTIMATE,
+                            &format!("{ESTIMATE} · ≈{count} tokens"),
+                            palette,
+                        ));
+                        if self.companion.expanded.contains(&ESTIMATE) {
+                            body = body.child(estimated_context_section(report, total, palette));
+                        }
+                    } else {
+                        let value = if report.breakdown.is_empty() {
+                            "Not reported"
+                        } else {
+                            "0 tokens"
+                        };
+                        body = body.child(context_metric(ESTIMATE, value, palette).py_2());
+                    }
                 }
             }
-            Some(Read::Failed(error)) => body = body.child(status(error, true)),
-            _ => body = body.child(status("Reading Session diagnostics and costs…", false)),
+            Some(None) => body = body.child(status("Not reported", false).pb_2()),
+            None => {
+                if let Read::Failed(error) = &chat.context {
+                    body = body.child(
+                        status(&format!("Context failed · {error}"), true)
+                            .text_color(rgb(palette.danger_ink)),
+                    );
+                    if let Some(owner) = &self.companion.owner
+                        && self.opening_session.is_none()
+                        && owner.can_retry_context_report(&self.state)
+                    {
+                        body = body.child(
+                            shell::text_action(
+                                self.companion_button(
+                                    "retry-context-report",
+                                    "Refresh context",
+                                    None,
+                                    Action::RetryContextReport(owner.clone()),
+                                ),
+                                palette,
+                            )
+                            .px_0(),
+                        );
+                    }
+                } else if matches!(chat.context, Read::Loading) {
+                    body = body.child(status("Reading context usage…", false));
+                } else {
+                    body = body.child(status("Context usage unavailable.", false));
+                }
+            }
         }
-        if let Some(data) = data {
+        body = body.child(
+            header(
+                "Session usage",
+                self.button(
+                    "companion-usage",
+                    "Open usage",
+                    None,
+                    super::Action::Intent(Intent::Show(Page::Usage)),
+                )
+                .bg(rgb(palette.sheet)),
+            )
+            .border_t_1()
+            .border_color(rgb(palette.subtle))
+            .pt_1(),
+        );
+        let context = match data.map(|data| &data.context) {
+            Some(Read::Ready(context)) => Some(context),
+            Some(Read::Failed(error)) => {
+                body = body.child(
+                    status(&format!("Insights failed · {error}"), true)
+                        .text_color(rgb(palette.danger_ink)),
+                );
+                None
+            }
+            Some(Read::Loading) => {
+                body = body.child(status("Reading Session diagnostics and costs…", false));
+                None
+            }
+            Some(Read::Unavailable) | None => {
+                body = body.child(status("Session insights unavailable.", false));
+                None
+            }
+        };
+        if let Some(context) = context {
+            if let Some(section) = context
+                .sections
+                .iter()
+                .find(|section| section.label == "Session usage")
+            {
+                match &section.data {
+                    Ok(DisplayValue::Fields(values)) => {
+                        for key in ["Reported tokens", "Cost"] {
+                            let value = values
+                                .get(key)
+                                .map(view::display)
+                                .unwrap_or_else(|| "Not reported".into());
+                            body = body.child(context_metric(key, &value, palette));
+                        }
+                    }
+                    Ok(_) => body = body.child("Not reported"),
+                    Err(error) => {
+                        body = body.child(
+                            status(&format!("Session usage failed · {error}"), true)
+                                .text_color(rgb(palette.danger_ink)),
+                        )
+                    }
+                }
+            } else {
+                body = body.child("Not reported");
+            }
+            body = body.child(div().h(px(8.)));
+            for section in &context.sections {
+                if matches!(section.label, "Family usage" | "Subtree usage") {
+                    body = self.companion_section(body, section, true);
+                }
+            }
+        }
+        body = body.child(self.inspector_disclosure(CACHE, CACHE, palette));
+        if self.companion.expanded.contains(&CACHE) {
+            body = match transcript {
+                Some(data) => body.child(step_cache_diagnostics(data.cache.as_ref(), palette)),
+                None => body.child(match &chat.context_transcript {
+                    Read::Failed(error) => status(&format!("Cache failed · {error}"), true),
+                    Read::Loading => status("Reading response cache…", false),
+                    _ => status("Not reported", false),
+                }),
+            };
+        }
+        if let Some(context) = context {
+            for section in &context.sections {
+                match section.label {
+                    "Session usage" | "Family usage" | "Subtree usage" => (),
+                    "Session tasks" => body = body.child(context_tasks(section, palette)),
+                    _ => body = self.companion_section(body, section, true),
+                }
+            }
+            body = body.child(self.inspector_disclosure(GUARDRAILS, GUARDRAILS, palette));
+            if self.companion.expanded.contains(&GUARDRAILS) {
+                body = body.child(self.companion_guardrail_history(&context.guardrails));
+            }
+        }
+        if let Some(data) = data
+            && self.companion.expanded.contains(&"Loaded child task costs")
+        {
             body = self.more_activity(body, data);
         }
-        body = body.child(self.button(
-            "companion-usage",
-            "Open usage",
-            None,
-            super::Action::Intent(Intent::Show(Page::Usage)),
-        ));
-        body = self.companion_policy_footer(body, goal_field);
         if let Some(rows) = transcript.map(|data| &data.retained) {
-            const LABEL: &str = "Retained transcript messages";
-            let open = self.companion.expanded.contains(&LABEL);
-            body = body.child(self.companion_button(
-                "companion-retained-transcript",
-                format!("{LABEL} · {}", rows.len()),
-                Some(open),
-                Action::Disclosure(LABEL),
-            ));
-            if open && !rows.is_empty() {
+            body = body.child(self.inspector_disclosure(RETAINED, RETAINED, palette));
+            if self.companion.expanded.contains(&RETAINED) {
                 let mut retained = column()
                     .id("companion-retained-transcript-list")
                     .role(Role::List)
-                    .aria_label(LABEL);
+                    .aria_label(RETAINED)
+                    .child(format!("{} retained", rows.len()));
                 for row in rows {
                     retained = retained.child(
                         div()
@@ -1519,6 +2094,10 @@ impl Desktop {
                 }
                 body = body.child(retained);
             }
+        }
+        body = body.child(self.inspector_disclosure(POLICY_TITLE, POLICY_TITLE, palette));
+        if self.companion.expanded.contains(&POLICY_TITLE) {
+            body = self.companion_policy_footer(body, goal_field);
         }
         body
     }
@@ -1774,18 +2353,22 @@ impl Desktop {
     }
 
     fn companion_section(&self, body: Div, section: &Section, disclosure: bool) -> Div {
-        let open = self.companion.expanded.contains(&section.label);
+        let palette = gpui_view::frame_palette();
+        if disclosure && let Err(error) = &section.data {
+            return body.child(
+                status(&format!("{} failed · {error}", section.label), true)
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(palette.subtle))
+                    .text_color(rgb(palette.danger_ink)),
+            );
+        }
         let body = if disclosure {
-            body.child(self.companion_button(
-                section.label,
-                section.label,
-                Some(open),
-                Action::Disclosure(section.label),
-            ))
+            body.child(self.inspector_disclosure(section.label, section.label, palette))
         } else {
             body.child(title(section.label))
         };
-        if !disclosure || open {
+        if !disclosure || self.companion.expanded.contains(&section.label) {
             body.child(match &section.data {
                 Ok(data) => snapshot_value(data).into_any_element(),
                 Err(error) => status(error, true).into_any_element(),
@@ -1894,24 +2477,183 @@ impl Desktop {
     }
 }
 
-fn step_cache_diagnostics(cache: &crate::companion::StepCache) -> impl IntoElement {
-    const LABEL: &str = "Step & prompt cache diagnostics";
+fn active_window(
+    report: &crate::companion::ContextReport,
+    palette: presentation::ShellPalette,
+) -> Div {
+    use crate::companion::ContextLevel;
+    use crate::team::count;
+    let Some((fraction, percent, level)) =
+        crate::companion::context_meter(report.used, report.limit)
+    else {
+        return column().child("Not reported");
+    };
+    let fill = match level {
+        ContextLevel::Normal => palette.accent_graphic,
+        ContextLevel::Warning => palette.warning_graphic,
+        ContextLevel::Danger => palette.danger_graphic,
+    };
+    column()
+        .gap_1()
+        .pb_2()
+        .child(shell::mono().child(format!("{percent}% used")))
+        .child(
+            div()
+                .id("companion-window-meter")
+                .scene_probe("companion-window-meter")
+                .role(Role::ProgressIndicator)
+                .aria_label("Active window used")
+                .aria_min_numeric_value(0.)
+                .aria_max_numeric_value(100.)
+                .aria_numeric_value(fraction * 100.)
+                .aria_value(format!("{percent}% used"))
+                .w_full()
+                .h(px(3.))
+                .my_1()
+                .bg(rgb(palette.divider))
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(fraction as f32))
+                        .bg(rgb(fill)),
+                ),
+        )
+        .child(
+            shell::mono()
+                .text_size(px(11.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(format!(
+                    "{} of {} tokens · {} left",
+                    count(report.used),
+                    count(report.limit),
+                    count(report.limit.saturating_sub(report.used))
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(if report.estimated_window {
+                    "Estimated from latest response tokens"
+                } else {
+                    "Reported · Latest response"
+                }),
+        )
+}
+
+fn context_metric(label: &str, value: &str, palette: presentation::ShellPalette) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x_2()
+        .min_w_0()
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .child(
+            div()
+                .text_color(rgb(palette.secondary_ink))
+                .child(label.to_owned()),
+        )
+        .child(shell::mono().min_w_0().child(value.to_owned()))
+}
+
+fn context_tasks(section: &Section, palette: presentation::ShellPalette) -> Div {
     let mut body = column()
+        .gap_0()
+        .border_t_1()
+        .border_color(rgb(palette.subtle));
+    let tasks = match section.tasks() {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            return body.child(
+                status(&format!("Session tasks failed · {error}"), true)
+                    .text_color(rgb(palette.danger_ink))
+                    .py_2(),
+            );
+        }
+    };
+    if tasks.is_empty() {
+        return body.child(status("No session tasks.", false).py_2());
+    }
+    let completed = tasks
+        .iter()
+        .filter(|(status, _)| *status == "completed")
+        .count();
+    body = body.child(
+        panels::caps(
+            &format!("Session tasks · {completed} of {} done", tasks.len()),
+            palette,
+        )
+        .py_2(),
+    );
+    for (status, content) in tasks {
+        let (label, ink) = match status {
+            "completed" => ("✓ Done", palette.success_ink),
+            "in_progress" => ("● In progress", palette.warning_ink),
+            "pending" => ("○ Pending", palette.secondary_ink),
+            "cancelled" => ("× Cancelled", palette.secondary_ink),
+            _ => (status, palette.secondary_ink),
+        };
+        body = body.child(
+            div()
+                .flex()
+                .min_w_0()
+                .gap_2()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(palette.subtle))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(rgb(ink))
+                        .child(view::safe_text(label)),
+                )
+                .child(div().min_w_0().flex_1().child(view::safe_text(content))),
+        );
+    }
+    body
+}
+
+fn step_cache_diagnostics(
+    cache: Option<&crate::companion::StepCache>,
+    palette: presentation::ShellPalette,
+) -> impl IntoElement {
+    let mut body = column()
+        .gap_0()
+        .pb_2()
         .id("companion-step-cache")
         .role(Role::Region)
-        .aria_label(LABEL)
-        .child(title(LABEL));
-    for (label, count) in [
-        ("Uncached input", cache.uncached_input),
-        ("Output", cache.output),
-        ("Reasoning", cache.reasoning),
-        ("Cache read", cache.cache_read),
-        ("Cache write", cache.cache_write),
+        .aria_label("Latest response cache");
+    let Some(cache) = cache else {
+        return body.child("Not reported");
+    };
+    let reported = |value, known| match (value, known) {
+        (_, false) => "Not reported".to_owned(),
+        (0, true) => "0 (reported)".to_owned(),
+        (value, true) => crate::team::count(value),
+    };
+    let ratio = cache.hit_tenths.map_or_else(
+        || "Unavailable".into(),
+        |tenths| format!("{}.{:01}%", tenths / 10, tenths % 10),
+    );
+    for (label, value) in [
+        ("Uncached input", crate::team::count(cache.uncached_input)),
+        (
+            "Cache read",
+            reported(cache.cache_read, cache.read_reported),
+        ),
+        (
+            "Cache write",
+            reported(cache.cache_write, cache.write_reported),
+        ),
+        ("Hit ratio", ratio),
+        ("Output", crate::team::count(cache.output)),
+        ("Reasoning", crate::team::count(cache.reasoning)),
     ] {
-        body = body.child(format!("{label}: {}", crate::team::count(count)));
-    }
-    if let Some(tenths) = cache.hit_tenths {
-        body = body.child(format!("Hit ratio: {}.{}%", tenths / 10, tenths % 10));
+        body = body.child(context_metric(label, &value, palette));
     }
     body
 }
@@ -1926,20 +2668,14 @@ fn guardrail_field(label: &str, value: &str, missing: &str) -> String {
 
 fn estimated_context_section(
     report: &crate::companion::ContextReport,
-    active: Div,
+    total: u128,
     palette: presentation::ShellPalette,
 ) -> Div {
-    let Some(total) = report.estimated_tokens() else {
-        return active.child("Per-category token breakdown is not reported for this turn.");
-    };
     let mut offset = 0.;
     let mut arcs = Vec::with_capacity(report.breakdown.len());
     let mut legend = column()
-        .scene_probe("companion-context-category-legend")
-        .child(title("Estimated input tokens"))
-        .child(
-            "Estimated categories are separate from reported window usage and cumulative spend.",
-        );
+        .gap_0()
+        .scene_probe("companion-context-category-legend");
     for (label, count) in &report.breakdown {
         let share = *count as f64 / total as f64;
         let color = context_category_color(label, palette);
@@ -1950,21 +2686,32 @@ fn estimated_context_section(
         legend = legend.child(
             div()
                 .flex()
+                .min_w_0()
                 .items_center()
                 .gap_2()
-                .child(div().size(px(8.)).flex_none().rounded_sm().bg(rgb(color)))
-                .child(format!("{label}: {count} · {:.1}%", share * 100.)),
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(palette.subtle))
+                .child(div().size(px(8.)).flex_none().bg(rgb(color)))
+                .child(div().flex_1().min_w_0().child(*label))
+                .child(
+                    shell::mono()
+                        .text_size(px(12.))
+                        .child(crate::team::count(*count)),
+                )
+                .child(
+                    shell::mono()
+                        .text_size(px(12.))
+                        .text_right()
+                        .w(px(56.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(format!("{:.1}%", share * 100.)),
+                ),
         );
     }
     column()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(context_category_ring(total, palette.subtle, arcs))
-                .child(active),
-        )
+        .pb_2()
+        .child(context_category_ring(total, palette.subtle, arcs))
         .child(legend)
 }
 
@@ -1981,7 +2728,6 @@ fn context_category_color(label: &str, palette: presentation::ShellPalette) -> u
 }
 
 fn context_category_ring(total: u128, track: u32, arcs: Vec<(f64, f64, u32)>) -> impl IntoElement {
-    let total = u64::try_from(total).map_or_else(|_| total.to_string(), crate::companion::compact);
     div()
         .id("companion-context-category-chart")
         .role(Role::Image)
@@ -2003,16 +2749,6 @@ fn context_category_ring(total: u128, track: u32, arcs: Vec<(f64, f64, u32)>) ->
                 },
             )
             .size_full(),
-        )
-        .child(
-            column()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .gap_0()
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(total))
-                .child(div().text_xs().child("estimated")),
         )
 }
 
@@ -2080,6 +2816,7 @@ struct Surface {
     selected: Tab,
     running: bool,
     review_count: Option<usize>,
+    narrow: bool,
     full: bool,
     palette: presentation::ShellPalette,
 }
@@ -2090,20 +2827,31 @@ fn surface(
     content: Div,
     action: Rc<dyn Fn(Action)>,
 ) -> gpui::Stateful<Div> {
-    let mut tabs = div()
+    let row_height = if surface.narrow { 32. } else { 40. };
+    let row = || {
+        div()
+            .flex()
+            .gap(px(14.))
+            .items_center()
+            .min_w_0()
+            .h(px(row_height))
+            .flex_none()
+    };
+    let mut first = row();
+    let mut second = row();
+    let mut tabs = column()
+        .gap_0()
         .scene_probe("companion-tabs")
         .debug_selector(|| "companion-tabs".into())
-        .flex()
-        .gap_1()
-        .items_end()
+        .relative()
         .flex_none()
-        .h(px(40.))
+        .h(px(if surface.narrow { 64. } else { 40. }))
         .bg(rgb(surface.palette.chrome))
         .min_w_0()
         .px(px(10.))
         .text_size(px(12.))
         .border_b_1()
-        .border_color(rgb(surface.palette.divider));
+        .border_color(rgb(surface.palette.subtle));
     let palette = surface.palette;
     for tab in Tab::tabs(surface.running) {
         let action = action.clone();
@@ -2116,39 +2864,57 @@ fn surface(
             tab.label().to_owned()
         };
         let selected = tab == surface.selected;
-        tabs = tabs.child(
-            gpui_view::action_button_with_body(
-                id.clone(),
-                div().min_w_0().truncate().child(label.clone()),
-                label,
-                Some(selected),
-                Rc::new(move || action(Action::Tab(tab))),
-            )
-            .debug_selector(|| id)
-            .flex()
-            .flex_initial()
-            .min_w_0()
-            .h(px(40.))
-            .items_center()
-            .px_0()
-            .py_0()
-            .rounded_none()
-            .border_b_2()
-            .border_color(if selected {
-                rgb(palette.accent_graphic).into()
-            } else {
-                gpui::transparent_black()
-            })
-            .text_color(rgb(if selected {
-                palette.current_ink
-            } else {
-                palette.secondary_ink
-            }))
-            .when(!selected, |button| {
-                button.hover(move |style| style.text_color(rgb(palette.ink)))
-            }),
-        );
+        let button = gpui_view::action_button_with_body(
+            id.clone(),
+            label.clone(),
+            label,
+            Some(selected),
+            Rc::new(move || action(Action::Tab(tab))),
+        )
+        .debug_selector(|| id)
+        .when(tab == Tab::Review, |button| button.min_w(px(68.)))
+        .bg(rgb(palette.chrome))
+        .flex()
+        .flex_none()
+        .h(px(row_height))
+        .items_center()
+        .px_0()
+        .py_0()
+        .rounded_none()
+        .border_b_2()
+        .border_color(if selected {
+            rgb(palette.accent_graphic).into()
+        } else {
+            gpui::transparent_black()
+        })
+        .text_color(rgb(if selected {
+            palette.current_ink
+        } else {
+            palette.secondary_ink
+        }))
+        .when(!selected, |button| {
+            button.hover(move |style| style.text_color(rgb(palette.ink)))
+        });
+        if surface.narrow && matches!(tab, Tab::Changes | Tab::Context) {
+            second = second.child(button);
+        } else {
+            first = first.child(button);
+        }
     }
+    tabs = tabs
+        .when(surface.narrow, |tabs| {
+            tabs.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(row_height - 1.))
+                    .h(px(1.))
+                    .bg(rgb(palette.divider)),
+            )
+        })
+        .child(first)
+        .when(surface.narrow, |tabs| tabs.child(second));
     tabs = tabs.child(
         gpui_view::action_button(
             "companion-close".into(),
@@ -2158,12 +2924,15 @@ fn surface(
             Rc::new(move || action(Action::Close)),
         )
         .debug_selector(|| "companion-close".into())
+        .bg(rgb(palette.chrome))
         .flex()
         .flex_none()
-        .ml_auto()
-        .text_color(rgb(palette.tertiary_ink))
+        .absolute()
+        .right_1()
+        .top_0()
+        .text_color(rgb(palette.secondary_ink))
         .w(px(32.))
-        .h(px(40.))
+        .h(px(row_height))
         .items_center()
         .justify_center()
         .p_0()
@@ -2197,10 +2966,17 @@ fn surface(
         .scene_probe("companion")
         .role(Role::Group)
         .aria_label("Session companion")
+        .capture_key_up(|event, window, _| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+            }
+        })
         .track_focus(focus)
         .occlude()
         .min_h_0()
-        .bg(rgb(surface.palette.chrome))
+        .bg(rgb(surface.palette.sheet))
+        .text_size(px(13.))
+        .line_height(px(20.))
         .border_l_1()
         .border_color(rgb(surface.palette.subtle))
         .child(tabs)
@@ -2237,6 +3013,12 @@ fn changes_display_controls(
         .aria_label("Diff display controls")
         .flex()
         .flex_wrap()
+        .when(!full, |row| {
+            row.w_full()
+                .flex_col()
+                .gap_0()
+                .bg(rgb(gpui_view::frame_palette().recess))
+        })
         .gap_1();
     for (id, label, selected, next) in [
         (
@@ -2283,6 +3065,7 @@ fn changes_display_controls(
         .id("captured-diff-view")
         .role(Role::RadioGroup)
         .aria_label("Diff view")
+        .when(!full, |row| row.flex_col().w_full())
         .flex()
         .flex_wrap()
         .gap_1();
@@ -2306,7 +3089,17 @@ fn changes_display_controls(
                     }))
                 }),
             )
-            .role(Role::RadioButton),
+            .role(Role::RadioButton)
+            .when(!full, |option| {
+                option
+                    .min_h(px(32.))
+                    .rounded_none()
+                    .border_t_1()
+                    .border_color(rgb(gpui_view::frame_palette().subtle))
+                    .when(prefs.view == view, |row| {
+                        row.bg(rgb(gpui_view::frame_palette().selected))
+                    })
+            }),
         );
     }
     controls.child(view_mode)
@@ -2771,6 +3564,7 @@ mod tests {
                                 selected: Tab::Context,
                                 running: self.running,
                                 review_count: Some(123),
+                                narrow: true,
                                 full: false,
                                 palette: presentation::shell_palette("system", false),
                             },
@@ -2827,7 +3621,7 @@ mod tests {
                 })
             });
             let header = cx.debug_bounds("companion-tabs").unwrap();
-            assert_eq!(header.size.height, px(40.));
+            assert_eq!(header.size.height, px(64.));
             let close = cx.debug_bounds("companion-close").unwrap();
             assert!(close.right() <= header.right());
             for tab in Tab::tabs(running) {
@@ -2839,8 +3633,13 @@ mod tests {
                     Tab::Context => "companion-tab-Context",
                 };
                 let bounds = cx.debug_bounds(selector).unwrap();
-                assert_eq!(bounds.top(), close.top());
-                assert_eq!(bounds.bottom(), close.bottom());
+                let offset = if matches!(tab, Tab::Changes | Tab::Context) {
+                    px(32.)
+                } else {
+                    px(0.)
+                };
+                assert_eq!(bounds.top(), close.top() + offset);
+                assert_eq!(bounds.size.height, px(32.));
                 assert!(bounds.right() <= close.left());
                 let min_width = if tab == Tab::Review { 54. } else { 36. };
                 assert!(

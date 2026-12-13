@@ -403,6 +403,84 @@ impl Desktop {
             ))
     }
 
+    pub(super) fn recorded_activity(&self, mut body: Div, palette: ShellPalette) -> Div {
+        let state = &self.state;
+        let Some(messages) = view::displayable(&state.chat.transcript, &state.connection) else {
+            return body;
+        };
+        let units = crate::atelier::units(
+            messages,
+            state.chat.session.as_ref().is_some_and(|row| row.running),
+        );
+        let section = |title| {
+            label(title, palette)
+                .pt_5()
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+        };
+        let checks = units
+            .iter()
+            .flat_map(|unit| &unit.shells)
+            .filter(|shell| matches!(shell.title.as_str(), "Run tests" | "Build project"))
+            .collect::<Vec<_>>();
+        if !checks.is_empty() {
+            body = body
+                .child(section("CHECKS").scene_probe("reading-checks"))
+                .children(checks.into_iter().enumerate().map(|(index, check)| {
+                    status_line(
+                        &check.title,
+                        &check.status,
+                        check.summary.clone(),
+                        palette,
+                        "checks",
+                        index,
+                    )
+                }));
+        }
+
+        let mut activity = messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter_map(|part| {
+                let ui::MessagePart::Tool {
+                    name,
+                    status,
+                    time,
+                    error,
+                    structured,
+                    ..
+                } = part
+                else {
+                    return None;
+                };
+                let (status, outcome) = crate::atelier::tool_outcome(
+                    name,
+                    status,
+                    structured.as_deref(),
+                    error.is_some(),
+                );
+                let duration = view::format_tool_duration(*time);
+                let summary = if status == "failed" {
+                    outcome.or(duration)
+                } else {
+                    duration
+                };
+                Some((name, status, summary))
+            })
+            .enumerate()
+            .map(|(index, (name, status, summary))| {
+                status_line(name, status, summary, palette, "activity", index)
+            })
+            .peekable();
+        if activity.peek().is_some() {
+            body = body
+                .child(section("ACTIVITY").scene_probe("reading-activity"))
+                .children(activity);
+        }
+
+        body
+    }
+
     pub(super) fn reading_changes(
         &self,
         state: &State,
@@ -569,48 +647,6 @@ impl Desktop {
                 )
                 .scene_probe("reading-open-focus"),
             );
-        } else if !inspector
-            && let Some(messages) = view::displayable(&state.chat.transcript, &state.connection)
-        {
-            let mut activity = messages
-                .iter()
-                .flat_map(|message| &message.parts)
-                .filter_map(|part| {
-                    let ui::MessagePart::Tool {
-                        name,
-                        status,
-                        time,
-                        error,
-                        structured,
-                        ..
-                    } = part
-                    else {
-                        return None;
-                    };
-                    let (status, outcome) = crate::atelier::tool_outcome(
-                        name,
-                        status,
-                        structured.as_deref(),
-                        error.is_some(),
-                    );
-                    let duration = view::format_tool_duration(*time);
-                    let summary = if status == "failed" {
-                        outcome.or(duration)
-                    } else {
-                        duration
-                    };
-                    Some((name, status, summary))
-                })
-                .enumerate()
-                .map(|(index, (name, status, summary))| {
-                    status_line(name, status, summary, palette, "activity", index)
-                })
-                .peekable();
-            if activity.peek().is_some() {
-                body = body
-                    .child(section("ACTIVITY").scene_probe("reading-activity"))
-                    .children(activity);
-            }
         }
         column()
             .scene_probe(if inspector {

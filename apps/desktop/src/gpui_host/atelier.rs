@@ -262,8 +262,18 @@ impl Desktop {
         let line = (self.atelier_view == View::Timeline && has_history)
             .then(|| crate::timeline::history(&atelier::board(&input).groups));
         let selected = line.as_ref().and_then(|line| self.reading.selected(line));
-        let changes =
-            (layout.right > 0.).then(|| self.reading_changes(state, palette, &units, selected));
+        let changes = (layout.right > 0.
+            && !(self.atelier_view == View::Focus && self.companion.state.open))
+            .then(|| {
+                if self.atelier_view == View::Focus {
+                    column().gap_0().scene_probe("reading-changes").child(
+                        self.companion_panel(palette, layout.right, window, cx)
+                            .size_full(),
+                    )
+                } else {
+                    self.reading_changes(state, palette, &units, selected)
+                }
+            });
         let changes = changes.map(|panel| panel.track_focus(&self.reading_focus));
         let wrap = |desk: AnyElement| layout.render(sessions, desk, changes);
         let use_canvas = self.atelier_view == View::Canvas && has_history;

@@ -26,22 +26,24 @@ export function FileChangeCard(props: { readonly files: () => readonly CapturedF
   )
 }
 
-function FileChangeRow(props: { readonly file: () => CapturedFile; readonly preview?: boolean }): JSX.Element {
-  const [expanded, setExpanded] = createSignal(props.preview === true)
+export function FileChangeRow(props: { readonly file: () => CapturedFile; readonly preview?: boolean; readonly selection?: { readonly open: boolean; readonly toggle: () => void } }): JSX.Element {
+  const [local, setLocal] = createSignal(props.preview === true)
+  const expanded = () => props.selection?.open ?? local()
   const id = createUniqueId()
   const path = createMemo(() => filePathParts(props.file().path))
   return (
     <li class="file-change-card__file">
-      <button type="button" class="file-change-card__file-toggle" aria-expanded={expanded()} aria-controls={id} onClick={() => setExpanded(!expanded())}>
+      <button type="button" class="file-change-card__file-toggle" aria-expanded={expanded()} aria-controls={id} onClick={() => props.selection ? props.selection.toggle() : setLocal(!local())}>
         <span class="file-change-card__path" data-tooltip={props.file().path}><span class="file-change-card__directory">{path().directory}</span><span class="file-change-card__basename">{path().basename}</span></span>
         <span class="file-change-card__file-counts"><span class="file-change-card__added">+{props.file().additions}</span><span class="file-change-card__removed">−{props.file().deletions}</span></span>
         <span class="file-change-card__chevron" aria-hidden="true"><Icon name="chevron-down" size={16} /></span>
       </button>
       <div class="file-change-card__diff" id={id} role="region" aria-label={`${props.file().files.length === 1 ? "Latest change" : "Recorded changes"} in ${props.file().path}`} hidden={!expanded()} tabindex="0">
         <Show when={expanded()}>
+          <Show when={props.selection && !props.file().files.length}><p class="file-change-card__unavailable">Empty patch.</p></Show>
           <For each={props.file().files}>{(patch, index) => <div class="file-change-card__patch">
             <div class="file-change-card__diff-label">{props.file().files.length === 1 ? "Latest change" : `Change ${index() + 1}`}</div>
-            <Show when={!patch.unavailable && parseUnifiedPatch(patch.diff)} fallback={<p class="file-change-card__unavailable">Diff unavailable for this file.</p>}>
+            <Show when={!patch.unavailable && parseUnifiedPatch(patch.diff)} fallback={<Show when={props.selection && patch.diff} fallback={<p class="file-change-card__unavailable">{props.selection && !patch.unavailable ? "Empty patch." : "Diff unavailable for this file."}</p>}><pre>{patch.diff}</pre></Show>}>
               {(diff) => <>
               <div class="file-change-card__split" aria-label="Side-by-side diff">
                 <div class="file-change-card__pane-heading">Old</div><div class="file-change-card__pane-heading">New</div>

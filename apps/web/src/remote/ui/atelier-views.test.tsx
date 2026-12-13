@@ -4,8 +4,11 @@ import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { createSessionView } from "../projection"
-import { createRemoteStore } from "../store"
+import { createRemoteStore, type RemoteStoreState } from "../store"
 import { AtelierViewTabs } from "./board"
+import { FocusActivity } from "./focus-activity"
+import { FocusContext } from "./focus-context"
+import { FocusReview } from "./focus-review"
 import { ModelControl } from "./model-control"
 import { SessionBoard } from "./session-board"
 import { createReadingRoom, ReaderPanels, ReaderSwitch } from "./reading-room"
@@ -13,7 +16,7 @@ import { createAtelierView } from "./atelier-view"
 
 const source = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
 
-function withRemote(render: () => JSX.Element): string {
+function withRemote(render: () => JSX.Element, state?: Partial<RemoteStoreState>): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Rendering must not connect") } })
@@ -23,7 +26,7 @@ function withRemote(render: () => JSX.Element): string {
         { kind: "user", id: "u1", text: "Review chart", state: "consumed", created: 1, attachments: [{ name: "chart.png", mime: "image/png", bytes: 9, digest: "sha256:abc" }] },
         { kind: "assistant", id: "a1", created: 2, completed: 3, parts: [{ kind: "text", text: "Reviewed", ordinal: 0 }] },
         { kind: "user", id: "u2", text: "Check next", state: "consumed", created: 4 },
-      ] },
+      ] }, ...state,
     }))
     return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{render()}</RemoteProvider>)
   } finally {
@@ -59,6 +62,87 @@ test("Reading Room exposes only closed view-specific panels and one phone disclo
     expect(phone).not.toContain("reader-switch__options")
     expect(phone).not.toContain("<dialog")
   }
+})
+
+test("Focus Changes opens a five-tab right inspector on Changes during reported work", () => {
+  const html = withRemote(() => {
+    const atelier = createAtelierView(() => false, null)
+    atelier.set("focus")
+    const room = createReadingRoom(atelier, () => true, () => false)
+    return <ReaderPanels room={{ ...room, opened: side => side === "changes" }} sessions={() => "Session list"} newChat={() => "New chat"} />
+  })
+  expect(html).toContain('id="reader-changes"')
+  const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>/g)].map(match => match[0])
+  expect(tabs.map(tab => tab.match(/aria-label="([^"]+)"/)?.[1])).toEqual(["Activity", "Review", "Running", "Changes", "Context"])
+  expect(tabs.map(tab => tab.includes('aria-selected="true"'))).toEqual([false, false, false, true, false])
+  expect(html).toContain('role="tabpanel"')
+  expect(html).toContain('class="focus-note" role="status"')
+  expect(html).toContain("Captured changes")
+  expect(html).not.toContain("Session list")
+})
+
+test("Focus distinguishes waiting from execution and excludes finished work from Running", () => {
+  const task = { sessionID: "ses_child", parentID: "ses_a", description: "Check index", state: "waiting", revision: 1, updatedAt: 1 } as const
+  const team = { rootID: "ses_a", status: "ready", tasks: [task, { ...task, sessionID: "ses_done", description: "Earlier work", state: "completed" }],
+    pageLoading: false, shells: [], shellStatus: "ready", sideChats: [], sideChatStatus: "ready", sideChatLoading: false } as const
+  const inspect = (running: boolean) => withRemote(() => {
+    const atelier = createAtelierView(() => false, null)
+    atelier.set("focus")
+    const room = createReadingRoom(atelier, () => true, () => false)
+    return <ReaderPanels room={{ ...room, opened: side => side === "changes" }} sessions={() => null} newChat={() => null} />
+  }, { view: { ...createSessionView("ses_a"), capturedChanges: [] }, team: { ...team, shells: running ? [{ id: "sh_active", ownerID: "ses_a", status: "running", command: "Proof", startedAt: 1 }] : [] } })
+  expect(inspect(false)).not.toContain('aria-label="Running"')
+  expect(inspect(false)).toContain("No captured changes reported")
+  expect(inspect(true)).toContain('aria-label="Running"')
+  const live = withRemote(() => <FocusActivity room={createReadingRoom(createAtelierView(() => false, null), () => true, () => false)} running onOutput={() => {}} onOpenSession={() => {}} />, { team })
+  expect(live).toContain("Check index")
+  expect(live).not.toContain("Earlier work")
+})
+
+test("Focus Context separates reported window, estimates and incomplete spend from missing counts", () => {
+  const model = { providerID: "synthetic", id: "editor" }
+  const contextWindow = { model, used: 230, limit: 1000, breakdown: { system: 10, tools: 20, user: 40, assistant: 20, reasoning: 5, toolCalls: 5, other: 0 } }
+  const context = (id: string) => withRemote(() => <FocusContext />, {
+    view: { ...createSessionView("ses_a"), contextWindow, model: { ...model, id } },
+    sessionUsage: { sessionID: "ses_a", total: { cost: 1.25, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } } },
+    todos: [{ content: "Check index", priority: "high", status: "pending" }],
+  })
+  const current = context("editor")
+  expect(current).toContain('aria-valuenow="23"')
+  expect(current).toContain("Estimated input · ≈100 tokens")
+  expect(current).toContain("$1.25 · incomplete")
+  expect(current).toContain("Not reported")
+  expect(current).toContain("Check index")
+  const stale = context("other")
+  expect(stale).toContain("Model changed after last report")
+  expect(stale).not.toContain('role="progressbar"')
+  expect(stale).not.toContain("≈100 tokens")
+})
+
+test("Focus Review separates read failure from an empty queue and does not select a decision", () => {
+  const render = (status: "ready" | "error") => withRemote(() => <FocusReview onOpenSession={() => {}} />, {
+    view: { ...createSessionView("ses_a"), review: { status, items: [] } },
+  })
+  expect(render("ready")).toContain("No pending reviews")
+  const failed = render("error")
+  expect(failed).toContain("Retry")
+  expect(failed).not.toContain("No pending reviews")
+  expect(failed).not.toContain("data-decision-key")
+})
+
+test("Focus Review counts and presents only the current session family", () => {
+  const item = { itemID: "rvw_a", sessionID: "ses_child", rootSessionID: "ses_a", sessionTitle: "Cover", created: 1, reason: "disabled", kind: "permission", action: "Print cover", resources: [] } as const
+  const view = { ...createSessionView("ses_a"), review: { status: "ready", items: [item, { ...item, rootSessionID: "ses_other", sessionID: "ses_unrelated", itemID: "rvw_b", sessionTitle: "Separate job" }] } } as const
+  const html = withRemote(() => <FocusReview onOpenSession={() => {}} />, { view })
+  expect(html).toContain("Cover")
+  expect(html).not.toContain("Separate job")
+  const panel = withRemote(() => {
+    const atelier = createAtelierView(() => false, null)
+    atelier.set("focus")
+    const room = createReadingRoom(atelier, () => true, () => false)
+    return <ReaderPanels room={{ ...room, opened: side => side === "changes" }} sessions={() => null} newChat={() => null} />
+  }, { view })
+  expect(panel).toContain('aria-description="1 waiting"')
 })
 
 test("the Canvas mounts alone: no Timeline view exists in its DOM", () => {

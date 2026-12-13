@@ -14,6 +14,7 @@ pub(super) struct RequestEditor {
     field_index: usize,
     pub(super) review_status: Option<String>,
     review_sent: bool,
+    inspector: bool,
     review_scope: Option<ReviewScope>,
 }
 
@@ -101,8 +102,41 @@ impl Desktop {
         self.answer(key, decision, window, cx);
     }
 
+    pub(super) fn open_inspector_review(
+        &mut self,
+        key: RequestKey,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !key
+            .current(&self.state)
+            .is_some_and(|item| matches!(item.kind, RequestKind::Review(_)))
+        {
+            return;
+        }
+        let opener = window.focused(cx);
+        self.open_request(key.clone(), window, cx);
+        if let Some(editor) = &mut self.request
+            && editor.key == key
+        {
+            editor.inspector = true;
+            editor.opener = opener;
+            if let Some(handle) = &editor.opener {
+                window.focus(handle, cx);
+            }
+        }
+    }
+
+    pub(super) fn inspector_review_open(&self) -> bool {
+        self.inspector_open()
+            && self.companion.state.tab == crate::companion::Tab::Review
+            && self.request.as_ref().is_some_and(|editor| editor.inspector)
+    }
+
     pub(super) fn decision_dock_open(&self) -> bool {
-        self.pane == Pane::Transcript && self.request.as_ref().is_some_and(|editor| editor.docked)
+        self.pane == Pane::Transcript
+            && self.request.as_ref().is_some_and(|editor| editor.docked)
+            && !self.inspector_review_open()
     }
 
     fn decision_position(&self, key: &RequestKey) -> Option<(usize, usize)> {
@@ -174,6 +208,7 @@ impl Desktop {
             let mut draft = self.review_drafts.remove(index);
             draft.editor.opener = window.focused(cx);
             draft.editor.docked = docked;
+            draft.editor.inspector = false;
             self.inputs.extend(draft.fields);
             self.request = Some(draft.editor);
             window.focus(&self.focus, cx);
@@ -202,6 +237,7 @@ impl Desktop {
             field_index: 0,
             review_status: submission.map(|submission| submission.status.clone()),
             review_sent: submission.is_some(),
+            inspector: false,
             review_scope: scope,
         });
         if child {
@@ -864,14 +900,30 @@ impl Desktop {
             ));
         }
         if custom {
+            let enter = self
+                .request
+                .as_ref()
+                .and_then(|editor| match &editor.item.kind {
+                    RequestKind::Review(ReviewKind::Question(questions))
+                        if questions.len() == 1 && options.is_empty() =>
+                    {
+                        Some(Action::Companion(companion::Action::SubmitReviewText(
+                            editor.key.clone(),
+                        )))
+                    }
+                    _ => None,
+                });
             let field = self.field(
                 &format!("request-field-{index}"),
                 "Type answer…",
                 "",
-                None,
+                enter,
                 window,
                 cx,
             );
+            if options.is_empty() && self.inspector_review_open() {
+                return panel.child(answer_box(field, palette));
+            }
             panel = panel.child(
                 column()
                     .gap_2()
@@ -991,8 +1043,13 @@ impl Desktop {
             .pb_3()
             .border_b_1()
             .border_color(rgb(palette.divider));
-        let mut panel = column().gap_3().child(header);
-        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink) {
+        let compact = self.inspector_review_open();
+        let mut panel = if compact {
+            column().gap_1()
+        } else {
+            column().gap_3().child(header)
+        };
+        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink, compact) {
             panel = panel.child(
                 facts
                     .p_3()
@@ -1157,14 +1214,18 @@ impl Desktop {
                         (true, true) => "multiple choice or your own answer",
                     };
                     body = body
-                        .child(headline(&label, palette))
-                        .child(
-                            div()
-                                .pb_3()
-                                .text_size(px(13.))
-                                .text_color(rgb(palette.secondary_ink))
-                                .child(mode),
-                        )
+                        .when(!compact || label != view::safe_text(&item.title), |body| {
+                            body.child(headline(&label, palette))
+                        })
+                        .when(!compact || !q.choices.is_empty(), |body| {
+                            body.child(
+                                div()
+                                    .pb_3()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(mode),
+                            )
+                        })
                         .child(self.choice_fields(
                             index,
                             &label,
@@ -1258,6 +1319,21 @@ impl Desktop {
                 ("Stop", Decision::Review(ReviewDecision::StopRecovery)),
             ]),
         }
+        if compact {
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .when(has_extra_actions, |row| row.child(extra_actions));
+            for (label, decision) in decisions {
+                actions = actions.child(
+                    self.text_action(label, label, Action::Answer(key.clone(), decision), palette)
+                        .bg(rgb(palette.sheet))
+                        .px_0(),
+                );
+            }
+            return panel.child(actions);
+        }
         let decisions = decision_action_buttons(&key, decisions, palette, self.sender.clone())
             .when(
                 docked
@@ -1286,6 +1362,9 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> gpui::Stateful<Div> {
         shell::text_action(self.button(id, label, None, action), palette)
+            .when(self.inspector_review_open(), |button| {
+                button.bg(rgb(palette.sheet))
+            })
             .font_weight(gpui::FontWeight::SEMIBOLD)
     }
 }
@@ -1394,8 +1473,22 @@ pub(super) fn next_dockable_key(
         })
 }
 
-fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32) -> Option<Div> {
-    let fact_rows = view::request_fact_rows(item);
+fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32, compact: bool) -> Option<Div> {
+    let mut fact_rows = view::request_fact_rows(item);
+    if compact {
+        fact_rows.retain(|(label, value)| {
+            label != "Session" && !(label == "Action" && value == &view::safe_text(&item.title))
+        });
+        if let ui::DisplayValue::Fields(fields) = &item.details {
+            for (key, label) in [("target", "Target"), ("scope", "Scope")] {
+                if let Some(value) = fields.get(key)
+                    && !fact_rows.iter().any(|(name, _)| name == label)
+                {
+                    fact_rows.push((label.into(), view::display(value)));
+                }
+            }
+        }
+    }
     if fact_rows.is_empty() {
         return None;
     }
@@ -1411,7 +1504,8 @@ fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32) -> Option<Div> 
                     .min_w_0()
                     .child(
                         div()
-                            .w_32()
+                            .when(compact, |row| row.w(px(68.)))
+                            .when(!compact, |row| row.w_32())
                             .flex_none()
                             .text_color(rgb(secondary))
                             .child(label),
@@ -1737,7 +1831,7 @@ mod tests {
                     });
                     let header = view::request_header(item, None, pos);
                     let mut card = column().gap_3().child(title(&header));
-                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink) {
+                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink, false) {
                         card = card.child(facts);
                     }
                     let decisions = match &item.kind {

@@ -253,6 +253,37 @@ pub(super) fn usage_label(usage: &Result<Value>) -> &'static str {
     }
 }
 
+impl Section {
+    pub(crate) fn usage(result: Result<Value>) -> Self {
+        let label = usage_label(&result);
+        if label != "Session usage" {
+            return section(label, result);
+        }
+        section(label, result.map(|summary| {
+            let tokens = &summary["tokens"];
+            let cache = &tokens["cache"];
+            let total = [
+                integer(tokens, "input"),
+                integer(tokens, "output"),
+                integer(tokens, "reasoning"),
+                integer(cache, "read"),
+                integer(cache, "write"),
+            ]
+            .into_iter()
+            .try_fold(0u64, |sum, value| sum.checked_add(value.ok()?))
+            .filter(|total| *total > 0 || summary["cacheReadReported"] == true);
+            let cost = match crate::usage::session_spend(&summary) {
+                crate::usage::Spend::Unreported => "Not reported".into(),
+                spend => spend.label(),
+            };
+            json!({
+                "Reported tokens": total.map_or_else(|| "Not reported".into(), crate::team::count),
+                "Cost": cost,
+            })
+        }))
+    }
+}
+
 async fn context(
     workspace: &Workspace,
     lease: &Lease,
@@ -300,12 +331,11 @@ async fn context(
         load("session.autonomy.get"),
         crate::application::autonomy_defaults(workspace, lease),
     );
-    let mut sections = vec![section(usage_label(&usage), usage)];
+    let mut sections = vec![Section::usage(usage)];
     if let Ok(tree) = tree
         && matches!(tree["scope"].as_str(), Some("family" | "subtree"))
     {
-        let label = usage_label(&Ok(tree.clone()));
-        sections.push(section(label, Ok(tree)));
+        sections.push(Section::usage(Ok(tree)));
     }
     sections.extend([
         section("Session tasks", todos),
@@ -339,12 +369,10 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
         else {
             continue;
         };
-        let used = match message
-            .get("metadata")
-            .and_then(|metadata| metadata.get("ycoding.contextUsed"))
-            .and_then(Value::as_u64)
-            .or_else(|| diagnostics.get("contextUsed").and_then(Value::as_u64))
-        {
+        let reported = integer(&message["metadata"], "ycoding.contextUsed")
+            .or_else(|_| integer(diagnostics, "contextUsed"))
+            .ok();
+        let used = match reported {
             Some(used) => used,
             None => {
                 let Some(tokens) = message.get("tokens") else {
@@ -362,7 +390,7 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
                 .fold(0u64, u64::saturating_add)
             }
         };
-        if used == 0 {
+        if used == 0 && reported.is_none() {
             continue;
         }
         let model_id = text(field(message, "model")?, "id")?;
@@ -380,6 +408,11 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
                 && (entry["model"]["id"] != model_id || entry["model"]["providerID"] != provider)
         }) {
             Some("The model changed after the last report.")
+        } else if items[index + 1..]
+            .iter()
+            .any(|entry| entry["type"] == "assistant")
+        {
+            Some("The latest response did not report context usage.")
         } else {
             None
         };
@@ -399,6 +432,7 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
         }
         return Ok(Some(ContextReport {
             used,
+            estimated_window: reported.is_none(),
             limit,
             breakdown,
             retained_messages: items.len(),
@@ -418,23 +452,28 @@ pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
     let message = items
         .iter()
         .rev()
-        .find(|message| message["type"] == "assistant" && message["tokens"].is_object())?;
+        .find(|message| message["type"] == "assistant")?;
     let tokens = &message["tokens"];
     let cache = &tokens["cache"];
-    let uncached_input = tokens["input"].as_u64()?;
-    let cache_read = cache["read"].as_u64()?;
-    let cache_write = cache["write"].as_u64()?;
+    let uncached_input = integer(tokens, "input").ok()?;
+    let cache_read = integer(cache, "read").ok()?;
+    let cache_write = integer(cache, "write").ok()?;
     let eligible = u128::from(uncached_input) + u128::from(cache_read) + u128::from(cache_write);
-    let reported = message["diagnostics"]["providerCache"]["readReported"]
+    let diagnostics = &message["diagnostics"]["providerCache"];
+    let read_reported = diagnostics["readReported"]
         .as_bool()
         .unwrap_or(cache_read > 0);
     Some(StepCache {
         uncached_input,
-        output: tokens["output"].as_u64()?,
-        reasoning: tokens["reasoning"].as_u64()?,
+        output: integer(tokens, "output").ok()?,
+        reasoning: integer(tokens, "reasoning").ok()?,
         cache_read,
         cache_write,
-        hit_tenths: (reported && eligible > 0)
+        read_reported,
+        write_reported: diagnostics["writeReported"]
+            .as_bool()
+            .unwrap_or(cache_write > 0),
+        hit_tenths: (read_reported && eligible > 0)
             .then(|| ((u128::from(cache_read) * 1000 + eligible / 2) / eligible) as u16),
     })
 }
