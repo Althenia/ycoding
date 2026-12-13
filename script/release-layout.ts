@@ -25,7 +25,7 @@ function layoutLevel(version: string) {
   if (Number(match[1]) !== 0) return 16
   const minor = Number(match[2])
   if (minor >= 7 && minor <= 15) return minor
-  return minor === 0 || (minor === 1 && Number(match[3]) === 1) ? 15 : 16
+  return minor === 0 ? 15 : 16
 }
 
 export function usesInteractionLayout(version: string) {

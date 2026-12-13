@@ -21,7 +21,7 @@ afterEach(async () => {
 })
 
 describe("combined installer", () => {
-  test.each(["0.1.0", "0.1.2", "0.1.10+build.3", "0.2.0", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
+  test.each(["0.1.0", "0.1.1", "0.1.2", "0.1.10+build.3", "0.2.0", "0.16.0", "1.0.0"])("installs Desktop and CLI from the same v%s manifest", async (version) => {
     const f = await desktopFixture(version)
     const base = `https://github.com/Althenia/ycoding/releases/download/v${version}`
     const result = await f.run()
@@ -34,7 +34,7 @@ describe("combined installer", () => {
     expect(await readdir(path.dirname(f.desktop))).toEqual(["YCoding Desktop.app"])
   })
 
-  test("--check selects a combined release without assets; --cli-only opts out; 0.1.1 needs no zip", async () => {
+  test("--check selects a combined release without assets; --cli-only opts out; 0.15.1 needs no zip", async () => {
     const f = await desktopFixture()
     const check = await f.invoke(["--cli-only", "--check"], { YCODING_VERSION: "" })
     expect(check.stdout).toBe("- 0.1.2\n")
@@ -45,7 +45,7 @@ describe("combined installer", () => {
     expect(result.exitCode, result.stderr).toBe(0)
     expect(await releaseRequests(f)).toHaveLength(3)
     expect(await readdir(f.home)).not.toContain("Applications")
-    const prior = await splitInstallFixture("valid", "0.1.1")
+    const prior = await splitInstallFixture("valid", "0.15.1")
     expect((await prior.run()).exitCode).toBe(0)
     expect(await releaseRequests(prior)).toHaveLength(2)
   })

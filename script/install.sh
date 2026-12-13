@@ -567,7 +567,7 @@ fi
 asset="ycoding-$version-$target.tar.gz"
 desktop_asset=
 if [ "$cli_only" = false ] && [ "$target" = darwin-arm64 ] && printf '%s\n' "${version%%[-+]*}" | LC_ALL=C awk -F . '
-  $1 > 0 || ($2 == 1 && $3 != 1) || ($2 > 1 && $2 < 7) || $2 > 15 { combined = 1 }
+  $1 > 0 || ($2 >= 1 && $2 < 7) || $2 > 15 { combined = 1 }
   END { exit !combined }
 '; then
   desktop_asset="YCoding-Desktop-v$version-$target.zip"

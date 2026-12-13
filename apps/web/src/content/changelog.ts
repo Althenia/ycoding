@@ -22,6 +22,18 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.1.1",
+    date: "2026-12-13",
+    title: "Smoother background control and Session updates",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      { tag: "Changed", text: "Sessions stay responsive when a slow connection falls behind on live updates." },
+      { tag: "Fixed", text: "Background computer control on macOS is less likely to move your pointer or interrupt the window you’re using." },
+      { tag: "Fixed", text: "Usage and quota views stop refreshing once updated totals are ready." },
+      { tag: "Fixed", text: "Fixed a shutdown hang that could occur while the service was reloading." },
+    ],
+  },
+  {
     version: "0.1.0",
     date: "2026-12-13",
     title: "YCoding for Apple Silicon and the web",

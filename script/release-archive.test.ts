@@ -45,7 +45,7 @@ function zipDesktop(source: string, archive: string) {
   expect(Bun.spawnSync(["zip", "-qry", archive, desktop], { cwd: path.dirname(source) }).exitCode).toBe(0)
 }
 
-test("0.1.1 packages the signed native layout without a separate Desktop archive", async () => {
+test("0.15.1 packages the signed native layout without a separate Desktop archive", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-initial-archive-"))
   try {
     const source = await fixture(root, "darwin-arm64", version)
@@ -53,14 +53,14 @@ test("0.1.1 packages the signed native layout without a separate Desktop archive
       await Bun.write(path.join(source, member), member)
       await fs.chmod(path.join(source, member), 0o755)
     }
-    const cli = execute(root, ["create", "darwin-arm64", "0.1.1", source, "prepared"])
+    const cli = execute(root, ["create", "darwin-arm64", "0.15.1", source, "prepared"])
     expect(cli.exitCode, cli.stderr.toString()).toBe(0)
-    const result = execute(root, ["finalize", "0.1.1", "prepared", "release"])
+    const result = execute(root, ["finalize", "0.15.1", "prepared", "release"])
     expect(result.exitCode, result.stderr.toString()).toBe(0)
-    const manifest = await fs.readFile(path.join(root, "release/ycoding-0.1.1-checksums.txt"), "utf8")
+    const manifest = await fs.readFile(path.join(root, "release/ycoding-0.15.1-checksums.txt"), "utf8")
     expect(manifest.trim().split("\n")).toHaveLength(3)
-    expect(manifest).toContain("ycoding-0.1.1-darwin-arm64.tar.gz")
-    expect(execute(root, ["executable", "darwin-arm64", "0.1.1"]).stdout.toString()).toBe("ycoding-native\n")
+    expect(manifest).toContain("ycoding-0.15.1-darwin-arm64.tar.gz")
+    expect(execute(root, ["executable", "darwin-arm64", "0.15.1"]).stdout.toString()).toBe("ycoding-native\n")
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
@@ -78,7 +78,7 @@ async function prepareNativeCli(root: string, release: string) {
   expect(cli.exitCode, cli.stderr.toString()).toBe(0)
 }
 
-test.each([splitVersion, "0.1.0", "0.1.2"])("v%s checksums both native archives only with identical runtime bytes", async (releaseVersion) => {
+test.each([splitVersion, "0.1.0", "0.1.1", "0.1.2"])("v%s checksums both native archives only with identical runtime bytes", async (releaseVersion) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-split-archive-"))
   try {
     await prepareNativeCli(root, releaseVersion)
@@ -666,10 +666,10 @@ test("Desktop-only finalization is not a release mode", async () => {
 
 test("release inventories distinguish combined builds from historical CLI-only releases", async () => {
   const { releaseArchives } = await import("./release-archive")
-  for (const release of ["0.1.1", "0.15.0", "0.15.1"]) expect(releaseArchives(release)).toEqual([
+  for (const release of ["0.15.0", "0.15.1"]) expect(releaseArchives(release)).toEqual([
     `ycoding-${release}-darwin-arm64.tar.gz`,
   ])
-  for (const release of ["0.1.0", "0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "0.14.1", "0.16.0", "1.0.0"]) expect(releaseArchives(release)).toEqual([
+  for (const release of ["0.1.0", "0.1.1", "0.1.2-rc.1", "0.1.2", "0.1.10", "0.2.0", "0.14.1", "0.16.0", "1.0.0"]) expect(releaseArchives(release)).toEqual([
     `ycoding-${release}-darwin-arm64.tar.gz`, `YCoding-Desktop-v${release}-darwin-arm64.zip`,
   ])
 })
