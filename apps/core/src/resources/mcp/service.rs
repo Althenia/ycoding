@@ -1,6 +1,6 @@
 use super::{
     app::{self, AppCall, AppView, Key, Ticket},
-    client::{Connection, Error, Hooks, Notification, ToolResult},
+    client::{Connection, Error, Hooks, Notification, ResourceGeneration, ToolResult},
     configuration::{self, Definitions},
     instructions,
 };
@@ -10,6 +10,7 @@ use crate::{
     tools::context::Context,
 };
 use async_broadcast as broadcast;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use maitake_sync::Semaphore;
 use see::sync as watch;
 use serde_json::Value;
@@ -22,8 +23,8 @@ use std::{
     },
 };
 use ycoding_schema::{
-    LosslessString, connection,
-    mcp::{ServerConfig, Status},
+    DomainDecode, DomainEncode, LosslessString, connection,
+    mcp::{ResourceCatalog, ServerConfig, Status},
     mcp_skill, session, session_message,
 };
 
@@ -762,54 +763,61 @@ impl Service {
         }
     }
     pub async fn resource_catalog(&self) -> Result<Value, Error> {
-        let mut tasks = JoinSet::new();
-        for (name, _) in self.slots()? {
-            let service = self.clone();
-            tasks.spawn(async move {
-                let Some(client) = service.client(&name).await? else {
-                    return Ok::<_, Error>((Vec::new(), Vec::new()));
+        let catalog = self.resource_catalog_typed().await?;
+        serde_json::from_str(&ycoding_schema::stringify_json(&catalog.encode()))
+            .map_err(|_| Error::InvalidResult("resource catalog"))
+    }
+    pub async fn resource_catalog_typed(&self) -> Result<ResourceCatalog, Error> {
+        let mut slots = self.slots()?;
+        slots.sort_by(|a, b| compare(&a.0, &b.0));
+        let reads = stream::iter(slots)
+            .map(|(name, slot)| async move {
+                let Some(client) = self.client(&name).await? else {
+                    return Ok::<_, Error>(None);
                 };
-                let (listed, templated) =
-                    futures_util::join!(client.resources(), client.resource_templates());
-                let resources = listed
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|mut value| {
-                        value["server"] = Value::String(name.clone());
-                        value
-                    })
-                    .collect::<Vec<_>>();
-                let templates = templated
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|mut value| {
-                        value["server"] = Value::String(name.clone());
-                        value
-                    })
-                    .collect::<Vec<_>>();
-                Ok((resources, templates))
-            });
-        }
+                let generation = client.resource_generation();
+                let (catalog, failure) =
+                    server_catalog(&client, &name, generation.as_deref()).await;
+                Ok(Some((slot, client, generation, catalog, failure)))
+            })
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
         let mut resources = Vec::new();
         let mut templates = Vec::new();
-        while let Some(result) = tasks.join_next().await {
-            let (server_resources, server_templates) = result.map_err(|_| Error::Closed)??;
-            resources.extend(server_resources);
-            templates.extend(server_templates);
+        let mut failure = None;
+        for (slot, client, generation, catalog, error) in reads.into_iter().flatten() {
+            let state = slot.state.lock().await;
+            if self.0.closed.load(Ordering::Acquire)
+                || state.removed
+                || client.is_closed()
+                || !state
+                    .client
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &client))
+            {
+                return Err(Error::Closed);
+            }
+            drop(state);
+            if generation.as_ref().map(Arc::as_ptr)
+                != client.resource_generation().as_ref().map(Arc::as_ptr)
+            {
+                return Err(Error::InvalidResult("resource catalog changed"));
+            }
+            resources.extend(catalog.resources);
+            templates.extend(catalog.templates);
+            failure = failure.or(error);
         }
-        resources.sort_by(|a, b| catalog_compare(a, b, "uri"));
-        templates.sort_by(|a, b| catalog_compare(a, b, "uriTemplate"));
-        Ok(serde_json::json!({"resources":resources,"templates":templates}))
-    }
-    pub async fn resource_catalog_typed(
-        &self,
-    ) -> Result<ycoding_schema::mcp::ResourceCatalog, Error> {
-        use ycoding_schema::DomainDecode;
-        let catalog = self.resource_catalog().await?;
-        let catalog = ycoding_schema::parse_json(&catalog.to_string())
-            .map_err(|_| Error::InvalidResult("resource catalog"))?;
-        ycoding_schema::mcp::ResourceCatalog::decode(&catalog)
-            .map_err(|_| Error::InvalidResult("resource catalog"))
+        if resources.is_empty()
+            && templates.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error);
+        }
+        Ok(ResourceCatalog {
+            resources,
+            templates,
+        })
     }
     pub async fn skill_catalog(&self) -> Result<Vec<mcp_skill::Entry>, Error> {
         let mut tasks = JoinSet::new();
@@ -1247,8 +1255,79 @@ async fn stop(inner: &Inner, name: &str, slot: &Slot, state: &mut State) -> Resu
     inner.publish(Event::PromptsChanged(name.into()));
     Ok(())
 }
+async fn server_catalog(
+    client: &Connection,
+    name: &str,
+    generation: Option<&ResourceGeneration>,
+) -> (ResourceCatalog, Option<Error>) {
+    let cache = match generation {
+        Some(generation) => {
+            let guard = generation.lock().await;
+            if let Some(catalog) = guard.as_ref() {
+                return (catalog.clone(), None);
+            }
+            Some(guard)
+        }
+        None => None,
+    };
+    let (listed, templated) = futures_util::join!(client.resources(), client.resource_templates());
+    let mut failure = None;
+    let mut bytes = 0;
+    let catalog = ResourceCatalog {
+        resources: catalog_section(listed, name, "uri", &mut failure, &mut bytes),
+        templates: catalog_section(templated, name, "uriTemplate", &mut failure, &mut bytes),
+    };
+    if let Some(mut guard) = cache
+        && failure.is_none()
+        && catalog.resources.len() + catalog.templates.len() <= 1024
+        && bytes <= 1024 * 1024
+    {
+        *guard = Some(catalog.clone());
+    }
+    (catalog, failure)
+}
+
+fn catalog_section<T: DomainDecode>(
+    rows: Result<Vec<Value>, Error>,
+    name: &str,
+    uri: &'static str,
+    failure: &mut Option<Error>,
+    bytes: &mut usize,
+) -> Vec<T> {
+    let result = rows.and_then(|mut items| {
+        items.sort_by(|a, b| catalog_compare(a, b, uri));
+        for item in &mut items {
+            item["server"] = Value::String(name.to_owned());
+        }
+        let encoded = Value::Array(items).to_string();
+        *bytes += encoded.len();
+        let value = ycoding_schema::parse_json(&encoded)
+            .map_err(|_| Error::InvalidResult("resource catalog"))?;
+        Vec::<T>::decode(&value).map_err(|_| Error::InvalidResult("resource catalog"))
+    });
+    match result {
+        Ok(rows) => rows,
+        Err(error) => {
+            let reason = match &error {
+                Error::Timeout => "timeout",
+                Error::Rpc { .. } => "rpc",
+                Error::InvalidResult(_) => "invalid_result",
+                Error::Closed => "closed",
+                _ => "unavailable",
+            };
+            tracing::warn!(
+                section = uri,
+                reason,
+                "MCP resource catalog section unavailable"
+            );
+            failure.get_or_insert(error);
+            Vec::new()
+        }
+    }
+}
+
 fn catalog_compare(first: &Value, second: &Value, uri: &str) -> std::cmp::Ordering {
-    ["server", "name", uri]
+    ["name", uri]
         .into_iter()
         .map(|key| {
             compare(

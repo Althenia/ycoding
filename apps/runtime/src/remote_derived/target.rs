@@ -4,6 +4,7 @@ use crate::{
     locations::LocationServices,
 };
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -107,10 +108,6 @@ pub(crate) async fn verify_recorded_async(
 }
 
 fn verify_recorded_directory(core: &Core, info: session::Info) -> Result<session::Info, Failure> {
-    normalized(info.location.directory.as_lossless())?;
-    if !directory_exists(info.location.directory.as_lossless()) {
-        return Err(error(5, "Session placement is unavailable"));
-    }
     if let Some(services) = usage_loaded(
         core,
         info.location.directory.as_lossless(),
@@ -120,6 +117,11 @@ fn verify_recorded_directory(core: &Core, info: session::Info) -> Result<session
             .map(|id| id.as_lossless()),
     )? {
         assert_session_placement(&info, &services)?;
+    } else {
+        normalized(info.location.directory.as_lossless())?;
+        if !directory_exists(info.location.directory.as_lossless()) {
+            return Err(error(5, "Session placement is unavailable"));
+        }
     }
     Ok(info)
 }
@@ -356,13 +358,27 @@ fn canonical_temp_dir() -> &'static PathBuf {
 }
 
 fn permitted(state: &Path, directory: &LosslessString) -> bool {
-    if crate::session_placement::bound(state, directory).is_err() {
-        return false;
-    }
-    let Ok(path) = std::fs::canonicalize(convert::readable(directory)) else {
+    crate::session_placement::standalone_root(state)
+        .is_ok_and(|root| permitted_in(state, &root, directory))
+}
+
+fn permitted_in(state: &Path, root: &Path, directory: &LosslessString) -> bool {
+    let Ok(candidate) = crate::session_placement::path(directory) else {
         return false;
     };
-    if !path.is_dir() {
+    if crate::session_placement::reserved(state, &candidate).is_err() {
+        return false;
+    }
+    let Ok(path) = std::fs::canonicalize(&candidate) else {
+        return false;
+    };
+    let Ok(raw) = directory.to_utf8() else {
+        return false;
+    };
+    if Path::new(&raw) != candidate && std::fs::canonicalize(raw).ok().as_ref() != Some(&path) {
+        return false;
+    }
+    if path.starts_with(root) || !path.is_dir() {
         return false;
     }
     if path.starts_with(canonical_temp_dir())
@@ -417,26 +433,34 @@ async fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, F
         .map_err(|_| error(10, "Workspace view unavailable"))?
         .map_err(readiness_failure)?;
     let state = core.state.clone();
-    let mut entries = spawn_read_blocking(move || {
-        views
+    spawn_read_blocking(move || {
+        let Ok(root) = crate::session_placement::standalone_root(&state) else {
+            return Vec::new();
+        };
+        let mut allowed = BTreeMap::new();
+        let mut entries = views
             .into_iter()
-            .filter(|view| permitted(&state, &view.directory))
+            .filter(|view| {
+                *allowed
+                    .entry(view.directory.clone())
+                    .or_insert_with(|| permitted_in(&state, &root, &view.directory))
+            })
             .map(wire)
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| {
+            compare(&a.project, &b.project)
+                .then_with(|| compare(&a.directory, &b.directory))
+                .then_with(|| {
+                    compare(
+                        a.workspace.as_ref().unwrap_or(&LosslessString::default()),
+                        b.workspace.as_ref().unwrap_or(&LosslessString::default()),
+                    )
+                })
+        });
+        entries
     })
     .await
-    .map_err(|_| error(10, "Workspace placement check failed"))?;
-    entries.sort_by(|a, b| {
-        compare(&a.project, &b.project)
-            .then_with(|| compare(&a.directory, &b.directory))
-            .then_with(|| {
-                compare(
-                    a.workspace.as_ref().unwrap_or(&LosslessString::default()),
-                    b.workspace.as_ref().unwrap_or(&LosslessString::default()),
-                )
-            })
-    });
-    Ok(entries)
+    .map_err(|_| error(10, "Workspace placement check failed"))
 }
 
 pub(crate) async fn workspace_lookup_async(

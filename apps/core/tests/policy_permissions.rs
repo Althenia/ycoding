@@ -104,7 +104,7 @@ async fn permission_requests_reply_rejection_and_saved_rules_use_real_store() {
             .effect,
         Effect::Deny
     );
-    saved.remove(&rows[0].id).unwrap();
+    saved.remove(&rows[0].id).await.unwrap();
     assert!(saved.list(None).unwrap().is_empty());
     let first = service
         .ask(request(&root, "per_reject", "private/x"), None)
@@ -187,14 +187,19 @@ async fn ask_retains_pending_assert_cancellation_and_agent_switch_clear_it() {
     service.agent_selected(&root, &"changed".into()).unwrap();
     assert!(service.list().is_empty());
     let mut future = Box::pin(service.assert(input, None));
-    assert!(matches!(
-        std::future::poll_fn(|context| std::task::Poll::Ready(std::future::Future::poll(
-            future.as_mut(),
-            context
-        )))
-        .await,
-        std::task::Poll::Pending
-    ));
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(2),
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(future.as_mut(), context).is_pending());
+            if service.list().is_empty() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(service.list().len(), 1);
     drop(future);
     assert!(service.list().is_empty());
@@ -330,4 +335,38 @@ fn authority_reads_session_and_root_autonomy_through_the_session_autonomy_state(
     assert!(authority.root_autonomy.goal_active);
     assert!(authority.root_autonomy.can_auto_guardrail());
     assert!(!authority.autonomy.can_auto_permission());
+}
+
+#[test]
+fn isolated_saved_permission_read_does_not_visit_unrelated_projects() {
+    let fixture = Fixture::default();
+    let saved = SavedPermissions {
+        store: fixture.store.client(),
+    };
+    let resources = (0..256)
+        .map(|i| LosslessString::from(format!("entry-{i}")))
+        .collect::<Vec<_>>();
+    saved
+        .add(
+            &ProjectId::new("project").unwrap(),
+            &"read".into(),
+            &resources,
+        )
+        .unwrap();
+    let statement = saved.store.read_statement(4);
+    let selected = SavedPermissions {
+        store: statement.client().clone(),
+    };
+    assert!(
+        selected
+            .list(Some(&ProjectId::new("other").unwrap()))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(statement.usage().rows, 0);
+    let scoped = saved
+        .list(Some(&ProjectId::new("project").unwrap()))
+        .unwrap();
+    assert_eq!(scoped.len(), resources.len());
+    assert_eq!(scoped, saved.list(None).unwrap());
 }

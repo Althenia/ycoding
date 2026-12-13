@@ -27,21 +27,61 @@ const WINDOW: u64 = 4096;
 const PULSES: usize = 16;
 
 pub async fn open(address: SocketAddr) -> Client {
-    open_window(address, WINDOW).await
+    open_window(address, WINDOW, false).await
 }
 
-async fn open_window(address: SocketAddr, window: u64) -> Client {
-    let client = Client::open_with(
-        address,
-        &[],
-        Budgets {
-            event_window_bytes: window,
-            credit_bytes: 1,
-            ..Budgets::default()
-        },
-    )
-    .await
-    .unwrap();
+async fn native_socket(address: SocketAddr) -> support::Socket {
+    let response = exec::http_client_builder()
+        .no_proxy()
+        .redirect(cyper::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/api/health"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let JsonValue::Object(health) =
+        ycoding_core::ycoding_schema::parse_json(&response.text().await.unwrap()).unwrap()
+    else {
+        panic!("invalid health document")
+    };
+    let Some(JsonValue::Object(moq)) = health.get(&"moq".into()) else {
+        panic!("missing MoQ endpoint")
+    };
+    let Some(JsonValue::Number(port)) = moq.get(&"port".into()) else {
+        panic!("missing MoQ port")
+    };
+    let Some(JsonValue::Array(pins)) = moq.get(&"certificateSha256".into()) else {
+        panic!("missing certificate pins")
+    };
+    let [JsonValue::String(pin)] = pins.as_slice() else {
+        panic!("expected one ephemeral certificate")
+    };
+    let pin = pin.as_str().unwrap();
+    assert_eq!(pin.len(), 64);
+    let digest = std::array::from_fn(|i| u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16).unwrap());
+    let url = format!("https://{}:{port}{}", address.ip(), ycoding_moq::LOCAL_PATH)
+        .parse()
+        .unwrap();
+    let carrier =
+        ycoding_moq::dial_webtransport(url, vec![digest], None, limits::SERVER_FRAME_BYTES)
+            .await
+            .unwrap();
+    support::Socket { carrier }
+}
+
+async fn open_window(address: SocketAddr, window: u64, native: bool) -> Client {
+    let budgets = Budgets {
+        event_window_bytes: window,
+        ..Budgets::default()
+    };
+    let client = if native {
+        Client::from_socket(native_socket(address).await, budgets).await
+    } else {
+        Client::open_with(address, &[], budgets).await.unwrap()
+    };
     assert!(client.established);
     let (connection, track, _) = client.connection.event_delivery_limits();
     assert_eq!(connection, window);
@@ -89,7 +129,7 @@ async fn replay(client: &Client, session: &str) -> TrackReceiver {
     receiver
 }
 
-async fn next_replay(client: &mut Client, receiver: &mut TrackReceiver) -> Option<TrackEvent> {
+async fn next_track_event(client: &mut Client, receiver: &mut TrackReceiver) -> Option<TrackEvent> {
     let mut receive = std::pin::pin!(receiver.recv().fuse());
     loop {
         futures_util::select_biased! {
@@ -109,7 +149,7 @@ async fn receive_record(
     let Some(TrackEvent::Frame {
         subgroup: 0,
         payload,
-    }) = next_replay(client, receiver).await
+    }) = next_track_event(client, receiver).await
     else {
         panic!("expected reliable replay ordinal {ordinal}")
     };
@@ -136,7 +176,15 @@ async fn receive_record(
 
 #[compio::test]
 async fn withheld_credit_keeps_late_replay_and_control_moving() {
-    let session = "ses_pressure_replay";
+    replay_pressure("ses_pressure_replay", false).await;
+}
+
+#[compio::test]
+async fn native_withheld_credit_keeps_late_replay_and_control_moving() {
+    replay_pressure("ses_pressure_native", true).await;
+}
+
+async fn replay_pressure(session: &'static str, native: bool) {
     support::insert_session(session, "/project", None).await;
     let text = "r".repeat(super::TOOL_BYTES);
     let event = checkpoint::event(
@@ -158,17 +206,54 @@ async fn withheld_credit_keeps_late_replay_and_control_moving() {
     settings.budgets.delivery_timeout_ms = 5000;
     let server = support::start(settings, standard().unwrap()).await;
     for window in [4096, 16384, 65536, limits::EVENT_WINDOW_BYTES] {
-        let mut client = open_window(server.address(), window).await;
+        let mut client = exec::timeout(
+            Duration::from_secs(5),
+            open_window(server.address(), window, native),
+        )
+        .await
+        .unwrap();
         let start = Instant::now();
         let transfer = async {
-            let mut slow = replay(&client, session).await;
-            let (first, parked) = receive_record(&mut client, &mut slow, session, 1).await;
-            assert_eq!(first.event.type_name, v5::TrackEventFragment::full_name());
+            let mut stalled = Vec::new();
+            let mut parked = 0;
+            let mut event_id = None;
+            let loads: &[u64] = match window {
+                4096 => &[1, 1],
+                16384 => &[1; 4],
+                65536 => &[1; 6],
+                _ => &[3, 3, 3, 1, 1],
+            };
+            for &count in loads {
+                let mut slow = replay(&client, session).await;
+                for ordinal in 1..=count {
+                    let (piece, bytes) =
+                        receive_record(&mut client, &mut slow, session, ordinal).await;
+                    assert_eq!(piece.event.type_name, v5::TrackEventFragment::full_name());
+                    assert_eq!(
+                        event_id.get_or_insert_with(|| piece.event_id.clone()),
+                        &piece.event_id
+                    );
+                    parked += bytes;
+                }
+                stalled.push(slow);
+            }
+            assert!(parked >= window * 2 / 3 && parked <= window);
+            let event_id = event_id.unwrap();
             let mut healthy = replay(&client, session).await;
-            assert_ne!(healthy.receipt_id(), slow.receipt_id());
+            assert!(
+                stalled
+                    .iter()
+                    .all(|rx| rx.receipt_id() != healthy.receipt_id())
+            );
             let id = format!("delivery:{}", healthy.receipt_id().unwrap());
             small_reads_and_cancel(&mut client, session).await;
             let control = start.elapsed();
+            eprintln!(
+                "native={native} window={window} stalled={} parked={parked} control_cancel_us={}",
+                stalled.len(),
+                control.as_micros()
+            );
+            assert!(control < Duration::from_secs(1));
             let mut assembled = Vec::new();
             let mut ordinal = 0;
             let mut complete = false;
@@ -178,7 +263,7 @@ async fn withheld_credit_keeps_late_replay_and_control_moving() {
                     receive_record(&mut client, &mut healthy, session, ordinal).await;
                 assert!(parked + bytes <= window);
                 if !complete {
-                    assert_eq!(record.event_id, first.event_id);
+                    assert_eq!(record.event_id, event_id);
                     assert_eq!(record.event.type_name, v5::TrackEventFragment::full_name());
                     assert!(record.durable.is_none());
                     let piece =
@@ -192,7 +277,7 @@ async fn withheld_credit_keeps_late_replay_and_control_moving() {
                     assert!(assembled.len() <= piece.total_bytes as usize);
                     if assembled.len() == piece.total_bytes as usize {
                         let event = decode_strict::<v5::EventRecord>(&assembled).unwrap();
-                        assert_eq!(event.event_id, first.event_id);
+                        assert_eq!(event.event_id, event_id);
                         assert_eq!(event.durable.unwrap().sequence, 0);
                         let Some(v5::session_log_item::Kind::Value25(item)) =
                             decode_strict::<v5::SessionLogItem>(&event.event.payload)
@@ -222,18 +307,22 @@ async fn withheld_credit_keeps_late_replay_and_control_moving() {
                 }
             }
             assert!(matches!(
-                next_replay(&mut client, &mut healthy).await,
+                next_track_event(&mut client, &mut healthy).await,
                 Some(TrackEvent::Done {
                     code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
                     ..
                 })
             ));
             eprintln!(
-                "window={window} parked={parked} control_cancel_us={} replay_us={} frames={ordinal}",
+                "native={native} window={window} parked={parked} control_cancel_us={} replay_us={} frames={ordinal}",
                 control.as_micros(),
                 start.elapsed().as_micros()
             );
-            slow.unsubscribe();
+            for slow in stalled {
+                let id = format!("delivery:{}", slow.receipt_id().unwrap());
+                slow.unsubscribe();
+                client.connection.retire_dynamic_events(&id).unwrap();
+            }
         };
         exec::timeout(Duration::from_secs(3), transfer)
             .await
@@ -242,7 +331,7 @@ async fn withheld_credit_keeps_late_replay_and_control_moving() {
             });
         small_reads_and_cancel(&mut client, session).await;
     }
-    let mut tiny = open_window(server.address(), 64).await;
+    let mut tiny = open_window(server.address(), 64, native).await;
     let mut rejected = replay(&tiny, session).await;
     assert!(matches!(
         exec::timeout(Duration::from_secs(1), rejected.recv())
@@ -411,7 +500,7 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
     let Some(TrackEvent::Frame {
         subgroup: 0,
         payload,
-    }) = slow.recv().await
+    }) = next_track_event(&mut client, &mut slow).await
     else {
         panic!("slow track missing initial frame")
     };
@@ -448,7 +537,7 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
             let mut ordinal = 1;
             exec::timeout(Duration::from_secs(10), async {
                 loop {
-                    match slow.recv().await.unwrap() {
+                    match next_track_event(&mut client, &mut slow).await.unwrap() {
                         TrackEvent::Frame {
                             subgroup: 0,
                             payload,
@@ -496,12 +585,13 @@ pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::one
             ),
         )
         .await;
+        let event = next_track_event(&mut client, &mut healthy).await;
         let Some(TrackEvent::Frame {
             subgroup: 0,
             payload,
-        }) = healthy.recv().await
+        }) = event
         else {
-            panic!("healthy delivery interrupted at {sequence}")
+            panic!("healthy delivery interrupted at {sequence}: {event:?}")
         };
         let frame = decode_strict::<v5::Frame>(&payload).unwrap();
         let Some(v5::frame::Body::EventBatch(batch)) = frame.body else {

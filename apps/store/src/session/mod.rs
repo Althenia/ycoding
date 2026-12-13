@@ -1,5 +1,7 @@
+pub mod attachment;
 mod cleanup;
 pub(crate) mod codec;
+pub mod collection;
 mod operations;
 mod tables;
 pub mod transcript;

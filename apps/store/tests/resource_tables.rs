@@ -654,10 +654,23 @@ fn contract<T: TableSpec>(
 #[test]
 fn every_resource_primary_codec_and_index_matches_baseline_in_memory_and_reopen() {
     let key = |value: &LosslessString| tuple_key(&[KeyPart::String(value)]);
+    let mut profile = credential();
+    let index = &resources::CredentialTable::INDEXES[0];
+    for integration in [None, Some("".into())] {
+        profile.integration_id = integration;
+        assert_eq!(
+            resources::CredentialTable::index_key(index, &profile).unwrap(),
+            None
+        );
+    }
+    profile.integration_id = Some(odd());
     contract::<resources::CredentialTable>(
-        credential(),
+        profile,
         key(&odd()),
-        vec![],
+        vec![(
+            "credential_integration_created_idx",
+            tuple_key(&[KeyPart::String(&odd()), KeyPart::I64(i64::MIN)]),
+        )],
         resources::CredentialTable::insert,
     );
     contract::<resources::KvTable>(

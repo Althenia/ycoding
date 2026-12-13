@@ -116,6 +116,13 @@ enum Command {
     Disconnect(Reply),
 }
 
+impl Command {
+    fn reject(self, error: LifecycleError) {
+        let (Self::Connect(_, reply) | Self::Disconnect(reply)) = self;
+        let _ = reply.send(Err(error));
+    }
+}
+
 pub struct Lifecycle {
     commands: async_channel::Sender<Command>,
     worker: TaskHandle<Result<(), LifecycleError>>,
@@ -281,45 +288,35 @@ impl Attempt {
         }
     }
 
-    async fn retire(&mut self, reconnect: bool) -> Result<(), LifecycleError> {
-        self.lifetime.cancel();
-        if reconnect {
-            if let Err(error) = self.close_native().await {
-                if let Err(LifecycleError::Backend(BackendError::Unconfirmed)) =
-                    self.stop_child().await
-                {
-                    return Err(BackendError::Unconfirmed.into());
-                }
-                return Err(error);
-            }
-            self.lifetime = Cancellation::default();
-            return Ok(());
-        }
-        self.private = None;
-        let mut process = self.process.take();
-        let (native, child) = futures_util::join!(self.close_native(), async {
+    async fn retire(
+        &mut self,
+        reconnect: bool,
+    ) -> (Result<(), LifecycleError>, Result<(), BackendError>) {
+        async fn stop_child(
+            process: &mut Option<Box<dyn OwnedProcess>>,
+        ) -> Result<(), BackendError> {
             match process.as_mut() {
                 Some(process) => process.retire().await,
                 None => Ok(()),
             }
-        });
+        }
+        let mut process = self.process.take();
+        let (native, child) = if reconnect {
+            let native = self.close_native().await;
+            if native.is_ok() {
+                self.lifetime = Cancellation::default();
+                self.process = process;
+                return (Ok(()), Ok(()));
+            }
+            (native, stop_child(&mut process).await)
+        } else {
+            futures_util::join!(self.close_native(), stop_child(&mut process))
+        };
+        self.private = None;
         if child == Err(BackendError::Unconfirmed) {
             self.process = process;
-            return Err(BackendError::Unconfirmed.into());
         }
-        native.and(child.map_err(LifecycleError::from))
-    }
-
-    async fn stop_child(&mut self) -> Result<(), LifecycleError> {
-        self.private = None;
-        if let Some(mut process) = self.process.take() {
-            let result = process.retire().await;
-            if result == Err(BackendError::Unconfirmed) {
-                self.process = Some(process);
-            }
-            result?;
-        }
-        Ok(())
+        (native, child)
     }
 }
 
@@ -345,20 +342,11 @@ where
 {
     async fn run(mut self) -> Result<(), LifecycleError> {
         self.state(State::Idle);
-        let mut blocked = None;
         let mut confirmed_failure = None;
         let mut next = self.commands.recv().await.ok();
         while let Some(command) = next {
             if self.commands.is_closed() {
                 break;
-            }
-            if let Some((error, _retained)) = &blocked {
-                let reply = match command {
-                    Command::Connect(_, reply) | Command::Disconnect(reply) => reply,
-                };
-                let _ = reply.send(Err(*error));
-                next = self.commands.recv().await.ok();
-                continue;
             }
             match command {
                 Command::Disconnect(reply) => {
@@ -426,20 +414,22 @@ where
                                 LifecycleError::Cancelled
                             }
                         };
-                        let result = attempt.retire(reconnect.is_some()).await;
+                        let (native, child) = attempt.retire(reconnect.is_some()).await;
                         let stopped = BackendError::Stopped.into();
-                        if error == stopped || result == Err(stopped) {
+                        if error == stopped || child == Err(BackendError::Stopped) {
                             confirmed_failure = Some(stopped);
-                            if error != stopped && replacement_mode.is_none() {
+                            if native.is_ok() && error != stopped && replacement_mode.is_none() {
                                 self.state(State::Failed {
                                     mode,
                                     error: stopped,
                                 });
                             }
                         }
-                        if let Err(retirement) = result
-                            && retirement != stopped
-                        {
+                        let retirement = match child {
+                            Ok(()) | Err(BackendError::Stopped) => native,
+                            Err(error) => Err(error.into()),
+                        };
+                        if let Err(retirement) = retirement {
                             self.state(State::Failed {
                                 mode: replacement_mode.unwrap_or(mode),
                                 error: retirement,
@@ -447,7 +437,16 @@ where
                             if let Some(reply) = reply.take() {
                                 let _ = reply.send(Err(retirement));
                             }
-                            blocked = Some((retirement, attempt));
+                            if let End::Command(Some(command)) = end {
+                                command.reject(retirement);
+                            }
+                            self.wait_for_retirement(&mut attempt, retirement).await?;
+                            self.state(match confirmed_failure {
+                                Some(error) => State::Failed { mode, error },
+                                None => State::Idle,
+                            });
+                            next = self.commands.recv().await.ok();
+                            break;
                         } else if reconnect.is_some() {
                             reconnecting = reconnect;
                             continue;
@@ -463,14 +462,43 @@ where
                 }
             }
         }
-        if let Some((error, _retained)) = blocked {
-            Err(error)
-        } else if let Some(error) = confirmed_failure {
+        if let Some(error) = confirmed_failure {
             Err(error)
         } else {
             self.state(State::Idle);
             Ok(())
         }
+    }
+
+    async fn wait_for_retirement(
+        &self,
+        attempt: &mut Attempt,
+        error: LifecycleError,
+    ) -> Result<(), LifecycleError> {
+        if let Some(mut closing) = attempt.closing.take() {
+            loop {
+                futures_util::select_biased! {
+                    result = (&mut closing).fuse() => {
+                        if error == LifecycleError::NativeRetirement && matches!(result, Ok(Ok(()))) {
+                            return Ok(());
+                        }
+                        break;
+                    }
+                    command = self.commands.recv().fuse() => match command {
+                        Ok(command) => command.reject(error),
+                        Err(_) => {
+                            closing.abort();
+                            let _ = closing.await;
+                            return Err(error);
+                        }
+                    },
+                }
+            }
+        }
+        while let Ok(command) = self.commands.recv().await {
+            command.reject(error);
+        }
+        Err(error)
     }
 
     async fn drive(
@@ -656,7 +684,12 @@ where
             let acquire_lifetime = lifetime.clone();
             let target = endpoint.clone();
             let acquisition = attempt.acquiring.insert(runtime::spawn(async move {
-                factory.acquire(&target, acquire_lifetime).await
+                match factory.acquire(&target, acquire_lifetime).await {
+                    Err(ClientError::Transport(ycoding_client::UNCONFIRMED_RETIREMENT)) => {
+                        Err(ClientError::Close)
+                    }
+                    result => result,
+                }
             }));
             let acquired = during(
                 &self.commands,
@@ -761,7 +794,9 @@ fn transient(error: &LifecycleError) -> bool {
             | ClientError::EndpointStatus(502..=504) => true,
             ClientError::Transport(reason) => !matches!(
                 *reason,
-                "MoQ handshake subprotocol mismatch" | "MoQ handshake TLS failure"
+                "MoQ handshake subprotocol mismatch"
+                    | "MoQ handshake TLS failure"
+                    | "MoQ handshake protocol violation"
             ),
             _ => false,
         },

@@ -540,6 +540,142 @@ async fn event_subscription_delivers_connected_with_its_epoch_before_buffered_pu
 }
 
 #[compio::test]
+async fn authentication_refusal_before_ready_remains_terminal() {
+    for code in [4401, 4403] {
+        let (local, mut peer) = carrier_pair(Options::new(limits::CLIENT_FRAME_BYTES)).await;
+        let (result, ()) = futures_util::join!(
+            timeout(GUARD, crate::driver::open(local, SOURCE.into())),
+            async {
+                let Incoming::Frame(bytes) = timeout(GUARD, peer.recv()).await.unwrap() else {
+                    panic!("expected Hello");
+                };
+                assert!(matches!(
+                    decode_strict::<v5::Frame>(&bytes).unwrap().body,
+                    Some(v5::frame::Body::Hello(_))
+                ));
+                peer.close(code, "refused").await;
+            }
+        );
+        assert!(
+            matches!(result.unwrap(), Err(Error::Authentication)),
+            "close {code} must not trigger a transient reconnect"
+        );
+    }
+}
+
+#[compio::test]
+async fn failed_ready_retires_the_driver_before_returning_the_identity_error() {
+    use std::sync::Arc;
+
+    let (local, mut peer) = carrier_pair(Options::new(limits::CLIENT_FRAME_BYTES)).await;
+    let source = Arc::<str>::from(SOURCE);
+    let retained = Arc::downgrade(&source);
+    let (result, ()) =
+        futures_util::join!(timeout(GUARD, crate::driver::open(local, source)), async {
+            let Incoming::Frame(bytes) = timeout(GUARD, peer.recv()).await.unwrap() else {
+                panic!("expected Hello");
+            };
+            assert!(matches!(
+                decode_strict::<v5::Frame>(&bytes).unwrap().body,
+                Some(v5::frame::Body::Hello(_))
+            ));
+            assert!(
+                peer.send(
+                    v5::Frame {
+                        revision: limits::REVISION as u32,
+                        body: Some(v5::frame::Body::Ready(v5::Ready {
+                            source_epoch: "different-owner".into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                )
+            );
+        });
+    assert!(matches!(result.unwrap(), Err(Error::IdentityMismatch)));
+    assert!(
+        retained.upgrade().is_none(),
+        "the previous driver outlived the failed handshake"
+    );
+    assert!(matches!(
+        timeout(GUARD, peer.recv()).await.unwrap(),
+        Incoming::Closed { .. }
+    ));
+}
+
+#[compio::test]
+async fn retirement_settles_unpolled_driver_mailboxes_before_returning_to_live_clones() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    assert_eq!(peer.receive().await, vec![Decision::Established]);
+    peer.flush().await;
+    let clone = client.clone();
+    let mut read = Box::pin(clone.call("health.get", Scope::Machine, wire::object([])));
+    let mut write = Box::pin(client.call(
+        "health.stop",
+        Scope::Machine,
+        value(r#"{"payload":{"instanceID":"source-current"}}"#),
+    ));
+    let mut subscribe = Box::pin(clone.subscribe_index());
+    assert!(read.as_mut().now_or_never().is_none());
+    assert!(write.as_mut().now_or_never().is_none());
+    assert!(subscribe.as_mut().now_or_never().is_none());
+    client.shutdown().await.unwrap();
+    assert!(matches!(read.now_or_never(), Some(Err(Error::Unsent))));
+    assert!(matches!(write.now_or_never(), Some(Err(Error::Unsent))));
+    assert!(matches!(subscribe.now_or_never(), Some(Err(Error::Unsent))));
+    assert!(matches!(
+        timeout(GUARD, peer.socket.recv()).await.unwrap(),
+        Incoming::Closed {
+            code: Some(1000),
+            ..
+        }
+    ));
+}
+
+#[compio::test]
+async fn retirement_fences_already_buffered_events_without_advancing_the_cursor() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let (stream, ()) = futures_util::join!(
+        client.subscribe(
+            "session.log",
+            Scope::Session(SESSION.into()),
+            value(r#"{"params":{"sessionID":"ses_fixture"},"query":{"after":4,"follow":true}}"#)
+        ),
+        async {
+            let call = peer.request("session.log").await;
+            peer.accept(call, "session.log", session_scope(), "sub-retire")
+                .await;
+            peer.log_item("sub-retire", SOURCE, 8, false);
+            peer.log_item("sub-retire", SOURCE, 9, false);
+            peer.now += Budgets::default().interactive_coalesce_ms;
+            peer.flush().await;
+        }
+    );
+    let mut stream = stream.unwrap();
+    assert!(
+        timeout(GUARD, stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(stream.cursor(), Some(8));
+    assert!(stream.batch.is_some() || !stream.receive.is_empty());
+    assert!(client.shutdown().now_or_never().is_none());
+    assert!(matches!(
+        timeout(GUARD, stream.next()).await.unwrap(),
+        Err(Error::StreamInterrupted)
+    ));
+    assert_eq!(stream.cursor(), Some(8));
+    assert!(stream.next().await.unwrap().is_none());
+    assert!(stream.batch.is_none() && stream.receive.is_empty());
+    client.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn shutdown_retires_socket_once_despite_waiter_cancellation_and_live_clones() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();

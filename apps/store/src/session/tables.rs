@@ -53,16 +53,48 @@ table!(MessageTable, Message, "session_message", {
     id: LosslessString, session_id: LosslessString, type_: LosslessString, seq: i64, time_created: i64, time_updated: i64, data: JsonValue
 }, r, key(&r.id), &[
     IndexDefinition::unique("session_message_session_seq_idx"), IndexDefinition::secondary("session_message_session_type_seq_idx"),
-    IndexDefinition::secondary("session_message_session_time_created_id_idx"), IndexDefinition::secondary("session_message_time_created_idx")
+    IndexDefinition::secondary("session_message_session_time_created_id_idx"), IndexDefinition::secondary("session_message_time_created_idx"),
+    IndexDefinition::unique("session_message_captured_idx")
 ], index, match index.name {
     "session_message_session_seq_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.seq)]))),
     "session_message_session_type_seq_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::String(&r.type_), KeyPart::I64(r.seq)]))),
     "session_message_session_time_created_id_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.time_created), KeyPart::String(&r.id)]))),
     "session_message_time_created_idx" => Ok(Some(tuple_key(&[KeyPart::I64(r.time_created)]))),
+    "session_message_captured_idx" => Ok(r.captured_input().then(|| tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.seq)]))),
     _ => Err(Error::UnregisteredIndex)
 }, Ok::<_, Error>(()), tx, { require::<SessionTable>(tx, &key(&r.session_id))?; });
 
 impl Message {
+    fn captured_input(&self) -> bool {
+        fn field<'a>(value: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
+            let JsonValue::Object(fields) = value else {
+                return None;
+            };
+            fields.get(&name.into())
+        }
+        fn text<'a>(value: &'a JsonValue, name: &str) -> Option<&'a str> {
+            let JsonValue::String(text) = field(value, name)? else {
+                return None;
+            };
+            text.as_str()
+        }
+        match self.type_.as_str() {
+            Some("synthetic") => {
+                self.id
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("msg_task_send_"))
+                    || field(&self.data, "metadata").and_then(|meta| text(meta, "kind"))
+                        == Some("answer")
+            }
+            Some("assistant") => {
+                matches!(field(&self.data, "content"), Some(JsonValue::Array(parts)) if parts.iter().any(|part| {
+                    text(part, "type") == Some("tool") && matches!(text(part, "name"), Some("edit" | "patch" | "apply_patch" | "subagent" | "subagent_control" | "execute"))
+                }))
+            }
+            _ => false,
+        }
+    }
+
     pub fn info(&self) -> Result<ycoding_schema::session_message::Info, Error> {
         let JsonValue::Object(mut value) = self.data.clone() else {
             return Err(Error::Rejected("message data must be an object"));

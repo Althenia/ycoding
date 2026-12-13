@@ -262,6 +262,7 @@ type DeliveryPiece = { bytes: Uint8Array; last: boolean }
 type QueuedDelivery = {
   readonly frame: Frame
   readonly receipt: FanoutReceipt
+  window?: ReturnType<Connection["dynamicEventWindow"]>
   pieces?: Generator<DeliveryPiece, undefined>
   next?: DeliveryPiece
 }
@@ -417,8 +418,8 @@ export function createRelay(deps: RelayDeps) {
     const input = ledger.queued[0]
     if (!input) return false
     const connectionID = browser.identity.connectionID
-    const cap = browser.connection.dynamicEventWindow
-    input.pieces ??= deliveryPieces(input.frame, browser.connection.connectionEpoch, id, ledger.sent + 1n, cap)
+    input.window ??= browser.connection.dynamicEventWindow(ledger.bytes)
+    input.pieces ??= deliveryPieces(input.frame, browser.connection.connectionEpoch, id, ledger.sent + 1n, input.window)
     input.next ??= input.pieces.next().value
     const piece = input.next
     if (!piece) {
@@ -433,7 +434,7 @@ export function createRelay(deps: RelayDeps) {
       pruneLiveTrackIfEmpty(track)
       return false
     }
-    if (ledger.bytes + size > cap || (!piece.last && deliverySlots(browser) <= 0) ||
+    if (ledger.bytes + size > Math.max(input.window.target, size) || (!piece.last && deliverySlots(browser) <= 0) ||
         !browser.connection.reserveDynamicSend(size)) {
       ledger.waitingSince ??= deps.monotonic()
       return false
@@ -683,7 +684,13 @@ export function createRelay(deps: RelayDeps) {
         }
         continue
       }
-      if (entry.type === "closed") drop(peer, entry.code, entry.reason ?? FailureCategory[entry.category], stage)
+      if (entry.type === "closed")
+        drop(
+          peer,
+          entry.code,
+          entry.reason ?? FailureCategory[entry.category],
+          entry.deadline ? `${entry.deadline}-timeout` : stage,
+        )
       if (entry.type === "httpBulkReleased") {
         for (const forward of forwards)
           if (
@@ -3470,9 +3477,9 @@ function decodeTrackFrame(bytes: Uint8Array) {
     return undefined
   }
 }
-function* deliveryPieces(frame: Frame, epoch: string, id: string, ordinal: bigint, window: number): Generator<DeliveryPiece, undefined> {
+function* deliveryPieces(frame: Frame, epoch: string, id: string, ordinal: bigint, window: ReturnType<Connection["dynamicEventWindow"]>): Generator<DeliveryPiece, undefined> {
   if (frame.body.case !== "eventBatch" || !frame.body.value.events.length) return
-  const cap = Math.min(window, WireLimit.EVENT_BATCH_BYTES, WireLimit.SERVER_FRAME_BYTES)
+  let cap = window.target
   const whole = deliveryFrame(frame, epoch, id, ordinal)
   if (whole && whole.length <= cap) {
     yield { bytes: whole, last: true }
@@ -3519,7 +3526,16 @@ function* deliveryPieces(frame: Frame, epoch: string, id: string, ordinal: bigin
           ordinal++
           break
         }
-        if (count <= 1) return
+        if (count <= 1) {
+          if (cap === window.limit) return
+          if (!index && !offset && whole && whole.length <= window.limit) {
+            yield { bytes: whole, last: true }
+            return
+          }
+          cap = window.limit
+          count = Math.min(data.length - offset, maxPieceBytes, cap)
+          continue
+        }
         count = Math.max(1, count - (bytes.length - cap))
       }
     }

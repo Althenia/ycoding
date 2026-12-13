@@ -1266,8 +1266,28 @@ async fn phase_unowned_routing(family: &Family, runtimes: &Runtimes) {
 
 #[compio::test]
 async fn a_members_descendant_requests_route_through_the_member_end_to_end() {
-    let family = family().await;
+    let mut family = family().await;
+    let reads = family.fixture.store.read_statement(usize::MAX);
+    family.coordination = Service::new(reads.client().clone(), Feed::attach(reads.client()));
     let runtimes = runtime(&family);
+    let before = reads.usage();
+    let board = runtimes.runtime.board(&family.group).await.unwrap();
+    assert!(
+        board
+            .nodes
+            .iter()
+            .any(|node| node.session_id == family.owner && node.role == c::BoardRole::Supervisor)
+    );
+    assert!(
+        !board
+            .nodes
+            .iter()
+            .any(|node| node.session_id == family.helper)
+    );
+    assert_eq!(
+        reads.usage().tables.get("session_task"),
+        before.tables.get("session_task")
+    );
     phase_nested_form(&family, &runtimes).await;
     phase_owned_routing(&family, &runtimes).await;
     phase_pending_cap(&family, &runtimes).await;

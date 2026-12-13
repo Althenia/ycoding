@@ -32,6 +32,15 @@ use ycoding_runtime::{
 };
 
 async fn request(environment: Arc<Environment>, name: &str, payload: Vec<u8>) -> v5::TypedPayload {
+    scoped_request(environment, name, machine(), payload).await
+}
+
+async fn scoped_request(
+    environment: Arc<Environment>,
+    name: &str,
+    scope: v5::Scope,
+    payload: Vec<u8>,
+) -> v5::TypedPayload {
     remote_derived_support::settle_views().await;
     let peer = Peer::authenticate(
         &Enrolled::new("https://relay.invalid", "device-a".into()).unwrap(),
@@ -53,7 +62,7 @@ async fn request(environment: Arc<Environment>, name: &str, payload: Vec<u8>) ->
             v5::Request {
                 request_id: "list-request".into(),
                 operation_id: operation(name).operation_id,
-                scope: machine(),
+                scope,
                 payload,
             },
         )
@@ -65,6 +74,116 @@ async fn request(environment: Arc<Environment>, name: &str, payload: Vec<u8>) ->
         v5::result::Outcome::Success(payload) | v5::result::Outcome::Error(payload) => payload,
         _ => panic!("unexpected list asset"),
     }
+}
+
+#[compio::test]
+async fn side_chat_cursors_seek_through_tied_times_and_non_chat_siblings() {
+    let fixture = Fixture::new().await;
+    let root = fixture.root.clone();
+    let project = fixture.project.clone();
+    let directory = fixture.directory.clone();
+    world()
+        .store
+        .submit(move |tx| {
+            for n in 0..120 {
+                let mut row = support::record(&format!("{root}_side_{n:03}"));
+                row.parent_id = Some(root.as_str().into());
+                row.project_id = project.as_str().into();
+                row.directory = directory.as_str().into();
+                row.agent = Some(if n % 2 == 0 { "btw" } else { "build" }.into());
+                row.time_updated = 1234;
+                SessionTable::insert(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let page = async |cursor| {
+        let payload = scoped_request(
+            fixture.environment(true),
+            "session.side-chat.list",
+            support::session_scope(&fixture.root),
+            v5::SessionSideChatListRequest {
+                payload: v5::SessionSideChatListRequestPayload { cursor },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+        assert_eq!(
+            payload.type_name,
+            v5::SessionSideChatListResult::full_name()
+        );
+        decode_strict::<v5::SessionSideChatListResult>(&payload.payload).unwrap()
+    };
+    let expected = (0..120)
+        .rev()
+        .filter(|n| n % 2 == 0)
+        .map(|n| format!("{}_side_{n:03}", fixture.root))
+        .collect::<Vec<_>>();
+    let ids = |page: &v5::SessionSideChatListResult| {
+        page.data
+            .items
+            .iter()
+            .map(|item| units(&item.id))
+            .collect::<Vec<_>>()
+    };
+    let first = page(None).await;
+    assert_eq!(ids(&first), expected[..50]);
+    let second = page(Some(first.cursor.next.unwrap())).await;
+    assert_eq!(ids(&second), expected[50..]);
+    let previous = page(Some(second.cursor.previous.unwrap())).await;
+    assert_eq!(ids(&previous), expected[..50]);
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn family_shell_location_cap_counts_distinct_locations_not_children() {
+    let fixture = Fixture::new().await;
+    let list = async || {
+        scoped_request(
+            fixture.environment(true),
+            "session.team.shell.list",
+            support::session_scope(&fixture.root),
+            v5::SessionTeamShellListRequest {}.encode_to_vec(),
+        )
+        .await
+    };
+    for n in 0..18 {
+        create(
+            &format!("{}_duplicate_{n}", fixture.root),
+            &fixture.project,
+            &fixture.directory,
+            Some(&fixture.root),
+            "build",
+        )
+        .await;
+    }
+    let jobs = list().await;
+    assert_eq!(jobs.type_name, v5::SessionTeamShellListResult::full_name());
+    let jobs = decode_strict::<v5::SessionTeamShellListResult>(&jobs.payload).unwrap();
+    assert!(jobs.data.items.is_empty() && !jobs.truncated);
+    for n in 0..15 {
+        let path = fixture.path.join(format!("distinct-{n}"));
+        std::fs::create_dir(&path).unwrap();
+        create(
+            &format!("{}_distinct_{n}", fixture.root),
+            &fixture.project,
+            path.to_str().unwrap(),
+            Some(&fixture.root),
+            "build",
+        )
+        .await;
+    }
+    let error = list().await;
+    assert_eq!(error.type_name, v5::ConnectorError::full_name());
+    assert_eq!(
+        decode_strict::<v5::ConnectorError>(&error.payload)
+            .unwrap()
+            .code,
+        2
+    );
+    fixture.close().await;
 }
 
 async fn list(environment: Arc<Environment>, query: v5::SessionsQuery) -> v5::SessionListResult {

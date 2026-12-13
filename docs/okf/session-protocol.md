@@ -35,10 +35,9 @@ sources:
   resource: repo:///docs/runtime.md#transcript-history
 generated:
   by: agent:ycoding
-  at: '2026-12-13T14:03:18Z'
+  at: '2026-12-13T23:05:57Z'
 verified: []
 ---
-
 
 ## Operations
 
@@ -69,6 +68,8 @@ A YCoding `session.snapshot` defaults to up to 100 projected messages and caps a
 `session.log.read` returns only the selected Recall, lifecycle, or execution rows in sequence order, with an exclusive continuation cursor and a watermark from the same snapshot. In tracks mode, a reliable event too large for one frame is transferred as bounded pieces of its complete record; clients reassemble it before exposing the event.[^spec-session][^arch-doc]
 
 ## Gaps and Reconnect
+
+The browser binds hydration and cancellation to the current connection and subscription, scheduling the next protocol or pacing deadline rather than polling. Desktop rejects switches while a timed-out native close still owns the connection. A successful late join permits a fresh request but never replays one it rejected.[^arch-doc]
 
 A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, or a lost connection. After a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items; a sequence skip alone does not prove loss.[^arch-doc]
 A YCoding client applies a snapshot and then only the durable events whose sequence is above its watermark, and sequence numbers can skip legitimately after a fork or retention pruning.[^arch-doc]

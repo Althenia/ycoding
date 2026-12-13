@@ -1,17 +1,17 @@
 use super::config::{Entry, Roots};
 use crate::platform::filesystem::contains;
-use crate::resources::discovery::{
-    Diagnostic, Error, Kind, absolute_path, markdown, object, read_text, scan, trim,
-};
+use crate::resources::discovery::{Diagnostic, Error, absolute_path, markdown, object, trim};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, instruction,
     skill::{Conflicts, DirectorySource, Info, Source, UrlSource},
 };
 pub mod builtin;
+mod catalog;
 pub mod discovery;
 pub mod document;
 pub mod instructions;
@@ -26,11 +26,12 @@ pub struct Service {
     diagnostics: Vec<Diagnostic>,
     capabilities: super::config::capabilities::ConfigCapabilities,
     records: BTreeMap<LosslessString, Record>,
+    prepared: Option<Arc<catalog::Prepared>>,
     bundled: BTreeMap<LosslessString, ycoding_schema::JsonObject>,
 }
 #[derive(Clone)]
 struct Record {
-    info: Info,
+    info: Arc<Info>,
     metadata: ycoding_schema::JsonObject,
     hash: String,
 }
@@ -45,6 +46,7 @@ impl Service {
             diagnostics: Vec::new(),
             capabilities: Default::default(),
             records: BTreeMap::new(),
+            prepared: None,
             bundled: BTreeMap::new(),
         }
     }
@@ -69,6 +71,7 @@ impl Service {
         directory: &Path,
         home: &Path,
     ) -> Result<(), Error> {
+        self.prepared = None;
         self.capabilities = super::config::capabilities::ConfigCapabilities::resolve(entries);
         for ecosystem in [true, false] {
             for entry in entries {
@@ -129,6 +132,7 @@ impl Service {
             std::env::var_os(key).map(|value| value.to_string_lossy().into_owned())
         })?;
         self.bundled = builtin::metadata()?;
+        self.prepared = None;
         let before = self.sources.len();
         self.sources.retain(|source| {
             !bundled.iter().any(|item| match (item, source) {
@@ -156,6 +160,7 @@ impl Service {
     }
     pub fn source(&mut self, source: Source) {
         if !self.sources.iter().any(|s| s.equals(&source)) {
+            self.prepared = None;
             self.sources.push(source);
             if self
                 .event_source
@@ -195,96 +200,12 @@ impl Service {
         .await
     }
     pub async fn list(&mut self) -> Result<Vec<Info>, Error> {
-        self.diagnostics.clear();
-        self.records.clear();
-        let mut skills: Vec<Info> = Vec::new();
-        for source in &self.sources {
-            let directories = match source {
-                Source::Embedded(s) => {
-                    self.records.remove(&s.skill.id);
-                    if s.skill
-                        .location
-                        .as_lossless()
-                        .as_str()
-                        .is_some_and(|location| location.starts_with("/builtin/"))
-                        && let Some(metadata) = self.bundled.get(&s.skill.id)
-                    {
-                        self.records.insert(
-                            s.skill.id.clone(),
-                            Record {
-                                info: s.skill.clone(),
-                                metadata: metadata.clone(),
-                                hash: document::sha256_hex(
-                                    &s.skill.content.to_utf8().unwrap_or_default(),
-                                ),
-                            },
-                        );
-                    }
-                    insert_skill(&mut skills, s.skill.clone());
-                    continue;
-                }
-                Source::Directory(s) => vec![PathBuf::from(
-                    s.path
-                        .as_lossless()
-                        .as_str()
-                        .ok_or_else(|| Error::InvalidPath(self.cache.clone()))?,
-                )],
-                Source::Url(s) => {
-                    if !self.pulled.contains_key(&s.url) {
-                        let result = Box::pin(discovery::pull(
-                            s.url
-                                .as_str()
-                                .ok_or(Error::Rejected("Invalid skill source URL"))?,
-                            &self.cache,
-                        ))
-                        .await?;
-                        self.diagnostics.extend(result.diagnostics);
-                        self.pulled.insert(s.url.clone(), result.directories);
-                    }
-                    self.pulled
-                        .get(&s.url)
-                        .expect("URL pull was memoized")
-                        .clone()
-                }
-            };
-            for directory in directories {
-                let files = match scan(&directory, Kind::Skill) {
-                    Ok(files) => files,
-                    Err(e) => {
-                        self.diagnostics.push(Diagnostic {
-                            path: directory.display().to_string(),
-                            reason: "unavailable".into(),
-                            message: e.to_string(),
-                        });
-                        continue;
-                    }
-                };
-                for file in files {
-                    let loaded = || load(&file);
-                    match loaded() {
-                        Ok(Some((skill, metadata, hash))) => {
-                            self.records.insert(
-                                skill.id.clone(),
-                                Record {
-                                    info: skill.clone(),
-                                    metadata,
-                                    hash,
-                                },
-                            );
-                            insert_skill(&mut skills, skill);
-                        }
-                        Ok(None) => {}
-                        Err(message) => self.diagnostics.push(Diagnostic {
-                            path: file.display().to_string(),
-                            reason: "invalid-frontmatter".into(),
-                            message,
-                        }),
-                    }
-                }
-            }
-        }
-        skills.retain(|skill| self.allows(&skill.id));
-        Ok(skills)
+        Ok(self
+            .snapshot()
+            .await?
+            .iter()
+            .map(|info| info.as_ref().clone())
+            .collect())
     }
     pub fn allows(&self, id: &ycoding_schema::skill::Id) -> bool {
         self.capabilities.skills.allows(id)
@@ -292,7 +213,7 @@ impl Service {
     pub fn activation_metadata(&self, info: &Info) -> Option<ycoding_schema::JsonObject> {
         self.records
             .get(&info.id)
-            .filter(|record| record.info == *info && self.allows(&info.id))
+            .filter(|record| record.info.as_ref() == info && self.allows(&info.id))
             .map(|record| activation_view(&record.metadata))
             .filter(|view| !view.is_empty())
     }
@@ -308,7 +229,7 @@ impl Service {
                 let record = self
                     .records
                     .get(&info.id)
-                    .filter(|record| record.info == *info);
+                    .filter(|record| record.info.as_ref() == info);
                 document::build(
                     info,
                     record.map(|record| &record.metadata),
@@ -340,6 +261,7 @@ impl Service {
             _ => false,
         });
         if matched {
+            self.prepared = None;
             self.revision += 1;
             if self
                 .event_source
@@ -356,13 +278,6 @@ impl Service {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-}
-fn insert_skill(skills: &mut Vec<Info>, skill: Info) {
-    if let Some(current) = skills.iter_mut().find(|s| s.id == skill.id) {
-        *current = skill;
-        return;
-    }
-    skills.push(skill);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -430,14 +345,10 @@ const FRONTMATTER_KEYS: [&str; 5] = [
     "allowed-tools",
 ];
 
-fn load(file: &Path) -> Result<Option<(Info, ycoding_schema::JsonObject, String)>, String> {
-    let Some(content) = read_text(file)
-        .map_err(|e| e.to_string())?
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
-    let parsed = markdown::parse(&content).map_err(|e| e.to_string())?;
+fn load(file: &Path, content: &str) -> Result<(Info, ycoding_schema::JsonObject), String> {
+    #[cfg(test)]
+    tests::observe(file, true);
+    let parsed = markdown::parse(content).map_err(|e| e.to_string())?;
     if !matches!(parsed.data, markdown::Value::Object(_)) {
         return Err("Skill frontmatter must be an object".into());
     }
@@ -462,9 +373,8 @@ fn load(file: &Path) -> Result<Option<(Info, ycoding_schema::JsonObject, String)
         Some(JsonValue::Object(metadata)) => metadata.clone(),
         _ => ycoding_schema::JsonObject::new(),
     };
-    let hash = document::sha256_hex(&content);
     from_frontmatter(file, &JsonValue::Object(data), &parsed.content)
-        .map(|info| Some((info, metadata, hash)))
+        .map(|info| (info, metadata))
         .map_err(|e| e.to_string())
 }
 
@@ -587,4 +497,66 @@ fn conflict_list(
         }
     }
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, sync::Mutex};
+
+    static WORK: Mutex<Option<(PathBuf, usize, usize)>> = Mutex::new(None);
+
+    pub(super) fn observe(path: &Path, parse: bool) {
+        if let Some((root, walks, parses)) = WORK.lock().unwrap().as_mut()
+            && path.starts_with(root)
+        {
+            *walks += usize::from(!parse);
+            *parses += usize::from(parse);
+        }
+    }
+
+    #[compio::test]
+    async fn prepared_skills_skip_unchanged_walks_and_parses_without_missing_external_changes() {
+        let root = std::env::temp_dir().join(format!("ycoding-skill-work-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let existing = root.join("one/SKILL.md");
+        let nested = root.join("empty/nested/two/SKILL.md");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&existing, "---\nname: one\ndescription: abc\n---\nbody").unwrap();
+        let mut service = Service::new(&root);
+        service.source(Source::Directory(DirectorySource {
+            path: absolute_path(&root).unwrap(),
+        }));
+        *WORK.lock().unwrap() = Some((root.clone(), 0, 0));
+        let first = service.list().await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(service.list().await.unwrap(), first);
+        let (_, walks, parses) = WORK.lock().unwrap().take().unwrap();
+
+        let modified = existing.metadata().unwrap().modified().unwrap();
+        fs::write(&existing, "---\nname: one\ndescription: xyz\n---\nbody").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&existing)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            service.list().await.unwrap()[0].description,
+            Some("xyz".into())
+        );
+        fs::write(&nested, "---\nname: two\ndescription: new\n---\nnew").unwrap();
+        assert_eq!(service.list().await.unwrap().len(), 2);
+        fs::remove_file(existing).unwrap();
+        let last = service.list().await.unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].id, "two".into());
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            (walks, parses),
+            (1, 1),
+            "warm read rebuilt the skill catalog"
+        );
+    }
 }

@@ -56,6 +56,14 @@ fn append(db: &mut history::History, samples: impl IntoIterator<Item = Sample>) 
 #[test]
 fn cqrs_measurements_have_closed_labels_and_units() {
     for (label, unit) in [
+        ("runtime_footprint_bytes", "bytes"),
+        ("runtime_threads", "count"),
+        ("runtime_descriptors", "count"),
+        ("runtime_sockets", "count"),
+        ("core_active_tasks", "count"),
+        ("core_queued_jobs", "count"),
+        ("event_subscribers", "count"),
+        ("store_active_snapshots", "count"),
         ("session_view_cache_hit", "count"),
         ("session_view_cache_eviction", "count"),
         ("session_view_cached_bytes", "bytes"),

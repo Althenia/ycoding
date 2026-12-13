@@ -50,6 +50,10 @@ for line in sys.stdin:
     key = params.get("cursor") or params.get("uri") or ""
     if method == "resources/read":
         wait_for_gate(table.get("readGate"))
+    if method == "resources/list":
+        if table.get("changeDuringList"):
+            send({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"})
+        wait_for_gate(table.get("listGate"))
     if responses is not None and key in responses:
         send({"jsonrpc": "2.0", "id": identity, "result": responses[key]})
     elif responses is not None:

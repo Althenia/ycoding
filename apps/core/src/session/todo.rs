@@ -9,12 +9,7 @@ use ycoding_store::{
     tuple_key,
 };
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Todo {
-    pub content: LosslessString,
-    pub status: LosslessString,
-    pub priority: LosslessString,
-}
+pub use ycoding_store::session::collection::Todo;
 
 impl Service {
     pub fn todos(&self, id: &session::Id) -> Result<Vec<Todo>, Error> {
@@ -22,38 +17,20 @@ impl Service {
     }
 
     pub async fn todos_staged_async(&self, id: &session::Id) -> Result<Vec<Todo>, Error> {
-        Ok(std::sync::Arc::unwrap_or_clone(
-            self.pipeline.todos(id).await?,
-        ))
+        self.todos_shared(id)
+            .await
+            .map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    pub async fn todos_shared(&self, id: &session::Id) -> Result<std::sync::Arc<Vec<Todo>>, Error> {
+        self.pipeline.todos(id).await
     }
 
     pub(super) fn todos_in(
         snapshot: &ycoding_store::Snapshot,
         id: &session::Id,
     ) -> Result<Vec<Todo>, Error> {
-        let prefix = key(id.as_lossless());
-        let end = super::usage_read::upper(&prefix);
-        let mut after = None;
-        let mut todos = Vec::new();
-        loop {
-            let rows = snapshot.scan::<TodoTable>(
-                after
-                    .as_deref()
-                    .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
-                Bound::Excluded(&end),
-                128,
-            )?;
-            let done = rows.len() < 128;
-            after = rows.last().map(TodoTable::primary_key);
-            todos.extend(rows.into_iter().map(|row| Todo {
-                content: row.content,
-                status: row.status,
-                priority: row.priority,
-            }));
-            if done {
-                return Ok(todos);
-            }
-        }
+        ycoding_store::session::collection::todos(snapshot, id.as_lossless())
     }
 
     pub async fn update_todos(

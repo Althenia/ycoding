@@ -85,7 +85,9 @@ where
     if tx.registered::<DiagnosticMessageTable>() {
         if let Some((row, _)) = new {
             let projection = DiagnosticMessage::project(row);
-            if old.is_none_or(|old| DiagnosticMessage::project(old) != projection) {
+            if projection.skill_status != 0
+                || old.is_none_or(|old| DiagnosticMessage::project(old) != projection)
+            {
                 DiagnosticMessageTable::put(tx, &projection)?;
             }
         } else if let Some(old) = old {

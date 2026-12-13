@@ -6,6 +6,7 @@ use crate::{
 use prost::Message;
 use std::{cmp::Ordering, ops::Bound, sync::Arc};
 use ycoding_core::session::{
+    cow_btree::CowBTreeSet,
     index::{
         self, ActiveTimeKey, ActivityPartition, PinnedKey, ScopeOrders, SessionEntry,
         SessionIndexSnapshot, UpdatedKey,
@@ -834,7 +835,7 @@ fn forward_active_bounds(after: Option<&Key>) -> (Bound<ActiveTimeKey>, Bound<Ac
     match after {
         None => (Bound::Unbounded, Bound::Unbounded),
         Some(key) => (
-            Bound::Included(ActiveTimeKey::bound(key.active, &key.id)),
+            Bound::Included(ActiveTimeKey::bound(key.active, &format!("{}\0", key.id))),
             Bound::Unbounded,
         ),
     }
@@ -848,6 +849,28 @@ fn backward_active_bounds(before: Option<&Key>) -> (Bound<ActiveTimeKey>, Bound<
             Bound::Excluded(ActiveTimeKey::bound(key.active, &key.id)),
         ),
     }
+}
+
+fn active_tail_order<'a>(
+    scope: &'a ScopeOrders,
+    filter: &Filter,
+    classification: &'a Classification,
+) -> Option<&'a CowBTreeSet<ActiveTimeKey>> {
+    if filter.status != Some(1) {
+        return Some(&scope.by_active_time);
+    }
+    let activity = &classification.activity;
+    let running = match &filter.parent {
+        ParentFilter::Child { raw, .. } if raw.as_str().is_some() => {
+            activity.running_children_by_parent.get(raw)?
+        }
+        _ => &activity.running_children_by_active,
+    };
+    Some(if scope.len() < running.len() {
+        &scope.by_active_time
+    } else {
+        running
+    })
 }
 
 fn collect_active_forward(
@@ -871,11 +894,6 @@ fn collect_active_forward(
             let bounds = forward_active_bounds(after);
             if scope.len() < waiting_total {
                 for key in scope.by_active_time.range(bounds) {
-                    if let Some(cursor) = after
-                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
-                    {
-                        continue;
-                    }
                     let Some(entry) = index.get(key.id()) else {
                         continue;
                     };
@@ -895,11 +913,6 @@ fn collect_active_forward(
                     .waiting_roots_by_active
                     .range(bounds);
                 for key in iter {
-                    if let Some(cursor) = after
-                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
-                    {
-                        continue;
-                    }
                     let Some(entry) = index.get(key.id()) else {
                         continue;
                     };
@@ -923,11 +936,6 @@ fn collect_active_forward(
             let bounds = forward_active_bounds(bucket_after);
             if scope.len() < running_total {
                 for key in scope.by_active_time.range(bounds) {
-                    if let Some(cursor) = bucket_after
-                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
-                    {
-                        continue;
-                    }
                     let Some(entry) = index.get(key.id()) else {
                         continue;
                     };
@@ -948,11 +956,6 @@ fn collect_active_forward(
                     .running_roots_by_active
                     .range(bounds);
                 for key in iter {
-                    if let Some(cursor) = bucket_after
-                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
-                    {
-                        continue;
-                    }
                     let Some(entry) = index.get(key.id()) else {
                         continue;
                     };
@@ -972,40 +975,11 @@ fn collect_active_forward(
 
     let include_idle_bucket = filter.status != Some(3)
         && !(filter.status == Some(1) && filter.parent == ParentFilter::Root);
-    if include_idle_bucket {
+    if include_idle_bucket && let Some(order) = active_tail_order(scope, filter, classification) {
         let bucket_after = (start_bucket == 2).then_some(after).flatten();
-        if filter.status == Some(1) && scope.len() > classification.activity.running.len() {
-            let mut running_children = classification
-                .activity
-                .running
-                .iter()
-                .filter_map(|id| index.get(id))
-                .filter(|entry| {
-                    entry.info.parent_id.is_some()
-                        && filter.matches(entry, index, classification)
-                        && bucket_after.is_none_or(|cursor| {
-                            compare_active_within_bucket(entry, cursor) == Ordering::Greater
-                        })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            running_children.sort_by(|left, right| {
-                right
-                    .active
-                    .cmp(&left.active)
-                    .then_with(|| left.id_text.cmp(&right.id_text))
-            });
-            let remaining = take.saturating_sub(out.len());
-            out.extend(running_children.into_iter().take(remaining));
-            return out;
-        }
-        let bounds = forward_active_bounds(bucket_after);
-        for key in scope.by_active_time.range(bounds) {
-            if let Some(cursor) = bucket_after
-                && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
-            {
-                continue;
-            }
+        for key in order.range(forward_active_bounds(bucket_after)) {
+            #[cfg(test)]
+            tests::advance(false, std::ptr::eq(order, &scope.by_active_time));
             let Some(entry) = index.get(key.id()) else {
                 continue;
             };
@@ -1043,46 +1017,27 @@ fn collect_active_backward(
     let include_idle_bucket = filter.status != Some(3)
         && !(filter.status == Some(1) && filter.parent == ParentFilter::Root);
 
-    if start_bucket == 2 && include_idle_bucket {
-        if filter.status == Some(1) && scope.len() > classification.activity.running.len() {
-            let mut running_children = classification
-                .activity
-                .running
-                .iter()
-                .filter_map(|id| index.get(id))
-                .filter(|entry| {
-                    entry.info.parent_id.is_some()
-                        && filter.matches(entry, index, classification)
-                        && compare_active_within_bucket(entry, before) == Ordering::Less
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            running_children.sort_by(|left, right| {
-                left.active
-                    .cmp(&right.active)
-                    .then_with(|| right.id_text.cmp(&left.id_text))
-            });
-            out.extend(running_children.into_iter().take(take));
-            if out.len() >= take {
-                return out;
+    if start_bucket == 2
+        && include_idle_bucket
+        && let Some(order) = active_tail_order(scope, filter, classification)
+    {
+        let bounds = backward_active_bounds(Some(before));
+        for key in order.range(bounds).rev() {
+            #[cfg(test)]
+            tests::advance(true, std::ptr::eq(order, &scope.by_active_time));
+            let Some(entry) = index.get(key.id()) else {
+                continue;
+            };
+            if entry.info.parent_id.is_none()
+                && (classification.is_waiting(entry, index)
+                    || classification.is_running(entry, index))
+            {
+                continue;
             }
-        } else {
-            let bounds = backward_active_bounds(Some(before));
-            for key in scope.by_active_time.range(bounds).rev() {
-                let Some(entry) = index.get(key.id()) else {
-                    continue;
-                };
-                if entry.info.parent_id.is_none()
-                    && (classification.is_waiting(entry, index)
-                        || classification.is_running(entry, index))
-                {
-                    continue;
-                }
-                if filter.matches(entry, index, classification) {
-                    out.push(Arc::clone(entry));
-                    if out.len() >= take {
-                        return out;
-                    }
+            if filter.matches(entry, index, classification) {
+                out.push(Arc::clone(entry));
+                if out.len() >= take {
+                    return out;
                 }
             }
         }
@@ -1186,19 +1141,6 @@ fn active_bucket_of_key(key: &Key) -> u8 {
     } else {
         2
     }
-}
-
-fn compare_active_within_bucket(entry: &SessionEntry, key: &Key) -> Ordering {
-    key.active
-        .cmp(&entry.active)
-        .then_with(|| entry.id_text.cmp(&key.id))
-}
-
-fn compare_active_key_to_cursor(active_key: &ActiveTimeKey, cursor: &Key) -> Ordering {
-    cursor
-        .active
-        .cmp(&active_key.active)
-        .then_with(|| active_key.id_text().cmp(cursor.id.as_str()))
 }
 
 fn finalize_page(
@@ -1423,7 +1365,158 @@ fn unrepresentable() -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Failure, index, index_failure};
+    use super::*;
+
+    thread_local! {
+        static ADVANCES: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+        static FALLBACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn advance(backward: bool, scope_fallback: bool) {
+        if scope_fallback {
+            FALLBACK.set(FALLBACK.get() + 1);
+        }
+        let mut counts = ADVANCES.get();
+        counts[usize::from(backward)] += 1;
+        ADVANCES.set(counts);
+    }
+
+    #[compio::test]
+    async fn active_child_windows_stop_at_the_page_lookahead_in_both_directions() {
+        use ycoding_core::ycoding_store::{KeyPart, session::SessionTable, tuple_key};
+
+        let fixture = crate::production::tests::fixture("{}", "{}");
+        let sessions = fixture.sessions();
+        fixture
+            .client()
+            .submit(|tx| {
+                let mut child = tx
+                    .get::<SessionTable>(&tuple_key(&[KeyPart::String(&"ses_one".into())]))?
+                    .unwrap();
+                child.parent_id = Some(child.id.clone());
+                for n in 0..3072 {
+                    child.id = format!("ses_page_{n:04}").into();
+                    child.time_active = Some(4096 - n / 2);
+                    SessionTable::insert(tx, &child)?;
+                }
+                child.id = "ses_other_parent".into();
+                child.parent_id = None;
+                SessionTable::insert(tx, &child)?;
+                child.parent_id = Some(child.id.clone());
+                for n in 0..512 {
+                    child.id = format!("ses_other_{n:04}").into();
+                    child.time_active = Some(3500 - n / 2);
+                    SessionTable::insert(tx, &child)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let source = sessions.live_source(index::Live::Running);
+        source.publish((0..20).map(|n| format!("ses_page_{n:04}").into()).collect());
+        let index = sessions.index_snapshot().unwrap();
+        let classification = Classification::of(&index);
+        let filter = Filter {
+            workspace: WorkspaceFilter::Any,
+            directory: None,
+            project: None,
+            parent: ParentFilter::Child {
+                raw: "ses_one".into(),
+                readable: "ses_one".into(),
+            },
+            background: Background::Include,
+            status: Some(1),
+            needle: None,
+            summary: false,
+        };
+        let scope = select_scope_orders(&index, &filter).unwrap();
+        let page = |anchor: Option<Anchor>| {
+            ADVANCES.set([0; 2]);
+            FALLBACK.set(0);
+            let page = paginate_active(&index, scope, &filter, &classification, anchor.as_ref(), 2);
+            (page, ADVANCES.get(), FALLBACK.get())
+        };
+        let (first, first_cost, first_scan) = page(None);
+        let (next, next_cost, next_scan) = page(Some(Anchor {
+            key: first.next.unwrap(),
+            previous: false,
+            epoch: None,
+        }));
+        let ids = |page: &Page| {
+            page.items
+                .iter()
+                .map(|row| row.id_text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&next), ["ses_page_0002", "ses_page_0003"]);
+        let (back, back_cost, back_scan) = page(Some(Anchor {
+            key: next.previous.unwrap(),
+            previous: true,
+            epoch: None,
+        }));
+        assert_eq!(ids(&back), ["ses_page_0000", "ses_page_0001"]);
+
+        source.publish(
+            [0, 1, 2, 1536, 3069, 3070, 3071]
+                .map(|n| format!("ses_page_{n:04}").into())
+                .into_iter()
+                .chain((0..512).map(|n| format!("ses_other_{n:04}").into()))
+                .collect(),
+        );
+        let index = sessions.index_snapshot().unwrap();
+        let classification = Classification::of(&index);
+        let scope = select_scope_orders(&index, &filter).unwrap();
+        ADVANCES.set([0; 2]);
+        FALLBACK.set(0);
+        let window = paginate_active_around(
+            &index,
+            scope,
+            &filter,
+            &classification,
+            &session::Id::new("ses_page_1536").unwrap(),
+            2,
+            5,
+        );
+        assert_eq!(
+            ids(&window),
+            [
+                "ses_page_0001",
+                "ses_page_0002",
+                "ses_page_1536",
+                "ses_page_3069",
+                "ses_page_3070"
+            ]
+        );
+        assert!(window.previous.is_some() && window.next.is_some());
+        assert_eq!((ADVANCES.get(), FALLBACK.get()), ([3, 3], 0));
+        assert_eq!((first_cost, first_scan), ([3, 0], 0));
+        assert_eq!((next_cost, next_scan), ([3, 0], 0));
+        assert_eq!((back_cost, back_scan), ([0, 2], 0));
+
+        fixture
+            .client()
+            .submit(|tx| {
+                let mut child = tx
+                    .get::<SessionTable>(&tuple_key(&[KeyPart::String(&"ses_page_3071".into())]))?
+                    .unwrap();
+                child.time_active = Some(5000);
+                SessionTable::put(tx, &child)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let updated = sessions.index_snapshot().unwrap();
+        let page = paginate_active(
+            &updated,
+            select_scope_orders(&updated, &filter).unwrap(),
+            &filter,
+            &Classification::of(&updated),
+            None,
+            2,
+        );
+        assert_eq!(ids(&page), ["ses_page_3071", "ses_page_0000"]);
+    }
 
     #[test]
     fn recovering_index_reads_fail_as_typed_service_unavailability() {

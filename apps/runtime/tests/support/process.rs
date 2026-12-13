@@ -1,7 +1,3 @@
-use std::process::Command;
-
-/// Resident memory, thread and open descriptor counts of one process, read from `/proc` where it
-/// exists and from `ps` and `lsof` otherwise, so drift checks measure the same thing on macOS.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sample {
     pub resident_bytes: u64,
@@ -21,6 +17,55 @@ impl std::fmt::Display for Sample {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn sample(pid: u32) -> Sample {
+    let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = size_of::<libc::proc_taskinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            task.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    assert_eq!(read, size, "task info for {pid}");
+    let task = unsafe { task.assume_init() };
+    let mut fds = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0
+        };
+        256
+    ];
+    let descriptors = loop {
+        let bytes = i32::try_from(size_of_val(fds.as_slice())).unwrap();
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        assert!(read > 0 && read <= bytes, "descriptor list for {pid}");
+        assert_eq!(read % libc::PROC_PIDLISTFD_SIZE, 0);
+        if read < bytes {
+            break (read / libc::PROC_PIDLISTFD_SIZE) as usize;
+        }
+        assert!(fds.len() <= 65536, "descriptor list exceeds test budget");
+        fds.resize(fds.len() * 2, fds[0]);
+    };
+    Sample {
+        resident_bytes: task.pti_resident_size,
+        threads: task.pti_threadnum.try_into().unwrap(),
+        descriptors,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn sample(pid: u32) -> Sample {
     let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
     if proc.is_dir() {
@@ -39,7 +84,10 @@ pub fn sample(pid: u32) -> Sample {
         };
     }
     let output = |program: &str, args: &[&str]| {
-        let output = Command::new(program).args(args).output().unwrap();
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{program} {args:?} failed");
         String::from_utf8(output.stdout).unwrap()
     };

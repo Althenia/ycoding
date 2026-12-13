@@ -6,38 +6,116 @@ use super::{
     runner::{Clock, WallClock},
 };
 use crate::{
-    platform::{filesystem, git},
+    platform::git,
     resources::{config::Roots, tool_output_store},
 };
 use futures_util::FutureExt;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io,
     ops::Bound,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
 };
-use ycoding_schema::{LosslessString, session};
+use ycoding_schema::session;
 use ycoding_store::{
-    Client, KeyPart, TableSpec, analytics,
+    Client, analytics,
     backup::Status,
     model_incident,
-    project::DirectoryTable,
     session::{
-        CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, SessionTable, cleanup_batch,
-        cleanup_sessions, delete_expired_external_invocations, delete_expired_facts,
-        delete_expired_quota_samples, has_cleanup_rows, has_expired_external_invocations,
-        has_expired_facts, has_expired_quota_samples,
+        CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, cleanup_batch, cleanup_sessions,
+        delete_expired_external_invocations, delete_expired_facts, delete_expired_quota_samples,
+        has_cleanup_rows, has_expired_external_invocations, has_expired_facts,
+        has_expired_quota_samples,
     },
-    tuple_key,
 };
 
 const DAY_MS: i64 = 86_400_000;
 pub const INTERVAL_MS: u64 = 3_600_000;
 static OWNER: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct DirectoryState {
+    users: BTreeMap<PathBuf, usize>,
+    removing: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub struct DirectoryLeases(Arc<Mutex<DirectoryState>>);
+
+pub struct DirectoryLease {
+    owner: DirectoryLeases,
+    path: PathBuf,
+    exclusive: bool,
+}
+
+impl DirectoryLeases {
+    pub fn load(&self, directory: &Path) -> io::Result<DirectoryLease> {
+        let path = data_housekeeping::resolved_reference(directory)?;
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if path.ancestors().any(|root| state.removing.contains(root)) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        *state.users.entry(path.clone()).or_default() += 1;
+        Ok(DirectoryLease {
+            owner: self.clone(),
+            path,
+            exclusive: false,
+        })
+    }
+
+    pub fn loaded(&self) -> Vec<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .users
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn try_remove(&self, root: &Path) -> Option<DirectoryLease> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .users
+            .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
+            .next()
+            .is_some_and(|(path, _)| path.starts_with(root))
+            || state
+                .removing
+                .iter()
+                .any(|path| root.starts_with(path) || path.starts_with(root))
+        {
+            return None;
+        }
+        state.removing.insert(root.to_owned());
+        Some(DirectoryLease {
+            owner: self.clone(),
+            path: root.to_owned(),
+            exclusive: true,
+        })
+    }
+}
+
+impl Drop for DirectoryLease {
+    fn drop(&mut self) {
+        let mut state = self.owner.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.exclusive {
+            state.removing.remove(&self.path);
+            return;
+        }
+        if let Some(count) = state.users.get_mut(&self.path) {
+            *count -= 1;
+            if *count == 0 {
+                state.users.remove(&self.path);
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -71,6 +149,8 @@ pub struct Cleanups {
     data_directory: Option<PathBuf>,
     git: Arc<git::Service>,
     loaded_directories: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
+    snapshot_references: data_housekeeping::ReferenceScanner,
+    worktrees: data_housekeeping::Worktrees,
 }
 impl Cleanups {
     pub fn new(
@@ -89,6 +169,8 @@ impl Cleanups {
             data_directory: None,
             git: Arc::new(git::Service::new(16 * 1024 * 1024)),
             loaded_directories: Arc::new(Vec::new),
+            snapshot_references: data_housekeeping::ReferenceScanner::default(),
+            worktrees: data_housekeeping::Worktrees::default(),
         }
     }
     pub fn process(
@@ -119,6 +201,15 @@ impl Cleanups {
     ) -> Self {
         self.loaded_directories = loaded;
         self
+    }
+    pub fn with_directory_leases(mut self, leases: DirectoryLeases) -> Self {
+        self.worktrees.leases = leases;
+        self
+    }
+    fn loaded(&self) -> Vec<PathBuf> {
+        let mut directories = self.worktrees.leases.loaded();
+        directories.extend((self.loaded_directories)());
+        directories
     }
     pub async fn context_exclusions(&self) -> Result<usize, Error> {
         self.projections(Projection::Exclusions).await
@@ -255,132 +346,77 @@ impl Cleanups {
             .await
             .map_err(Error::Io)
     }
-    pub async fn tasks(&self) -> Result<usize, Error> {
+    async fn data_cleanup<T: Default + Send + 'static>(
+        &self,
+        name: &'static str,
+        cleanup: impl FnOnce(&Self, &Path, SystemTime, &data_housekeeping::Pass) -> io::Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T, Error> {
         let Some(data) = self.data_directory.clone() else {
-            return Ok(0);
+            return Ok(T::default());
         };
-        let cutoff = self.retention_cutoff();
-        let active = (self.active)();
-        let client = self.client.clone();
+        let cleanups = self.clone();
+        let cancel = crate::exec::CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
         crate::exec::spawn_blocking(move || {
-            data_housekeeping::prune_tasks(&data, &client, &active, cutoff)
+            let pass = data_housekeeping::Pass::new(cancel);
+            cleanup(&cleanups, &data, cleanups.retention_cutoff(), &pass)
         })
         .await
         .map_err(Error::Worker)?
-        .map_err(|_| Error::DataHousekeeping("tasks"))
+        .map_err(|_| Error::DataHousekeeping(name))
+    }
+    pub async fn tasks(&self) -> Result<usize, Error> {
+        self.data_cleanup("tasks", |this, data, cutoff, pass| {
+            data_housekeeping::prune_tasks(data, &this.client, &(this.active)(), cutoff, pass)
+        })
+        .await
     }
     pub async fn decision_follow(&self) -> Result<usize, Error> {
-        let Some(data) = self.data_directory.clone() else {
-            return Ok(0);
-        };
-        let cutoff = self.retention_cutoff();
-        let active = (self.active)();
-        let client = self.client.clone();
-        crate::exec::spawn_blocking(move || {
-            data_housekeeping::prune_decision_follow(&data, &client, &active, cutoff)
+        self.data_cleanup("decision_follow", |this, data, cutoff, pass| {
+            data_housekeeping::prune_decision_follow(
+                data,
+                &this.client,
+                &(this.active)(),
+                cutoff,
+                pass,
+            )
         })
         .await
-        .map_err(Error::Worker)?
-        .map_err(|_| Error::DataHousekeeping("decision_follow"))
     }
     pub async fn shell_outputs(&self) -> Result<usize, Error> {
-        let Some(data) = self.data_directory.clone() else {
-            return Ok(0);
-        };
-        let cutoff = self.retention_cutoff();
-        let client = self.client.clone();
-        crate::exec::spawn_blocking(move || {
-            data_housekeeping::prune_shell_outputs(&data, &client, cutoff)
+        self.data_cleanup("shell_outputs", |this, data, cutoff, pass| {
+            data_housekeeping::prune_shell_outputs(data, &this.client, cutoff, pass)
         })
         .await
-        .map_err(Error::Worker)?
-        .map_err(|_| Error::DataHousekeeping("shell_outputs"))
     }
     pub async fn snapshots(&self) -> Result<usize, Error> {
-        let Some(data) = self.data_directory.clone() else {
-            return Ok(0);
-        };
-        let cutoff = self.retention_cutoff();
-        let loaded = (self.loaded_directories)();
-        let client = self.client.clone();
-        let git = self.git.clone();
-        crate::exec::spawn_blocking(move || {
-            data_housekeeping::prune_snapshots(&data, &client, &loaded, &git, cutoff)
+        self.data_cleanup("snapshots", |this, data, cutoff, pass| {
+            data_housekeeping::prune_snapshots(
+                data,
+                &this.client,
+                &this.snapshot_references,
+                &this.loaded(),
+                cutoff,
+                pass,
+            )
         })
         .await
-        .map_err(Error::Worker)?
-        .map_err(|_| Error::DataHousekeeping("snapshots"))
     }
     pub async fn worktrees(&self) -> Result<usize, Error> {
-        let Some(data) = self.data_directory.clone() else {
-            return Ok(0);
-        };
-        let cutoff = self.retention_cutoff();
-        let client = self.client.clone();
-        let loaded = self.loaded_directories.clone();
-        let git = self.git.clone();
-        let sweep = crate::exec::spawn_blocking(move || {
-            data_housekeeping::prune_worktrees(&data, &client, &loaded, &git, cutoff)
+        self.data_cleanup("worktrees", |this, data, cutoff, pass| {
+            data_housekeeping::prune_worktrees(
+                data,
+                &this.client,
+                &|| this.loaded(),
+                &this.worktrees,
+                &this.git,
+                cutoff,
+                pass,
+            )
         })
         .await
-        .map_err(Error::Worker)?
-        .map_err(|_| Error::DataHousekeeping("worktrees"))?;
-        if !sweep.stale_copy_rows.is_empty()
-            && data_housekeeping::has_table::<DirectoryTable>(&self.client)
-        {
-            let stale = sweep.stale_copy_rows;
-            self.client
-                .submit_background(move |tx| {
-                    let mut session_dirs = Vec::new();
-                    let mut after: Option<Vec<u8>> = None;
-                    loop {
-                        let page = tx.scan::<SessionTable>(
-                            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                            Bound::Unbounded,
-                            200,
-                        )?;
-                        let Some(last) = page.last() else {
-                            break;
-                        };
-                        after = Some(SessionTable::primary_key(last));
-                        for row in page {
-                            if let Ok(directory) = row.directory.to_utf8() {
-                                session_dirs.push(data_housekeeping::canonical_or_normalized(
-                                    Path::new(&directory),
-                                ));
-                            }
-                        }
-                    }
-                    for (project_id, raw_directory) in stale {
-                        let dir_norm = raw_directory.to_utf8().ok().map(|directory| {
-                            data_housekeeping::canonical_or_normalized(Path::new(&directory))
-                        });
-                        if dir_norm.as_ref().is_some_and(|dir| {
-                            session_dirs
-                                .iter()
-                                .any(|session_dir| filesystem::contains(dir, session_dir))
-                        }) {
-                            continue;
-                        }
-                        let row_key = tuple_key(&[
-                            KeyPart::String(&project_id),
-                            KeyPart::String(&raw_directory),
-                        ]);
-                        let Some(row) = tx.get::<DirectoryTable>(&row_key)? else {
-                            continue;
-                        };
-                        if row.type_.as_ref().and_then(LosslessString::as_str) == Some("copy")
-                            && row.strategy.as_ref().and_then(LosslessString::as_str)
-                                == Some("git_worktree")
-                        {
-                            tx.delete::<DirectoryTable>(&row_key)?;
-                        }
-                    }
-                    Ok(())
-                })?
-                .await?;
-        }
-        Ok(sweep.removed)
     }
     pub async fn computer_history(&self) -> Result<usize, Error> {
         let Some(data) = self.data_directory.clone() else {

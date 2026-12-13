@@ -79,11 +79,15 @@ pub(super) fn run(
         before_release: None,
         lease: None,
     };
-    let mut watchdog = Watchdog::start().ok();
+    let mut watchdog = options
+        .operations
+        .as_ref()
+        .and_then(|_| Watchdog::start().ok());
     if options.operations.is_some() {
         let _ = worker.ensure_root();
     }
-    let mut operations_worker = options.start_operations(&worker, watchdog.as_ref());
+    let mut operations_worker =
+        options.start_operations(&worker, watchdog.as_ref(), &inbox.shutdown);
     while let Ok(command) = inbox.receiver.recv() {
         {
             let mut dispatch = inbox
@@ -149,7 +153,8 @@ pub(super) fn run(
             .active
             .take();
         if operations_worker.is_none() {
-            operations_worker = options.start_operations(&worker, watchdog.as_ref());
+            operations_worker =
+                options.start_operations(&worker, watchdog.as_ref(), &inbox.shutdown);
         }
     }
     drop(operations_worker);
@@ -160,18 +165,24 @@ impl Options {
         &mut self,
         owner: &Worker,
         watchdog: Option<&Arc<Watchdog>>,
+        shutdown: &super::Shutdown,
     ) -> Option<operations::Worker> {
         let lease = owner.lease.as_ref()?.clone();
         let watchdog = watchdog?.clone();
         let identity = self.operations.take()?;
-        operations::Worker::start(
+        let worker = operations::Worker::start(
             owner.root.clone(),
             lease,
             self.storage_bytes,
             identity,
             watchdog,
         )
-        .ok()
+        .inspect_err(|error| tracing::error!(%error, "operational analytics failed to start"))
+        .ok()?;
+        let mut dispatch = shutdown.0.lock().unwrap_or_else(|error| error.into_inner());
+        dispatch.sender.as_ref()?;
+        dispatch.operations = Some(worker.stop.clone());
+        Some(worker)
     }
 }
 

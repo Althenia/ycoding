@@ -48,7 +48,10 @@ table!(CredentialTable, Credential, "credential", {
     id: LosslessString, integration_id: Option<LosslessString>, label: LosslessString, value: Secret,
     connector_id: Option<LosslessString>, method_id: Option<LosslessString>, active: Option<i64>,
     generation: i64, account_generation: i64, time_created: i64, time_updated: i64
-}, r, key(&r.id), &[], index, { let _ = (index, r); Err(Error::UnregisteredIndex) }, {
+}, r, key(&r.id), &[IndexDefinition::secondary("credential_integration_created_idx")], index, match index.name {
+    "credential_integration_created_idx" => Ok(r.integration_id.as_ref().filter(|id| !id.is_empty()).map(|id| tuple_key(&[KeyPart::String(id), KeyPart::I64(r.time_created)]))),
+    _ => Err(Error::UnregisteredIndex),
+}, {
     check(r.generation >= 0, "credential_generation_check")?;
     check(r.account_generation >= 0, "credential_account_generation_check")
 }, tx, { let _ = tx; });

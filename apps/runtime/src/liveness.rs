@@ -5,7 +5,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use ycoding_core::exec::{self, CorePool, ReadPool};
@@ -303,7 +302,7 @@ impl Deadline {
 /// deadline; recovery never depends on memory size.
 pub(crate) struct Supervisor {
     stop: Option<mpsc::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<exec::WorkerThread<()>>,
 }
 
 pub(crate) struct Bounds {
@@ -330,9 +329,9 @@ impl Supervisor {
         request_stop: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
-            .name("ycoding-liveness".into())
-            .spawn(move || {
+        let thread = exec::WorkerThread::spawn(
+            std::thread::Builder::new().name("ycoding-liveness".into()),
+            move || {
                 let mut request_stop = Some(request_stop);
                 let mut reported = Vec::new();
                 let mut sampled = Instant::now();
@@ -345,7 +344,13 @@ impl Supervisor {
                     let wake_elapsed = sampled.elapsed();
                     let probing = Instant::now();
                     let stalled = stalls(pool.as_deref(), bounds.stall);
+                    if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                        break;
+                    }
                     let wedged = stalls(pool.as_deref(), bounds.critical);
+                    if !matches!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                        break;
+                    }
                     let probed = probing.elapsed();
                     sampled = Instant::now();
                     // A pause of the whole process (stop signal, debugger, VM or scheduler
@@ -419,7 +424,8 @@ impl Supervisor {
                         request_stop();
                     }
                 }
-            })?;
+            },
+        )?;
         Ok(Self {
             stop: Some(stop),
             thread: Some(thread),
@@ -430,8 +436,10 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && let Err(error) = thread.join_until(Instant::now() + Duration::from_secs(2))
+        {
+            tracing::error!(%error, "liveness supervisor shutdown failed");
         }
     }
 }
@@ -685,6 +693,56 @@ mod tests {
         tripwire.trip();
         assert!(tripwire.tripped(Duration::ZERO));
         assert!(!tripwire.tripped(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn supervisor_retirement_does_not_wait_on_a_wedged_probe_or_sample_again() {
+        let _liveness = exclusive();
+        let (entered, blocked) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let held = std::sync::Mutex::new(held);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let probe = register_probe(
+            "blocked",
+            Arc::new(move |_| {
+                if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                    entered.send(()).unwrap();
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(6));
+                }
+                Some("blocked")
+            }),
+        );
+        let (deadline, exits) = counting_deadline(Duration::from_secs(30));
+        let (stop, stopped) = mpsc::channel();
+        let supervisor = Supervisor::start(
+            None,
+            Bounds {
+                sample: Duration::from_millis(10),
+                ..Bounds::production()
+            },
+            deadline,
+            move || {
+                let _ = stop.send(());
+            },
+        )
+        .unwrap();
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        drop(supervisor);
+        let elapsed = started.elapsed();
+        let _ = release.send(());
+        assert_eq!(
+            stopped.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        drop(probe);
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "wedged probe owned shutdown for {elapsed:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
     }
 
     #[test]

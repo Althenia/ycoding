@@ -39,16 +39,11 @@ pub async fn get(
     let agent_snapshot = services.agents.snapshot();
     let command_snapshot = services.commands.snapshot();
     let reference_snapshot = services.references.snapshot();
-    let credentials = invocation.core()?.credentials.clone();
-    let saved = ycoding_core::exec::spawn_read_blocking(move || credentials.all())
-        .await
-        .map_err(|_| target::error(10, "Catalog credentials unavailable"))?
-        .map_err(|_| target::error(10, "Catalog credentials unavailable"))?;
     let skills = services
         .skills
         .lock()
         .await
-        .list()
+        .snapshot()
         .await
         .map_err(|_| target::error(10, "Skill catalog unavailable"))?;
     let mcp = invocation
@@ -81,6 +76,9 @@ pub async fn get(
     }
     let core = invocation.core()?;
     let catalog = services.models.catalog();
+    let saved = crate::catalog_ops::saved_profiles(&invocation, catalog.clone())
+        .await
+        .map_err(|_| target::error(10, "Catalog credentials unavailable"))?;
     let linked =
         crate::catalog_ops::discover_antigravity(core.antigravity.as_ref(), &catalog).await;
     let ag_provider = linked

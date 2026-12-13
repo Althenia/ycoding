@@ -19,6 +19,7 @@ fn previous() -> Catalog {
                 .tables()
                 .iter()
                 .copied()
+                .map(ycoding_core::ycoding_store::upgrade::before_read_projections)
                 .filter(|t| {
                     !t.name.starts_with("session_transcript_")
                         && !t.name.starts_with("session_diagnostic_")
@@ -33,6 +34,8 @@ fn previous() -> Catalog {
                             "external_invocation",
                             "session_admission_receipt",
                             "session_attachment_retirement",
+                            "session_collection_page",
+                            "session_attachment_reference",
                         ]
                         .contains(&t.name)
                 })

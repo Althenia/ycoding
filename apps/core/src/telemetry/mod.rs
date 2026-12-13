@@ -5,7 +5,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ycoding_schema::{DomainDecode, DomainEncode, LosslessString, schema::Int, telemetry};
-use ycoding_store::analytics::{Error as AnalyticsError, Query, Value, reports};
+use ycoding_store::analytics::Error as AnalyticsError;
 use ycoding_store::{Client, KeyPart, TableSpec, Write, resources, session::Document, tuple_key};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -206,20 +206,7 @@ impl Service {
                 for sample in &samples {
                     resources::append_latency(tx, received_at, sample)?;
                 }
-                let mut count = 0;
-                let mut after = None;
-                loop {
-                    let page = tx.scan::<resources::LatencyTable>(
-                        after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                        Bound::Unbounded,
-                        128,
-                    )?;
-                    count += page.len();
-                    if page.len() < 128 {
-                        break;
-                    }
-                    after = page.last().map(resources::LatencyTable::primary_key);
-                }
+                let count = tx.table_len::<resources::LatencyTable>()? as usize;
                 let mut excess = count.saturating_sub(MAX_ROWS);
                 while excess > 0 {
                     let page = tx.scan::<resources::LatencyTable>(
@@ -252,77 +239,63 @@ impl Service {
             return Err(Error::InvalidLimit);
         }
         let before = before.map(parse_cursor).transpose()?;
+        let service = self.clone();
+        crate::exec::spawn_read_blocking(move || service.page(limit, before))
+            .await
+            .map_err(|_| Error::Storage)?
+    }
+    fn page(&self, limit: usize, before: Option<i64>) -> Result<telemetry::Page, Error> {
         let cutoff = self.cutoff((self.clock)());
-        let needs_prune = {
-            let snapshot = self.store.snapshot()?;
-            if !resources::telemetry_allowed(&snapshot, &[])? {
-                return Ok(telemetry::Page {
-                    data: Vec::new(),
-                    cursor: telemetry::Cursor { next: None },
+        let snapshot = self.store.snapshot()?;
+        let mut page = telemetry::Page {
+            data: Vec::with_capacity(limit),
+            cursor: telemetry::Cursor { next: None },
+        };
+        if !resources::telemetry_allowed(&snapshot, &[])? {
+            return Ok(page);
+        }
+        let mut upper = before.map(|id| tuple_key(&[KeyPart::I64(id)]));
+        let mut last = None;
+        'pages: loop {
+            let take = (limit + 1 - page.data.len()).max(16);
+            let rows = snapshot.scan_ordered::<resources::LatencyTable>(
+                Bound::Unbounded,
+                upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                ycoding_store::IndexOrder::Descending,
+                take,
+            )?;
+            let done = rows.len() < take;
+            upper = rows.last().map(resources::LatencyTable::primary_key);
+            for row in rows {
+                if row.received_at < cutoff {
+                    continue;
+                }
+                let Ok(sample) = telemetry::Sample::decode(row.sample.value()) else {
+                    continue;
+                };
+                if page.data.len() == limit {
+                    page.cursor.next = last.map(|id| encode_cursor(id).into());
+                    break 'pages;
+                }
+                last = Some(row.id);
+                page.data.push(telemetry::PageEntry {
+                    received_at: Int::new(row.received_at).map_err(|_| Error::Storage)?,
+                    sample,
                 });
             }
-            !snapshot
-                .index_range::<resources::LatencyTable>(
-                    "web_latency_received_at_idx",
-                    ycoding_store::IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Excluded(&tuple_key(&[KeyPart::I64(cutoff)])),
-                        prefix: None,
-                        order: ycoding_store::IndexOrder::Ascending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?
-                .is_empty()
-                || snapshot
-                    .get::<ycoding_store::analytics::DeliveryTable>(&[])?
-                    .is_some_and(|state| state.purge_all || !state.purges.is_empty())
-        };
-        if needs_prune {
-            self.prune_before(cutoff).await?;
-            let snapshot = self.store.snapshot()?;
-            if !resources::telemetry_allowed(&snapshot, &[])? {
-                return Ok(telemetry::Page {
-                    data: Vec::new(),
-                    cursor: telemetry::Cursor { next: None },
-                });
+            if done {
+                break;
             }
         }
-        let handle = self.store.analytics().map_err(|_| Error::Storage)?;
-        let mut selected = crate::exec::spawn_blocking(move || handle.report(vec![Query {
-            sql: "SELECT id, received_at, kind, sampled_at, operation, outcome, reason, queue_ms, settlement_ms, total_ms, surface, metric, duration_ms FROM web_latency WHERE received_at >= $1 AND ($2 IS NULL OR id < $2) AND (kind <> 'request' OR list_contains(string_split($4, ','), operation)) ORDER BY id DESC LIMIT $3",
-            parameters: vec![Value::BigInt(cutoff), before.map(Value::BigInt).unwrap_or(Value::Null), Value::BigInt(limit as i64 + 1), Value::Text(telemetry::Operation::LABELS.join(","))],
-            max_rows: limit + 1,
-        }])).await.map_err(|_| Error::Storage)?.map_err(|_| Error::Storage)?.remove(0);
-        let next = if selected.len() > limit {
-            let Value::BigInt(id) = selected[limit - 1][0] else {
-                return Err(Error::Storage);
-            };
-            Some(encode_cursor(id).into())
-        } else {
-            None
-        };
-        selected.truncate(limit);
-        Ok(telemetry::Page {
-            data: selected
-                .into_iter()
-                .map(|row| {
-                    let Value::BigInt(received_at) = row[1] else {
-                        return Err(Error::Storage);
-                    };
-                    Ok(telemetry::PageEntry {
-                        received_at: Int::new(received_at).map_err(|_| Error::Storage)?,
-                        sample: reports::latency_sample(&row[2..])?,
-                    })
-                })
-                .collect::<Result<_, Error>>()?,
-            cursor: telemetry::Cursor { next },
-        })
+        self.store
+            .analytics()
+            .map_err(|_| Error::Storage)?
+            .fence(snapshot)
+            .map_err(|_| Error::Storage)?;
+        Ok(page)
     }
     pub async fn prune(&self) -> Result<(), PruningError> {
-        self.prune_before(self.cutoff((self.clock)())).await
-    }
-    async fn prune_before(&self, cutoff: i64) -> Result<(), PruningError> {
+        let cutoff = self.cutoff((self.clock)());
         self.store.submit(move |tx| prune(tx, cutoff))?.await?;
         purge_pending(&self.store).await
     }

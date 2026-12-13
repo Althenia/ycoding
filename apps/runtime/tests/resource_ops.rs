@@ -993,6 +993,58 @@ async fn location_get_opens_and_records_a_never_seen_directory_once_with_its_fil
 }
 
 #[compio::test]
+async fn warm_location_get_does_not_wait_for_the_store_writer() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new().await;
+    let (server, mut client) = fixture.open().await;
+    let directory = fixture.directory();
+    assert!(directory_rows(directory).is_empty());
+    let first: v5::LocationGetResult = ask(
+        &mut client,
+        "location.get",
+        location_scope(directory),
+        location_get(&fixture),
+    )
+    .await;
+    let project_id = units(&first.data.project.id);
+    let recorded = directory_rows(directory);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].project_id.as_str(), Some(project_id.as_str()));
+
+    let (started, entered) = futures_channel::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let writer = world()
+        .store
+        .submit(move |_| {
+            started.send(()).unwrap();
+            Ok(gate.recv_timeout(Duration::from_secs(10)).is_ok())
+        })
+        .unwrap();
+    entered.await.unwrap();
+    let warm = ycoding_core::exec::timeout(
+        Duration::from_secs(2),
+        ask::<_, v5::LocationGetResult>(
+            &mut client,
+            "location.get",
+            location_scope(directory),
+            location_get(&fixture),
+        ),
+    )
+    .await;
+    release.send(()).unwrap();
+    assert!(writer.await.unwrap(), "writer gate expired before release");
+    drop(client);
+    server.shutdown().await.unwrap();
+    fixture.shutdown().await;
+    assert_eq!(
+        warm.expect("warm location.get waited for the writer"),
+        first
+    );
+    assert_eq!(directory_rows(directory), recorded);
+}
+
+#[compio::test]
 async fn session_create_in_a_never_seen_directory_records_its_resolved_project_and_opened_directory()
  {
     let origin = "https://github.com/resource-ops/created.git";

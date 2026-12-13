@@ -261,7 +261,7 @@ impl Service {
     }
 }
 
-fn observation(
+pub(super) fn observation(
     id: &session::Id,
     observed: Vec<Observed>,
     state: Option<&InstructionState>,

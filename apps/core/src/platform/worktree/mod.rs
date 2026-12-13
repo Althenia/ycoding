@@ -1,6 +1,7 @@
 use super::git::{Error, Repository, Service, error, path_text};
 use ring::digest::{SHA256, digest};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -141,21 +142,15 @@ pub fn create_managed(
     create(service, repository, &target, Some(name))
 }
 
-pub(crate) fn has_active_locks(repository: &Repository) -> bool {
-    [
-        repository.git_directory.join("locked"),
-        repository.git_directory.join("index.lock"),
-        repository.git_directory.join("HEAD.lock"),
-        repository.common_directory.join("index.lock"),
-        repository.common_directory.join("HEAD.lock"),
-        repository.common_directory.join("packed-refs.lock"),
-    ]
-    .into_iter()
-    .any(|path| fs::symlink_metadata(path).is_ok())
+fn present_or_unknown(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-pub(crate) fn has_in_progress_operation(repository: &Repository) -> bool {
+pub(crate) fn busy(repository: &Repository, name: &str) -> bool {
     [
+        "locked",
+        "index.lock",
+        "HEAD.lock",
         "MERGE_HEAD",
         "REBASE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -163,20 +158,114 @@ pub(crate) fn has_in_progress_operation(repository: &Repository) -> bool {
         "BISECT_LOG",
         "rebase-merge",
         "rebase-apply",
+        "sequencer",
     ]
-    .into_iter()
-    .any(|name| fs::symlink_metadata(repository.git_directory.join(name)).is_ok())
+    .iter()
+    .any(|file| present_or_unknown(&repository.git_directory.join(file)))
+        || ["index.lock", "HEAD.lock", "packed-refs.lock", "config.lock"]
+            .iter()
+            .any(|file| present_or_unknown(&repository.common_directory.join(file)))
+        || present_or_unknown(
+            &repository
+                .common_directory
+                .join("refs/heads")
+                .join(format!("{name}.lock")),
+        )
 }
 
 pub(crate) fn is_clean(service: &Service, repository: &Repository) -> Result<bool, Error> {
     let output = service.run(
         "status",
         &repository.worktree,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
+        &[
+            "-c",
+            "core.untrackedCache=false",
+            #[cfg(unix)]
+            "-c",
+            #[cfg(unix)]
+            "core.fileMode=true",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
         None,
         None,
     )?;
-    Ok(output.code == 0 && output.stdout.is_empty())
+    Ok(output.code == 0 && output.stdout.is_empty() && output.stderr.is_empty())
+}
+
+pub(crate) fn tracked_files(
+    service: &Service,
+    repository: &Repository,
+    remaining: usize,
+) -> Option<BTreeMap<PathBuf, String>> {
+    let output = service
+        .checked(
+            "ls-files",
+            &repository.worktree,
+            &["ls-files", "--stage", "-v", "-z"],
+            None,
+            None,
+        )
+        .ok()?;
+    if !output.stderr.is_empty() {
+        return None;
+    }
+    let mut tracked = BTreeMap::new();
+    for record in std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_terminator('\0')
+    {
+        let (stage, path) = record.split_once('\t')?;
+        let blob = stage
+            .strip_prefix("H 100644 ")
+            .or_else(|| stage.strip_prefix("H 100755 "))?
+            .strip_suffix(" 0")?;
+        if !matches!(blob.len(), 40 | 64)
+            || tracked.len() >= remaining
+            || tracked
+                .insert(PathBuf::from(path), blob.to_owned())
+                .is_some()
+        {
+            return None;
+        }
+    }
+    Some(tracked)
+}
+
+pub(crate) fn unfiltered(
+    service: &Service,
+    repository: &Repository,
+    tracked: &BTreeMap<PathBuf, String>,
+) -> bool {
+    if tracked.is_empty() {
+        return true;
+    }
+    let mut args = vec!["check-attr", "-z", "--all", "--"];
+    for file in tracked.keys() {
+        let Some(path) = file.to_str() else {
+            return false;
+        };
+        args.push(path);
+    }
+    let Ok(output) = service.checked("check-attr", &repository.worktree, &args, None, None) else {
+        return false;
+    };
+    if !output.stderr.is_empty() {
+        return false;
+    }
+    let mut fields = output.stdout.split(|byte| *byte == 0);
+    while let Some(path) = fields.next() {
+        if path.is_empty() {
+            return fields.next().is_none();
+        }
+        if fields.next().is_none_or(|key| key == b"filter") || fields.next().is_none() {
+            return false;
+        }
+    }
+    false
 }
 
 fn ref_exists(service: &Service, repository: &Repository, full_ref: &str) -> Result<bool, Error> {
@@ -190,14 +279,17 @@ fn ref_exists(service: &Service, repository: &Repository, full_ref: &str) -> Res
     Ok(output.code == 0)
 }
 
-pub(crate) fn is_merged_into_default(
+pub(crate) fn merged_head(
     service: &Service,
     repository: &Repository,
-) -> Result<bool, Error> {
+    name: &str,
+) -> Result<Option<String>, Error> {
     let Some(head) = service.head(repository)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let branch = service.branch(repository)?;
+    if service.branch(repository)?.as_deref() != Some(name) {
+        return Ok(None);
+    }
     let mut protected_defaults = Vec::new();
     let mut target_refs = Vec::new();
 
@@ -246,14 +338,11 @@ pub(crate) fn is_merged_into_default(
         }
     }
 
-    if branch
-        .as_ref()
-        .is_some_and(|current| protected_defaults.iter().any(|default| default == current))
-    {
-        return Ok(false);
+    if protected_defaults.iter().any(|default| default == name) {
+        return Ok(None);
     }
     if target_refs.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
 
     for target in &target_refs {
@@ -265,18 +354,30 @@ pub(crate) fn is_merged_into_default(
             None,
         )?;
         if output.code == 0 {
-            return Ok(true);
+            return Ok(Some(head));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(crate) fn delete_merged_branch(
     service: &Service,
     repository: &Repository,
     branch: &str,
+    expected_head: &str,
 ) -> Result<bool, Error> {
     validate_name(branch, &repository.common_directory)?;
+    let reference = format!("refs/heads/{branch}");
+    let current = service.run(
+        "rev-parse",
+        &repository.common_directory,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        None,
+        None,
+    )?;
+    if current.code != 0 || current.text().trim() != expected_head {
+        return Ok(false);
+    }
     let output = service.run(
         "branch",
         &repository.common_directory,
@@ -285,15 +386,4 @@ pub(crate) fn delete_merged_branch(
         None,
     )?;
     Ok(output.code == 0)
-}
-
-pub(crate) fn prune_metadata(service: &Service, repository: &Repository) -> Result<(), Error> {
-    service.checked(
-        "prune",
-        &repository.common_directory,
-        &["worktree", "prune"],
-        None,
-        None,
-    )?;
-    Ok(())
 }

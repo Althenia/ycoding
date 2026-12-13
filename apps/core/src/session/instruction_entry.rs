@@ -203,6 +203,8 @@ impl Service {
 fn rows(service: &Service, id: &session::Id) -> Result<Vec<InstructionEntry>, Error> {
     let snapshot = service.client.snapshot()?;
     let mut lower = key(id.as_lossless());
+    let mut upper = lower.clone();
+    *upper.last_mut().expect("terminated Session key") += 1;
     let mut inclusive = true;
     let mut entries = Vec::new();
     loop {
@@ -212,7 +214,7 @@ fn rows(service: &Service, id: &session::Id) -> Result<Vec<InstructionEntry>, Er
             } else {
                 Bound::Excluded(&lower)
             },
-            Bound::Unbounded,
+            Bound::Excluded(&upper),
             128,
         )?;
         if rows.is_empty() {

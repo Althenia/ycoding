@@ -201,6 +201,53 @@ fn summarizes_every_job_keyed_compaction_of_one_session_bounded_to_the_newest_10
 }
 
 #[test]
+fn indexed_history_preserves_totals_and_promotes_the_next_job_after_removal() {
+    use ycoding_store::TableSpec;
+    let (store, _service) = seeded();
+    let reads = store.read_statement(usize::MAX);
+    let service = Service::new(reads.client().clone());
+    let before = reads.usage().rows;
+    let first = history(&service, "ses_one");
+    assert_eq!(items(&first).len(), WINDOW);
+    assert!(
+        reads.usage().rows - before <= (WINDOW + 1),
+        "history read {} rows",
+        reads.usage().rows - before
+    );
+    store
+        .submit(|tx| {
+            let last = row("ses_one", "msg_cmp_job104".into(), 896, "{}");
+            tx.delete::<MessageTable>(&MessageTable::primary_key(&last))?;
+            MessageTable::put(
+                tx,
+                &row(
+                    "ses_one",
+                    "msg_cmp_job000".into(),
+                    1000,
+                    &data("cmp_job000", "failed", 2000, 0),
+                ),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let before = reads.usage().rows;
+    let next = history(&service, "ses_one");
+    assert_eq!(items(&next).len(), WINDOW);
+    assert_eq!(
+        field(&items(&next)[0], "jobID"),
+        &JsonValue::String(job_id(5).into())
+    );
+    assert_eq!(
+        field(&items(&next)[99], "jobID"),
+        &JsonValue::String(job_id(0).into())
+    );
+    assert_eq!(field(&next, "completedCount"), &JsonValue::Number(82.0));
+    assert_eq!(field(&next, "completedBefore"), &JsonValue::Number(3.0));
+    assert!(reads.usage().rows - before <= (WINDOW + 1));
+}
+
+#[test]
 fn an_empty_session_has_an_empty_history_and_a_missing_session_is_not_found() {
     let (_store, service) = seeded();
     assert_eq!(

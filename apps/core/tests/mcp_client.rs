@@ -542,10 +542,22 @@ async fn invalid_working_directories_do_not_spawn_a_server() {
 #[compio::test]
 async fn resource_catalog_uses_the_configured_catalog_timeout() {
     let fixture = Fixture::new();
-    let config = fixture.config(
-        "mcp-timeout",
-        json!({"environment":{"MCP_TIMEOUT_TARGET":"resource-catalog"},"timeout":{"catalog":10}}),
-    );
+    let state = fixture.0.join("table.json");
+    let log = fixture.0.join("requests.log");
+    let gate = fixture.0.join("list");
+    fs::write(
+        &state,
+        json!({
+            "log":log,"listGate":gate,"capabilities":{"resources":{}},
+            "responses":{"resources/list":{"":{"resources":[]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = ServerConfig::decode(&parse_json(&json!({
+        "type":"local","command":["python3",concat!(env!("CARGO_MANIFEST_DIR"),"/tests/mcp_table.py"),state],
+        "timeout":{"catalog":10}
+    }).to_string()).unwrap()).unwrap();
     let connection = Connection::connect(
         "resource-timeout",
         &config,
@@ -557,7 +569,15 @@ async fn resource_catalog_uses_the_configured_catalog_timeout() {
     .await
     .unwrap();
     assert_eq!(connection.resources().await, Err(Error::Timeout));
+    fs::write(gate, "release").unwrap();
     connection.close().await.unwrap();
+    let requests = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|request| request["method"] == "resources/list")
+        .collect::<Vec<_>>();
+    assert_eq!(requests, [json!({"method":"resources/list","params":{}})]);
 }
 
 #[compio::test]

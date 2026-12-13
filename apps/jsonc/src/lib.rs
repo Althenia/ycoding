@@ -563,8 +563,13 @@ pub fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<String, 
                 .iter()
                 .rposition(|unit| *unit == 10)
                 .map_or(parent.close, |index| index + 1);
-            let close_indent = &units[line..parent.close];
-            let insertion = if close_indent.iter().all(|unit| matches!(unit, 9 | 32)) {
+            let closing_line = &units[line..parent.close];
+            let width = closing_line
+                .iter()
+                .take_while(|unit| matches!(unit, 9 | 32))
+                .count();
+            let close_indent = &closing_line[..width];
+            let insertion = if width == closing_line.len() {
                 line
             } else {
                 parent.close
@@ -577,7 +582,11 @@ pub fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<String, 
                         .iter()
                         .position(|unit| *unit == 34)?
                         + line;
-                    Some(String::from_utf16_lossy(&units[line..key_start]))
+                    let prefix = &units[line..key_start];
+                    prefix
+                        .iter()
+                        .all(|unit| matches!(unit, 9 | 32))
+                        .then(|| String::from_utf16_lossy(prefix))
                 })
                 .unwrap_or_else(|| format!("{}  ", String::from_utf16_lossy(close_indent)));
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -587,7 +596,8 @@ pub fn modify(text: &str, path: &[String], value: &JsonValue) -> Result<String, 
                 pretty(&nested, &indent, newline)
             );
             let addition = format!(
-                "{indent}{property}{}{newline}",
+                "{}{indent}{property}{}{newline}",
+                if insertion == line { "" } else { newline },
                 if parent.trailing_comma { "," } else { "" }
             );
             updated.splice(insertion..insertion, addition.encode_utf16());

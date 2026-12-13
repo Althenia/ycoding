@@ -95,6 +95,8 @@ Project discovery walks upward from the current directory. It is not limited to 
 
 ## JSON and JSONC behavior
 
+When a nested object spans several lines but closes on the same line as its last value, the editor inserts a new sibling on a separate line. Only spaces and tabs are reused for indentation.
+
 Both JSON and JSONC support:
 
 - `//` comments;
@@ -444,7 +446,7 @@ The connection belongs to the runtime process. The managed service hosts it whil
 
 An enabled connector first lists the Session inventory, then reads the enrolled device and its credentials within 30 seconds, then upgrades a WebSocket to the relay's agent path within 10 seconds, sending the access credential as a bearer token on the upgrade (`apps/runtime/src/connector/transport.rs:467`, `apps/runtime/src/connector/transport.rs:497`). It retries recoverable failures starting at 1 second and capping at 30 seconds, and a connection that stays established for 60 seconds resets the delay (`apps/runtime/src/connector/transport.rs:46`). A relay answer of 401 or 403 is reported as an `authorization_rejected` failure.
 
-The connected Web workspace sends bounded, content-free timing batches to its selected machine through the authenticated relay, subject to the machine-wide telemetry consent (`telemetry.consent.get` and `telemetry.consent.set`). The runtime stores them in the `web_latency` table of the core store through `telemetry.append` (`apps/store/src/resources/records.rs:212`). `telemetry.list` reads at most 10,000 rows, and rows older than `analytics_retention.latency_days` are pruned (`apps/core/src/telemetry/mod.rs:9`, [Analytics retention](#analytics-retention)). The relay retains no samples. Settings → Web latency shows the last 60 tab-local measurements and can read saved rows from the selected machine; clearing the tab report does not delete stored rows. See [remote runtime behavior](./runtime.md#remote-relay-agent) for bounds and failure states.
+The connected Web workspace sends bounded, content-free timing batches to its selected machine through the authenticated relay, subject to the machine-wide telemetry consent (`telemetry.consent.get` and `telemetry.consent.set`). The runtime stores them in the `web_latency` table of the core store through `telemetry.append` (`apps/store/src/resources/records.rs:212`). `telemetry.list` pages newest first, excluding rows older than `analytics_retention.latency_days` without waiting for a cleanup transaction (`apps/core/src/telemetry/mod.rs`, [Analytics retention](#analytics-retention)). The relay retains no samples. Settings → Web latency shows the last 60 tab-local measurements and can read saved rows from the selected machine; clearing the tab report does not delete stored rows. See [remote runtime behavior](./runtime.md#remote-relay-agent) for bounds and failure states.
 
 Outside **Projects**, the browser's **New session** composer selects an opened directory recorded by the backend. Open a missing directory on that machine, then use **Refresh repositories**. Project creation and member creation also accept a typed directory on the selected machine. Neither flow initializes a Git repository. New Sessions use the selected directory's configured `default_agent` and `model` when no Session-specific selection exists; configure providers and credentials on the machine.
 
@@ -2029,7 +2031,7 @@ The URL must use HTTP or HTTPS without embedded credentials. Stop the paired Chr
 | `analytics_retention.latency_days`  | positive integer | `30`    | Retain machine-local latency samples by server receipt time, subject to the existing 10,000-row cap.                    |
 | `analytics_retention.incident_days` | positive integer | `30`    | Retain [model incidents](./runtime.md#model-incidents) by incident time independently of Session deletion and activity. |
 
-These keys are global-only and use the global configuration directory, `YCODING_CONFIG`, and `YCODING_CONFIG_CONTENT`; project configuration cannot change them. Each sweep reads current global values. Exactly the configured period remains retained; older facts are eligible for cleanup. Values must be integers greater than zero. Usage and incident cleanup run at startup and hourly in bounded, yielding batches; latency cleanup keeps its startup/read/write/hourly schedule. Provider quota observations remain bounded process-local history and are not persisted by either setting.
+These keys are global-only and use the global configuration directory, `YCODING_CONFIG`, and `YCODING_CONFIG_CONTENT`; project configuration cannot change them. Each sweep reads current global values. Exactly the configured period remains retained; older facts are eligible for cleanup. Values must be integers greater than zero. Usage and incident cleanup run at startup and hourly in bounded, yielding batches; latency reads apply the current receipt-time cutoff immediately, while startup, accepted writes and hourly maintenance remove expired rows. Provider quota observations remain bounded process-local history and are not persisted by either setting.
 
 ## Question lifetime
 

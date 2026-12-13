@@ -266,6 +266,12 @@ pub(crate) fn apply(
     if let Some(state) = super::instruction_state::current(tx, &child)? {
         tables::InstructionStateTable::put(tx, &state)?;
         super::transcript::fork(tx, &parent, parent_seq as i64, &child, state.epoch_start)?;
+    } else {
+        super::transcript::epoch(
+            tx,
+            child.as_lossless(),
+            super::instruction_state::EMPTY_FORK_EPOCH,
+        )?;
     }
     Ok(())
 }

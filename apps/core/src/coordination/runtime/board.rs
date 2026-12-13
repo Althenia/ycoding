@@ -117,7 +117,7 @@ impl Runtime {
             .filter_map(|handoff| handoff.to_session_id.as_ref())
             .collect::<BTreeSet<_>>();
         for id in std::iter::once(&group.master_session_id).chain(&group.member_session_ids) {
-            let Some(session) = index.get(id.as_lossless()).map(|entry| entry.info.clone()) else {
+            let Some(session) = index.get(id.as_lossless()).map(|entry| &entry.info) else {
                 continue;
             };
             let is_master = id == &group.master_session_id;
@@ -125,56 +125,45 @@ impl Runtime {
             let mut parents = vec![id.clone()];
             let mut seen = BTreeSet::from([id.clone()]);
             while let Some(parent) = parents.pop() {
-                let mut after = None;
-                let prefix = key(parent.as_lossless());
-                loop {
-                    let page = snapshot.index_range::<TaskTable>(
-                        "session_task_parent_state_updated_idx",
-                        range(&prefix, after.as_ref()),
-                    )?;
-                    let Some(last) = page.last() else { break };
-                    after = Some(last.cursor.clone());
-                    for entry in page {
-                        let task = entry.record;
-                        let child_id = session::Id::new(task.session_id.clone())?;
-                        if !seen.insert(child_id.clone()) {
-                            continue;
-                        }
-                        let Some(child) = index
-                            .get(child_id.as_lossless())
-                            .map(|entry| entry.info.clone())
-                        else {
-                            continue;
-                        };
-                        if child.parent_id.as_ref() != Some(&parent)
-                            || child.time.archived.is_some()
-                        {
-                            continue;
-                        }
-                        let supervisor = parent == group.master_session_id
-                            && (owners.contains(&task.session_id)
-                                || task.state.as_str() == Some("supervising")
-                                || previous_owners.contains(&child_id));
-                        children.push(c::BoardNode {
-                            session_id: child_id.clone(),
-                            parent_session_id: Some(parent.clone()),
-                            role: if supervisor {
-                                c::BoardRole::Supervisor
-                            } else {
-                                c::BoardRole::Subagent
-                            },
-                            title: child.title,
-                            state: c::BoardNodeState::decode(&task.state.encode())?,
-                            agent_id: Some(ycoding_schema::agent::Id::decode(
-                                &task.agent.encode(),
-                            )?),
-                            model: Some(match child.model {
-                                Some(model) => model,
-                                None => task.model.domain()?,
-                            }),
-                        });
-                        parents.push(child_id);
+                let mut siblings = Vec::new();
+                for child in index.children_of(parent.as_lossless()) {
+                    let Some(task) = index.task(child.info.id.as_lossless()) else {
+                        continue;
+                    };
+                    if child.archived
+                        || task.parent_id != parent
+                        || !seen.insert(child.info.id.clone())
+                    {
+                        continue;
                     }
+                    let JsonValue::String(state) = task.state.encode() else {
+                        return Err(Error::refused("Invalid Project task state"));
+                    };
+                    siblings.push((state, task, child));
+                }
+                siblings.sort_by(|(a, left, _), (b, right, _)| {
+                    a.cmp(b)
+                        .then_with(|| left.time.updated.get().cmp(&right.time.updated.get()))
+                });
+                for (state, task, child) in siblings {
+                    let supervisor = parent == group.master_session_id
+                        && (owners.contains(task.session_id.as_lossless())
+                            || state.as_str() == Some("supervising")
+                            || previous_owners.contains(&task.session_id));
+                    children.push(c::BoardNode {
+                        session_id: task.session_id.clone(),
+                        parent_session_id: Some(parent.clone()),
+                        role: if supervisor {
+                            c::BoardRole::Supervisor
+                        } else {
+                            c::BoardRole::Subagent
+                        },
+                        title: child.info.title.clone(),
+                        state: c::BoardNodeState::decode(&JsonValue::String(state))?,
+                        agent_id: Some(task.agent.clone()),
+                        model: Some(child.info.model.as_ref().unwrap_or(&task.model).clone()),
+                    });
+                    parents.push(task.session_id.clone());
                 }
             }
             let descendants = children
@@ -197,7 +186,7 @@ impl Runtime {
                 } else {
                     c::BoardRole::Member
                 },
-                title: session.title,
+                title: session.title.clone(),
                 state: if index.activity.running.contains(id.as_lossless()) {
                     c::BoardNodeState::Running
                 } else if self.last_failed(id)? {
@@ -205,8 +194,8 @@ impl Runtime {
                 } else {
                     c::BoardNodeState::Idle
                 },
-                agent_id: session.agent,
-                model: session.model,
+                agent_id: session.agent.clone(),
+                model: session.model.clone(),
             });
             nodes.extend(children);
         }

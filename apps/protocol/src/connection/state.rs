@@ -1848,10 +1848,11 @@ impl Connection {
             for (index, receive) in self.receive[..3].iter().enumerate() {
                 consider_credit(receive, self.credit_threshold(index, false));
             }
+            let thresholds = self.track_credit_thresholds();
             for track in self.track_receive.values() {
                 for (index, receive) in track.ledgers.iter().enumerate() {
                     if let Some(receive) = receive.as_ref() {
-                        consider_credit(receive, self.credit_threshold(index, true));
+                        consider_credit(receive, thresholds[index]);
                     }
                 }
             }
@@ -1930,11 +1931,7 @@ impl Connection {
             }
         }
         if self.config.tracks {
-            let thresholds = [
-                self.credit_threshold(0, true),
-                self.credit_threshold(1, true),
-                self.credit_threshold(2, true),
-            ];
+            let thresholds = self.track_credit_thresholds();
             let credit_delay_ms = self.config.budgets.credit_delay_ms;
             let now = self.now;
             let ready_tracks = self
@@ -3105,6 +3102,18 @@ impl Connection {
             }
             _ => 0,
         }
+    }
+
+    fn track_credit_thresholds(&self) -> [u64; 3] {
+        let remaining = self
+            .class_window_cap(1)
+            .saturating_sub(self.total_received_bytes(1));
+        let base = self.config.budgets.credit_bytes;
+        [
+            base,
+            base.min((remaining / 2).max(1)),
+            self.credit_threshold(2, true),
+        ]
     }
 
     fn credit_threshold(&self, class: usize, track: bool) -> u64 {

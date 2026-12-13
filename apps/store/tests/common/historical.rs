@@ -106,6 +106,13 @@ pub fn with_removed(tables: &[TableDeclaration]) -> Vec<TableDeclaration> {
         .copied()
         .filter(|table| !table.name.starts_with("session_transcript_"))
         .filter(|table| !table.name.starts_with("session_diagnostic_"))
+        .filter(|table| {
+            !matches!(
+                table.name,
+                "session_collection_page" | "session_attachment_reference"
+            )
+        })
+        .map(super::before_read_projections)
         .collect()
 }
 
@@ -137,10 +144,14 @@ pub fn v5_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
         .iter()
         .copied()
         .filter(|table| {
-            !USAGE_VIEWS.contains(&table.name)
+            !matches!(
+                table.name,
+                "session_collection_page" | "session_attachment_reference"
+            ) && !USAGE_VIEWS.contains(&table.name)
                 && !table.name.starts_with("session_transcript_")
                 && !table.name.starts_with("session_diagnostic_")
         })
+        .map(super::before_read_projections)
         .collect()
 }
 

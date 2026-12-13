@@ -460,6 +460,88 @@ fn cqrs_provider_accounts_share_a_session_fill_and_follow_request_moves() {
 }
 
 #[test]
+fn current_and_team_diagnostics_read_prepared_model_rows_not_request_history() {
+    use ycoding_store::{
+        TableSpec,
+        resources::{Usage, UsageTable},
+    };
+
+    let store = support::store();
+    timeline(&store, "ses_gen", &tested(), Some("msg_ses_gen_boundary"));
+    let sessions = Service::new(store.client());
+    let session = id("ses_gen");
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let usage = |model: model::Ref, logical, cost| Usage {
+        session_id: "ses_gen".into(),
+        model_key: model.id.clone(),
+        model: Document::from_domain(&model).unwrap(),
+        logical,
+        physical: logical,
+        helpers: 0,
+        continued: 0,
+        fallback: 0,
+        cost,
+        input: logical,
+        output: 0,
+        reasoning: 0,
+        cache_read: 0,
+        cache_write: 0,
+    };
+    for (start, end) in [(4, 1024), (1025, 1025)] {
+        store
+            .submit(move |tx| {
+                for ordinal in start..=end {
+                    let mut step = Step::new("ses_gen", ordinal, "a3", 50);
+                    step.model = other();
+                    RequestTable::insert(tx, &step.row())?;
+                }
+                UsageTable::put(tx, &usage(tested(), 3, None))?;
+                UsageTable::put(tx, &usage(other(), end - 3, Some(1.0)))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let read = store.read_statement(64);
+        let bounded = Service::new(read.client().clone());
+        let current = bounded
+            .current_diagnostics(&session, &activity)
+            .unwrap()
+            .unwrap();
+        let step = bounded.step_diagnostics(&session).unwrap().unwrap();
+        assert_eq!(
+            tokens(current.generation_speed.as_ref().unwrap()),
+            [100, 200]
+        );
+        assert_eq!(
+            tokens(step.info.generation_speed.as_ref().unwrap()),
+            [100, 200, 400]
+        );
+        let requests = current.requests.as_ref().unwrap();
+        assert_eq!(step.info.requests.as_ref(), Some(requests));
+        assert_eq!(requests.logical.get(), end);
+        let models = requests.models.as_ref().unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model, other());
+        assert_eq!(models[0].requests.get(), end - 3);
+        assert_eq!(models[1].cost, None);
+        let cold = read.usage();
+        assert_eq!(cold.tables.get(RequestTable::NAME), None);
+        assert_eq!(cold.tables.get(MessageTable::NAME), None);
+        assert!((2..=4).contains(&cold.tables[UsageTable::NAME]));
+        assert_eq!(
+            bounded.current_diagnostics(&session, &activity).unwrap(),
+            Some(current)
+        );
+        assert_eq!(
+            bounded.step_diagnostics(&session).unwrap().unwrap().info,
+            step.info
+        );
+        assert_eq!(read.usage(), cold);
+    }
+    drop(sessions);
+}
+
+#[test]
 fn prepared_diagnostics_keep_sparse_samples_without_loading_source_history() {
     let store = support::store();
     timeline(&store, "ses_gen", &tested(), None);

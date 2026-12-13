@@ -61,7 +61,7 @@ impl Catalog {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if !matches!(self.version, 1..=9) {
+        if !matches!(self.version, 1..=10) {
             return Err(Error::InvalidConfiguration("unsupported catalog version"));
         }
         let mut names = BTreeSet::from(["storage_metadata"]);
@@ -82,11 +82,22 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) fn require<T: TableSpec>(&self) -> Result<(), Error> {
-        if !self.tables.contains(&TableDeclaration::of::<T>()) {
-            return Err(Error::UnregisteredTable(T::NAME));
+    pub(crate) fn declaration<T: TableSpec>(&self) -> Result<TableDeclaration, Error> {
+        let expected = TableDeclaration::of::<T>();
+        if self.tables.contains(&expected) {
+            return Ok(expected);
         }
-        Ok(())
+        if self.version < 10 {
+            let previous = crate::upgrade::before_read_projections(expected);
+            if previous != expected && self.tables.contains(&previous) {
+                return Ok(previous);
+            }
+        }
+        Err(Error::UnregisteredTable(T::NAME))
+    }
+
+    pub(crate) fn require<T: TableSpec>(&self) -> Result<(), Error> {
+        self.declaration::<T>().map(drop)
     }
 
     pub(crate) fn names(&self) -> BTreeSet<&'static str> {
@@ -133,9 +144,12 @@ pub(crate) fn definition(name: &str) -> TableDefinition<'_, &[u8], &[u8]> {
 }
 
 pub(crate) fn index_definition<T: TableSpec>(
+    catalog: Catalog,
     name: &str,
 ) -> Result<&'static IndexDefinition, Error> {
-    T::INDEXES
+    catalog
+        .declaration::<T>()?
+        .indexes
         .iter()
         .find(|index| index.name == name)
         .ok_or(Error::UnregisteredIndex)

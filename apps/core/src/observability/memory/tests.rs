@@ -9,6 +9,8 @@ fn sample(timestamp_ms: Option<u64>, rss: Reading, peak_rss: Reading) -> Value {
         timestamp_ms,
         rss,
         resources: ResourceSummary {
+            threads: None,
+            descriptors: None,
             peak_rss,
             minor_faults: Reading::Unsupported,
             major_faults: Reading::Unsupported,

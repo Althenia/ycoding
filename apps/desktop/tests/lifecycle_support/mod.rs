@@ -127,7 +127,8 @@ struct Script {
 
 struct FakeClient {
     events: maitake_sync::Mutex<async_channel::Receiver<Script>>,
-    closes: AtomicUsize,
+    closes: Arc<AtomicUsize>,
+    close_gate: Mutex<Option<oneshot::Receiver<()>>>,
     close_error: Option<ClientError>,
 }
 
@@ -137,7 +138,8 @@ impl FakeClient {
         (
             Arc::new(Self {
                 events: maitake_sync::Mutex::new(recv),
-                closes: AtomicUsize::new(0),
+                closes: Arc::default(),
+                close_gate: Mutex::default(),
                 close_error,
             }),
             send,
@@ -183,6 +185,10 @@ impl Client for FakeClient {
     fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
         Box::pin(async {
             self.closes.fetch_add(1, Ordering::SeqCst);
+            let gate = self.close_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.await.map_err(|_| ClientError::Close)?;
+            }
             self.close_error.map_or(Ok(()), Err)
         })
     }
@@ -1239,6 +1245,204 @@ async fn lifecycle_concurrent_disconnect_waits_for_the_same_retirement() {
 }
 
 #[compio::test]
+async fn lifecycle_late_retirement_requires_a_joined_close_and_confirmed_child() {
+    async fn delayed_close(child: Result<(), BackendError>, close: Option<ClientError>) {
+        let backend = Arc::new(FakeBackend::default());
+        let plan = ProcessPlan {
+            retirement: child,
+            ..ProcessPlan::default()
+        };
+        let retired = plan.retired.clone();
+        backend.plans.lock().unwrap().push_back(plan);
+        let factory = Arc::new(FakeFactory::default());
+        factory.discovery.lock().unwrap().push_back(Some(49124));
+        factory.health.lock().unwrap().extend([
+            (health(PID, "old"), "synthetic-own"),
+            (health(93, "new"), "synthetic-registered"),
+        ]);
+        let (old, events) = FakeClient::new(close);
+        let closes = old.closes.clone();
+        let (release, gate) = oneshot::channel();
+        *old.close_gate.lock().unwrap() = Some(gate);
+        send_event(&events, Some(first("old")));
+        let (new, new_events) = FakeClient::new(None);
+        send_event(&new_events, Some(first("new")));
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .extend([(old, None), (new.clone(), None)]);
+        let (lifecycle, observe) = fixture(backend.clone(), factory.clone());
+        lifecycle.connect(Selection::Own).await.unwrap();
+        assert_eq!(ready(&observe).await.0.revision, 1);
+        send_event(&events, None);
+        state(
+            &observe,
+            State::Reconnecting {
+                mode: Mode::Own,
+                cause: LifecycleError::Stream,
+            },
+        )
+        .await;
+        let failure = if child == Err(BackendError::Unconfirmed) {
+            BackendError::Unconfirmed.into()
+        } else {
+            LifecycleError::NativeRetirement
+        };
+        assert_eq!(lifecycle.disconnect().await, Err(failure));
+        state(
+            &observe,
+            State::Failed {
+                mode: Mode::Own,
+                error: failure,
+            },
+        )
+        .await;
+        assert_eq!(lifecycle.connect(Selection::default()).await, Err(failure));
+        assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 1);
+        assert_eq!(factory.acquisitions.lock().unwrap().len(), 1);
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        send_event(&events, Some(ClientEvent::Event("stale".into())));
+        release.send(()).unwrap();
+        runtime::timeout(Duration::from_secs(2), events.closed())
+            .await
+            .unwrap();
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        if close.is_some() || child == Err(BackendError::Unconfirmed) {
+            assert_eq!(lifecycle.connect(Selection::default()).await, Err(failure));
+            assert_eq!(lifecycle.shutdown().await, Err(failure));
+            assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 1);
+            return;
+        }
+        assert_eq!(lifecycle.disconnect().await, child.map_err(Into::into));
+        if let Err(error) = child {
+            state(
+                &observe,
+                State::Failed {
+                    mode: Mode::Own,
+                    error: error.into(),
+                },
+            )
+            .await;
+        }
+        assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
+        let (connected, _) = ready(&observe).await;
+        assert_eq!((connected.revision, connected.pid), (2, 93));
+        assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 2);
+        assert_eq!(lifecycle.shutdown().await, Ok(()));
+        assert_eq!(new.closes.load(Ordering::SeqCst), 1);
+    }
+    futures_util::join!(
+        delayed_close(Ok(()), None),
+        delayed_close(Ok(()), Some(ClientError::Close)),
+        delayed_close(Err(BackendError::Unconfirmed), None),
+        delayed_close(Err(BackendError::Stopped), None),
+    );
+}
+
+#[compio::test]
+async fn lifecycle_shutdown_during_an_unconfirmed_close_releases_the_retirement_task() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49125));
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(93, "old"), "synthetic-registered"));
+    let (old, events) = FakeClient::new(None);
+    let (release, gate) = oneshot::channel();
+    *old.close_gate.lock().unwrap() = Some(gate);
+    send_event(&events, Some(first("old")));
+    factory.acquisitions.lock().unwrap().push_back((old, None));
+    let (lifecycle, observe) = fixture(backend, factory);
+    lifecycle.connect(Selection::default()).await.unwrap();
+    ready(&observe).await;
+    assert_eq!(
+        lifecycle.disconnect().await,
+        Err(LifecycleError::NativeRetirement)
+    );
+    assert!(!release.is_canceled());
+    assert_eq!(
+        runtime::timeout(Duration::from_secs(2), lifecycle.shutdown())
+            .await
+            .unwrap(),
+        Err(LifecycleError::NativeRetirement)
+    );
+    assert!(release.is_canceled());
+    assert!(events.is_closed());
+}
+
+#[compio::test]
+async fn lifecycle_late_acquisition_closes_once_without_replaying_the_cancelled_switch() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.health.lock().unwrap().extend([
+        (health(90, "late"), "synthetic-explicit"),
+        (health(91, "retry"), "synthetic-explicit"),
+    ]);
+    let (late, events) = FakeClient::new(None);
+    let closes = late.closes.clone();
+    send_event(&events, Some(first("late")));
+    let (entered, entry) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let (retry, retry_events) = FakeClient::new(None);
+    send_event(&retry_events, Some(first("retry")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .extend([(late, Some((entered, gate))), (retry, None)]);
+    let (lifecycle, observe) = fixture(backend.clone(), factory);
+    let explicit = || Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+    let (first, switched) = futures_util::join!(lifecycle.connect(explicit()), async {
+        let lifetime = entry.await.unwrap();
+        let result = lifecycle.connect(Selection::Own).await;
+        assert!(lifetime.is_cancelled());
+        result
+    });
+    assert_eq!(first, Err(LifecycleError::NativeRetirement));
+    assert_eq!(switched, first);
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    state(
+        &observe,
+        State::Failed {
+            mode: Mode::Own,
+            error: LifecycleError::NativeRetirement,
+        },
+    )
+    .await;
+    release.send(()).unwrap();
+    runtime::timeout(Duration::from_secs(2), events.closed())
+        .await
+        .unwrap();
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.connect(explicit()).await, Ok(()));
+    let (connected, _) = ready(&observe).await;
+    assert_eq!((connected.revision, connected.pid), (1, 91));
+    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[test]
+fn lifecycle_reconnect_does_not_retry_handshake_protocol_errors() {
+    for reason in [
+        "MoQ handshake protocol violation",
+        "MoQ handshake subprotocol mismatch",
+        "MoQ handshake TLS failure",
+    ] {
+        assert!(
+            !transient(&ClientError::Transport(reason).into()),
+            "{reason}"
+        );
+    }
+    assert!(transient(
+        &ClientError::Transport("MoQ handshake timeout").into()
+    ));
+}
+
+#[compio::test]
 async fn lifecycle_unconfirmed_child_or_native_close_refuses_every_replacement() {
     for child_fails in [false, true] {
         let backend = Arc::new(FakeBackend::default());
@@ -1285,22 +1489,27 @@ async fn lifecycle_unconfirmed_child_or_native_close_refuses_every_replacement()
 
 #[compio::test]
 async fn lifecycle_connect_failure_without_retirement_receipt_blocks_replacement() {
-    let backend = Arc::new(FakeBackend::default());
-    let factory = Arc::new(FakeFactory::default());
-    factory
-        .health
-        .lock()
-        .unwrap()
-        .push_back((health(90, "explicit"), "synthetic-explicit"));
-    *factory.acquire_error.lock().unwrap() = Some(ClientError::Close);
-    let (lifecycle, _observe) = fixture(backend.clone(), factory);
-    let explicit = || Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
-    let failure = Err(LifecycleError::NativeRetirement);
-    assert_eq!(lifecycle.connect(explicit()).await, failure);
-    assert_eq!(lifecycle.disconnect().await, failure);
-    assert_eq!(lifecycle.connect(Selection::Own).await, failure);
-    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 0);
-    assert_eq!(lifecycle.shutdown().await, failure);
+    for error in [
+        ClientError::Close,
+        ClientError::Transport("protocol owner stopped without a retirement receipt"),
+    ] {
+        let backend = Arc::new(FakeBackend::default());
+        let factory = Arc::new(FakeFactory::default());
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(90, "explicit"), "synthetic-explicit"));
+        *factory.acquire_error.lock().unwrap() = Some(error);
+        let (lifecycle, _observe) = fixture(backend.clone(), factory);
+        let explicit = || Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+        let failure = Err(LifecycleError::NativeRetirement);
+        assert_eq!(lifecycle.connect(explicit()).await, failure);
+        assert_eq!(lifecycle.disconnect().await, failure);
+        assert_eq!(lifecycle.connect(Selection::Own).await, failure);
+        assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 0);
+        assert_eq!(lifecycle.shutdown().await, failure);
+    }
 }
 
 #[compio::test]

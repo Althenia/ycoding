@@ -1,15 +1,16 @@
 pub mod guidance;
 pub mod record;
+mod report;
 
-use std::{cmp::Reverse, collections::BTreeMap, ops::Bound};
+use crate::session::store::projection::Projection;
+use std::{ops::Bound, sync::Arc};
 use ycoding_schema::{
     LosslessString, agent, model, model_incident, provider, schema::NonNegativeInt,
 };
 use ycoding_store::{
-    Client, IndexCursor, IndexOrder, IndexQuery, KeyPart,
+    Client, IndexOrder, IndexQuery, KeyPart,
     model_incident::{
         GuidanceClear, GuidanceClearTable, Incident, IncidentTable, MODEL_AGENT_INDEX, MODEL_INDEX,
-        TIME_INDEX,
     },
     tuple_key,
 };
@@ -67,21 +68,15 @@ pub struct RecentInput {
 #[derive(Clone)]
 pub struct Service {
     client: Client,
+    reports: Arc<Projection<report::Index>>,
 }
-
-#[derive(Default)]
-struct Counts {
-    fallbacks: i64,
-    escalated: i64,
-    rejected: i64,
-    last: i64,
-}
-
-type GroupKey = (LosslessString, LosslessString, Option<LosslessString>);
 
 impl Service {
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            reports: report::Index::attach(&client),
+            client,
+        }
     }
 
     pub async fn report(&self, input: ReportInput) -> Result<model_incident::Report, Error> {
@@ -104,28 +99,23 @@ impl Service {
             ));
         }
         let by_agent = input.group.0.as_str() == Some("agent");
-        let client = self.client.clone();
-        let groups = self
-            .blocking(move || aggregate(&client, from, input.to, by_agent))
-            .await?;
-        let mut rows = groups.into_iter().collect::<Vec<_>>();
-        rows.sort_by(|(left_key, left), (right_key, right)| {
-            (
-                Reverse(left.fallbacks + left.escalated + left.rejected),
-                Reverse(left.last),
-                left_key,
-            )
-                .cmp(&(
-                    Reverse(right.fallbacks + right.escalated + right.rejected),
-                    Reverse(right.last),
-                    right_key,
+        let reports = self.reports.clone();
+        let (total, rows) = crate::exec::spawn_read_blocking(move || {
+            reports.read(|index| {
+                Ok(index.page(
+                    by_agent,
+                    from,
+                    input.to,
+                    usize::try_from(offset).unwrap_or(usize::MAX),
+                    limit as usize,
                 ))
-        });
-        let groups = number(rows.len() as i64)?;
+            })
+        })
+        .await
+        .map_err(Error::Worker)??;
+        let groups = number(total as i64)?;
         let rows = rows
             .into_iter()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-            .take(limit as usize)
             .map(|((provider_id, model_id, agent), counts)| {
                 Ok(model_incident::ReportRow {
                     provider_id: provider::Id(provider_id),
@@ -233,52 +223,6 @@ impl Service {
         Ok(crate::exec::spawn_blocking(work)
             .await
             .map_err(Error::Worker)??)
-    }
-}
-
-fn aggregate(
-    client: &Client,
-    from: i64,
-    to: Option<i64>,
-    by_agent: bool,
-) -> Result<BTreeMap<GroupKey, Counts>, ycoding_store::Error> {
-    let snapshot = client.snapshot()?;
-    let lower = tuple_key(&[KeyPart::I64(from)]);
-    let upper = to.map(|to| tuple_key(&[KeyPart::I64(to)]));
-    let mut groups = BTreeMap::<GroupKey, Counts>::new();
-    let mut cursor: Option<IndexCursor> = None;
-    loop {
-        let page = snapshot.index_range::<IncidentTable>(
-            TIME_INDEX,
-            IndexQuery {
-                lower: Bound::Included(&lower),
-                upper: upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                prefix: None,
-                order: IndexOrder::Ascending,
-                after: cursor.as_ref(),
-                limit: SLICE_ROWS,
-            },
-        )?;
-        for entry in &page {
-            let row = &entry.record;
-            let counts = groups
-                .entry((
-                    row.provider_id.clone(),
-                    row.model_id.clone(),
-                    by_agent.then(|| row.agent.clone()),
-                ))
-                .or_default();
-            match row.kind.as_str() {
-                Some("fallback") => counts.fallbacks += 1,
-                Some("guardrail-escalated") => counts.escalated += 1,
-                _ => counts.rejected += 1,
-            }
-            counts.last = counts.last.max(row.time_created);
-        }
-        if page.len() < SLICE_ROWS {
-            return Ok(groups);
-        }
-        cursor = page.last().map(|entry| entry.cursor.clone());
     }
 }
 

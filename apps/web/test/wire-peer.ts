@@ -134,6 +134,7 @@ export class BinarySocket extends EventTarget {
   readonly sent: Frame[] = []
   readonly closes: { code?: number; reason?: string }[] = []
   readonly callbacks = new Map<string, EventListener>()
+  readonly listeners = new Set<EventListenerOrEventListenerObject>()
   readonly dispatches: Extract<Decision, { type: "dispatch" }>[] = []
   readonly failures: Error[] = []
   readonly cancelled = new Set<string>()
@@ -207,7 +208,16 @@ export class BinarySocket extends EventTarget {
     options?: boolean | AddEventListenerOptions,
   ) {
     if (typeof callback === "function") this.callbacks.set(type, callback)
+    if (callback) this.listeners.add(callback)
     super.addEventListener(type, callback, options)
+  }
+  override removeEventListener(
+    type: string,
+    callback: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ) {
+    if (callback) this.listeners.delete(callback)
+    super.removeEventListener(type, callback, options)
   }
   open() {
     this.readyState = 1
@@ -894,7 +904,7 @@ export function transportFixture(
   const sockets: BinarySocket[] = []
   const statuses: RemoteTransportStatus[] = []
   const batches: { readonly sessionID: string; readonly events: readonly unknown[] }[] = []
-  const clock = { now: 0 }
+  const clock = { now: 0, wakeups: 0 }
   const tasks: { readonly at: number; readonly callback: () => void; cancelled: boolean }[] = []
   const schedule = (callback: () => void, ms: number) => {
     const task = { at: clock.now + ms, callback, cancelled: false }
@@ -912,6 +922,7 @@ export function transportFixture(
       if (!task) break
       task.cancelled = true
       clock.now = Math.max(clock.now, task.at)
+      clock.wakeups++
       task.callback()
       sockets.forEach((socket) => socket.flush())
     }

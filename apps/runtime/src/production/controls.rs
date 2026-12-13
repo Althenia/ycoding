@@ -2,7 +2,6 @@ use super::unavailable;
 use crate::dispatch::{Boxed, Failure};
 use futures_channel::oneshot;
 use maitake_sync::WaitQueue;
-use see::sync as watch;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, PoisonError},
@@ -20,7 +19,6 @@ type CatalogChanged =
 pub(super) struct Owner {
     #[cfg(test)]
     pub(super) hold_feed: Arc<std::sync::atomic::AtomicBool>,
-    stop: watch::Sender<bool>,
     requests: async_channel::Sender<Request>,
     task: Option<ycoding_core::exec::TaskHandle<Result<(), Failure>>>,
 }
@@ -98,27 +96,24 @@ impl Owner {
             }
             true
         });
-        let (stop, stopped) = watch::channel(false);
         let (requests, incoming) = async_channel::bounded::<Request>(16);
         #[cfg(test)]
         let hold_feed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(test)]
         let held = hold_feed.clone();
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::try_spawn_on_pool(async move {
             use futures_util::FutureExt as _;
             let mut failure = None;
             loop {
                 let request = {
-                    let mut stop = std::pin::pin!(stopped.changed().fuse());
                     let mut woke = std::pin::pin!(notify.wait().fuse());
                     let mut req = std::pin::pin!(incoming.recv().fuse());
                     futures_util::select! {
-                        _ = stop => None,
                         _ = woke => None,
                         request = req => request.ok(),
                     }
                 };
-                let closing = *stopped.borrow();
+                let closing = incoming.is_closed();
                 let changes = std::mem::replace(
                     &mut *pending.lock().unwrap_or_else(PoisonError::into_inner),
                     (!closing).then(Pending::new),
@@ -175,11 +170,11 @@ impl Owner {
                     return failure.map_or(Ok(()), Err);
                 }
             }
-        });
+        })
+        .map_err(|_| unavailable("control lifecycle worker admission"))?;
         Ok(Self {
             #[cfg(test)]
             hold_feed,
-            stop,
             requests,
             task: Some(task),
         })
@@ -205,7 +200,7 @@ impl Owner {
     }
 
     pub async fn close(mut self) -> Result<(), Failure> {
-        let _ = self.stop.send_replace(true);
+        self.requests.close();
         match self.task.take() {
             Some(task) => task
                 .await
@@ -217,6 +212,60 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = self.stop.send_replace(true);
+        self.requests.close();
     }
+}
+
+#[cfg(test)]
+#[compio::test]
+async fn control_close_seals_admission_before_join_and_drains_accepted_work() {
+    use futures_util::FutureExt as _;
+    let fixture = super::tests::fixture("{}", "{}");
+    let client = fixture.client();
+    let feed = event_feed::Feed::attach_with(&client, 2, 1);
+    let (entered, started) = oneshot::channel();
+    let (resume, gate) = oneshot::channel();
+    let blocked = Mutex::new(Some((entered, gate)));
+    let owner = Owner::start(
+        &client,
+        feed.clone(),
+        Arc::new(|_| {}),
+        Arc::new(move |_, _| {
+            let (entered, gate) = blocked.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                gate.await.unwrap();
+                Ok(())
+            })
+        }),
+    )
+    .unwrap();
+    assert_eq!(feed.subscribers(), 1);
+    let requests = owner.requests.clone();
+    let (reply, released) = oneshot::channel();
+    requests
+        .try_send(Request {
+            release: Some((SessionId::new("ses_control").unwrap(), Lifecycle::Moved)),
+            reply,
+        })
+        .unwrap();
+    started.await.unwrap();
+    let (reply, flushed) = oneshot::channel();
+    requests
+        .try_send(Request {
+            release: None,
+            reply,
+        })
+        .unwrap();
+    let mut close = std::pin::pin!(owner.close());
+    assert!(close.as_mut().now_or_never().is_none());
+    assert!(
+        requests.is_closed(),
+        "control admission open during shutdown"
+    );
+    resume.send(()).unwrap();
+    close.await.unwrap();
+    released.await.unwrap().unwrap();
+    flushed.await.unwrap().unwrap();
+    assert_eq!(feed.subscribers(), 0);
 }

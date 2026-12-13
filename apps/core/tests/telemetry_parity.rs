@@ -472,6 +472,19 @@ async fn retired_operation_rows_do_not_use_page_slots_or_hide_current_samples() 
     assert!(last.cursor.next.is_none());
 }
 
+async fn finish_append_purge(store: &Store, service: &Service) {
+    assert!(matches!(
+        service.list(None, None).await,
+        Err(Error::Storage)
+    ));
+    let handle = store.client().analytics().unwrap();
+    ycoding_core::exec::spawn_blocking(move || {
+        while handle.maintain().unwrap() == analytics::Maintenance::Pending {}
+    })
+    .await
+    .unwrap();
+}
+
 #[compio::test]
 async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
     let (store, service, time) = world();
@@ -505,9 +518,11 @@ async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
     assert_eq!(rows.len(), MAX_ROWS);
     assert_eq!(rows[0].id, 4);
     drop(snapshot);
+    finish_append_purge(&store, &service).await;
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 60);
     time.store(2 * RETENTION_MS + 2, Ordering::SeqCst);
     service.append(vec![sample()]).await.unwrap();
+    finish_append_purge(&store, &service).await;
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 1);
     time.store(3 * RETENTION_MS + 3, Ordering::SeqCst);
     let (stop, shutdown) = see::sync::channel(false);
@@ -670,6 +685,8 @@ async fn latency_days_is_read_at_every_operation_with_a_strict_receipt_boundary(
     assert_eq!(count_rows(&store), 1);
     days.store(1, Ordering::SeqCst);
     assert!(service.list(None, None).await.unwrap().data.is_empty());
+    assert_eq!(count_rows(&store), 1);
+    service.prune().await.unwrap();
     assert_eq!(count_rows(&store), 0);
 
     time.store(0, Ordering::SeqCst);
@@ -694,6 +711,7 @@ async fn an_append_prunes_rows_older_than_the_current_latency_days() {
     time.store(DAY + 1, Ordering::SeqCst);
     service.append(vec![sample()]).await.unwrap();
     assert_eq!(count_rows(&store), 1);
+    finish_append_purge(&store, &service).await;
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 1);
     store.shutdown().unwrap();
 }
@@ -773,7 +791,7 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
         load: |_, _| Ok(None),
         page: |_, _, _| {
             if PAGES.fetch_add(1, Ordering::SeqCst) == 0 {
-                std::thread::sleep(analytics::REPORT_DEADLINE + Duration::from_millis(100));
+                std::thread::sleep(analytics::MAINTENANCE_DEADLINE + Duration::from_millis(100));
             }
             Ok(Vec::new())
         },
@@ -881,5 +899,28 @@ async fn housekeeping_that_is_already_stopped_returns_a_finished_task_without_pr
         .unwrap()
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    store.shutdown().unwrap();
+}
+
+#[compio::test]
+async fn isolated_latency_page_filters_expired_rows_without_waiting_for_the_writer() {
+    let (store, service, time) = world();
+    consent(&service, true).await;
+    service.append(vec![sample()]).await.unwrap();
+    time.store(1, Ordering::SeqCst);
+    service.append(vec![sample()]).await.unwrap();
+    time.store(RETENTION_MS + 1, Ordering::SeqCst);
+    let (writer, release) = hold_writer(&store).await;
+    let result =
+        ycoding_core::exec::timeout(Duration::from_secs(1), service.list(None, None)).await;
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    let page = result.expect("read waited for a write").unwrap();
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].received_at.get(), 1);
+    assert!(page.cursor.next.is_none());
+    assert_eq!(count_rows(&store), 2);
+    service.prune().await.unwrap();
+    assert_eq!(count_rows(&store), 1);
     store.shutdown().unwrap();
 }

@@ -1914,8 +1914,7 @@ impl Driver {
             request.reject(REQUEST_ERROR_UNAUTHORIZED, "connection not established");
             return;
         }
-        let Some(track) = crate::tracks::TrackName::parse(request.track()) else {
-            request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "unknown track");
+        let Some((track, request)) = self.dynamic_tracks.admit(request) else {
             return;
         };
         let source_epoch = self

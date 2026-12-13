@@ -6,11 +6,12 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 use ycoding_schema::{
     file_diff::{Info, Status},
@@ -56,6 +57,52 @@ pub enum UntrackedPolicy {
 pub struct Service {
     output_limit: usize,
     locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    housekeeping: Option<Housekeeping>,
+}
+
+struct Housekeeping {
+    deadline: Instant,
+    cancel: crate::exec::CancellationToken,
+}
+
+impl Housekeeping {
+    fn expired(&self) -> bool {
+        self.cancel.is_cancelled() || Instant::now() >= self.deadline
+    }
+
+    fn wait(&self, child: &mut Child, pipes_closed: impl Fn() -> bool) -> io::Result<ExitStatus> {
+        while !self.expired() {
+            if pipes_closed()
+                && let Some(status) = child.try_wait()?
+            {
+                return Ok(status);
+            }
+            std::thread::park_timeout(
+                Duration::from_millis(3)
+                    .min(self.deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = Command::new("taskkill")
+                .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+        child.wait()?;
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Git housekeeping interrupted",
+        ))
+    }
 }
 
 pub(crate) struct Output {
@@ -87,6 +134,18 @@ impl Service {
         Self {
             output_limit,
             locks: Mutex::new(HashMap::new()),
+            housekeeping: None,
+        }
+    }
+
+    pub(crate) fn for_housekeeping(
+        &self,
+        deadline: Instant,
+        cancel: crate::exec::CancellationToken,
+    ) -> Self {
+        Self {
+            housekeeping: Some(Housekeeping { deadline, cancel }),
+            ..Self::new(self.output_limit.min(1024 * 1024))
         }
     }
 
@@ -140,6 +199,21 @@ impl Service {
         index: Option<&Path>,
     ) -> Result<Output, Error> {
         let mut command = Command::new(capture.program);
+        if let Some(pass) = &self.housekeeping {
+            if pass.expired() {
+                return Err(error(operation, cwd, "Git housekeeping interrupted"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            command
+                .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_TERMINAL_PROMPT", "0");
+        }
         if capture.program == "hg" {
             command.env("HGPLAIN", "1");
         }
@@ -177,7 +251,10 @@ impl Service {
                 .and_then(|mut pipe| pipe.write_all(input)),
             None => Ok(()),
         };
-        let status = child.wait();
+        let status = match &self.housekeeping {
+            Some(pass) => pass.wait(&mut child, || out.is_finished() && err.is_finished()),
+            None => child.wait(),
+        };
         let stdout = out
             .join()
             .map_err(|_| io::Error::other("stdout reader panicked"))

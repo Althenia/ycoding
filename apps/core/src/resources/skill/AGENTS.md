@@ -15,6 +15,7 @@ Not here: Session activation, cues and status (`apps/core/src/session/skill.rs`,
 | Path | Responsibility |
 | --- | --- |
 | `mod.rs` | `Service`: sources, records, `configure`, `settle_builtins`, `available`, `scope`, `from_frontmatter` |
+| `catalog.rs` | Prepared skill snapshot and bounded directory, file-content and source checks for reuse. |
 | `spec.rs` | Name, description, compatibility, descriptive-metadata and line limits |
 | `document.rs` | Origin, trust and the recall `Document` for a skill |
 | `discovery.rs` | Pull of index-listed remote skills into the cache directory |

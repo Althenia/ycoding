@@ -147,7 +147,7 @@ fn commit_observer_registration_during_event_commit_does_not_block_publication()
     client.observe_commits(move |_| {
         let first = {
             let mut calls = commit_calls.lock().unwrap();
-            let first = calls.is_empty();
+            let first = !calls.contains(&"first");
             calls.push("first");
             first
         };

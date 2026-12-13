@@ -154,13 +154,8 @@ async fn append_execution_event(session_id: &str, event_id: &str, event_type: &s
         .unwrap();
 }
 
-async fn invoke_remote<Q: Message, R: Message + Name + Default>(
-    environment: &Arc<Environment>,
-    name: &str,
-    scope: v5::Scope,
-    request: Q,
-) -> R {
-    let peer = Peer::authenticate(
+fn latency_peer() -> Peer {
+    Peer::authenticate(
         &Enrolled::new("https://relay.invalid", "device-latency".into()).unwrap(),
         &Credential::new(
             "latency-test".into(),
@@ -170,7 +165,62 @@ async fn invoke_remote<Q: Message, R: Message + Name + Default>(
         ),
         now_ms(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[compio::test]
+#[ignore = "isolated runtime component of the warm relay read benchmark"]
+async fn remote_todo_dispatch_benchmark() {
+    let _shared = GLOBAL_POOL.read().await;
+    let fixture = remote_derived_support::Fixture::new().await;
+    let environment = fixture.environment(true);
+    let dispatcher = standard().unwrap();
+    let peer = latency_peer();
+    let operation_id = operation("session.todo.list").operation_id;
+    let payload = v5::SessionTodoListRequest {
+        params: v5::SessionTodoListRequestParams {
+            session_id: support::text(&fixture.root),
+        },
+    }
+    .encode_to_vec();
+    let mut samples = Vec::with_capacity(40);
+    for index in 0..=40 {
+        let request = v5::Request {
+            request_id: format!("read-{index}"),
+            operation_id,
+            scope: support::session_scope(&fixture.root),
+            payload: payload.clone(),
+        };
+        let started = std::time::Instant::now();
+        let settled = dispatcher
+            .invoke_remote(environment.clone(), "latency-remote".into(), &peer, request)
+            .await;
+        let elapsed = started.elapsed().as_micros();
+        let Some(Settled::Result(result)) = settled else {
+            panic!("todo read did not settle")
+        };
+        let Some(v5::result::Outcome::Success(response)) = result.outcome else {
+            panic!("todo read rejected: {:?}", result.outcome)
+        };
+        assert_eq!(response.type_name, v5::SessionTodoListResult::full_name());
+        let result: v5::SessionTodoListResult = decode_strict(&response.payload).unwrap();
+        assert!(result.data.items.is_empty());
+        if index > 0 {
+            samples.push(elapsed);
+        }
+    }
+    summarize_us("remote_todo_dispatch", samples);
+    drop(environment);
+    fixture.close().await;
+}
+
+async fn invoke_remote<Q: Message, R: Message + Name + Default>(
+    environment: &Arc<Environment>,
+    name: &str,
+    scope: v5::Scope,
+    request: Q,
+) -> R {
+    let peer = latency_peer();
     let Some(Settled::Result(result)) = standard()
         .unwrap()
         .invoke_remote(
@@ -783,6 +833,91 @@ async fn local_client_reconnect_recovery_reestablishes_session_snapshot_and_inde
     })
     .await
     .unwrap();
+}
+
+#[compio::test]
+#[ignore = "release-mode native lifecycle and connection benchmark"]
+async fn native_attachment_churn_releases_every_live_subscription() {
+    use std::time::Instant;
+    use ycoding_core::event_feed::Feed;
+
+    let _exclusive = GLOBAL_POOL.write().await;
+    let fixture = remote_derived_support::Fixture::new().await;
+    let mut services = fixture.environment(true).services.clone();
+    let feed = Feed::attach(&remote_derived_support::world().store);
+    services.core.as_mut().unwrap().events = feed.clone();
+    let server = start(services, standard().unwrap()).await;
+    let origin = format!("http://{}", server.address());
+    let baseline = feed.subscribers();
+    let mut ready = Vec::with_capacity(500);
+    let mut restored = Vec::with_capacity(500);
+    let mut reads = Vec::with_capacity(500);
+    let started = Instant::now();
+    print_resources("before_native_churn");
+    for cycle in 0..500 {
+        let id = if cycle % 2 == 0 {
+            &fixture.root
+        } else {
+            &fixture.other
+        };
+        timeout(Duration::from_secs(10), async {
+            let begin = Instant::now();
+            let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+                .await
+                .unwrap();
+            ready.push(begin.elapsed().as_micros());
+            assert!(client.supports_tracks());
+            let live = client.subscribe_session(id).await.unwrap();
+            let request = domain_json(&format!(
+                r#"{{"params":{{"sessionID":"{id}"}},"query":{{"limit":25}}}}"#
+            ));
+            let read = Instant::now();
+            let page = client
+                .call("session.snapshot", Scope::Session(id.clone()), request)
+                .await
+                .unwrap();
+            reads.push(read.elapsed().as_micros());
+            let page = to_json(page).unwrap();
+            assert_eq!(
+                json_text(&page, &["data", "session", "id"]).as_ref(),
+                Some(id)
+            );
+            assert_eq!(
+                json_text(&page, &["data", "watermark", "aggregateID"]).as_ref(),
+                Some(id)
+            );
+            restored.push(begin.elapsed().as_micros());
+            assert!(feed.subscribers() > baseline);
+            if cycle % 5 == 0 {
+                client.close("interrupt active subscription").await.unwrap();
+                drop(live);
+            } else {
+                drop(live);
+                client.shutdown().await.unwrap();
+            }
+            while feed.subscribers() != baseline {
+                ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("cycle {cycle}: attachment or teardown stalled"));
+        if cycle % 50 == 49 {
+            print_resources(&format!("drained_{}", cycle + 1));
+        }
+    }
+    println!(
+        "native_cycles={} elapsed_ms={} subscribers={}",
+        ready.len(),
+        started.elapsed().as_millis(),
+        feed.subscribers()
+    );
+    summarize_us("native_ready", ready);
+    summarize_us("native_snapshot", reads);
+    summarize_us("native_ready_to_consistent", restored);
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+    assert_eq!(feed.subscribers(), baseline);
+    print_resources("after_native_shutdown");
 }
 
 fn summarize_us(label: &str, mut samples: Vec<u128>) {

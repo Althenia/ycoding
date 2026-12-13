@@ -1,8 +1,159 @@
 import { expect, jest, test } from "bun:test"
-import { ControlSchema, QuotaPaceStatus, StatusSchema, create } from "../../../apps/shared/src/protocol/v5"
+import {
+  ControlSchema,
+  FrameSchema,
+  LedgerClass,
+  QuotaPaceStatus,
+  StatusSchema,
+  WireLimit,
+  create,
+  decodeStrict,
+  encodeStrict,
+} from "../../../apps/shared/src/protocol/v5"
 import { quotaToWire } from "../../../apps/shared/src/remote/index"
+import {
+  createRemoteTransport,
+  type RemoteRequestOutcome,
+  type RemoteTransportStatus,
+} from "../../../apps/shared/src/remote/transport"
 import { closeDelayMs } from "../src/relay/binary-adapter"
-import { withDevice } from "./support/device-relay"
+import { moqSubprotocol, withDevice } from "./support/device-relay"
+
+test.each(["handshake", "delivery"] as const)(
+  "relay-first %s expiry allows one browser recovery without replay",
+  async (phase) => {
+    await withDevice(async (d) => {
+      const timers = new Map<() => void, number>()
+      const statuses: RemoteTransportStatus[] = []
+      const operations: string[] = []
+      const refreshed: Promise<RemoteRequestOutcome>[] = []
+      const browser = () => {
+        const peer = d.peer("client")
+        const sent: Uint8Array[] = []
+        const socket = Object.assign(new EventTarget(), {
+          readyState: 1,
+          protocol: moqSubprotocol,
+          send: (bytes: Uint8Array) => sent.push(bytes.slice()),
+          close: () => {
+            socket.readyState = 3
+          },
+        })
+        const receive = () => {
+          for (const bytes of peer.output().splice(0))
+            socket.dispatchEvent(new MessageEvent("message", { data: bytes.slice().buffer }))
+        }
+        const drain = async () => {
+          for (let i = 0; i < 16; i++) {
+            receive()
+            if (!sent.length) return
+            await peer.deliver(sent.splice(0))
+          }
+          throw new Error("Browser traffic did not drain")
+        }
+        return { peer, socket, sent, receive, drain }
+      }
+      const sockets: ReturnType<typeof browser>[] = []
+      const upgrade = async (index: number) => {
+        const connection = sockets.at(index)
+        if (!connection) throw new Error(`Missing browser connection ${index}`)
+        expect((await connection.peer.upgrade(120_000)).status).toBe(101)
+        connection.socket.dispatchEvent(new Event("open"))
+        return connection
+      }
+      const transport = createRemoteTransport({
+        url: "wss://relay.invalid/moq/v5/client?device=device",
+        revision: () => 1,
+        admit: () => true,
+        now: () => 0,
+        random: () => 0,
+        schedule(callback, delay) {
+          timers.set(callback, delay)
+          return () => timers.delete(callback)
+        },
+        createSocket(url, protocol) {
+          expect([url, protocol]).toEqual(["wss://relay.invalid/moq/v5/client?device=device", moqSubprotocol])
+          const connection = browser()
+          sockets.push(connection)
+          return connection.socket as unknown as WebSocket
+        },
+        handlers: {
+          onStatus: (status) => statuses.push(status),
+          onRequestTiming: (timing) => operations.push(timing.operation),
+          onReconnect: () => refreshed.push(transport.request("notice.subscribe")),
+        },
+      })
+      try {
+        transport.connect()
+        const first = await upgrade(0)
+        if (phase === "delivery") await first.drain()
+        expect(transport.status().kind).toBe(phase === "delivery" ? "open" : "connecting")
+        if (phase === "delivery") {
+          const initial = transport.request("notice.subscribe")
+          await first.drain()
+          expect(await initial).toMatchObject({ status: "ok", value: { notices: [], total: 0 } })
+        }
+        const mutation = phase === "delivery" ? transport.request("notice.readAll") : undefined
+        if (mutation) expect(first.sent.length).toBeGreaterThan(0)
+        const delay = phase === "delivery" ? WireLimit.DELIVERY_TIMEOUT_MS : WireLimit.HANDSHAKE_TIMEOUT_MS
+        await d.advance(delay)
+        first.receive()
+        expect(transport.status()).toEqual({ kind: "reconnecting", attempt: 1, delayMs: 250 })
+        const code = phase === "delivery" ? 1002 : 1008
+        const reason = phase === "delivery" ? "LIMIT:delivery-timeout" : "INCOMPATIBLE:handshake-timeout"
+        expect(statuses).toContainEqual({ kind: "closed", code, reason, retryable: true })
+        expect(first.socket.readyState).toBe(3)
+        if (mutation) expect((await mutation).status).toBe("unknown")
+        await d.advance(closeDelayMs)
+        expect(first.peer.closes).toEqual([{ code, reason }])
+        expect([...timers.values()]).toEqual([250])
+        for (const retry of [...timers.keys()]) retry()
+        const next = await upgrade(1)
+        await next.drain()
+        first.socket.dispatchEvent(new Event("close"))
+        expect(transport.status().kind).toBe("open")
+        expect(sockets).toHaveLength(2)
+        expect(refreshed).toHaveLength(phase === "delivery" ? 1 : 0)
+        if (mutation) expect(await refreshed[0]).toMatchObject({ status: "ok", value: { notices: [], total: 0 } })
+        expect(operations).toEqual(
+          phase === "delivery" ? ["notice.subscribe", "notice.readAll", "notice.subscribe"] : [],
+        )
+      } finally {
+        transport.close()
+      }
+      expect(timers.size).toBe(0)
+    })
+  },
+)
+
+test("a missed relay progress probe identifies the heartbeat deadline, not a malformed peer", async () => {
+  await withDevice(async (d) => {
+    await d.client.open(120_000)
+    for (let i = 0; i < WireLimit.TINY_QUEUE_COUNT / 2; i++) {
+      const ordinal = BigInt(i + 2)
+      const frame = create(FrameSchema, {
+        revision: 5,
+        ledger: LedgerClass.TINY,
+        connectionEpoch: d.client.connection.connectionEpoch,
+        deliveryOrdinal: ordinal,
+        tinyConsumedThrough: 0n,
+        body: { case: "control", value: { kind: { case: "ping", value: { id: ordinal } } } },
+      })
+      await d.client.deliver(d.client.carrier.send(encodeStrict(FrameSchema, frame)))
+    }
+    const probes = d.client
+      .output()
+      .splice(0)
+      .flatMap((message) => d.client.carrier.receive(message).frames)
+      .map((bytes) => decodeStrict(FrameSchema, bytes).body)
+      .filter((body) => body.case === "control" && body.value.kind.case === "ping")
+    expect(probes).toHaveLength(1)
+    await d.advance(WireLimit.DELIVERY_TIMEOUT_MS - 1)
+    expect(d.closed).toEqual([])
+    await d.advance(1)
+    await d.client.exchange()
+    expect(d.client.moq.closes).toEqual([{ code: 1002, reason: "LIMIT:heartbeat-timeout" }])
+  })
+})
 
 test("an idle v5 agent and client stay within the hourly request budget without keeping the relay awake", async () => {
   await withDevice(async (d) => {

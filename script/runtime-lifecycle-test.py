@@ -46,9 +46,9 @@ class Profile:
             config.write_text(json.dumps({"hostname": "127.0.0.1", "port": available.getsockname()[1],
                                           "password": PASSWORD}))
 
-    def run(self, *args, code=0, contains=None):
+    def run(self, *args, code=0, contains=None, watchdog=145):
         result = subprocess.run([self.cli, *args], cwd=self.directory, env=self.env,
-                                capture_output=True, text=True, timeout=145)
+                                capture_output=True, text=True, timeout=watchdog)
         output = result.stdout + result.stderr
         assert PASSWORD not in output, "credential in CLI output"
         assert result.returncode == code, (args, result.returncode, output)
@@ -200,7 +200,13 @@ def timeouts(cli, root):
             profile.run("service", "restart", code=1, contains="authentication")
             assert not stops
             server.health = 503
-            profile.run("service", "start", code=1, contains="timed out waiting for managed runtime readiness")
+            readiness_seconds = 300
+            started = time.monotonic()
+            profile.run("service", "start", code=1, watchdog=readiness_seconds + 5,
+                        contains="timed out waiting for managed runtime readiness")
+            elapsed = time.monotonic() - started
+            assert readiness_seconds <= elapsed < readiness_seconds + 5, elapsed
+            print(f"Managed readiness expired in {elapsed:.3f}s", flush=True)
             assert not stops
             server.health = 500
             server.accept = False
@@ -222,12 +228,187 @@ def timeouts(cli, root):
     print("PASS authentication, readiness deadline and unconfirmed shutdown without replacement", flush=True)
 
 
+def process_sample(runtime, inspect_heap):
+    import sys
+
+    cpu = runtime.cpu_times()
+    switches = runtime.num_ctx_switches()
+    sample = dict(rss=runtime.memory_info().rss, threads=runtime.num_threads(),
+                  cpu=cpu.user + cpu.system, descriptors=runtime.num_fds(),
+                  sockets=len(runtime.net_connections(kind="inet")),
+                  children=len(runtime.children()),
+                  switches=switches.voluntary + switches.involuntary)
+    if sys.platform == "darwin":
+        import ctypes
+        import re
+
+        counters = (ctypes.c_uint64 * 37)()
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        if libproc.proc_pid_rusage(runtime.pid, 4, ctypes.byref(counters)) != 0:
+            raise OSError(ctypes.get_errno(), "runtime resource sampling failed")
+        sample.update(physical=counters[9], peak_physical=counters[30],
+                      interrupt_wakeups=counters[5], idle_wakeups=counters[4])
+        if inspect_heap:
+            output = subprocess.check_output(["heap", "-s", str(runtime.pid)], text=True, timeout=60)
+            match = re.search(r"All zones: (\d+) nodes \((\d+) bytes\)", output)
+            assert match, "Missing live heap totals"
+            sample.update(live_allocations=int(match[1]), live_bytes=int(match[2]))
+    return sample
+
+
+def measured_workload(binary, case):
+    import psutil
+
+    started_at = time.monotonic()
+    peak = {}
+    samples = 0
+    with subprocess.Popen([binary, "--exact", case, "--nocapture"], text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        try:
+            owner = psutil.Process(child.pid)
+            while True:
+                left = 240 - (time.monotonic() - started_at)
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(child.args, 240)
+                try:
+                    output, _ = child.communicate(timeout=min(left, 0.5))
+                    break
+                except subprocess.TimeoutExpired:
+                    tree = {"rss": 0, "threads": 0, "descriptors": 0, "processes": 0}
+                    try:
+                        for process in [owner, *owner.children(recursive=True)]:
+                            with process.oneshot():
+                                tree["rss"] += process.memory_info().rss
+                                tree["threads"] += process.num_threads()
+                                tree["descriptors"] += process.num_fds()
+                                tree["processes"] += 1
+                    except psutil.NoSuchProcess:
+                        continue
+                    samples += 1
+                    for key, value in tree.items():
+                        peak[key] = max(peak.get(key, 0), value)
+        except BaseException:
+            child.kill()
+            child.communicate()
+            raise
+    print(json.dumps(dict(case=case, seconds=time.monotonic() - started_at,
+                          tree_samples=samples, tree_sampled_peak=peak)), flush=True)
+    if child.returncode:
+        print(output[-4096:], flush=True)
+        raise subprocess.CalledProcessError(child.returncode, child.args)
+    assert "test result: ok. 1 passed;" in output
+    return output
+
+
+def exercise_session(profile, sessions, requests, positions):
+    index = requests % len(sessions)
+    session = sessions[index]
+    param = f"sessionID={session}"
+    title = f"soak-{index}"
+    if requests % 9 == 0:
+        title += f"-{requests}"
+        profile.run("api", "session.rename", "--param", param, "--data", json.dumps({"title": title}))
+        snapshot = json.loads(profile.run("api", "session.snapshot", "--param", param))
+        assert snapshot["session"]["title"] == title
+        mark = snapshot["watermark"]
+        assert mark["aggregateID"] == session and mark["seq"] > positions.get(session, 0)
+        positions[session] = mark["seq"]
+    profile.run("api", "session.get", "--param", param, contains=title)
+    if (requests + 1) % 10 == 0:
+        profile.run("api", "usage.get")
+
+
+def mixed_soak(cli, root, minutes, pressure, relay):
+    import psutil
+
+    tests = [(pressure, "combined_pressure"),
+             (relay, "real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_rust_connector")]
+    for binary, case in tests:
+        listing = subprocess.check_output([binary, "--list", "--exact", case], text=True)
+        assert f"{case}: test" in listing.splitlines()
+
+    profile = Profile(cli, root / "soak")
+
+    def workload(binary, case):
+        for line in measured_workload(binary, case).splitlines():
+            if line.startswith(("storage_growth=", "peak_rss_bytes=", "remote_loopback_ms ", "remote_path_ms ",
+                                "held_burst_recovery_ms=", "restore_to_live_ms=", "snapshot_us ", "usage_cursor=",
+                                "uncredited=", "recovered=", "test result:", "thread '", "assertion ")):
+                print(case, line, flush=True)
+
+    def measure(stage, inspect_heap=False):
+        assert profile.info()["pid"] == runtime.pid and runtime.is_running()
+        sample = process_sample(runtime, inspect_heap)
+        historical = json.loads(profile.run("api", "monitoring.get"))["data"]["historical"]
+        history = {row["metric"]: row["mean"] for row in historical.get("rows", [])
+                   if "mean" in row and row["metric"] in ("event_subscribers", "core_queued_jobs", "core_active_tasks",
+                                        "session_view_cached_bytes", "session_view_cache_eviction",
+                                        "transcript_resident_bytes", "projection_lag", "event_subscriber_depth",
+                                        "event_subscriber_lag_micros", "store_active_snapshots")}
+        print(json.dumps(dict(stage=stage, elapsed=time.monotonic() - started,
+                              db_bytes=sum(p.stat().st_size for p in root.rglob("*.redb")),
+                              requests=requests, completed=completed, window_means=history,
+                              window_at=historical.get("generatedAtMs"), **sample)), flush=True)
+
+    try:
+        profile.run("service", "start", contains="started")
+        runtime = psutil.Process(profile.info()["pid"])
+        assert Path(runtime.exe()).samefile(cli.with_name("ycoding-runtime"))
+        sessions = [json.loads(profile.run("api", "session.create", "--data",
+                                           json.dumps({"title": f"soak-{i}"})))["data"]["id"] for i in range(4)]
+        requests = 0
+        positions = {}
+        completed = {case: 0 for _, case in tests}
+        started = time.monotonic()
+        measure("before", True)
+        deadline = time.monotonic() + minutes * 60
+        next_sample = started + 30
+        next_heap = started + 600
+        with ThreadPoolExecutor(max_workers=len(tests)) as pool:
+            jobs = {pool.submit(workload, *test): test for test in tests}
+            while jobs:
+                exercise_session(profile, sessions, requests, positions)
+                requests += 1
+                if time.monotonic() >= next_sample:
+                    inspect_heap = time.monotonic() >= next_heap
+                    measure("active", inspect_heap)
+                    next_sample += 30
+                    if inspect_heap:
+                        next_heap += 600
+                for job in list(jobs):
+                    if job.done():
+                        job.result()
+                        test = jobs.pop(job)
+                        completed[test[1]] += 1
+                        if time.monotonic() < deadline:
+                            jobs[pool.submit(workload, *test)] = test
+                time.sleep(0.25)
+        assert all(completed.values())
+        measure("drained", True)
+        time.sleep(65)
+        measure("retired")
+        time.sleep(30)
+        measure("settled", True)
+    finally:
+        if profile.registration.exists():
+            profile.run("service", "stop", contains="stopped")
+            assert not profile.registration.exists()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
+    parser.add_argument("--soak-minutes", type=int, help="Mixed load with psutil and release-mode test executables")
+    parser.add_argument("--pressure", type=Path)
+    parser.add_argument("--relay", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ycoding-lifecycle-") as tmp:
         root = Path(tmp).resolve()
+        if args.soak_minutes is not None:
+            if args.soak_minutes < 1 or not args.pressure or not args.relay:
+                parser.error("a positive --soak-minutes requires --pressure and --relay")
+            mixed_soak(args.cli.resolve(), root, args.soak_minutes, args.pressure.resolve(), args.relay.resolve())
+            raise SystemExit(0)
         lifecycle(args.cli.resolve(), root)
         existing_versions(args.cli.resolve(), root)
         timeouts(args.cli.resolve(), root)

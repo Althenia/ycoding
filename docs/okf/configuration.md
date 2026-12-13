@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T16:32:30Z'
+  at: '2026-12-13T19:11:24Z'
 verified: []
 ---
 
@@ -37,7 +37,7 @@ Both formats accept comments, trailing commas, `$schema` metadata, `{env:NAME}` 
 
 ## Invalid Configuration Recovery
 
-YCoding skips only an unparsable JSON or JSONC document as a whole; a parsed document drops removed or unknown keys and the smallest schema-invalid unit while unrelated settings survive.[^config-doc]
+JSONC edits use only spaces and tabs for indentation, including after nested multiline values. YCoding skips only an unparsable JSON or JSONC document as a whole; a parsed document drops removed or unknown keys and the smallest schema-invalid unit while unrelated settings survive.[^config-doc]
 An invalid named MCP server, provider, command or reference value drops only that entry, and MCP servers belong under `mcp.servers`.[^config-doc]
 Invalid permission rules fail closed: a readable nonempty action is denied on every resource, an unreadable action or non-array ruleset denies every action, and valid rules keep their order ahead of the recovered denies.[^config-doc]
 Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits, and the Location-scoped `config.diagnostics` operation reports each dropped item with its path, reason and message, marking security recovery with `failClosed: true`.[^config-doc]
@@ -51,7 +51,7 @@ On installer-managed Apple silicon installations, `/update` checks or offers the
 `ycoding api <operation>` calls one named v5 operation on the selected runtime and prints its result as JSON.[^config-doc]
 A private runtime started with `--standalone` takes its configuration and store from environment variables such as `YCODING_CONFIG`, `YCODING_CONFIG_CONTENT`, the XDG directories and `YCODING_DB`, and `YCODING_DB=:memory:` gives a disposable store with no persisted Sessions.[^config-doc]
 The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]
-Global `session_retention.days` (default `7`) controls both idle whole-family Session deletion and `Roots.data` housekeeping (`tasks/`, `tasks/decision-follow/`, `shell/`, `snapshot/`, `tool-output/`, and clean, merged, unreferenced `worktrees/`).[^config-doc]
+Global `session_retention.days` (default `7`) controls both idle whole-family Session deletion and `Roots.data` housekeeping (`tasks/`, `tasks/decision-follow/`, `shell/`, `snapshot/`, `tool-output/`, and clean, merged, unreferenced `worktrees/`). Latency reports apply `analytics_retention.latency_days` to server receipt time without starting cleanup. Startup, accepted writes and hourly maintenance prune old samples.[^config-doc]
 
 Desktop starts new local runtimes with login shell exports (trying interactive login first, falling back to non-interactive login and standard user/Homebrew/mise tool directories) so local shells and MCP servers can resolve commands on the user’s PATH. Shared mode reuses a healthy compatible local service on the channel even when its version differs, and a running shared service keeps its original environment.[^config-doc]
 The Apple Silicon installer installs Desktop and the terminal together unless given `--cli-only`. Desktop’s explicit update action installs both clients and their matching runtime; terminal updates leave Desktop alone.[^config-doc]

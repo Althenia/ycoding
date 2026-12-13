@@ -29,13 +29,17 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
         return Catalog::new(1, BOOTSTRAP);
     }
     Catalog::new(
-        9,
+        10,
         CORE.get_or_init(|| {
             project::TABLES
                 .iter()
                 .chain(session::TABLES)
                 .chain(session::TRANSCRIPT_TABLES)
                 .chain(session::DIAGNOSTIC_TABLES)
+                .chain([
+                    &TableDeclaration::of::<session::collection::PageTable>(),
+                    &TableDeclaration::of::<session::attachment::ReferenceTable>(),
+                ])
                 .chain(coordination::TABLES)
                 .chain(crate::usage_cells::TABLES)
                 .chain(database_format::TABLES)

@@ -56,6 +56,7 @@ pub async fn status(
 
 const REMOTE_MEMBER_LIMIT: usize = 15;
 const FAMILY_CONCURRENCY: usize = 4;
+const SHELL_LIMIT: usize = 50;
 
 fn selected(
     invocation: &Invocation,
@@ -166,91 +167,54 @@ pub async fn side_list(
     });
     let mut rows = Vec::with_capacity(50);
     if let Some(scope) = index.scope_orders_for_parent(Some(root.id.as_lossless())) {
-        let matches_side = |entry: &ycoding_core::session::index::SessionEntry| {
-            entry.info.parent_id.as_ref() == Some(&root.id)
+        let bound = match &anchor {
+            Some((time, id)) if time.abs() <= 9_007_199_254_740_991.0 => {
+                let id = if time.fract() == 0.0 { id.as_str() } else { "" };
+                let key = UpdatedKey::lower_bound(time.ceil() as i64, id);
+                if ascending {
+                    Bound::Included(key)
+                } else {
+                    Bound::Excluded(key)
+                }
+            }
+            _ => Bound::Unbounded,
+        };
+        let bounds = if ascending {
+            (bound, Bound::Unbounded)
+        } else {
+            (Bound::Unbounded, bound)
+        };
+        let matches_side = |key: &UpdatedKey| {
+            if let Some((time, id)) = &anchor {
+                let position = (key.updated as f64)
+                    .partial_cmp(time)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| key.id_text().cmp(id.as_str()));
+                if position
+                    != (if ascending {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    })
+                {
+                    return None;
+                }
+            }
+            let entry = index.get(key.id())?;
+            (entry.info.parent_id.as_ref() == Some(&root.id)
                 && entry
                     .info
                     .agent
                     .as_ref()
                     .is_some_and(|agent| agent.as_str() == Some("btw"))
-                && (query.background == Background::Include || !entry.is_dots_unattributed)
+                && (query.background == Background::Include || !entry.is_dots_unattributed))
+                .then_some(entry)
         };
+        let keys = scope.by_updated.range(bounds);
         if ascending {
-            let lower = match &anchor {
-                None => Some(Bound::Unbounded),
-                Some((time, _)) => {
-                    if !time.is_finite() || *time <= i64::MIN as f64 {
-                        Some(Bound::Unbounded)
-                    } else if *time > i64::MAX as f64 {
-                        None
-                    } else {
-                        Some(Bound::Included(UpdatedKey::lower_bound(
-                            time.floor() as i64,
-                            "",
-                        )))
-                    }
-                }
-            };
-            if let Some(lower) = lower {
-                for key in scope.by_updated.range((lower, Bound::Unbounded)) {
-                    let Some(entry) = index.get(key.id()) else {
-                        continue;
-                    };
-                    if let Some((time, id)) = &anchor {
-                        let position = (entry.updated as f64)
-                            .partial_cmp(time)
-                            .unwrap_or(Ordering::Equal)
-                            .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
-                        if position != Ordering::Greater {
-                            continue;
-                        }
-                    }
-                    if matches_side(entry) {
-                        rows.push(Arc::clone(entry));
-                        if rows.len() >= 50 {
-                            break;
-                        }
-                    }
-                }
-            }
+            rows.extend(keys.filter_map(matches_side).take(50));
         } else {
-            let upper = match &anchor {
-                None => Some(Bound::Unbounded),
-                Some((time, _)) => {
-                    if !time.is_finite() || *time >= i64::MAX as f64 {
-                        Some(Bound::Unbounded)
-                    } else if *time < i64::MIN as f64 {
-                        None
-                    } else {
-                        Some(match (time.ceil() as i64).checked_add(1) {
-                            Some(next) => Bound::Excluded(UpdatedKey::lower_bound(next, "")),
-                            None => Bound::Unbounded,
-                        })
-                    }
-                }
-            };
-            if let Some(upper) = upper {
-                for key in scope.by_updated.range((Bound::Unbounded, upper)).rev() {
-                    let Some(entry) = index.get(key.id()) else {
-                        continue;
-                    };
-                    if let Some((time, id)) = &anchor {
-                        let position = (entry.updated as f64)
-                            .partial_cmp(time)
-                            .unwrap_or(Ordering::Equal)
-                            .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
-                        if position != Ordering::Less {
-                            continue;
-                        }
-                    }
-                    if matches_side(entry) {
-                        rows.push(Arc::clone(entry));
-                        if rows.len() >= 50 {
-                            break;
-                        }
-                    }
-                }
-            }
+            rows.extend(keys.rev().filter_map(matches_side).take(50));
         }
     }
     if backward {
@@ -488,34 +452,45 @@ async fn platforms(
         .platform
         .clone()
         .ok_or_else(|| target::error(10, "Location platform services are not composed"))?;
-    let children = core
-        .sessions
-        .list(&Query {
-            parent: Some(Parent::Child(root.id.clone())),
-            ..Default::default()
-        })
-        .map_err(|_| target::error(10, "Family inventory unavailable"))?;
     let mut locations = vec![root.location.clone()];
-    let mut verified = stream::iter(children)
-        .map(|child| async move { target::member_async(core, root, &child.id, false).await })
-        .buffered(FAMILY_CONCURRENCY);
-    while let Some(current) = verified.try_next().await? {
-        if !locations.contains(&current.location) {
-            if locations.len() >= 16 {
-                return Err(target::error(2, "Family spans too many Locations"));
+    {
+        let index = core
+            .sessions
+            .index_snapshot()
+            .map_err(|_| target::error(10, "Family inventory unavailable"))?;
+        if let Some(scope) = index.scope_orders_for_parent(Some(root.id.as_lossless())) {
+            let children = scope.by_updated.iter().rev().cloned().filter_map(|key| {
+                let child = index.get(key.id())?;
+                (child.info.parent_id.as_ref() == Some(&root.id)).then(|| child.info.id.clone())
+            });
+            let mut verified = stream::iter(children)
+                .map(|id| async move { target::member_async(core, root, &id, false).await })
+                .buffered(FAMILY_CONCURRENCY);
+            while let Some(current) = verified.try_next().await? {
+                if !locations.contains(&current.location) {
+                    if locations.len() >= 16 {
+                        return Err(target::error(2, "Family spans too many Locations"));
+                    }
+                    locations.push(current.location);
+                }
             }
-            locations.push(current.location);
         }
     }
-    let loaded = core.locations.current_sets();
     stream::iter(locations)
         .map(|location| {
             let resolver = resolver.clone();
-            let loaded = &loaded;
             async move {
-                let services = if let Some(platform) = loaded
-                    .iter()
-                    .find(|services| target::reference(&services.info) == location)
+                let services = if let Some(platform) = core
+                    .locations
+                    .loaded_location(
+                        location.directory.as_lossless(),
+                        location
+                            .workspace_id
+                            .as_ref()
+                            .map(|workspace| workspace.as_lossless()),
+                    )
+                    .ok()
+                    .filter(|services| target::reference(&services.info) == location)
                     .and_then(|services| {
                         services
                             .production
@@ -561,22 +536,26 @@ pub async fn shell_list(
     let core = invocation.core()?;
     let mut items = Vec::new();
     for (location, platform) in platforms(&invocation, &root).await? {
-        let mut verified = stream::iter(platform.shell.list())
-            .map(|shell| {
+        let jobs = platform
+            .shell
+            .list()
+            .into_iter()
+            .filter_map(|shell| owner(&shell).map(|id| (shell, id)));
+        let mut verified = stream::iter(jobs)
+            .map(|(shell, id)| {
                 let root = &root;
                 let location = &location;
                 async move {
-                    let id = owner(&shell)?;
                     let member = target::member_async(core, root, &id, false).await.ok()?;
                     (member.location == *location).then_some((shell, id))
                 }
             })
-            .buffered(FAMILY_CONCURRENCY);
+            .buffered(FAMILY_CONCURRENCY.min(SHELL_LIMIT + 1 - items.len()));
         while let Some(next) = verified.next().await {
             let Some((shell, id)) = next else {
                 continue;
             };
-            if items.len() == 50 {
+            if items.len() == SHELL_LIMIT {
                 return Ok(v5::SessionTeamShellListResult {
                     data: v5::SessionTeamShellListResultData { items },
                     truncated: true,

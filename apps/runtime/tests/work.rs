@@ -572,6 +572,101 @@ fn ephemeral(subscriber: &Subscriber, event_type: &str) -> Ephemeral {
 }
 
 #[compio::test]
+async fn todo_update_does_not_require_a_location_read_after_commit() {
+    use ycoding_core::ycoding_store::{Metadata, Options, Store, project::ProjectTable};
+    use ycoding_runtime::{Core, LocalAuth, standard};
+    const SESSION: &str = "ses_todo_commit";
+    let store = Store::disposable(
+        Options {
+            max_snapshots: 4,
+            ..Options::core()
+        },
+        CATALOG,
+        Metadata::new([9; 16], 1),
+    )
+    .unwrap();
+    let project = world()
+        .store
+        .snapshot()
+        .unwrap()
+        .get::<ProjectTable>(&tuple_key(&[KeyPart::String(&"prj_one".into())]))
+        .unwrap()
+        .unwrap();
+    store
+        .submit(move |tx| {
+            ProjectTable::insert(tx, &project)?;
+            SessionTable::insert(tx, &support::record(SESSION))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let client = store.downgrade();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pins = held.clone();
+    store.observe_projections(move |tables, _, _, _| {
+        if !tables.contains(&"session_todo_state") {
+            return true;
+        }
+        let client = client.upgrade().unwrap();
+        pins.lock()
+            .unwrap()
+            .extend(std::iter::from_fn(|| client.snapshot().ok()));
+        false
+    });
+    let startup = std::iter::from_fn(|| store.snapshot().ok()).collect::<Vec<_>>();
+    let core = Core::new(
+        store.client(),
+        world().core.execution,
+        configuration(),
+        world().core.generation.clone(),
+        world().core.state.clone(),
+    );
+    assert!(core.sessions.index_is_degraded());
+    drop(startup);
+    let subscriber = core
+        .events
+        .subscribe(Scope::Session(id(SESSION)), None, || {})
+        .unwrap();
+    let mut services = services(LocalAuth::disabled(), false);
+    services.core = Some(core);
+    let server = start(services, standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let items = vec![todo(
+        "committed once",
+        v5::SessionTodoInfoStatus::SessiontodoInfoStatusPending,
+        v5::SessionTodoInfoPriority::SessiontodoInfoPriorityHigh,
+    )];
+    let outcome = client
+        .call(
+            "session.todo.update",
+            session_scope(SESSION),
+            todo_update(SESSION, items.clone()).encode_to_vec(),
+        )
+        .await;
+    assert!(!held.lock().unwrap().is_empty());
+    held.lock().unwrap().clear();
+    server.shutdown().await.unwrap();
+    let key = tuple_key(&[KeyPart::String(&SESSION.into())]);
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<ycoding_core::ycoding_store::session::TodoStateTable>(&key)
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    let result: v5::SessionTodoUpdateResult = success(outcome);
+    assert_eq!(result.data.items, items);
+    let event = ephemeral(&subscriber, "todo.updated");
+    assert_eq!(
+        event.location.unwrap().directory.as_lossless().as_str(),
+        Some("/project")
+    );
+}
+
+#[compio::test]
 async fn todo_update_replaces_the_list_publishes_todo_updated_and_reports_unknown_sessions() {
     bounded(async {
         insert_session("ses_todo_update", "/loc/todo", None).await;

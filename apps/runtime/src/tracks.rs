@@ -953,6 +953,7 @@ struct TrackWindow {
     through: u64,
     last: u64,
     window: u64,
+    target: Option<u64>,
     bytes: u64,
     waiting: Option<Admission>,
     handed: VecDeque<(u64, u64, Instant)>,
@@ -961,12 +962,21 @@ struct TrackWindow {
 struct Admission {
     since: Instant,
     eligible: Option<Instant>,
+    accumulating: Option<Instant>,
+    collected: u64,
+    idle: Duration,
+    bypass_left: u64,
     bytes: u64,
 }
 
 impl TrackWindow {
     fn permits(&self, bytes: u64) -> bool {
-        bytes <= self.window.saturating_sub(self.bytes)
+        let target = self
+            .target
+            .unwrap_or(self.window)
+            .max(bytes)
+            .min(self.window);
+        bytes <= target.saturating_sub(self.bytes)
             && self
                 .handed
                 .front()
@@ -991,7 +1001,7 @@ impl Charges {
         limit.saturating_sub(self.ordinary).saturating_sub(dynamic)
     }
 
-    fn next_waiter(&self, available: u64) -> Option<u64> {
+    fn oldest_fitting(&self, available: u64) -> Option<u64> {
         self.windows
             .iter()
             .filter_map(|(&id, entry)| {
@@ -1000,6 +1010,44 @@ impl Charges {
             })
             .min()
             .map(|(_, id)| id)
+    }
+
+    fn turn(&self, free: u64) -> (Option<u64>, u64) {
+        let Some(id) = self.oldest_fitting(u64::MAX) else {
+            return (None, free);
+        };
+        let wait = self.windows[&id].waiting.as_ref().unwrap();
+        if wait.bytes <= free || wait.accumulating.is_some() {
+            return (Some(id), free);
+        }
+        let available = free.min(wait.bypass_left);
+        (self.oldest_fitting(available), available)
+    }
+
+    fn record_bypass(&mut self, free: u64, spent: u64) -> bool {
+        let Some(id) = self.oldest_fitting(u64::MAX) else {
+            return false;
+        };
+        let wait = self.windows.get_mut(&id).unwrap().waiting.as_mut().unwrap();
+        if wait.bytes <= free {
+            return false;
+        }
+        wait.bypass_left -= spent;
+        let grew = free > wait.collected;
+        wait.collected = free - spent;
+        if !grew || wait.bypass_left == 0 {
+            return false;
+        }
+        wait.accumulating = Some(Instant::now());
+        true
+    }
+
+    fn ordinary_available(&self, free: u64) -> u64 {
+        let (next, available) = self.turn(free);
+        let reserved = next
+            .and_then(|id| self.windows[&id].waiting.as_ref())
+            .map_or(0, |wait| wait.bytes);
+        available.saturating_sub(reserved)
     }
 }
 
@@ -1011,15 +1059,21 @@ struct CreditPool {
 
 impl ycoding_protocol::connection::EventCapacity for CreditPool {
     fn available(&self, limit: u64) -> u64 {
-        self.charges.lock().unwrap().available(limit)
+        let charges = self.charges.lock().unwrap();
+        charges.ordinary_available(charges.available(limit))
     }
 
     fn reserve(&self, limit: u64, bytes: u64) -> bool {
         let mut charges = self.charges.lock().unwrap();
-        if bytes > charges.available(limit) {
+        let free = charges.available(limit);
+        if bytes > charges.ordinary_available(free) {
             return false;
         }
         charges.ordinary += bytes;
+        if charges.record_bypass(free, bytes) {
+            drop(charges);
+            let () = self.changed.send_replace(());
+        }
         true
     }
 
@@ -1055,6 +1109,26 @@ impl DynamicTracks {
     }
     pub(crate) fn bind(&self, machine: &mut ycoding_protocol::connection::Connection) {
         machine.bind_event_capacity(self.pool.clone());
+    }
+
+    pub(crate) fn admit(
+        &self,
+        request: ycoding_moq::TrackRequest,
+    ) -> Option<(TrackName, ycoding_moq::TrackRequest)> {
+        let Some(track) = TrackName::parse(request.track()) else {
+            request.reject(ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST, "unknown track");
+            return None;
+        };
+        if !matches!(track, TrackName::Bulk(_))
+            && self.pool.charges.lock().unwrap().windows.len() >= limits::SUBSCRIPTIONS as usize
+        {
+            request.reject(
+                ycoding_moq::REQUEST_ERROR_INTERNAL_ERROR,
+                "subscription capacity",
+            );
+            return None;
+        }
+        Some((track, request))
     }
 
     pub(crate) fn open(
@@ -1099,6 +1173,7 @@ impl DynamicTracks {
                 } else {
                     window
                 },
+                target: None,
                 bytes: 0,
                 waiting: None,
                 handed: VecDeque::new(),
@@ -1180,6 +1255,26 @@ enum Wait {
 }
 
 impl Delivery {
+    fn begin_record(&self) -> (u64, u64) {
+        if self.receipt_id.is_none() {
+            let cap = self.frame_cap();
+            return (cap, cap);
+        }
+        let mut charges = self.pool.charges.lock().unwrap();
+        let mut remaining = self.aggregate;
+        for (&id, other) in &charges.windows {
+            if id != self.id && other.enforced {
+                remaining = remaining.saturating_sub(other.bytes.max(other.target.unwrap_or(0)));
+            }
+        }
+        let entry = charges.windows.get_mut(&self.id).unwrap();
+        let limit = event_frame_cap().min(entry.window);
+        let quantum = 1024.min(self.aggregate / 4);
+        let target = limit.min(quantum.max(remaining / 2));
+        entry.target = Some(target);
+        (target, limit)
+    }
+
     fn frame_cap(&self) -> u64 {
         let charges = self.pool.charges.lock().unwrap();
         let entry = &charges.windows[&self.id];
@@ -1206,8 +1301,8 @@ impl Delivery {
 
     fn reserve(&self, bytes: u64) -> bool {
         let mut charges = self.pool.charges.lock().unwrap();
-        let available = charges.available(self.aggregate);
-        let turn = charges.next_waiter(available);
+        let free = charges.available(self.aggregate);
+        let (turn, available) = charges.turn(free);
         let entry = charges.windows.get_mut(&self.id).unwrap();
         let now = Instant::now();
         let eligible = entry.permits(bytes);
@@ -1217,24 +1312,55 @@ impl Delivery {
             let admission = entry.waiting.get_or_insert(Admission {
                 since: now,
                 eligible: None,
+                accumulating: None,
+                collected: 0,
+                idle: (self.timeout / 4).min(Duration::from_millis(100)),
+                bypass_left: bytes,
                 bytes,
             });
             if eligible {
                 admission.eligible.get_or_insert(now);
+                if admission.accumulating.is_some() && free > admission.collected {
+                    admission.collected = free;
+                    admission.accumulating = Some(now);
+                }
             }
             return false;
         }
+        let accumulating = entry.enforced && charges.record_bypass(free, bytes);
+        let entry = charges.windows.get_mut(&self.id).unwrap();
         let waited = entry.waiting.take().is_some();
         entry.bytes += bytes;
         entry.handed.push_back((self.next, bytes, now));
         while !entry.enforced && entry.bytes > entry.window && entry.handed.len() > 1 {
             entry.bytes -= entry.handed.pop_front().unwrap().1;
         }
-        if waited && charges.next_waiter(available - bytes).is_some() {
+        if accumulating || (waited && charges.turn(free - bytes).0.is_some()) {
             drop(charges);
             let () = self.pool.changed.send_replace(());
         }
         true
+    }
+
+    fn admission_wake(&self, deadline: Instant, now: Instant) -> Instant {
+        let mut charges = self.pool.charges.lock().unwrap();
+        let entry = charges.windows.get_mut(&self.id).unwrap();
+        let Some(wait) = &mut entry.waiting else {
+            return deadline;
+        };
+        let Some(start) = wait.accumulating else {
+            return deadline;
+        };
+        let until = start + wait.idle;
+        if now < until {
+            return until.min(deadline);
+        }
+        wait.accumulating = None;
+        wait.idle = (wait.idle * 2).min(self.timeout / 4);
+        drop(charges);
+        let () = self.pool.changed.send_replace(());
+        self.pool.wake.wake();
+        deadline
     }
 
     async fn wait(
@@ -1308,7 +1434,7 @@ impl Delivery {
         publisher.end(PublishDoneCode::TrackEnded, reason);
     }
 
-    async fn send(&mut self, publisher: &TrackPublisher, bytes: Vec<u8>) -> bool {
+    async fn send(&mut self, publisher: &TrackPublisher, bytes: Vec<u8>, last_piece: bool) -> bool {
         loop {
             if bytes.len() as u64 > self.frame_cap() {
                 return false;
@@ -1322,8 +1448,11 @@ impl Delivery {
             let Some(deadline) = self.deadline() else {
                 return false;
             };
-            if !matches!(self.wait(publisher, None, Some(deadline)).await, Wait::Woke) {
-                return false;
+            let wake_at = self.admission_wake(deadline, Instant::now());
+            match self.wait(publisher, None, Some(wake_at)).await {
+                Wait::Woke => {}
+                Wait::Expired if wake_at < deadline => {}
+                _ => return false,
             }
         }
         use futures_util::FutureExt as _;
@@ -1339,7 +1468,11 @@ impl Delivery {
             let mut charges = self.pool.charges.lock().unwrap();
             let result = enqueue.as_mut().poll(cx);
             if result == std::task::Poll::Ready(true) {
-                charges.windows.get_mut(&self.id).unwrap().last = ordinal;
+                let entry = charges.windows.get_mut(&self.id).unwrap();
+                entry.last = ordinal;
+                if last_piece {
+                    entry.target = None;
+                }
             }
             result
         });
@@ -1370,11 +1503,11 @@ async fn publish_event(
     {
         batch.subscription_id.clone_from(identity);
     }
-    let cap = delivery.frame_cap();
+    let (mut cap, limit) = delivery.begin_record();
     let encoded_frame_bytes = frame.encoded_len();
     if encoded_frame_bytes as u64 <= cap {
         let bytes = frame.encode_to_vec();
-        if !delivery.send(publisher, bytes).await {
+        if !delivery.send(publisher, bytes, true).await {
             if !publisher.is_closed() {
                 operations::record_keyed(
                     Metric::MoqTrackBackpressure,
@@ -1441,6 +1574,21 @@ async fn publish_event(
             if excess == 0 {
                 break frame.encode_to_vec();
             }
+            if count <= 1 && cap < limit {
+                if offset == 0 && encoded_frame_bytes as u64 <= limit {
+                    if let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body {
+                        batch.events = vec![record];
+                    }
+                    return delivery
+                        .send(publisher, frame.encode_to_vec(), true)
+                        .await
+                        .then_some(())
+                        .ok_or(backpressure);
+                }
+                cap = limit;
+                count = (total_bytes - offset).min(limits::BULK_PIECE_BYTES.min(cap) as usize);
+                continue;
+            }
             if delivery.receipt_id.is_none() || count <= 1 {
                 return Err((
                     PublishDoneCode::InternalError,
@@ -1451,7 +1599,7 @@ async fn publish_event(
         };
         piece_cap = count;
         offset += count;
-        if !delivery.send(publisher, bytes).await {
+        if !delivery.send(publisher, bytes, offset == total_bytes).await {
             if !publisher.is_closed() {
                 operations::record_keyed(
                     Metric::MoqTrackBackpressure,
@@ -2257,6 +2405,270 @@ mod tests {
         assert!(late.reserve(2048));
         drop(late);
         assert!(busy.reserve(2048));
+    }
+
+    #[test]
+    fn ordinary_replay_cannot_overtake_a_fitting_dynamic_waiter() {
+        use ycoding_protocol::connection::EventCapacity;
+        let mut tracks = DynamicTracks::default();
+        let (_stop, stop) = watch::channel(false);
+        let waiting = tracks.open_with_limits("index", Some(4), (4096, 4096, 1000), stop);
+        assert!(tracks.pool.reserve(4096, 4096));
+        assert!(!waiting.reserve(1024));
+        tracks.pool.release(1536);
+        assert_eq!(tracks.pool.available(4096), 512);
+        assert!(!tracks.pool.reserve(4096, 513));
+        assert!(tracks.pool.reserve(4096, 512));
+        assert!(waiting.reserve(1024));
+        assert_eq!(tracks.pool.available(4096), 0);
+        drop(waiting);
+        tracks.pool.release(3072);
+        assert_eq!(tracks.pool.available(4096), 4096);
+    }
+
+    #[test]
+    fn admission_accumulates_staggered_credit_despite_small_frames() {
+        use ycoding_protocol::connection::EventCapacity;
+        for ordinary in [false, true] {
+            let mut tracks = DynamicTracks::default();
+            let (_stop, stop) = watch::channel(false);
+            let limits = (4096, 4096, 1000);
+            let older = tracks.open_with_limits("index", Some(4), limits, stop.clone());
+            let mut small = tracks.open_with_limits("index", Some(6), limits, stop);
+            assert!(tracks.pool.reserve(4096, 4096));
+            assert!(!older.reserve(1024));
+            let deadline = older.deadline().unwrap();
+            let mut sent = 0;
+            let mut admitted = false;
+            for step in 1..=8 {
+                tracks.pool.release(256);
+                if ordinary && tracks.pool.reserve(4096, 256) {
+                    sent += 1;
+                } else if !ordinary && small.reserve(256) {
+                    small.next += 1;
+                    sent += 1;
+                }
+                if older.reserve(1024) {
+                    assert!(step >= sent + 4, "granted unreturned bytes");
+                    admitted = true;
+                    break;
+                }
+                assert_eq!(older.deadline(), Some(deadline));
+            }
+            assert!(
+                admitted,
+                "small frames consumed every partial return (ordinary={ordinary})"
+            );
+            assert!(Instant::now() < deadline);
+            assert!(sent > 0, "fitting work did not get an independent turn");
+            drop(older);
+            assert!(small.reserve(256));
+        }
+    }
+
+    #[test]
+    fn admission_releases_unfinished_accumulation_on_slice_end_or_cancel() {
+        use ycoding_protocol::connection::EventCapacity;
+        for cancel in [false, true] {
+            let mut tracks = DynamicTracks::default();
+            let (_stop, stop) = watch::channel(false);
+            let limits = (4096, 4096, 1000);
+            let older = tracks.open_with_limits("index", Some(4), limits, stop.clone());
+            let small = tracks.open_with_limits("index", Some(6), limits, stop);
+            assert!(tracks.pool.reserve(4096, 4096));
+            assert!(!older.reserve(1024));
+            let deadline = older.deadline().unwrap();
+            tracks.pool.release(512);
+            let start = Instant::now();
+            assert!(tracks.pool.reserve(4096, 256));
+            assert_eq!(tracks.pool.available(4096), 0);
+            assert!(!small.reserve(256));
+            if cancel {
+                drop(older);
+            } else {
+                let wake = older.admission_wake(deadline, start);
+                assert!(start < wake && wake < deadline);
+                assert_eq!(older.admission_wake(deadline, wake), deadline);
+                assert_eq!(older.deadline(), Some(deadline));
+            }
+            assert!(small.reserve(256));
+            assert_eq!(tracks.pool.available(4096), 0);
+            drop(small);
+            tracks.pool.release(3840);
+            assert_eq!(
+                tracks.pool.available(4096),
+                if cancel { 4096 } else { 3072 }
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn admission_carries_turn_across_slow_credit_returns() {
+        use ycoding_protocol::connection::EventCapacity;
+        for ordinary in [true, false] {
+            let mut tracks = DynamicTracks::default();
+            let (_stop, stop) = watch::channel(false);
+            let limits = (4096, 4096, 1000);
+            let older = tracks.open_with_limits("index", Some(4), limits, stop.clone());
+            let mut small = tracks.open_with_limits("index", Some(6), limits, stop);
+            assert!(tracks.pool.reserve(4096, 4096));
+            assert!(!older.reserve(1024));
+            let deadline = older.deadline().unwrap();
+            let start = deadline - Duration::from_secs(1);
+            let mut sent = 0;
+            let mut released = 0;
+            let mut expired = 0;
+            let mut admitted = false;
+            while released < 8 {
+                let next = start + Duration::from_millis((released + 1) * 120);
+                let wake = older.admission_wake(deadline, Instant::now());
+                ycoding_core::exec::sleep_until(wake.min(next)).await;
+                if wake < next {
+                    older.admission_wake(deadline, Instant::now());
+                    expired += 1;
+                } else {
+                    tracks.pool.release(256);
+                    released += 1;
+                }
+                if ordinary && tracks.pool.reserve(4096, 256) {
+                    sent += 1;
+                } else if !ordinary && small.reserve(256) {
+                    small.next += 1;
+                    sent += 1;
+                }
+                if older.reserve(1024) {
+                    admitted = true;
+                    break;
+                }
+                assert_eq!(older.deadline(), Some(deadline));
+            }
+            assert!(expired > 0 && sent > 0);
+            assert!(
+                admitted,
+                "no turn after {released} returns, {sent} bypasses (ordinary={ordinary})"
+            );
+            assert!(released >= sent + 4);
+            assert!(Instant::now() < deadline);
+            assert_eq!(tracks.pool.available(4096), (released - sent - 4) * 256);
+        }
+    }
+
+    #[test]
+    fn admission_releases_collected_room_if_slow_credit_stops() {
+        use ycoding_protocol::connection::EventCapacity;
+        let mut tracks = DynamicTracks::default();
+        let (_stop, stop) = watch::channel(false);
+        let older = tracks.open_with_limits("index", Some(4), (4096, 4096, 1000), stop);
+        assert!(tracks.pool.reserve(4096, 4096));
+        assert!(!older.reserve(1024));
+        let deadline = older.deadline().unwrap();
+        tracks.pool.release(256);
+        assert!(tracks.pool.reserve(4096, 256));
+        let first = older.admission_wake(deadline, Instant::now());
+        assert_eq!(older.admission_wake(deadline, first), deadline);
+        tracks.pool.release(256);
+        assert!(tracks.pool.reserve(4096, 256));
+        tracks.pool.release(512);
+        assert!(!older.reserve(1024));
+        let idle = older.admission_wake(deadline, Instant::now());
+        assert!(first < idle && idle < deadline);
+        assert!(!older.reserve(1024));
+        assert_eq!(older.admission_wake(deadline, Instant::now()), idle);
+        assert_eq!(tracks.pool.available(4096), 0);
+        assert_eq!(older.admission_wake(deadline, idle), deadline);
+        assert!(tracks.pool.reserve(4096, 256));
+        assert!(tracks.pool.reserve(4096, 256));
+        assert_eq!(older.deadline(), Some(deadline));
+    }
+
+    #[compio::test]
+    async fn admission_retains_debt_when_repeated_idle_windows_drain() {
+        use ycoding_protocol::connection::EventCapacity;
+        for ordinary in [true, false] {
+            let mut tracks = DynamicTracks::default();
+            let (_stop, stop) = watch::channel(false);
+            let limits = (4096, 4096, 1000);
+            let older = tracks.open_with_limits("index", Some(4), limits, stop.clone());
+            let mut small = tracks.open_with_limits("index", Some(6), limits, stop);
+            assert!(tracks.pool.reserve(4096, 4096));
+            assert!(!older.reserve(1024));
+            let deadline = older.deadline().unwrap();
+            let start = deadline - Duration::from_secs(1);
+            let mut returns = [50, 360, 670].into_iter().peekable();
+            let mut spent = 0;
+            let mut returned = 0;
+            let mut admitted = false;
+            loop {
+                let next = returns
+                    .peek()
+                    .map_or(deadline, |ms| start + Duration::from_millis(*ms));
+                let wake = older.admission_wake(deadline, Instant::now());
+                if next.min(wake) >= deadline {
+                    break;
+                }
+                ycoding_core::exec::sleep_until(next.min(wake)).await;
+                if wake < next {
+                    older.admission_wake(deadline, Instant::now());
+                } else {
+                    returns.next();
+                    tracks.pool.release(768);
+                    returned += 768;
+                }
+                while (ordinary && tracks.pool.reserve(4096, 256))
+                    || (!ordinary && small.reserve(256))
+                {
+                    spent += 256;
+                    if !ordinary {
+                        small.next += 1;
+                    }
+                }
+                if older.reserve(1024) {
+                    admitted = true;
+                    break;
+                }
+                assert_eq!(older.deadline(), Some(deadline));
+            }
+            assert!(
+                admitted,
+                "spent {spent} of {returned} returned bytes (ordinary={ordinary})"
+            );
+            assert!(spent > 0 && spent + 1024 <= returned);
+            assert!(Instant::now() < deadline);
+            drop(older);
+            assert!(small.reserve(256));
+        }
+    }
+
+    #[test]
+    fn admission_shares_bypass_budget_until_the_oldest_waiter_retires() {
+        use ycoding_protocol::connection::EventCapacity;
+        let mut tracks = DynamicTracks::default();
+        let (_stop, stop) = watch::channel(false);
+        let limits = (4096, 4096, 1000);
+        let older = tracks.open_with_limits("index", Some(4), limits, stop.clone());
+        let mut small = tracks.open_with_limits("index", Some(6), limits, stop);
+        assert!(tracks.pool.reserve(4096, 4096));
+        assert!(!older.reserve(1024));
+        let deadline = older.deadline().unwrap();
+        tracks.pool.release(768);
+        assert!(tracks.pool.reserve(4096, 256));
+        let wake = older.admission_wake(deadline, Instant::now());
+        assert_eq!(older.admission_wake(deadline, wake), deadline);
+        assert!(small.reserve(512));
+        small.next += 1;
+        tracks.pool.release(768);
+        assert_eq!(tracks.pool.available(4096), 256);
+        assert!(!tracks.pool.reserve(4096, 257));
+        assert!(!small.reserve(512));
+        assert!(tracks.pool.reserve(4096, 256));
+        assert_eq!(tracks.pool.available(4096), 0);
+        assert!(!small.reserve(512));
+        assert_eq!(older.admission_wake(deadline, Instant::now()), deadline);
+        assert_eq!(older.deadline(), Some(deadline));
+        drop(older);
+        assert!(small.reserve(512));
+        drop(small);
+        assert_eq!(tracks.pool.available(4096), 1024);
     }
 
     #[test]

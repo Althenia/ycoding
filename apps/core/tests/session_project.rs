@@ -1,5 +1,5 @@
 use std::ops::Bound;
-use ycoding_core::session::{project::InventoryQuery, store::Service};
+use ycoding_core::session::{project::InventoryQuery, read_pipeline::ReadPipeline, store::Service};
 use ycoding_schema::LosslessString;
 use ycoding_store::{
     Metadata, Options, Store,
@@ -193,6 +193,30 @@ fn lone_surrogates_compare_as_replacement_scalars_with_lossless_tiebreaks() {
 }
 
 #[compio::test]
+async fn isolated_inventory_reads_are_ready_without_dispatching_a_directory_probe() {
+    use futures_util::FutureExt;
+    let (store, service) = setup();
+    let root = std::env::temp_dir().join(format!("ycoding-ready-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.to_str().unwrap().to_owned();
+    store
+        .submit(move |tx| {
+            ProjectTable::insert(tx, &project("prj_observed", &path))?;
+            DirectoryTable::insert(tx, &directory("prj_observed", &path, 1))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let q = query(1);
+    for _ in 0..32 {
+        let page = service.project_inventory_staged_async(&q).now_or_never();
+        assert!(page.is_some(), "inventory waited on the filesystem");
+        assert_eq!(page.unwrap().unwrap().data.len(), 1);
+    }
+    std::fs::remove_dir(&root).unwrap();
+}
+
+#[compio::test]
 async fn cqrs_shared_directory_availability_tracks_changes_without_a_store_write() {
     let (store, service) = setup();
     let root = std::env::temp_dir().join(format!("ycoding-availability-{}", std::process::id()));
@@ -210,6 +234,8 @@ async fn cqrs_shared_directory_availability_tracks_changes_without_a_store_write
         .await
         .unwrap();
     let q = query(2);
+    let pipeline = ReadPipeline::for_client(&store.client());
+    pipeline.reconcile_directories().await.unwrap();
     let (first, concurrent) = futures_util::join!(
         service.project_inventory_staged_async(&q),
         service.project_inventory_staged_async(&q)
@@ -219,9 +245,21 @@ async fn cqrs_shared_directory_availability_tracks_changes_without_a_store_write
     assert_eq!(first.data.len(), 2);
     assert!(first.data.iter().all(|entry| entry.available));
     std::fs::remove_dir(&root).unwrap();
+    pipeline.reconcile_directories().await.unwrap();
     let next = service.project_inventory_staged_async(&q).await.unwrap();
     assert_eq!(next.data.len(), 2);
     assert!(next.data.iter().all(|entry| !entry.available));
+    std::fs::create_dir(&root).unwrap();
+    pipeline.reconcile_directories().await.unwrap();
+    assert!(
+        service
+            .project_inventory(&q)
+            .unwrap()
+            .data
+            .iter()
+            .all(|entry| entry.available)
+    );
+    std::fs::remove_dir(&root).unwrap();
 }
 
 #[cfg(unix)]
@@ -248,6 +286,9 @@ fn review_cqrs_availability_does_not_spin_on_a_saturated_poll_driver() {
     let runtime = compio::runtime::Runtime::builder()
         .with_proactor(proactor)
         .build()
+        .unwrap();
+    runtime
+        .block_on(ReadPipeline::for_client(&store.client()).reconcile_directories())
         .unwrap();
     let (started, entered) = mpsc::channel();
     let (release, held) = mpsc::channel();
@@ -363,6 +404,10 @@ async fn inventory_ports_recorded_session_counts_availability_search_and_forget_
             Ok(())
         })
         .unwrap()
+        .await
+        .unwrap();
+    ReadPipeline::for_client(&store.client())
+        .reconcile_directories()
         .await
         .unwrap();
     let page = service.project_inventory(&query(50)).unwrap();

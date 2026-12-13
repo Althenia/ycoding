@@ -122,22 +122,26 @@ async fn offered(
     let catalogs = catalog::services(invocation, location).await?;
     let providers = catalogs.models.catalog().integrations();
     let registry = registry(invocation, location)?;
-    let mut integrations = Vec::new();
-    for provider in &providers {
-        if integrations
-            .iter()
-            .any(|item: &integration::Info| item.id == provider.integration_id)
-        {
-            continue;
+    ycoding_core::exec::spawn_read_blocking(move || {
+        let mut integrations = Vec::new();
+        for provider in &providers {
+            if integrations
+                .iter()
+                .any(|item: &integration::Info| item.id == provider.integration_id)
+            {
+                continue;
+            }
+            if let Some(integration) = registry
+                .get(provider.integration_id.as_lossless())
+                .map_err(|_| target::error(10, "Integration registry unavailable"))?
+            {
+                integrations.push(integration);
+            }
         }
-        if let Some(integration) = registry
-            .get(provider.integration_id.as_lossless())
-            .map_err(|_| target::error(10, "Integration registry unavailable"))?
-        {
-            integrations.push(integration);
-        }
-    }
-    Ok((registry, integrations, providers))
+        Ok((registry, integrations, providers))
+    })
+    .await
+    .map_err(|_| target::error(10, "Integration registry unavailable"))?
 }
 
 async fn list(

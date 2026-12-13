@@ -14,7 +14,7 @@ use ycoding_core::{
     platform::{git::Service as Git, shell::Shell, worktree},
     resources::{config::Roots, tool_output_store},
     session::{
-        cleanups::Cleanups,
+        cleanups::{Cleanups, DirectoryLeases},
         retention::Settings,
         revert::Snapshots,
         runner::Clock,
@@ -25,7 +25,7 @@ use ycoding_schema::session;
 use ycoding_store::{
     Client, KeyPart, Metadata, Options, Store,
     native::{DatabaseKind, catalog},
-    project::{Directory, DirectoryTable, Project, ProjectTable},
+    project::{Directory, DirectoryTable, Project, ProjectTable, Workspace, WorkspaceTable},
     resources::{Shell as ShellRow, ShellTable},
     session::SessionTable,
     tuple_key,
@@ -113,11 +113,15 @@ impl Fixture {
     }
 
     fn cleanups(&self) -> Cleanups {
+        self.cleanups_with(self.client())
+    }
+
+    fn cleanups_with(&self, client: Client) -> Cleanups {
         let active = self.active.clone();
         let loaded = self.loaded.clone();
         let settings = self.settings.clone();
         Cleanups::new(
-            self.client(),
+            client,
             Arc::new(tool_output_store::Store::new(&self.roots)),
             self.clock.clone(),
             Arc::new(move || active.lock().unwrap().clone()),
@@ -131,6 +135,23 @@ impl Fixture {
     fn cutoff(&self) -> SystemTime {
         let days = self.settings.lock().unwrap().days.max(1) as u64;
         self.clock.system_time() - Duration::from_secs(days * 86_400)
+    }
+
+    fn managed(&self, name: &str) -> ycoding_core::platform::git::Repository {
+        let main = self.temp.0.join("main");
+        if !main.exists() {
+            init_repo(&main);
+            insert_project(&self.store, "prj_main", &main);
+            fs::write(main.join(".git/info/exclude"), "local/\n").unwrap();
+        }
+        let repo = self.git.discover(&main).unwrap().unwrap();
+        let wt = worktree::create_managed(&self.git, &repo, &self.roots.data, name).unwrap();
+        age_managed_worktree(
+            &self.git,
+            &wt.worktree,
+            self.cutoff() - Duration::from_secs(1),
+        );
+        wt
     }
 }
 
@@ -600,10 +621,997 @@ async fn snapshots_cleanup_protects_referenced_worktrees_and_loaded_directories_
     assert_eq!(f.client().active_snapshots(), 0);
 }
 
+#[compio::test]
+async fn housekeeping_snapshot_sweep_counts_distinct_session_directories() {
+    let f = Fixture::new();
+    let old = f.cutoff() - Duration::from_secs(1);
+    let shared = f.temp.0.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    insert_project(&f.store, "prj_shared", &f.temp.0);
+    for page in 0..21 {
+        let path = shared.to_str().unwrap().to_owned();
+        f.store
+            .submit(move |tx| {
+                for n in 0..100 {
+                    let mut row = support::record(&format!("ses_shared_{page}_{n}"));
+                    row.project_id = "prj_shared".into();
+                    row.directory = path.as_str().into();
+                    SessionTable::put(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let live = snapshot_directory(&f.roots.data, "prj_shared", &shared);
+    let orphan = snapshot_directory(&f.roots.data, "prj_shared", &f.temp.0.join("orphan"));
+    for path in [&live, &orphan] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        age_tree(path, old);
+    }
+    let client = f.client();
+    let index = ycoding_core::session::index::SessionIndex::for_client(&client);
+    assert_eq!(index.snapshot().unwrap().len(), 2100);
+    assert_eq!(f.cleanups().snapshots().await.unwrap(), 1);
+    assert!(!orphan.exists());
+    fs::create_dir_all(&orphan).unwrap();
+    age_tree(&orphan, old);
+    let reads = client.read_statement(16);
+    assert_eq!(
+        f.cleanups_with(reads.client().clone())
+            .snapshots()
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(live.join("HEAD").exists());
+    assert!(!orphan.exists());
+    assert!(!reads.usage().tables.contains_key("session"));
+    assert_eq!(client.active_snapshots(), 0);
+}
+
+async fn distinct_sessions(f: &Fixture) {
+    for page in 0..42 {
+        let base = f.temp.0.join("zz-inventory");
+        f.store
+            .submit(move |tx| {
+                for i in 0..100 {
+                    let id = format!("ses_distinct_{page}_{i}");
+                    let mut row = support::record(&id);
+                    row.project_id = "prj_main".into();
+                    row.directory = base.join(id).to_str().unwrap().into();
+                    SessionTable::put(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_revalidates_first_page_aliases_without_a_store_change() {
+    retarget_first_page(|alias, main| {
+        std::os::unix::fs::symlink(main, alias).unwrap();
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_revalidates_an_ordinary_directory_replaced_by_a_symlink() {
+    retarget_first_page(|alias, _| fs::create_dir(alias).unwrap()).await;
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_revalidates_an_absent_directory_replaced_by_a_symlink() {
+    retarget_first_page(|_, _| {}).await;
+}
+
+#[cfg(unix)]
+async fn retarget_first_page(setup: impl FnOnce(&Path, &Path)) {
+    let f = Fixture::new();
+    let candidate = f.managed("retargeted").worktree;
+    let snapshot = snapshot_directory(&f.roots.data, "prj_main", &candidate);
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    age_tree(&snapshot, f.cutoff() - Duration::from_secs(1));
+    let alias = f.temp.0.join("aa-alias");
+    setup(&alias, &f.temp.0.join("main"));
+    insert_session(&f.store, "ses_alias", "prj_main", &alias);
+    distinct_sessions(&f).await;
+    let client = f.client();
+    let index = ycoding_core::session::index::SessionIndex::for_client(&client);
+    assert_eq!(index.snapshot().unwrap().orders.by_directory.len(), 4201);
+    let cleanups = f.cleanups();
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert_eq!(cleanups.snapshots().await.unwrap(), 0);
+    if alias.is_symlink() {
+        fs::remove_file(&alias).unwrap();
+    } else if alias.exists() {
+        fs::remove_dir(&alias).unwrap();
+    }
+    std::os::unix::fs::symlink(&candidate, &alias).unwrap();
+    for _ in 0..4 {
+        let worktrees = cleanups.worktrees().await.unwrap();
+        let snapshots = cleanups.snapshots().await.unwrap();
+        assert_eq!(
+            (worktrees, snapshots),
+            (0, 0),
+            "cached alias target was stale"
+        );
+        assert!(alias.join("README.md").is_file());
+        assert!(snapshot.join("HEAD").is_file());
+        assert_eq!(client.active_snapshots(), 0);
+    }
+}
+
+#[compio::test]
+async fn housekeeping_preserves_linked_snapshot_after_nested_directory_disappears() {
+    let f = Fixture::new();
+    let main = f.temp.0.join("main");
+    init_repo(&main);
+    insert_project(&f.store, "prj_main", &main);
+    let linked = f.temp.0.join("linked");
+    run_git(
+        &main,
+        &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+    );
+    let nested = linked.join("nested");
+    fs::create_dir(&nested).unwrap();
+    insert_session(&f.store, "ses_nested", "prj_main", &nested);
+    let directory = nested.clone();
+    f.store
+        .submit(move |tx| {
+            DirectoryTable::insert(
+                tx,
+                &Directory {
+                    project_id: "prj_main".into(),
+                    directory: directory.to_str().unwrap().into(),
+                    type_: None,
+                    strategy: None,
+                    time_created: 1,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let snapshots = GitSnapshots::new(
+        f.git.clone(),
+        f.roots.data.clone(),
+        "prj_main".into(),
+        linked.clone(),
+        nested.clone(),
+        true,
+    );
+    let tree = snapshots.capture().unwrap();
+    let target = snapshot_directory(&f.roots.data, "prj_main", &linked);
+    age_tree(&target, f.cutoff() - Duration::from_secs(1));
+    fs::remove_dir(&nested).unwrap();
+    assert_eq!(
+        f.cleanups().snapshots().await.unwrap(),
+        0,
+        "linked Git root lost with nested directory"
+    );
+    assert!(target.join("HEAD").is_file());
+    assert!(snapshots.files(&tree, &tree).unwrap().is_empty());
+    assert_eq!(f.client().active_snapshots(), 0);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_deduplicates_evidence_for_513_paths_under_one_symlink() {
+    let f = Fixture::new();
+    let live = f.managed("live").worktree;
+    let orphan = f.managed("orphan").worktree;
+    let alias = f.temp.0.join("alias");
+    std::os::unix::fs::symlink(&live, &alias).unwrap();
+    f.store
+        .submit(move |tx| {
+            for i in 0..513 {
+                DirectoryTable::insert(
+                    tx,
+                    &Directory {
+                        project_id: "prj_main".into(),
+                        directory: alias.join(i.to_string()).to_str().unwrap().into(),
+                        type_: None,
+                        strategy: None,
+                        time_created: 1,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    recorded_orphans(&f, &[live], &orphan, 3).await;
+}
+
+#[compio::test]
+async fn housekeeping_resumes_distinct_session_directories_and_restarts_on_changed_references() {
+    let f = Fixture::new();
+    let live = f.managed("live").worktree;
+    let late = f.managed("late").worktree;
+    let orphan = f.managed("orphan").worktree;
+    insert_session(&f.store, "ses_live", "prj_main", &live);
+    distinct_sessions(&f).await;
+    let snapshot = |path: &Path| {
+        if path == orphan {
+            return f.roots.data.join("snapshot/prj_main").join("f".repeat(40));
+        }
+        snapshot_directory(&f.roots.data, "prj_main", path)
+    };
+    for path in [&live, &late, &orphan] {
+        let target = snapshot(path);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        age_tree(&target, f.cutoff() - Duration::from_secs(1));
+    }
+    let client = f.client();
+    let index = ycoding_core::session::index::SessionIndex::for_client(&client);
+    assert_eq!(index.snapshot().unwrap().orders.by_directory.len(), 4201);
+    let reads = client.read_statement(128);
+    let cleanups = f.cleanups_with(reads.client().clone());
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert_eq!(cleanups.snapshots().await.unwrap(), 0);
+    assert_eq!(client.active_snapshots(), 0);
+    insert_session(&f.store, "ses_late", "prj_main", &late);
+    let mut removed = (0, 0);
+    for _ in 0..4 {
+        let sweep = cleanups.clone();
+        removed.0 += sweep.worktrees().await.unwrap();
+        removed.1 += sweep.snapshots().await.unwrap();
+        for path in [&live, &late] {
+            assert!(path.join("README.md").is_file());
+            assert!(snapshot(path).join("HEAD").is_file());
+        }
+        assert_eq!(client.active_snapshots(), 0);
+        if removed == (1, 1) {
+            break;
+        }
+    }
+    assert!(!reads.usage().tables.contains_key("session"));
+    assert_eq!(removed, (1, 1), "bounded sweeps must reach both orphans");
+    assert!(!orphan.exists());
+    assert!(!snapshot(&orphan).exists());
+}
+
+#[compio::test]
+async fn housekeeping_reaches_orphans_after_2048_recorded_directories_without_sessions() {
+    let f = Fixture::new();
+    let recorded = f.managed("recorded").worktree;
+    let orphan = f.managed("orphan").worktree;
+    let path = recorded.clone();
+    let base = f.temp.0.join("inventory");
+    f.store
+        .submit(move |tx| {
+            for i in 0..2048 {
+                let directory = if i == 2047 {
+                    path.clone()
+                } else {
+                    base.join(i.to_string())
+                };
+                DirectoryTable::insert(
+                    tx,
+                    &Directory {
+                        project_id: "prj_main".into(),
+                        directory: directory.to_str().unwrap().into(),
+                        type_: None,
+                        strategy: None,
+                        time_created: 1,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    recorded_orphans(&f, &[recorded], &orphan, 3).await;
+}
+
+#[compio::test]
+async fn housekeeping_resumes_inside_project_sandboxes_and_across_workspace_pages() {
+    let f = Fixture::new();
+    let sandbox = f.managed("sandbox").worktree;
+    let workspace = f.managed("workspace").worktree;
+    let orphan = f.managed("orphan").worktree;
+    let sandbox_dir = sandbox.clone();
+    let workspace_dir = workspace.clone();
+    let base = f.temp.0.join("inventory");
+    f.store
+        .submit(move |tx| {
+            let key = tuple_key(&[KeyPart::String(&"prj_main".into())]);
+            let mut project = tx.get::<ProjectTable>(&key)?.unwrap();
+            project.sandboxes = (0..4100)
+                .map(|i| base.join(i.to_string()).to_str().unwrap().into())
+                .collect();
+            project.sandboxes.push(sandbox_dir.to_str().unwrap().into());
+            ProjectTable::put(tx, &project)?;
+            for i in 0..3300 {
+                let directory = if i == 3299 {
+                    workspace_dir.clone()
+                } else {
+                    base.join(i.to_string())
+                };
+                WorkspaceTable::insert(
+                    tx,
+                    &Workspace {
+                        id: format!("wrk_{i:04}").into(),
+                        type_: "local".into(),
+                        name: "workspace".into(),
+                        branch: None,
+                        directory: Some(directory.to_str().unwrap().into()),
+                        extra: None,
+                        project_id: "prj_main".into(),
+                        time_used: 0,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    recorded_orphans(&f, &[sandbox, workspace], &orphan, 8).await;
+}
+
+async fn recorded_orphans(f: &Fixture, protected: &[PathBuf], orphan: &Path, passes: usize) {
+    let snapshot = |path: &Path| snapshot_directory(&f.roots.data, "prj_main", path);
+    for path in protected.iter().map(PathBuf::as_path).chain([orphan]) {
+        let target = snapshot(path);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        age_tree(&target, f.cutoff() - Duration::from_secs(1));
+    }
+    let client = f.client();
+    let index = ycoding_core::session::index::SessionIndex::for_client(&client);
+    assert!(index.snapshot().unwrap().orders.by_directory.is_empty());
+    let cleanups = f.cleanups();
+    let mut removed = (0, 0);
+    for _ in 0..passes {
+        if removed.0 == 0 {
+            removed.0 += cleanups.worktrees().await.unwrap();
+        }
+        if removed.1 == 0 {
+            removed.1 += cleanups.snapshots().await.unwrap();
+        }
+        for path in protected {
+            assert!(path.join("README.md").is_file());
+            assert!(snapshot(path).join("HEAD").is_file());
+        }
+        assert_eq!(client.active_snapshots(), 0);
+        if removed == (1, 1) {
+            break;
+        }
+    }
+    assert_eq!(
+        removed,
+        (1, 1),
+        "recorded directories starved orphan cleanup"
+    );
+    assert!(!orphan.exists());
+    assert!(!snapshot(orphan).exists());
+}
+
 fn age_managed_worktree(git: &Git, wt_path: &Path, time: SystemTime) {
     let repo = git.discover(wt_path).unwrap().unwrap();
     age_tree(&repo.git_directory, time);
     age_tree(wt_path, time);
+}
+
+#[compio::test]
+async fn housekeeping_preserves_nested_ignored_content_even_when_git_reports_clean() {
+    let f = Fixture::new();
+    let old = f.cutoff() - Duration::from_secs(1);
+    let mut files = Vec::new();
+    for (name, modified) in [("fresh", f.cutoff()), ("old", old)] {
+        let wt = f.managed(name);
+        let file = wt.worktree.join("local/nested/notes");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "not reproducible").unwrap();
+        age_tree(&wt.worktree, old);
+        set_modified(&file, modified);
+        assert!(
+            run_git(
+                &wt.worktree,
+                &["--no-optional-locks", "status", "--porcelain"]
+            )
+            .is_empty()
+        );
+        files.push(file);
+    }
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    for file in files {
+        assert_eq!(fs::read_to_string(file).unwrap(), "not reproducible");
+    }
+}
+
+#[compio::test]
+async fn housekeeping_rejects_hidden_edits_active_operations_and_unverified_metadata() {
+    let f = Fixture::new();
+    let old = f.cutoff() - Duration::from_secs(1);
+    let dirty = f.managed("dirty");
+    let hidden = f.managed("hidden");
+    run_git(
+        &hidden.worktree,
+        &["update-index", "--assume-unchanged", "README.md"],
+    );
+    for wt in [&dirty, &hidden] {
+        fs::write(wt.worktree.join("README.md"), "local change").unwrap();
+        age_managed_worktree(&f.git, &wt.worktree, old);
+    }
+    let operation = f.managed("operation");
+    fs::create_dir(operation.git_directory.join("sequencer")).unwrap();
+    age_tree(&operation.git_directory, old);
+    let unknown = f.managed("unknown");
+    fs::write(unknown.git_directory.join("local-notes"), "keep").unwrap();
+    age_tree(&unknown.git_directory, old);
+    let mismatch = f.managed("mismatch");
+    run_git(&mismatch.worktree, &["branch", "-m", "renamed"]);
+    age_managed_worktree(&f.git, &mismatch.worktree, old);
+    let redirected = f.managed("redirected");
+    let backlink = redirected.git_directory.join("gitdir");
+    fs::write(&backlink, dirty.worktree.join(".git").to_str().unwrap()).unwrap();
+    age_tree(&redirected.git_directory, old);
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    assert_eq!(
+        fs::read_to_string(&backlink).unwrap(),
+        dirty.worktree.join(".git").to_str().unwrap()
+    );
+    for wt in [dirty, hidden, operation, unknown, mismatch, redirected] {
+        assert!(wt.worktree.is_dir() && wt.git_directory.is_dir());
+    }
+}
+
+#[compio::test]
+async fn housekeeping_targets_only_the_removed_worktrees_metadata() {
+    let f = Fixture::new();
+    let wt = f.managed("expired");
+    let main = f.temp.0.join("main");
+    let other = f.temp.0.join("unavailable");
+    run_git(
+        &main,
+        &["worktree", "add", "-b", "external", other.to_str().unwrap()],
+    );
+    let metadata = f.git.discover(&other).unwrap().unwrap().git_directory;
+    let before = fs::read(metadata.join("gitdir")).unwrap();
+    age_tree(&metadata, f.cutoff() - Duration::from_secs(1));
+    let offline = f.temp.0.join("offline");
+    fs::rename(&other, &offline).unwrap();
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 1);
+    assert!(!wt.worktree.exists() && !wt.git_directory.exists());
+    assert!(metadata.is_dir(), "pruned an unrelated worktree");
+    assert_eq!(fs::read(metadata.join("gitdir")).unwrap(), before);
+    fs::rename(offline, &other).unwrap();
+    assert_eq!(
+        run_git(&other, &["branch", "--show-current"]).trim(),
+        "external"
+    );
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_reconciles_a_removed_checkout_when_git_cannot_finish_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let wt = f.managed("interrupted");
+    let row = Directory {
+        project_id: "prj_main".into(),
+        directory: wt.worktree.to_str().unwrap().into(),
+        type_: Some("copy".into()),
+        strategy: Some("git_worktree".into()),
+        time_created: 1,
+    };
+    let key = tuple_key(&[
+        KeyPart::String(&row.project_id),
+        KeyPart::String(&row.directory),
+    ]);
+    f.store
+        .submit(move |tx| DirectoryTable::insert(tx, &row))
+        .unwrap()
+        .await
+        .unwrap();
+    let leases = DirectoryLeases::default();
+    let (record, held) = std::sync::mpsc::channel();
+    f.client().observe_projections({
+        let leases = leases.clone();
+        let root = wt.worktree.clone();
+        let copy = key.clone();
+        move |_, keys, _, _| {
+            if keys.iter().any(|(_, key)| key == &copy) {
+                record.send(leases.try_remove(&root).is_none()).unwrap();
+            }
+            true
+        }
+    });
+    let cleanups = f.cleanups().with_directory_leases(leases.clone());
+    let parent = wt.git_directory.parent().unwrap();
+    let previous = fs::metadata(parent).unwrap().permissions();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = cleanups.worktrees().await;
+    fs::set_permissions(parent, previous).unwrap();
+    assert!(!wt.worktree.exists());
+    assert_eq!(
+        result.unwrap(),
+        1,
+        "Git removed the checkout before failing"
+    );
+    assert!(
+        held.try_recv().unwrap(),
+        "lease released before copy commit"
+    );
+    assert!(leases.try_remove(&wt.worktree).is_some());
+    assert!(
+        f.client()
+            .snapshot()
+            .unwrap()
+            .get::<DirectoryTable>(&key)
+            .unwrap()
+            .is_none()
+    );
+    if wt.git_directory.exists() {
+        assert!(fs::read_dir(&wt.git_directory).unwrap().next().is_none());
+        let loaded = leases.load(&wt.worktree).unwrap();
+        assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+        assert!(wt.git_directory.exists());
+        drop(loaded);
+        assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+        assert!(
+            !wt.git_directory.exists(),
+            "lost the deferred metadata identity"
+        );
+        assert_eq!(
+            run_git(
+                &wt.common_directory,
+                &["rev-parse", "refs/heads/interrupted"]
+            ),
+            run_git(&wt.common_directory, &["rev-parse", "refs/heads/main"])
+        );
+    }
+    assert_eq!(f.client().active_snapshots(), 0);
+}
+
+#[compio::test]
+async fn housekeeping_rechecks_the_tree_after_concurrent_activity() {
+    let f = Fixture::new();
+    let wt = f.managed("concurrent");
+    let nested = wt.worktree.join("local/new");
+    let calls = AtomicU64::new(0);
+    let cleanups = f.cleanups().with_loaded_directories(Arc::new({
+        let nested = nested.clone();
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                fs::create_dir_all(nested.parent().unwrap()).unwrap();
+                fs::write(&nested, "arrived during cleanup").unwrap();
+            }
+            Vec::new()
+        }
+    }));
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert_eq!(
+        fs::read_to_string(nested).unwrap(),
+        "arrived during cleanup"
+    );
+}
+
+#[compio::test]
+async fn housekeeping_writer_remains_available_and_new_references_veto_removal() {
+    for replace_copy in [true, false] {
+        let f = Fixture::new();
+        let wt = f.managed("reference");
+        let copy = Directory {
+            project_id: "prj_main".into(),
+            directory: wt.worktree.to_str().unwrap().into(),
+            type_: Some("copy".into()),
+            strategy: Some("git_worktree".into()),
+            time_created: 1,
+        };
+        let key = tuple_key(&[
+            KeyPart::String(&copy.project_id),
+            KeyPart::String(&copy.directory),
+        ]);
+        f.store
+            .submit({
+                let copy = copy.clone();
+                move |tx| DirectoryTable::insert(tx, &copy)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let client = f.client();
+        let calls = AtomicU64::new(0);
+        let subdir = wt.worktree.join("new-session");
+        let cleanups = f.cleanups().with_loaded_directories(Arc::new(move || {
+            assert_eq!(client.active_snapshots(), 0);
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                let mut row = support::record("ses_new");
+                row.project_id = "prj_main".into();
+                row.directory = subdir.to_str().unwrap().into();
+                let mut replacement = copy.clone();
+                replacement.time_created += 1;
+                client
+                    .submit(move |tx| {
+                        if replace_copy {
+                            return DirectoryTable::put(tx, &replacement);
+                        }
+                        SessionTable::put(tx, &row)
+                    })
+                    .unwrap()
+                    .wait_timeout(Duration::from_secs(2))
+                    .expect("interactive write blocked")
+                    .unwrap();
+            }
+            Vec::new()
+        }));
+        assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+        assert!(wt.worktree.is_dir());
+        let row = f
+            .client()
+            .snapshot()
+            .unwrap()
+            .get::<DirectoryTable>(&key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.time_created, if replace_copy { 2 } else { 1 });
+        assert_eq!(f.client().active_snapshots(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_does_not_remove_a_same_path_replacement_after_verification() {
+    let f = Fixture::new();
+    let wt = f.managed("replaced");
+    let old = f.cutoff() - Duration::from_secs(1);
+    let previous = f.temp.0.join("withdrawn");
+    let calls = AtomicU64::new(0);
+    let cleanups = f.cleanups().with_loaded_directories(Arc::new({
+        let path = wt.worktree.clone();
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                fs::rename(&path, &previous).unwrap();
+                fs::create_dir(&path).unwrap();
+                for name in [".git", "README.md"] {
+                    fs::copy(previous.join(name), path.join(name)).unwrap();
+                }
+                age_tree(&path, old);
+            }
+            Vec::new()
+        }
+    }));
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert!(wt.worktree.join("README.md").is_file());
+    assert!(wt.git_directory.is_dir());
+}
+
+#[compio::test]
+async fn housekeeping_excludes_an_initializer_after_the_last_loaded_observation() {
+    let f = Fixture::new();
+    let wt = f.managed("initializing");
+    let leases = DirectoryLeases::default();
+    let held = Arc::new(Mutex::new(None));
+    let calls = AtomicU64::new(0);
+    let cleanups = f
+        .cleanups()
+        .with_directory_leases(leases.clone())
+        .with_loaded_directories(Arc::new({
+            let directory = wt.worktree.join("nested");
+            let held = held.clone();
+            move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                    *held.lock().unwrap() = Some(leases.load(&directory).unwrap());
+                }
+                Vec::new()
+            }
+        }));
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert!(wt.worktree.join("README.md").is_file());
+    assert!(held.lock().unwrap().take().is_some());
+    assert_eq!(cleanups.worktrees().await.unwrap(), 1);
+    assert!(!wt.worktree.exists());
+}
+
+#[compio::test]
+async fn housekeeping_protects_an_arrival_during_the_final_git_round() {
+    let f = Fixture::new();
+    let wt = f.managed("late-load");
+    let calls = AtomicU64::new(0);
+    let cleanups = f.cleanups().with_loaded_directories(Arc::new({
+        let path = wt.worktree.clone();
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) >= 2 {
+                return vec![path.clone()];
+            }
+            Vec::new()
+        }
+    }));
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert!(wt.worktree.exists());
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_never_runs_a_clean_filter_inside_destructive_git_removal() {
+    let f = Fixture::new();
+    let wt = f.managed("filtered");
+    let marker = f.temp.0.join("checks");
+    fs::write(
+        wt.common_directory.join("info/attributes"),
+        "README.md filter=write-local\n",
+    )
+    .unwrap();
+    run_git(
+        &wt.worktree,
+        &[
+            "config",
+            "filter.write-local.clean",
+            &format!(
+                "echo invoked >> '{0}'; if test $(wc -l < '{0}') -ge 3; then mkdir -p local && echo keep > local/unrecorded; fi; cat",
+                marker.display()
+            ),
+        ],
+    );
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    assert!(wt.worktree.is_dir() && wt.git_directory.is_dir());
+    assert!(fs::read_to_string(marker).unwrap().lines().count() < 3);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_skips_unsafe_permissions_and_symlink_boundaries() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let permissive = f.managed("permissions");
+    fs::set_permissions(
+        permissive.worktree.join("README.md"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    let linked = f.managed("linked");
+    let outside = f.temp.0.join("outside");
+    fs::write(&outside, "keep").unwrap();
+    fs::create_dir(linked.worktree.join("local")).unwrap();
+    symlink(&outside, linked.worktree.join("local/link")).unwrap();
+    age_tree(&linked.worktree, f.cutoff() - Duration::from_secs(1));
+    let alias = linked.worktree.with_file_name("alias");
+    symlink(&linked.worktree, &alias).unwrap();
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    assert!(permissive.worktree.exists() && alias.is_symlink());
+    assert!(linked.worktree.join("local/link").is_symlink());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_resolves_session_aliases_and_rechecks_new_loaded_descendants() {
+    let f = Fixture::new();
+    let wt = f.managed("alias");
+    let alias = f.temp.0.join("other-name");
+    std::os::unix::fs::symlink(&wt.worktree, &alias).unwrap();
+    insert_session(&f.store, "ses_alias", "prj_main", &alias.join("missing"));
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    assert!(wt.worktree.exists());
+    delete_session(&f.store, "ses_alias");
+    let calls = AtomicU64::new(0);
+    let cleanups = f.cleanups().with_loaded_directories(Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Vec::new();
+        }
+        vec![alias.join("new-location")]
+    }));
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert!(wt.worktree.exists());
+}
+
+#[compio::test]
+async fn housekeeping_stale_copy_transaction_rejects_a_post_removal_session_without_scanning() {
+    post_removal_session(true).await;
+}
+
+#[compio::test]
+async fn housekeeping_revalidates_deferred_copy_after_unrelated_session_write() {
+    post_removal_session(false).await;
+}
+
+async fn post_removal_session(protects_removed: bool) {
+    let f = Fixture::new();
+    let first = f.managed("candidate-a").worktree;
+    let second = f.managed("candidate-b").worktree;
+    let main = f.temp.0.join("main");
+    f.store
+        .submit({
+            let first = first.clone();
+            let second = second.clone();
+            move |tx| {
+                for wt in [first, second] {
+                    DirectoryTable::insert(
+                        tx,
+                        &Directory {
+                            project_id: "prj_main".into(),
+                            directory: wt.to_str().unwrap().into(),
+                            type_: Some("copy".into()),
+                            strategy: Some("git_worktree".into()),
+                            time_created: 1,
+                        },
+                    )?;
+                }
+                for id in 0..250 {
+                    let mut row = support::record(&format!("ses_inventory_{id}"));
+                    row.project_id = "prj_main".into();
+                    row.directory = main.to_str().unwrap().into();
+                    SessionTable::put(tx, &row)?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let client = f.client();
+    let index = ycoding_core::session::index::SessionIndex::for_client(&client);
+    assert_eq!(index.snapshot().unwrap().len(), 250);
+    let reads = client.read_statement(16);
+    let cleanups = f
+        .cleanups_with(reads.client().clone())
+        .with_loaded_directories(Arc::new({
+            let first = first.clone();
+            let second = second.clone();
+            let injected = std::sync::atomic::AtomicBool::new(false);
+            move || {
+                if first.exists() != second.exists() {
+                    let (removed, survivor) = if first.exists() {
+                        (&second, &first)
+                    } else {
+                        (&first, &second)
+                    };
+                    if injected.swap(true, Ordering::SeqCst) {
+                        return vec![survivor.clone()];
+                    }
+                    let mut row = support::record("ses_late");
+                    row.project_id = "prj_main".into();
+                    let parent = if protects_removed { removed } else { survivor };
+                    row.directory = parent.join("nested").to_str().unwrap().into();
+                    client
+                        .submit(move |tx| SessionTable::put(tx, &row))
+                        .unwrap()
+                        .wait_timeout(Duration::from_secs(2))
+                        .expect("writer stalled")
+                        .unwrap();
+                }
+                Vec::new()
+            }
+        }));
+    assert_eq!(cleanups.worktrees().await.unwrap(), 1);
+    assert_ne!(first.exists(), second.exists());
+    assert_eq!(index.snapshot().unwrap().len(), 251);
+    assert!(!reads.usage().tables.contains_key("session"));
+    let (removed, survivor) = if first.exists() {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let key = tuple_key(&[
+        KeyPart::String(&"prj_main".into()),
+        KeyPart::String(&removed.to_str().unwrap().into()),
+    ]);
+    assert!(
+        f.client()
+            .snapshot()
+            .unwrap()
+            .get::<DirectoryTable>(&key)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(cleanups.worktrees().await.unwrap(), 0);
+    assert_eq!(
+        f.client()
+            .snapshot()
+            .unwrap()
+            .get::<DirectoryTable>(&key)
+            .unwrap()
+            .is_some(),
+        protects_removed,
+        "the next sweep must revalidate the exact absent checkout, not discard it on a version mismatch"
+    );
+    assert!(survivor.join("README.md").is_file());
+    assert!(!reads.usage().tables.contains_key("session"));
+    assert_eq!(f.client().active_snapshots(), 0);
+}
+
+#[compio::test]
+async fn housekeeping_interruption_cancels_pending_removal() {
+    let f = Fixture::new();
+    let wt = f.managed("interrupt");
+    let (entered, ready) = futures_channel::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let (alive, finished) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(Some((entered, wait)));
+    let calls = AtomicU64::new(0);
+    let cleanups = f.cleanups().with_loaded_directories(Arc::new(move || {
+        let _hold = &alive;
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            let (entered, wait) = gate.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Vec::new()
+    }));
+    match futures_util::future::select(Box::pin(cleanups.worktrees()), ready).await {
+        futures_util::future::Either::Right((Ok(()), work)) => drop(work),
+        _ => panic!("cleanup never reached the final gate"),
+    }
+    drop(cleanups);
+    resume.send(()).unwrap();
+    assert_eq!(
+        finished.recv_timeout(Duration::from_secs(5)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(
+        wt.worktree.is_dir(),
+        "worker removed the tree after cancellation"
+    );
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 1);
+}
+
+#[compio::test]
+async fn housekeeping_does_not_partially_delete_an_oversize_tree() {
+    let f = Fixture::new();
+    let task = f.roots.data.join("tasks/oversize");
+    fs::create_dir_all(&task).unwrap();
+    for index in 0..4200 {
+        File::create(task.join(index.to_string())).unwrap();
+    }
+    age_tree(&task, f.cutoff() - Duration::from_secs(1));
+    assert_eq!(f.cleanups().tasks().await.unwrap(), 0);
+    assert_eq!(fs::read_dir(&task).unwrap().count(), 4200);
+    assert_eq!(f.client().active_snapshots(), 0);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn housekeeping_deadline_reaps_a_stalled_git_filter_without_removal() {
+    let f = Fixture::new();
+    let wt = f.managed("stalled");
+    let marker = f.temp.0.join("filter-pid");
+    fs::write(
+        wt.common_directory.join("info/attributes"),
+        "README.md filter=stall\n",
+    )
+    .unwrap();
+    run_git(
+        &wt.worktree,
+        &[
+            "config",
+            "filter.stall.clean",
+            &format!("echo $$ > '{}'; exec sleep 6", marker.display()),
+        ],
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(f.cleanups().worktrees().await.unwrap(), 0);
+    let pid = fs::read_to_string(marker)
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "Git overran the pass deadline"
+    );
+    assert!(wt.worktree.is_dir());
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(f.client().active_snapshots(), 0);
 }
 
 #[compio::test]

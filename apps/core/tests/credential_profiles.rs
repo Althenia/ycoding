@@ -537,3 +537,34 @@ async fn service_shutdown_cancels_and_joins_inflight_refresh_without_replay() {
     assert_eq!(result, Err(Error::UnknownOutcome));
     assert_eq!(service.get(old.id()).unwrap().unwrap(), old);
 }
+
+#[compio::test]
+async fn isolated_integration_reads_visit_only_the_selected_profiles() {
+    let store = store();
+    let service = Service::new(store.client());
+    for idx in 0..16 {
+        service
+            .create(
+                format!("id-{idx}").into(),
+                format!("integration-{idx}").into(),
+                None,
+                key("fixture"),
+                idx,
+            )
+            .await
+            .unwrap();
+    }
+    let statement = store.read_statement(8);
+    let scoped = Service::new(statement.client().clone());
+    let profiles = scoped.list(&"integration-8".into()).unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].id().as_str(), Some("id-8"));
+    assert_eq!(
+        statement.usage().tables,
+        std::collections::BTreeMap::from([
+            ("credential", 1),
+            ("credential_integration_created_idx", 1)
+        ])
+    );
+    store.shutdown().unwrap();
+}

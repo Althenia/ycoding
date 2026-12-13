@@ -2,6 +2,7 @@ use std::{ops::Bound, path::PathBuf, sync::Arc};
 use ycoding_core::{
     resources::{agent, attachment_store, catalog::Catalog, credential, model},
     session::{
+        cleanups::DirectoryLeases,
         run_coordinator::Coordinator,
         runner::{self, Local},
         store::Service,
@@ -36,6 +37,7 @@ struct Fixture {
     db: Store,
     root: PathBuf,
     runner: Local,
+    leases: DirectoryLeases,
 }
 impl Fixture {
     async fn new() -> Self {
@@ -133,7 +135,22 @@ impl Fixture {
             extensions: vec![],
             session_tools: None,
         });
-        Self { db, root, runner }
+        Self {
+            db,
+            root,
+            runner,
+            leases: DirectoryLeases::default(),
+        }
+    }
+    async fn move_to(
+        &self,
+        coordinator: &Coordinator,
+        id: &session::Id,
+        target: &location::Info,
+    ) -> Result<(), runner::IngressError> {
+        let path = std::path::Path::new(target.directory.as_lossless().as_str().unwrap());
+        let lease = self.leases.load(path).unwrap();
+        self.runner.move_to(coordinator, id, target, lease).await
     }
     fn events(&self) -> Vec<ycoding_store::session::Event> {
         let mut events = self
@@ -177,13 +194,12 @@ async fn no_op_and_same_project_moves_keep_agent_and_publish_only_the_move() {
     let fixture = Fixture::new().await;
     let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));
     fixture
-        .runner
         .move_to(&coordinator, &sid(), &destination("prj_one", "/project"))
         .await
         .unwrap();
     assert!(fixture.events().is_empty());
+    assert!(fixture.leases.loaded().is_empty());
     fixture
-        .runner
         .move_to(
             &coordinator,
             &sid(),
@@ -192,6 +208,7 @@ async fn no_op_and_same_project_moves_keep_agent_and_publish_only_the_move() {
         .await
         .unwrap();
     assert_eq!(fixture.events().len(), 1);
+    assert!(fixture.leases.loaded().is_empty());
     assert_eq!(fixture.events()[0].type_.as_str(), Some("session.moved.1"));
     assert_eq!(
         Service::new(fixture.db.client())
@@ -213,7 +230,7 @@ async fn move_waits_for_an_exclusive_session_transition_before_changing_placemen
     let id = sid();
     let held = coordinator.transition(&id).await.unwrap();
     let target = destination("prj_one", "/project/new");
-    let mut moving = std::pin::pin!(fixture.runner.move_to(&coordinator, &id, &target));
+    let mut moving = std::pin::pin!(fixture.move_to(&coordinator, &id, &target));
     let started =
         std::future::poll_fn(|context| std::task::Poll::Ready(moving.as_mut().poll(context))).await;
     fixture.db.submit(|_| Ok(())).unwrap().await.unwrap();
@@ -222,9 +239,42 @@ async fn move_waits_for_an_exclusive_session_transition_before_changing_placemen
         "Move changed placement during an exclusive Session transition"
     );
     assert!(started.is_pending());
+    assert_eq!(fixture.leases.loaded().len(), 1);
     drop(held);
     moving.await.unwrap();
+    assert!(fixture.leases.loaded().is_empty());
     assert_eq!(fixture.events()[0].type_.as_str(), Some("session.moved.1"));
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn dropping_a_move_before_the_writer_claims_it_preserves_placement() {
+    let fixture = Fixture::new().await;
+    let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));
+    let id = sid();
+    let target = destination("prj_one", "/project/new");
+    let (entered, blocked) = futures_channel::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let writer = fixture
+        .db
+        .submit(move |_| {
+            entered.send(()).unwrap();
+            gate.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    blocked.await.unwrap();
+    let mut moving = Box::pin(fixture.move_to(&coordinator, &id, &target));
+    assert!(futures_util::poll!(&mut moving).is_pending());
+    drop(moving);
+    let queued = fixture.leases.loaded().len();
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    fixture.db.submit(|_| Ok(())).unwrap().await.unwrap();
+    assert_eq!(queued, 1, "move was not queued at cancellation");
+    assert!(fixture.leases.loaded().is_empty());
+    assert!(fixture.events().is_empty());
     coordinator.shutdown().await.unwrap();
 }
 
@@ -233,7 +283,6 @@ async fn move_subpath_is_lexically_relative_even_when_the_project_has_another_pa
     let fixture = Fixture::new().await;
     let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));
     fixture
-        .runner
         .move_to(
             &coordinator,
             &sid(),

@@ -205,6 +205,53 @@ async fn websocket_pair_with_options(
 }
 
 #[compio::test]
+async fn qmux_unread_streams_leave_control_and_late_stream_credit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}{LOCAL_PATH}", listener.local_addr().unwrap());
+    let (sender, receiver) = join(dial_qmux(&url, &[]), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        accept_qmux(socket).await
+    })
+    .await;
+    let sender = sender.unwrap();
+    let receiver = receiver.unwrap();
+    let mut control = sender.open_uni().await.unwrap();
+    control.set_priority(255);
+    control.write_all(b"ready").await.unwrap();
+    let mut live = receiver.accept_uni().await.unwrap();
+    assert_eq!(live.read_chunk(5).await.unwrap().unwrap(), &b"ready"[..]);
+    let mut held = Vec::new();
+    let payload = Bytes::from(vec![0x41; 4 * 1024 * 1024]);
+    for _ in 0..2 {
+        let mut stream = sender.open_uni().await.unwrap();
+        stream.set_priority(254);
+        assert!(
+            timeout(
+                Duration::from_millis(250),
+                stream.write_chunk(payload.clone())
+            )
+            .await
+            .is_err()
+        );
+        held.push((
+            stream,
+            timeout(WAIT, receiver.accept_uni()).await.unwrap().unwrap(),
+        ));
+    }
+    timeout(Duration::from_secs(1), async {
+        control.write_all(b"ping").await.unwrap();
+        assert_eq!(live.read_chunk(4).await.unwrap().unwrap(), &b"ping"[..]);
+        let mut sibling = sender.open_uni().await.unwrap();
+        sibling.write_all(b"late").await.unwrap();
+        let mut rx = receiver.accept_uni().await.unwrap();
+        assert_eq!(rx.read_chunk(4).await.unwrap().unwrap(), &b"late"[..]);
+    })
+    .await
+    .expect("two unread streams consumed the entire QMux connection grant");
+    drop(held);
+}
+
+#[compio::test]
 async fn qmux_returns_credit_when_finished_streams_are_dropped_unread() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}{LOCAL_PATH}", listener.local_addr().unwrap());

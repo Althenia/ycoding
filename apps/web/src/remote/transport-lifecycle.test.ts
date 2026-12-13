@@ -1,0 +1,587 @@
+import { expect, test } from "bun:test"
+import { decodeStrict, encodeStrict, FrameSchema, LedgerClass, WireLimit } from "@ycoding-ai/remote"
+import {
+  fillWindow,
+  fixtureSnapshot,
+  fixtureSourceEpoch,
+  transportFixture,
+  type BinarySocket,
+} from "../../test/wire-peer"
+import type { RemoteTransport } from "./transport"
+
+type Fixture = ReturnType<typeof transportFixture>
+const activeTimers = (f: Fixture) => f.tasks.filter((task) => !task.cancelled)
+const log = (f: Fixture, sessionID: string) =>
+  f.transport.request("session.log", { sessionID, input: { after: 3, follow: false }, timeoutMs: 500 })
+
+async function subscribe(f: Fixture, sessionID: string) {
+  const result = await f.transport.request("event.subscribe", { sessionID })
+  if (result.status !== "ok" || !result.value || typeof result.value !== "object")
+    throw new Error("Subscription failed")
+  const id: unknown = Reflect.get(result.value, "subscription_id")
+  if (typeof id !== "string") throw new Error("Missing subscription")
+  return { sessionID, input: { subscription_id: id } }
+}
+
+test("500 open/close cycles leave no live sockets, observers or callbacks, including handshake cancellation", () => {
+  const f = transportFixture({ open: false })
+  for (let i = 0; i < 500; i++) {
+    f.transport.connect()
+    const socket = f.sockets[i]!
+    socket.open()
+    expect(f.transport.status().kind).toBe("open")
+    expect(f.sockets).toHaveLength(i + 1)
+    expect(socket.listeners.size).toBe(4)
+    expect(activeTimers(f)).toHaveLength(1)
+    f.transport.close()
+    expect(socket.readyState).toBe(socket.CLOSED)
+    expect(socket.closes).toHaveLength(1)
+    expect(socket.listeners.size).toBe(0)
+    expect(socket.moqClose?.code).toBe(1000)
+    expect(activeTimers(f)).toHaveLength(0)
+    expect(f.document.listeners.size + f.window.listeners.size).toBe(0)
+  }
+  f.transport.connect()
+  const pending = f.sockets.at(-1)!
+  f.transport.close()
+  pending.callbacks.get("open")!(new Event("open"))
+  expect(pending.readyState).toBe(pending.CLOSED)
+  expect(pending.listeners.size).toBe(0)
+  expect(pending.sent).toHaveLength(0)
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("500 live track lifetimes with 200 overlapping Session switches retain only the selected hydration", async () => {
+  const f = transportFixture({
+    mode: "tracks",
+    handler(request, dispatch, socket) {
+      if (request.operation !== "session.snapshot" || !request.sessionID) throw new Error("Unexpected request")
+      socket.result(dispatch, fixtureSnapshot(request.sessionID))
+    },
+  })
+  const socket = f.sockets[0]!
+  let previous: Awaited<ReturnType<typeof subscribe>> | undefined
+  try {
+    for (let i = 0; i < 500; i++) {
+      const sessionID = `ses_switch_${i}`
+      const selected = await subscribe(f, sessionID)
+      expect(socket.activeTracks.size).toBe(previous ? 2 : 1)
+      if (previous) expect((await f.transport.request("event.unsubscribe", previous)).status).toBe("ok")
+      const event = {
+        id: `evt_${i}`,
+        type: "session.status",
+        created: i + 1,
+        sourceEpoch: fixtureSourceEpoch,
+        data: { sessionID, status: { type: "busy" } },
+      }
+      socket.events(sessionID, [event])
+      expect(f.batches).toHaveLength(i)
+      expect((await f.transport.request("session.snapshot", { sessionID })).status).toBe("ok")
+      expect(f.batches.at(-1)).toMatchObject({ sessionID, events: [event] })
+      previous = i < 200 ? selected : undefined
+      if (!previous) expect((await f.transport.request("event.unsubscribe", selected)).status).toBe("ok")
+      expect(socket.activeTracks.size).toBe(previous ? 1 : 0)
+      f.advance(150)
+    }
+    expect(f.batches).toHaveLength(500)
+    expect(socket.trackEvents.filter((item) => item.type === "unsubscribe")).toHaveLength(500)
+    expect(socket.failures).toEqual([])
+    expect(f.sockets).toHaveLength(1)
+    expect(f.transport.status().kind).toBe("open")
+  } finally {
+    f.transport.close()
+  }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test.each(["legacy", "tracks"] as const)(
+  "%s drops retired snapshot epochs on stream loss and withdrawal",
+  async (mode) => {
+    const f = transportFixture({
+      mode,
+      handler(request, dispatch, socket) {
+        if (request.operation === "event.subscribe")
+          socket.result(dispatch, { subscription_id: `live-${dispatch.requestID}` })
+        if (request.operation === "event.unsubscribe") socket.result(dispatch, { data: {} })
+        if (request.operation === "session.snapshot") {
+          const head = fixtureSnapshot(request.sessionID!)
+          socket.result(dispatch, { data: { ...head.data, sourceEpoch: "retired-source" } })
+        }
+      },
+    })
+    const socket = f.sockets[0]!
+    try {
+      for (const sessionID of ["ses_withdrawn", "ses_lost"]) {
+        const selected = await subscribe(f, sessionID)
+        expect((await f.transport.request("session.snapshot", { sessionID })).status).toBe("ok")
+        if (sessionID === "ses_lost") socket.endEvents(sessionID)
+        if (sessionID === "ses_withdrawn")
+          expect((await f.transport.request("event.unsubscribe", selected)).status).toBe("ok")
+        const result = log(f, sessionID)
+        socket.result(socket.dispatches.at(-1)!, { subscription_id: sessionID })
+        socket.log(sessionID, sessionID, [], 3)
+        f.advance(100)
+        expect(await result).toEqual({ status: "ok", value: { watermark: 3 } })
+      }
+    } finally {
+      f.transport.close()
+    }
+  },
+)
+
+test.each(["legacy", "tracks"] as const)(
+  "%s preserves a pending head epoch through admission and in-flight replay",
+  async (mode) => {
+    const f = transportFixture({ open: false, mode, trackSubscribe: () => {} })
+    const socket = f.sockets[0]!
+    const deliver = socket.deliver.bind(socket)
+    socket.deliver = (bytes) => {
+      const frame = decodeStrict(FrameSchema, bytes)
+      if (frame.body.case === "ready") frame.body.value.sourceEpoch = "relay-source"
+      deliver(encodeStrict(FrameSchema, frame))
+    }
+    const sessionID = "ses_active"
+    try {
+      socket.open()
+      const pending = subscribe(f, sessionID)
+      const snapshot = f.transport.request("session.snapshot", { sessionID })
+      socket.result(socket.dispatches.at(-1)!, fixtureSnapshot(sessionID))
+      expect((await snapshot).status).toBe("ok")
+      if (mode === "legacy") socket.result(socket.dispatches[0]!, { subscription_id: "live" })
+      const track = socket.trackEvents.find((item) => item.type === "subscribe")
+      if (track) socket.acceptTrackSubscribe(track.requestID, track.track)
+      await pending
+      const result = log(f, sessionID)
+      socket.endEvents(sessionID)
+      socket.result(socket.dispatches.at(-1)!, { subscription_id: "log" })
+      socket.log(sessionID, "log", [], 3)
+      f.advance(100)
+      expect(await result).toEqual({ status: "ok", value: { watermark: 3 } })
+    } finally {
+      f.transport.close()
+    }
+  },
+)
+
+test("a finite log owns one timer through acceptance and releases both stages after synchronization", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const pending = log(f, "ses_log")
+    f.advance(5)
+    socket.result(socket.dispatches[0]!, { subscription_id: "log" })
+    const deadlines = activeTimers(f).map((task) => task.at)
+    socket.log("ses_log", "log", [], 3)
+    f.advance(100)
+    expect(await pending).toEqual({ status: "ok", value: { watermark: 3 } })
+    expect(deadlines).toContain(505)
+    expect(deadlines).not.toContain(500)
+    expect(activeTimers(f).some((task) => task.at === 500 || task.at === 505)).toBe(false)
+  } finally {
+    f.transport.close()
+  }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("100 forced reconnects retire the old owner once and reject obsolete socket and retry callbacks", async () => {
+  let recovered = 0
+  const f = transportFixture({ handlers: { onReconnect: () => recovered++ } })
+  try {
+    for (let i = 0; i < 100; i++) {
+      const prior = f.sockets[i]!
+      const interrupted = f.transport.request("session.list")
+      prior.drop(i % 2 ? 1012 : 1006, "restart")
+      expect((await interrupted).status).toBe("unknown")
+      expect(activeTimers(f)).toHaveLength(1)
+      const retry = activeTimers(f)[0]!
+      f.window.dispatchEvent(new Event("online"))
+      f.window.dispatchEvent(new Event("online"))
+      f.document.change(false)
+      f.transport.connect()
+      expect(f.sockets).toHaveLength(i + 2)
+      expect(prior.readyState).toBe(prior.CLOSED)
+      expect(prior.listeners.size).toBe(0)
+      const next = f.sockets[i + 1]!
+      next.open()
+      retry.callback()
+      prior.callbacks.get("error")!(new Event("error"))
+      prior.callbacks.get("message")!(new MessageEvent("message", { data: "late" }))
+      expect(next.requests()).toHaveLength(0)
+      expect(f.transport.status().kind).toBe("open")
+      expect(activeTimers(f)).toHaveLength(1)
+      const read = f.transport.request("session.list")
+      next.result(next.dispatches[0]!, { data: { data: [], cursor: {} } })
+      expect((await read).status).toBe("ok")
+    }
+    expect(recovered).toBe(100)
+  } finally {
+    f.transport.close()
+  }
+  expect(activeTimers(f)).toHaveLength(0)
+  expect(f.window.listeners.size + f.document.listeners.size).toBe(0)
+})
+
+test("synchronous reconnect and close during connecting do not create an abandoned socket", () => {
+  let transport: RemoteTransport | undefined
+  const f = transportFixture({
+    handlers: {
+      onStatus(status) {
+        if (status.kind !== "connecting" || !transport) return
+        const active = transport
+        transport = undefined
+        active.connect()
+        active.close()
+      },
+    },
+  })
+  transport = f.transport
+  try {
+    f.sockets[0]!.drop()
+    f.advance(1)
+    expect(f.sockets.filter((socket) => socket.readyState !== socket.CLOSED)).toEqual([])
+    expect(activeTimers(f)).toHaveLength(0)
+    expect(f.transport.status()).toMatchObject({ kind: "closed", retryable: false })
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("a cancelled retry cannot resurrect a disposed transport", () => {
+  const f = transportFixture()
+  f.sockets[0]!.drop()
+  const retry = activeTimers(f)[0]!
+  f.transport.close()
+  retry.callback()
+  expect(f.sockets).toHaveLength(1)
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("a terminal close releases a queued mutation before it can register a new reconnect waiter", async () => {
+  const f = transportFixture()
+  await fillWindow(f, WireLimit.CLIENT_RATE - 4)
+  const queued = f.transport.request("session.interrupt", { sessionID: "ses_queued" })
+  f.transport.close()
+  await Promise.resolve()
+  expect(activeTimers(f)).toHaveLength(0)
+  expect((await queued).status).toBe("unavailable")
+})
+
+test("a synchronous status handler can retire a recovered owner before its reconnect callback", () => {
+  let recovered = 0
+  let transport: RemoteTransport | undefined
+  const f = transportFixture({
+    handlers: {
+      onStatus(status) {
+        if (status.kind === "open") transport?.close()
+      },
+      onReconnect: () => recovered++,
+    },
+  })
+  transport = f.transport
+  f.sockets[0]!.drop()
+  f.advance(1)
+  f.sockets[1]!.open()
+  expect(recovered).toBe(0)
+  expect(activeTimers(f)).toHaveLength(0)
+  expect(f.transport.status().kind).toBe("closed")
+})
+
+test.each(["session.list", "session.interrupt"])("retirement releases a stalled %s resend fence", async (operation) => {
+  const started = Promise.withResolvers<void>()
+  const permission = Promise.withResolvers<boolean>()
+  const f = transportFixture({
+    admit() {
+      started.resolve()
+      return permission.promise
+    },
+  })
+  try {
+    await fillWindow(f, WireLimit.CLIENT_RATE - 4)
+    const pending = f.transport.request(operation, operation === "session.list" ? {} : { sessionID: "ses_fence" })
+    f.sockets[0]!.drop()
+    f.advance(1)
+    f.sockets[1]!.open()
+    await started.promise
+    f.transport.close()
+    const outcome = await Promise.race([pending, new Promise((resolve) => setImmediate(() => resolve("stalled")))])
+    expect(outcome).toEqual({ status: "unavailable", reason: "connection-changed" })
+    expect(activeTimers(f)).toHaveLength(0)
+    expect(f.sockets[1]!.requests()).toEqual([])
+  } finally {
+    permission.resolve(true)
+    f.transport.close()
+  }
+})
+
+test("the live subscription budget rejects excess tracks without breaking existing owners", async () => {
+  const f = transportFixture({ mode: "tracks" })
+  try {
+    const first = await subscribe(f, "ses_0")
+    for (let i = WireLimit.SUBSCRIPTIONS - 1; i > 0; i--) await subscribe(f, `ses_${i}`)
+    const overflow = await f.transport.request("event.subscribe", { sessionID: "ses_overflow" })
+    expect(overflow).toEqual({ status: "unavailable", reason: "request-limit" })
+    expect(f.sockets[0]!.activeTracks.size).toBe(WireLimit.SUBSCRIPTIONS)
+    expect((await f.transport.request("event.unsubscribe", first)).status).toBe("ok")
+    await subscribe(f, "ses_retry")
+    expect(f.transport.status().kind).toBe("open")
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("a late upgrade cannot turn the elapsed handshake deadline into a terminal protocol error", () => {
+  const f = transportFixture({ open: false })
+  try {
+    f.clock.now = WireLimit.HANDSHAKE_TIMEOUT_MS
+    f.sockets[0]!.open()
+    expect(f.transport.status().kind).toBe("reconnecting")
+    expect(f.sockets[0]!.readyState).toBe(f.sockets[0]!.CLOSED)
+    expect(activeTimers(f)).toHaveLength(1)
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("resuming after a suspended handshake reaches its deadline retires exactly that owner", () => {
+  let online: EventListener | undefined
+  const f = transportFixture({
+    open: false,
+    window: {
+      addEventListener(type, callback) {
+        if (type === "online" && typeof callback === "function") online = callback
+      },
+      removeEventListener() {},
+    },
+  })
+  try {
+    f.clock.now = WireLimit.HANDSHAKE_TIMEOUT_MS
+    expect(() => online!(new Event("online"))).not.toThrow()
+    expect(f.transport.status().kind).toBe("reconnecting")
+    expect(activeTimers(f)).toHaveLength(1)
+    f.advance(1)
+    f.sockets[1]!.open()
+    expect(f.transport.status().kind).toBe("open")
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("a network switch wakes a backed-off connection without starting competing attempts", () => {
+  const connection = new EventTarget()
+  const window = Object.assign(new EventTarget(), { navigator: { connection } })
+  const f = transportFixture({ window, resetDelayMs: 1000 })
+  try {
+    f.sockets[0]!.drop()
+    connection.dispatchEvent(new Event("change"))
+    connection.dispatchEvent(new Event("change"))
+    window.dispatchEvent(new Event("online"))
+    expect(f.sockets).toHaveLength(2)
+    expect(activeTimers(f)).toHaveLength(1)
+    f.sockets[1]!.open()
+    f.sockets[1]!.drop()
+    connection.dispatchEvent(new Event("change"))
+    expect(f.sockets).toHaveLength(3)
+    expect(f.transport.status().kind).toBe("connecting")
+  } finally {
+    f.transport.close()
+  }
+  connection.dispatchEvent(new Event("change"))
+  expect(f.sockets).toHaveLength(3)
+})
+
+test("duplicate restoration notifications cannot extend an outstanding heartbeat indefinitely", () => {
+  const f = transportFixture({ pingIntervalMs: 50, pongTimeoutMs: 10 })
+  try {
+    f.sockets[0]!.holdMessages = true
+    f.advance(50)
+    f.window.dispatchEvent(new Event("online"))
+    f.advance(9)
+    f.window.dispatchEvent(new Event("online"))
+    f.document.change(false)
+    f.advance(1)
+    expect(f.transport.status().kind).toBe("reconnecting")
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("waking after a suspended peer exceeded its delivery deadline remains retryable", () => {
+  const f = transportFixture({ pingIntervalMs: 50 })
+  try {
+    f.sockets[0]!.holdMessages = true
+    f.document.change(true)
+    f.advance(50)
+    f.clock.now += WireLimit.DELIVERY_TIMEOUT_MS
+    f.document.change(false)
+    expect(f.transport.status().kind).toBe("reconnecting")
+    expect(activeTimers(f)).toHaveLength(1)
+  } finally {
+    f.transport.close()
+  }
+})
+
+function browserClose(socket: BinarySocket) {
+  const close = socket.close.bind(socket)
+  socket.close = (code, reason) => {
+    if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999))
+      throw new DOMException("Invalid code", "InvalidAccessError")
+    if (new TextEncoder().encode(reason).length > 123) throw new DOMException("Long reason", "SyntaxError")
+    close(code, reason)
+  }
+}
+
+test.each([1002, 1008, 1012, 4403])(
+  "carrier close %d preserves semantics with a browser-valid socket close",
+  (code) => {
+    const f = transportFixture()
+    const socket = f.sockets[0]!
+    browserClose(socket)
+    expect(() => f.transport.close(code, "protocol")).not.toThrow()
+    expect(socket.moqClose).toEqual({ code, reason: "protocol" })
+    expect(socket.closes).toEqual([{ code: code === 4403 ? code : 1000, reason: "protocol" }])
+    expect(socket.readyState).toBe(socket.CLOSED)
+    expect(activeTimers(f)).toHaveLength(0)
+  },
+)
+
+test.each(["encode", "write", "long reason"])(
+  "socket retirement survives a failed carrier or native close: %s",
+  (fault) => {
+    const f = transportFixture()
+    const socket = f.sockets[0]!
+    browserClose(socket)
+    if (fault === "write")
+      socket.send = () => {
+        throw new Error("send failed")
+      }
+    expect(() =>
+      f.transport.close(fault === "encode" ? -1 : 4000, fault === "long reason" ? "界".repeat(50) : "test"),
+    ).not.toThrow()
+    expect(socket.readyState).toBe(socket.CLOSED)
+    expect(activeTimers(f)).toHaveLength(0)
+  },
+)
+
+test("failed application writes close the socket and settle sent work without replay", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    socket.send = () => {
+      throw new Error("link failed")
+    }
+    expect((await f.transport.request("session.interrupt", { sessionID: "ses_write" })).status).toBe("unknown")
+    expect(socket.readyState).toBe(socket.CLOSED)
+    expect(f.transport.status().kind).toBe("reconnecting")
+    f.advance(1)
+    f.sockets[1]!.open()
+    expect(f.sockets[1]!.requests()).toEqual([])
+  } finally {
+    f.transport.close()
+  }
+})
+
+test.each([1002, 1008, 4401, 4403])("relay protocol or authorization close %d stops retries and observers", (code) => {
+  const f = transportFixture()
+  try {
+    f.sockets[0]!.drop(code, "refused")
+    f.window.dispatchEvent(new Event("online"))
+    f.document.change(false)
+    expect(f.transport.status()).toMatchObject({ kind: "closed", code, retryable: false })
+    expect(f.sockets).toHaveLength(1)
+    expect(activeTimers(f)).toHaveLength(0)
+    expect(f.window.listeners.size + f.document.listeners.size).toBe(0)
+  } finally {
+    f.transport.close()
+  }
+})
+
+test.each([
+  [1008, "Contract version mismatch: local v5, peer v6"],
+  [1008, "INCOMPATIBLE:connection"],
+  [1002, "LIMIT:connection"],
+  [1002, "MALFORMED:carrier"],
+  [1008, "LIMIT:delivery-timeout"],
+  [4401, "INCOMPATIBLE:handshake-timeout"],
+  [4403, "LIMIT:heartbeat-timeout"],
+] as const)("a terminal relay close %i %s cannot borrow a deadline retry", (code, reason) => {
+  const f = transportFixture()
+  f.sockets[0]!.drop(code, reason)
+  expect(f.transport.status()).toEqual({ kind: "closed", code, reason, retryable: false })
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("a relay heartbeat timeout recovers the selected session once without replaying sent work", async () => {
+  const sessionID = "ses_retry"
+  const heads: Promise<unknown>[] = []
+  const f = transportFixture({
+    mode: "tracks",
+    handlers: {
+      onReconnect: () => heads.push(hydrate()),
+    },
+    handler(request, dispatch, socket) {
+      if (request.operation === "session.snapshot") socket.result(dispatch, fixtureSnapshot(sessionID))
+    },
+  })
+  async function hydrate() {
+    await subscribe(f, sessionID)
+    return f.transport.request("session.snapshot", { sessionID })
+  }
+  try {
+    expect(await hydrate()).toMatchObject({ status: "ok" })
+    const mutation = f.transport.request("session.interrupt", { sessionID })
+    f.sockets[0]!.drop(1002, "LIMIT:heartbeat-timeout")
+    expect((await mutation).status).toBe("unknown")
+    expect(f.transport.status().kind).toBe("reconnecting")
+    f.advance(1)
+    const next = f.sockets[1]!
+    next.open()
+    expect(heads).toHaveLength(1)
+    expect(await heads[0]).toMatchObject({ status: "ok" })
+    expect(next.requests().map((request) => request.operation)).toEqual(["session.snapshot"])
+    expect(next.activeTracks.size).toBe(1)
+    next.events(sessionID, [
+      {
+        id: "evt_recovered",
+        type: "session.status",
+        created: 1,
+        sourceEpoch: fixtureSourceEpoch,
+        data: { sessionID, status: { type: "busy" } },
+      },
+    ])
+    f.advance(100)
+    expect(f.batches).toMatchObject([{ sessionID, events: [{ id: "evt_recovered" }] }])
+    expect(f.sockets).toHaveLength(2)
+  } finally {
+    f.transport.close()
+  }
+})
+
+test("idle transport sleeps to the heartbeat and a new receipt advances only the next credit wake", () => {
+  const f = transportFixture({ pingIntervalMs: 20_000 })
+  const socket = f.sockets[0]!
+  try {
+    f.advance(25)
+    const baseline = f.clock.wakeups
+    f.advance(19_974)
+    expect(f.clock.wakeups - baseline).toBe(0)
+    expect(activeTimers(f).map((task) => task.at)).toEqual([20_000])
+    f.advance(1)
+    expect(f.clock.wakeups - baseline).toBe(1)
+    const credits = () =>
+      socket.sent.filter(
+        (frame) =>
+          frame.body.case === "control" &&
+          frame.body.value.kind.case === "credit" &&
+          frame.body.value.kind.value.ledger === LedgerClass.NORMAL,
+      ).length
+    const before = credits()
+    socket.control({ case: "inventoryInvalidated", value: {} })
+    f.advance(24)
+    expect(credits()).toBe(before)
+    f.advance(1)
+    expect(credits()).toBe(before + 1)
+    expect(activeTimers(f).map((task) => task.at)).toEqual([40_000])
+  } finally {
+    f.transport.close()
+  }
+})

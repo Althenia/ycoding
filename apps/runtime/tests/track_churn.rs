@@ -1,8 +1,11 @@
+#[path = "support/native_link.rs"]
+mod native_link;
 #[path = "support/process.rs"]
 mod process;
 mod support;
 
 use maitake_sync::Mutex;
+use native_link::{Condition, Link};
 use std::{
     cell::Cell,
     rc::Rc,
@@ -112,6 +115,202 @@ async fn quiesce(feed: &Feed, expected: usize) -> Duration {
         sleep(Duration::from_millis(5)).await;
     }
     started.elapsed()
+}
+
+async fn session_over_link(
+    session: &str,
+    exercise: impl AsyncFnOnce(&Link, &Client, &mut Subscription),
+) {
+    let _serial = SERIAL.lock().await;
+    insert_session(session, "/project", None).await;
+    let feed = Feed::attach(&world().store);
+    let (server, direct) = serve(&feed).await;
+    let baseline = feed.subscribers();
+    let result = timeout(
+        WAIT * 2,
+        Link::run(&direct, async |link, client| {
+            let mut live = client.subscribe_session(session).await.unwrap();
+            exercise(link, client, &mut live).await;
+            drop(live);
+            quiesce(&feed, baseline).await;
+            health(client).await;
+        }),
+    )
+    .await;
+    direct.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    result.expect("native link scenario timed out");
+}
+
+fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
+    let JsonValue::Object(object) = value else {
+        panic!("expected object containing {key}");
+    };
+    object
+        .get(&key.into())
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+async fn publish(session: &str, seq: usize, body: &str) {
+    let event = world()
+        .core
+        .sessions
+        .publish(NewEvent {
+            id: format!("evt_{session}_{seq}").into(),
+            aggregate_id: session.into(),
+            created: 1_000 + seq as i64,
+            type_: "session.synthetic.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", session)
+                .field("text", body)
+                .finish(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(event.seq, seq as i64);
+}
+
+async fn expect_message(live: &mut Subscription, session: &str, seq: usize, body: &str) {
+    let event = to_json(live.next().await.unwrap().expect("live track ended")).unwrap();
+    assert_eq!(
+        field(&event, "id"),
+        &JsonValue::String(format!("evt_{session}_{seq}").into())
+    );
+    let durable = field(&event, "durable");
+    assert_eq!(
+        field(durable, "aggregateID"),
+        &JsonValue::String(session.into())
+    );
+    assert_eq!(field(durable, "seq"), &JsonValue::Number(seq as f64));
+    assert_eq!(
+        field(field(&event, "data"), "text"),
+        &JsonValue::String(body.into())
+    );
+}
+
+async fn expect_snapshot(client: &Client, session: &str, expected: &[&str]) {
+    let request = from_json(
+        parse_json(&format!(
+            r#"{{"params":{{"sessionID":"{session}"}},"query":{{}}}}"#
+        ))
+        .unwrap(),
+    );
+    let snapshot = to_json(
+        client
+            .call("session.snapshot", Scope::Session(session.into()), request)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let data = field(&snapshot, "data");
+    assert_eq!(
+        field(data, "sourceEpoch"),
+        &JsonValue::String(client.source_epoch().into())
+    );
+    assert_eq!(
+        field(field(data, "session"), "id"),
+        &JsonValue::String(session.into())
+    );
+    let watermark = field(data, "watermark");
+    assert_eq!(
+        field(watermark, "aggregateID"),
+        &JsonValue::String(session.into())
+    );
+    assert_eq!(
+        field(watermark, "seq"),
+        &JsonValue::Number((expected.len() - 1) as f64)
+    );
+    let JsonValue::Array(messages) = field(data, "messages") else {
+        panic!("missing snapshot messages");
+    };
+    assert_eq!(messages.len(), expected.len());
+    for (seq, (message, body)) in messages.iter().zip(expected).enumerate() {
+        assert_eq!(
+            field(message, "id"),
+            &JsonValue::String(format!("msg_{session}_{seq}").into())
+        );
+        assert_eq!(field(message, "text"), &JsonValue::String((*body).into()));
+    }
+}
+
+#[compio::test]
+async fn native_session_survives_delay_jitter_packet_loss_and_bandwidth_limit() {
+    let session = "ses_native_shaping";
+    session_over_link(session, async |link, client, live| {
+        let conditions = [
+            Condition::Delay,
+            Condition::Jitter,
+            Condition::Loss,
+            Condition::Limited,
+        ];
+        let bodies = conditions.map(|condition| format!("{condition:?}-{}", "x".repeat(8192)));
+        for (seq, condition) in conditions.into_iter().enumerate() {
+            let body = &bodies[seq];
+            link.set(condition);
+            let started = Instant::now();
+            publish(session, seq, body).await;
+            expect_message(live, session, seq, body).await;
+            let elapsed = started.elapsed();
+            let traffic = link.set(Condition::Clear);
+            eprintln!("native {condition:?}: {traffic:?}, commit to delivery {elapsed:?}");
+            assert!(traffic.downstream >= 2);
+            match condition {
+                Condition::Delay => assert!(elapsed >= Duration::from_millis(10)),
+                Condition::Jitter => {
+                    assert!(traffic.delays.into_iter().all(|count| count > 0));
+                    assert!(elapsed >= Duration::from_millis(10));
+                }
+                Condition::Loss => assert_eq!(traffic.dropped, 1),
+                Condition::Limited => {
+                    assert!(traffic.paced_bytes >= body.len());
+                    assert!(elapsed >= Duration::from_secs_f64(body.len() as f64 / 125_000.0));
+                }
+                _ => unreachable!(),
+            }
+        }
+        expect_snapshot(client, session, &bodies.each_ref().map(String::as_str)).await;
+    })
+    .await;
+}
+
+#[compio::test]
+async fn native_session_recovers_pending_rpc_and_ordered_history_after_link_interruption() {
+    let session = "ses_native_outage";
+    session_over_link(session, async |link, client, live| {
+        let bodies = ["before", "during-one", "during-two", "after"];
+        publish(session, 0, bodies[0]).await;
+        expect_message(live, session, 0, bodies[0]).await;
+        link.set(Condition::Interrupted);
+        let mut pending = std::pin::pin!(health(client));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        publish(session, 1, bodies[1]).await;
+        publish(session, 2, bodies[2]).await;
+        let (traffic, restored) = {
+            let mut first = std::pin::pin!(expect_message(live, session, 1, bodies[1]));
+            assert!(
+                timeout(Duration::from_millis(200), &mut first)
+                    .await
+                    .is_err()
+            );
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            let traffic = link.set(Condition::Clear);
+            assert!(traffic.upstream > 0 && traffic.downstream > 0);
+            assert_eq!(traffic.dropped, traffic.upstream + traffic.downstream);
+            let restored = Instant::now();
+            futures_util::join!(pending, first);
+            (traffic, restored)
+        };
+        expect_message(live, session, 2, bodies[2]).await;
+        expect_snapshot(client, session, &bodies[..3]).await;
+        eprintln!(
+            "native interruption: {traffic:?}, restored to consistent snapshot in {:?}",
+            restored.elapsed()
+        );
+        publish(session, 3, bodies[3]).await;
+        expect_message(live, session, 3, bodies[3]).await;
+        expect_snapshot(client, session, &bodies).await;
+    })
+    .await;
 }
 
 #[compio::test]

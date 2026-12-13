@@ -304,7 +304,7 @@ test("a relay that does not select the MoQ subprotocol is closed before any mess
   try {
     socket.open()
     expect(messages).toEqual([])
-    expect(f.statuses).toContainEqual({ kind: "closed", code: 1002, reason: "The relay did not select the MoQ subprotocol", retryable: true })
+    expect(f.statuses).toContainEqual({ kind: "closed", code: 1002, reason: "The relay did not select the MoQ subprotocol", retryable: false })
   } finally { f.transport.close() }
 })
 

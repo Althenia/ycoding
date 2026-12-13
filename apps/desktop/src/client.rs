@@ -260,22 +260,25 @@ impl ClientFactory for NativeClientFactory {
                 if cancellation.is_cancelled() {
                     return Err(ClientError::Cancelled);
                 }
-                let result = {
-                    let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
-                    let connect_target = target.clone();
-                    let mut connect = std::pin::pin!(
-                        compio::runtime::spawn(SharedClient::connect(connect_target)).fuse()
-                    );
-                    futures_util::select_biased! {
-                        _ = cancelled => return Err(ClientError::Cancelled),
-                        result = connect => match result {
-                            Ok(result) => result,
-                            Err(_) => return Err(ClientError::Unavailable),
-                        },
-                    }
+                let connect_target = target.clone();
+                let dial = cancellation.clone();
+                let connecting = async move {
+                    SharedClient::connect_with_dial_cancel(connect_target, dial.cancelled()).await
                 };
+                #[cfg(test)]
+                let connecting = native_events::gate_registration_check(connecting);
+                let result = compio::runtime::spawn(connecting)
+                    .await
+                    .map_err(|_| ClientError::Close)?;
                 match result {
+                    Ok(client) if cancellation.is_cancelled() => {
+                        client.shutdown().await.map_err(|_| ClientError::Close)?;
+                        return Err(ClientError::Cancelled);
+                    }
                     Ok(client) => break client,
+                    Err(SharedError::Unsent) if cancellation.is_cancelled() => {
+                        return Err(ClientError::Cancelled);
+                    }
                     Err(SharedError::EndpointStatus(503))
                         if matches!(endpoint, Endpoint::Managed { .. }) =>
                     {

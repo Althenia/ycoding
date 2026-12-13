@@ -87,9 +87,11 @@ export type Options = {
   transferAbort?: boolean
 }
 
+type CloseDetail = { reason?: string; deadline?: "handshake" | "heartbeat" | "delivery" }
+
 export type Decision =
   | { type: "ready"; epoch: string; sourceEpoch: string }
-  | { type: "closed"; code: number; category: FailureCategory; reason?: string }
+  | ({ type: "closed"; code: number; category: FailureCategory } & CloseDetail)
   | { type: "control"; frame: Frame }
   | { type: "dropped"; reason: "late" | "duplicate" | "unknown" }
   | { type: "dispatch"; requestID: string; request: Request; operation: OperationDescriptor; ordinal: bigint }
@@ -1514,7 +1516,8 @@ export class Connection {
     if (this.phase === "closed") return decisions
     if (this.phase === "established") {
       const pongDeadline = this.pongDeadline()
-      if (pongDeadline !== undefined && now >= pongDeadline) return [...decisions, ...this.close(FailureCategory.LIMIT)]
+      if (pongDeadline !== undefined && now >= pongDeadline)
+        return [...decisions, ...this.terminate(FailureCategory.LIMIT, { deadline: "heartbeat" })]
       const pong = this.flushPong(now)
       const cancels = this.flushCancels(now)
       const httpCredits = this.flushHttpCredits(now)
@@ -1563,9 +1566,10 @@ export class Connection {
       if (this.hasTinyRoom(tinyDataHeadroom)) {
         if (this.deferredCancels.length) deadline = Math.min(deadline, this.now)
         const credit = this.creditDeferred(this.now)
+        const eventThreshold = this.trackEventCreditThreshold()
         const considerCredit = (ledger: Ledger, track: boolean) => {
           if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) return
-          const threshold = this.creditThreshold(ledger.kind, track)
+          const threshold = track && ledger.kind === LedgerClass.EVENT ? eventThreshold : this.creditThreshold(ledger.kind, track)
           if (ledger.grantBytes >= threshold) {
             if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
             else if (!credit.deferred) deadline = Math.min(deadline, this.now)
@@ -1777,17 +1781,17 @@ export class Connection {
     if (!Number.isFinite(now) || now < this.now) throw new Error("monotonic time")
     this.now = now
     if (this.phase === "closed") return []
-    if (now >= this.deadline) return this.close(FailureCategory.INCOMPATIBLE)
+    if (now >= this.deadline) return this.terminate(FailureCategory.INCOMPATIBLE, { deadline: "handshake" })
     if (
       [...this.ledgers.values()].some((ledger) => ledger.kind !== LedgerClass.TINY && ledger.stalled(now, this.budgets))
     )
-      return this.close(FailureCategory.LIMIT)
+      return this.terminate(FailureCategory.LIMIT, { deadline: "delivery" })
     if (
       [...this.httpSending.values()].some(
         (owner) => owner.handed[0] && now - owner.handed[0].time >= this.budgets.deliveryTimeoutMs,
       )
     )
-      return this.close(FailureCategory.LIMIT)
+      return this.terminate(FailureCategory.LIMIT, { deadline: "delivery" })
     return this.collectStalledTracks(now)
   }
 
@@ -1805,6 +1809,10 @@ export class Connection {
   }
 
   close(category: FailureCategory = FailureCategory.EPOCH, closeCode?: number, reason?: string): Decision[] {
+    return this.terminate(category, reason ? { reason } : {}, closeCode)
+  }
+
+  private terminate(category: FailureCategory, detail: CloseDetail, closeCode?: number): Decision[] {
     if (this.phase === "closed") return []
     const code = closeCode ?? (this.phase === "established" ? 1002 : 1008)
     const forwarded = [
@@ -1864,7 +1872,7 @@ export class Connection {
       ...httpReleased,
       ...forwarded,
       ...settled,
-      { type: "closed", code, category, ...(reason ? { reason } : {}) },
+      { type: "closed", code, category, ...detail },
     ]
   }
 
@@ -1893,8 +1901,13 @@ export class Connection {
     return [...decisions, ...this.flushCredits(now)]
   }
 
-  get dynamicEventWindow() {
-    return Math.min(this.trackWindowCap(LedgerClass.EVENT), Math.floor(this.classWindowCap(LedgerClass.EVENT) / 2))
+  dynamicEventWindow(owned: number) {
+    const kind = LedgerClass.EVENT
+    const window = this.classWindowCap(kind)
+    const remaining = window - this.dynamicSendBytes + owned
+    const quantum = Math.min(1024, Math.floor(window / 4))
+    const limit = Math.min(this.trackWindowCap(kind), Math.floor(window / 2), this.budgets.eventBatchBytes, this.budgets.serverFrameBytes)
+    return { limit, target: Math.min(limit, Math.max(quantum, Math.floor(remaining / 2))) }
   }
 
   reserveDynamicSend(bytes: number): boolean {
@@ -2843,12 +2856,13 @@ export class Connection {
       ledger.grantTime = undefined
     }
     if (this.tracksEnabled) {
+      const eventThreshold = this.trackEventCreditThreshold()
       const trackIDs = [...this.trackLedgers.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
       for (const trackID of trackIDs) {
         const track = this.trackLedgers.get(trackID)
         if (!track) continue
         for (const ledger of track.ledgers.values()) {
-          const threshold = this.creditThreshold(ledger.kind, true)
+          const threshold = ledger.kind === LedgerClass.EVENT ? eventThreshold : this.creditThreshold(ledger.kind, true)
           if (
             ledger.kind === LedgerClass.TINY ||
             ledger.consumed === ledger.grantSent ||
@@ -3101,6 +3115,12 @@ export class Connection {
     if (kind === LedgerClass.BULK)
       return Math.min(this.budgets.trackBulkWindowBytes, this.sendWindows.get(LedgerClass.BULK)!)
     return 0
+  }
+
+  private trackEventCreditThreshold() {
+    const kind = LedgerClass.EVENT
+    const remaining = this.classWindowCap(kind) - this.totalOutstandingReceivedBytes(kind)
+    return Math.min(this.budgets.creditBytes, Math.max(1, Math.floor(remaining / 2)))
   }
 
   private creditThreshold(kind: LedgerClass, track: boolean) {

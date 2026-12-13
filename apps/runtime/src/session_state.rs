@@ -88,7 +88,7 @@ pub async fn todo_list(
     let sessions = invocation.core()?.sessions.clone();
     let id = invocation.session(&request.params.session_id)?;
     let items = sessions
-        .todos_staged_async(&id)
+        .todos_shared(&id)
         .await
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .iter()
@@ -132,6 +132,17 @@ pub async fn todo_update(
         .iter()
         .map(todo_domain)
         .collect::<Result<Vec<_>, _>>()?;
+    let location = core
+        .sessions
+        .get_cached_async(&id)
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+        .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?
+        .info
+        .location
+        .clone();
+    let event_id =
+        ids::event_id().map_err(|_| Failure::Unavailable("event identifier unavailable".into()))?;
     core.sessions
         .update_todos(&id, &todos)
         .await
@@ -142,19 +153,11 @@ pub async fn todo_update(
             _ => Failure::Unavailable("Session store unavailable".into()),
         })?;
     core.events.publish(Ephemeral {
-        id: ids::event_id()
-            .map_err(|_| Failure::Unavailable("event identifier unavailable".into()))?
-            .as_lossless()
-            .clone(),
+        id: event_id.as_lossless().clone(),
         created: ids::now_millis(),
         session: Some(id.clone()),
         metadata: None,
-        location: core
-            .sessions
-            .get_async(&id)
-            .await
-            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
-            .map(|session| session.location),
+        location: Some(location),
         data: ycoding_core::event_feed::Data::TodoUpdated(Box::new(session_todo::UpdatedData {
             session_id: id,
             todos,

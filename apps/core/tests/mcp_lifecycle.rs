@@ -2,7 +2,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 use ycoding_core::resources::{
@@ -27,16 +27,24 @@ impl Fixture {
         Self(root)
     }
     fn config(&self, disabled: bool) -> ServerConfig {
-        let source = std::process::Command::new("bun")
-            .arg(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources/mcp/extract-fixture.mjs"),
-            )
-            .arg("mcp-output-schema")
-            .arg(&self.0)
-            .output()
-            .unwrap();
-        assert!(source.status.success());
-        ServerConfig::decode(&parse_json(&json!({"type":"local","command":["bun",String::from_utf8(source.stdout).unwrap()],"disabled":disabled}).to_string()).unwrap()).unwrap()
+        let state = self.0.join("table.json");
+        let tool = |name: &str, schema: serde_json::Value| {
+            json!({
+                "name":name,"inputSchema":{"type":"object"},
+                "outputSchema":{"type":"object","properties":{"value":schema},"required":["value"]}
+            })
+        };
+        fs::write(&state, json!({
+            "log":self.0.join("requests.log"),"capabilities":{"tools":{}},
+            "responses":{"tools/list":{
+                "":{"tools":[tool("first",json!({"type":"string"}))],"nextCursor":"next"},
+                "next":{"tools":[tool("second",json!({"type":"number"})),tool("unresolved",json!({"$ref":"#/$defs/missing"}))]}
+            }}
+        }).to_string()).unwrap();
+        ServerConfig::decode(&parse_json(&json!({
+            "type":"local","command":["python3",concat!(env!("CARGO_MANIFEST_DIR"),"/tests/mcp_table.py"),state],
+            "disabled":disabled
+        }).to_string()).unwrap()).unwrap()
     }
 }
 impl Drop for Fixture {

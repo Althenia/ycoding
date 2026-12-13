@@ -30,7 +30,8 @@ pub fn run() {
         assert_eq!(std::env::var("OPENAI_API_KEY").unwrap(), KEY);
         let pool = exec::CorePool::new(3).unwrap();
         exec::CorePool::install_global(pool.clone());
-        production_owner::run(|host| {
+        let (retire, retired) = std::sync::mpsc::sync_channel(1);
+        production_owner::run(move |host| {
             Box::pin(async move {
                 exec::timeout(Duration::from_secs(90), async {
                     let provider = Provider::start(phase == "recover").await;
@@ -49,6 +50,7 @@ pub fn run() {
                                 provider.started.is_empty(),
                                 "late provider replay on restart"
                             );
+                            retire.send(store).unwrap();
                         }
                         _ => panic!("unknown pressure phase"),
                     }
@@ -59,6 +61,9 @@ pub fn run() {
         });
         exec::CorePool::clear_global();
         pool.shutdown();
+        let active = retired.try_recv().unwrap().active_snapshots();
+        assert_eq!(active, 0, "snapshot survived runtime shutdown");
+        eprintln!("retired_active_snapshots={active}");
         return;
     }
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -235,6 +240,14 @@ impl Provider {
                     let (true, Some(session), Ok(body)) =
                         (valid, session, std::str::from_utf8(&body))
                     else {
+                        eprintln!(
+                            "provider rejected: recovery={recovery} authorized={authorized} post={} chat={} query={} session={} utf8={}",
+                            method == axum::http::Method::POST,
+                            uri.path() == "/chat/completions",
+                            uri.query().is_some(),
+                            session.is_some(),
+                            std::str::from_utf8(&body).is_ok(),
+                        );
                         send.send(None).await.unwrap();
                         return axum::http::Response::builder()
                             .status(400)

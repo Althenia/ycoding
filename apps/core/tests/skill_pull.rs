@@ -202,14 +202,31 @@ async fn skill_service_memoizes_only_url_pull_and_rereads_downloaded_files() {
     ));
     let first = service.list().await.unwrap();
     assert_eq!(first[0].description, Some("First".into()));
+    assert_eq!(service.list().await.unwrap(), first);
     let file = first[0].location.as_lossless().as_str().unwrap();
     fs::write(file, "---\nname: deploy\ndescription: Edited\n---\nNew").unwrap();
     assert_eq!(
         service.list().await.unwrap()[0].description,
         Some("Edited".into())
     );
-    assert_eq!(f.state.lock().unwrap().requests.len(), 2);
+    assert_eq!(
+        f.state.lock().unwrap().requests,
+        ["/catalog/index.json", "/catalog/deploy/SKILL.md"]
+    );
     assert!(!service.changed(std::path::Path::new(file)));
+    f.state.lock().unwrap().index = parse_json(r#"{"skills":[]}"#).unwrap();
+    let mut replacement = ycoding_core::resources::skill::Service::new(&f.root);
+    replacement.source(service.sources()[0].clone());
+    assert!(replacement.list().await.unwrap().is_empty());
+    assert!(replacement.list().await.unwrap().is_empty());
+    assert_eq!(
+        f.state.lock().unwrap().requests,
+        [
+            "/catalog/index.json",
+            "/catalog/deploy/SKILL.md",
+            "/catalog/index.json"
+        ]
+    );
     f.finish().await;
 }
 

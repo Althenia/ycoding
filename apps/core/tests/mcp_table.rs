@@ -264,6 +264,121 @@ async fn service_resource_catalog_is_fetched_per_call_and_reads_carry_server_and
 }
 
 #[compio::test]
+async fn resource_catalog_reuses_only_observed_changes_within_one_connection() {
+    let catalog = |title: &str, declared: bool| {
+        json!({
+            "capabilities":{"resources":{"listChanged":declared},"tools":{}},
+            "responses":{
+                "tools/list":{"":{"tools":[{"name":"notify","inputSchema":{"type":"object"}}]}},
+                "resources/list":{"":{"resources":[{"name":title,"uri":"docs://item"}]}},
+                "resources/templates/list":{"":{"resourceTemplates":[{"name":title,"uriTemplate":"docs://{id}"}]}}
+            },
+            "notify":["notifications/resources/list_changed"]
+        })
+    };
+    for declared in [true, false] {
+        let table = Table::new(catalog("first", declared));
+        let service = table.service();
+        service.add("docs", table.config(json!({}))).await.unwrap();
+        for title in ["first", "changed"] {
+            table.set(catalog(title, declared));
+            service
+                .call_tool("docs", "notify", json!({}), None)
+                .await
+                .unwrap();
+            let (first, second) = futures_util::join!(
+                service.resource_catalog_typed(),
+                service.resource_catalog_typed()
+            );
+            for result in [first, second, service.resource_catalog_typed().await] {
+                let result = result.unwrap();
+                assert_eq!(result.resources[0].name.as_str(), Some(title));
+                assert_eq!(result.templates[0].name.as_str(), Some(title));
+            }
+        }
+        table.set(catalog("replaced", declared));
+        service.connect("docs").await.unwrap();
+        let replaced = service.resource_catalog().await.unwrap();
+        assert_eq!(replaced["resources"][0]["name"], "replaced");
+        assert_eq!(replaced["templates"][0]["name"], "replaced");
+        service.shutdown().await.unwrap();
+        for method in ["resources/list", "resources/templates/list"] {
+            let calls = table.requests(method);
+            assert_eq!(calls.len(), if declared { 3 } else { 7 }, "{method}");
+            assert!(calls.iter().all(|call| call["params"] == json!({})));
+        }
+        assert!(table.requests("resources/read").is_empty());
+    }
+}
+
+#[compio::test]
+async fn resource_catalog_rejects_racing_fills_and_does_not_retain_oversized_results() {
+    let catalog = |name: &str, changed: bool| {
+        json!({
+            "capabilities":resource_capabilities(),
+            "responses":{
+                "resources/list":{"":{"resources":[{"name":name,"uri":"docs://item"}]}},
+                "resources/templates/list":{"":{"resourceTemplates":[]}}
+            },
+            "changeDuringList":changed
+        })
+    };
+    let table = Table::new(catalog("stale", true));
+    let service = table.service();
+    service.add("docs", table.config(json!({}))).await.unwrap();
+    let stale = service.resource_catalog_typed().await;
+    table.set(catalog(&"x".repeat(1024 * 1024), false));
+    let large = service.resource_catalog_typed().await.unwrap();
+    assert_eq!(large.resources[0].name.len(), 1024 * 1024);
+    table.set(catalog("fresh", false));
+    for _ in 0..2 {
+        let fresh = service.resource_catalog_typed().await.unwrap();
+        assert_eq!(fresh.resources[0].name.as_str(), Some("fresh"));
+    }
+    service.shutdown().await.unwrap();
+    assert!(stale.is_err());
+    assert_eq!(table.requests("resources/list").len(), 3);
+    assert!(table.requests("resources/read").is_empty());
+}
+
+#[compio::test]
+async fn resource_catalog_reports_total_failure_preserves_partial_and_recovers() {
+    let mut config = json!({
+        "capabilities":{"resources":{"listChanged":true},"tools":{}},
+        "responses":{
+            "tools/list":{"":{"tools":[{"name":"notify","inputSchema":{"type":"object"}}]}},
+            "resources/list":{},
+            "resources/templates/list":{}
+        },
+        "notify":["notifications/resources/list_changed"]
+    });
+    let table = Table::new(config.clone());
+    let service = table.service();
+    service.add("docs", table.config(json!({}))).await.unwrap();
+    service
+        .call_tool("docs", "notify", json!({}), None)
+        .await
+        .unwrap();
+    let failed = service.resource_catalog_typed().await;
+    config["responses"]["resources/templates/list"][""] =
+        json!({"resourceTemplates":[{"name":"template","uriTemplate":"docs://{id}"}]});
+    table.set(config.clone());
+    let partial = service.resource_catalog_typed().await.unwrap();
+    assert!(partial.resources.is_empty());
+    assert_eq!(partial.templates.len(), 1);
+    config["responses"]["resources/list"][""] =
+        json!({"resources":[{"name":"recovered","uri":"docs://item"}]});
+    table.set(config);
+    let fresh = service.resource_catalog_typed().await.unwrap();
+    assert_eq!(fresh.resources[0].name.as_str(), Some("recovered"));
+    assert_eq!(fresh.templates, partial.templates);
+    service.shutdown().await.unwrap();
+    assert!(matches!(failed, Err(Error::Rpc { code: -32602, .. })));
+    assert_eq!(table.requests("resources/list").len(), 3);
+    assert!(table.requests("resources/read").is_empty());
+}
+
+#[compio::test]
 async fn resource_list_changed_notifications_surface_only_when_the_server_declares_them() {
     for declared in [true, false] {
         let table = Table::new(json!({

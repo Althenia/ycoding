@@ -110,46 +110,25 @@ impl Service {
             .await
     }
 
-    fn pending_kind(&self, id: &session::Id, any: bool) -> Result<Option<PendingKind>, Error> {
+    fn pending_kind(&self, id: &session::Id) -> Result<Option<PendingKind>, Error> {
         match self.index_snapshot() {
             Ok(snapshot) => return Ok(snapshot.status.pending_kind(id.as_lossless())),
             Err(error) if super::index::is_recovering(&error) => {}
             Err(error) => return Err(error),
         }
-        let snapshot = self.client.snapshot()?;
-        let prefix = key(id.as_lossless());
-        let mut after = None;
-        let mut kind = None;
-        loop {
-            let rows = snapshot.index_range::<PendingTable>(
-                "session_pending_session_admitted_seq_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: if any { 1 } else { 128 },
-                },
-            )?;
-            kind = kind.max(rows.iter().map(|row| PendingKind::of(&row.record)).max());
-            if any || kind == Some(PendingKind::Compaction) || rows.len() < 128 {
-                return Ok(kind);
-            }
-            after = rows.last().map(|row| row.cursor.clone());
-        }
+        tables::collection::pending_kind(&self.client.snapshot()?, id.as_lossless())
     }
 
     pub(crate) fn has_pending(&self, id: &session::Id) -> Result<bool, Error> {
-        Ok(self.pending_kind(id, true)?.is_some())
+        Ok(self.pending_kind(id)?.is_some())
     }
 
     pub fn has_eligible_pending(&self, id: &session::Id) -> Result<bool, Error> {
-        Ok(self.pending_kind(id, false)? == Some(PendingKind::Deliverable))
+        Ok(self.pending_kind(id)? == Some(PendingKind::Deliverable))
     }
 
     pub fn has_pending_compaction(&self, id: &session::Id) -> Result<bool, Error> {
-        Ok(self.pending_kind(id, false)? == Some(PendingKind::Compaction))
+        Ok(self.pending_kind(id)? == Some(PendingKind::Compaction))
     }
 
     pub fn pending_list(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
@@ -157,9 +136,16 @@ impl Service {
     }
 
     pub async fn pending_list_staged_async(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
-        Ok(std::sync::Arc::unwrap_or_clone(
-            self.pipeline.pending(id).await?,
-        ))
+        self.pending_list_shared(id)
+            .await
+            .map(std::sync::Arc::unwrap_or_clone)
+    }
+
+    pub async fn pending_list_shared(
+        &self,
+        id: &session::Id,
+    ) -> Result<std::sync::Arc<Vec<Pending>>, Error> {
+        self.pipeline.pending(id).await
     }
 
     pub(super) fn pending_list_in(
@@ -175,30 +161,7 @@ impl Service {
         snapshot: &ycoding_store::Snapshot,
         id: &session::Id,
     ) -> Result<Vec<Pending>, Error> {
-        let prefix = key(id.as_lossless());
-        let mut after = None;
-        let mut pending = Vec::new();
-        loop {
-            let rows = snapshot.index_range::<PendingTable>(
-                "session_pending_session_admitted_seq_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: 128,
-                },
-            )?;
-            let done = rows.len() < 128;
-            after = rows.last().map(|row| row.cursor.clone());
-            for row in rows {
-                pending.push(validate(row.record)?);
-            }
-            if done {
-                return Ok(pending);
-            }
-        }
+        tables::collection::pending(snapshot, id.as_lossless())
     }
 
     pub async fn promote_steers(&self, id: &session::Id, now: i64) -> Result<usize, Error> {
@@ -1001,18 +964,7 @@ fn pending_record(request: &Request) -> Result<Pending, Error> {
 }
 
 fn validate(row: Pending) -> Result<Pending, Error> {
-    session_pending::LegacyInfo::decode(
-        &ObjectEncoder::new()
-            .field("id", &row.id)
-            .field("sessionID", &row.session_id)
-            .field("type", &row.type_)
-            .field("admittedSeq", &(row.admitted_seq as f64))
-            .field("timeCreated", &(row.time_created as f64))
-            .field("data", &row.data)
-            .optional("delivery", &row.delivery)
-            .finish(),
-    )
-    .map_err(super::projector::record_error)?;
+    row.info()?;
     Ok(row)
 }
 

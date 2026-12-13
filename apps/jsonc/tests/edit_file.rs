@@ -100,3 +100,23 @@ fn an_invalid_file_is_rejected_and_left_unchanged() {
     assert!(edit_file(&file, &[(path(&["mouse"]), JsonValue::Bool(false))]).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "{ \"mouse\": tru");
 }
+
+#[test]
+fn adding_a_sibling_after_a_multiline_value_never_copies_inline_delimiters() {
+    for prefix in ["", "// keep\n  "] {
+        let input = format!("{prefix}{{\"items\":{{\"first\":{{\n    \"key\": true\n  }}}}}}\n");
+        let edited =
+            ycoding_jsonc::modify(&input, &path(&["items", "second"]), &JsonValue::Bool(false))
+                .unwrap();
+        assert_eq!(
+            edited,
+            format!(
+                "{prefix}{{\"items\":{{\"first\":{{\n    \"key\": true\n  }},\n    \"second\": false\n}}}}\n"
+            )
+        );
+        assert_eq!(
+            parse(&edited).unwrap(),
+            parse_json(r#"{"items":{"first":{"key":true},"second":false}}"#).unwrap()
+        );
+    }
+}

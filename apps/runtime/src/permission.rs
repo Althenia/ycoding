@@ -249,12 +249,14 @@ pub async fn saved_list(
         Some(project) => convert::identifier::<ProjectId>(project)?,
         None => services.info.project.id.clone(),
     };
+    let saved = services.saved.clone();
+    let rows = ycoding_core::exec::spawn_read_blocking(move || saved.list(Some(&project)))
+        .await
+        .map_err(|_| Failure::Unavailable("Saved permissions read failed".into()))?
+        .map_err(failure)?;
     Ok(v5::PermissionSavedListResult {
         data: v5::PermissionSavedListResultData {
-            items: services
-                .saved
-                .list(Some(&project))
-                .map_err(failure)?
+            items: rows
                 .iter()
                 .map(|saved| {
                     Ok(v5::PermissionSavedInfo {
@@ -277,6 +279,7 @@ pub async fn saved_remove(
     services
         .saved
         .remove(&permission_saved::Id(convert::domain(&request.params.id)?))
+        .await
         .map_err(failure)?;
     Ok(v5::PermissionSavedRemoveResult { data: v5::Empty {} })
 }

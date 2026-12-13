@@ -150,6 +150,9 @@ pub struct Notification {
     pub params: Value,
 }
 
+pub(super) type ResourceGeneration =
+    async_lock::Mutex<Option<ycoding_schema::mcp::ResourceCatalog>>;
+
 #[derive(Clone)]
 struct Handler {
     server: String,
@@ -157,6 +160,7 @@ struct Handler {
     info: ClientConfig,
     hooks: Hooks,
     notifications: broadcast::Sender<Notification>,
+    resource_generation: Arc<arc_swap::ArcSwapOption<ResourceGeneration>>,
 }
 
 impl Handler {
@@ -239,6 +243,10 @@ impl ClientHandler for Handler {
         self.answer(&value, cancelled.cancelled()).await
     }
     async fn handle_notification(&self, notification: JsonRpcNotification) {
+        if notification.method == "notifications/resources/list_changed" {
+            self.resource_generation
+                .store(Some(Arc::new(ResourceGeneration::new(None))));
+        }
         let _ = self.notifications.try_broadcast(Notification {
             method: notification.method,
             params: notification.params.unwrap_or(Value::Null),
@@ -351,6 +359,7 @@ impl Connection {
             info,
             hooks,
             notifications: notifications.clone(),
+            resource_generation: Arc::default(),
         };
         let timeout = match config {
             ServerConfig::Local(config) => config.timeout.as_ref(),
@@ -669,6 +678,16 @@ impl Connection {
     }
     pub(crate) fn list_changed(&self, kind: &str) -> bool {
         self.capabilities[kind]["listChanged"] == true
+    }
+
+    pub(super) fn resource_generation(&self) -> Option<Arc<ResourceGeneration>> {
+        if self.process_id.is_none()
+            || self.protocol_version == MODERN_VERSION
+            || !self.list_changed("resources")
+        {
+            return None;
+        }
+        self.handler.resource_generation.load_full()
     }
 
     pub async fn close(&self) -> Result<(), Error> {

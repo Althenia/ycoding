@@ -808,7 +808,10 @@ test("relay no-op receipts cannot queue cancellation behind a browser authority 
   })
 })
 
-test.each([4096, 16384, 65536, WireLimit.EVENT_WINDOW_BYTES])("a withheld delivery leaves a late sibling room in a %i byte window", async (window) => {
+test.each([
+  [4096, 1], [16384, 1], [65536, 1], [WireLimit.EVENT_WINDOW_BYTES, 1],
+  [4096, 2], [16384, 4], [65536, 6], [WireLimit.EVENT_WINDOW_BYTES, 5],
+])("a %i byte window with %i stalled deliveries allows a late sibling", async (window, stalled) => {
   await withDevice(async (d) => {
     const agent = d.peer("agent", "device", operations, "tracks")
     const browser = d.peer("client", "browser", operations, "tracks", window)
@@ -822,20 +825,31 @@ test.each([4096, 16384, 65536, WireLimit.EVENT_WINDOW_BYTES])("a withheld delive
       await agent.acceptTrack(source.requestID)
       return { request, source: source.requestID, id }
     }
-    const slow = await open("ses_parked")
-    const parked = sourceFrame(agent, `delivery:${slow.source}`, 1n, slow.id)
-    if (parked.body.case !== "eventBatch") throw new Error("missing parked batch")
-    const record = sampleEventRecord("x".repeat(70_000))
-    record.eventId = "parked"
-    parked.body.value.events = [record]
-    await agent.sendOnTrack(slow.source, encodeStrict(FrameSchema, parked))
-    await browser.exchange()
-    const first = browser.trackFrames.filter((item) => item.requestID === slow.request)
-    expect(first.length).toBeGreaterThan(0)
-    for (const item of first) {
-      const frame = decodeStrict(FrameSchema, item.bytes)
-      expect(browser.connection.admitDynamicEvent(`delivery:${slow.request}`, frame.deliveryOrdinal, item.bytes.length)).toBeTrue()
+    const owners = []
+    for (let index = 0; index < stalled; index++) {
+      const slow = await open(`ses_parked_${index}`)
+      const parked = sourceFrame(agent, `delivery:${slow.source}`, 1n, slow.id)
+      if (parked.body.case !== "eventBatch") throw new Error("missing parked batch")
+      const record = sampleEventRecord("x".repeat(window === WireLimit.EVENT_WINDOW_BYTES && stalled > 1 ? 202_000 : 70_000))
+      record.eventId = `parked-${index}`
+      parked.body.value.events = [record]
+      await agent.sendOnTrack(slow.source, encodeStrict(FrameSchema, parked))
+      await browser.exchange()
+      const first = browser.trackFrames.filter((item) => item.requestID === slow.request)
+      expect(first.length).toBeGreaterThan(0)
+      for (const item of first) {
+        const frame = decodeStrict(FrameSchema, item.bytes)
+        expect(browser.connection.admitDynamicEvent(`delivery:${slow.request}`, frame.deliveryOrdinal, item.bytes.length)).toBeTrue()
+      }
+      owners.push(slow)
     }
+    const held = browser.trackFrames.reduce((bytes, item) => bytes + item.bytes.length, 0)
+    if (stalled > 1) expect(held).toBeGreaterThanOrEqual(window * 2 / 3)
+    expect(held).toBeLessThanOrEqual(window)
+    enqueueStatus(agent, "ses_probe")
+    await agent.exchange()
+    await browser.exchange()
+    expect(forwardedStatus(browser)).toContainEqual(["ses_probe"])
     const healthy = await open("ses_progress")
     const key = `delivery:${healthy.source}`
     const downstream = `delivery:${healthy.request}`
@@ -867,10 +881,11 @@ test.each([4096, 16384, 65536, WireLimit.EVENT_WINDOW_BYTES])("a withheld delive
         if (delivered.body.case !== "eventBatch") throw new Error("missing reliable batch")
         expect(delivered.body.value.subscriptionId).toBe(downstream)
         const wrapper = delivered.body.value.events[0]
+        if (!wrapper?.event) throw new Error("missing delivered fragment")
         expect(wrapper.durable).toBeUndefined()
         expect(wrapper.eventId).toBe(source.eventId)
-        expect(wrapper.event?.typeName).toBe(TrackEventFragmentSchema.typeName)
-        const part = decodeStrict(TrackEventFragmentSchema, wrapper.event!.payload)
+        expect(wrapper.event.typeName).toBe(TrackEventFragmentSchema.typeName)
+        const part = decodeStrict(TrackEventFragmentSchema, wrapper.event.payload)
         expect(part.offset).toBe(concat(pieces).length)
         expect(part.totalBytes).toBe(original.length)
         expect(part.data.length).toBeGreaterThan(0)
@@ -887,11 +902,60 @@ test.each([4096, 16384, 65536, WireLimit.EVENT_WINDOW_BYTES])("a withheld delive
     }
     expect(concat(pieces)).toEqual(original)
     expect(browser.trackEvents.filter((item) => item.type === "publishDone")).toEqual([])
-    await browser.unsubscribeTrack(slow.request)
+    for (const slow of owners) await browser.unsubscribeTrack(slow.request)
     await d.advance(defaultBudgets.creditDelayMs + 1)
     await agent.exchange()
     expect(eventCredits(agent)).toEqual([[key, 1n], [key, 2n]])
     expect(d.closed).toEqual([])
+  })
+})
+
+test("a legal event with an indivisible identifier larger than its adaptive share still fits", async () => {
+  await withDevice(async (d) => {
+    const t = await openTransfer(d, 8192)
+    await t.publish(1n)
+    expect(t.browser.trackFrames).toHaveLength(1)
+    const track = "session/ses_wide_id/live"
+    const request = await subscribeWithReceipts(t.browser, track)
+    await t.agent.exchange()
+    const sub = t.agent.trackEvents.find((event) => event.type === "subscribe" && event.track === track)
+    if (sub?.type !== "subscribe") throw new Error("missing upstream subscription")
+    await t.agent.acceptTrack(sub.requestID)
+    const frame = sourceFrame(t.agent, `delivery:${sub.requestID}`, 1n, "ses_wide_id")
+    if (frame.body.case !== "eventBatch") throw new Error("missing batch")
+    const id = "w".repeat(3500)
+    if (!frame.body.value.events[0]) throw new Error("missing event")
+    frame.body.value.events[0].eventId = id
+    await t.agent.sendOnTrack(sub.requestID, encodeStrict(FrameSchema, frame))
+    await t.browser.exchange()
+    const item = t.browser.trackFrames.find((entry) => entry.requestID === request)
+    if (!item) throw new Error("adaptive share ended a representable event")
+    const delivered = decodeStrict(FrameSchema, item.bytes)
+    expect(delivered.body.case === "eventBatch" && delivered.body.value.events[0]?.eventId).toBe(id)
+    expect(t.browser.trackFrames.reduce((total, entry) => total + entry.bytes.length, 0)).toBeLessThanOrEqual(8192)
+    expect(eventCredits(t.agent)).toEqual([])
+    expect(d.closed).toEqual([])
+  })
+})
+
+test("full browser EVENT capacity schedules actual consumption without a credit delay", async () => {
+  await withDevice(async (d) => {
+    const browser = d.peer("client", "browser", operations, "tracks", 4096)
+    await browser.open(120_000)
+    const connection = browser.connection
+    expect(connection.admitDynamicEvent("delivery:4", 1n, 2048)).toBeTrue()
+    expect(connection.admitDynamicEvent("delivery:6", 1n, 1024)).toBeTrue()
+    expect(connection.admitDynamicEvent("delivery:8", 1n, 1024)).toBeTrue()
+    const now = performance.now()
+    expect(connection.consumeTrack("delivery:8", LedgerClass.EVENT, 1n, now)).toEqual([])
+    const grant = connection.prepareHandoff(now)
+    if (!grant || grant.frame.body.case !== "control") throw new Error("late browser credit deferred despite full window")
+    expect(grant.frame.body.value.kind).toMatchObject({ case: "credit", value: { trackId: "delivery:8", consumedThrough: 1n } })
+    connection.abortPrepared(grant)
+    expect(connection.admitDynamicEvent("delivery:8", 2n, 1)).toBeFalse()
+    await browser.exchange()
+    expect(connection.admitDynamicEvent("delivery:8", 2n, 1025)).toBeFalse()
+    expect(connection.admitDynamicEvent("delivery:8", 2n, 1024)).toBeTrue()
   })
 })
 
@@ -901,8 +965,8 @@ test.each(["credit", "expiry"])("%s rotates to a waiting track before continuing
     const browser = d.peer("client", "browser", operations, "tracks", 4096)
     for (const peer of [agent, browser]) await peer.open(120_000)
     const active = []
-    for (const session of ["ses_first", "ses_second", "ses_third"]) {
-      if (release === "expiry" && session === "ses_third") await d.advance(1000)
+    for (const session of ["ses_first", "ses_second", "ses_third", "ses_fourth"]) {
+      if (release === "expiry" && session === "ses_fourth") await d.advance(1000)
       const track = `session/${session}/live`
       const request = await subscribeWithReceipts(browser, track)
       await agent.exchange()
@@ -918,28 +982,35 @@ test.each(["credit", "expiry"])("%s rotates to a waiting track before continuing
       await agent.sendOnTrack(sub.requestID, encodeStrict(FrameSchema, frame))
       await browser.exchange()
     }
-    expect(browser.trackFrames.map((item) => item.requestID)).toEqual([active[0].request, active[1].request])
+    const first = active[0]
+    const waiting = active[3]
+    const third = browser.trackFrames[2]
+    if (!first || !waiting || !third) throw new Error("expected three charged deliveries and a waiter")
+    const holders = active.slice(0, 3).map((entry) => entry.request)
+    expect(browser.trackFrames.map((item) => item.requestID)).toEqual(holders)
+    expect(browser.trackFrames.reduce((bytes, item) => bytes + item.bytes.length, 0)).toBe(4096)
+    enqueueStatus(agent, "ses_full_window")
+    await agent.exchange()
+    await browser.exchange()
+    expect(forwardedStatus(browser)).toContainEqual(["ses_full_window"])
     if (release === "expiry") {
       await d.advance(defaultBudgets.deliveryTimeoutMs / 2 - 999)
       await browser.settle()
-      expect(browser.trackEvents.filter((event) => event.type === "publishDone").map((event) => event.requestID)).toEqual([
-        active[0].request, active[1].request,
-      ])
-      expect(browser.trackFrames.at(-1)?.requestID).toBe(active[2].request)
+      expect(browser.trackEvents.filter((event) => event.type === "publishDone").map((event) => event.requestID)).toEqual(holders)
+      expect(browser.trackFrames.at(-1)?.requestID).toBe(waiting.request)
       await agent.exchange()
       expect(eventCredits(agent)).toEqual([])
       expect(d.closed).toEqual([])
       return
     }
-    const second = browser.trackFrames[1]
-    expect(browser.connection.consumeTrack(`delivery:${second.requestID}`, LedgerClass.EVENT, 1n, performance.now(), second.bytes.length)).toEqual([])
+    expect(browser.connection.consumeTrack(`delivery:${third.requestID}`, LedgerClass.EVENT, 1n, performance.now(), third.bytes.length)).toEqual([])
     await d.advance(defaultBudgets.creditDelayMs + 1)
     await browser.settle(2)
-    expect(browser.trackFrames.at(-1)?.requestID).toBe(active[2].request)
-    await agent.publishDone(active[0].source, MOQ_PUBLISH_DONE_TRACK_ENDED, "complete")
+    expect(browser.trackFrames.at(-1)?.requestID).toBe(waiting.request)
+    await agent.publishDone(first.source, MOQ_PUBLISH_DONE_TRACK_ENDED, "complete")
     await browser.exchange()
     expect(browser.trackEvents).toContainEqual(expect.objectContaining({
-      type: "publishDone", requestID: active[0].request, code: MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
+      type: "publishDone", requestID: first.request, code: MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
     }))
     await d.advance(defaultBudgets.creditDelayMs + 1)
     await agent.exchange()

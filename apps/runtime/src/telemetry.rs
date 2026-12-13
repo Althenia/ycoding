@@ -14,7 +14,11 @@ pub async fn consent_get(
     invocation: Invocation,
     _: v5::TelemetryConsentGetRequest,
 ) -> Result<v5::TelemetryConsentGetResult, Failure> {
-    let state = invocation.core()?.telemetry.consent().map_err(failure)?;
+    let telemetry = invocation.core()?.telemetry.clone();
+    let state = ycoding_core::exec::spawn_read_blocking(move || telemetry.consent())
+        .await
+        .map_err(|_| failure(Error::Storage))?
+        .map_err(failure)?;
     Ok(v5::TelemetryConsentGetResult {
         data: v5::TelemetryConsentState {
             notice_version: 1.0,

@@ -88,6 +88,35 @@ impl Telemetry {
         let memory = Scalar::from_readings(sample.rss, sample.resources.peak_rss, footprint);
         use ycoding_store::analytics::operations::{Metric, Outcome, record, record_workload};
         let workload = memory_workload(full_locations, active_generations);
+        if let Some(bytes) = memory.footprint_bytes {
+            record_workload(
+                Metric::RuntimeFootprintBytes,
+                bytes,
+                Outcome::Ok,
+                workload,
+                0,
+            );
+        }
+        if let Some(threads) = sample.resources.threads {
+            record(Metric::RuntimeThreads, threads, Outcome::Ok);
+        }
+        if let Some((descriptors, sockets)) = sample.resources.descriptors {
+            record(Metric::RuntimeDescriptors, descriptors, Outcome::Ok);
+            record(Metric::RuntimeSockets, sockets, Outcome::Ok);
+        }
+        if let Some(pool) = crate::exec::CorePool::global() {
+            let state = pool.diagnostics();
+            record(
+                Metric::CoreActiveTasks,
+                state.active_tasks as u64,
+                Outcome::Ok,
+            );
+            record(
+                Metric::CoreQueuedJobs,
+                state.queue_depths.iter().sum::<usize>() as u64,
+                Outcome::Ok,
+            );
+        }
         if let Some(rss) = memory.rss_bytes {
             record_workload(Metric::RuntimeRssBytes, rss, Outcome::Ok, workload, 0);
             match self.last_transition_rss {
@@ -287,6 +316,8 @@ fn metric(reading: Reading, source: &str, basis: &str, unit: &str) -> Value {
 
 #[derive(Clone, Copy)]
 struct ResourceSummary {
+    threads: Option<u64>,
+    descriptors: Option<(u64, u64)>,
     peak_rss: Reading,
     minor_faults: Reading,
     major_faults: Reading,
@@ -301,6 +332,8 @@ impl ResourceSummary {
         major_faults: std::ffi::c_long,
     ) -> Self {
         Self {
+            threads: None,
+            descriptors: None,
             peak_rss: peak_bytes(peak_rss),
             minor_faults: counter(minor_faults),
             major_faults: counter(major_faults),
@@ -310,6 +343,8 @@ impl ResourceSummary {
 
     fn unavailable(reading: Reading) -> Self {
         Self {
+            threads: None,
+            descriptors: None,
             peak_rss: reading,
             minor_faults: reading,
             major_faults: reading,
@@ -326,13 +361,23 @@ struct RuntimeSample {
 
 impl RuntimeSample {
     fn read() -> Self {
+        #[cfg(target_os = "macos")]
+        let (rss, resources) = {
+            let mut resources = resource_summary();
+            let (rss, threads) = task_info();
+            resources.threads = threads;
+            resources.descriptors = descriptor_counts();
+            (rss, resources)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (rss, resources) = (current_rss(), resource_summary());
         Self {
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .and_then(|duration| duration.as_millis().try_into().ok()),
-            rss: current_rss(),
-            resources: resource_summary(),
+            rss,
+            resources,
         }
     }
 
@@ -345,7 +390,7 @@ impl RuntimeSample {
             "none"
         };
         let native = cfg!(any(target_os = "linux", target_os = "macos"));
-        json!({
+        let mut value = json!({
             "timestampMs": self.timestamp_ms,
             "timestampStatus": if self.timestamp_ms.is_some() { "available" } else { "unavailable" },
             "runtime": { "name": "rust", "version": "unknown", "platform": std::env::consts::OS },
@@ -366,7 +411,15 @@ impl RuntimeSample {
             },
             "nativeAllocations": metric(Reading::Unavailable("not-measured"), "none", "unverified", "bytes"),
             "allocatorRetained": metric(Reading::Unavailable("not-measured"), "none", "unverified", "bytes"),
-        })
+        });
+        if let Some(threads) = self.resources.threads {
+            value["threads"] = threads.into();
+        }
+        if let Some((descriptors, sockets)) = self.resources.descriptors {
+            value["descriptors"] = descriptors.into();
+            value["sockets"] = sockets.into();
+        }
+        value
     }
 }
 
@@ -398,6 +451,11 @@ fn current_rss() -> Reading {
 
 #[cfg(target_os = "macos")]
 fn current_rss() -> Reading {
+    task_info().0
+}
+
+#[cfg(target_os = "macos")]
+fn task_info() -> (Reading, Option<u64>) {
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
     let bytes = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     let read = unsafe {
@@ -410,9 +468,43 @@ fn current_rss() -> Reading {
         )
     };
     if read != bytes {
-        return Reading::Error("read-failed");
+        return (Reading::Error("read-failed"), None);
     }
-    Reading::Available(unsafe { info.assume_init() }.pti_resident_size)
+    let info = unsafe { info.assume_init() };
+    (
+        Reading::Available(info.pti_resident_size),
+        info.pti_threadnum.try_into().ok(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn descriptor_counts() -> Option<(u64, u64)> {
+    let mut entries = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0
+        };
+        4097
+    ];
+    let bytes = std::mem::size_of_val(entries.as_slice()) as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as i32,
+            libc::PROC_PIDLISTFDS,
+            0,
+            entries.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    if read <= 0 || read >= bytes || read % libc::PROC_PIDLISTFD_SIZE != 0 {
+        return None;
+    }
+    let count = (read / libc::PROC_PIDLISTFD_SIZE) as usize;
+    let sockets = entries[..count]
+        .iter()
+        .filter(|entry| entry.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+        .count();
+    Some((count as u64, sockets as u64))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -565,6 +657,7 @@ mod footprint_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_reports_resident_size_and_physical_footprint() {
+        let _sockets = std::os::unix::net::UnixStream::pair().unwrap();
         let memory = Scalar::sample();
         assert_eq!(memory.rss_status, "available");
         assert!(memory.rss_bytes.is_some_and(|rss| rss > 0));
@@ -577,6 +670,9 @@ mod footprint_tests {
         let value = RuntimeSample::read().value();
         assert_eq!(value["rss"]["source"], "proc_pidinfo:pti_resident_size");
         assert_eq!(value["rss"]["status"], "available");
+        assert!(value["threads"].as_u64().unwrap() > 0);
+        let sockets = value["sockets"].as_u64().unwrap();
+        assert!(sockets > 0 && sockets <= value["descriptors"].as_u64().unwrap());
         let footprint = footprint_metric(phys_footprint()).unwrap();
         assert_eq!(footprint["source"], "proc_pid_rusage:ri_phys_footprint");
         assert_eq!(footprint["status"], "available");

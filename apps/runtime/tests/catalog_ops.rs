@@ -180,6 +180,57 @@ async fn bounded<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[compio::test]
+async fn catalog_queries_read_only_profiles_for_the_resolved_providers() {
+    bounded(async {
+        world()
+            .core
+            .credentials
+            .create(
+                "catalog-unrelated".into(),
+                "unrelated-integration".into(),
+                None,
+                Secret::new(
+                    credential::Value::Key(credential::Key {
+                        key: "synthetic-unrelated".into(),
+                        metadata: None,
+                    })
+                    .encode(),
+                )
+                .unwrap(),
+                3,
+            )
+            .await
+            .unwrap();
+        let mut config = settings(fixture(base_catalog(), task(Ok(()))), None);
+        let statement = world().store.read_statement(64);
+        config.core.as_mut().unwrap().credentials =
+            ycoding_core::resources::credential::Service::new(statement.client().clone());
+        let server = start(config, standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let providers: v5::ProviderListResult = ask(
+            &mut client,
+            "provider.list",
+            location_scope("/project"),
+            v5::ProviderListRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        assert_eq!(providers.data.items.len(), 1);
+        let tables = statement.usage().tables;
+        assert_eq!(
+            tables.get("credential").copied().unwrap_or(0),
+            tables
+                .get("credential_integration_created_idx")
+                .copied()
+                .unwrap_or(0),
+            "catalog decoded a credential outside its integration range"
+        );
+    })
+    .await;
+}
+
+#[compio::test]
 async fn location_catalogs_preserve_provider_model_fields_and_private_values_stay_local() {
     bounded(async {
         let mut second = base_catalog();
@@ -564,11 +615,18 @@ async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_re
 #[compio::test]
 async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_services() {
     bounded(async {
-        let server = start(
-            settings(fixture(base_catalog(), task(Ok(()))), None),
-            standard().unwrap(),
-        )
-        .await;
+        let mut settings = settings(fixture(base_catalog(), task(Ok(()))), None);
+        let resolver = &mut settings.core.as_mut().unwrap().configuration;
+        let read = resolver.take().unwrap();
+        let reactor_reads = Arc::new(AtomicUsize::new(0));
+        let observed = reactor_reads.clone();
+        *resolver = Some(Arc::new(move |location| {
+            if compio::runtime::Runtime::try_current().is_some() {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            read(location)
+        }));
+        let server = start(settings, standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let agents: v5::AgentListResult = ask(
             &mut client,
@@ -579,7 +637,14 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
             },
         )
         .await;
-        assert_eq!(agents.data.items.len(), 16);
+        assert_eq!(agents.data.items.len(), 17);
+        assert!(
+            agents
+                .data
+                .items
+                .iter()
+                .any(|agent| units(&agent.id) == "auto" && agent.hidden)
+        );
         let decision = agents
             .data
             .items
@@ -612,7 +677,7 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
         assert_eq!(units(&god.name), "God");
         assert_eq!(god.mode, 2);
         assert!(units(god.system.as_ref().unwrap()).contains("Main-session controls:"));
-        assert_eq!(god.permissions.items.len(), 18);
+        assert_eq!(god.permissions.items.len(), 20);
         for action in ["browser_script", "sandbox_escalation"] {
             let rule = god
                 .permissions
@@ -674,6 +739,16 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
         )
         .await;
         assert_eq!(skills.data.items.len(), 4);
+        let repeated: v5::SkillListResult = ask(
+            &mut client,
+            "skill.list",
+            location_scope("/project"),
+            v5::SkillListRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        assert_eq!(repeated.data, skills.data);
         assert_eq!(
             skills
                 .data
@@ -720,6 +795,7 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
             },
         )
         .await;
+        assert_eq!(reactor_reads.load(Ordering::Relaxed), 0);
         assert_eq!(diagnostics.data.items[0].reason, 2);
         assert_eq!(diagnostics.data.items[0].fail_closed, Some(true));
         assert_eq!(

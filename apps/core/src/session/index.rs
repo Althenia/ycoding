@@ -637,27 +637,7 @@ impl OrdersPartition {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum PendingKind {
-    Other,
-    Deliverable,
-    Compaction,
-}
-
-impl PendingKind {
-    pub(super) fn of(row: &ycoding_store::session::Pending) -> Self {
-        if row.type_.as_str() == Some("compaction") {
-            Self::Compaction
-        } else if matches!(
-            row.delivery.as_ref().and_then(LosslessString::as_str),
-            Some("steer" | "queue")
-        ) {
-            Self::Deliverable
-        } else {
-            Self::Other
-        }
-    }
-}
+pub(super) use ycoding_store::session::collection::PendingKind;
 
 #[derive(Clone, Default)]
 struct PendingInputs {
@@ -1141,6 +1121,8 @@ pub struct ActivityPartition {
     pub owed: CowBTreeSet<LosslessString>,
     pub running_roots: CowBTreeSet<LosslessString>,
     pub running_roots_by_active: CowBTreeSet<ActiveTimeKey>,
+    pub running_children_by_active: CowBTreeSet<ActiveTimeKey>,
+    pub running_children_by_parent: CowBTreeMap<LosslessString, CowBTreeSet<ActiveTimeKey>>,
     pub waiting_roots: CowBTreeSet<LosslessString>,
     pub permission_roots: CowBTreeSet<LosslessString>,
     pub question_roots: CowBTreeSet<LosslessString>,
@@ -1174,9 +1156,22 @@ impl ActivityPartition {
             let root = sessions.root_by_id.get(id)?;
             Some((root.clone(), sessions.by_id.get(root)?.active_time_key()))
         };
-        for (id, key) in activity.running.iter().filter_map(keyed) {
-            activity.running_roots.insert(id);
-            activity.running_roots_by_active.insert(key);
+        for id in &activity.running {
+            if let Some(entry) = sessions.by_id.get(id)
+                && let Some(parent) = &entry.info.parent_id
+            {
+                let key = entry.active_time_key();
+                activity.running_children_by_active.insert(key.clone());
+                insert_into_cow_set_map(
+                    &mut activity.running_children_by_parent,
+                    parent.as_lossless().clone(),
+                    key,
+                );
+            }
+            if let Some((root, key)) = keyed(id) {
+                activity.running_roots.insert(root);
+                activity.running_roots_by_active.insert(key);
+            }
         }
         for id in activity.owed.iter().filter_map(root) {
             activity.owed_roots.insert(id);
@@ -1704,7 +1699,21 @@ impl Backlog {
     }
 }
 
-type DegradedObserver = Box<dyn Fn() -> bool + Send + Sync>;
+type DegradedObserver = dyn Fn() -> bool + Send + Sync;
+
+#[must_use]
+pub struct DegradationObservation {
+    index: Weak<SessionIndex>,
+    wake: Weak<DegradedObserver>,
+}
+
+impl Drop for DegradationObservation {
+    fn drop(&mut self) {
+        if let (Some(index), Some(wake)) = (self.index.upgrade(), self.wake.upgrade()) {
+            index.remove_observer(&wake);
+        }
+    }
+}
 
 pub struct SessionIndex {
     client: WeakClient,
@@ -1716,7 +1725,7 @@ pub struct SessionIndex {
     /// agree on which commits the backlog must carry.
     needs_recovery: AtomicBool,
     backlog: Mutex<Backlog>,
-    degraded_observers: Mutex<Vec<DegradedObserver>>,
+    degraded_observers: Mutex<Vec<Arc<DegradedObserver>>>,
     state: Mutex<()>,
     live: Mutex<LiveSources>,
 }
@@ -1872,24 +1881,46 @@ impl SessionIndex {
                 "session index projection degraded; reads report recovering"
             );
         }
+        let observers = self
+            .degraded_observers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for wake in observers {
+            if !wake() {
+                self.remove_observer(&wake);
+            }
+        }
+    }
+
+    fn remove_observer(&self, wake: &Arc<DegradedObserver>) {
         self.degraded_observers
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|wake| wake());
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|active| !Arc::ptr_eq(active, wake));
     }
 
     /// Registers the workflow that recovers this index. `wake` runs on every
     /// degradation (on the committing thread, so it must not block) and stays
     /// registered while it returns `true`. It runs at once when the index is
     /// already degraded.
-    pub fn on_degraded(&self, wake: impl Fn() -> bool + Send + Sync + 'static) {
-        if self.is_degraded() && !wake() {
-            return;
-        }
+    pub fn on_degraded(
+        self: &Arc<Self>,
+        wake: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> DegradationObservation {
+        let wake: Arc<DegradedObserver> = Arc::new(wake);
+        let subscription = DegradationObservation {
+            index: Arc::downgrade(self),
+            wake: Arc::downgrade(&wake),
+        };
         self.degraded_observers
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Box::new(wake));
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(wake.clone());
+        if self.is_degraded() && !wake() {
+            self.remove_observer(&wake);
+        }
+        subscription
     }
 
     /// The current snapshot, or [`recovering`] while it is behind committed
@@ -2846,7 +2877,8 @@ impl SessionIndex {
             || !Arc::ptr_eq(&existing.status, &next.status)
             || !Arc::ptr_eq(&existing.reviews, &next.reviews)
             || active_time_changed.iter().any(|sid| {
-                existing.activity.running_roots.contains(sid)
+                existing.activity.running.contains(sid)
+                    || existing.activity.running_roots.contains(sid)
                     || existing.activity.waiting_roots.contains(sid)
             });
         let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3084,16 +3116,16 @@ fn remove_scope_order<K: Ord + Clone>(
     }
 }
 
-fn insert_into_cow_set_map(
-    map: &mut CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
+fn insert_into_cow_set_map<K: Ord + Clone>(
+    map: &mut CowBTreeMap<LosslessString, CowBTreeSet<K>>,
     bucket: LosslessString,
-    id: LosslessString,
+    key: K,
 ) {
     if let Some(set) = map.get_mut(&bucket) {
-        set.insert(id);
+        set.insert(key);
     } else {
         let mut set = CowBTreeSet::new();
-        set.insert(id);
+        set.insert(key);
         map.insert(bucket, set);
     }
 }
@@ -3896,6 +3928,31 @@ mod tests {
         store.shutdown().unwrap();
     }
 
+    #[test]
+    fn observer_retirement_releases_index_callbacks_before_the_next_failure() {
+        let store = new_store();
+        let index = SessionIndex::for_client(&store);
+        for _ in 0..64 {
+            let capture = Arc::new(AtomicU64::new(0));
+            let seen = capture.clone();
+            let lease = index.on_degraded(move || {
+                seen.fetch_add(1, AtomicOrdering::Relaxed);
+                true
+            });
+            assert_eq!(Arc::strong_count(&capture), 2);
+            drop(lease);
+            assert_eq!(
+                Arc::strong_count(&capture),
+                1,
+                "retired index callback retained"
+            );
+            assert!(index.degraded_observers.lock().unwrap().is_empty());
+            assert_eq!(capture.load(AtomicOrdering::Relaxed), 0);
+        }
+        drop(index);
+        store.shutdown().unwrap();
+    }
+
     #[compio::test]
     async fn degradation_wakes_recovery_and_commits_during_rebuild_are_caught_up() {
         let store = new_store_with_options(Options {
@@ -3907,7 +3964,7 @@ mod tests {
         let index = SessionIndex::for_client(&store.client());
         let wakes = Arc::new(AtomicU64::new(0));
         let counter = wakes.clone();
-        index.on_degraded(move || {
+        let _recovery = index.on_degraded(move || {
             counter.fetch_add(1, AtomicOrdering::Relaxed);
             true
         });
@@ -3981,7 +4038,7 @@ mod tests {
         );
         let late = Arc::new(AtomicU64::new(0));
         let observed = late.clone();
-        index.on_degraded(move || {
+        let _late = index.on_degraded(move || {
             observed.fetch_add(1, AtomicOrdering::Relaxed);
             false
         });
@@ -4085,6 +4142,21 @@ mod tests {
         assert!(started.activity.running.contains(&root));
         assert!(started.activity.owed.contains(&root));
         assert!(started.activity.running_roots.contains(&root));
+        let active_child = started.get(&child).unwrap().active_time_key();
+        assert_eq!(started.activity.running_children_by_active.len(), 1);
+        assert_eq!(
+            started.activity.running_children_by_active.first(),
+            Some(&active_child)
+        );
+        assert_eq!(
+            started
+                .activity
+                .running_children_by_parent
+                .get(&root)
+                .unwrap()
+                .first(),
+            Some(&active_child)
+        );
         assert_eq!(
             started
                 .activity
@@ -4130,6 +4202,8 @@ mod tests {
         drop(waiting);
         let settled = service.index_snapshot().unwrap();
         assert!(settled.activity.running.is_empty());
+        assert!(settled.activity.running_children_by_active.is_empty());
+        assert!(settled.activity.running_children_by_parent.is_empty());
         assert!(settled.activity.owed.is_empty());
         assert!(settled.activity.waiting_roots.is_empty());
         assert!(

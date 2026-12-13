@@ -326,6 +326,7 @@ async fn connect(
 
 fn client_error(error: ycoding_client::Error) -> io::Error {
     use ycoding_client::Error;
+    use ycoding_protocol::connection::ProtocolError;
     let kind = match error {
         Error::Transport("health connection refused") => io::ErrorKind::ConnectionRefused,
         Error::Transport(
@@ -335,9 +336,22 @@ fn client_error(error: ycoding_client::Error) -> io::Error {
             | "service response timed out",
         ) => io::ErrorKind::TimedOut,
         Error::Authentication | Error::EndpointStatus(401 | 403) => io::ErrorKind::PermissionDenied,
-        Error::IdentityMismatch | Error::InvalidRegistration | Error::InvalidHealth => {
-            io::ErrorKind::InvalidData
-        }
+        Error::IdentityMismatch
+        | Error::InvalidRegistration
+        | Error::InvalidHealth
+        | Error::Protocol(
+            ProtocolError::Incompatible
+            | ProtocolError::Revision(_)
+            | ProtocolError::Malformed
+            | ProtocolError::UnsupportedVariant
+            | ProtocolError::Direction,
+        )
+        | Error::Transport(
+            "MoQ handshake TLS failure"
+            | "MoQ handshake subprotocol mismatch"
+            | "MoQ handshake protocol violation"
+            | ycoding_client::UNCONFIRMED_RETIREMENT,
+        ) => io::ErrorKind::InvalidData,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error.to_string())
@@ -549,7 +563,7 @@ mod unix {
                         Replaced::Retired(stale) => stale,
                     },
                     Ok(owner) => {
-                        let _ = owner.shutdown().await;
+                        owner.shutdown().await.map_err(client_error)?;
                         return Err(io::Error::other(
                             "managed runtime version differs from this terminal",
                         ));
@@ -661,12 +675,9 @@ mod unix {
         }
 
         async fn replace(&self, current: &Identity, owner: Client) -> io::Result<Replaced> {
-            if registration(&self.registration).await?.as_ref() != Some(current) {
-                let _ = owner.shutdown().await;
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "managed registration changed before replacement",
-                ));
+            if let Err(error) = self.confirm_registration(current).await {
+                owner.shutdown().await.map_err(client_error)?;
+                return Err(error);
             }
             let stop = wire::read(
                 &owner,
@@ -675,7 +686,7 @@ mod unix {
                 json!({"payload": {"instanceID": current.epoch}}),
             )
             .await;
-            let _ = owner.shutdown().await;
+            owner.shutdown().await.map_err(client_error)?;
             let stop = stop.map_err(|_| {
                 io::Error::other("managed shutdown was not confirmed; no replacement was started")
             })?;
@@ -713,27 +724,48 @@ mod unix {
             .map_err(|_| io::Error::other("managed shutdown did not release its registration"))?
         }
 
+        async fn confirm_registration(&self, expected: &Identity) -> io::Result<()> {
+            if registration(&self.registration).await?.as_ref() != Some(expected) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "managed registration changed while connecting",
+                ));
+            }
+            Ok(())
+        }
+
         async fn authenticate(&self, expected: &Identity) -> io::Result<Client> {
             let ready = async {
-                loop {
-                    if registration(&self.registration).await?.as_ref() != Some(expected) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "managed registration changed while connecting",
-                        ));
-                    }
-                    let endpoint = if expected.version == VERSION {
-                        Endpoint::managed(&self.registration, VERSION)
+                self.confirm_registration(expected).await?;
+                let path = self.registration.clone();
+                let current_version = expected.version == VERSION;
+                let endpoint = compio::runtime::spawn_blocking(move || {
+                    if current_version {
+                        Endpoint::managed(&path, VERSION)
                     } else {
-                        Endpoint::registered(&self.registration)
+                        Endpoint::registered(&path)
                     }
-                    .map_err(client_error)?;
-                    match connect(endpoint).await {
+                })
+                .await
+                .map_err(io::Error::from)?;
+                let endpoint = match endpoint {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => {
+                        self.confirm_registration(expected).await?;
+                        return Err(client_error(error));
+                    }
+                };
+                loop {
+                    match connect(endpoint.clone()).await {
                         Ok(client) => return Ok(client),
                         Err(error) if still_starting(&error) => {
                             sleep(Duration::from_millis(100)).await
                         }
-                        Err(error @ Error::Transport("health connection refused")) => {
+                        Err(
+                            error @ (Error::IdentityMismatch
+                            | Error::RegistrationIo(io::ErrorKind::NotFound)),
+                        ) => {
+                            self.confirm_registration(expected).await?;
                             return Err(client_error(error));
                         }
                         Err(Error::EndpointStatus(500)) => {
@@ -746,13 +778,13 @@ mod unix {
             let client = timeout(READY_TIMEOUT, ready)
                 .await
                 .map_err(managed_readiness_timeout)??;
-            if !expected.matches(&client)
-                || registration(&self.registration).await?.as_ref() != Some(expected)
-            {
-                let _ = client.shutdown().await;
-                return Err(io::Error::other(
-                    "managed registration and authenticated health do not match",
-                ));
+            if let Err(error) = self.confirm_registration(expected).await {
+                client.shutdown().await.map_err(client_error)?;
+                return Err(error);
+            }
+            if !expected.matches(&client) {
+                client.shutdown().await.map_err(client_error)?;
+                return Err(client_error(Error::IdentityMismatch));
             }
             Ok(client)
         }
@@ -768,7 +800,7 @@ mod unix {
                 || client.version() != VERSION
                 || self.child.try_wait()?.is_some()
             {
-                let _ = client.shutdown().await;
+                client.shutdown().await.map_err(client_error)?;
                 return Err(io::Error::other(
                     "private runtime health did not identify the owned child",
                 ));
@@ -1475,6 +1507,95 @@ mod unix {
         }
 
         #[compio::test]
+        async fn managed_reconnect_rediscovers_only_a_replaced_health_identity() {
+            use compio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let root =
+                std::env::temp_dir().join(format!("ycoding-rotation-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_file(self.0.join("service.json"));
+                    let _ = fs::remove_dir(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let managed = Managed {
+                registration: root.join("service.json"),
+                bundle: Bundle {
+                    runtime: root.join("ycoding-runtime"),
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: false,
+            };
+            for replaced in [false, true] {
+                let listener = compio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let record = |id: &str| {
+                    serde_json::json!({
+                        "id": id,
+                        "version": VERSION,
+                        "pid": 101,
+                        "url": format!("http://{}", listener.local_addr().unwrap()),
+                        "password": "synthetic"
+                    })
+                    .to_string()
+                };
+                fs::write(&managed.registration, record("original")).unwrap();
+                let peer = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut query = Vec::new();
+                    while !query.ends_with(b"\r\n\r\n") {
+                        let compio::BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                        res.unwrap();
+                        query.push(byte[0]);
+                        assert!(query.len() < 4096);
+                    }
+                    assert!(query.starts_with(b"GET /api/health HTTP/1.1\r\n"));
+                    assert!(String::from_utf8(query).unwrap().lines().any(|line| {
+                        line.split_once(": ").is_some_and(|(key, value)| {
+                            key.eq_ignore_ascii_case("authorization")
+                                && value == "Basic eWNvZGluZzpzeW50aGV0aWM="
+                        })
+                    }));
+                    if replaced {
+                        fs::write(&managed.registration, record("replacement")).unwrap();
+                    }
+                    let body = serde_json::json!({
+                        "healthy": true,
+                        "pid": 101,
+                        "version": VERSION,
+                        "sourceEpoch": "replacement",
+                        "moq": {"port": 4433, "certificateSha256": ["aa".repeat(32)]}
+                    })
+                    .to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response).await.0.unwrap();
+                };
+                let (result, ()) = compio::time::timeout(Duration::from_secs(5), async {
+                    futures_util::join!(managed.connect_once(), peer)
+                })
+                .await
+                .unwrap();
+                let error = result.err().unwrap();
+                assert_eq!(
+                    error.kind(),
+                    if replaced {
+                        io::ErrorKind::WouldBlock
+                    } else {
+                        io::ErrorKind::InvalidData
+                    },
+                    "{error}"
+                );
+            }
+        }
+
+        #[compio::test]
         async fn refused_registration_of_a_live_owner_waits_instead_of_starting() {
             let root = std::env::temp_dir()
                 .join(format!("ycoding-tui-retiring-{}", random_hex().unwrap()));
@@ -1843,6 +1964,38 @@ mod unix {
 #[cfg(test)]
 mod tests {
     use super::{Arguments, Invocation, Mode, Selection};
+
+    #[test]
+    fn reconnect_rejects_terminal_handshake_failures_but_not_link_loss() {
+        use std::io::ErrorKind;
+        use ycoding_client::Error;
+        use ycoding_protocol::connection::ProtocolError;
+
+        for error in [
+            Error::Transport("MoQ handshake TLS failure"),
+            Error::Transport("MoQ handshake subprotocol mismatch"),
+            Error::Transport("MoQ handshake protocol violation"),
+            Error::Transport(ycoding_client::UNCONFIRMED_RETIREMENT),
+            Error::Protocol(ProtocolError::Incompatible),
+            Error::Protocol(ProtocolError::Revision(42)),
+            Error::Protocol(ProtocolError::Malformed),
+        ] {
+            let mapped = super::client_error(error);
+            assert_eq!(mapped.kind(), ErrorKind::InvalidData, "{mapped}");
+        }
+        assert_eq!(
+            super::client_error(Error::Authentication).kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            super::client_error(Error::Transport("MoQ handshake timeout")).kind(),
+            ErrorKind::TimedOut
+        );
+        assert_ne!(
+            super::client_error(Error::Protocol(ProtocolError::Closed)).kind(),
+            ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn launch_options_preserve_values_and_reject_conflicts() {

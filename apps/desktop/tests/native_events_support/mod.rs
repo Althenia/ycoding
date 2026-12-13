@@ -3,6 +3,7 @@ use crate::runtime::timeout;
 use compio::buf::BufResult;
 use compio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use compio::net::TcpListener;
+use futures_channel::oneshot;
 use prost::{Message as _, Name as _};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -16,6 +17,30 @@ use ycoding_protocol::decode_strict;
 const SOURCE: &str = "source-fixture";
 const EPOCH: &str = "connection-fixture";
 const GUARD: Duration = Duration::from_secs(5);
+
+type RegistrationGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+thread_local! {
+    static AFTER_HELLO: std::cell::Cell<Option<RegistrationGate>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) async fn gate_registration_check<T>(connect: impl Future<Output = T>) -> T {
+    let mut connect = std::pin::pin!(connect);
+    let mut gate = None;
+    std::future::poll_fn(|cx| {
+        if let Some((entered, release)) = AFTER_HELLO.take() {
+            assert!(connect.as_mut().poll(cx).is_pending());
+            gate = Some(release);
+            entered.send(()).unwrap();
+        }
+        if let Some(release) = gate.as_mut() {
+            std::task::ready!(Pin::new(release).poll(cx)).unwrap();
+            gate = None;
+        }
+        connect.as_mut().poll(cx)
+    })
+    .await
+}
 
 struct Runtime {
     socket: Carrier,
@@ -56,6 +81,37 @@ fn global() -> v5::Scope {
 }
 
 impl Runtime {
+    async fn hello(socket: Carrier) -> Self {
+        let tracks = socket.mapping() == Mapping::Tracks;
+        let mut runtime = Self {
+            socket,
+            connection: Connection::new(
+                Config {
+                    local_role: v5::PeerRole::Server,
+                    peer_role: v5::PeerRole::LocalClient,
+                    source_epoch: SOURCE.into(),
+                    connection_epoch: EPOCH.into(),
+                    budgets: Budgets::default(),
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types: BTreeSet::from([
+                        "ycoding.v5.SessionLogItem".into(),
+                        "ycoding.v5.PublicEvent".into(),
+                        v5::IndexNotice::full_name(),
+                    ]),
+                    tracks,
+                },
+                OPERATIONS.clone(),
+                0,
+            )
+            .unwrap(),
+            now: 0,
+        };
+        assert!(runtime.receive().await.is_empty());
+        runtime
+    }
+
     async fn receive(&mut self) -> Vec<Decision> {
         let Incoming::Frame(bytes) = timeout(GUARD, self.socket.recv()).await.unwrap() else {
             panic!("the client closed the connection");
@@ -260,33 +316,7 @@ impl Fixture {
                     .unwrap()
                     .unwrap();
                 let socket = request.accept_with_options(options).await.unwrap();
-                let tracks = socket.mapping() == Mapping::Tracks;
-                let mut runtime = Runtime {
-                    socket,
-                    connection: Connection::new(
-                        Config {
-                            local_role: v5::PeerRole::Server,
-                            peer_role: v5::PeerRole::LocalClient,
-                            source_epoch: SOURCE.into(),
-                            connection_epoch: EPOCH.into(),
-                            budgets: Budgets::default(),
-                            authorized_sessions: BTreeSet::new(),
-                            authorized_workspaces: BTreeSet::new(),
-                            reservation: None,
-                            event_types: BTreeSet::from([
-                                "ycoding.v5.SessionLogItem".into(),
-                                "ycoding.v5.PublicEvent".into(),
-                                v5::IndexNotice::full_name(),
-                            ]),
-                            tracks,
-                        },
-                        OPERATIONS.clone(),
-                        0,
-                    )
-                    .unwrap(),
-                    now: 0,
-                };
-                assert!(runtime.receive().await.is_empty());
+                let mut runtime = Runtime::hello(socket).await;
                 runtime.flush();
                 runtime
             }
@@ -346,6 +376,131 @@ async fn sibling(native: &NativeClient, runtime: &mut Runtime, id: &str) -> Subs
     let mut stream = stream.unwrap();
     assert!(stream.next().await.unwrap().is_some());
     stream
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn managed_switch_after_ready_waits_for_real_acquisition_and_driver_retirement() {
+    use crate::backend::{Backend, BackendError, Spawned};
+    use crate::connection::{Lifecycle, LifecycleError, Notice, Selection, State};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    struct Managed {
+        root: PathBuf,
+        preparations: AtomicUsize,
+    }
+    impl Drop for Managed {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    impl Backend for Managed {
+        fn version(&self) -> &str {
+            "fixture"
+        }
+        fn prepare(&self) -> ClientFuture<'_, Result<VerifiedRuntime, BackendError>> {
+            Box::pin(async {
+                if self.preparations.fetch_add(1, Ordering::SeqCst) != 0 {
+                    return Err(BackendError::Spawn);
+                }
+                Ok(VerifiedRuntime::fixture_at(
+                    self.root.join("runtime"),
+                    self.version(),
+                    "synthetic",
+                ))
+            })
+        }
+        fn spawn(&self, _: &VerifiedRuntime) -> Result<Spawned, BackendError> {
+            panic!("no private child expected")
+        }
+    }
+
+    let mut fixture = Fixture::bind().await;
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-managed-switch-{}-{}",
+        std::process::id(),
+        fixture.listener.port()
+    ));
+    fs::create_dir(&root).unwrap();
+    let backend = Arc::new(Managed {
+        root,
+        preparations: AtomicUsize::new(0),
+    });
+    let paths = json!({"state":backend.root, "serviceFilename":"service.json"});
+    let probe = backend.root.join("runtime");
+    fs::write(
+        &probe,
+        format!("#!/bin/sh\n[ \"$#:$1\" = '1:--paths' ] || exit 2\ncat <<'EOF'\n{paths}\nEOF\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        backend.root.join("service.json"),
+        json!({
+            "id":SOURCE, "version":"fixture", "url":fixture.origin, "password":"fixture", "pid":4242
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (states, notices) = async_channel::unbounded();
+    let lifecycle = Lifecycle::new(
+        backend.clone(),
+        Arc::new(NativeClientFactory::new()),
+        move |notice| {
+            let Notice::State(state) = notice else {
+                panic!("cancelled generation was published")
+            };
+            states.try_send(state).unwrap();
+        },
+    );
+    assert_eq!(notices.recv().await.unwrap(), State::Idle);
+    let (first, ()) = futures_util::join!(lifecycle.connect(Selection::default()), async {
+        let request = timeout(GUARD, fixture.listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.token() == Some(b"Basic eWNvZGluZzpmaXh0dXJl".as_slice()));
+        let mut runtime =
+            Runtime::hello(request.accept(limits::CLIENT_FRAME_BYTES).await.unwrap()).await;
+        let (entered, pending) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        AFTER_HELLO.set(Some((entered, gate)));
+        runtime.flush();
+        assert_eq!(runtime.receive().await, vec![Decision::Established]);
+        runtime.flush();
+        timeout(GUARD, pending).await.unwrap().unwrap();
+        let blocked = Err(LifecycleError::NativeRetirement);
+        assert_eq!(
+            timeout(Duration::from_secs(15), lifecycle.connect(Selection::Own))
+                .await
+                .unwrap(),
+            blocked
+        );
+        assert_eq!(lifecycle.connect(Selection::Own).await, blocked);
+        assert_eq!(backend.preparations.load(Ordering::SeqCst), 1);
+        assert!(!release.is_canceled());
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(GUARD, runtime.socket.recv()).await.unwrap(),
+            Incoming::Closed {
+                code: Some(1000),
+                reason: String::new()
+            }
+        );
+        timeout(GUARD, async {
+            while notices.recv().await.unwrap() != State::Idle {}
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lifecycle.connect(Selection::Own).await,
+            Err(BackendError::Spawn.into())
+        );
+    });
+    assert_eq!(first, Err(LifecycleError::NativeRetirement));
+    assert_eq!(backend.preparations.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
+    lifecycle.shutdown().await.unwrap();
 }
 
 #[compio::test]

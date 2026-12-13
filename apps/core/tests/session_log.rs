@@ -22,6 +22,8 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<tables::TranscriptRebuildTable>(),
         TableDeclaration::of::<tables::TranscriptRetirementTable>(),
         TableDeclaration::of::<tables::PendingTable>(),
+        TableDeclaration::of::<tables::collection::PageTable>(),
+        TableDeclaration::of::<tables::attachment::ReferenceTable>(),
         TableDeclaration::of::<tables::AdmissionReceiptTable>(),
         TableDeclaration::of::<tables::RevisionTable>(),
         TableDeclaration::of::<tables::ContextStateTable>(),

@@ -124,6 +124,63 @@ fn pages_minimal_canonical_attribution_records_without_transcript_payloads() {
 }
 
 #[test]
+fn captured_input_page_seeks_past_excluded_types_without_reading_the_gap() {
+    let (store, _owner) = setup();
+    store
+        .submit(|tx| {
+            for seq in 5..=516 {
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: format!("msg_gap_{seq}").into(),
+                        session_id: "ses_one".into(),
+                        type_: "compaction".into(),
+                        seq,
+                        time_created: seq,
+                        time_updated: seq,
+                        data: json(
+                            r#"{"status":"completed","reason":"manual","summary":"ignored"}"#,
+                        ),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    seed(
+        &store,
+        "ses_one",
+        &[
+            (
+                "msg_after_gap",
+                "synthetic",
+                517,
+                r#"{"metadata":{"kind":"answer"}}"#.into(),
+            ),
+            ("msg_after_user", "user", 520, "{}".into()),
+            ("msg_after_assistant", "assistant", 519, "{}".into()),
+        ],
+    );
+    let reads = store.read_statement(usize::MAX);
+    let service = Service::new(reads.client().clone());
+    let before = reads.usage().rows;
+    assert_eq!(
+        page(&service, Some(4), 2),
+        json(
+            r#"{"data":[{"id":"msg_after_gap","type":"synthetic","metadata":{"kind":"answer"}},{"id":"msg_after_assistant","type":"assistant","content":[]}],"next":519}"#
+        )
+    );
+    assert_eq!(
+        page(&service, Some(519), 2),
+        json(r#"{"data":[{"id":"msg_after_user","type":"user"}]}"#)
+    );
+    let used = reads.usage().rows - before;
+    assert!(used <= 24, "two pages read {used} rows");
+}
+
+#[test]
 fn the_cursor_is_exclusive_and_a_page_past_the_end_is_empty() {
     let (_store, service) = setup();
     assert_eq!(page(&service, Some(4), 200), json(r#"{"data":[]}"#));

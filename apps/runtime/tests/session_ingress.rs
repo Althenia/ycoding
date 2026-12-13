@@ -65,6 +65,13 @@ impl skill::Resolver for Skills {
 }
 
 async fn fixture(endpoint: &str) -> Fixture {
+    fixture_with_runner_store(endpoint, world().store.clone()).await
+}
+
+async fn fixture_with_runner_store(
+    endpoint: &str,
+    store: ycoding_core::ycoding_store::Client,
+) -> Fixture {
     let mut fixture = Fixture::new().await;
     let provider = ycoding_core::ycoding_schema::provider::Info::decode(
         &parse_json(&format!(
@@ -126,7 +133,7 @@ async fn fixture(endpoint: &str) -> Fixture {
         image_analyzer: None,
         extensions: Vec::new(),
         session_tools: None,
-        store: Service::new(world().store.clone()),
+        store: Service::new(store),
         events: world().core.events.clone(),
         location: ycoding_core::ycoding_schema::location::Ref {
             directory: services.info.directory.clone(),
@@ -483,6 +490,419 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
             .unwrap()
             .is_none()
     );
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+}
+
+async fn select_large_model(id: &str) {
+    let owner = sid(id);
+    let sessions = &world().core.sessions;
+    sessions
+        .publish(ycoding_core::ycoding_store::session::NewEvent {
+            id: format!("evt_model_{id}").into(),
+            aggregate_id: owner.as_lossless().clone(),
+            created: 1,
+            type_: "session.model.selected.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &owner)
+                .field(
+                    "model",
+                    &parse_json(r#"{"providerID":"fixture","id":"large"}"#).unwrap(),
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn shell_history(id: &str) {
+    select_large_model(id).await;
+    let output = "context ".repeat(2000);
+    remote_derived_support::message(id, "complete", "shell", 10,
+        &format!(r#"{{"shellID":"sh_first","command":"printf context","status":"exited","exit":0,"time":{{"created":9,"completed":10}},"output":{{"output":"{output}","size":{size},"cursor":{size},"truncated":false}}}}"#, size=output.len()),
+    ).await;
+}
+
+#[compio::test]
+async fn session_skills_accepts_first_compaction_of_a_shell_only_root() {
+    let read = world().store.read_statement(usize::MAX);
+    let target = fixture_with_runner_store("http://127.0.0.1:1", read.client().clone()).await;
+    let id = &target.root;
+    shell_history(id).await;
+    assert_empty_skills_after_compaction(&target, id, &read, &format!("msg_{id}_complete")).await;
+    target.close().await;
+}
+
+#[compio::test]
+async fn session_skills_accepts_compacted_fork_with_empty_inherited_instructions() {
+    use ycoding_core::ycoding_schema::session_message;
+    use ycoding_core::ycoding_store::{KeyPart, session::TranscriptEpochTable, tuple_key};
+
+    let read = world().store.read_statement(usize::MAX);
+    let target = fixture_with_runner_store("http://127.0.0.1:1", read.client().clone()).await;
+    let parent = &target.root;
+    shell_history(parent).await;
+    let (server, mut client) = open(&target).await;
+    let forked: v5::SessionForkResult = ask(
+        &mut client,
+        "session.fork",
+        scope(parent),
+        v5::SessionForkRequest {
+            params: v5::SessionForkRequestParams {
+                session_id: text(parent),
+            },
+            payload: v5::SessionForkRequestPayload { message_id: None },
+        },
+    )
+    .await;
+    drop(client);
+    server.shutdown().await.unwrap();
+    let child = units(&forked.data.id);
+    let owner = sid(&child);
+    let key = tuple_key(&[KeyPart::String(owner.as_lossless())]);
+    let epoch = || {
+        world()
+            .store
+            .snapshot()
+            .unwrap()
+            .get::<TranscriptEpochTable>(&key)
+            .unwrap()
+            .unwrap()
+            .start
+    };
+    let inherited = epoch();
+    let copied = world().core.sessions.transcript(&owner).unwrap();
+    let Some(session_message::Info::Shell(shell)) = copied.last() else {
+        panic!("fork must copy the completed shell")
+    };
+    let boundary = shell.id.as_lossless().to_utf8().unwrap();
+    assert_ne!(boundary, format!("msg_{parent}_complete"));
+    assert_empty_skills_after_compaction(&target, &child, &read, &boundary).await;
+    assert!(epoch() > inherited);
+    target.close().await;
+}
+
+#[compio::test]
+async fn session_skills_accepts_empty_instructions_after_move_and_manual_compaction() {
+    use ycoding_core::ycoding_store::{KeyPart, session::InstructionStateTable, tuple_key};
+
+    let source = fixture("http://127.0.0.1:1").await;
+    let read = world().store.read_statement(usize::MAX);
+    let target = fixture_with_runner_store("http://127.0.0.1:1", read.client().clone()).await;
+    let id = &source.root;
+    let owner = sid(id);
+    let sessions = &world().core.sessions;
+    let key = tuple_key(&[KeyPart::String(owner.as_lossless())]);
+    let state = || {
+        world()
+            .store
+            .snapshot()
+            .unwrap()
+            .get::<InstructionStateTable>(&key)
+            .unwrap()
+    };
+    let sources = [ycoding_core::instructions::constant(
+        "core/move",
+        "Before move",
+    )];
+    select_large_model(id).await;
+    sessions
+        .prepare_instructions(&owner, &sources, 1)
+        .await
+        .unwrap();
+    assert!(state().is_some());
+    remote_derived_support::message(
+        id,
+        "complete",
+        "user",
+        10,
+        &format!(
+            r#"{{"text":"{}","time":{{"created":10,"consumed":10}}}}"#,
+            "context ".repeat(1000)
+        ),
+    )
+    .await;
+    let (server, mut client) = open(&source).await;
+    let _: v5::SessionMoveResult = ask(
+        &mut client,
+        "session.move",
+        scope(id),
+        v5::SessionMoveRequest {
+            params: v5::SessionMoveRequestParams {
+                session_id: text(id),
+            },
+            payload: v5::LocationRef {
+                directory: text(&target.directory),
+                workspace_id: None,
+            },
+        },
+    )
+    .await;
+    assert!(state().is_none());
+    drop(client);
+    server.shutdown().await.unwrap();
+
+    assert_empty_skills_after_compaction(&target, id, &read, &format!("msg_{id}_complete")).await;
+    source.close().await;
+    target.close().await;
+}
+
+async fn assert_empty_skills_after_compaction(
+    target: &Fixture,
+    id: &str,
+    read: &ycoding_core::ycoding_store::ReadStatement,
+    boundary: &str,
+) {
+    use ycoding_core::ycoding_store::{KeyPart, session::InstructionStateTable, tuple_key};
+
+    let owner = sid(id);
+    let sessions = &world().core.sessions;
+    let key = tuple_key(&[KeyPart::String(owner.as_lossless())]);
+    let state = || {
+        world()
+            .store
+            .snapshot()
+            .unwrap()
+            .get::<InstructionStateTable>(&key)
+            .unwrap()
+    };
+    assert!(state().is_none());
+    let (server, mut client) = open(target).await;
+    let compact: v5::SessionCompactResult = ask(
+        &mut client,
+        "session.compact",
+        scope(id),
+        v5::SessionCompactRequest {
+            params: v5::SessionCompactRequestParams {
+                session_id: text(id),
+            },
+            payload: v5::SessionCompactRequestPayload { id: None },
+        },
+    )
+    .await;
+    assert_eq!(
+        (compact.data.trigger, compact.data.status),
+        (4, 1),
+        "{:?}",
+        compact.data.failure
+    );
+    assert_eq!(units(&compact.data.requested_through.message_id), boundary);
+    assert!(state().is_none());
+    let request = || v5::SessionSkillsRequest {
+        params: v5::SessionSkillsRequestParams {
+            session_id: text(id),
+        },
+    };
+    let before = sessions.log(&owner, None, 64).unwrap().events;
+    assert!(
+        !before
+            .iter()
+            .any(|entry| entry.event.0.event_type.as_str() == Some("session.step.started"))
+    );
+    for _ in 0..2 {
+        let rows = read.usage().rows;
+        let skills: v5::SessionSkillsResult =
+            ask(&mut client, "session.skills", scope(id), request()).await;
+        assert!(skills.data.items.is_empty());
+        assert!((1..=8).contains(&(read.usage().rows - rows)));
+        assert!(state().is_none());
+    }
+    assert_eq!(
+        sessions.log(&owner, None, 64).unwrap().events.len(),
+        before.len()
+    );
+    sessions
+        .prepare_instructions(
+            &owner,
+            &[ycoding_core::instructions::constant(
+                "core/new",
+                "After compaction",
+            )],
+            15,
+        )
+        .await
+        .unwrap();
+    let primary = key.clone();
+    assert!(
+        world()
+            .store
+            .submit(move |tx| tx.delete::<InstructionStateTable>(&primary))
+            .unwrap()
+            .await
+            .unwrap()
+    );
+    let missing: v5::InvalidRequestError =
+        refuse(&mut client, "session.skills", scope(id), request()).await;
+    assert_eq!(units(missing.kind.as_ref().unwrap()), "unavailable");
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn session_skills_reads_prepared_instruction_keys_and_refuses_unavailable_lineage() {
+    use ycoding_core::ycoding_store::{
+        KeyPart,
+        session::{InstructionStateTable, NewEvent},
+        tuple_key,
+    };
+
+    let read = world().store.read_statement(usize::MAX);
+    let fixture = fixture_with_runner_store("http://127.0.0.1:1", read.client().clone()).await;
+    let sessions = &world().core.sessions;
+    let mut owner = sid(&fixture.root);
+    let update = |id: &session::Id, index: i64, value: &str| NewEvent {
+        id: format!("evt_instruction_{}_{index}", fixture.root).into(),
+        aggregate_id: id.as_lossless().clone(),
+        created: index + 1,
+        type_: "session.instructions.updated.2".into(),
+        data: ObjectEncoder::new()
+            .field("sessionID", id)
+            .field(
+                "delta",
+                &ObjectEncoder::new()
+                    .field("core/decision-input", value)
+                    .finish(),
+            )
+            .finish(),
+    };
+    for index in 0..130 {
+        sessions
+            .publish(update(&owner, index, &format!("{index:064x}")))
+            .await
+            .unwrap();
+    }
+    for _ in 0..16 {
+        owner = sessions.fork(&owner, None).await.unwrap().id;
+    }
+    let id = owner.as_lossless().to_utf8().unwrap();
+    let primary = tuple_key(&[KeyPart::String(owner.as_lossless())]);
+    let inherited = world()
+        .store
+        .snapshot()
+        .unwrap()
+        .get::<InstructionStateTable>(&primary)
+        .unwrap()
+        .unwrap();
+    sessions
+        .publish(NewEvent {
+            id: format!("evt_skill_{}", fixture.root).into(),
+            aggregate_id: owner.as_lossless().clone(),
+            created: 131,
+            type_: "session.skill.activated.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &owner)
+                .field("id", "audit")
+                .field("name", "Audit")
+                .field("text", "Body")
+                .field(
+                    "conflicts",
+                    &parse_json(
+                        r#"{"skills":[],"instructions":["core/decision-input","api/guide"]}"#,
+                    )
+                    .unwrap(),
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
+    let (server, mut client) = open(&fixture).await;
+    let request = || v5::SessionSkillsRequest {
+        params: v5::SessionSkillsRequestParams {
+            session_id: text(&id),
+        },
+    };
+    let before = read.usage().rows;
+    let current: v5::SessionSkillsResult =
+        ask(&mut client, "session.skills", scope(&id), request()).await;
+    let Some(v5::session_skills_result_data_item::Kind::Value1(item)) = &current.data.items[0].kind
+    else {
+        panic!("active skill")
+    };
+    assert_eq!(units(&item.conflicts.items[0].id), "core/decision-input");
+    let current_rows = read.usage().rows - before;
+    let entry = ycoding_core::ycoding_schema::instruction_entry::Info::decode(
+        &parse_json(r#"{"key":"guide","value":"Live"}"#).unwrap(),
+    )
+    .unwrap();
+    sessions
+        .put_instruction_entry(&owner, entry.clone(), 131)
+        .await
+        .unwrap();
+    let live: v5::SessionSkillsResult =
+        ask(&mut client, "session.skills", scope(&id), request()).await;
+    let Some(v5::session_skills_result_data_item::Kind::Value1(item)) = &live.data.items[0].kind
+    else {
+        panic!("active skill")
+    };
+    assert_eq!(units(&item.conflicts.items[1].id), "api/guide");
+    sessions
+        .remove_instruction_entry(&owner, &entry.key, 132)
+        .await
+        .unwrap();
+    let mut earlier = inherited.clone();
+    earlier.through_seq = earlier.epoch_start;
+    earlier.current_values = earlier.initial_values.clone();
+    for (prepared, removed) in [
+        (None, false),
+        (Some(earlier), false),
+        (Some(inherited), true),
+    ] {
+        if removed {
+            sessions
+                .publish(update(&owner, 132, "removed"))
+                .await
+                .unwrap();
+        }
+        let key = primary.clone();
+        let old = prepared.clone();
+        world()
+            .store
+            .submit(move |tx| {
+                if let Some(old) = old {
+                    InstructionStateTable::put(tx, &old)?;
+                } else {
+                    tx.delete::<InstructionStateTable>(&key)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let before = read.usage().rows;
+            let failure: v5::InvalidRequestError =
+                refuse(&mut client, "session.skills", scope(&id), request()).await;
+            assert_eq!(units(failure.kind.as_ref().unwrap()), "unavailable");
+            assert!(units(&failure.message).contains("instruction state"));
+            assert!((1..=8).contains(&(read.usage().rows - before)));
+            assert_eq!(
+                world()
+                    .store
+                    .snapshot()
+                    .unwrap()
+                    .get::<InstructionStateTable>(&primary)
+                    .unwrap(),
+                prepared
+            );
+        }
+        sessions
+            .prepare_instructions(&owner, &[], 134)
+            .await
+            .unwrap();
+        let recovered: v5::SessionSkillsResult =
+            ask(&mut client, "session.skills", scope(&id), request()).await;
+        let Some(v5::session_skills_result_data_item::Kind::Value1(item)) =
+            &recovered.data.items[0].kind
+        else {
+            panic!("active skill")
+        };
+        assert_eq!(item.conflicts.items.len(), usize::from(!removed));
+    }
+    assert!(
+        (2..=8).contains(&current_rows),
+        "session.skills read {current_rows} rows on a prepared fork"
+    );
+    drop(client);
     server.shutdown().await.unwrap();
     fixture.close().await;
 }

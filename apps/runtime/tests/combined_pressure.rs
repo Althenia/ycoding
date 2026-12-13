@@ -413,6 +413,14 @@ async fn converged(store: &Client) {
             let snapshot = store.snapshot().unwrap();
             let usage = usage_cells::position(&snapshot).unwrap();
             let workspace = workspace_view::position(&snapshot).unwrap();
+            let notices = snapshot.scan::<session::NotificationTable>(Unbounded, Unbounded, 3).unwrap();
+            assert_eq!(notices.len(), 2, "one completion notice per child");
+            assert_ne!(notices[0].task_session_id, notices[1].task_session_id);
+            for notice in &notices {
+                assert_eq!(notice.parent_id.as_str(), Some(PARENT));
+                assert_eq!(notice.type_.as_str(), Some("completed"));
+            }
+            let delivered = notices.iter().filter(|row| row.delivered == 1 && row.time_delivered.is_some()).count();
             let requests = snapshot.scan::<resources::UsageAnalyticsRequestTable>(Unbounded, Unbounded, 64).unwrap();
             let expected = requests.len();
             assert_eq!(expected, 4, "three completed steps and one prediction");
@@ -423,11 +431,11 @@ async fn converged(store: &Client) {
             assert_eq!(helper.outcome.as_ref().unwrap().as_str(), Some("completed"));
             drop(snapshot);
             let count = store.analytics().ok().and_then(|handle| handle.report(vec![analytics::Query { sql: "SELECT count(*) FROM usage_analytics_request", parameters: vec![], max_rows: 1 }]).ok()).map(|rows| analytics::reports::value_number(&rows[0][0][0]).unwrap() as usize);
-            if usage.high_water > 0 && usage.behind() == 0 && workspace.behind() == 0 && count == Some(expected) {
-                eprintln!("usage_cursor={} workspace_cursor={} duckdb_requests={expected} convergence_ms={}", usage.cursor, workspace.cursor, start.elapsed().as_millis());
+            if delivered == notices.len() && usage.high_water > 0 && usage.behind() == 0 && workspace.behind() == 0 && count == Some(expected) {
+                eprintln!("usage_cursor={} workspace_cursor={} duckdb_requests={expected} child_notices_delivered={delivered} convergence_ms={}", usage.cursor, workspace.cursor, start.elapsed().as_millis());
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "projection lag: usage={usage:?} workspace={workspace:?} analytics={count:?}/{expected}");
+            assert!(start.elapsed() < Duration::from_secs(20), "projection lag: usage={usage:?} workspace={workspace:?} analytics={count:?}/{expected} child_notices_delivered={delivered}/2");
             std::thread::sleep(Duration::from_millis(30));
         }
     }).await.unwrap();

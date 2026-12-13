@@ -292,14 +292,38 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     harness.phase("oversize-recovered");
     assert_eq!(control.status().state, State::On);
     harness.send("{}");
-    harness.phase("restart-ready");
+    let warm = harness.phase("restart-ready");
+    eprintln!(
+        "remote_loopback_ms two_clients_ready={} reads={} p50={} p95={} p99={} max={}",
+        number(&warm, "readyMs"),
+        number(&warm, "reads"),
+        number(&warm, "p50"),
+        number(&warm, "p95"),
+        number(&warm, "p99"),
+        number(&warm, "max")
+    );
+    eprintln!(
+        "remote_path_ms rtt_p50={} rtt_p95={} client_p95={} overhead_p50={} overhead_p95={} overhead_p99={} reads_per_second={}",
+        number(&warm, "rtt50"),
+        number(&warm, "rtt95"),
+        number(&warm, "client95"),
+        number(&warm, "overhead50"),
+        number(&warm, "overhead95"),
+        number(&warm, "overhead99"),
+        number(&warm, "perSecond")
+    );
     switch(&control, false).await;
     harness.send("{}");
     harness.phase("burst-held");
+    let restore = std::time::Instant::now();
     switch(&control, true).await;
     harness.send("{}");
     let recovered = harness.phase("restart-recovered");
-    eprintln!("held_burst_recovery_ms={}", number(&recovered, "burstMs"));
+    eprintln!(
+        "held_burst_recovery_ms={} restore_to_read_ms={}",
+        number(&recovered, "burstMs"),
+        restore.elapsed().as_millis()
+    );
     switch(&control, false).await;
     harness.send("{}");
     let outage = harness.phase("outage-settled");
@@ -307,12 +331,14 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
         "confirmed_outage_settlement_ms={}",
         number(&outage, "outageMs")
     );
+    let reconnect = std::time::Instant::now();
     switch(&control, true).await;
     harness.send("{}");
     harness.phase("outage-recovered");
     emit(&feed, "ses_real_connector", 9);
     harness.send("{}");
     harness.phase("resubscribed-delivered");
+    eprintln!("restore_to_live_ms={}", reconnect.elapsed().as_millis());
     assert_eq!(control.status().state, State::On);
     harness.send("{}");
     harness.child.stdin.take();

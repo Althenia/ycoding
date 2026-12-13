@@ -87,29 +87,55 @@ pub struct SavedPermissions {
 impl SavedPermissions {
     pub fn list(&self, project: Option<&ProjectId>) -> Result<Vec<permission_saved::Info>, Error> {
         let snapshot = self.store.snapshot()?;
-        let mut after = None;
-        let mut result = vec![];
-        loop {
-            let rows = snapshot.scan::<PermissionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                128,
-            )?;
-            if rows.is_empty() {
-                return Ok(result);
+        let mut rows = Vec::new();
+        if let Some(project) = project {
+            let prefix = tuple_key(&[KeyPart::String(project.as_lossless())]);
+            let mut after = None;
+            loop {
+                let page = snapshot.index_range::<PermissionTable>(
+                    "permission_project_action_resource_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&prefix),
+                        order: IndexOrder::Ascending,
+                        after: after.as_ref(),
+                        limit: 128,
+                    },
+                )?;
+                let done = page.len() < 128;
+                after = page.last().map(|entry| entry.cursor.clone());
+                rows.extend(page.into_iter().map(|entry| entry.record));
+                if done {
+                    break;
+                }
             }
-            after = rows.last().map(PermissionTable::primary_key);
-            for row in rows.into_iter().filter(|row| {
-                project.is_none_or(|project| project.as_lossless() == &row.project_id)
-            }) {
-                result.push(permission_saved::Info {
-                    id: permission_saved::Id(row.id),
-                    project_id: ProjectId::new(row.project_id).expect("unrestricted project ID"),
-                    action: row.action,
-                    resource: row.resource,
-                });
+            rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        } else {
+            let mut after = None;
+            loop {
+                let page = snapshot.scan::<PermissionTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    128,
+                )?;
+                let done = page.len() < 128;
+                after = page.last().map(PermissionTable::primary_key);
+                rows.extend(page);
+                if done {
+                    break;
+                }
             }
         }
+        Ok(rows
+            .into_iter()
+            .map(|row| permission_saved::Info {
+                id: permission_saved::Id(row.id),
+                project_id: ProjectId::new(row.project_id).expect("unrestricted project ID"),
+                action: row.action,
+                resource: row.resource,
+            })
+            .collect())
     }
 
     pub fn add(
@@ -162,14 +188,14 @@ impl SavedPermissions {
         Ok(())
     }
 
-    pub fn remove(&self, id: &permission_saved::Id) -> Result<(), Error> {
+    pub async fn remove(&self, id: &permission_saved::Id) -> Result<(), Error> {
         let key = tuple_key(&[KeyPart::String(&id.0)]);
         self.store
             .submit(move |tx| {
                 tx.delete::<PermissionTable>(&key)?;
                 Ok(())
             })?
-            .wait()?;
+            .await?;
         Ok(())
     }
 

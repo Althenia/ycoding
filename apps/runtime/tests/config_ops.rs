@@ -126,8 +126,12 @@ async fn flow(host: &production_owner::Host) {
     let roots = config::Roots::development(&root).unwrap();
     roots.initialize().unwrap();
     fs::create_dir_all(roots.config.join(".ycoding")).unwrap();
+    let nested = roots.config.join(".ycoding/ycoding.jsonc");
+    fs::write(&nested, "{}\n").unwrap();
+    let global_config = roots.config.join("ycoding.jsonc");
+    assert!(global_config.is_file());
     fs::write(
-        roots.config.join(".ycoding/ycoding.jsonc"),
+        &global_config,
         "{\"plugins\": [\"-ycoding.agent\", \"-ycoding.tool.webfetch\"]}\n",
     )
     .unwrap();
@@ -178,7 +182,67 @@ async fn flow(host: &production_owner::Host) {
     .await
     .unwrap();
     let package_digest = prepare_package_cache(roots.clone()).await;
-    let production_services = Services {
+    let allow_global = Arc::new(AtomicBool::new(false));
+    let restrict_writes = Arc::new(AtomicBool::new(false));
+    let restricted = restrict_writes.clone();
+    let resolve_platform = core.platform.clone().unwrap();
+    let global = allow_global.clone();
+    core.platform = Some(Arc::new(move |location| {
+        let platform = resolve_platform(location)?;
+        if !restricted.load(Ordering::Relaxed) {
+            return Ok(platform);
+        }
+        let global = global.clone();
+        let configuration = platform
+            .config
+            .as_ref()
+            .clone()
+            .with_mutation_policy(MutationPolicy(Arc::new(move |mutation| match mutation {
+                Mutation::Configuration(target) => {
+                    target.scope == config::Scope::Project || global.load(Ordering::Relaxed)
+                }
+                Mutation::FrontendPackage(_) => false,
+            })));
+        Ok(Arc::new(PlatformServices {
+            config: Arc::new(configuration),
+            shell: platform.shell.clone(),
+            pty: platform.pty.clone(),
+            tickets: Default::default(),
+            filesystem: platform.filesystem.clone(),
+            search: platform.search.clone(),
+            git: platform.git.clone(),
+            copies: platform.copies.clone(),
+        }))
+    }));
+    let fail_reload = Arc::new(AtomicBool::new(false));
+    let original_catalogs = core.catalogs.clone().unwrap();
+    let reload_failure = fail_reload.clone();
+    core.catalogs = Some(Arc::new(move |location| {
+        let mut services = original_catalogs(location)?;
+        let refresh = services.refresh.clone();
+        let failure = reload_failure.clone();
+        services.refresh = Arc::new(move || {
+            let refresh = refresh.clone();
+            let failure = failure.clone();
+            Box::pin(async move {
+                if failure.load(Ordering::Relaxed) {
+                    return Err("synthetic-key must not leak".into());
+                }
+                refresh().await
+            })
+        });
+        Ok(services)
+    }));
+    let fail_registration = Arc::new(AtomicBool::new(false));
+    let original_integrations = core.integrations.clone().unwrap();
+    let registration_failure = fail_registration.clone();
+    core.integrations = Some(Arc::new(move |location| {
+        if registration_failure.load(Ordering::Relaxed) {
+            return Err("synthetic-key must not leak".into());
+        }
+        original_integrations(location)
+    }));
+    let services = Services {
         identity: Identity {
             version: "fixture".into(),
             pid: 1,
@@ -191,16 +255,14 @@ async fn flow(host: &production_owner::Host) {
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let production_server = ycoding_runtime::serve_with(
-        TcpListener::from_std(listener.try_clone().unwrap()).unwrap(),
-        production_services,
+    let server = ycoding_runtime::serve_with(
+        TcpListener::from_std(listener).unwrap(),
+        services.clone(),
         standard().unwrap(),
     )
     .await
     .unwrap();
-    let mut production_client = Client::open(production_server.address(), &[])
-        .await
-        .unwrap();
+    let mut production_client = Client::open(server.address(), &[]).await.unwrap();
     let mut global_mcp = mcp(&directory, "production-global-mcp");
     global_mcp.payload.scope = 1;
     let configured: v5::McpConfigureResult = ask(
@@ -212,12 +274,9 @@ async fn flow(host: &production_owner::Host) {
     .await;
     assert_eq!(
         units(&configured.data.target.path),
-        roots
-            .config
-            .join(".ycoding/ycoding.jsonc")
-            .to_str()
-            .unwrap()
+        global_config.to_str().unwrap()
     );
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "{}\n");
     assert!(configured.data.reloaded);
     let configured_servers: v5::McpListResult = ask(
         &mut production_client,
@@ -430,80 +489,7 @@ async fn flow(host: &production_owner::Host) {
     drop(integrations);
     drop(catalog);
     drop(production_client);
-    production_server.shutdown().await.unwrap();
-    let allow_global = Arc::new(AtomicBool::new(false));
-    let resolve_platform = core.platform.clone().unwrap();
-    let global = allow_global.clone();
-    core.platform = Some(Arc::new(move |location| {
-        let platform = resolve_platform(location)?;
-        let global = global.clone();
-        let configuration = platform
-            .config
-            .as_ref()
-            .clone()
-            .with_mutation_policy(MutationPolicy(Arc::new(move |mutation| match mutation {
-                Mutation::Configuration(target) => {
-                    target.scope == config::Scope::Project || global.load(Ordering::Relaxed)
-                }
-                Mutation::FrontendPackage(_) => false,
-            })));
-        Ok(Arc::new(PlatformServices {
-            config: Arc::new(configuration),
-            shell: platform.shell.clone(),
-            pty: platform.pty.clone(),
-            tickets: Default::default(),
-            filesystem: platform.filesystem.clone(),
-            search: platform.search.clone(),
-            git: platform.git.clone(),
-            copies: platform.copies.clone(),
-        }))
-    }));
-    let fail_reload = Arc::new(AtomicBool::new(false));
-    let original_catalogs = core.catalogs.clone().unwrap();
-    let reload_failure = fail_reload.clone();
-    core.catalogs = Some(Arc::new(move |location| {
-        let mut services = original_catalogs(location)?;
-        let refresh = services.refresh.clone();
-        let failure = reload_failure.clone();
-        services.refresh = Arc::new(move || {
-            let refresh = refresh.clone();
-            let failure = failure.clone();
-            Box::pin(async move {
-                if failure.load(Ordering::Relaxed) {
-                    return Err("synthetic-key must not leak".into());
-                }
-                refresh().await
-            })
-        });
-        Ok(services)
-    }));
-    let fail_registration = Arc::new(AtomicBool::new(false));
-    let original_integrations = core.integrations.clone().unwrap();
-    let registration_failure = fail_registration.clone();
-    core.integrations = Some(Arc::new(move |location| {
-        if registration_failure.load(Ordering::Relaxed) {
-            return Err("synthetic-key must not leak".into());
-        }
-        original_integrations(location)
-    }));
-    let services = Services {
-        identity: Identity {
-            version: "fixture".into(),
-            pid: 1,
-            source_epoch: "fixture".into(),
-        },
-        auth: LocalAuth::disabled(),
-        cors: vec![],
-        budgets: Budgets::default(),
-        core: Some(core.clone()),
-    };
-    let server = ycoding_runtime::serve_with(
-        TcpListener::from_std(listener).unwrap(),
-        services.clone(),
-        standard().unwrap(),
-    )
-    .await
-    .unwrap();
+    restrict_writes.store(true, Ordering::Relaxed);
     let mut client = Client::open(server.address(), &[]).await.unwrap();
     let result: v5::ProviderConfigureResult = ask(
         &mut client,
@@ -606,7 +592,7 @@ async fn flow(host: &production_owner::Host) {
     .await;
     assert_eq!(denied.code, 2);
     assert!(
-        !fs::read_to_string(roots.config.join("ycoding.json"))
+        !fs::read_to_string(&global_config)
             .unwrap()
             .contains("global-provider")
     );
@@ -619,7 +605,15 @@ async fn flow(host: &production_owner::Host) {
     )
     .await;
     assert_eq!(allowed.data.target.scope, 1);
-    assert!(roots.config.join("ycoding.json").is_file());
+    assert_eq!(
+        units(&allowed.data.target.path),
+        global_config.to_str().unwrap()
+    );
+    assert!(
+        fs::read_to_string(&global_config)
+            .unwrap()
+            .contains("global-provider")
+    );
     let collision = provider(&directory, "native-openai");
     let failure: v5::ConfigurationWriteError = refuse(
         &mut client,
@@ -758,6 +752,25 @@ async fn flow(host: &production_owner::Host) {
 
 #[test]
 fn retired_runpod_endpoint_and_kept_provider_plugins_are_enforced() {
+    const CHILD: &str = "YCODING_TEST_RETIRED_PROVIDER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "retired_runpod_endpoint_and_kept_provider_plugins_are_enforced",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+        return;
+    }
     production_owner::run(|host| {
         Box::pin(async move {
             ycoding_core::exec::timeout(Duration::from_secs(90), async {

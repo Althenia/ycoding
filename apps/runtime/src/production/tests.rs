@@ -150,6 +150,196 @@ async fn failed_watch_reload_backs_off_and_stop_interrupts_delay() {
 // The analytics engine is a process-wide singleton; tests that start it take turns.
 static ANALYTICS_ENGINE: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
+#[test]
+fn orderly_worker_stack_reopens_fixed_store_64_times_in_one_process() {
+    use crate::liveness::{Bounds, Deadline, Supervisor};
+    use ycoding_core::{
+        exec::{CorePool, ReadPool},
+        ycoding_store::{analytics::operations, native, usage_cells},
+    };
+    let sample = |stage: &str, cycle: i32| {
+        let memory = ycoding_core::observability::memory::Scalar::sample();
+        let fds = std::fs::read_dir(if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        })
+        .ok()
+        .map(Iterator::count);
+        #[cfg(target_os = "macos")]
+        let threads = {
+            let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+            let size = size_of::<libc::proc_taskinfo>() as i32;
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    std::process::id() as i32,
+                    libc::PROC_PIDTASKINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            (read == size).then(|| unsafe { info.assume_init() }.pti_threadnum as usize)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let threads = std::fs::read_dir("/proc/self/task")
+            .ok()
+            .map(Iterator::count);
+        eprintln!(
+            "stage={stage} cycle={cycle} fds={fds:?} threads={threads:?} rss={:?} footprint={:?} peak_rss={:?}",
+            memory.rss_bytes, memory.footprint_bytes, memory.peak_rss_bytes
+        );
+    };
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let _engine = runtime.block_on(ANALYTICS_ENGINE.lock());
+    let root = std::env::temp_dir().join(format!(
+        "orderly-workers-{}-{}",
+        std::process::id(),
+        crate::ids::now_millis()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("core.redb");
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let seed =
+        Store::initialize(&file, Options::core(), catalog, Metadata::new([31; 16], 1)).unwrap();
+    seed.submit(|tx| {
+        let session = catalog_fixture::record("ses_fixed");
+        project::ProjectTable::insert(
+            tx,
+            &project::Project {
+                id: session.project_id.clone(),
+                worktree: session.directory.clone(),
+                vcs: None,
+                name: None,
+                icon_url: None,
+                icon_url_override: None,
+                icon_color: None,
+                time_created: session.time_created,
+                time_updated: session.time_updated,
+                time_initialized: None,
+                sandboxes: vec![],
+                commands: None,
+            },
+        )?;
+        SessionTable::insert(tx, &session)
+    })
+    .unwrap()
+    .wait()
+    .unwrap();
+    seed.shutdown().unwrap();
+    let mut peak_close = Duration::ZERO;
+    sample("baseline", 0);
+    for cycle in 1..=64 {
+        let store = Store::open(&file, Options::core(), catalog).unwrap();
+        let weak = store.downgrade();
+        let core = CorePool::new(2).unwrap();
+        let reads = ReadPool::new(2).unwrap();
+        let read = reads.clone();
+        let supervisor = Supervisor::start(
+            Some(core.clone()),
+            Bounds::production(),
+            Deadline::new(
+                Duration::from_secs(60),
+                Arc::new(|| panic!("shutdown overrun")),
+            ),
+            || panic!("unexpected stall"),
+        )
+        .unwrap();
+        let (validated, ready) = std::sync::mpsc::channel();
+        let validation = usage_cells::on_validated(&store, move || validated.send(()).unwrap());
+        let mut consumers = view_consumers::ViewConsumers::start(store.client(), None);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(validation);
+        let composition = composition::Composition::start_reports_for_version(
+            store.client(),
+            root.join("analytics"),
+            None,
+            Some("1.0".into()),
+        )
+        .unwrap();
+        let joined = owner::ProductionOwner::scope(&runtime, |owner| {
+            let context = runtime
+                .block_on(owner.production_context().unwrap())
+                .unwrap();
+            let client = store.client();
+            let task = core.spawn_on_core(0, async move {
+                read.run_responsive(Duration::from_secs(2), async move {
+                    ycoding_core::exec::spawn_read_blocking(move || {
+                        Service::new(client)
+                            .get(&session::Id::new("ses_fixed").unwrap())
+                            .unwrap()
+                            .is_some()
+                    })
+                    .await
+                    .unwrap()
+                })
+                .await
+                .unwrap()
+            });
+            assert!(runtime.block_on(task).unwrap());
+            runtime
+                .block_on(ycoding_core::exec::timeout(
+                    Duration::from_secs(10),
+                    async {
+                        while !operations::recording() || store.analytics().is_err() {
+                            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+                        }
+                    },
+                ))
+                .expect("operational analytics did not start");
+            assert_eq!(composition.run(async { Ok(cycle) }).unwrap(), cycle);
+            if cycle == 1 || cycle % 8 == 0 {
+                sample("active", cycle);
+            }
+            let started = Instant::now();
+            let wake = composition.wake();
+            let resource = context.retain(
+                context.production_retirement(),
+                Box::pin(async move {
+                    let result = composition.stop_reports().await;
+                    owner::Report::runtime(result.and(composition.close()))
+                }),
+            );
+            runtime.block_on(resource.close()).result().unwrap();
+            assert!(
+                wake.analytics_retired(),
+                "cycle {cycle} did not retire the writer"
+            );
+            started
+        });
+        let started = joined.body.unwrap();
+        joined.cleanup.result().unwrap();
+        assert!(consumers.stop());
+        drop(consumers);
+        drop(supervisor);
+        assert!(!operations::recording());
+        assert!(store.analytics().is_err());
+        assert!(store.drain_observers(Duration::from_secs(2)));
+        assert_eq!(store.active_snapshots(), 0);
+        store.shutdown().unwrap();
+        reads.shutdown();
+        core.shutdown();
+        let stats = core.diagnostics();
+        assert_eq!(stats.active_tasks, 0);
+        assert_eq!(stats.queue_depths, [0, 0]);
+        assert!(
+            weak.upgrade().is_none(),
+            "cycle {cycle} retained a store client"
+        );
+        peak_close = peak_close.max(started.elapsed());
+        if cycle == 1 || cycle % 8 == 0 {
+            sample("released", cycle);
+        }
+    }
+    eprintln!(
+        "pid={} orderly_cycles=64 writer_retirements=64 active_tasks=0 queued=0 snapshots=0 retained_clients=0 max_close={peak_close:?}",
+        std::process::id()
+    );
+    runtime.block_on(ycoding_core::exec::sleep_local(Duration::from_secs(6)));
+    sample("settled", 64);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[compio::test]
 async fn harness_versions_use_the_xdg_repository_path() {
     use std::fs;
@@ -2493,7 +2683,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
         .await
         .expect("an analytics outage must not fail telemetry startup");
     maintenance
-        .cleanups(&factory)
+        .cleanups(&factory, Default::default())
         .await
         .expect("an analytics outage must not fail cleanup startup");
     maintenance.stop().await.unwrap();
@@ -2901,7 +3091,7 @@ async fn cleanup_startup_on_a_closed_canonical_store_fails_and_installs_no_owner
     f.store.shutdown().unwrap();
     let maintenance = Maintenance::new(&factory);
     assert!(matches!(
-        maintenance.cleanups(&factory).await,
+        maintenance.cleanups(&factory, Default::default()).await,
         Err(Failure::Unavailable(_))
     ));
     assert!(maintenance.cleanups.lock().unwrap().is_none());
@@ -4430,6 +4620,53 @@ mod shell_retry {
         );
         assert_eq!(remaining(&f), 1, "shutdown allowed a second shell batch");
     }
+}
+
+#[test]
+fn control_worker_leaves_composition_and_joins_from_the_owner_runtime() {
+    use ycoding_core::{exec::CorePool, platform::browser::service::Lifecycle};
+    if !isolated_startup("control_worker_leaves_composition_and_joins_from_the_owner_runtime") {
+        return;
+    }
+    let fixture = fixture("{}", "{}");
+    let pool = CorePool::new(2).unwrap();
+    CorePool::install_global(pool.clone());
+    let (send, received) = async_channel::bounded(1);
+    let client = fixture.client();
+    let feed = fixture.feed.clone();
+    let owner = fixture
+        .factory
+        .globals
+        .composition
+        .run(async {
+            controls::Owner::start(
+                &client,
+                feed,
+                Arc::new(|_| {}),
+                Arc::new(move |_, _| {
+                    send.try_send(CorePool::current_core_id()).unwrap();
+                    Box::pin(async { Ok(()) })
+                }),
+            )
+        })
+        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        owner
+            .release(session::Id::new("ses_one").unwrap(), Lifecycle::Moved)
+            .await
+            .unwrap();
+        ycoding_core::exec::timeout(Duration::from_secs(5), owner.close())
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    CorePool::clear_global();
+    pool.shutdown();
+    assert!(
+        received.try_recv().unwrap().is_some(),
+        "control worker remained on the composition runtime"
+    );
 }
 
 fn isolated_startup(name: &str) -> bool {

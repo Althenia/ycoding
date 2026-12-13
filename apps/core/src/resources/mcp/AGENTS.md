@@ -18,7 +18,7 @@ Not here: the inbound MCP endpoint and Task MCP (`apps/runtime`, [Task MCP](../.
 | `mod.rs` | Exports, `namespace` and `tool_name` (the `<server>_<tool>` naming rule), `backgroundable` |
 | `configuration.rs` | Decode `mcp.servers` entries and timeouts into `Definitions` |
 | `service.rs` | `Service`, slots, status, catalog refresh, event publication |
-| `client.rs` | `Connection`, `SUPPORTED_VERSIONS`, `MODERN_VERSION`, tool results, elicitation hooks |
+| `client.rs` | `Connection`, `SUPPORTED_VERSIONS`, `MODERN_VERSION`, resource listing generations, tool results, elicitation hooks |
 | `protocol.rs`, `session.rs` | In-repo JSON-RPC 2.0 and MCP wire types, client session, request correlation, and subscription streams |
 | `transport.rs`, `http.rs`, `stdio.rs` | Version negotiation; Streamable HTTP with bearer refresh; child-process stdio |
 | `oauth.rs`, `callback.rs`, `validation.rs` | OAuth flow and token storage; the loopback listener; redirect and URL validation |

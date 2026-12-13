@@ -102,6 +102,8 @@ struct Reservation {
     _session: Option<OwnedPermit>,
 }
 
+const RETIREMENT_ERROR: Error = Error::Transport(crate::UNCONFIRMED_RETIREMENT);
+
 #[derive(Clone)]
 pub(crate) struct Owner {
     reads: Arc<Lane>,
@@ -188,9 +190,7 @@ impl Owner {
                 return if *retired.borrow() {
                     Ok(())
                 } else {
-                    Err(Error::Transport(
-                        "protocol owner stopped without a retirement receipt",
-                    ))
+                    Err(RETIREMENT_ERROR)
                 };
             }
         }
@@ -531,7 +531,7 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
     if compio::runtime::Runtime::try_current().is_none() {
         return Err(Error::Transport("no compio runtime"));
     }
-    compio::runtime::spawn(async move {
+    let driver = compio::runtime::spawn(async move {
         run(
             carrier,
             source_epoch,
@@ -543,11 +543,12 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
         )
         .await;
         let _ = retire.send_replace(true);
-    })
-    .detach();
-    established
-        .await
-        .map_err(|_| Error::Transport("protocol owner closed during handshake"))??;
+    });
+    if let Err(error) = established.await.map_err(|_| RETIREMENT_ERROR)? {
+        driver.await.map_err(|_| RETIREMENT_ERROR)?;
+        return Err(error);
+    }
+    driver.detach();
     Ok(owner)
 }
 
@@ -621,8 +622,17 @@ async fn run(
             result = drive => result,
         }
     };
-    read_commands.close();
-    write_commands.close();
+    for commands in [&read_commands, &write_commands] {
+        commands.close();
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                DriverCommand::Request(command) => command.reply.reject(Error::Unsent),
+                DriverCommand::SubscribeTrack { reply, .. } => {
+                    let _ = reply.send(Err(Error::Unsent));
+                }
+            }
+        }
+    }
     let failed = result.is_err();
     let close = driver.finish(result.err());
     let (code, reason) = match close {
@@ -751,6 +761,12 @@ impl Driver {
                             }
                             Incoming::Failed => {
                                 return Err(Error::Protocol(ProtocolError::Malformed));
+                            }
+                            Incoming::Closed {
+                                code: Some(4401 | 4403),
+                                ..
+                            } if self.ready.is_some() => {
+                                return Err(Error::Authentication);
                             }
                             Incoming::Closed { code, reason } => {
                                 return Err(Error::Transport(closed_reason(code, &reason)));

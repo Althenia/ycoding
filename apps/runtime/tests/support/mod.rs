@@ -727,6 +727,10 @@ impl Client {
         options: ycoding_moq::Options,
     ) -> Result<Self, u16> {
         let socket = Socket::connect_with_options(address, headers, options).await?;
+        Ok(Self::from_socket(socket, budgets).await)
+    }
+
+    pub async fn from_socket(socket: Socket, budgets: Budgets) -> Self {
         let tracks = socket.carrier.mapping() == ycoding_moq::Mapping::Tracks;
         let connection = Connection::new(
             Config {
@@ -772,7 +776,7 @@ impl Client {
         while !client.established && client.close.is_none() {
             client.step().await;
         }
-        Ok(client)
+        client
     }
 
     pub fn now(&self) -> u64 {

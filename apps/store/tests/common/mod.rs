@@ -1,4 +1,4 @@
-use ycoding_store::{IndexDefinition, TableDeclaration};
+use ycoding_store::{IndexDefinition, TableDeclaration, upgrade::before_read_projections};
 
 mod historical;
 #[allow(unused_imports)]

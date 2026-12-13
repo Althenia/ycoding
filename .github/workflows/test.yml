@@ -141,6 +141,7 @@ jobs:
       - name: Verify injected web transport boundaries
         run: |
           bun test --cwd apps/web ./test/remote-store-container.test.ts
+          bun test --cwd apps/web ./src/remote/transport-lifecycle.test.ts ./src/remote/transport-liveness.test.ts ./src/remote/transport.test.ts
           bun test --cwd apps/web ./src/remote/endpoint.test.ts ./src/pwa/offline.test.ts ./src/service-worker.push.test.ts
           bun test --cwd apps/web ./test/remote-http.test.ts ./test/remote-http-bulk.test.ts
           bun test --cwd apps/web ./test/remote-sync.test.ts -t 'oversized live invalidations'
@@ -205,6 +206,19 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
         run: cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui
+
+      - name: Check lifecycle and projection boundaries
+        if: needs.build-inputs.outputs.native != 'false'
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+        run: |
+          cargo test --locked --release -p ycoding-store --lib -- cqrs_measurements_have_closed_labels_and_units worker_lifecycle_ writer_recovers_the_final_event_after_two_post_idle_spawn_failures writer_shutdown_bounds_a_claimed_operation_and_preserves_its_receipt
+          cargo test --locked --release -p ycoding-runtime --lib -- control_worker_leaves_composition_and_joins_from_the_owner_runtime control_close_seals_admission_before_join_and_drains_accepted_work admission_accumulates_staggered_credit_despite_small_frames admission_carries_turn_across_slow_credit_returns admission_shares_bypass_budget_until_the_oldest_waiter_retires active_child_windows_stop_at_the_page_lookahead_in_both_directions
+          cargo test --locked --release -p ycoding-core --lib -- observer_retirement_ worker_lifecycle_ isolated_cold_collections_read_only_prepared_pages_after_invalidation isolated_shutdown_returns_before_a_stalled_projection_and_tracks_retirement simultaneous_probes_reserve_the_last_slot_before_any_timeout independent_root_can_use_the_last_slot_with_two_stalled_roots
+          cargo test --locked --release -p ycoding-core --test session_local_instructions --test telemetry_parity --test policy_permissions -- entry_scans_cross_pages isolated_latency_page_filters_expired_rows isolated_saved_permission_read
+          cargo test --locked --release -p ycoding-store --test core_upgrade -- isolated_collection_upgrade_preserves_v9_rows_and_projects_only_current_items --exact
+          cargo test --locked --release -p ycoding-protocol --test connection_tracks -- pressured_event_credit_unblocks_the_consuming_track_without_a_coalescing_delay --exact
 
       - name: Check provider prompt prefixes
         if: needs.build-inputs.outputs.native != 'false'
@@ -339,7 +353,7 @@ jobs:
           cargo test --locked --manifest-path Cargo.toml -p native-executor --test native_app_server
           cargo test --locked --manifest-path Cargo.toml -p ycoding-moq --test carrier
           cargo test --locked --manifest-path Cargo.toml -p ycoding-crash -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::retirement_ tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 
       - name: Save Rust dependencies
         if: ${{ !cancelled() && needs.build-inputs.outputs.clients != 'false' && steps.rust.outcome == 'success' }}

@@ -5,7 +5,9 @@ use crate::{
     process::guardrails,
     resources::{command, config::Configuration, model},
     session::{
-        compaction_job, compaction_policy, context_pressure, model_switch, pending, projector,
+        cleanups::DirectoryLease,
+        compaction_job, compaction_policy, context_pressure, instruction_assembly,
+        instruction_state, model_switch, pending, projector,
         run_coordinator::{Coordinator, Error, InterruptReason},
     },
 };
@@ -199,6 +201,18 @@ impl Local {
         &self,
         id: &session::Id,
     ) -> Result<Vec<session_skill_status::Info>, IngressError> {
+        self.skill_status_with(id, instruction_state::prepared)
+            .await
+    }
+    async fn skill_status_with(
+        &self,
+        id: &session::Id,
+        read: fn(
+            &ycoding_store::Snapshot,
+            &session::Id,
+        )
+            -> Result<Option<ycoding_store::session::InstructionState>, ycoding_store::Error>,
+    ) -> Result<Vec<session_skill_status::Info>, IngressError> {
         let session = self.require_session(id).await?;
         let services = &self.0.services;
         let agents = services.agents.snapshot();
@@ -211,20 +225,25 @@ impl Local {
                 .await?,
         ])
         .map_err(|error| IngressError::Invalid(error.to_string()))?;
-        let observation = services
-            .store
-            .observe_instructions(id, &sources)
+        let observed = instructions::read(&sources)
             .await
             .map_err(|error| IngressError::Invalid(error.to_string()))?;
-        let keys = observation
-            .current
-            .0
-            .iter()
-            .filter_map(|(key, _)| instruction::Key::decode(&JsonValue::String(key.clone())).ok())
-            .collect::<Vec<_>>();
-        Ok(self
-            .read_session(id, move |store, id| Ok(store.skills(id, &keys)?))
-            .await?)
+        let id = id.clone();
+        self.read_ingress(move |local| {
+            let store = &local.0.services.store;
+            let state = read(&store.client.snapshot()?, &id)?;
+            let keys = instruction_assembly::observation(&id, observed, state.as_ref())
+                .map_err(|error| IngressError::Invalid(error.to_string()))?
+                .current
+                .0
+                .iter()
+                .filter_map(|(key, _)| {
+                    instruction::Key::decode(&JsonValue::String(key.clone())).ok()
+                })
+                .collect::<Vec<_>>();
+            Ok(store.skills(&id, &keys)?)
+        })
+        .await
     }
     pub async fn load_skill(
         &self,
@@ -373,7 +392,7 @@ impl Local {
             "",
         ));
         let _guard = lock.lock().await;
-        let statuses = self.skill_status(id).await?;
+        let statuses = self.skill_status_with(id, instruction_state::read).await?;
         let win = statuses.iter().find(|status| {
             &status.id == winner && status.state == session_skill_status::State::Active
         });
@@ -1306,6 +1325,7 @@ impl Local {
         coordinator: &Coordinator,
         id: &session::Id,
         destination: &location::Info,
+        lease: DirectoryLease,
     ) -> Result<(), IngressError> {
         let _transition = coordinator.transition(id).await?;
         let current = self.require_session(id).await?;
@@ -1359,8 +1379,7 @@ impl Local {
         .replace('\\', "/");
         let subpath =
             RelativePath::new(subpath).map_err(|error| IngressError::Invalid(error.to_string()))?;
-        publish(
-            &self.0.services.store,
+        let moved = super::event(
             id,
             None,
             "session.moved",
@@ -1370,8 +1389,16 @@ impl Local {
                 .field("subpath", &subpath)
                 .finish(),
             self.0.services.clock.now(),
-        )
-        .await?;
+        )?;
+        self.0
+            .services
+            .store
+            .client
+            .submit(move |tx| {
+                projector::append(tx, &moved)?;
+                Ok(lease)
+            })?
+            .await?;
         Ok(())
     }
 }

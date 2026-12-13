@@ -202,17 +202,40 @@ async fn provider_integrations(
     })
 }
 
+pub(crate) async fn saved_profiles(
+    invocation: &Invocation,
+    catalog: std::sync::Arc<ycoding_core::resources::catalog::Catalog>,
+) -> Result<Vec<ycoding_core::resources::credential::Info>, Failure> {
+    let credentials = invocation.core()?.credentials.clone();
+    let unavailable = || Failure::Unavailable("Catalog credentials unavailable".into());
+    ycoding_core::exec::spawn_read_blocking(move || {
+        let integrations = catalog
+            .providers
+            .iter()
+            .map(|record| {
+                let provider = &record.provider;
+                provider
+                    .integration_id
+                    .as_ref()
+                    .map(|id| id.as_lossless())
+                    .unwrap_or(&provider.id.0)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        credentials.for_integrations(integrations)
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())
+}
+
 async fn provider_list(
     invocation: Invocation,
     request: v5::ProviderListRequest,
 ) -> Result<v5::ProviderListResult, Failure> {
     let (location, services) = services(&invocation, &request.query).await?;
     let core = invocation.core()?;
-    let saved = core
-        .credentials
-        .all()
-        .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = services.models.catalog();
+    let saved = saved_profiles(&invocation, catalog.clone()).await?;
     let mut items = catalog
         .available_providers(&saved)
         .into_iter()
@@ -256,11 +279,8 @@ async fn model_list(
 ) -> Result<v5::ModelListResult, Failure> {
     let (location, services) = services(&invocation, &request.query).await?;
     let core = invocation.core()?;
-    let saved = core
-        .credentials
-        .all()
-        .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = services.models.catalog();
+    let saved = saved_profiles(&invocation, catalog.clone()).await?;
     let mut models = ycoding_core::resources::picker::standard(catalog.available(&saved));
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
         && let Ok(mut discovered) = linked.models_for(catalog.antigravity_route())
@@ -286,12 +306,8 @@ async fn model_profile_limits(
     request: v5::ModelProfileLimitsRequest,
 ) -> Result<v5::ModelProfileLimitsResult, Failure> {
     let (location, services) = services(&invocation, &request.query).await?;
-    let saved = invocation
-        .core()?
-        .credentials
-        .all()
-        .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = services.models.catalog();
+    let saved = saved_profiles(&invocation, catalog.clone()).await?;
     let mut items = Vec::new();
     for entry in catalog.available(&saved) {
         for profile in entry.profiles.as_deref().unwrap_or_default() {
@@ -325,11 +341,8 @@ async fn model_default(
     .await?;
     let (_, catalogs) = services(&invocation, &request.query).await?;
     let core = invocation.core()?;
-    let saved = core
-        .credentials
-        .all()
-        .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = catalogs.models.catalog();
+    let saved = saved_profiles(&invocation, catalog.clone()).await?;
     let selected = if let Some(selection) = catalog.configured_default()
         && catalog.uses_antigravity_cli(selection)
     {
@@ -417,10 +430,14 @@ async fn diagnostics(
     let location = invocation
         .location_info_async(request.query.location.as_ref())
         .await?;
-    let configuration = invocation.core()?.configuration.as_ref().ok_or_else(|| {
+    let resolve = invocation.core()?.configuration.clone().ok_or_else(|| {
         Failure::Unavailable("Location configuration resolver is not composed".into())
-    })?(&location)
-    .map_err(Failure::Unavailable)?;
+    })?;
+    let target = location.clone();
+    let configuration = ycoding_core::exec::spawn_blocking(move || resolve(&target))
+        .await
+        .map_err(|_| Failure::Unavailable("Configuration worker unavailable".into()))?
+        .map_err(Failure::Unavailable)?;
     Ok(v5::ConfigDiagnosticsResult {
         location: convert::location_info(&location),
         data: v5::ConfigDiagnosticsResultData {
@@ -488,9 +505,10 @@ async fn skill_list(
         )
         .map_err(Failure::Unavailable)?;
     let skills = service
-        .list()
+        .snapshot()
         .await
         .map_err(|_| Failure::Unavailable("Skill catalog unavailable".into()))?;
+    drop(service);
     let project = location
         .project
         .directory

@@ -1,7 +1,7 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use futures_channel::oneshot;
 use maitake_sync::Semaphore;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn runtime() -> compio::runtime::Runtime {
     compio::runtime::Runtime::new().unwrap()
@@ -13,6 +13,28 @@ fn failure(stage: &str) -> Failure {
 
 async fn group(handle: &Handle) -> Handle {
     handle.production_context().unwrap().await.unwrap().handle()
+}
+
+#[test]
+fn worker_lifecycle_closed_bootstrap_groups_do_not_accumulate() {
+    let runtime = runtime();
+    let joined = ProductionOwner::scope(&runtime, |owner| {
+        let shared = owner.shared.upgrade().unwrap();
+        for _ in 0..64 {
+            let handle = owner.new_group().unwrap();
+            let group = handle.group.unwrap();
+            group.close();
+            let weak = Arc::downgrade(&group);
+            drop(group);
+            assert!(
+                weak.upgrade().is_none(),
+                "retired owner group still retained"
+            );
+        }
+        assert!(shared.state.lock().unwrap().groups.len() <= 1);
+    });
+    joined.body.unwrap();
+    assert!(joined.cleanup.failures.is_empty());
 }
 
 #[test]
@@ -559,9 +581,11 @@ fn cleanup_joins_real_composition_from_outside_its_host() {
                                 Arc::new(super::super::composition::Composition::start().unwrap());
                             let composition_thread = composition
                                 .run(async {
-                                    Ok(ycoding_core::exec::spawn(async { std::thread::current().id() })
-                                        .await
-                                        .unwrap())
+                                    Ok(ycoding_core::exec::spawn(async {
+                                        std::thread::current().id()
+                                    })
+                                    .await
+                                    .unwrap())
                                 })
                                 .unwrap();
                             context.retain(

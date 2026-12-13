@@ -12,6 +12,7 @@ use ycoding_core::process::guardrails::{Guardrails, Settings};
 use ycoding_core::resources::{agent, memory};
 use ycoding_core::session::{
     autonomy,
+    cleanups::{DirectoryLease, DirectoryLeases},
     helper_generation::{Dependencies, Generate},
     index::Live,
     prediction, prompt_generator,
@@ -74,6 +75,7 @@ struct Inner {
     autonomy: autonomy::Service,
     review: ycoding_core::session::review::Service,
     services: Mutex<BTreeMap<Key, Cached>>,
+    directory_leases: DirectoryLeases,
     restored_forms: Mutex<BTreeMap<Key, Forms>>,
     standalone: Mutex<BTreeMap<session::Id, Weak<LocationServices>>>,
     initializers: Mutex<BTreeMap<Key, Weak<Mutex<()>>>>,
@@ -142,6 +144,7 @@ pub struct ServiceSet {
     snapshots: SnapshotSettings,
     reviews: Reviews,
     loaded: u64,
+    directory_lease: Arc<DirectoryLease>,
 }
 
 #[derive(Clone)]
@@ -237,6 +240,7 @@ struct Project {
 }
 
 struct BuildOptions<'a> {
+    directory_lease: Arc<DirectoryLease>,
     boot: bool,
     previous: Option<&'a crate::production::Composed>,
     force: bool,
@@ -269,34 +273,19 @@ impl Locations {
         (bound, standalone, full)
     }
 
-    pub(crate) fn loaded_directories(&self) -> Vec<PathBuf> {
-        let mut directories: BTreeSet<PathBuf> = self
-            .0
-            .services
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .filter_map(|(path, _)| path.to_utf8().ok().map(PathBuf::from))
-            .collect();
-        let standalone = self
-            .0
-            .standalone
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter_map(|entry| entry.upgrade())
-            .filter_map(|services| {
-                services
-                    .info
-                    .directory
-                    .as_lossless()
-                    .to_utf8()
-                    .ok()
-                    .map(PathBuf::from)
-            })
-            .collect::<Vec<_>>();
-        directories.extend(standalone);
-        directories.into_iter().collect()
+    pub(crate) fn directory_leases(&self) -> &DirectoryLeases {
+        &self.0.directory_leases
+    }
+
+    fn protect_directory(
+        &self,
+        directory: &LosslessString,
+    ) -> Result<Arc<DirectoryLease>, Failure> {
+        let path = Path::new(directory.as_str().ok_or_else(unrepresentable)?);
+        self.directory_leases()
+            .load(path)
+            .map(Arc::new)
+            .map_err(|_| Failure::Unavailable("Location directory is unavailable".into()))
     }
 
     pub(crate) fn retire_directory(&self, directory: &LosslessString) -> Result<(), Failure> {
@@ -448,6 +437,7 @@ impl Locations {
             autonomy,
             review,
             services: Mutex::new(BTreeMap::new()),
+            directory_leases: DirectoryLeases::default(),
             restored_forms: Mutex::new(BTreeMap::new()),
             standalone: Mutex::new(BTreeMap::new()),
             initializers: Mutex::new(BTreeMap::new()),
@@ -620,6 +610,7 @@ impl Locations {
                 directory: current.info.project.directory.as_lossless().clone(),
             },
             BuildOptions {
+                directory_lease: current.directory_lease.clone(),
                 boot: false,
                 previous: current.production.as_ref(),
                 force,
@@ -1240,6 +1231,7 @@ impl Locations {
         let factory = self.0.factory.as_ref().ok_or_else(|| {
             Failure::Unavailable("Standalone runner factory is unavailable".into())
         })?;
+        let directory_lease = self.protect_directory(info.location.directory.as_lossless())?;
         let prepared = factory.prepare_standalone(&info.location)?;
         let set = self.build(
             info.location.directory.as_lossless(),
@@ -1252,6 +1244,7 @@ impl Locations {
                 directory: info.location.directory.as_lossless().clone(),
             },
             BuildOptions {
+                directory_lease,
                 boot: false,
                 previous: None,
                 force: false,
@@ -1506,12 +1499,14 @@ impl Locations {
         if let Some(cached) = self.cached_lease(&key) {
             return Ok(cached);
         }
+        let directory_lease = self.protect_directory(&directory)?;
         let project = project(&directory)?;
         let mut set = self.build(
             &directory,
             workspace,
             project,
             BuildOptions {
+                directory_lease,
                 boot: true,
                 previous: None,
                 force: false,
@@ -1636,6 +1631,7 @@ impl Locations {
         options: BuildOptions<'_>,
     ) -> Result<ServiceSet, Failure> {
         let BuildOptions {
+            directory_lease,
             boot,
             previous,
             force,
@@ -1788,6 +1784,7 @@ impl Locations {
             snapshots: configuration.snapshots.clone(),
             reviews,
             loaded: 0,
+            directory_lease,
         };
         let sessions = &self.0.sessions;
         services
@@ -2405,14 +2402,27 @@ impl Locations {
 
     pub async fn record(&self, info: &location::Info, opened: bool) -> Result<(), Failure> {
         let directory = info.directory.as_lossless().clone();
-        if opened && !Path::new(directory.as_str().ok_or_else(unrepresentable)?).is_dir() {
-            return Ok(());
-        }
+        let project = info.project.id.as_lossless().clone();
         let locations = self.clone();
         let target = directory.clone();
-        let resolved = ycoding_core::exec::spawn_blocking(move || locations.resolve(&target))
-            .await
-            .map_err(|_| Failure::Unavailable("Project identity resolution failed".into()))??;
+        let Some(resolved) = ycoding_core::exec::spawn_blocking(move || {
+            if opened {
+                let path = Path::new(target.as_str().ok_or_else(unrepresentable)?);
+                if locations
+                    .recorded_open(&project, &target)
+                    .map_err(unavailable)?
+                    || !path.is_dir()
+                {
+                    return Ok(None);
+                }
+            }
+            locations.resolve(&target).map(Some)
+        })
+        .await
+        .map_err(|_| Failure::Unavailable("Project identity resolution failed".into()))??
+        else {
+            return Ok(());
+        };
         let now = crate::ids::now_millis();
         self.0
             .sessions
@@ -2438,6 +2448,19 @@ impl Locations {
             )
             .await
             .map_err(unavailable)
+    }
+
+    fn recorded_open(
+        &self,
+        project: &LosslessString,
+        directory: &LosslessString,
+    ) -> Result<bool, Error> {
+        let snapshot = self.0.client.snapshot()?;
+        let id = KeyPart::String(project);
+        Ok(snapshot.get::<ProjectTable>(&tuple_key(&[id]))?.is_some()
+            && snapshot
+                .get::<DirectoryTable>(&tuple_key(&[id, KeyPart::String(directory)]))?
+                .is_some())
     }
 
     fn resolve(&self, directory: &LosslessString) -> Result<project_identity::Resolved, Failure> {
@@ -2712,6 +2735,66 @@ mod tests {
             ),
         );
         (store, locations, path)
+    }
+
+    #[test]
+    fn housekeeping_protects_initializing_locations_until_publication_or_failure() {
+        let (_store, locations, path) = fixture();
+        let root = PathBuf::from(path.as_str().unwrap());
+        for succeed in [false, true] {
+            let nested = root.join("worktree/nested");
+            std::fs::create_dir_all(&nested).unwrap();
+            let directory = nested.to_str().unwrap().into();
+            let (started, waiting) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let cold = locations.clone();
+            let initializer = std::thread::spawn(move || {
+                cold.acquire(&directory, None, |directory| {
+                    started.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    if !succeed {
+                        return Err(Failure::Unavailable("fixture initialization failed".into()));
+                    }
+                    Ok(Project {
+                        id: ProjectId::new("prj_ttl").unwrap(),
+                        directory: directory.clone(),
+                    })
+                })
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            let leases = locations.directory_leases();
+            let during = leases.loaded();
+            let worktree = std::fs::canonicalize(root.join("worktree")).unwrap();
+            let excluded = leases.try_remove(&worktree).is_none();
+            let unpublished = locations.cached().is_empty();
+            release.send(()).unwrap();
+            let result = initializer.join().unwrap();
+            assert_eq!(result.is_ok(), succeed);
+            assert!(unpublished);
+            let physical = std::fs::canonicalize(&nested).unwrap();
+            assert!(
+                during.contains(&physical),
+                "initializing directory was unprotected"
+            );
+            assert!(excluded);
+            assert_eq!(leases.loaded().contains(&physical), succeed);
+            assert_eq!(leases.try_remove(&worktree).is_none(), succeed);
+            if !succeed {
+                let removing = leases.try_remove(&worktree).unwrap();
+                let nested = nested.to_str().unwrap().into();
+                assert!(
+                    locations
+                        .acquire(&nested, None, |_| panic!("build during removal"))
+                        .is_err()
+                );
+                let sibling = root.join("worktree-other");
+                std::fs::create_dir_all(&sibling).unwrap();
+                let other = leases.load(&sibling).unwrap();
+                drop(other);
+                drop(removing);
+            }
+        }
+        locations.close().unwrap();
     }
 
     #[test]

@@ -4,7 +4,7 @@ use ycoding_protocol::connection::{
     Budgets, Config, Connection, Decision, Direction, EventMetadata, Outcome, ProtocolError,
     event_reservation_bytes,
 };
-use ycoding_protocol::{OPERATIONS, decode_strict, encode_lossless, v5, validate_binary};
+use ycoding_protocol::{OPERATIONS, decode_strict, encode_lossless, limits, v5, validate_binary};
 
 fn text(value: &str) -> v5::LosslessString {
     encode_lossless(&value.encode_utf16().collect::<Vec<_>>())
@@ -623,6 +623,54 @@ fn keyed_receive_window_survives_prepare_abort_and_retires_only_its_credit() {
     })) if credit.track_id.as_deref() == Some("delivery:6"))
     );
     assert!(client.is_established());
+}
+
+#[test]
+fn pressured_event_credit_unblocks_the_consuming_track_without_a_coalescing_delay() {
+    for window in [4096, 16384, 65536, limits::EVENT_WINDOW_BYTES] {
+        let budgets = Budgets {
+            event_window_bytes: window,
+            ..Budgets::default()
+        };
+        let (mut client, _) = establish_pair(budgets, true);
+        let quarter = window / 4;
+        for name in ["delivery:4", "delivery:6", "delivery:8"] {
+            client.admit_dynamic_event(name, 1, quarter).unwrap();
+        }
+        if quarter > 1024 {
+            client
+                .admit_dynamic_event("delivery:10", 1, quarter - 1024)
+                .unwrap();
+        }
+        client
+            .consume_dynamic_events("delivery:12", 1, 1024, 4)
+            .unwrap();
+        assert_eq!(
+            client.admit_dynamic_event("delivery:14", 1, 1),
+            Err(ProtocolError::Limit)
+        );
+        assert_eq!(client.next_deadline(), Some(4), "window={window}");
+        let prepared = client
+            .prepare_handoff(4)
+            .expect("progress credit must be ready");
+        client.abort_prepared(prepared).unwrap();
+        assert_eq!(
+            client.admit_dynamic_event("delivery:14", 1, 1),
+            Err(ProtocolError::Limit)
+        );
+        let (frame, _, _) = handoff_one(&mut client, 4).unwrap();
+        assert!(
+            matches!(frame.body, Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Credit(credit)),
+        })) if credit.track_id.as_deref() == Some("delivery:12") && credit.consumed_through == 1)
+        );
+        assert_eq!(
+            client.admit_dynamic_event("delivery:14", 1, 1025),
+            Err(ProtocolError::Limit)
+        );
+        client.admit_dynamic_event("delivery:14", 1, 1024).unwrap();
+        assert!(client.prepare_handoff(4).is_none());
+    }
 }
 
 #[test]

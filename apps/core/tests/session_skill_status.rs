@@ -119,6 +119,197 @@ fn names(status: &Info) -> Vec<(String, String)> {
 }
 
 #[compio::test]
+async fn cold_skills_read_winners_instead_of_reconstructing_holder_history() {
+    use ycoding_store::{
+        KeyPart, Metadata, Options, Store, native, project,
+        session::{MessageTable, SessionTable},
+        tuple_key,
+    };
+
+    let root = std::env::temp_dir().join(format!("ycoding-cold-skills-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("skills.redb");
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let store =
+        Store::initialize(&path, Options::core(), catalog, Metadata::new([81; 16], 1)).unwrap();
+    store
+        .submit(|tx| {
+            project::ProjectTable::insert(tx, &project::Project {
+                id: "prj_one".into(), worktree: "/project".into(), vcs: None, name: None,
+                icon_url: None, icon_url_override: None, icon_color: None,
+                time_created: 1, time_updated: 1, time_initialized: None, sandboxes: vec![], commands: None,
+            })?;
+            SessionTable::insert(tx, &support::record("ses_one"))?;
+            for seq in 0..260 {
+                let skill = if seq % 2 == 0 { "alpha" } else { "beta" };
+                MessageTable::insert(tx, &Message {
+                    id: format!("msg_repeat_{seq}").into(),
+                    session_id: "ses_one".into(),
+                    type_: "skill".into(),
+                    seq,
+                    time_created: seq,
+                    time_updated: seq,
+                    data: parse_json(&format!(
+                        r#"{{"skill":"{skill}","name":"{skill}","text":"body {seq}","time":{{"created":1}}}}"#
+                    )).unwrap(),
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    store.shutdown().unwrap();
+    let store = Store::open(&path, Options::core(), catalog).unwrap();
+    let owner = Service::new(store.client());
+    let read = store.read_statement(usize::MAX);
+    let cold = Service::new(read.client().clone())
+        .skills(&id(), &[])
+        .unwrap();
+    assert_eq!(cold, statuses(&owner, &[]));
+    assert_eq!(cold.len(), 2);
+    assert_eq!(cold[0].content.as_str(), Some("body 258"));
+    assert_eq!(cold[1].content.as_str(), Some("body 259"));
+    assert!(
+        read.usage().rows <= 2,
+        "cold query read {} rows for two winning holders",
+        read.usage().rows
+    );
+    store
+        .submit(|tx| {
+            let key = tuple_key(&[KeyPart::String(&"msg_repeat_258".into())]);
+            let mut row = tx.get::<MessageTable>(&key)?.unwrap();
+            row.data = parse_json(
+                r#"{"skill":"alpha","name":"alpha","text":"changed","time":{"created":1}}"#,
+            )
+            .unwrap();
+            MessageTable::put(tx, &row)?;
+            tx.delete::<MessageTable>(&tuple_key(&[KeyPart::String(&"msg_repeat_259".into())]))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let prior = owner.skills(&id(), &[]).unwrap();
+    assert_eq!(prior[0].content.as_str(), Some("changed"));
+    assert_eq!(prior[1].content.as_str(), Some("body 257"));
+    assert_eq!(prior, statuses(&owner, &[]));
+    publish(
+        &owner,
+        "session.revert.committed",
+        "evt_revert_skills",
+        300,
+        r#","to":"msg_repeat_250""#,
+    )
+    .await;
+    let reverted = owner.skills(&id(), &[]).unwrap();
+    assert_eq!(reverted[0].content.as_str(), Some("body 248"));
+    assert_eq!(reverted[1].content.as_str(), Some("body 249"));
+    assert_eq!(reverted, statuses(&owner, &[]));
+    drop(owner);
+    drop(read);
+    store.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[compio::test]
+async fn prepared_skills_reuse_the_fold_but_not_the_current_instruction_keys() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let other = session::Id::new("ses_two").unwrap();
+    service
+        .publish(NewEvent {
+            id: "evt_other".into(),
+            aggregate_id: "ses_two".into(),
+            created: 1,
+            type_: "session.skill.activated.1".into(),
+            data: parse_json(
+                r#"{"sessionID":"ses_two","id":"other","name":"Other","text":"Other body"}"#,
+            )
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(service.skills(&id(), &[]).unwrap().is_empty());
+    activate(
+        &service,
+        "evt_alpha",
+        1,
+        "alpha",
+        r#","conflicts":{"skills":["beta"],"instructions":["core/decision-input"]}"#,
+    )
+    .await;
+    skill_tool(
+        &service,
+        "beta",
+        2,
+        "beta",
+        r#"{"name":"beta name","directory":"/skills/beta","output":"beta body"}"#,
+    )
+    .await;
+    publish(
+        &service,
+        "session.step.started",
+        "evt_close_skill_holder",
+        4,
+        r#","assistantMessageID":"msg_regular","agent":"build","model":{"providerID":"local","id":"test"}"#,
+    )
+    .await;
+    let cold = service.skills(&id(), &[]).unwrap();
+    assert_eq!(cold, statuses(&service, &[]));
+    let other_status = service.skills(&other, &[]).unwrap();
+    assert_eq!(other_status.len(), 1);
+    let read = store.read_statement(usize::MAX);
+    let warm = Service::new(read.client().clone());
+    let instruction =
+        instruction::Key::decode(&JsonValue::String("core/decision-input".into())).unwrap();
+    assert_eq!(
+        warm.skills(&id(), &[instruction]).unwrap(),
+        statuses(&service, &["core/decision-input"])
+    );
+    assert_eq!(warm.skills(&id(), &[]).unwrap(), cold);
+    assert_eq!(
+        read.usage().rows,
+        0,
+        "warm status refolded durable messages"
+    );
+
+    publish(
+        &service,
+        "session.step.started",
+        "evt_unrelated_step",
+        8,
+        r#","assistantMessageID":"msg_unrelated","agent":"build","model":{"providerID":"local","id":"test"}"#,
+    )
+    .await;
+    assert_eq!(warm.skills(&id(), &[]).unwrap(), cold);
+    assert_eq!(read.usage().rows, 0, "ordinary messages discarded status");
+
+    publish(
+        &service,
+        "session.skill.deactivated",
+        "evt_off_beta",
+        9,
+        r#","id":"beta","activationMessageID":"msg_beta","reason":"conflict_resolved""#,
+    )
+    .await;
+    assert_eq!(warm.skills(&other, &[]).unwrap(), other_status);
+    assert_eq!(read.usage().rows, 0, "another Session was invalidated");
+    let after = service.skills(&id(), &[]).unwrap();
+    assert_eq!(after, statuses(&service, &[]));
+    assert_eq!(reason(find(&after, "beta")), Some("conflict_resolved"));
+    assert!(find(&after, "alpha").conflicts.is_empty());
+    publish(
+        &service,
+        "session.agent.selected",
+        "evt_switch",
+        10,
+        r#","agent":"plan""#,
+    )
+    .await;
+    assert_eq!(service.skills(&id(), &[]).unwrap(), statuses(&service, &[]));
+}
+
+#[compio::test]
 async fn reference_activation_derives_active_status_with_inbound_outbound_and_instruction_conflicts()
  {
     let store = support::store();
@@ -844,7 +1035,47 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
         .await
         .unwrap();
 
-    let skills = service.skills(&id(), &[]).unwrap();
+    let read = store.read_statement(usize::MAX);
+    let skills = Service::new(read.client().clone())
+        .skills(&id(), &[])
+        .unwrap();
     assert_eq!(reason(find(&skills, "covered-skill")), Some("compacted"));
     assert_eq!(find(&skills, "tail-skill").state, State::Active);
+    assert!(
+        read.usage().rows <= skills.len(),
+        "cold query reconstructed compaction lineage"
+    );
+
+    use ycoding_store::session::ManifestTable;
+    let revision_key = tuple_key(&[KeyPart::String(&"ses_one".into()), KeyPart::I64(1)]);
+    let revision = store
+        .snapshot()
+        .unwrap()
+        .get::<RevisionTable>(&revision_key)
+        .unwrap()
+        .unwrap();
+    let manifest_key = tuple_key(&[KeyPart::String(revision.manifest_digest.as_ref().unwrap())]);
+    let blob = store
+        .submit(move |tx| {
+            let blob = tx.get::<ManifestTable>(&manifest_key)?.unwrap();
+            tx.delete::<ManifestTable>(&manifest_key)?;
+            Ok(blob)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let fallback = service.skills(&id(), &[]).unwrap();
+    assert_eq!(reason(find(&fallback, "tail-skill")), Some("compacted"));
+    store
+        .submit(move |tx| ManifestTable::insert(tx, &blob))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(service.skills(&id(), &[]).unwrap(), skills);
+    store
+        .submit(move |tx| tx.delete::<RevisionTable>(&revision_key))
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(service.skills(&id(), &[]).unwrap(), fallback);
 }

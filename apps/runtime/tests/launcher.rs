@@ -19,7 +19,9 @@ use std::{
     net::TcpStream,
     process::Command,
 };
-use ycoding_core::ycoding_store::{IndexDefinition, TableDeclaration};
+use ycoding_core::ycoding_store::{
+    IndexDefinition, TableDeclaration, upgrade::before_read_projections,
+};
 use ycoding_runtime::launch::{
     LaunchError, Parsed, default_service_port, parse_launch, service_filename, sha1_hex,
 };

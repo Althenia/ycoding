@@ -344,7 +344,7 @@ async fn permission_always_is_durable_root_family_scoped_mode_tagged_and_never_w
         .unwrap()[0]
         .id
         .clone();
-    saved.remove(&saved_id).unwrap();
+    saved.remove(&saved_id).await.unwrap();
     assert!(
         saved
             .list(Some(&ProjectId::new("project").unwrap()))
@@ -451,14 +451,14 @@ async fn auto_permissions_settle_explicit_decision_and_ignore_prior_human_reject
 }
 
 #[compio::test]
-async fn auto_answers_external_acknowledgements_and_question_output_matches_typed_answer() {
+async fn auto_waits_for_external_acknowledgements_and_question_output_matches_typed_answer() {
     let fixture = Fixture::default();
     fixture.rules.lock().unwrap().push(permission::Rule {
         action: "question".into(),
         resource: "*".into(),
         effect: permission::Effect("allow".into()),
     });
-    let _root = fixture.session_with("ses_ans", None, ["manual", "manual", "auto"], false, None);
+    let root = fixture.session_with("ses_ans", None, ["manual", "manual", "auto"], false, None);
     let forms = Forms::new(fixture.authority(), fixture.publisher());
 
     let external_form = form::Info::decode(
@@ -468,7 +468,16 @@ async fn auto_answers_external_acknowledgements_and_question_output_matches_type
         .unwrap(),
     )
     .unwrap();
-    let state = forms.ask(external_form).unwrap().await.unwrap();
+    let external_id = external_form.id.clone();
+    let pending = forms.ask(external_form).unwrap();
+    assert_eq!(forms.list(Some(root.as_lossless()))[0].id, external_id);
+    forms
+        .reply(
+            &external_id,
+            form::Answer::decode(&parse_json(r#"{"ack":true}"#).unwrap()).unwrap(),
+        )
+        .unwrap();
+    let state = pending.await.unwrap();
     assert_eq!(
         state,
         form::State::Answered(

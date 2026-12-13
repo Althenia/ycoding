@@ -1,13 +1,9 @@
 use super::store::Service;
 use crate::resources::attachment_store;
-use std::ops::Bound;
-use ycoding_schema::{
-    LosslessString, prompt::FileAttachment, session, session_message, session_pending,
-};
+use ycoding_schema::{LosslessString, session};
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
-    session::{MessageTable, SessionTable},
-    tuple_key,
+    Error,
+    session::{SessionTable, attachment},
 };
 
 pub const MAX_READ_BYTES: i64 = 10 * 1024 * 1024;
@@ -46,7 +42,7 @@ impl Service {
             .get::<SessionTable>(&super::key(id.as_lossless()))
             .map_err(ReadError::Store)?
             .ok_or(ReadError::SessionNotFound)?;
-        let file = Self::attachment(&snapshot, id, digest)
+        let file = attachment::find(&snapshot, id.as_lossless(), digest)
             .map_err(ReadError::Store)?
             .ok_or(ReadError::NotFound)?;
         drop(snapshot);
@@ -61,55 +57,5 @@ impl Service {
             mime: file.mime,
             bytes,
         })
-    }
-
-    fn attachment(
-        snapshot: &Snapshot,
-        id: &session::Id,
-        digest: &LosslessString,
-    ) -> Result<Option<FileAttachment>, Error> {
-        let matching = |files: Option<Vec<FileAttachment>>| {
-            files
-                .into_iter()
-                .flatten()
-                .find(|file| file.content.digest.0 == *digest)
-        };
-        let prefix = tuple_key(&[
-            KeyPart::String(id.as_lossless()),
-            KeyPart::String(&"user".into()),
-        ]);
-        let mut after = None;
-        loop {
-            let rows = snapshot.index_range::<MessageTable>(
-                "session_message_session_type_seq_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: 128,
-                },
-            )?;
-            let Some(last) = rows.last() else {
-                break;
-            };
-            after = Some(last.cursor.clone());
-            for row in &rows {
-                if let session_message::Info::User(user) = row.record.info()?
-                    && let Some(file) = matching(user.files)
-                {
-                    return Ok(Some(file));
-                }
-            }
-        }
-        for row in Self::pending_list_in(snapshot, id)? {
-            if let session_pending::LegacyInfo::User(user) = row.info()?
-                && let Some(file) = matching(user.data.files)
-            {
-                return Ok(Some(file));
-            }
-        }
-        Ok(None)
     }
 }

@@ -14,7 +14,7 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 
 | Path | Responsibility |
 | --- | --- |
-| `src/exec.rs` | Bounded `CorePool` (2–6 cores) + dedicated `ReadPool` (2–4 cores) over `compio` (`io-uring` + `polling` fusion on Linux, bounded `AsyncifyPool`, idle-aware heartbeats and `stalled_cores`), separate `ycoding-blocking` (`spawn_blocking`), `ycoding-compose-blocking` (nested work from the composition thread) and `ycoding-read-blocking` (`spawn_read_blocking`) pools, bounded cross-core dispatch, `DriverType` diagnostics, explicit pool dispatch (`spawn_on_pool`, `try_spawn_on_pool`), FNV-1a Session-ID core pinning (`spawn_pinned`, `spawn_on_core_local`), owned-buffer `exec::fs`, and `Weak`-pruned thread-local per-core `cyper` `HttpClient`. |
+| `src/exec.rs` | Bounded `CorePool` (2–4 cores) + dedicated `ReadPool` (two cores) over `compio` (`io-uring` + `polling` fusion on Linux, bounded `AsyncifyPool`, active-poll liveness and `stalled_cores`), separate `ycoding-blocking` (`spawn_blocking`), `ycoding-compose-blocking` (nested work from the composition thread) `ycoding-read-blocking` (`spawn_read_blocking`) and background projection (`submit_projection`) pools, bounded cross-core dispatch, `DriverType` diagnostics, explicit pool dispatch (`spawn_on_pool`, `try_spawn_on_pool`), FNV-1a Session-ID core pinning (`spawn_pinned`, `spawn_on_core_local`), owned-buffer `exec::fs`, and `Weak`-pruned thread-local per-core `cyper` `HttpClient`. |
 | `src/session` | Admission, run coordinator, runner, lock-free `SessionIndex` (`index.rs`), async CQRS `ReadPipeline` (`read_pipeline.rs`), autonomy, orchestration, history, compaction ([guide](./src/session/AGENTS.md)). |
 | `src/tools` | Registry, built-in tools, Code Mode, policy services ([guide](./src/tools/AGENTS.md)). |
 | `src/lsp` | Language server catalog, process service and protocol client behind the `lsp` tool ([guide](./src/lsp/AGENTS.md)). |
@@ -25,7 +25,7 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 | `src/event_feed` | In-process event fan-out ([guide](./src/event_feed/AGENTS.md)). |
 | `src/dots`, `src/cca` | Native Dots host; CCA executor ([dots](./src/dots/AGENTS.md), [cca](./src/cca/AGENTS.md)). |
 | `src/resources`, `src/harness`, `src/instructions` | Configuration, catalogs, credentials, in-repo MCP client (`src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`), agents, skills, memory, Harness² (own guides). |
-| `src/mcp_events`, `meeting`, `model_incident`, `observability`, `telemetry`, `regexp`, `job.rs`, `remote.rs`, `usage_dashboard.rs`, `usage_view.rs` | Supporting services and prepared CQRS read views. |
+| `src/mcp_events`, `meeting`, `model_incident` (including `report.rs` for incident rankings), `observability`, `telemetry`, `regexp`, `job.rs`, `remote.rs`, `usage_dashboard.rs`, `usage_view.rs` | Supporting services and prepared CQRS read views. |
 | `tests/` | One integration target per file; `*_support/` directories hold shared helpers. |
 | `build.rs` | Compiles `protocol/ycoding/extension/v6/extension.proto` with `prost-build` (honors `PROTOC`); links the clang runtime on macOS. |
 

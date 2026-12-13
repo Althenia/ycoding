@@ -1585,6 +1585,64 @@ fn process_kill_after_derived_commit_preserves_checkpoint_and_current_source_del
 }
 
 #[test]
+fn worker_lifecycle_shutdown_fences_a_stalled_rebuild_until_retired() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Root::new();
+    let store = root.store();
+    allow(&store);
+    put(&store, 1, 10);
+    let engine = Engine::start_with_operations(
+        store.client(),
+        root.0.join("derived"),
+        SOURCES,
+        "1.0",
+        "test",
+    )
+    .unwrap();
+    let (entered, running) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    *PAGE_BARRIER.lock().unwrap() = Some((entered, gate));
+    let handle = engine.handle();
+    let rebuilding = std::thread::spawn(move || handle.rebuild());
+    let shutdown = engine.shutdown_signal();
+    running.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(analytics::operations::recording());
+    let (stop, stopped) = mpsc::channel();
+    let unblock = std::thread::spawn(move || {
+        let bounded = stopped.recv_timeout(Duration::from_secs(4)).is_ok();
+        let _ = release.send(());
+        bounded
+    });
+    let outcome = engine.shutdown();
+    let busy = matches!(
+        Engine::start(store.client(), root.0.join("derived"), SOURCES),
+        Err(analytics::Error::Busy)
+    );
+    let recording = analytics::operations::recording();
+    let _ = stop.send(());
+    let bounded = unblock.join().unwrap();
+    let result = rebuilding.join().unwrap();
+    assert!(bounded, "analytics shutdown waited for the blocked source");
+    assert!(
+        matches!(outcome, Err(analytics::Error::Deadline)),
+        "{outcome:?}"
+    );
+    assert!(
+        busy,
+        "a second writer started before the old lease was released"
+    );
+    assert!(
+        !recording,
+        "capture kept accepting telemetry after shutdown"
+    );
+    assert!(result.is_err());
+    assert!(shutdown.wait_retired(Duration::from_secs(5)));
+    assert_eq!(store.active_snapshots(), 0);
+    root.engine(&store).shutdown().unwrap();
+    store.shutdown().unwrap();
+}
+
+#[test]
 fn candidate_invalidated_during_snapshot_cannot_activate() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let root = Root::new();

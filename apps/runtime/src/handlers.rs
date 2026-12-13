@@ -830,7 +830,7 @@ async fn session_pending_list(
     let sessions = invocation.core()?.sessions.clone();
     let id = invocation.session(&request.params.session_id)?;
     let records = sessions
-        .pending_list_staged_async(&id)
+        .pending_list_shared(&id)
         .await
         .map_err(|error| store_failure(error, &id))?;
     Ok(v5::SessionPendingListResult {

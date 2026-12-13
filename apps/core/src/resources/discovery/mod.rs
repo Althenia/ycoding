@@ -10,8 +10,8 @@ mod files;
 pub mod markdown;
 pub mod repository;
 pub mod wellknown;
-pub(crate) use files::documents;
 pub use files::{Kind, scan};
+pub(crate) use files::{documents, scan_observed};
 #[derive(Clone, Debug, PartialEq)]
 pub enum WatchTarget {
     Directory(PathBuf),

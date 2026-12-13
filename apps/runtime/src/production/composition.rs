@@ -10,10 +10,12 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    thread::JoinHandle,
+    time::{Duration, Instant},
 };
+use ycoding_core::exec::WorkerThread;
 
 const MAX_COMPOSITIONS: usize = 64;
+const JOIN_BUDGET: Duration = Duration::from_secs(3);
 
 type CompositionJob = Box<dyn FnOnce() + Send + 'static>;
 type Erased = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -126,7 +128,7 @@ impl CompositionHandle {
     }
 }
 
-type Owner = (oneshot::Sender<()>, JoinHandle<Result<(), Failure>>);
+type Owner = (oneshot::Sender<()>, WorkerThread<Result<(), Failure>>);
 
 pub(super) struct Composition {
     handle: CompositionHandle,
@@ -135,7 +137,8 @@ pub(super) struct Composition {
     reports: Arc<Mutex<Option<Maintainer>>>,
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
-    consumers: Mutex<Option<ViewConsumers>>,
+    consumers: Arc<Mutex<Option<ViewConsumers>>>,
+    observation: Mutex<Option<ycoding_core::ycoding_store::Observation>>,
     ready: Option<watch::Receiver<bool>>,
 }
 
@@ -158,6 +161,24 @@ pub(super) struct Wake {
 }
 
 impl Wake {
+    #[cfg(test)]
+    pub(super) fn analytics_retired(&self) -> bool {
+        self.analytics
+            .get()
+            .is_some_and(|signal| signal.wait_retired(Duration::ZERO))
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.shutdown.wake_all();
+        let _ = self.sender.try_send(());
+        let _ = self.mirror.try_send(());
+        let _ = self.presentations.try_send(());
+        if let Some(signal) = self.analytics.get() {
+            signal.stop();
+        }
+    }
+
     pub fn notify(&self) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
@@ -325,9 +346,9 @@ impl Composition {
             admission: Arc::default(),
         };
         let worker_handle = handle.clone();
-        let task = std::thread::Builder::new()
-            .name("ycoding-composition".into())
-            .spawn(move || {
+        let task = WorkerThread::spawn(
+            std::thread::Builder::new().name("ycoding-composition".into()),
+            move || {
                 ycoding_core::exec::bind_composition_thread();
                 let inbox = Inbox(jobs_rx);
                 let runtime = compio::runtime::Runtime::new();
@@ -370,8 +391,9 @@ impl Composition {
                     maintainer.stop()?;
                 }
                 Ok(())
-            })
-            .map_err(|_| unavailable("composition runtime"))?;
+            },
+        )
+        .map_err(|_| unavailable("composition runtime"))?;
         receiver
             .recv()
             .map_err(|_| unavailable("composition runtime"))??;
@@ -382,7 +404,8 @@ impl Composition {
             reports: maintainers,
             inputs,
             wake,
-            consumers: Mutex::new(None),
+            consumers: Arc::default(),
+            observation: Mutex::new(None),
             ready: consumer_ready,
         })
     }
@@ -407,18 +430,25 @@ impl Composition {
             .unwrap_or_else(PoisonError::into_inner) =
             Some(ViewConsumers::start(client.clone(), self.ready.clone()));
         let wake = self.wake.clone();
-        client.observe_commits(move |tables| {
-            if wake.stopped.load(Ordering::Acquire) {
-                return false;
-            }
-            if tables.iter().any(|table| is_mirror_table(table)) {
-                wake.notify_mirror();
-            }
-            if tables.iter().any(|table| is_usage_table(table)) {
-                wake.notify_usage();
-            }
-            true
-        });
+        let observation = client
+            .observe_commit_batches(move |tables| {
+                if wake.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
+                if tables.iter().any(|table| is_mirror_table(table)) {
+                    wake.notify_mirror();
+                }
+                if tables.iter().any(|table| is_usage_table(table)) {
+                    wake.notify_usage();
+                }
+                true
+            })
+            .inspect_err(|error| tracing::error!(%error, "analytics observer unavailable"))
+            .ok();
+        *self
+            .observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = observation;
         let wake = self.wake.clone();
         quota.observe_changes(move || wake.notify_usage());
         let usage_published = self.wake.usage_published.clone();
@@ -454,72 +484,66 @@ impl Composition {
     /// Stops the report workers without blocking the calling reactor: their thread joins run on
     /// the blocking pool, in the same order as `close`.
     pub async fn stop_reports(&self) -> Result<(), Failure> {
-        self.wake.stopped.store(true, Ordering::Release);
-        if let Some(signal) = self.wake.analytics.get() {
-            signal.stop();
-        }
-        let consumers = self
-            .consumers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(mut consumers) = consumers {
-            ycoding_core::exec::spawn_blocking(move || consumers.stop())
-                .await
-                .map_err(|_| unavailable("view consumers"))?;
-        }
-        self.retire_inputs();
-        let owner = self
-            .reports
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match owner {
-            Some(mut owner) => ycoding_core::exec::spawn_blocking(move || owner.stop())
-                .await
-                .map_err(|_| unavailable("analytics maintainer"))?,
-            None => Ok(()),
-        }
+        let finish = self.retire_reports(false);
+        let (send, done) = oneshot::channel();
+        ycoding_core::exec::try_spawn_blocking(move || {
+            let result = finish();
+            if send.send(result).is_err() {
+                tracing::warn!("report retirement finished after its waiter left");
+            }
+        })
+        .map_err(|_| unavailable("report retirement"))?
+        .detach();
+        ycoding_core::exec::timeout(JOIN_BUDGET + Duration::from_secs(2), done)
+            .await
+            .map_err(|_| unavailable("report retirement deadline"))?
+            .map_err(|_| unavailable("report retirement"))?
     }
 
-    fn stop_reports_now(&self, on_executor: bool) -> Result<(), Failure> {
-        self.wake.stopped.store(true, Ordering::Release);
-        if let Some(signal) = self.wake.analytics.get() {
-            signal.stop();
-        }
-        if let Some(mut consumers) = self
-            .consumers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            consumers.stop();
-        }
-        self.retire_inputs();
-        if on_executor {
-            self.wake.shutdown.wake_all();
-            return Ok(());
-        }
-        let owner = self
-            .reports
+    fn retire_reports(
+        &self,
+        on_executor: bool,
+    ) -> impl FnOnce() -> Result<(), Failure> + Send + 'static {
+        self.wake.stop();
+        self.observation
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(mut owner) = owner {
-            owner.stop()?;
-        }
-        Ok(())
-    }
-
-    fn retire_inputs(&self) {
-        if let Some(inputs) = self
-            .inputs
+        let consumers = self.consumers.clone();
+        if let Some(consumers) = consumers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
         {
-            inputs.views.invalidate();
-            inputs.quota.retire_publications();
+            consumers.signal();
+        }
+        let reports = self.reports.clone();
+        let inputs = self.inputs.clone();
+        move || {
+            let consumers = consumers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let inputs = inputs.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let owner = if on_executor {
+                None
+            } else {
+                reports
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            };
+            let views = if consumers.is_some_and(|mut consumers| !consumers.stop()) {
+                Err(unavailable("view consumers"))
+            } else {
+                Ok(())
+            };
+            if let Some(inputs) = inputs {
+                inputs.views.invalidate();
+                inputs.quota.retire_publications();
+            }
+            let reports = owner.map_or(Ok(()), |mut owner| owner.stop());
+            super::cleanup_results([views, reports])
         }
     }
 
@@ -543,21 +567,25 @@ impl Composition {
         let Some((stop, task)) = owner else {
             return Ok(());
         };
-        let on_executor = task.thread().id() == std::thread::current().id();
-        let reports = self.stop_reports_now(on_executor);
+        let on_executor = task.is_current();
+        let retire = self.retire_reports(on_executor);
         self.handle.jobs.close();
         let _ = stop.send(());
-        if !on_executor {
-            task.join()
-                .map_err(|_| unavailable("composition runtime"))??;
-        }
-        reports
+        let reports = retire();
+        let executor = if on_executor {
+            Ok(())
+        } else {
+            task.join_until(Instant::now() + JOIN_BUDGET)
+                .map_err(|_| unavailable("composition runtime"))
+                .and_then(|result| result)
+        };
+        super::cleanup_results([reports, executor])
     }
 }
 
 struct Maintainer {
     wake: Wake,
-    task: Option<JoinHandle<()>>,
+    task: Option<WorkerThread<Result<(), Failure>>>,
 }
 
 /// Runs one unit of report-worker work, logging a panic as a failed attempt so the worker
@@ -574,16 +602,10 @@ fn contained<T>(stage: &'static str, work: impl FnOnce() -> T) -> Option<T> {
 
 impl Maintainer {
     fn stop(&mut self) -> Result<(), Failure> {
-        self.wake.stopped.store(true, Ordering::Release);
-        if let Some(signal) = self.wake.analytics.get() {
-            signal.stop();
-        }
-        self.wake.shutdown.wake_all();
-        let _ = self.wake.sender.try_send(());
-        let _ = self.wake.mirror.try_send(());
-        let _ = self.wake.presentations.try_send(());
         if let Some(task) = self.task.take() {
-            task.join()
+            self.wake.stop();
+            return task
+                .join_until(Instant::now() + JOIN_BUDGET)
                 .map_err(|_| unavailable("analytics maintainer"))?;
         }
         Ok(())
@@ -606,17 +628,19 @@ fn start_analytics(
     runtime: CompositionHandle,
 ) -> Option<Maintainer> {
     let signal = wake.clone();
-    match std::thread::Builder::new()
-        .name("ycoding-analytics-rebuild".into())
-        .spawn(move || {
+    match WorkerThread::spawn(
+        std::thread::Builder::new().name("ycoding-analytics-rebuild".into()),
+        move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 maintain(reports, inputs, signal, incoming, runtime)
             }));
-            if outcome.is_err() {
+            outcome.unwrap_or_else(|_| {
                 tracing::error!("analytics maintainer panicked; report reads remain unavailable");
                 crate::monitoring_provider::clear();
-            }
-        }) {
+                Err(unavailable("analytics maintainer"))
+            })
+        },
+    ) {
         Ok(task) => Some(Maintainer {
             wake,
             task: Some(task),
@@ -636,7 +660,7 @@ fn maintain(
     wake: Wake,
     (incoming, mirror_incoming, presentation_incoming): (Receiver, Receiver, Receiver),
     runtime: CompositionHandle,
-) {
+) -> Result<(), Failure> {
     let Reports {
         client,
         directory,
@@ -663,7 +687,7 @@ fn maintain(
             })
             .unwrap_or(false);
         if !admitted {
-            return;
+            return Ok(());
         }
     }
     let build = operational_version
@@ -671,7 +695,7 @@ fn maintain(
         .and_then(|_| ycoding_core::observability::executable_build_digest());
     let engine = loop {
         if wake.stopped.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let started = std::time::Instant::now();
         use ycoding_core::ycoding_store::analytics::{Engine, reports};
@@ -695,14 +719,16 @@ fn maintain(
                     "analytics owner failed to start ({error:?}); report reads remain unavailable"
                 );
                 if incoming.recv().is_err() {
-                    return;
+                    return Ok(());
                 }
             }
         }
     };
     let _ = wake.analytics.set(engine.shutdown_signal());
     if wake.stopped.load(Ordering::Acquire) {
-        return;
+        return engine
+            .shutdown()
+            .map_err(|_| unavailable("analytics shutdown"));
     }
     let handle = engine.handle();
     use ycoding_core::ycoding_store::{
@@ -818,9 +844,10 @@ fn maintain(
     if operational_version.is_some() {
         crate::monitoring_provider::clear();
     }
-    if let Err(error) = engine.shutdown() {
+    engine.shutdown().map_err(|error| {
         tracing::error!("analytics shutdown failed ({error:?})");
-    }
+        unavailable("analytics shutdown")
+    })
 }
 
 fn maintain_presentations(
@@ -1178,6 +1205,43 @@ impl Drop for Composition {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn worker_lifecycle_composition_stall_does_not_release_borrowed_work_early() {
+        use std::{
+            sync::mpsc,
+            time::{Duration, Instant},
+        };
+        let composition = Composition::start().unwrap();
+        let handle = composition.handle.clone();
+        let (entered, ready) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let mut value = 0;
+            let output = &mut value;
+            let _ = handle.block_on(async move {
+                entered.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(6));
+                *output += 1;
+            });
+            value
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        let outcome = composition.close();
+        let elapsed = start.elapsed();
+        let pending = !caller.is_finished();
+        let _ = release.send(());
+        assert_eq!(caller.join().unwrap(), 1);
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "composition stall owned shutdown for {elapsed:?}"
+        );
+        assert!(outcome.is_err());
+        assert!(pending);
+        assert!(composition.handle.jobs.is_closed());
+        assert_eq!(composition.handle.admission.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn releasing_the_last_composition_owner_on_its_executor_does_not_self_join() {

@@ -77,7 +77,7 @@ pub struct Joined<T> {
 
 pub struct ProductionOwner {
     shared: Arc<Shared>,
-    driver: Option<std::thread::JoinHandle<()>>,
+    driver: Option<ycoding_core::exec::WorkerThread<()>>,
 }
 
 impl ProductionOwner {
@@ -114,9 +114,9 @@ impl ProductionOwner {
         );
         let driver_shared = shared.clone();
         let (finished_tx, finished_rx) = futures_channel::oneshot::channel::<()>();
-        let driver = std::thread::Builder::new()
-            .name("ycoding-production-owner".into())
-            .spawn(move || {
+        let driver = ycoding_core::exec::WorkerThread::spawn(
+            std::thread::Builder::new().name("ycoding-production-owner".into()),
+            move || {
                 let driven = Runtime::new().map(|runtime| {
                     let heartbeat = driver_shared.health.heartbeat.clone();
                     let shared = driver_shared.clone();
@@ -145,9 +145,10 @@ impl ProductionOwner {
                     }
                 }
                 let _ = finished_tx.send(());
-            })
-            .inspect_err(|error| tracing::error!(%error, "production owner thread could not start"))
-            .ok();
+            },
+        )
+        .inspect_err(|error| tracing::error!(%error, "production owner thread could not start"))
+        .ok();
         if driver.is_none() {
             shared.fail_driver();
         }
@@ -160,10 +161,10 @@ impl ProductionOwner {
         owner.shared.close();
         match owner.driver.take() {
             Some(driver) => {
-                runtime.block_on(async {
-                    let _ = finished_rx.await;
-                });
-                if driver.join().is_err() {
+                let deadline = std::time::Instant::now() + crate::liveness::SHUTDOWN_DEADLINE;
+                let _ = runtime.block_on(ycoding_core::exec::timeout_at(deadline, finished_rx));
+                if let Err(error) = driver.join_until(deadline) {
+                    tracing::error!(%error, "production owner driver join failed");
                     owner.shared.record(
                         None,
                         Class::Production,
@@ -239,7 +240,7 @@ impl DriverHealth {
 struct State {
     admitting: bool,
     next: u64,
-    groups: Vec<Arc<Group>>,
+    groups: Vec<Weak<Group>>,
     resources: BTreeMap<u64, Arc<Record>>,
     queued: Vec<Boxed<()>>,
     failures: Vec<OwnerFailure>,
@@ -362,11 +363,11 @@ impl Shared {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.admitting = false;
             (
-                state.groups.clone(),
+                std::mem::take(&mut state.groups),
                 state.resources.values().cloned().collect::<Vec<_>>(),
             )
         };
-        for group in groups {
+        for group in groups.into_iter().filter_map(|group| group.upgrade()) {
             group.close();
         }
         for record in records {
@@ -397,7 +398,8 @@ impl Handle {
             failures: Mutex::new(Vec::new()),
             changed: WaitQueue::new(),
         });
-        state.groups.push(group.clone());
+        state.groups.retain(|group| group.strong_count() != 0);
+        state.groups.push(Arc::downgrade(&group));
         Ok(Self {
             shared: self.shared.clone(),
             group: Some(group),

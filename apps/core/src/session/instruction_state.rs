@@ -8,11 +8,13 @@ use ycoding_store::{
     Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     session::{
         Document, Event, EventTable, InstructionState, InstructionStateTable, MessageTable,
-        Session, SessionTable,
+        Session, SessionTable, TranscriptEpochTable, TranscriptRowTable, transcript::NOTICE,
+        transcript_row_key,
     },
     tuple_key,
 };
 
+pub(super) const EMPTY_FORK_EPOCH: i64 = -1;
 const UPDATE: &str = "session.instructions.updated.2";
 const EVENT_TYPE_INDEX: &str = "event_aggregate_type_seq_idx";
 const RELEVANT: &[&str] = &[
@@ -69,24 +71,26 @@ impl EventBounds {
     }
 
     fn has_event(&self, snapshot: &Snapshot) -> Result<bool, Error> {
+        Ok(self.latest_sequence(snapshot)?.is_some())
+    }
+
+    fn latest_sequence(&self, snapshot: &Snapshot) -> Result<Option<i64>, Error> {
         let cursors = snapshot.index_cursors::<EventTable>(
             EVENT_TYPE_INDEX,
             self.query(IndexOrder::Descending, None, 1),
         )?;
         let Some(cursor) = cursors.first() else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !cursor
+        let bytes = cursor
             .logical_key
             .strip_prefix(self.prefix.as_slice())
             .and_then(|key| key.strip_prefix(&[2]))
-            .is_some_and(|seq| seq.len() == size_of::<i64>())
-        {
-            return Err(Error::Incompatible(
+            .and_then(|seq| seq.try_into().ok())
+            .ok_or(Error::Incompatible(
                 "invalid instruction event sequence index",
-            ));
-        }
-        Ok(true)
+            ))?;
+        Ok(Some(i64::from_be_bytes(bytes) ^ i64::MIN))
     }
 }
 
@@ -301,6 +305,87 @@ fn fold(
     Ok(state)
 }
 
+pub(super) fn prepared(
+    snapshot: &Snapshot,
+    id: &session::Id,
+) -> Result<Option<InstructionState>, Error> {
+    const UNAVAILABLE: Error = Error::Domain {
+        kind: "instruction_state_unavailable",
+        message: "Prepared instruction state unavailable",
+    };
+    let primary = key(id.as_lossless());
+    let epoch = snapshot.get::<TranscriptEpochTable>(&primary)?;
+    let Some(state) = snapshot.get::<InstructionStateTable>(&primary)? else {
+        let lower = match epoch.map(|row| row.start) {
+            None => Bound::Unbounded,
+            Some(EMPTY_FORK_EPOCH) => {
+                let owner = snapshot.get::<SessionTable>(&primary)?.ok_or(UNAVAILABLE)?;
+                if owner.fork_session_id.is_none() || owner.fork_seq.is_none() {
+                    return Err(UNAVAILABLE);
+                }
+                Bound::Unbounded
+            }
+            Some(start) => {
+                let latest = |kind| {
+                    EventBounds::new(id, kind, Bound::Unbounded, Bound::Included(start))
+                        .latest_sequence(snapshot)
+                };
+                match latest("session.moved.1")?.max(latest("session.revert.committed.1")?) {
+                    Some(reset) => Bound::Excluded(reset),
+                    None => {
+                        let owner = snapshot.get::<SessionTable>(&primary)?.ok_or(UNAVAILABLE)?;
+                        if owner.fork_session_id.is_some()
+                            || owner.fork_seq.is_some()
+                            || owner.fork_message_id.is_some()
+                            || (latest("session.compaction.ended.2")? != Some(start)
+                                && latest("session.compaction.ended.1")? != Some(start))
+                        {
+                            return Err(UNAVAILABLE);
+                        }
+                        Bound::Unbounded
+                    }
+                }
+            }
+        };
+        if EventBounds::new(id, UPDATE, lower, Bound::Unbounded).has_event(snapshot)? {
+            return Err(UNAVAILABLE);
+        }
+        return Ok(None);
+    };
+    if state.through_seq < state.epoch_start
+        || epoch.is_some_and(|epoch| state.epoch_start < epoch.start)
+    {
+        return Err(UNAVAILABLE);
+    }
+    for type_ in RELEVANT {
+        if EventBounds::new(
+            id,
+            type_,
+            Bound::Excluded(state.through_seq),
+            Bound::Unbounded,
+        )
+        .has_event(snapshot)?
+        {
+            return Err(UNAVAILABLE);
+        }
+    }
+    if !snapshot
+        .scan::<TranscriptRowTable>(
+            Bound::Excluded(&transcript_row_key(
+                id.as_lossless(),
+                NOTICE,
+                state.through_seq,
+            )),
+            Bound::Included(&transcript_row_key(id.as_lossless(), NOTICE, i64::MAX)),
+            1,
+        )?
+        .is_empty()
+    {
+        return Err(UNAVAILABLE);
+    }
+    Ok(Some(state))
+}
+
 pub fn read(snapshot: &Snapshot, id: &session::Id) -> Result<Option<InstructionState>, Error> {
     let segments = lineage(&mut Reader::Snapshot(snapshot), id, None, &mut Vec::new())?;
     read_in(snapshot, id, &segments)
@@ -482,11 +567,17 @@ pub(crate) fn apply(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
 }
 
 pub(super) fn advance_epoch(tx: &mut Write<'_>, event: &Event) -> Result<(), Error> {
-    if let Some(mut state) = tx.get::<InstructionStateTable>(&key(&event.aggregate_id))? {
+    let primary = key(&event.aggregate_id);
+    if let Some(mut state) = tx.get::<InstructionStateTable>(&primary)? {
         state.epoch_start = event.seq;
         state.through_seq = event.seq;
         state.initial_values = state.current_values.clone();
         InstructionStateTable::put(tx, &state)?;
+    } else if tx
+        .get::<TranscriptEpochTable>(&primary)?
+        .is_some_and(|epoch| epoch.start == EMPTY_FORK_EPOCH)
+    {
+        return Ok(());
     }
     super::transcript::epoch(tx, &event.aggregate_id, event.seq)
 }

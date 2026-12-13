@@ -1036,7 +1036,7 @@ mod tests {
             "track:index",
             machine(),
             SOURCE,
-            Some(2),
+            Some(1),
             vec![index_notice_record("idx-2", "ses_b")],
         )));
         let after_index = next(&mut feed).await;
@@ -1536,7 +1536,7 @@ mod tests {
             "track:index",
             machine(),
             SOURCE,
-            Some(2),
+            Some(1),
             vec![index_notice_record("idx-still-live", "ses_ok")],
         )));
         assert!(matches!(next(&mut feed).await, Feed::IndexEvent(_)));

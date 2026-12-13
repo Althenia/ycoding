@@ -611,14 +611,12 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
     maintenance.stop().await.unwrap();
 }
 
-#[compio::test]
-async fn maintenance_cleanups_protects_loaded_worktrees_and_removes_unloaded_expired_worktrees() {
+fn expired_worktrees(f: &Fixture) -> (git::Repository, PathBuf, PathBuf) {
     use std::fs::{File, FileTimes};
     use std::process::Command;
     use std::time::Duration;
     use ycoding_core::platform::worktree;
 
-    let f = fixture("{}", "{}");
     let repo_dir = f.directory().to_path_buf();
     for args in [
         &["init", "--quiet", "-b", "main"][..],
@@ -666,6 +664,15 @@ async fn maintenance_cleanups_protects_loaded_worktrees_and_removes_unloaded_exp
         age(wt, old);
     }
 
+    (repo, wt_loaded, wt_idle)
+}
+
+#[compio::test]
+async fn maintenance_cleanups_protects_loaded_worktrees_and_removes_unloaded_expired_worktrees() {
+    use ycoding_core::platform::worktree;
+
+    let f = fixture("{}", "{}");
+    let (repo, wt_loaded, wt_idle) = expired_worktrees(&f);
     let locations = f.locations();
     let wt_loaded_location =
         worktree::managed_destination(&f.roots.data, &repo, "wt-loaded").unwrap();
@@ -673,11 +680,204 @@ async fn maintenance_cleanups_protects_loaded_worktrees_and_removes_unloaded_exp
     let held = locations.location(&loaded_str.into(), None).unwrap();
 
     let maintenance = Maintenance::new(&f.factory);
-    maintenance.cleanups(&f.factory).await.unwrap();
+    maintenance
+        .cleanups(&f.factory, locations.directory_leases().clone())
+        .await
+        .unwrap();
     maintenance.stop().await.unwrap();
     assert!(wt_loaded.exists());
     assert!(!wt_idle.exists());
 
     drop(held);
     locations.close().unwrap();
+}
+
+#[test]
+fn session_move_excludes_cleanup_through_the_claimed_receipt() {
+    if isolated_startup("sweep::session_move_excludes_cleanup_through_the_claimed_receipt") {
+        move_during_housekeeping(false);
+    }
+}
+
+#[test]
+fn session_move_refuses_a_destination_already_claimed_by_cleanup() {
+    if isolated_startup("sweep::session_move_refuses_a_destination_already_claimed_by_cleanup") {
+        move_during_housekeeping(true);
+    }
+}
+
+fn move_during_housekeeping(cleanup_first: bool) {
+    use crate::{convert::text, dispatch::Settled};
+    use futures_util::future::{Either, select};
+    use prost::Message;
+    use ycoding_core::session::cleanups::Cleanups;
+    use ycoding_protocol::v5;
+
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let f = fixture("{}", "{}");
+    let result = owner::ProductionOwner::scope(&runtime, |owner| {
+        let mut core = runtime
+            .block_on(Core::production(
+                &owner,
+                f.client(),
+                Production {
+                    analytics: f.roots.data.join("analytics"),
+                    configuration: f.factory.options.clone(),
+                    catalog: models_dev::Options {
+                        source: "https://models.dev".into(),
+                        cache: f.roots.cache.join("models.json"),
+                        file: None,
+                        bundled: Some(parse_json(MODELS).unwrap()),
+                        fetch: false,
+                        user_agent: "test".into(),
+                    },
+                    steer: None,
+                    ripgrep: "rg".into(),
+                    meeting: false,
+                },
+            ))
+            .unwrap();
+        let (repo, target, idle) = expired_worktrees(&f);
+        std::fs::write(repo.common_directory.join("ycoding"), "prj_one").unwrap();
+        let target = std::fs::canonicalize(target).unwrap();
+        let leases = core.locations.directory_leases().clone();
+        let cleanup = Cleanups::process(f.client(), &f.roots, core.retention.clone())
+            .with_directory_leases(leases.clone());
+        let catalogs = core.catalogs.take().unwrap();
+        let (send, resolved) = async_channel::bounded(1);
+        core.catalogs = Some(Arc::new(move |info| {
+            let mut catalog = catalogs(info)?;
+            let destination = catalog
+                .session
+                .as_mut()
+                .unwrap()
+                .destination
+                .as_mut()
+                .unwrap();
+            let resolve = destination.resolve.clone();
+            let send = send.clone();
+            destination.resolve = Arc::new(move |reference| {
+                let send = send.clone();
+                Box::pin(resolve(reference).inspect(move |result| {
+                    send.try_send(result.as_ref().unwrap().project.id.clone())
+                        .unwrap();
+                }))
+            });
+            Ok(catalog)
+        }));
+        let environment = Arc::new(crate::Environment {
+            services: crate::Services {
+                identity: crate::Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "move".into(),
+                },
+                auth: crate::LocalAuth::disabled(),
+                cors: vec![],
+                budgets: Default::default(),
+                core: Some(core.clone()),
+            },
+            urls: vec![],
+            subscriptions: Default::default(),
+            uploads: Default::default(),
+        });
+        let dispatcher = crate::standard().unwrap();
+        let request = v5::Request {
+            request_id: "req-move".into(),
+            operation_id: dispatcher.operation_id("session.move").unwrap(),
+            scope: v5::Scope {
+                target: Some(v5::scope::Target::Session("ses_one".into())),
+            },
+            payload: v5::SessionMoveRequest {
+                params: v5::SessionMoveRequestParams {
+                    session_id: text("ses_one"),
+                },
+                payload: v5::LocationRef {
+                    directory: text(target.to_str().unwrap()),
+                    workspace_id: None,
+                },
+            }
+            .encode_to_vec(),
+        };
+        runtime.block_on(async {
+            let id = session::Id::new("ses_one").unwrap();
+            let placement = || core.sessions.get(&id).unwrap().unwrap().location.directory;
+            let origin = placement();
+            let mut moving = Box::pin(dispatcher.invoke(environment, "conn-move".into(), request));
+            if cleanup_first {
+                let removing = leases.try_remove(&target).unwrap();
+                let reply = moving.await;
+                drop(removing);
+                let Some(Settled::Result(v5::Result {
+                    outcome: Some(v5::result::Outcome::Error(error)),
+                    ..
+                })) = reply
+                else {
+                    panic!("move published during exclusive cleanup");
+                };
+                let error = v5::InvalidRequestError::decode(error.payload.as_slice()).unwrap();
+                assert_eq!(error.kind, Some(text("unavailable")));
+                assert!(resolved.try_recv().is_err());
+                assert_eq!(placement(), origin);
+                assert_eq!(cleanup.worktrees().await.unwrap(), 2);
+                assert!(!target.exists());
+            } else {
+                let transition = core.execution.transition(&id).await.unwrap();
+                let deadline = Duration::from_secs(10);
+                let Either::Right((Ok(project), _)) = ycoding_core::exec::timeout(
+                    deadline,
+                    select(moving.as_mut(), std::pin::pin!(resolved.recv())),
+                )
+                .await
+                .unwrap() else {
+                    panic!("move did not reach the transition gate")
+                };
+                assert_eq!(project.as_lossless().as_str(), Some("prj_one"));
+                assert_eq!(placement(), origin);
+                let removed = cleanup.worktrees().await.unwrap();
+                assert!(!idle.exists(), "cleanup did not reach the idle sibling");
+                assert!(target.exists(), "cleanup removed the resolved destination");
+                assert_eq!(removed, 1);
+                let (committed, receipt) = async_channel::bounded(1);
+                let (release, wait) = std::sync::mpsc::channel();
+                let wait = Mutex::new(wait);
+                f.store.observe_projections(move |_, _, events, _| {
+                    if !events
+                        .iter()
+                        .any(|event| event.type_.as_str() == Some("session.moved.1"))
+                    {
+                        return true;
+                    }
+                    committed.try_send(()).unwrap();
+                    wait.lock().unwrap().recv_timeout(deadline).unwrap();
+                    false
+                });
+                drop(transition);
+                assert!(matches!(
+                    ycoding_core::exec::timeout(
+                        deadline,
+                        select(moving.as_mut(), std::pin::pin!(receipt.recv()))
+                    )
+                    .await
+                    .unwrap(),
+                    Either::Right((Ok(()), _))
+                ));
+                drop(moving);
+                let protected = leases.try_remove(&target).is_none();
+                release.send(()).unwrap();
+                f.store.submit(|_| Ok(())).unwrap().await.unwrap();
+                assert!(
+                    protected,
+                    "dropping the RPC released a claimed move before receipt"
+                );
+                assert_eq!(placement().as_lossless().as_str(), target.to_str());
+                assert!(leases.try_remove(&target).is_some());
+                assert_eq!(cleanup.worktrees().await.unwrap(), 0);
+                assert!(target.exists());
+            }
+            core.shutdown().await.unwrap();
+        });
+    });
+    result.body.unwrap();
+    result.cleanup.result().unwrap();
 }

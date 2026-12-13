@@ -41,7 +41,8 @@ pub const MAX_RECORD_BYTES: usize = 16_382;
 
 const MESSAGE_BYTES: usize = 1 << 16;
 const CONNECTION_WINDOW: u64 = 4 * 1024 * 1024;
-const STREAM_WINDOW: u64 = 2 * 1024 * 1024;
+const STREAM_WINDOW: u64 = CONNECTION_WINDOW / 8;
+const DATA_TURNS: [u8; 7] = [1, 2, 1, 3, 1, 2, 1];
 const BIDI_WINDOW: u64 = 8;
 const UNI_WINDOW: u64 = 64;
 const SEND_BUFFER_LIMIT: usize = 512 * 1024;
@@ -946,6 +947,7 @@ struct State {
     incoming_uni: VecDeque<u64>,
     control_out: VecDeque<Bytes>,
     last_served_stream_id: [u64; 256],
+    data_turn: usize,
 
     local_close: Option<(u32, String)>,
     peer_closed: bool,
@@ -993,6 +995,7 @@ impl State {
             incoming_uni: VecDeque::new(),
             control_out: VecDeque::new(),
             last_served_stream_id: [u64::MAX; 256],
+            data_turn: 0,
             local_close: None,
             peer_closed: false,
             closed_error: None,
@@ -1705,6 +1708,9 @@ impl State {
                 let mut remove = false;
                 if let Some(stream) = self.send_streams.get_mut(&id) {
                     self.last_served_stream_id[usize::from(stream.priority)] = id;
+                    if stream.priority != u8::MAX {
+                        self.data_turn = (self.data_turn + 1) % DATA_TURNS.len();
+                    }
                     if stream.queue.is_empty() && stream.fin_requested && !stream.fin_sent {
                         record.put_u8(
                             FRAME_STREAM_FIRST as u8
@@ -1786,7 +1792,8 @@ impl State {
 
     fn pick_next_send_stream(&self, remaining_space: usize) -> Option<u64> {
         let conn_room = self.peer_max_data.saturating_sub(self.conn_sent_data);
-        let mut best: Option<(u8, bool, u64)> = None;
+        let preferred = u8::MAX - DATA_TURNS[self.data_turn];
+        let mut best = None;
         for (&id, stream) in &self.send_streams {
             if stream.send_reset.is_some() || stream.fin_sent {
                 continue;
@@ -1807,22 +1814,16 @@ impl State {
                 continue;
             }
             let last = self.last_served_stream_id[usize::from(stream.priority)];
-            let candidate = (stream.priority, id > last, id);
-            match best {
-                None => best = Some(candidate),
-                Some(current) => {
-                    let ordering = candidate
-                        .0
-                        .cmp(&current.0)
-                        .then_with(|| candidate.1.cmp(&current.1))
-                        .then_with(|| current.2.cmp(&candidate.2));
-                    if ordering.is_gt() {
-                        best = Some(candidate);
-                    }
-                }
-            }
+            let candidate = (
+                stream.priority == u8::MAX,
+                stream.priority == preferred,
+                stream.priority,
+                id > last,
+                std::cmp::Reverse(id),
+            );
+            best = best.max(Some(candidate));
         }
-        best.map(|(_, _, id)| id)
+        best.map(|(.., std::cmp::Reverse(id))| id)
     }
 
     fn has_outgoing_work(&self) -> bool {
@@ -2420,6 +2421,37 @@ mod tests {
                 "stream {id} starved"
             );
         }
+    }
+
+    #[test]
+    fn continuously_ready_live_streams_leave_delta_and_bulk_turns() {
+        let mut state = State::new(Side::Initiator);
+        state.handle_record(encode_parameters()).unwrap();
+        for (id, priority) in [(2, 255), (6, 254), (10, 254), (14, 253), (18, 252)] {
+            let mut stream = SendStreamState::new(STREAM_WINDOW);
+            stream.priority = priority;
+            if id != 2 {
+                stream.queued_bytes = MAX_RECORD_BYTES * 16;
+                stream
+                    .queue
+                    .push_back(Bytes::from(vec![1; stream.queued_bytes]));
+            }
+            state.send_streams.insert(id, stream);
+        }
+        for _ in 0..16 {
+            let control = state.send_streams.get_mut(&2).unwrap();
+            control.queue.push_back(Bytes::from_static(b"control"));
+            control.queued_bytes += 7;
+            assert!(state.build_next_record().unwrap().len() <= MAX_RECORD_BYTES);
+            assert_eq!(state.send_streams[&2].queued_bytes, 0);
+        }
+        for id in [6, 10, 14, 18] {
+            assert!(
+                state.send_streams[&id].send_offset > 0,
+                "priority stream {id} starved"
+            );
+        }
+        assert!(state.send_streams[&6].send_offset > state.send_streams[&18].send_offset);
     }
 
     #[test]

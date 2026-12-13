@@ -86,7 +86,7 @@ export type RelayDouble = {
   readonly noticeRequests: NoticeRequestView[]
   readonly pongs: number
   readonly connections: number
-  readonly closeEvents: readonly { readonly code: number; readonly reason: string }[]
+  readonly closeEvents: readonly { readonly code: number; readonly reason: string; readonly moqClose?: BinarySocket["moqClose"] }[]
   readonly rejectedFrames: readonly string[]
   readonly createSocket: (url: string, protocol?: string) => WebSocket
   readonly readHttp: (url: string) => Response
@@ -143,7 +143,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
   let noticeError = options.noticeError
   let pongs = 0
   let connections = 0
-  const closeEvents: { code: number; reason: string }[] = []
+  const closeEvents: RelayDouble["closeEvents"][number][] = []
   const rejectedFrames: string[] = []
   let me: unknown = options.me ?? defaultMe
   let meStatus = options.meStatus ?? 200
@@ -507,7 +507,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     websocket: {
       close(socket, code, reason) {
         record({ kind: "close", code })
-        closeEvents.push({ code, reason })
+        closeEvents.push({ code, reason, moqClose: socket.data.peer?.moqClose })
         if (socket.data.peer) {
           sockets.delete(socket.data.peer)
           socket.data.peer.connection.close(5)

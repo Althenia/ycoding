@@ -266,3 +266,49 @@ async fn tampered_references_and_files_read_as_not_found_and_size_is_capped_befo
         MAX_READ_BYTES
     );
 }
+
+#[compio::test]
+async fn digest_miss_and_replacement_have_constant_read_work() {
+    let temp = Temp::new();
+    let attachments = Store::new(temp.0.join("data")).unwrap();
+    let store = support::store();
+    let sent = attachments.import(b"retired").unwrap();
+    let current = attachments.import(b"replacement").unwrap();
+    user_message(&store, "ses_one", "msg_first", &[file(&sent, "text/plain")]).await;
+    let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"msg_first".into())]);
+    let replacement = parse_json(&format!("[{}]", file(&current, "image/png"))).unwrap();
+    store
+        .submit(move |tx| {
+            let mut row = tx.get::<MessageTable>(&key)?.unwrap();
+            let ycoding_schema::JsonValue::Object(data) = &mut row.data else {
+                unreachable!()
+            };
+            data.insert("files".into(), replacement);
+            MessageTable::put(tx, &row)?;
+            for seq in 2..=258 {
+                row.id = format!("msg_{seq}").into();
+                row.seq = seq;
+                MessageTable::insert(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let _owner = Service::new(store.client());
+    let statement = store.read_statement(usize::MAX);
+    let sessions = Service::new(statement.client().clone());
+    let before = statement.usage().rows;
+    let one = session::Id::new("ses_one").unwrap();
+    assert!(matches!(
+        sessions.attachment_read(&attachments, &one, &digest(&sent)),
+        Err(ReadError::NotFound)
+    ));
+    let read = sessions
+        .attachment_read(&attachments, &one, &digest(&current))
+        .unwrap();
+    assert_eq!(read.bytes, b"replacement");
+    assert_eq!(read.mime.as_str(), Some("image/png"));
+    let visited = statement.usage().rows - before;
+    assert!(visited <= 4, "visited {visited} rows for two lookups");
+}

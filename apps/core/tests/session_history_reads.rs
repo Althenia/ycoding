@@ -1110,7 +1110,8 @@ fn skill_statuses_retain_chronology_without_decoding_unrelated_assistant_payload
     let read = store.read_statement(12);
     let service = Service::new(read.client().clone());
     let statuses = service.skills(&id(), &[]).unwrap();
-    assert_eq!(read.usage().tables.get("session_message"), Some(&2));
+    assert_eq!(read.usage().tables.get("session_message"), Some(&1));
+    assert_eq!(read.usage().rows, 1);
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].content.as_str(), Some("guidance"));
     assert_eq!(

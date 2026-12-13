@@ -44,6 +44,14 @@ macro_rules! labels {
 }
 
 labels!(Metric {
+    RuntimeFootprintBytes => "runtime_footprint_bytes",
+    RuntimeThreads => "runtime_threads",
+    RuntimeDescriptors => "runtime_descriptors",
+    RuntimeSockets => "runtime_sockets",
+    CoreActiveTasks => "core_active_tasks",
+    CoreQueuedJobs => "core_queued_jobs",
+    EventSubscribers => "event_subscribers",
+    StoreActiveSnapshots => "store_active_snapshots",
     RuntimeRssBytes => "runtime_rss_bytes",
     RuntimeCpuMicros => "runtime_cpu_micros",
     CoreQueueWaitMicros => "core_queue_wait_micros",
@@ -309,6 +317,7 @@ impl Metric {
             | Self::TranscriptSnapshotBytes
             | Self::HarnessGuidanceBytes
             | Self::RuntimeRssBytes
+            | Self::RuntimeFootprintBytes
             | Self::SessionViewCachedBytes
             | Self::StoreBytes
             | Self::AnalyticsDatabaseBytes
@@ -362,7 +371,14 @@ impl Metric {
 
             Self::RecallTopBm25Milliscore => "bm25_x1000",
             Self::RecallTopCosineMilliscore => "cosine_plus_one_x1000",
-            Self::TranscriptRetiredRows
+            Self::RuntimeThreads
+            | Self::RuntimeDescriptors
+            | Self::RuntimeSockets
+            | Self::CoreActiveTasks
+            | Self::CoreQueuedJobs
+            | Self::EventSubscribers
+            | Self::StoreActiveSnapshots
+            | Self::TranscriptRetiredRows
             | Self::TranscriptCacheHit
             | Self::TranscriptConditionalMatch
             | Self::TranscriptSegmentNoPayload
@@ -403,9 +419,17 @@ impl Metric {
 
     const fn incident_class(self) -> IncidentClass {
         match self {
-            Self::RuntimeRssBytes | Self::RuntimeCpuMicros | Self::MemoryTransition => {
-                IncidentClass::Resource
-            }
+            Self::RuntimeFootprintBytes
+            | Self::RuntimeThreads
+            | Self::RuntimeDescriptors
+            | Self::RuntimeSockets
+            | Self::CoreActiveTasks
+            | Self::CoreQueuedJobs
+            | Self::EventSubscribers
+            | Self::StoreActiveSnapshots
+            | Self::RuntimeRssBytes
+            | Self::RuntimeCpuMicros
+            | Self::MemoryTransition => IncidentClass::Resource,
             Self::RuntimeStall
             | Self::CoreReactorHeartbeatAgeMicros
             | Self::ReadReactorHeartbeatAgeMicros => IncidentClass::Runtime,
@@ -605,14 +629,14 @@ struct Sample {
 }
 
 struct Capture {
-    sender: mpsc::SyncSender<Sample>,
+    sender: mpsc::SyncSender<Option<Sample>>,
     depth: AtomicUsize,
     dropped: AtomicU64,
     report: RwLock<Option<Arc<Report>>>,
 }
 
 impl Capture {
-    fn new() -> (Arc<Self>, mpsc::Receiver<Sample>) {
+    fn new() -> (Arc<Self>, mpsc::Receiver<Option<Sample>>) {
         let (sender, receiver) = mpsc::sync_channel(QUEUE_LIMIT);
         (
             Arc::new(Self {
@@ -627,7 +651,7 @@ impl Capture {
 
     fn enqueue(&self, sample: Sample) {
         self.depth.fetch_add(1, Ordering::Relaxed);
-        if self.sender.try_send(sample).is_err() {
+        if self.sender.try_send(Some(sample)).is_err() {
             self.depth.fetch_sub(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -736,16 +760,15 @@ impl Evidence {
     }
 }
 
-#[derive(Default)]
-struct Stop {
+pub(super) struct Stop {
     requested: AtomicBool,
     active: Mutex<Option<Cancellation>>,
+    capture: Arc<Capture>,
+    thread: std::sync::OnceLock<thread::Thread>,
 }
 
 pub(super) struct Worker {
-    capture: Arc<Capture>,
-    stop: Arc<Stop>,
-    done: mpsc::Receiver<()>,
+    pub(super) stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -758,10 +781,13 @@ impl Worker {
         watchdog: Arc<Watchdog>,
     ) -> Result<Self, Error> {
         let (capture, samples) = Capture::new();
-        let stop = Arc::new(Stop::default());
+        let stop = Arc::new(Stop {
+            requested: AtomicBool::new(false),
+            active: Mutex::default(),
+            capture: capture.clone(),
+            thread: std::sync::OnceLock::new(),
+        });
         let runner_stop = stop.clone();
-        let runner_capture = capture.clone();
-        let (ended, done) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("ycoding-analytics-operations".into())
             .stack_size(super::REPORT_STACK_BYTES)
@@ -773,23 +799,24 @@ impl Worker {
                     identity,
                     &watchdog,
                     &runner_stop,
-                    &runner_capture,
+                    &runner_stop.capture,
                     samples,
                 );
-                let _ = ended.send(());
             })?;
-        *CAPTURE.write().unwrap_or_else(|error| error.into_inner()) = Some(capture.clone());
+        let _ = stop.thread.set(thread.thread().clone());
+        *CAPTURE.write().unwrap_or_else(|error| error.into_inner()) = Some(capture);
         Ok(Self {
-            capture,
             stop,
-            done,
             thread: Some(thread),
         })
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Stop {
+    pub(super) fn request(&self) {
+        if self.requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let mut active = CAPTURE.write().unwrap_or_else(|error| error.into_inner());
         if active
             .as_ref()
@@ -798,24 +825,28 @@ impl Drop for Worker {
             active.take();
         }
         drop(active);
-        self.stop.requested.store(true, Ordering::Release);
+        let _ = self.capture.sender.try_send(None);
         if let Some(cancellation) = self
-            .stop
             .active
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
+            .take()
         {
             cancellation.cancel();
         }
-        if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
-            if !matches!(
-                self.done.recv_timeout(Duration::from_millis(200)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = thread.join();
-            }
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.request();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("operational analytics worker panicked");
         }
     }
 }
@@ -827,7 +858,7 @@ fn run(
     watchdog: &Watchdog,
     stop: &Stop,
     capture: &Capture,
-    samples: mpsc::Receiver<Sample>,
+    samples: mpsc::Receiver<Option<Sample>>,
 ) {
     let boot_ms = wall_ms();
     let mut history = None;
@@ -841,17 +872,37 @@ fn run(
     let mut history_drops = 0_u64;
     let mut previous_issue = None;
     let mut queue_lag = None::<u64>;
+    let mut batch = Vec::with_capacity(BATCH_LIMIT);
     while !stop.requested.load(Ordering::Acquire) {
+        let mut first = None;
+        if diagnostic.is_empty() && capture.depth.load(Ordering::Relaxed) == 0 {
+            let due = if history.is_some() {
+                next_prune.min(next_report)
+            } else {
+                next_open
+            };
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                match samples.recv_timeout(wait) {
+                    Ok(Some(sample)) => first = Some(sample),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
         let began = Instant::now();
         let now = wall_ms();
         let depth = capture.depth.load(Ordering::Relaxed).min(QUEUE_LIMIT);
-        let pending = std::mem::take(&mut diagnostic);
-        let mut batch = Vec::with_capacity(BATCH_LIMIT);
+        batch.clear();
         let mut lost = 0;
-        for (sample, queued) in pending
-            .into_iter()
+        for (sample, queued) in diagnostic
+            .drain(..)
             .map(|sample| (sample, false))
-            .chain(samples.try_iter().map(|sample| (sample, true)))
+            .chain(
+                first
+                    .into_iter()
+                    .chain(samples.try_iter().flatten())
+                    .map(|sample| (sample, true)),
+            )
             .take(BATCH_LIMIT)
         {
             if queued {
@@ -997,7 +1048,9 @@ fn run(
             evidence.0.clear();
         }
         history_drops = history_drops.saturating_add(lost);
-        thread::park_timeout(PERIOD.saturating_sub(began.elapsed()));
+        if !stop.requested.load(Ordering::Acquire) {
+            thread::park_timeout(PERIOD.saturating_sub(began.elapsed()));
+        }
     }
 }
 

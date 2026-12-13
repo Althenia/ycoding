@@ -19,7 +19,10 @@ test("a mismatched Ready revision reports both versions and does not open the br
     }
     socket.open()
     expect(f.statuses.some((status) => status.kind === "open")).toBe(false)
-    expect(socket.closes).toEqual([{ code: 1008, reason: "Contract version mismatch: local v5, peer v6" }])
+    const reason = "Contract version mismatch: local v5, peer v6"
+    expect(socket.moqClose).toEqual({ code: 1008, reason })
+    expect(socket.closes).toEqual([{ code: 1000, reason }])
+    expect(f.transport.status()).toEqual({ kind: "closed", code: 1008, reason, retryable: false })
   } finally { f.transport.close() }
 })
 
@@ -32,7 +35,8 @@ test("an unresponsive browser upgrade expires and reconnects without a close eve
     expect(f.transport.status().kind).toBe("connecting")
     f.advance(1)
     expect(f.transport.status().kind).toBe("reconnecting")
-    expect(first.closes).toEqual([{ code: 1008, reason: "INCOMPATIBLE" }])
+    expect(f.statuses).toContainEqual({ kind: "closed", code: 1008, reason: "INCOMPATIBLE", retryable: true })
+    expect(first.closes).toEqual([{ code: 1000, reason: "INCOMPATIBLE" }])
     f.advance(1)
     f.sockets[1]!.open()
     expect(f.transport.status().kind).toBe("open")

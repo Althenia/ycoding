@@ -378,6 +378,53 @@ async fn configured_skills_replace_bundled_skills_in_their_catalog_position() {
 }
 
 #[compio::test]
+#[cfg(unix)]
+async fn catalog_notices_a_missing_root_and_a_dangling_directory_link_becoming_available() {
+    let base = std::env::temp_dir().join(format!("ycoding-skill-link-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let root = base.join("skills");
+    let target = base.join("external");
+    let mut service = Service::new(&base);
+    service.source(Source::Directory(ycoding_schema::skill::DirectorySource {
+        path: AbsolutePath::new(root.to_str().unwrap()).unwrap(),
+    }));
+    assert!(service.list().await.unwrap().is_empty());
+    fs::create_dir(&root).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("linked")).unwrap();
+    assert!(service.list().await.unwrap().is_empty());
+    fs::create_dir(&target).unwrap();
+    fs::write(
+        target.join("SKILL.md"),
+        "---\nname: linked\ndescription: linked\n---\nbody",
+    )
+    .unwrap();
+    assert_eq!(ids(&service.list().await.unwrap()), ["linked"]);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[compio::test]
+async fn catalog_rechecks_capabilities_and_new_sources_after_a_warm_list() {
+    let base = Path::new("/fixture");
+    let mut service = Service::from_entries(&[], base, base, base).unwrap();
+    let original = service.list().await.unwrap();
+    let mut added = original[0].clone();
+    added.id = "new-skill".into();
+    service.source(Source::Embedded(ycoding_schema::skill::EmbeddedSource {
+        skill: added.clone(),
+    }));
+    assert_eq!(service.list().await.unwrap().last(), Some(&added));
+    let entries = [Entry::Document {
+        path: None,
+        info: parse_json(r#"{"capabilities":{"skills":{"allow":["report"]}}}"#).unwrap(),
+    }];
+    service.configure(&entries, base, base).unwrap();
+    assert_eq!(ids(&service.list().await.unwrap()), ["report"]);
+    assert!(service.activation_metadata(&original[0]).is_none());
+    service.configure(&[], base, base).unwrap();
+    assert_eq!(service.list().await.unwrap().last(), Some(&added));
+}
+
+#[compio::test]
 async fn skill_capability_selection_filters_bundled_skills() {
     for (capabilities, expected) in [
         (

@@ -56,15 +56,15 @@ pub struct Service {
     events: Option<crate::event_feed::Feed>,
     alerts: Arc<super::alert_queue::Queue<AlertJob>>,
     publication: Arc<Mutex<PublicationState>>,
-    observers: Arc<Mutex<Vec<Observer>>>,
-    publication_observers: Arc<Mutex<Vec<PublicationObserver>>>,
 }
 
 type Observer = Arc<dyn Fn() -> bool + Send + Sync>;
-type PublicationObserver = Box<dyn Fn(&location::Ref, u64) + Send + Sync>;
+type PublicationObserver = Arc<dyn Fn(&location::Ref, u64) + Send + Sync>;
 
 #[derive(Default)]
 struct PublicationState {
+    observers: Vec<Observer>,
+    publication_observers: Vec<PublicationObserver>,
     revision: u64,
     closed: bool,
     values: BTreeMap<(LosslessString, Option<LosslessString>), Published>,
@@ -307,33 +307,48 @@ impl Service {
             events: None,
             alerts: Arc::new(alerts),
             publication: Arc::default(),
-            observers: Arc::default(),
-            publication_observers: Arc::default(),
         })
     }
 
     pub fn observe_changes(&self, observer: impl Fn() -> bool + Send + Sync + 'static) {
-        self.observers
+        let mut state = self
+            .publication
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Arc::new(observer));
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.closed {
+            state.observers.push(Arc::new(observer));
+        }
     }
 
     fn notify_changes(&self) {
-        self.observers
+        let observers = self
+            .publication
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .retain(|observer| observer());
+            .observers
+            .clone();
+        for observer in observers {
+            if !observer() {
+                self.publication
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .observers
+                    .retain(|active| !Arc::ptr_eq(active, &observer));
+            }
+        }
     }
 
     pub fn observe_publications(
         &self,
         observer: impl Fn(&location::Ref, u64) + Send + Sync + 'static,
     ) {
-        self.publication_observers
+        let mut state = self
+            .publication
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(Box::new(observer));
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.closed {
+            state.publication_observers.push(Arc::new(observer));
+        }
     }
 
     fn accept(&self, snapshot: &Snapshot, account: Option<&LosslessString>) -> Result<(), Error> {
@@ -530,6 +545,10 @@ impl Service {
         state.polled.clear();
         state.demands.clear();
         state.revision = state.revision.wrapping_add(1);
+        let changes = std::mem::take(&mut state.observers);
+        let publications = std::mem::take(&mut state.publication_observers);
+        drop(state);
+        drop((changes, publications));
     }
 
     pub fn retain_publications(&self, locations: &[(location::Ref, u64)]) {
@@ -1260,14 +1279,10 @@ impl Service {
                 expires,
             },
         );
-        drop(state);
         if notify {
-            for observer in self
-                .publication_observers
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .iter()
-            {
+            let observers = state.publication_observers.clone();
+            drop(state);
+            for observer in observers {
                 observer(location, generation);
             }
         }
@@ -3271,6 +3286,48 @@ mod pure_read_tests {
             Some("second".into())
         );
         service.shutdown().await.unwrap();
+    }
+
+    #[compio::test]
+    async fn observer_retirement_closes_quota_callbacks_for_all_clones() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([67; 16], 1),
+        )
+        .unwrap();
+        let service = Service::new(
+            crate::resources::credential::Service::new(store.client()),
+            Endpoints::default(),
+        )
+        .unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let observe = || {
+            let changed = seen.clone();
+            service.observe_changes(move || {
+                changed.fetch_add(1, Ordering::SeqCst);
+                true
+            });
+            let published = seen.clone();
+            service.observe_publications(move |_, _| {
+                published.fetch_add(1, Ordering::SeqCst);
+            });
+        };
+        observe();
+        service.notify_changes();
+        assert_eq!(Arc::strong_count(&seen), 3);
+        service.clone().retire_publications();
+        assert_eq!(
+            Arc::strong_count(&seen),
+            1,
+            "terminal quota observers retained"
+        );
+        observe();
+        service.notify_changes();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&seen), 1);
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
     }
 
     #[compio::test]

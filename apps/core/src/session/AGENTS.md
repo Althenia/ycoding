@@ -18,7 +18,8 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 | `run_coordinator.rs`, `execution.rs`, `execution/interrupted.rs` | One drain per Session, wakes, the process-global `Execution`, settlement of interrupted runs. |
 | `runner/` | The only prompt loop ([guide](./runner/AGENTS.md)). |
 | `projector.rs`, `store.rs`, `index.rs`, `history.rs`, `live_state.rs` | Event to row projection, the store `Service`, lock-free `SessionIndex` (`ArcSwapOption<SessionIndexSnapshot>`), history reads. |
-| `read_pipeline.rs` | Owner-scoped pending and todo caches, workspace publications and transcript maintenance scheduling. |
+| `store/projection.rs` | Shared keyed projection lifecycle for compaction and model incident reads. |
+| `read_pipeline.rs`, `read_pipeline/schedule.rs` | Owner-scoped pending, todo and skill caches, workspace publications and transcript maintenance scheduling. |
 | `activity.rs` | Live sources (`Source`, `Tracked`) that publish process-local running, owed and waiting Session sets into the index's prepared activity. |
 | `lifecycle.rs`, `completion.rs`, `snapshot.rs`, `revert.rs`, `fork.rs` | Archive, pin and rename changes, work completion, Git file snapshots, revert, fork. |
 | `compaction*.rs`, `context_*.rs`, `prompt_cache.rs` | Checkpoints, summaries, admission estimates, prompt-cache identity. |

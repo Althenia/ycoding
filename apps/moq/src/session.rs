@@ -1564,6 +1564,7 @@ async fn write_control<W: TransportSendStream>(
     requests: Arc<PeerRequests>,
     resume: async_channel::Sender<()>,
 ) -> Stop {
+    send.set_priority(send_order(0));
     while let Ok(message) = writes.recv().await {
         if writes.len() >= CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM - 1 {
             let _ = resume.try_send(());

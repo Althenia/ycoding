@@ -4,14 +4,12 @@ use see::sync as watch;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
-use ycoding_core::session::index::SessionIndex;
+use ycoding_core::session::index::{DegradationObservation, SessionIndex};
 use ycoding_core::ycoding_store::{
     Client, Error, TableSpec,
     analytics::{
@@ -50,9 +48,19 @@ pub(super) struct ViewConsumers {
 }
 
 struct Running {
-    wake: SyncSender<()>,
-    task: Option<JoinHandle<()>>,
+    worker: Arc<Worker>,
+    _observation: Option<ycoding_core::ycoding_store::Observation>,
+    _recovery: Option<DegradationObservation>,
     _probe: ProbeGuard,
+}
+
+#[derive(Default)]
+struct Activity {
+    ready: Option<watch::Receiver<bool>>,
+    scheduled: bool,
+    running: bool,
+    pending: bool,
+    late: bool,
 }
 
 impl ViewConsumers {
@@ -95,87 +103,97 @@ impl ViewConsumers {
                 }
             })
         });
-        let (wake, incoming) = mpsc::sync_channel(1);
-        let signal = wake.clone();
-        let live = self.stopped.clone();
-        match lane {
-            Lane::Recovery => session_index.on_degraded(move || {
-                let _ = signal.try_send(());
-                !live.load(Ordering::Acquire)
-            }),
-            _ => client.observe_commits(move |tables| {
-                if live.load(Ordering::Acquire) {
-                    return false;
-                }
-                let relevant = match lane {
-                    Lane::Workspace | Lane::Usage => {
-                        tables.contains(&facts::FactTable::NAME)
-                            && tables.contains(
-                                &ycoding_core::ycoding_store::resources::SequenceTable::NAME,
-                            )
-                    }
-                    Lane::Retirement => {
-                        tables.contains(&facts::CursorTable::NAME)
-                            || tables.contains(&facts::BackfillTable::NAME)
-                    }
-                    Lane::Recovery => false,
-                };
-                if relevant {
-                    let _ = signal.try_send(());
-                }
-                true
-            }),
-        }
-        let worker = Worker {
+        let worker = Arc::new(Worker {
             lane,
-            client,
-            session_index,
+            client: client.clone(),
+            session_index: session_index.clone(),
             stopped: self.stopped.clone(),
             shutdown: self.shutdown.clone(),
             heartbeat,
+            exited,
+            activity: Mutex::new(Activity {
+                ready,
+                ..Activity::default()
+            }),
+            changed: Condvar::new(),
+        });
+        let signal = Arc::downgrade(&worker);
+        let (observation, recovery) = match lane {
+            Lane::Recovery => (None, Some(session_index
+                .on_degraded(move || signal.upgrade().is_some_and(|worker| worker.wake())))),
+            _ => (client
+                .observe_commit_batches(move |tables| {
+                    let relevant = match lane {
+                        Lane::Workspace | Lane::Usage => {
+                            tables.contains(&facts::FactTable::NAME)
+                                && tables.contains(
+                                    &ycoding_core::ycoding_store::resources::SequenceTable::NAME,
+                                )
+                        }
+                        Lane::Retirement => {
+                            tables.contains(&facts::CursorTable::NAME)
+                                || tables.contains(&facts::BackfillTable::NAME)
+                        }
+                        Lane::Recovery => false,
+                    };
+                    !relevant || signal.upgrade().is_some_and(|worker| worker.wake())
+                })
+                .inspect_err(|error| {
+                    worker.exited.trip();
+                    tracing::error!(consumer = lane.name(), %error, "view observer unavailable");
+                })
+                .ok(), None),
         };
-        let failed = exited.clone();
-        let task = std::thread::Builder::new()
-            .name(format!("ycoding-{}", lane.name()))
-            .spawn(
-                move || match catch_unwind(AssertUnwindSafe(|| worker.run(incoming, ready))) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(reason)) => {
-                        tracing::error!(reason, "view consumers worker stopped");
-                        failed.trip();
-                    }
-                    Err(_) => {
-                        tracing::error!("view consumers worker panicked outside an iteration");
-                        failed.trip();
-                    }
-                },
-            );
-        let task = match task {
-            Ok(task) => Some(task),
-            Err(error) => {
-                tracing::error!("view consumers failed to start ({error})");
-                exited.trip();
-                None
-            }
-        };
+        worker.wake();
         self.workers.push(Running {
-            wake,
-            task,
+            worker,
+            _observation: observation,
+            _recovery: recovery,
             _probe: probe,
         });
     }
 
-    pub(super) fn stop(&mut self) {
+    pub(super) fn signal(&self) {
         self.stopped.store(true, Ordering::Release);
         self.shutdown.wake_all();
-        for worker in &self.workers {
-            let _ = worker.wake.try_send(());
+        for lane in &self.workers {
+            let _activity = lane
+                .worker
+                .activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            lane.worker.changed.notify_all();
         }
-        for worker in &mut self.workers {
-            if let Some(task) = worker.task.take() {
-                let _ = task.join();
+    }
+
+    pub(super) fn stop(&mut self) -> bool {
+        self.signal();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut drained = true;
+        for lane in self.workers.drain(..) {
+            let worker = lane.worker;
+            let state = worker
+                .activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (mut state, _) = worker
+                .changed
+                .wait_timeout_while(
+                    state,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |state| state.running,
+                )
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.running {
+                state.late = true;
+                drained = false;
+                tracing::warn!(
+                    consumer = worker.lane.name(),
+                    "view worker retirement pending"
+                );
             }
         }
+        drained
     }
 }
 
@@ -192,9 +210,70 @@ struct Worker {
     shutdown: Arc<WaitQueue>,
     lane: Lane,
     heartbeat: Arc<Heartbeat>,
+    exited: Arc<Tripwire>,
+    activity: Mutex<Activity>,
+    changed: Condvar,
 }
 
 impl Worker {
+    fn wake(self: &Arc<Self>) -> bool {
+        let mut state = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        if state.scheduled {
+            state.pending = true;
+            return true;
+        }
+        state.scheduled = true;
+        drop(state);
+        let weak = Arc::downgrade(self);
+        if let Err(error) = ycoding_core::exec::submit_projection(move || {
+            if let Some(worker) = weak.upgrade() {
+                worker.run();
+            }
+        }) {
+            self.activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .scheduled = false;
+            self.exited.trip();
+            tracing::error!(consumer = self.lane.name(), %error, "view worker unavailable");
+        }
+        true
+    }
+
+    fn run(&self) {
+        let mut state = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+        state.running = true;
+        while !self.stopped.load(Ordering::Acquire) {
+            let ready = state.ready.take();
+            state.pending = false;
+            drop(state);
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.process(ready)));
+            state = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+            match outcome {
+                Ok(Ok(true)) if state.pending => continue,
+                Ok(Ok(false)) => self.stopped.store(true, Ordering::Release),
+                Ok(Ok(true)) => {}
+                Ok(Err(reason)) => {
+                    self.exited.trip();
+                    tracing::error!(reason, "view worker stopped");
+                }
+                Err(_) => {
+                    self.exited.trip();
+                    tracing::error!("view worker panicked outside an iteration");
+                }
+            }
+            break;
+        }
+        state.running = false;
+        state.scheduled = false;
+        self.changed.notify_all();
+        if state.late {
+            tracing::info!(consumer = self.lane.name(), "late view worker retired");
+        }
+    }
     fn admitted(&self, ready: Option<watch::Receiver<bool>>) -> Result<bool, &'static str> {
         let Some(mut ready) = ready else {
             return Ok(true);
@@ -220,13 +299,9 @@ impl Worker {
         }))
     }
 
-    fn run(
-        &self,
-        incoming: mpsc::Receiver<()>,
-        ready: Option<watch::Receiver<bool>>,
-    ) -> Result<(), &'static str> {
+    fn process(&self, ready: Option<watch::Receiver<bool>>) -> Result<bool, &'static str> {
         if !self.admitted(ready)? {
-            return Ok(());
+            return Ok(false);
         }
         let mut backoff = RETRY;
         while !self.stopped.load(Ordering::Acquire) {
@@ -240,13 +315,8 @@ impl Worker {
                     backoff = RETRY;
                     continue;
                 }
-                Ok(Next::Park) => {
-                    backoff = RETRY;
-                    if incoming.recv().is_err() {
-                        break;
-                    }
-                }
-                Ok(Next::Blocked) => self.delay(&incoming, IDLE),
+                Ok(Next::Park) => break,
+                Ok(Next::Blocked) => self.delay(IDLE),
                 Err(error) => {
                     operations::record(
                         Metric::ProjectionWorkMicros,
@@ -254,24 +324,21 @@ impl Worker {
                         Outcome::Failed,
                     );
                     tracing::error!(consumer = self.lane.name(), retry_ms = backoff.as_millis() as u64, %error, "view worker failed; retaining checkpoint");
-                    self.delay(&incoming, backoff);
+                    self.delay(backoff);
                     backoff = (backoff * 2).min(IDLE);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn delay(&self, incoming: &Receiver<()>, duration: Duration) {
-        let until = Instant::now() + duration;
-        while !self.stopped.load(Ordering::Acquire) {
-            let Some(remaining) = until.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if incoming.recv_timeout(remaining).is_err() {
-                break;
-            }
-        }
+    fn delay(&self, duration: Duration) {
+        let state = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(
+            self.changed
+                .wait_timeout_while(state, duration, |_| !self.stopped.load(Ordering::Acquire))
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
     fn step(&self) -> Result<Next, Error> {
@@ -359,6 +426,63 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn worker_lifecycle_stopped_view_callbacks_release_without_another_commit() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([10; 16], 1),
+        )
+        .unwrap();
+        let index = super::SessionIndex::for_client(&store);
+        let (_ready, gate) = watch::channel(false);
+        let consumers = ViewConsumers::start(store.client(), Some(gate));
+        let stopped = std::sync::Arc::downgrade(&consumers.stopped);
+        drop(consumers);
+        assert!(store.drain_observers(Duration::from_secs(2)));
+        assert!(
+            stopped.upgrade().is_none(),
+            "retired consumers kept their callbacks and channels"
+        );
+        drop(index);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn worker_lifecycle_view_shutdown_is_bounded_while_validation_stalls() {
+        let dir = TempDir::new("stalled-view");
+        let file = dir.0.join("core.redb");
+        let catalog = native::catalog(native::DatabaseKind::Core);
+        Store::initialize(&file, Options::core(), catalog, Metadata::new([19; 16], 1))
+            .unwrap()
+            .shutdown()
+            .unwrap();
+        let store = Store::open(&file, Options::core(), catalog).unwrap();
+        let (entered, parked) = std::sync::mpsc::sync_channel(1);
+        let (release, gate) = std::sync::mpsc::sync_channel(1);
+        let (finished, done) = std::sync::mpsc::sync_channel(1);
+        let subscription = usage_cells::on_validated(&store, move || {
+            entered.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(6));
+            finished.send(()).unwrap();
+        });
+        let mut consumers = ViewConsumers::start(store.client(), None);
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let start = Instant::now();
+        let drained = consumers.stop();
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        done.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(subscription);
+        drop(consumers);
+        store.shutdown().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "stalled projection owned shutdown for {elapsed:?}"
+        );
+        assert!(!drained);
     }
 
     #[test]

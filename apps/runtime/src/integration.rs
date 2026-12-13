@@ -50,15 +50,17 @@ pub async fn list(
 ) -> Result<v5::IntegrationListResult, Failure> {
     let (location, services) = resolve(&invocation, &request.query).await?;
     let hide_antigravity = hides_antigravity_oauth(&invocation, &request.query).await;
-    let items = services
-        .registry
-        .list_by(|first, second| {
+    let items = ycoding_core::exec::spawn_read_blocking(move || {
+        services.registry.list_by(|first, second| {
             ycoding_core::platform::filesystem::collation::compare(
                 &first.code_units().collect::<Vec<_>>(),
                 &second.code_units().collect::<Vec<_>>(),
             )
         })
-        .map_err(|_| Failure::Unavailable("Integration registry unavailable".into()))?;
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Integration registry read failed".into()))?
+    .map_err(|_| Failure::Unavailable("Integration registry unavailable".into()))?;
     Ok(v5::IntegrationListResult {
         location,
         data: v5::IntegrationListResultData {
@@ -85,9 +87,9 @@ pub async fn get(
     {
         None
     } else {
-        services
-            .registry
-            .get(&id)
+        ycoding_core::exec::spawn_read_blocking(move || services.registry.get(&id))
+            .await
+            .map_err(|_| Failure::Unavailable("Integration registry read failed".into()))?
             .map_err(|_| Failure::Unavailable("Integration registry unavailable".into()))?
     };
     Ok(v5::IntegrationGetResult {

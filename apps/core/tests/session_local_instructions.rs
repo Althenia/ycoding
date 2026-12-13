@@ -221,6 +221,20 @@ async fn entry_scans_cross_pages_in_key_order_and_noop_removal_does_not_create_a
             .await
             .unwrap();
     }
+    let statement = store.read_statement(4096);
+    let scoped = Service::new(statement.client().clone());
+    let empty = session::Id::new("ses_empty").unwrap();
+    let reads = || {
+        statement
+            .usage()
+            .tables
+            .get("instruction_entry")
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = reads();
+    assert!(scoped.instruction_entries(&empty).unwrap().is_empty());
+    assert_eq!(reads(), before, "an empty owner decoded unrelated entries");
     let entries = service.instruction_entries(&id).unwrap();
     assert_eq!(
         entries,

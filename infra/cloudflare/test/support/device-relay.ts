@@ -263,17 +263,19 @@ async function device(db: Database) {
         await exchange()
         await exchange()
       },
-      /** Upgrades the socket on its MoQ route; with `handshake` the v5 machine starts once the carrier is ready. */
-      async open(lifetime: number, options: { readonly handshake?: boolean; readonly protocol?: string | null } = {}) {
-        handshake = options.handshake ?? true
+      async upgrade(lifetime: number, protocol: string | null = moqSubprotocol) {
         nextSocket = socket
-        const protocol = options.protocol === undefined ? moqSubprotocol : options.protocol
-        const response = await adapter.fetch(new Request(`https://relay.internal/moq/v5/${role}`, {
+        return adapter.fetch(new Request(`https://relay.internal/moq/v5/${role}`, {
           headers: { upgrade: "websocket", "x-ycoding-protocol": "5", "x-ycoding-role": role,
             "x-ycoding-owner": "owner", "x-ycoding-device": "device", "x-ycoding-browser-session": browserSessionID,
             "x-ycoding-credential-expires-at": String(Date.now() + lifetime),
             ...(protocol === null ? {} : { "sec-websocket-protocol": protocol }) },
         }))
+      },
+      /** Upgrades the socket on its MoQ route; with `handshake` the v5 machine starts once the carrier is ready. */
+      async open(lifetime: number, options: { readonly handshake?: boolean; readonly protocol?: string | null } = {}) {
+        handshake = options.handshake ?? true
+        const response = await this.upgrade(lifetime, options.protocol)
         if (response.status !== 101) return response
         expect(response.headers.get("sec-websocket-protocol")).toBe(moqSubprotocol)
         await deliver(carrier.start())

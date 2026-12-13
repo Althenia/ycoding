@@ -4,8 +4,8 @@ use super::{
 use crate::{Client, Error, Snapshot, TableSpec, project, resources, session};
 use std::{ops::Bound, path::Path};
 use ycoding_schema::{
-    DomainEncode, JsonValue, LosslessString, ObjectEncoder, model, provider_request, telemetry,
-    token_usage, usage_anchor,
+    DomainEncode, JsonValue, LosslessString, ObjectEncoder, model, provider_request, token_usage,
+    usage_anchor,
 };
 
 pub fn start(client: Client, directory: impl AsRef<Path>) -> Result<Engine, super::Error> {
@@ -1203,18 +1203,3 @@ const LATENCY_FIELDS: &[&str] = &[
     "metric",
     "durationMs",
 ];
-
-pub fn latency_sample(values: &[Value]) -> Result<telemetry::Sample, Error> {
-    use ycoding_schema::DomainDecode;
-    let mut object = ObjectEncoder::new();
-    for (field, value) in LATENCY_FIELDS.iter().zip(values) {
-        if matches!(value, Value::Null) {
-            continue;
-        }
-        object = match value {
-            Value::Text(value) => object.field(field, &LosslessString::from(value.as_str())),
-            _ => object.field(field, &value_number(value)?),
-        };
-    }
-    telemetry::Sample::decode(&object.finish()).map_err(|error| Error::Record(Box::new(error)))
-}

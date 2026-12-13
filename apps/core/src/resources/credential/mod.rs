@@ -9,7 +9,7 @@ use std::{
 };
 use ycoding_schema::{LosslessString, credential};
 use ycoding_store::{
-    Client, KeyPart, TableSpec, Write,
+    Client, IndexOrder, IndexQuery, KeyPart, TableSpec, Write,
     resources::{Credential, CredentialTable, Secret},
     tuple_key,
 };
@@ -216,11 +216,38 @@ impl Service {
         Ok(rows)
     }
     pub fn list(&self, integration: &LosslessString) -> Result<Vec<Info>, Error> {
-        Ok(self
-            .all()?
-            .into_iter()
-            .filter(|row| row.integration_id() == integration)
-            .collect())
+        self.for_integrations([integration])
+    }
+    pub fn for_integrations<'a>(
+        &self,
+        integrations: impl IntoIterator<Item = &'a LosslessString>,
+    ) -> Result<Vec<Info>, Error> {
+        let snapshot = self.0.store.snapshot()?;
+        let mut rows = Vec::new();
+        for integration in integrations {
+            let prefix = identity(integration);
+            let mut after = None;
+            loop {
+                let page = snapshot.index_range::<CredentialTable>(
+                    "credential_integration_created_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&prefix),
+                        order: IndexOrder::Ascending,
+                        after: after.as_ref(),
+                        limit: 128,
+                    },
+                )?;
+                let done = page.len() < 128;
+                after = page.last().map(|entry| entry.cursor.clone());
+                rows.extend(page.into_iter().map(|entry| Info(entry.record)));
+                if done {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
     }
     pub fn get(&self, id: &LosslessString) -> Result<Option<Info>, Error> {
         Ok(self

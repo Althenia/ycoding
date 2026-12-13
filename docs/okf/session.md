@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-13T13:49:12Z'
+  at: '2026-12-13T19:11:24Z'
 verified: []
 ---
 
@@ -79,7 +79,7 @@ YCoding presents a bounded current view of running shell work to the owning agen
 
 ## Data Directory Housekeeping
 
-Startup and hourly `session::cleanups::Cleanups` maintenance reclaims expired or orphaned `Roots.data` artifacts (`tasks/`, `tasks/decision-follow/`, `shell/`, `tool-output/`, `snapshot/`, `computer-history/`) using `session_retention.days` (default `7`, strict boundary, operator-owned non-symlink containment checks on `ycoding-blocking`), and safely auto-removes clean, merged, unreferenced managed Git worktrees via non-force `git worktree remove` and `git branch -d` while leaving dirty, unmerged, locked, or referenced worktrees intact.[^runtime-doc]
+Startup and hourly `session::cleanups::Cleanups` maintenance reclaims expired or orphaned `Roots.data` artifacts (`tasks/`, `tasks/decision-follow/`, `shell/`, `tool-output/`, `snapshot/`, `computer-history/`) using `session_retention.days` (default `7`, strict boundary, operator-owned non-symlink containment checks on `ycoding-blocking`), and limits work per pass. Managed Git worktree removal checks linked metadata, tracked content, ignored files, merge ancestry, activity and references outside the writer. Directory leases exclude removal during Location initialization and Session movement through write settlement. Large reference scans resume across passes. Changed versions, uncertain directory identities or more than 512 distinct directory anchors defer removal. If Git reports a failure, the sweep checks the checkout and its metadata before settling the copy record. Non-force removal never prunes unrelated worktree metadata.[^runtime-doc]
 
 ## Related Concepts
 

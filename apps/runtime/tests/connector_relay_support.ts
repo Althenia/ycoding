@@ -145,6 +145,17 @@ function peerRequest(peer: MoqPeer, operation: string, scope: typeof session, pa
   peer.flush()
   return admitted.requestID
 }
+async function roundTrip(peer: MoqPeer) {
+  const socket = peer.socket as WebSocket & { ping(data: string): void }
+  const started = performance.now()
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 5000)
+  return new Promise<number>((resolve, reject) => {
+    controller.signal.addEventListener("abort", () => reject(new Error("Relay WebSocket ping timed out")), { once: true })
+    socket.addEventListener("pong", () => resolve(performance.now() - started), { once: true, signal: controller.signal })
+    socket.ping("rtt")
+  }).finally(() => clearTimeout(timeout))
+}
 async function peerSettled(peer: MoqPeer, requestID: string, timeout?: number) {
   await peer.wait(
     () => peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID),
@@ -537,6 +548,7 @@ try {
     if (Date.now() > connectedDeadline) throw new Error("Relay did not confirm the Rust connector handshake")
     await Bun.sleep(25)
   }
+  const connecting = performance.now()
   for (let index = 0; index < 2; index++)
     peers.push(
       new MoqPeer(
@@ -552,6 +564,7 @@ try {
       }),
     ),
   )
+  const readyMs = performance.now() - connecting
   if (owner.artifactRanges) {
     const operation = "session.artifact.read"
     const range = prepareRemoteRequest(operation, {
@@ -901,7 +914,8 @@ try {
   const isSettled = (peer: MoqPeer, requestID: string) =>
     peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID)
   const waitForAgentDeparture = async (peer: MoqPeer, subscriptionID: string) => {
-    const ended = () => peer.queue.findIndex(({ decision }) =>
+    const ended = () => peer.queue.findIndex(({ decision, frame }) =>
+      frame?.body.case === "streamEnd" && frame.body.value.subscriptionId === subscriptionID &&
       decision.type === "streamEnded" && decision.subscriptionID === subscriptionID,
     )
     await peer.wait(() => ended() >= 0).catch((cause: unknown) => {
@@ -909,9 +923,36 @@ try {
     })
     peer.queue.splice(ended(), 1)
   }
-  console.log(JSON.stringify({ phase: "restart-ready" }))
+  const elapsed: number[] = []
+  const rtts: number[] = []
+  const overhead: number[] = []
+  const clientWork: number[] = []
+  for (let index = 0; index < 40; index++) {
+    const peer = peers[index % 2]!
+    const rtt = await roundTrip(peer)
+    const started = performance.now()
+    const request = peerRequest(peer, "session.todo.list", session, todo)
+    const sent = performance.now()
+    const result = await peerSettled(peer, request)
+    const arrived = performance.now()
+    expect(result.status === "success", `Warm remote read: ${result.status}`)
+    expect(decodeStrict(session_todo_list_ResultSchema, result.payload!.payload).data !== undefined, "Missing todo result")
+    const finished = performance.now()
+    elapsed.push(finished - started)
+    rtts.push(rtt)
+    overhead.push(finished - started - rtt)
+    clientWork.push(sent - started + finished - arrived)
+  }
+  const percentile = (samples: number[], p: number) => samples.toSorted((a, b) => a - b)[Math.ceil(p * samples.length) - 1]
+  console.log(JSON.stringify({
+    phase: "restart-ready", readyMs, reads: elapsed.length,
+    p50: percentile(elapsed, 0.5), p95: percentile(elapsed, 0.95), p99: percentile(elapsed, 0.99), max: Math.max(...elapsed),
+    rtt50: percentile(rtts, 0.5), rtt95: percentile(rtts, 0.95), client95: percentile(clientWork, 0.95),
+    overhead50: percentile(overhead, 0.5), overhead95: percentile(overhead, 0.95), overhead99: percentile(overhead, 0.99),
+    perSecond: elapsed.length * 1000 / elapsed.reduce((sum, duration) => sum + duration, 0),
+  }))
   await command()
-  await waitForAgentDeparture(peers[1]!, healthy)
+  await Promise.all([waitForAgentDeparture(peers[0]!, affected), waitForAgentDeparture(peers[1]!, healthy)])
   const burst = peers.flatMap((peer) =>
     Array.from({ length: 8 }, () => ({ peer, id: peerRequest(peer, "session.todo.list", session, todo) })),
   )
@@ -927,10 +968,11 @@ try {
     `A held request did not complete on the replacement agent: ${burstResults.map((result) => result.status).join(",")}`,
   )
   expect(stable(), `An agent restart closed a browser connection: ${unstable()}`)
+  const restored = await subscribe(peers[0]!, owner.sourceEpoch)
   const outageSubscription = await subscribe(peers[1]!, owner.sourceEpoch, otherScope)
   console.log(JSON.stringify({ phase: "restart-recovered", burst: burst.length, burstMs }))
   await command()
-  await waitForAgentDeparture(peers[1]!, outageSubscription)
+  await Promise.all([waitForAgentDeparture(peers[0]!, restored), waitForAgentDeparture(peers[1]!, outageSubscription)])
   const outageStarted = performance.now()
   const stranded = peerRequest(peers[0]!, "session.todo.list", session, todo)
   const outage = await peerSettled(peers[0]!, stranded, 75_000)

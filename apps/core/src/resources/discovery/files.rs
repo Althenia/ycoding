@@ -10,6 +10,13 @@ pub enum Kind {
     Skill,
 }
 pub fn scan(directory: &Path, kind: Kind) -> Result<Vec<PathBuf>, Error> {
+    scan_observed(directory, kind, |_| {})
+}
+pub(crate) fn scan_observed(
+    directory: &Path,
+    kind: Kind,
+    mut visit: impl FnMut(&Path),
+) -> Result<Vec<PathBuf>, Error> {
     let directory = absolute(directory)?;
     let mut files = Vec::new();
     match kind {
@@ -20,10 +27,16 @@ pub fn scan(directory: &Path, kind: Kind) -> Result<Vec<PathBuf>, Error> {
                 ["command", "commands"]
             };
             for name in names {
-                walk(&directory.join(name), kind, &mut Vec::new(), &mut files)?;
+                walk(
+                    &directory.join(name),
+                    kind,
+                    &mut Vec::new(),
+                    &mut files,
+                    &mut visit,
+                )?;
             }
         }
-        Kind::Skill => walk(&directory, kind, &mut Vec::new(), &mut files)?,
+        Kind::Skill => walk(&directory, kind, &mut Vec::new(), &mut files, &mut visit)?,
     }
     files.sort_by(|a, b| {
         a.as_os_str()
@@ -38,7 +51,9 @@ fn walk(
     kind: Kind,
     ancestors: &mut Vec<PathBuf>,
     files: &mut Vec<PathBuf>,
+    visit: &mut impl FnMut(&Path),
 ) -> Result<(), Error> {
+    visit(directory);
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -53,6 +68,9 @@ fn walk(
     for entry in entries {
         let entry = entry.map_err(|e| io(directory, e))?;
         let path = entry.path();
+        if kind == Kind::Skill && entry.file_type().ok().is_none_or(|kind| kind.is_symlink()) {
+            visit(&path);
+        }
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -73,7 +91,7 @@ fn walk(
     }
     for (path, metadata) in children {
         if metadata.is_dir() {
-            walk(&path, kind, ancestors, files)?;
+            walk(&path, kind, ancestors, files, visit)?;
             continue;
         }
         if metadata.is_file() && kind != Kind::Skill && path.extension().is_some_and(|e| e == "md")

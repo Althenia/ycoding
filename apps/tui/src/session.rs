@@ -8915,10 +8915,13 @@ pub(crate) async fn run(
             Ok(Some(Ok(result))) => result,
             Ok(Some(Err(error))) => {
                 if terminal_refusal(&error) || !connected_once && !retry_initial_open(&error) {
-                    let _ = client.shutdown().await;
+                    client.shutdown().await.map_err(io::Error::other)?;
                     return Err(error);
                 }
-                let _ = client.close("session open failed").await;
+                client
+                    .close("session open failed")
+                    .await
+                    .map_err(io::Error::other)?;
                 app.disconnected(&error.to_string());
                 if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
                     .await?
@@ -8929,11 +8932,10 @@ pub(crate) async fn run(
                 continue;
             }
             Ok(None) => {
-                let _ = client.shutdown().await;
-                return Ok(());
+                return client.shutdown().await.map_err(io::Error::other);
             }
             Err(error) => {
-                let _ = client.shutdown().await;
+                client.shutdown().await.map_err(io::Error::other)?;
                 return Err(error);
             }
         };
@@ -8974,10 +8976,11 @@ pub(crate) async fn run(
             app.status(refused, true);
         }
         let flow = connected(&mut terminal, &mut app, &client, feed).await;
-        let _ = match &flow {
+        match &flow {
             Ok(Flow::Lost(reason)) => client.close(&format!("link lost: {reason}")).await,
             _ => client.shutdown().await,
-        };
+        }
+        .map_err(io::Error::other)?;
         match flow? {
             Flow::Quit => return Ok(()),
             Flow::Refused(reason) => {

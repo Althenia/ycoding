@@ -709,20 +709,31 @@ async fn move_session(
         &std::path::Path::new(convert::readable(held.info.directory.as_lossless()).as_str())
             .join(expanded),
     );
-    session_placement::reserved(&core.state, &path)?;
-    let stat = ycoding_core::exec::fs::metadata(&path)
-        .await
-        .map_err(|_| Failure::Invalid(format!("Directory does not exist: {}", path.display())))?;
-    if !stat.is_dir() {
-        return Err(Failure::Invalid(format!(
-            "Not a directory: {}",
-            path.display()
-        )));
-    }
-    let physical = std::fs::canonicalize(&path).map_err(|_| session_placement::unavailable())?;
-    if physical.starts_with(session_placement::standalone_root(&core.state)?) {
-        return Err(session_placement::unavailable());
-    }
+    let leases = core.locations.directory_leases().clone();
+    let state = core.state.clone();
+    let (path, lease) = ycoding_core::exec::spawn_blocking(move || {
+        let lease = leases
+            .load(&path)
+            .map_err(|_| Failure::Unavailable("Destination Location is unavailable".into()))?;
+        session_placement::reserved(&state, &path)?;
+        let stat = std::fs::metadata(&path).map_err(|_| {
+            Failure::Invalid(format!("Directory does not exist: {}", path.display()))
+        })?;
+        if !stat.is_dir() {
+            return Err(Failure::Invalid(format!(
+                "Not a directory: {}",
+                path.display()
+            )));
+        }
+        let physical =
+            std::fs::canonicalize(&path).map_err(|_| session_placement::unavailable())?;
+        if physical.starts_with(session_placement::standalone_root(&state)?) {
+            return Err(session_placement::unavailable());
+        }
+        Ok((path, lease))
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Destination validation worker failed".into()))??;
     let target = location::Ref {
         directory: ycoding_core::ycoding_schema::schema::AbsolutePath::new(
             path.to_string_lossy().as_ref(),
@@ -763,7 +774,7 @@ async fn move_session(
     }
     services
         .runner
-        .move_to(core.execution.coordinator(), &id, &info)
+        .move_to(core.execution.coordinator(), &id, &info, lease)
         .await
         .map_err(failure)?;
     core.locations.cancel_session(&id).await?;

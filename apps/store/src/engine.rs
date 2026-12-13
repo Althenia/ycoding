@@ -3,7 +3,7 @@ use crate::budget::{Backend, Budget};
 use crate::catalog::{definition, index_definition};
 use crate::dispatch::{Dispatch, Notice};
 use crate::metadata::{bootstrap, commit_error};
-use crate::session::{Event, tool_result};
+use crate::session::{Event, collection, tool_result};
 use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
 use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
@@ -80,6 +80,7 @@ struct WriteQueues {
     high: VecDeque<QueuedRequest>,
     low: VecDeque<QueuedRequest>,
     consecutive_high: usize,
+    observer_retry: Option<Instant>,
     closed: bool,
 }
 
@@ -101,7 +102,7 @@ impl WriteQueues {
 }
 
 #[derive(Default)]
-struct WriteQueue {
+pub(super) struct WriteQueue {
     queues: Mutex<WriteQueues>,
     ready: Condvar,
 }
@@ -128,16 +129,52 @@ impl WriteQueue {
         Ok(())
     }
 
-    fn take_batch(&self, batch: &mut Vec<QueuedRequest>) -> bool {
+    pub(super) fn retry_observers(&self) {
         let mut queues = self
             .queues
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        while queues.high.is_empty() && queues.low.is_empty() && !queues.closed {
-            queues = self
-                .ready
-                .wait(queues)
-                .unwrap_or_else(|error| error.into_inner());
+        if !queues.closed && queues.observer_retry.is_none() {
+            queues.observer_retry = Some(Instant::now() + Duration::from_millis(100));
+            self.ready.notify_one();
+        }
+    }
+
+    fn take_batch(&self, batch: &mut Vec<QueuedRequest>, observers: &Observers) -> bool {
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while !queues.closed {
+            let delay = queues
+                .observer_retry
+                .map(|at| at.saturating_duration_since(Instant::now()));
+            if delay == Some(Duration::ZERO) {
+                queues.observer_retry = None;
+                drop(queues);
+                observers.events.recover();
+                observers.commits.recover();
+                queues = self
+                    .queues
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                continue;
+            }
+            if !queues.high.is_empty() || !queues.low.is_empty() {
+                break;
+            }
+            queues = match delay {
+                Some(delay) => {
+                    self.ready
+                        .wait_timeout(queues, delay)
+                        .unwrap_or_else(|error| error.into_inner())
+                        .0
+                }
+                None => self
+                    .ready
+                    .wait(queues)
+                    .unwrap_or_else(|error| error.into_inner()),
+            };
         }
         while batch.len() < GROUP_COMMIT_MAX
             && let Some(request) = queues.pop()
@@ -160,10 +197,18 @@ impl WriteQueue {
     }
 }
 
+enum WriterRetirement {
+    Running,
+    Late(Client),
+    Finished,
+}
+
 struct WriterActivity {
     epoch: Instant,
     started: AtomicU64,
     exited: AtomicBool,
+    retirement: Mutex<WriterRetirement>,
+    finished: Condvar,
 }
 
 impl WriterActivity {
@@ -172,6 +217,8 @@ impl WriterActivity {
             epoch: Instant::now(),
             started: AtomicU64::new(0),
             exited: AtomicBool::new(false),
+            retirement: Mutex::new(WriterRetirement::Running),
+            finished: Condvar::new(),
         }
     }
 
@@ -202,6 +249,13 @@ impl Drop for WriterExit {
         self.0.end();
         self.0.exited.store(true, Ordering::Release);
         self.1.shutdown.fire();
+        let mut retirement = self.0.retirement.lock().unwrap_or_else(|e| e.into_inner());
+        if let WriterRetirement::Late(client) = &*retirement {
+            let result = client.close_database();
+            tracing::warn!(success = result.is_ok(), "late store writer retired");
+        }
+        *retirement = WriterRetirement::Finished;
+        self.0.finished.notify_all();
     }
 }
 const TRANSACTION_WORK: usize = 65_536;
@@ -218,6 +272,10 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::PendingTable::NAME,
     crate::session::TodoTable::NAME,
     crate::session::MessageTable::NAME,
+    crate::session::DiagnosticMessageTable::NAME,
+    crate::session::RevisionTable::NAME,
+    crate::session::ManifestTable::NAME,
+    crate::model_incident::IncidentTable::NAME,
     crate::session::TranscriptRowTable::NAME,
     crate::session::TranscriptCheckpointTable::NAME,
     crate::session::TranscriptEpochTable::NAME,
@@ -380,7 +438,6 @@ impl<O: Clone> ObserverList<O> {
     }
 }
 
-#[derive(Default)]
 struct Observers {
     events: Dispatch,
     commits: Dispatch,
@@ -531,9 +588,14 @@ impl Store {
     ) -> Result<Self, Error> {
         let storage_budget = path.as_deref().map(Budget::for_store).transpose()?;
         let database = Arc::new(database);
+        let queue = Arc::new(WriteQueue::default());
         let write = Arc::new(WriteState {
             storage_budget,
-            observers: Observers::default(),
+            observers: Observers {
+                events: Dispatch::new(&queue),
+                commits: Dispatch::new(&queue),
+                projections: ObserverList::default(),
+            },
             shutdown: ShutdownObservers::default(),
             fenced: AtomicBool::new(false),
             flushing: RwLock::default(),
@@ -547,7 +609,6 @@ impl Store {
             committed_writes: AtomicU64::new(0),
             catalog,
         });
-        let queue = Arc::new(WriteQueue::default());
         let (ready, startup) = mpsc::sync_channel(1);
         let usage_validation = Arc::new(crate::usage_cells::Validation::new(
             initial.is_some()
@@ -563,7 +624,8 @@ impl Store {
             .name("ycoding-store-writer".to_owned())
             .spawn(move || {
                 let _exit = WriterExit(Arc::clone(&owned_activity), Arc::clone(&owned_write));
-                let metadata = match bootstrap(&owned_database, catalog, initial) {
+                let database = owned_database;
+                let metadata = match bootstrap(&database, catalog, initial) {
                     Ok(metadata) => {
                         if ready.send(Ok(metadata.clone())).is_err() {
                             return;
@@ -577,13 +639,13 @@ impl Store {
                 };
                 let mut requests = Vec::with_capacity(GROUP_COMMIT_MAX);
                 let mut batch = WriteBatch {
-                    database: &owned_database,
+                    database: &database,
                     state: &owned_write,
                     metadata: &metadata,
                     pending: Vec::with_capacity(GROUP_COMMIT_MAX),
                     needs_flush: false,
                 };
-                while owned_queue.take_batch(&mut requests) {
+                while owned_queue.take_batch(&mut requests, &owned_write.observers) {
                     let last = requests.len() - 1;
                     for (index, request) in requests.drain(..).enumerate() {
                         owned_activity.begin();
@@ -653,12 +715,16 @@ impl Store {
         mut self,
         operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
     ) -> Result<(Database, R), Error> {
-        self.client.0.closed.store(true, Ordering::Release);
-        self.client.0.queue.close();
-        self.client.0.write.shutdown.fire();
-        if let Some(writer) = self.writer.take() {
-            writer.join().map_err(|_| Error::WriterPanicked)?;
-        }
+        self.stop_writer()?;
+        let outcome = self.finish_exclusive(operation);
+        self.client.close_database()?;
+        outcome
+    }
+
+    fn finish_exclusive<R>(
+        &self,
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
+    ) -> Result<(Database, R), Error> {
         let database = self
             .client
             .0
@@ -689,22 +755,56 @@ impl Store {
         if let Some(changes) = changes {
             state.publish(changes);
         }
-        state.observers.commits.stop();
-        state.observers.events.stop();
         Ok((database, result))
     }
 
-    fn join(&mut self) -> Result<(), Error> {
+    fn stop_writer(&mut self) -> Result<(), Error> {
         self.client.0.closed.store(true, Ordering::Release);
         self.client.0.queue.close();
         self.client.0.write.shutdown.fire();
-        let result = self.writer.take().map_or(Ok(()), |writer| {
-            writer.join().map_err(|_| Error::WriterPanicked)
-        });
-        self.client.0.write.observers.commits.stop();
-        self.client.0.write.observers.events.stop();
+        let Some(writer) = self.writer.take() else {
+            return Ok(());
+        };
+        let activity = &self.client.0.activity;
+        let state = activity
+            .retirement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (mut state, _) = activity
+            .finished
+            .wait_timeout_while(state, Duration::from_secs(5), |s| {
+                matches!(s, WriterRetirement::Running)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, WriterRetirement::Running) {
+            *state = WriterRetirement::Late(self.client.clone());
+            tracing::error!("store writer retirement pending; admission remains closed");
+            return Err(Error::Domain {
+                kind: "writer_shutdown_timeout",
+                message: "store writer is still retiring",
+            });
+        }
+        drop(state);
+        writer.join().map_err(|_| {
+            let _ = self.client.close_database();
+            Error::WriterPanicked
+        })
+    }
+
+    fn join(&mut self) -> Result<(), Error> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        self.stop_writer()?;
+        self.client.close_database()
+    }
+}
+
+impl Client {
+    fn close_database(&self) -> Result<(), Error> {
+        self.0.write.observers.commits.stop();
+        self.0.write.observers.events.stop();
         let database = self
-            .client
             .0
             .database
             .write()
@@ -715,21 +815,21 @@ impl Store {
                 Ok(database) => {
                     if let Err(error) = database.close() {
                         tracing::warn!(%error, "redb database close failed during Store shutdown");
-                        if !self.client.is_fenced() {
-                            return result.and(Err(error.into()));
+                        if !self.is_fenced() {
+                            return Err(error.into());
                         }
                     }
                 }
                 Err(shared) => {
                     tracing::warn!(
-                        active_snapshots = self.client.active_snapshots(),
+                        active_snapshots = self.active_snapshots(),
                         database_refs = Arc::strong_count(&shared),
                         "redb database could not be closed exclusively during Store shutdown"
                     );
                 }
             }
         }
-        result
+        Ok(())
     }
 }
 
@@ -1101,6 +1201,11 @@ impl Client {
                 };
                 observer(tables)
             })
+    }
+
+    #[cfg(test)]
+    pub(super) fn event_dispatch(&self) -> &Dispatch {
+        &self.0.write.observers.events
     }
 
     pub fn drain_observers(&self, timeout: Duration) -> bool {
@@ -1739,8 +1844,15 @@ impl WriteState {
             rejection: None,
             events: Vec::new(),
             remaining_work: TRANSACTION_WORK,
+            collections: collection::Changes::default(),
         };
-        let result = catch_unwind(AssertUnwindSafe(|| operation(&mut write)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let value = operation(&mut write)?;
+            if !write.failed {
+                std::mem::take(&mut write.collections).flush(&mut write)?;
+            }
+            Ok(value)
+        }));
         let dirty = write.dirty || !write.events.is_empty();
         let failed = write.failed;
         let rejection = write.rejection.take();
@@ -1814,6 +1926,7 @@ pub struct Write<'a> {
     rejection: Option<Error>,
     events: Vec<Event>,
     remaining_work: usize,
+    collections: collection::Changes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1930,7 +2043,7 @@ impl Write<'_> {
         self.work(1)?;
         let result: Result<Vec<_>, Error> = (|| {
             self.catalog.require::<T>()?;
-            let index = index_definition::<T>(name)?;
+            let index = index_definition::<T>(self.catalog, name)?;
             let rows = read_index_range::<T>(
                 &self.transaction.open_table(definition(T::NAME))?,
                 &self.transaction.open_table(definition(index.name))?,
@@ -1977,7 +2090,7 @@ impl Write<'_> {
         self.work(1)?;
         let result: Result<Vec<_>, Error> = (|| {
             self.catalog.require::<T>()?;
-            let index = index_definition::<T>(name)?;
+            let index = index_definition::<T>(self.catalog, name)?;
             let rows = read_index::<T>(
                 &self.transaction.open_table(definition(T::NAME))?,
                 &self.transaction.open_table(definition(index.name))?,
@@ -2033,6 +2146,11 @@ impl Write<'_> {
         result
     }
 
+    pub fn table_len<T: TableSpec>(&self) -> Result<u64, Error> {
+        self.catalog.require::<T>()?;
+        Ok(self.transaction.open_table(definition(T::NAME))?.len()?)
+    }
+
     pub(crate) fn registered<T: TableSpec>(&self) -> bool {
         self.catalog.require::<T>().is_ok()
     }
@@ -2072,6 +2190,13 @@ impl Write<'_> {
                 || crate::analytics::attribution_event::<T>(record);
         }
         self.update_indexes::<T>(old.as_ref(), Some(record), &key)?;
+        self.project_collection::<T>(old.as_ref(), Some(record))?;
+        if matches!(
+            T::NAME,
+            crate::session::MessageTable::NAME | crate::session::PendingTable::NAME
+        ) {
+            crate::session::attachment::changed::<T>(self, old.as_ref(), Some(record))?;
+        }
         if let Some(old) = &old {
             tool_result::remove::<T>(self, old, &key)?;
         }
@@ -2114,6 +2239,13 @@ impl Write<'_> {
                 || (T::NAME == crate::session::EventTable::NAME
                     && crate::analytics::attribution_event::<T>(&old));
             self.update_indexes::<T>(Some(&old), None, key)?;
+            self.project_collection::<T>(Some(&old), None)?;
+            if matches!(
+                T::NAME,
+                crate::session::MessageTable::NAME | crate::session::PendingTable::NAME
+            ) {
+                crate::session::attachment::changed::<T>(self, Some(&old), None)?;
+            }
             tool_result::remove::<T>(self, &old, key)?;
             self.transaction
                 .open_table(definition(T::NAME))?
@@ -2141,13 +2273,37 @@ impl Write<'_> {
         result
     }
 
+    fn project_collection<T: TableSpec>(
+        &mut self,
+        old: Option<&T::Record>,
+        new: Option<&T::Record>,
+    ) -> Result<(), Error> {
+        if !matches!(
+            T::NAME,
+            crate::session::PendingTable::NAME | crate::session::TodoTable::NAME
+        ) || !self.registered::<collection::PageTable>()
+        {
+            return Ok(());
+        }
+        if let Some(row) = old {
+            self.collections.observe(row, true)?;
+        }
+        if let Some(row) = new {
+            self.collections.observe(row, false)?;
+        }
+        if self.collections.full() {
+            std::mem::take(&mut self.collections).flush(self)?;
+        }
+        Ok(())
+    }
+
     fn update_indexes<T: TableSpec>(
         &mut self,
         old: Option<&T::Record>,
         new: Option<&T::Record>,
         primary: &[u8],
     ) -> Result<(), Error> {
-        for index in T::INDEXES {
+        for index in self.catalog.declaration::<T>()?.indexes {
             let membership = |row: &T::Record| T::index_key(index, row);
             let previous = old.map(membership).transpose()?.flatten();
             let next = new.map(membership).transpose()?.flatten();
@@ -2183,6 +2339,13 @@ impl Write<'_> {
                 (
                     crate::session::MessageTable::NAME,
                     "session_message_session_seq_idx"
+                ) | (
+                    crate::session::PendingTable::NAME,
+                    collection::PENDING_ORDER
+                ) | (
+                    crate::session::DiagnosticMessageTable::NAME,
+                    "session_diagnostic_message_compaction_idx"
+                        | "session_diagnostic_message_skill_idx"
                 ) | (
                     crate::resources::RequestTable::NAME,
                     "session_provider_request_session_request_idx"
@@ -2408,7 +2571,7 @@ impl Snapshot {
     ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
         self.track::<T>();
         self.catalog.require::<T>()?;
-        let index = index_definition::<T>(name)?;
+        let index = index_definition::<T>(self.catalog, name)?;
         read_index_range::<T>(
             &self.read.open_table(definition(T::NAME))?,
             &self.read.open_table(definition(index.name))?,
@@ -2433,7 +2596,7 @@ impl Snapshot {
     ) -> Result<Vec<IndexCursor>, Error> {
         self.track::<T>();
         self.catalog.require::<T>()?;
-        let index = index_definition::<T>(name)?;
+        let index = index_definition::<T>(self.catalog, name)?;
         let records = self.read.open_table(definition(T::NAME))?;
         let table = self.read.open_table(definition(index.name))?;
         let Some((lower, upper)) = index_range_bounds(index, &query) else {
@@ -2563,7 +2726,7 @@ impl Snapshot {
     ) -> Result<Vec<T::Record>, Error> {
         self.track::<T>();
         self.catalog.require::<T>()?;
-        let index = index_definition::<T>(name)?;
+        let index = index_definition::<T>(self.catalog, name)?;
         read_index::<T>(
             &self.read.open_table(definition(T::NAME))?,
             &self.read.open_table(definition(index.name))?,
@@ -2918,6 +3081,52 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn writer_shutdown_bounds_a_claimed_operation_and_preserves_its_receipt() {
+        let store = disposable_store();
+        let client = store.client();
+        let (reached, started) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let receipt = client
+            .submit(move |_| {
+                reached.send(()).unwrap();
+                Ok(held.recv_timeout(Duration::from_secs(8)).is_ok())
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let result = store.shutdown();
+        let released = release.send(());
+        assert!(
+            matches!(
+                result,
+                Err(Error::Domain {
+                    kind: "writer_shutdown_timeout",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        released.unwrap();
+        assert!(matches!(client.snapshot(), Err(Error::Closed)));
+        assert!(
+            receipt
+                .wait_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        );
+        let activity = &client.0.activity;
+        let (state, _) = activity
+            .finished
+            .wait_timeout_while(
+                activity.retirement.lock().unwrap(),
+                Duration::from_secs(5),
+                |state| !matches!(state, super::WriterRetirement::Finished),
+            )
+            .unwrap();
+        assert!(matches!(*state, super::WriterRetirement::Finished));
+        assert!(client.0.database.read().unwrap().is_none());
     }
 
     #[test]

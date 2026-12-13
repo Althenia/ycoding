@@ -3739,14 +3739,11 @@ impl Maintenance {
         Ok(())
     }
 
-    async fn cleanups(&self, factory: &Factory) -> Result<(), Failure> {
-        let locations = factory.globals.locations.clone();
-        let loaded = Arc::new(move || {
-            locations
-                .get()
-                .and_then(|weak| weak.upgrade())
-                .map_or_else(Vec::new, |locations| locations.loaded_directories())
-        });
+    async fn cleanups(
+        &self,
+        factory: &Factory,
+        leases: ycoding_core::session::cleanups::DirectoryLeases,
+    ) -> Result<(), Failure> {
         let mut cleanup = ycoding_core::session::cleanups::Maintenance::start(
             ycoding_core::session::cleanups::Cleanups::process(
                 factory.client.clone(),
@@ -3754,7 +3751,7 @@ impl Maintenance {
                 factory.settings.reload.clone(),
             )
             .with_git(factory.git.clone())
-            .with_loaded_directories(loaded),
+            .with_directory_leases(leases),
         )
         .await
         .map_err(|_| unavailable("session cleanup startup"))?;
@@ -3797,7 +3794,8 @@ impl Maintenance {
         let started = Instant::now();
         let _ = factory.globals.locations.set(locations.downgrade());
         self.housekeeping(&factory).await?;
-        self.cleanups(&factory).await?;
+        self.cleanups(&factory, locations.directory_leases().clone())
+            .await?;
         self.spawn(
             sessions,
             locations,
@@ -4049,13 +4047,36 @@ impl Maintenance {
                 }
             };
             let memory = async {
+                use ycoding_core::ycoding_store::analytics::operations::{Metric, Outcome, record};
                 let mut telemetry = ycoding_core::observability::memory::Telemetry::default();
                 loop {
                     if *memory_stopped.borrow() {
                         break;
                     }
                     let (bound, standalone, full) = locations.memory_counts();
-                    telemetry.sample(bound, standalone, full, factory.globals.generation.active());
+                    let generations = factory.globals.generation.active();
+                    record(
+                        Metric::EventSubscribers,
+                        factory.events.subscribers() as u64,
+                        Outcome::Ok,
+                    );
+                    record(
+                        Metric::StoreActiveSnapshots,
+                        factory.client.active_snapshots() as u64,
+                        Outcome::Ok,
+                    );
+                    telemetry = match ycoding_core::exec::spawn_blocking(move || {
+                        telemetry.sample(bound, standalone, full, generations);
+                        telemetry
+                    })
+                    .await
+                    {
+                        Ok(next) => next,
+                        Err(_) => {
+                            tracing::warn!("runtime telemetry sample unavailable");
+                            Default::default()
+                        }
+                    };
                     if matches!(
                         futures_util::future::select(
                             std::pin::pin!(memory_stopped.changed()),

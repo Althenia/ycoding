@@ -274,6 +274,207 @@ async fn overlapping_live_receivers_return_independent_credits_and_survive_cance
 }
 
 #[compio::test]
+async fn bounded_event_admission_rejects_only_excess_tracks() {
+    let _serial = SERIAL.lock().await;
+    let session = "ses_admission";
+    insert_session(session, "/project", None).await;
+    let mut settings = services(LocalAuth::disabled(), true);
+    let feed = Feed::attach(&world().store);
+    settings.core.as_mut().unwrap().events = feed.clone();
+    let server = start(settings, standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let baseline = feed.subscribers();
+    let track = format!("session/{session}/live");
+    let mut owners = Vec::new();
+    for _ in 0..limits::SUBSCRIPTIONS {
+        let mut rx = client
+            .socket
+            .carrier
+            .subscribe_receipted_track(&track)
+            .unwrap();
+        timeout(WAIT, rx.take_accepted().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        owners.push(rx);
+    }
+    assert_eq!(feed.subscribers(), baseline + owners.len());
+    let mut extra = client
+        .socket
+        .carrier
+        .subscribe_receipted_track(&track)
+        .unwrap();
+    assert!(
+        timeout(WAIT, extra.take_accepted().unwrap())
+            .await
+            .unwrap()
+            .is_err(),
+        "accepted an unbounded live subscriber"
+    );
+    assert!(matches!(
+        next_track_event(&mut extra).await,
+        TrackEvent::Rejected {
+            code: ycoding_moq::REQUEST_ERROR_INTERNAL_ERROR,
+            ..
+        }
+    ));
+    assert_eq!(feed.subscribers(), baseline + owners.len());
+    drop(owners);
+    timeout(WAIT, async {
+        while feed.subscribers() != baseline {
+            client.step().await;
+            assert!(client.close.is_none());
+        }
+    })
+    .await
+    .expect("cancelled tracks retained feed subscriptions");
+    let mut fresh = client
+        .socket
+        .carrier
+        .subscribe_receipted_track(track)
+        .unwrap();
+    timeout(WAIT, fresh.take_accepted().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    append_rename(session, "evt_readmitted", "readmitted").await;
+    let TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    } = next_track_event(&mut fresh).await
+    else {
+        panic!("replacement did not receive events")
+    };
+    assert_eq!(
+        decode_batch(&payload).1.events[0].event_id,
+        "evt_readmitted"
+    );
+    drop((fresh, client));
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn full_live_window_cancellation_admits_only_the_waiting_sibling() {
+    let _serial = SERIAL.lock().await;
+    let slow = "ses_live_full";
+    let healthy = "ses_live_waiting";
+    insert_session(slow, "/project", None).await;
+    insert_session(healthy, "/project", None).await;
+    let mut settings = services(LocalAuth::disabled(), true);
+    settings.core.as_mut().unwrap().events = Feed::attach(&world().store);
+    settings.budgets.delivery_timeout_ms = 3000;
+    let server = start(settings, standard().unwrap()).await;
+    let mut client = Client::open_with(
+        server.address(),
+        &[],
+        Budgets {
+            event_window_bytes: 4096,
+            credit_bytes: 1,
+            ..Budgets::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut owners = Vec::new();
+    for _ in 0..3 {
+        let mut rx = client
+            .socket
+            .carrier
+            .subscribe_receipted_track(format!("session/{slow}/live"))
+            .unwrap();
+        timeout(WAIT, rx.take_accepted().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        owners.push(rx);
+    }
+    timeout(Duration::from_secs(2), async {
+        append_tool_success(slow, &"x".repeat(8192)).await;
+        let mut held = 0;
+        for rx in &mut owners {
+            let TrackEvent::Frame {
+                subgroup: 0,
+                payload,
+            } = next_track_event(rx).await
+            else {
+                panic!("a concurrent consumer was starved");
+            };
+            let (frame, batch) = decode_batch(&payload);
+            assert_eq!(
+                batch.subscription_id,
+                format!("delivery:{}", rx.receipt_id().unwrap())
+            );
+            assert_eq!(
+                batch.events[0].event.type_name,
+                v5::TrackEventFragment::full_name()
+            );
+            assert_eq!(frame.delivery_ordinal, Some(1));
+            held += payload.len();
+            client
+                .connection
+                .admit_dynamic_event(&batch.subscription_id, 1, payload.len() as u64)
+                .unwrap();
+        }
+        assert_eq!(held, 4096);
+        let mut waiting = client
+            .socket
+            .carrier
+            .subscribe_receipted_track(format!("session/{healthy}/live"))
+            .unwrap();
+        waiting.take_accepted().unwrap().await.unwrap();
+        append_rename(healthy, "evt_waiting", "waiting").await;
+        let result: v5::HealthGetResult =
+            success(client.call("health.get", machine(), vec![]).await);
+        assert!(result.data.healthy);
+        assert!(
+            timeout(Duration::from_millis(50), waiting.recv())
+                .await
+                .is_err(),
+            "overran a fully charged window"
+        );
+        let cancelled = owners.pop().unwrap();
+        let retired = format!("delivery:{}", cancelled.receipt_id().unwrap());
+        cancelled.unsubscribe();
+        client.connection.retire_dynamic_events(&retired).unwrap();
+        let TrackEvent::Frame {
+            subgroup: 0,
+            payload,
+        } = next_track_event(&mut waiting).await
+        else {
+            panic!("waiting track did not resume after cancellation");
+        };
+        let (frame, batch) = decode_batch(&payload);
+        assert_eq!(batch.events[0].event_id, "evt_waiting");
+        assert_eq!(frame.delivery_ordinal, Some(1));
+        client
+            .connection
+            .consume_dynamic_events(
+                &batch.subscription_id,
+                1,
+                payload.len() as u64,
+                client.now(),
+            )
+            .unwrap();
+        client.pump().await;
+    })
+    .await
+    .expect("live credit or cancellation waited for expiry");
+    for rx in &mut owners {
+        assert!(matches!(
+            next_track_done(rx).await,
+            TrackEvent::Done {
+                code: PublishDoneStatus::Known(PublishDoneCode::TooFarBehind),
+                ..
+            }
+        ));
+    }
+    let health: v5::HealthGetResult = success(client.call("health.get", machine(), vec![]).await);
+    assert!(health.data.healthy);
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn transport_audit_dynamic_live_respects_explicit_credit_and_scopes_timeout() {
     let _serial = SERIAL.lock().await;
     let slow = "ses_credit_slow";
@@ -1053,7 +1254,10 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
             peer_role: v5::PeerRole::Agent,
             source_epoch: "relay-source".into(),
             connection_epoch: "relay-tracks-epoch".into(),
-            budgets: Budgets::default(),
+            budgets: Budgets {
+                event_window_bytes: 4096,
+                ..Budgets::default()
+            },
             authorized_sessions: BTreeSet::new(),
             authorized_workspaces: BTreeSet::new(),
             reservation: None,
@@ -1201,6 +1405,77 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
     assert!(record.durable.is_some());
     assert!(assembled.len() > limits::SERVER_FRAME_BYTES as usize);
 
+    assert_eq!(relay_machine.event_delivery_limits().0, 4096);
+    let name = "session/ses_remote_valid/live";
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut rx = relay_carrier.subscribe_receipted_track(name).unwrap();
+        timeout(WAIT, rx.take_accepted().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        stalled.push(rx);
+    }
+    append_rename("ses_remote_valid", "evt_remote_held", &"S".repeat(8192)).await;
+    let mut held = 0;
+    for rx in &mut stalled {
+        let TrackEvent::Frame {
+            subgroup: 0,
+            payload,
+        } = next_track_event(rx).await
+        else {
+            panic!("expected remote fragment");
+        };
+        let (frame, batch) = decode_batch(&payload);
+        assert_eq!(frame.delivery_ordinal, Some(1));
+        assert_eq!(
+            batch.subscription_id,
+            format!("delivery:{}", rx.receipt_id().unwrap())
+        );
+        assert_eq!(
+            batch.events[0].event.type_name,
+            v5::TrackEventFragment::full_name()
+        );
+        assert_eq!(batch.events[0].event_id, "evt_remote_held");
+        held += payload.len();
+        relay_machine
+            .admit_dynamic_event(&batch.subscription_id, 1, payload.len() as u64)
+            .unwrap();
+    }
+    assert!(held >= 4096 * 2 / 3);
+    let mut late = relay_carrier.subscribe_receipted_track(name).unwrap();
+    timeout(WAIT, late.take_accepted().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    append_rename("ses_remote_valid", "evt_remote_late", "healthy").await;
+    let Some(TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    }) = timeout(Duration::from_secs(1), late.recv())
+        .await
+        .expect("stalled connector tracks starved a late live subscriber")
+    else {
+        panic!("expected remote live event");
+    };
+    let (frame, batch) = decode_batch(&payload);
+    assert_eq!(frame.delivery_ordinal, Some(1));
+    assert_eq!(
+        batch.subscription_id,
+        format!("delivery:{}", late.receipt_id().unwrap())
+    );
+    assert_eq!(batch.events[0].event_id, "evt_remote_late");
+    assert!(held + payload.len() <= 4096);
+    relay_machine
+        .consume_dynamic_events(
+            &batch.subscription_id,
+            1,
+            payload.len() as u64,
+            started.elapsed().as_millis() as u64,
+        )
+        .unwrap();
+    assert_eq!(control.status().state, ConnectorState::On);
+    drop((late, stalled));
     drop((missing, unplaced, valid, index, relay_carrier));
     connector.shutdown().await.unwrap();
     relay_task.abort();
@@ -1238,6 +1513,7 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
         .await;
     let sub_id = client.subscribe_events(&req_id, scope).await;
 
+    client.hold = true;
     append_rename("ses_tracks_legacy", "evt_legacy_1", "Legacy Title").await;
     let deadline = Instant::now() + WAIT;
     let mut seen = false;
@@ -1256,6 +1532,8 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
         }
     }
     assert!(seen, "legacy peer did not receive session event");
+    assert_eq!(client.held_events.len(), 1);
+    client.hold = false;
 
     let log_scope = session_scope("ses_tracks_legacy");
     append_tool_success(
@@ -1269,6 +1547,24 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
     )
     .unwrap() as u64;
     append_rename("ses_tracks_legacy", "evt_legacy_later", "After Large").await;
+    let snapshot: v5::SessionSnapshotResult = success(
+        client
+            .call(
+                "session.snapshot",
+                log_scope.clone(),
+                v5::SessionSnapshotRequest {
+                    params: v5::SessionSnapshotRequestParams {
+                        session_id: text("ses_tracks_legacy"),
+                    },
+                    query: v5::SessionSnapshotQuery::default(),
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert_eq!(snapshot.data.watermark.seq, Some(oversized_seq + 1));
+    let epoch = units(&snapshot.data.source_epoch);
+    assert_eq!(epoch, client.source_epoch);
     for (after, expected_ids) in [
         (oversized_seq - 1, vec![]),
         (
@@ -1297,9 +1593,36 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
             .await;
         let log = client.subscribe_log(&request_id, log_scope.clone()).await;
         timeout(WAIT, async {
+            if after < oversized_seq {
+                assert!(client.resyncs.is_empty());
+                client.release_held_events();
+                while client.resyncs.is_empty() {
+                    client.step().await;
+                    assert!(client.close.is_none(), "before resync: {:?}", client.close);
+                    assert!(!client.ended.contains(&log));
+                }
+                assert_eq!(client.resyncs[0].scope, log_scope);
+                assert_eq!(client.resyncs[0].source_epoch, epoch);
+                for id in [&sub_id, &log] {
+                    client.connection.begin_hydration(id).unwrap();
+                    let now = client.now();
+                    assert!(
+                        client
+                            .connection
+                            .complete_hydration(id, epoch.clone(), now)
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
             while !client.ended.contains(&log) {
                 client.step().await;
-                assert!(client.close.is_none());
+                assert!(
+                    client.close.is_none(),
+                    "log after {after}, resyncs {}: {:?}",
+                    client.resyncs.len(),
+                    client.close
+                );
             }
         })
         .await
@@ -1312,6 +1635,24 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
             .collect();
         assert_eq!(ids, expected_ids);
     }
+
+    append_rename("ses_tracks_legacy", "evt_legacy_recovered", "Recovered").await;
+    timeout(WAIT, async {
+        while !client.batches.iter().any(|batch| {
+            batch.subscription_id == sub_id
+                && batch
+                    .events
+                    .iter()
+                    .any(|record| record.event_id == "evt_legacy_recovered")
+        }) {
+            client.step().await;
+            assert!(client.close.is_none(), "after replay: {:?}", client.close);
+        }
+    })
+    .await
+    .expect("live subscription stopped after legacy log recovery");
+    assert!(!client.ended.contains(&sub_id));
+    assert_eq!(client.resyncs.len(), 1);
 
     drop(client);
     server.shutdown().await.unwrap();

@@ -2,6 +2,10 @@
 mod tests {
     use super::*;
     use crate::session::{orchestration, pending, review, review_fold};
+    use std::{
+        task::{Context, Wake, Waker},
+        time::Duration,
+    };
     use ycoding_schema::{
         DomainDecode, ObjectEncoder, event, model, parse_json, session_message, session_pending,
         session_review, tool_invocation,
@@ -583,7 +587,7 @@ mod tests {
         let read = store.read_statement(1024);
         let client = read.client();
         cache.slot(&id);
-        cache.warm(client);
+        cache.warm(client, Collection::Todos);
         assert_eq!(read.usage().work, 0);
         store
             .submit(|tx| {
@@ -607,11 +611,11 @@ mod tests {
             .await
             .unwrap();
         cache.invalidate(&HashSet::from(["ses_one".into()]), false);
-        cache.warm(client);
+        cache.warm(client, Collection::Todos);
         let first = read.usage().work;
-        assert!(first > 0 && first <= 256);
+        assert_eq!(first, 1, "warming read more than the owner summary");
         assert!(!cache.slot(&id).value.is_initialized());
-        cache.warm(client);
+        cache.warm(client, Collection::Todos);
         assert_eq!(read.usage().work, first);
         assert_eq!(
             cache.read(&client.downgrade(), &id).await.unwrap().len(),
@@ -749,6 +753,12 @@ mod tests {
         insert(false).await.unwrap();
         drop(pins);
         assert!(service.index_is_degraded());
+        let read = store.read_statement(3);
+        let bounded = Service::new(read.client().clone());
+        assert!(bounded.has_eligible_pending(&id).unwrap());
+        assert!(bounded.has_pending(&id).unwrap());
+        assert!(!bounded.has_pending_compaction(&id).unwrap());
+        assert_eq!(read.usage().tables.get("session_collection_page"), Some(&3));
         assert!(
             matches!(service.has_eligible_pending(&id), Ok(true)),
             "eligibility failed with the index recovering"
@@ -919,7 +929,7 @@ mod tests {
                 .is_pending()
         );
         let read = store.read_statement(256);
-        cache.warm(read.client());
+        cache.warm(read.client(), Collection::Todos);
         assert_eq!(read.usage().work, 0, "warmer read the query's rows again");
     }
 
@@ -1038,23 +1048,305 @@ mod tests {
     }
 
     #[compio::test]
+    async fn isolated_cold_collections_read_only_prepared_pages_after_invalidation() {
+        let store = store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        store
+            .submit(|tx| {
+                let payload = "x".repeat(32 * 1024);
+                for position in (0..513).rev() {
+                    let content: LosslessString = format!("{position}-{payload}").into();
+                    PendingTable::insert(
+                        tx,
+                        &Pending {
+                            id: format!("msg_{position}").into(),
+                            session_id: "ses_one".into(),
+                            type_: "user".into(),
+                            data: ObjectEncoder::new().field("text", &content).finish(),
+                            delivery: Some("queue".into()),
+                            admitted_seq: position,
+                            time_created: 1,
+                        },
+                    )?;
+                    TodoTable::insert(
+                        tx,
+                        &rows::Todo {
+                            session_id: "ses_one".into(),
+                            content,
+                            status: "pending".into(),
+                            priority: "medium".into(),
+                            position,
+                            time_created: 1,
+                            time_updated: 1,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        service.pipeline.sync().await.unwrap();
+        let read = store.read_statement(64);
+        let bounded = Service::new(read.client().clone());
+        let pending = bounded.pending_list(&id);
+        let todos = bounded.todos(&id);
+        assert!(
+            pending.is_ok() && todos.is_ok(),
+            "cold owner scanned source rows: {:?}",
+            read.usage()
+        );
+        let pending = pending.unwrap();
+        let todos = todos.unwrap();
+        assert_eq!((pending.len(), todos.len()), (513, 513));
+        assert_eq!(pending[512].id.as_str(), Some("msg_512"));
+        assert!(todos[128].content.as_str().unwrap().starts_with("128-"));
+        assert!(
+            !service
+                .pipeline
+                .state
+                .pending
+                .entries
+                .load()
+                .contains_key(&id)
+        );
+        assert!(
+            !service
+                .pipeline
+                .state
+                .todos
+                .entries
+                .load()
+                .contains_key(&id)
+        );
+        drop((pending, todos));
+        let before = read.usage().work;
+        let previous = store.snapshot().unwrap();
+        store
+            .submit(|tx| {
+                let key = super::super::key(&"msg_128".into());
+                let mut row = tx.get::<PendingTable>(&key)?.unwrap();
+                row.delivery = Some("steer".into());
+                PendingTable::put(tx, &row)?;
+                tx.delete::<PendingTable>(&super::super::key(&"msg_512".into()))?;
+                tx.delete::<TodoTable>(&ycoding_store::tuple_key(&[
+                    ycoding_store::KeyPart::String(&"ses_one".into()),
+                    ycoding_store::KeyPart::I64(0),
+                ]))?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let pending = bounded.pending_list(&id).unwrap();
+        let todos = bounded.todos(&id).unwrap();
+        assert_eq!((pending.len(), todos.len()), (512, 512));
+        assert_eq!(
+            pending[128].delivery.as_ref().unwrap().as_str(),
+            Some("steer")
+        );
+        assert!(todos[0].content.as_str().unwrap().starts_with("1-"));
+        assert!(read.usage().work > before);
+        assert!(
+            read.usage()
+                .tables
+                .keys()
+                .all(|name| *name == "session_collection_page")
+        );
+        assert_eq!(Service::pending_list_in(&previous, &id).unwrap().len(), 513);
+        assert_eq!(Service::todos_in(&previous, &id).unwrap().len(), 513);
+        drop(previous);
+        store
+            .submit(|tx| rows::delete(tx, &"ses_one".into()))
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(
+            service
+                .pending_list_staged_async(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.todos_staged_async(&id).await.unwrap().is_empty());
+    }
+
+    #[compio::test]
+    async fn isolated_pending_reassignment_retires_only_the_old_and_new_owners() {
+        let store = store();
+        let service = Service::new(store.client());
+        let first = session::Id::new("ses_one").unwrap();
+        let second = session::Id::new("ses_other").unwrap();
+        let unaffected = session::Id::new("ses_third").unwrap();
+        store
+            .submit(|tx| {
+                SessionTable::insert(tx, &crate::test_support::record("ses_other"))?;
+                SessionTable::insert(tx, &crate::test_support::record("ses_third"))?;
+                PendingTable::insert(
+                    tx,
+                    &Pending {
+                        id: "msg_moving".into(),
+                        session_id: "ses_one".into(),
+                        type_: "user".into(),
+                        data: ObjectEncoder::new().field("text", "before").finish(),
+                        delivery: Some("queue".into()),
+                        admitted_seq: 1,
+                        time_created: 2,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let previous = service.pending_list_shared(&first).await.unwrap();
+        assert_eq!(previous.len(), 1);
+        assert!(
+            service
+                .pending_list_shared(&second)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let untouched = service.pending_list_shared(&unaffected).await.unwrap();
+        let todo = service.todos_shared(&first).await.unwrap();
+        store
+            .submit(|tx| {
+                let mut row = tx
+                    .get::<PendingTable>(&super::super::key(&"msg_moving".into()))?
+                    .unwrap();
+                row.session_id = "ses_other".into();
+                PendingTable::put(tx, &row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(
+            service
+                .pending_list_shared(&first)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let moved = service.pending_list_shared(&second).await.unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].session_id, *second.as_lossless());
+        assert!(Arc::ptr_eq(
+            &untouched,
+            &service.pending_list_shared(&unaffected).await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &todo,
+            &service.todos_shared(&first).await.unwrap()
+        ));
+        store
+            .submit(|tx| {
+                let mut row = tx
+                    .get::<PendingTable>(&super::super::key(&"msg_moving".into()))?
+                    .unwrap();
+                row.delivery = Some("steer".into());
+                PendingTable::put(tx, &row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let updated = service.pending_list_shared(&second).await.unwrap();
+        assert_eq!(moved[0].delivery.as_ref().unwrap().as_str(), Some("queue"));
+        assert_eq!(
+            updated[0].delivery.as_ref().unwrap().as_str(),
+            Some("steer")
+        );
+        assert!(Arc::ptr_eq(
+            &updated,
+            &service.pending_list_shared(&second).await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &untouched,
+            &service.pending_list_shared(&unaffected).await.unwrap()
+        ));
+    }
+
+    #[compio::test]
+    async fn isolated_directory_deadline_observes_external_removal_without_reads_or_commits() {
+        let store = store();
+        let service = Service::new(store.client());
+        let root = std::env::temp_dir().join(format!("ycoding-reconcile-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = LosslessString::from(root.to_str().unwrap());
+        let directory = Directory {
+            project_id: "prj_one".into(),
+            directory: path.clone(),
+            type_: None,
+            strategy: None,
+            time_created: 2,
+        };
+        store
+            .submit(move |tx| DirectoryTable::insert(tx, &directory))
+            .unwrap()
+            .await
+            .unwrap();
+        service.pipeline.reconcile_directories().await.unwrap();
+        let query = super::super::project::InventoryQuery {
+            limit: 2,
+            search: Some(path),
+            after: None,
+        };
+        let available = || service.project_inventory(&query).unwrap().data[0].available;
+        assert!(available());
+        std::fs::remove_dir(&root).unwrap();
+        let observed = service
+            .pipeline
+            .state
+            .wait_for(|_| (!available()).then_some(()), u64::MAX);
+        crate::exec::timeout(super::super::project::RECONCILE_INTERVAL * 2, observed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!available());
+    }
+
+    #[compio::test]
+    async fn isolated_shutdown_returns_before_a_stalled_projection_and_tracks_retirement() {
+        let store = store();
+        let pipeline = ReadPipeline::for_client(&store.client());
+        pipeline.sync().await.unwrap();
+        let (started, entered) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        *pipeline.state.before_read.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(3));
+        }));
+        pipeline.state.enqueue(|_, _| {});
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        store.shutdown().unwrap();
+        let released_before_deadline = release.send(()).is_ok();
+        crate::exec::timeout(Duration::from_secs(2), pipeline.state.retired.wait())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(!pipeline.state.dirty.lock().unwrap().active);
+        assert!(
+            released_before_deadline,
+            "shutdown waited indefinitely on the read worker"
+        );
+        assert!(matches!(pipeline.sync().await, Err(Error::Closed)));
+    }
+
+    #[compio::test]
     async fn closing_an_idle_store_stops_the_worker() {
         let store = store();
         let pipeline = ReadPipeline::for_client(&store.client());
         pipeline.sync().await.unwrap();
         store.shutdown().unwrap();
-        let completed = pipeline.worker.lock().unwrap().take().unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || send.send(completed.join()).unwrap());
-        receive
-            .recv_timeout(std::time::Duration::from_secs(2))
+        crate::exec::timeout(Duration::from_secs(2), pipeline.state.retired.wait())
+            .await
             .unwrap()
-            .unwrap();
+            .unwrap_err();
+        assert!(!pipeline.state.dirty.lock().unwrap().active);
         assert!(matches!(pipeline.sync().await, Err(Error::Closed)));
     }
 }
 use super::{
-    cow_btree::CowBTreeMap,
     diagnostics::{self, StepDiagnostics},
     index::SessionIndex,
     provider_request::{self, Accounts},
@@ -1071,12 +1363,9 @@ use std::{
     fmt,
     pin::pin,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 use ycoding_schema::{LosslessString, session};
 use ycoding_store::{
@@ -1086,7 +1375,7 @@ use ycoding_store::{
     resources::{DiagnosticRequestTable, RequestTable, UsageTable},
     session::{
         DiagnosticMessageTable, MessageTable, Pending, PendingTable, SessionTable, TodoTable,
-        TranscriptRebuildTable, TranscriptRetirementTable,
+        TranscriptRebuildTable, TranscriptRetirementTable, collection::Collection,
     },
     workspace_view::ViewTable,
 };
@@ -1100,19 +1389,21 @@ type Cached<T> = HashMap<session::Id, (Arc<CacheEntry<T>>, usize)>;
 
 pub struct ReadPipeline {
     state: Arc<State>,
-    pub(super) directory_probes: super::project::DirectoryProbes,
-    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct State {
     client: WeakClient,
     dirty: Mutex<DirtyState>,
-    changed: Condvar,
-    worker_lifetime: Mutex<()>,
+    probes: Arc<super::project::DirectoryProbes>,
+    paths_revision: AtomicU64,
+    directory_request: AtomicU64,
+    directory_ready: AtomicU64,
+    retired: WaitQueue,
+    #[cfg(test)]
+    before_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     ready_wait: WaitQueue,
     committed_gen: AtomicU64,
     index: Arc<SessionIndex>,
-    previous: ArcSwapOption<CowBTreeMap<LosslessString, LosslessString>>,
     workspace_gen: AtomicU64,
     staged_gen: AtomicU64,
     failure: ArcSwapOption<Failure>,
@@ -1121,6 +1412,7 @@ struct State {
     todos: Arc<Cache<Vec<Todo>>>,
     current_diagnostics: Arc<Cache<diagnostics::Current>>,
     step_diagnostics: Arc<Cache<Option<StepDiagnostics>>>,
+    skills: Arc<Cache<super::skill_status::Prepared>>,
     accounts: Arc<Cache<Accounts>>,
     accounts_observed: AtomicU64,
     transcript_cache: super::transcript::Cache,
@@ -1173,7 +1465,11 @@ struct Failure {
 struct DirtyState {
     stopped: bool,
     transcript_maintenance: bool,
-    maintenance_ready: bool,
+    active: bool,
+    notified: bool,
+    backlog: Option<schedule::Work>,
+    rejected: u32,
+    submit_after: Option<std::time::Instant>,
     changes: Changes,
 }
 
@@ -1263,10 +1559,12 @@ impl Owners {
 const MAX_WARM_BYTES: usize = 256 * 1024;
 const CACHE_BYTES: usize = CACHE_CAPACITY * MAX_WARM_BYTES;
 
+type Loader<T> = dyn Fn(&Snapshot, &session::Id) -> Result<T, Error> + Send + Sync;
+
 struct Cache<T> {
     entries: ArcSwap<Cached<T>>,
     clock: AtomicU64,
-    load: fn(&Snapshot, &session::Id) -> Result<T, Error>,
+    load: Box<Loader<T>>,
     weight: fn(&T) -> usize,
 }
 
@@ -1279,13 +1577,13 @@ struct CacheEntry<T> {
 
 impl<T: Send + Sync + 'static> Cache<T> {
     fn new(
-        load: fn(&Snapshot, &session::Id) -> Result<T, Error>,
+        load: impl Fn(&Snapshot, &session::Id) -> Result<T, Error> + Send + Sync + 'static,
         weight: fn(&T) -> usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             entries: ArcSwap::default(),
             clock: AtomicU64::default(),
-            load,
+            load: Box::new(load),
             weight,
         })
     }
@@ -1397,7 +1695,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
         });
     }
 
-    fn warm(&self, client: &Client) {
+    fn warm(&self, client: &Client, collection: Collection) {
         let entries = self.entries.load_full();
         if !entries
             .values()
@@ -1406,9 +1704,6 @@ impl<T: Send + Sync + 'static> Cache<T> {
             return;
         }
         let statement = client.read_statement(256);
-        let Ok(snapshot) = statement.client().snapshot() else {
-            return;
-        };
         for (id, (entry, _)) in entries.iter() {
             if entry.warm.swap(false, Ordering::Relaxed)
                 && let Some(_guard) = entry.dispatch.try_lock()
@@ -1416,6 +1711,13 @@ impl<T: Send + Sync + 'static> Cache<T> {
                 let _ = entry
                     .value
                     .get_or_try_init(|| async {
+                        let snapshot = statement.client().snapshot().map_err(|_| ())?;
+                        if !collection
+                            .warmable(&snapshot, id.as_lossless(), MAX_WARM_BYTES)
+                            .map_err(|_| ())?
+                        {
+                            return Err(());
+                        }
                         let rows = (self.load)(&snapshot, id).map_err(|_| ())?;
                         let bytes = (self.weight)(&rows);
                         if bytes > MAX_WARM_BYTES {
@@ -1524,15 +1826,6 @@ pub(super) async fn read_rows<T: Send + 'static>(
         })?
 }
 
-fn pending_owners(
-    index: &SessionIndex,
-) -> Option<Arc<CowBTreeMap<LosslessString, LosslessString>>> {
-    index
-        .snapshot()
-        .ok()
-        .map(|snapshot| Arc::new(snapshot.status.pending_by_id.clone()))
-}
-
 impl ReadPipeline {
     pub fn for_client(client: &Client) -> Arc<Self> {
         static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -1552,7 +1845,6 @@ impl ReadPipeline {
 
         let index = SessionIndex::for_client(client);
         let state = Arc::new(State {
-            previous: ArcSwapOption::from(pending_owners(&index)),
             index,
             client: client.downgrade(),
             dirty: Mutex::new(DirtyState {
@@ -1566,8 +1858,13 @@ impl ReadPipeline {
                 },
                 ..DirtyState::default()
             }),
-            changed: Condvar::new(),
-            worker_lifetime: Mutex::new(()),
+            probes: Arc::default(),
+            paths_revision: AtomicU64::new(0),
+            directory_request: AtomicU64::new(1),
+            directory_ready: AtomicU64::new(0),
+            retired: WaitQueue::new(),
+            #[cfg(test)]
+            before_read: Mutex::default(),
             ready_wait: WaitQueue::new(),
             committed_gen: AtomicU64::new(1),
             workspace_gen: AtomicU64::new(1),
@@ -1606,6 +1903,10 @@ impl ReadPipeline {
                 |snapshot, id| diagnostics::read(snapshot, id, None),
                 diagnostics::weight,
             ),
+            skills: Cache::new(
+                super::skill_status::Prepared::loader(client),
+                super::skill_status::Prepared::weight,
+            ),
             accounts: Cache::new(Accounts::load, Accounts::weight),
             accounts_observed: AtomicU64::new(client.projection_position()),
             transcript_cache: super::transcript::Cache::default(),
@@ -1616,6 +1917,22 @@ impl ReadPipeline {
                 return false;
             };
             state.transcript_cache.observe(position, tables, keys);
+            if tables.iter().any(|table| {
+                matches!(
+                    *table,
+                    SessionTable::NAME
+                        | ycoding_store::project::ProjectTable::NAME
+                        | ycoding_store::project::DirectoryTable::NAME
+                )
+            }) {
+                let revision = state
+                    .index
+                    .snapshot()
+                    .map_or(u64::MAX, |snapshot| snapshot.projects.paths_revision);
+                if state.paths_revision.swap(revision, Ordering::AcqRel) != revision {
+                    state.request_directories();
+                }
+            }
             state.invalidate_queries(tables, keys);
             state.accounts_observed.store(position, Ordering::Release);
             if tables.iter().any(|name| {
@@ -1656,26 +1973,9 @@ impl ReadPipeline {
                     state.todos.invalidate(&owners.ids, owners.all);
                 }
                 if tables.contains(&PendingTable::NAME) {
-                    let mut pending = Keys::default();
-                    pending.observe(PendingTable::NAME, tables, keys);
-                    let current = pending_owners(&state.index);
-                    let previous = state.previous.swap(current.clone());
-                    let mut all = pending.all || previous.is_none() || current.is_none();
-                    let mut owners = HashSet::new();
-                    for raw in &pending.keys {
-                        let mut found = false;
-                        if let Some(input) = first_string(raw) {
-                            for index in [previous.as_ref(), current.as_ref()].into_iter().flatten()
-                            {
-                                if let Some(owner) = index.get(&input) {
-                                    owners.insert(owner.clone());
-                                    found = true;
-                                }
-                            }
-                        }
-                        all |= !found;
-                    }
-                    state.pending.invalidate(&owners, all);
+                    let mut owners = Owners::default();
+                    owners.observe(ycoding_store::session::collection::PENDING_ORDER, keys);
+                    state.pending.invalidate(&owners.ids, owners.all);
                 }
                 state.enqueue(|batch, generation| {
                     if readiness {
@@ -1693,45 +1993,22 @@ impl ReadPipeline {
         client.observe_shutdown(move || {
             if let Some(state) = observer.upgrade() {
                 state.stop();
-                if !matches!(state.client.ensure_open(), Err(Error::WriterFenced)) {
-                    drop(
-                        state
-                            .worker_lifetime
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner),
-                    );
-                }
             }
         });
-
-        let runner = state.clone();
-        let worker = match thread::Builder::new()
-            .name("ycoding-read-pipeline".into())
-            .spawn(move || {
-                let _finished = runner
-                    .worker_lifetime
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let _lifetime = WorkerLifetime(&runner);
-                runner.run();
-            }) {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                state.failure.store(Some(Arc::new(Failure {
-                    generation: 1,
-                    error: Error::Io(error).into(),
-                })));
-                state.stop();
-                None
-            }
-        };
-        let pipeline = Arc::new(Self {
-            state,
-            directory_probes: super::project::DirectoryProbes::default(),
-            worker: Mutex::new(worker),
-        });
+        state.dispatch();
+        let pipeline = Arc::new(Self { state });
         registry.push((client.downgrade(), Arc::downgrade(&pipeline)));
         pipeline
+    }
+
+    pub async fn reconcile_directories(&self) -> Result<(), Error> {
+        let target = self.state.request_directories();
+        self.state
+            .wait_for(
+                |_| (self.state.directory_ready.load(Ordering::Acquire) >= target).then_some(()),
+                u64::MAX,
+            )
+            .await
     }
 
     pub async fn sync(&self) -> Result<(), Error> {
@@ -1821,6 +2098,14 @@ impl ReadPipeline {
         self.state.step_diagnostics.read_sync(client, id)
     }
 
+    pub(super) fn skills(
+        &self,
+        client: &Client,
+        id: &session::Id,
+    ) -> Result<Arc<super::skill_status::Prepared>, Error> {
+        self.state.skills.read_sync(client, id)
+    }
+
     pub(super) fn accounts(
         &self,
         client: &Client,
@@ -1861,36 +2146,42 @@ impl ReadPipeline {
     }
 }
 
+mod schedule;
+
 impl Drop for ReadPipeline {
     fn drop(&mut self) {
         self.state.stop();
-        self.worker
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-    }
-}
-
-struct WorkerLifetime<'a>(&'a State);
-
-impl Drop for WorkerLifetime<'_> {
-    fn drop(&mut self) {
-        self.0.stop();
-    }
-}
-
-impl Wake for State {
-    fn wake(self: Arc<Self>) {
-        self.dirty
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .maintenance_ready = true;
-        self.changed.notify_one();
     }
 }
 
 impl State {
+    fn invalidate_skills(&self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
+        use super::skill_status::INDEX;
+        use ycoding_store::session::{ManifestTable, RevisionTable};
+
+        let mut owners = Owners::default();
+        if keys.iter().any(|(name, _)| *name == INDEX) {
+            owners.observe(INDEX, keys);
+        }
+        if tables.contains(&RevisionTable::NAME) {
+            owners.observe(RevisionTable::NAME, keys);
+        }
+        if tables.contains(&ManifestTable::NAME) {
+            let mut digests = Owners::default();
+            digests.observe(ManifestTable::NAME, keys);
+            for (id, (slot, _)) in self.skills.entries.load().iter() {
+                if slot.value.get().is_none_or(|prepared| {
+                    digests.all || !prepared.manifests.is_disjoint(&digests.ids)
+                }) {
+                    owners.ids.insert(id.as_lossless().clone());
+                }
+            }
+        }
+        self.skills.invalidate(&owners.ids, owners.all);
+    }
+
     fn invalidate_queries(&self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
+        self.invalidate_skills(tables, keys);
         let mut owners = Owners::default();
         if tables.contains(&RequestTable::NAME) {
             owners.observe(provider_request::REQUEST_ORDER, keys);
@@ -1928,7 +2219,7 @@ impl State {
         self.step_diagnostics.invalidate(&owners.ids, owners.all);
     }
 
-    fn enqueue(&self, apply: impl FnOnce(&mut Changes, u64)) -> u64 {
+    fn enqueue(self: &Arc<Self>, apply: impl FnOnce(&mut Changes, u64)) -> u64 {
         let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
         if dirty.stopped {
             return self.committed_gen.load(Ordering::Relaxed);
@@ -1937,11 +2228,13 @@ impl State {
             &mut dirty.changes,
             self.committed_gen.load(Ordering::Relaxed) + 1,
         );
-        self.changed.notify_one();
-        self.committed_gen.fetch_add(1, Ordering::Release) + 1
+        let generation = self.committed_gen.fetch_add(1, Ordering::Release) + 1;
+        drop(dirty);
+        self.dispatch();
+        generation
     }
 
-    fn retry(&self, failed: u64) -> Result<u64, Error> {
+    fn retry(self: &Arc<Self>, failed: u64) -> Result<u64, Error> {
         let dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
         if dirty.stopped {
             return Err(self
@@ -1953,7 +2246,8 @@ impl State {
         let target = self.committed_gen.load(Ordering::Relaxed);
         if target == failed {
             self.committed_gen.store(target + 1, Ordering::Release);
-            self.changed.notify_one();
+            drop(dirty);
+            self.dispatch();
             return Ok(target + 1);
         }
         Ok(target)
@@ -1986,132 +2280,41 @@ impl State {
         }
     }
 
-    fn stop(&self) {
-        self.dirty
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .stopped = true;
-        self.changed.notify_one();
-        self.ready_wait.close();
-    }
-
-    fn schedule_transcript_maintenance(&self) {
-        self.dirty
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .transcript_maintenance = true;
-        self.changed.notify_one();
-    }
-
-    fn run(self: &Arc<Self>) {
-        let waker = Waker::from(self.clone());
-        let mut work = None;
-        let mut deferred = Changes::default();
-        let mut processed = 0;
-        let mut retry_at: Option<Instant> = None;
-        let mut delay = Duration::from_millis(25);
-        loop {
-            let (mut changes, generation, maintenance) = {
-                let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
-                while !dirty.stopped
-                    && !dirty.maintenance_ready
-                    && self.committed_gen.load(Ordering::Relaxed) == processed
-                {
-                    if work.is_none() && dirty.transcript_maintenance {
-                        let Some(remaining) = retry_at
-                            .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
-                        else {
-                            break;
-                        };
-                        dirty = self
-                            .changed
-                            .wait_timeout(dirty, remaining)
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .0;
-                    } else {
-                        dirty = self
-                            .changed
-                            .wait(dirty)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                }
-                if dirty.stopped {
-                    return;
-                }
-                (
-                    std::mem::take(&mut dirty.changes),
-                    self.committed_gen.load(Ordering::Relaxed),
-                    if work.is_some() {
-                        std::mem::take(&mut dirty.maintenance_ready)
-                    } else {
-                        dirty.maintenance_ready = false;
-                        retry_at.is_none_or(|deadline| Instant::now() >= deadline)
-                            && std::mem::take(&mut dirty.transcript_maintenance)
-                    },
-                )
-            };
-            if maintenance {
-                if work.is_none()
-                    && let Some(client) = self.client.upgrade()
-                {
-                    work = Some(Box::pin(super::transcript::maintain(client)));
-                }
-                if let Some(task) = &mut work
-                    && let Poll::Ready(result) =
-                        task.as_mut().poll(&mut Context::from_waker(&waker))
-                {
-                    work = None;
-                    retry_at = None;
-                    if result.is_ok() {
-                        delay = Duration::from_millis(25);
-                    }
-                    match result {
-                        Ok(true) => self.schedule_transcript_maintenance(),
-                        Ok(false)
-                        | Err(Error::UnregisteredTable(_) | Error::Closed | Error::WriterFenced) => {
-                        }
-                        Err(
-                            Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded,
-                        ) => {
-                            retry_at = Some(Instant::now() + delay);
-                            delay = (delay * 2).min(Duration::from_secs(5));
-                            self.schedule_transcript_maintenance();
-                        }
-                        Err(_) => tracing::warn!("active transcript maintenance did not finish"),
-                    }
-                }
-            }
-            if generation == processed {
-                continue;
-            }
-            std::mem::take(&mut deferred).merge_into(&mut changes);
-            processed = generation;
-            let recovery = self.index.staging_during_recovery();
-            let Some(client) = self.client.upgrade() else {
-                return;
-            };
-            let snapshot = match client.snapshot() {
-                Ok(snapshot) => snapshot,
-                Err(Error::Closed | Error::WriterFenced) => return,
-                Err(error) => {
-                    deferred = changes;
-                    self.fail(generation, error);
-                    continue;
-                }
-            };
-            let workspaces = self.stage(&snapshot, changes, generation);
-            if let Some(workspaces) = workspaces {
-                self.workspaces.store(Some(Arc::new(workspaces)));
-            }
-            drop(snapshot);
-            drop(recovery);
-            if !self.index.is_degraded() {
-                self.pending.warm(&client);
-                self.todos.warm(&client);
-            }
-            self.staged_gen.store(generation, Ordering::Release);
-            self.ready_wait.wake_all();
+    fn stage_generation(&self, changes: Changes, generation: u64) {
+        #[cfg(test)]
+        if let Some(hook) = self.before_read.lock().unwrap().take() {
+            hook();
         }
+        let recovery = self.index.staging_during_recovery();
+        let Some(client) = self.client.upgrade() else {
+            self.stop();
+            return;
+        };
+        let snapshot = match client.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(Error::Closed | Error::WriterFenced) => {
+                self.stop();
+                return;
+            }
+            Err(error) => {
+                let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
+                changes.merge_into(&mut dirty.changes);
+                drop(dirty);
+                self.fail(generation, error);
+                return;
+            }
+        };
+        if let Some(workspaces) = self.stage(&snapshot, changes, generation) {
+            self.workspaces.store(Some(Arc::new(workspaces)));
+        }
+        drop(snapshot);
+        drop(recovery);
+        if !self.index.is_degraded() {
+            self.pending.warm(&client, Collection::Pending);
+            self.todos.warm(&client, Collection::Todos);
+        }
+        self.staged_gen.store(generation, Ordering::Release);
+        self.ready_wait.wake_all();
     }
 
     fn fail(&self, generation: u64, error: Error) {
@@ -2169,7 +2372,7 @@ impl State {
     }
 }
 
-fn first_string(bytes: &[u8]) -> Option<LosslessString> {
+pub(super) fn first_string(bytes: &[u8]) -> Option<LosslessString> {
     let mut rest = bytes.strip_prefix(&[4])?;
     let mut raw = Vec::new();
     loop {

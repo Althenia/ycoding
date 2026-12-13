@@ -766,6 +766,34 @@ async fn global_folders_are_creation_workspaces_without_the_global_worktree_temp
     );
     assert_eq!(units(&created.data.project_id), "global");
     assert_eq!(units(&created.data.location.directory), path_of(&opened));
+    #[cfg(unix)]
+    {
+        std::fs::rename(&opened, scratch.join("previous")).unwrap();
+        std::os::unix::fs::symlink(&standalone, &opened).unwrap();
+        let current: v5::WorkspaceListResult = success(
+            request(
+                fixture.environment(true),
+                "workspace.list",
+                machine(),
+                v5::WorkspaceListRequest::default(),
+                true,
+            )
+            .await,
+        );
+        assert!(current.data.items.iter().all(|row| row.id != workspace_id));
+        denied(
+            "fs.find",
+            request(
+                fixture.environment(true),
+                "fs.find",
+                workspace(&workspace_id),
+                find(None),
+                true,
+            )
+            .await,
+        );
+        std::fs::remove_file(&opened).unwrap();
+    }
     std::fs::remove_dir_all(&temporary).unwrap();
     std::fs::remove_dir_all(&standalone).unwrap();
     fixture.close().await;

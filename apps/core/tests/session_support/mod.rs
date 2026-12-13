@@ -38,6 +38,8 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<session::PendingTable>(),
         TableDeclaration::of::<session::AdmissionReceiptTable>(),
         TableDeclaration::of::<session::AttachmentRetirementTable>(),
+        TableDeclaration::of::<session::attachment::ReferenceTable>(),
+        TableDeclaration::of::<session::collection::PageTable>(),
         TableDeclaration::of::<ycoding_store::resources::MigrationTable>(),
         TableDeclaration::of::<session::TaskTable>(),
         TableDeclaration::of::<session::NotificationTable>(),

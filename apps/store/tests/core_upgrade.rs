@@ -50,6 +50,8 @@ const ADDED_BEFORE_ANALYTICS: [&str; 18] = [
 const SESSIONS: usize = 1_200;
 const NOW: i64 = 1_000;
 const ADDED_SINCE_USAGE: &[&str] = &[
+    "session_collection_page",
+    "session_attachment_reference",
     "usage_cell",
     "usage_cell_leaf",
     "usage_cell_sample",
@@ -179,6 +181,10 @@ fn added_since_usage() -> Vec<&'static str> {
         .flat_map(|table| {
             std::iter::once(table.name).chain(table.indexes.iter().map(|index| index.name))
         })
+        .chain([
+            "session_message_captured_idx",
+            "credential_integration_created_idx",
+        ])
         .collect()
 }
 
@@ -583,6 +589,136 @@ fn strip_origin(path: &Path) {
 }
 
 #[test]
+fn isolated_collection_upgrade_preserves_v9_rows_and_projects_only_current_items() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let tables = target()
+        .tables()
+        .iter()
+        .copied()
+        .filter(|table| {
+            !matches!(
+                table.name,
+                "session_collection_page" | "session_attachment_reference"
+            )
+        })
+        .map(upgrade::before_read_projections)
+        .collect::<Vec<_>>();
+    let previous = Catalog::new(9, tables.leak());
+    let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+    seed(&store);
+    store.submit(|tx| {
+        let digest = "a".repeat(64);
+        let attachment = json(&format!(r#"{{"text":"queued","files":[{{"mime":"text/plain","content":{{"type":"managed","digest":"{digest}","bytes":4,"path":"attachments/sha256/aa/{digest}"}}}}]}}"#));
+        for (seq, kind, data) in [
+            (2, "assistant", r#"{"content":[{"type":"tool","name":"execute"}]}"#),
+            (3, "synthetic", r#"{"metadata":{"kind":"answer"}}"#),
+            (4, "assistant", r#"{"content":[{"type":"tool","name":"read"}]}"#),
+            (5, "synthetic", r#"{"metadata":{"kind":"message"}}"#),
+            (6, "synthetic", r#"{"metadata":{"kind":"message"}}"#),
+        ] {
+            let mut row = message();
+            row.id = if seq == 5 { s("msg_task_send_example") } else { format!("msg_captured_{seq}").into() };
+            row.seq = seq;
+            row.type_ = kind.into();
+            row.data = json(data);
+            session::MessageTable::insert(tx, &row)?;
+        }
+        for (id, integration) in [("one", Some("sample")), ("two", Some("sample")), ("three", Some("")), ("four", None)] {
+            resources::CredentialTable::insert(tx, &resources::Credential {
+                id: s(id), integration_id: integration.map(s), label: s("synthetic"),
+                value: resources::Secret::new(json(r#"{"type":"key","key":"synthetic"}"#))?,
+                connector_id: None, method_id: None, active: None, generation: 1,
+                account_generation: 1, time_created: 1, time_updated: 1,
+            })?;
+        }
+        for index in (0..130).rev() {
+            session::PendingTable::insert(tx, &session::Pending {
+                id: format!("msg_{index}").into(), session_id: s("ses_root"), type_: s("user"),
+                data: if index == 76 { attachment.clone() } else { json(r#"{"text":"queued"}"#) }, delivery: Some(s("queue")), admitted_seq: index, time_created: 1,
+            })?;
+            session::TodoTable::insert(tx, &session::Todo {
+                session_id: s("ses_root"), content: format!("task {index}").into(), status: s("pending"),
+                priority: s("medium"), position: index, time_created: 1, time_updated: 1,
+            })?;
+        }
+        Ok(())
+    }).unwrap().wait().unwrap();
+    store.shutdown().unwrap();
+    let before = dump(&path);
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::SessionDiagnostics)
+    );
+    let after = dump(&path);
+    assert_eq!(after["session_collection_page"].len(), 8);
+    assert_eq!(after["session_message_captured_idx"].len(), 3);
+    assert_eq!(after["session_attachment_reference"].len(), 1);
+    assert_eq!(after["credential_integration_created_idx"].len(), 2);
+    for (name, rows) in &before {
+        if name != "storage_metadata" {
+            assert_eq!(after.get(name), Some(rows), "{name}");
+        }
+    }
+    assert_eq!(dump(&versioned_copy(&path, target().version)), before);
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert_eq!(dump(&path), after);
+    let reopened = open(&path);
+    let owner = s("ses_root");
+    let snapshot = reopened.snapshot().unwrap();
+    let pending = session::collection::pending(&snapshot, &owner).unwrap();
+    let todos = session::collection::todos(&snapshot, &owner).unwrap();
+    assert_eq!((pending.len(), todos.len()), (130, 130));
+    assert_eq!(pending[129].id, s("msg_129"));
+    assert_eq!(todos[64].content, s("task 64"));
+    let digest = s(&"a".repeat(64));
+    assert_eq!(
+        session::attachment::find(&snapshot, &owner, &digest)
+            .unwrap()
+            .unwrap()
+            .content
+            .digest
+            .0,
+        digest
+    );
+    let failed = reopened
+        .submit(|tx| {
+            tx.delete::<session::PendingTable>(&tuple_key(&[KeyPart::String(&s("msg_129"))]))?;
+            tx.delete::<session::TodoTable>(&tuple_key(&[
+                KeyPart::String(&s("ses_root")),
+                KeyPart::I64(64),
+            ]))?;
+            Err::<(), _>(tx.reject(ycoding_store::Error::Rejected("abort fixture")))
+        })
+        .unwrap()
+        .wait();
+    assert!(failed.is_err());
+    let unchanged = reopened.snapshot().unwrap();
+    assert_eq!(
+        session::collection::pending(&unchanged, &owner).unwrap(),
+        pending
+    );
+    assert_eq!(
+        session::collection::todos(&unchanged, &owner).unwrap(),
+        todos
+    );
+    drop((snapshot, unchanged));
+    let key = tuple_key(&[KeyPart::String(&owner), KeyPart::I64(1), KeyPart::I64(1)]);
+    assert!(
+        reopened
+            .submit(move |tx| tx.delete::<session::collection::PageTable>(&key))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    assert!(
+        session::collection::todos(&reopened.snapshot().unwrap(), &owner).is_err(),
+        "truncated a projected collection after a page was lost"
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
 fn diagnostics_upgrade_prepares_existing_requests_and_messages_once() {
     let directory = Directory::new();
     let path = directory.database();
@@ -593,9 +729,13 @@ fn diagnostics_upgrade_prepares_existing_requests_and_messages_once() {
         .filter(|table| {
             !matches!(
                 table.name,
-                "session_diagnostic_message" | "session_diagnostic_request"
+                "session_diagnostic_message"
+                    | "session_diagnostic_request"
+                    | "session_collection_page"
+                    | "session_attachment_reference"
             )
         })
+        .map(upgrade::before_read_projections)
         .collect::<Vec<_>>();
     let previous = Catalog::new(8, Box::leak(previous.into_boxed_slice()));
     let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
@@ -663,6 +803,13 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
         .copied()
         .filter(|table| !table.name.starts_with("session_transcript_"))
         .filter(|table| !table.name.starts_with("session_diagnostic_"))
+        .filter(|table| {
+            !matches!(
+                table.name,
+                "session_collection_page" | "session_attachment_reference"
+            )
+        })
+        .map(upgrade::before_read_projections)
         .collect::<Vec<_>>();
     let previous = Catalog::new(7, Box::leak(previous.into_boxed_slice()));
     let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
@@ -745,8 +892,8 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 9);
-    assert_eq!(current.tables().len(), 70);
+    assert_eq!(current.version, 10);
+    assert_eq!(current.tables().len(), 72);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -1211,8 +1358,13 @@ fn transcript_predecessor(version: u64) -> Catalog {
                 .copied()
                 .filter(|table| {
                     !table.name.starts_with("session_diagnostic_")
+                        && !matches!(
+                            table.name,
+                            "session_collection_page" | "session_attachment_reference"
+                        )
                         && (version == 8 || !table.name.starts_with("session_transcript_"))
                 })
+                .map(upgrade::before_read_projections)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
@@ -1242,8 +1394,8 @@ fn diagnostic_migration_refuses_unsealed_v8_backup_missing_later_commits() {
         "unsealed predecessor backup certified despite later commits"
     );
     assert_eq!(bytes(&path), before);
-    assert!(!versioned_copy(&path, 9).exists());
-    assert!(!versioned_copy(&backup::path(&path), 9).exists());
+    assert!(!versioned_copy(&path, target().version).exists());
+    assert!(!versioned_copy(&backup::path(&path), target().version).exists());
 }
 
 #[test]
@@ -2400,7 +2552,15 @@ fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
     let database = redb::Database::open(&v8).unwrap();
     let write = database.begin_write().unwrap();
     for (name, rows) in converted {
-        if name == "storage_metadata" || name.starts_with("session_diagnostic_") {
+        if matches!(
+            name.as_str(),
+            "storage_metadata"
+                | "session_collection_page"
+                | "session_attachment_reference"
+                | "session_message_captured_idx"
+                | "credential_integration_created_idx"
+        ) || name.starts_with("session_diagnostic_")
+        {
             continue;
         }
         let mut table = write
@@ -2433,7 +2593,7 @@ fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
         .is_err()
     );
     assert!(bytes(&path) == before);
-    assert!(!versioned_copy(&history, 9).exists());
+    assert!(!versioned_copy(&history, target().version).exists());
     place(&v8, &history);
     assert_eq!(
         run(&path).unwrap(),
@@ -2442,7 +2602,7 @@ fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
     assert_eq!(dump(&history)["kv"], source["kv"]);
     assert_ne!(dump(&history)["kv"], dump(&path)["kv"]);
     assert_eq!(dump(&proof), source);
-    assert_eq!(dump(&versioned_copy(&history, 9)), dump(&v8));
+    assert_eq!(dump(&versioned_copy(&history, target().version)), dump(&v8));
     assert_eq!(run(&path).unwrap(), Outcome::Current);
 }
 
@@ -2643,7 +2803,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 70);
+    assert_eq!(names.len(), 72);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

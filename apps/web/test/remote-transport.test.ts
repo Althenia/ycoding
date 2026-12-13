@@ -1,9 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import {
   WireLimit,
-  create,
-  ResultSchema,
-  TypedPayloadSchema,
   FrameSchema,
   encodeStrict,
   decodeStrict,
@@ -216,7 +213,11 @@ describe("remote transport integration", () => {
       const response = await transport.request("session.messages", { sessionID: "ses_a" })
       expect(response).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
       await waitFor(() => relay.closeEvents.length > 0)
-      expect(relay.closeEvents[0]).toEqual({ code: 1002, reason: "MALFORMED" })
+      expect(relay.closeEvents[0]).toEqual({
+        code: 1000,
+        reason: "MALFORMED",
+        moqClose: { code: 1002, reason: "MALFORMED" },
+      })
     } finally {
       transport.close()
       await relay.stop()
@@ -272,7 +273,11 @@ describe("remote transport integration", () => {
       const response = await transport.request("session.messages", { sessionID: "ses_a" })
       expect(response).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
       await waitFor(() => relay.closeEvents.length > 0)
-      expect(relay.closeEvents[0]).toEqual({ code: 1002, reason: "MALFORMED" })
+      expect(relay.closeEvents[0]).toEqual({
+        code: 1000,
+        reason: "MALFORMED",
+        moqClose: { code: 1002, reason: "MALFORMED" },
+      })
     } finally {
       transport.close()
       await relay.stop()
@@ -345,7 +350,11 @@ describe("remote transport integration", () => {
       const response = await transport.request("session.messages", { sessionID: "ses_a" })
       expect(response).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
       await waitFor(() => relay.closeEvents.length > 0)
-      expect(relay.closeEvents[0]).toEqual({ code: 1002, reason: "MALFORMED" })
+      expect(relay.closeEvents[0]).toEqual({
+        code: 1000,
+        reason: "MALFORMED",
+        moqClose: { code: 1002, reason: "MALFORMED" },
+      })
     } finally {
       transport.close()
       await relay.stop()

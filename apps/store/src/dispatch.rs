@@ -1,12 +1,13 @@
 use crate::{
     Error,
     analytics::operations::{self, Metric, Outcome},
+    engine::WriteQueue,
     session::Event,
 };
 use std::{
     collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Condvar, Mutex, PoisonError, RwLock},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -63,15 +64,15 @@ struct Pending {
     busy: bool,
 }
 
-#[derive(Default)]
 struct Inbox {
+    writer: thread::ThreadId,
     pool: std::sync::Weak<Pool>,
     pending: Mutex<Pending>,
     drained: Condvar,
 }
 
 impl Inbox {
-    fn offer(self: &Arc<Self>, notice: &Notice, pool: &Pool) {
+    fn offer(self: &Arc<Self>, notice: &Notice, pool: &Arc<Pool>) {
         let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return;
@@ -88,7 +89,6 @@ impl Inbox {
                         last.push(table);
                     }
                 }
-                return;
             }
             Notice::Commit(_) => state.batches.push_back((now, notice.clone())),
             Notice::Events(events, bytes)
@@ -106,11 +106,21 @@ impl Inbox {
                 }
             }
         }
-        if !state.busy {
-            state.busy = true;
-            drop(state);
-            pool.schedule(self.clone());
+        self.schedule(state, pool);
+    }
+
+    fn schedule(self: &Arc<Self>, mut state: MutexGuard<'_, Pending>, pool: &Arc<Pool>) {
+        if state.callback.is_none() {
+            return;
         }
+        let enqueue = !state.busy;
+        state.busy = true;
+        drop(state);
+        let mut work = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if enqueue {
+            work.ready.push_back(self.clone());
+        }
+        pool.dispatch(work);
     }
 
     fn run(&self, pool: &Pool) {
@@ -160,14 +170,9 @@ impl Inbox {
         let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         let discarded = discard.then(|| std::mem::take(&mut state.batches));
-        if !state.busy
-            && state.callback.is_some()
-            && let Some(pool) = self.pool.upgrade()
-        {
-            state.busy = true;
-            pool.schedule(self.clone());
+        if let Some(pool) = self.pool.upgrade() {
+            self.schedule(state, &pool);
         }
-        drop(state);
         drop(discarded);
     }
 
@@ -206,83 +211,127 @@ struct Work {
     ready: VecDeque<Arc<Inbox>>,
     running: usize,
     workers: usize,
+    retry_pending: bool,
     stopped: bool,
 }
 
 #[derive(Default)]
 struct Pool {
+    writer: std::sync::Weak<WriteQueue>,
     state: Mutex<Work>,
     ready: Condvar,
+    retired: Condvar,
+    #[cfg(test)]
+    spawn_failures: std::sync::atomic::AtomicUsize,
 }
 
 impl Pool {
-    fn schedule(&self, inbox: Arc<Inbox>) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ready
-            .push_back(inbox);
-        self.ready.notify_one();
+    fn dispatch(self: &Arc<Self>, mut work: MutexGuard<'_, Work>) {
+        if work.ready.is_empty() {
+            return;
+        }
+        if work.workers > work.running || work.workers == MAX_OBSERVERS {
+            self.ready.notify_one();
+            return;
+        }
+        if work.retry_pending {
+            return;
+        }
+        work.workers += 1;
+        drop(work);
+        if let Err(error) = self.spawn() {
+            let mut work = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            work.workers -= 1;
+            self.retired.notify_all();
+            let pending = work.ready.len();
+            if pending != 0
+                && !work.stopped
+                && let Some(writer) = self.writer.upgrade()
+            {
+                work.retry_pending = true;
+                drop(work);
+                writer.retry_observers();
+                tracing::warn!(%error, pending, "observer worker unavailable; scheduled recovery");
+            } else {
+                tracing::error!(%error, pending, "observer worker unavailable; replay may be required");
+            }
+        }
     }
 
-    fn start(self: &Arc<Self>, writer: thread::ThreadId) -> std::io::Result<()> {
+    fn spawn(self: &Arc<Self>) -> std::io::Result<thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self
+            .spawn_failures
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
         let pool = self.clone();
         thread::Builder::new()
             .name("ycoding-observer".into())
-            .spawn(move || {
-                SOURCE.set(Some(writer));
-                pool.run(writer);
-            })?;
-        Ok(())
+            .spawn(move || pool.run())
     }
 
-    fn run(self: Arc<Self>, writer: thread::ThreadId) {
+    fn run(self: Arc<Self>) {
         let mut work = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(inbox) = work.ready.pop_front() {
                 work.running += 1;
-                let grow = work.running == work.workers && work.workers < MAX_OBSERVERS;
-                work.workers += usize::from(grow);
-                drop(work);
-                if grow && let Err(error) = self.start(writer) {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .workers -= 1;
-                    tracing::error!(%error, "observer worker unavailable");
-                }
+                self.dispatch(work);
+                SOURCE.set(Some(inbox.writer));
                 inbox.run(&self);
                 drop(inbox);
                 work = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             } else if work.stopped {
-                return;
-            } else if work.workers > 1 {
+                break;
+            } else {
                 let (next, timeout) = self
                     .ready
                     .wait_timeout(work, Duration::from_secs(5))
                     .unwrap_or_else(PoisonError::into_inner);
                 work = next;
-                if timeout.timed_out() && work.ready.is_empty() && work.workers > work.running + 1 {
-                    work.workers -= 1;
-                    return;
+                if timeout.timed_out() && work.ready.is_empty() {
+                    break;
                 }
-            } else {
-                work = self
-                    .ready
-                    .wait(work)
-                    .unwrap_or_else(PoisonError::into_inner);
             }
         }
+        work.workers -= 1;
+        self.retired.notify_all();
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Dispatch {
     inboxes: RwLock<Vec<Arc<Inbox>>>,
     pool: Arc<Pool>,
 }
 
 impl Dispatch {
+    pub(super) fn new(queue: &Arc<WriteQueue>) -> Self {
+        Self {
+            pool: Arc::new(Pool {
+                writer: Arc::downgrade(queue),
+                ..Pool::default()
+            }),
+            inboxes: RwLock::default(),
+        }
+    }
+
+    pub(super) fn recover(&self) {
+        let mut work = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if std::mem::take(&mut work.retry_pending) {
+            self.pool.dispatch(work);
+        }
+    }
+
     pub(super) fn register(
         &self,
         writer: thread::ThreadId,
@@ -296,7 +345,7 @@ impl Dispatch {
         if inboxes.len() >= MAX_OBSERVERS {
             return Err(Error::QueueFull);
         }
-        let mut work = self
+        let work = self
             .pool
             .state
             .lock()
@@ -304,12 +353,9 @@ impl Dispatch {
         if work.stopped {
             return Err(Error::Closed);
         }
-        if work.workers == 0 {
-            self.pool.start(writer)?;
-            work.workers = 1;
-        }
         drop(work);
         let inbox = Arc::new(Inbox {
+            writer,
             pool: Arc::downgrade(&self.pool),
             pending: Mutex::new(Pending {
                 callback: Some(Box::new(deliver)),
@@ -354,6 +400,7 @@ impl Dispatch {
                 .stopped = true;
             std::mem::take(&mut *inboxes)
         };
+        self.recover();
         self.pool.ready.notify_all();
         let deadline = Instant::now() + Duration::from_millis(250);
         for inbox in inboxes {
@@ -362,11 +409,134 @@ impl Dispatch {
                 tracing::warn!("observer did not drain before shutdown; replay required");
             }
         }
+        let work = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (work, _) = self
+            .pool
+            .retired
+            .wait_timeout_while(
+                work,
+                deadline.saturating_duration_since(Instant::now()),
+                |work| work.workers != 0,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        if work.workers != 0 {
+            tracing::warn!(
+                outstanding = work.workers,
+                pending = work.ready.len(),
+                "observer retirement pending"
+            );
+        }
     }
 }
 
 impl Drop for Dispatch {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_recovers_the_final_event_after_two_post_idle_spawn_failures() {
+        use crate::{Metadata, Options, Store, native, session};
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([1; 16], 1),
+        )
+        .unwrap();
+        let writer = store
+            .submit(|_| Ok(thread::current().id()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let (send, received) = std::sync::mpsc::channel();
+        store.observe_events(move |events| {
+            assert_ne!(thread::current().id(), writer);
+            assert!(observing(writer));
+            assert_eq!(events.len(), 1);
+            send.send(events[0].seq).unwrap();
+            true
+        });
+        let append = |id: &'static str| {
+            store
+                .submit(move |tx| {
+                    session::append(
+                        tx,
+                        &session::NewEvent {
+                            id: id.into(),
+                            aggregate_id: "session".into(),
+                            created: 1,
+                            type_: "test.event.1".into(),
+                            data: ycoding_schema::JsonValue::Null,
+                        },
+                        None,
+                    )
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        };
+        append("warmup");
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(0));
+        let pool = store.event_dispatch().pool.clone();
+        let assert_idle = || {
+            let (idle, _) = pool
+                .retired
+                .wait_timeout_while(
+                    pool.state.lock().unwrap(),
+                    Duration::from_secs(10),
+                    |work| work.workers != 0,
+                )
+                .unwrap();
+            assert_eq!((idle.workers, idle.running, idle.ready.len()), (0, 0, 0));
+            assert!(!idle.retry_pending);
+        };
+        assert_idle();
+        pool.spawn_failures
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        append("final");
+        assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(1));
+        assert_eq!(
+            pool.spawn_failures
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(store.drain_observers(Duration::from_secs(2)));
+        assert_idle();
+        store.shutdown().unwrap();
+        assert_eq!(received.try_iter().next(), None);
+        let work = pool.state.lock().unwrap();
+        assert_eq!((work.workers, work.running, work.ready.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn worker_lifecycle_idle_registration_and_orderly_shutdown_own_no_workers() {
+        let queue = Arc::new(WriteQueue::default());
+        let dispatch = Dispatch::new(&queue);
+        let writer = thread::current().id();
+        let deliveries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = deliveries.clone();
+        let _lease = dispatch
+            .register(writer, move |_| {
+                assert!(observing(writer));
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            })
+            .unwrap();
+        let idle = dispatch.pool.state.lock().unwrap().workers;
+        dispatch.offer(Notice::Gap);
+        dispatch.stop();
+        assert_eq!(deliveries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(idle, 0, "observer registration alone started a thread");
+        let state = dispatch.pool.state.lock().unwrap();
+        assert_eq!((state.workers, state.running, state.ready.len()), (0, 0, 0));
     }
 }

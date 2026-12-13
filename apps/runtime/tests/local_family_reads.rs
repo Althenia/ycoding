@@ -101,6 +101,538 @@ fn patch_with_diff(path: &str, diff: &ycoding_core::ycoding_schema::LosslessStri
         .finish()
 }
 
+fn launch_child(child: &str) -> JsonValue {
+    parse_json(&format!(r#"{{"type":"tool","id":"launch","name":"subagent","state":{{"status":"completed","input":{{}},"content":[],"structured":{{"sessionID":"{}"}}}},"time":{{"created":1,"completed":2}}}}"#, child)).unwrap()
+}
+
+#[compio::test]
+async fn captured_unavailable_retained_child_never_returns_partial_parent_groups() {
+    use prost::{Message, Name};
+
+    let fixture = Fixture::new().await;
+    message(
+        &fixture.root,
+        "launch",
+        "assistant",
+        1,
+        &assistant(vec![patch("parent.rs"), launch_child(&fixture.child)], true),
+    )
+    .await;
+    message(
+        &fixture.child,
+        "input",
+        "user",
+        1,
+        r#"{"text":"Task","time":{"created":1,"consumed":1}}"#,
+    )
+    .await;
+    message(
+        &fixture.child,
+        "edit",
+        "assistant",
+        2,
+        &assistant(vec![patch("child.rs")], true),
+    )
+    .await;
+    let (server, mut client) = open(&fixture).await;
+    let method = "session.capturedChanges.list";
+    let scope = session_scope(&fixture.root);
+    let moved = fixture.path.join("child-moved");
+    let mut denied = Vec::new();
+    let mut restored = Vec::new();
+    for _ in 0..2 {
+        std::fs::rename(&fixture.child_directory, &moved).unwrap();
+        for _ in 0..2 {
+            denied.push(
+                client
+                    .call(method, scope.clone(), captured(None).encode_to_vec())
+                    .await,
+            );
+        }
+        std::fs::rename(&moved, &fixture.child_directory).unwrap();
+        restored.push(
+            client
+                .call(method, scope.clone(), captured(None).encode_to_vec())
+                .await,
+        );
+    }
+    world()
+        .core
+        .sessions
+        .remove(&session::Id::new(fixture.child.as_str()).unwrap())
+        .await
+        .unwrap();
+    let deleted = client
+        .call(method, scope.clone(), captured(None).encode_to_vec())
+        .await;
+    let absent = client
+        .call(method, scope, captured(None).encode_to_vec())
+        .await;
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+    for outcome in denied {
+        let payload = support::rejected(outcome);
+        assert_eq!(payload.type_name, v5::ConnectorError::full_name());
+        let failure = v5::ConnectorError::decode(payload.payload.as_slice()).unwrap();
+        assert_eq!(failure.code, 5);
+        assert_eq!(units(&failure.message), "Session placement is unavailable");
+    }
+    for outcome in restored {
+        let full: v5::SessionCapturedChangesListResult = support::success(outcome);
+        assert_eq!(
+            full.data
+                .items
+                .iter()
+                .map(|group| units(&group.path))
+                .collect::<Vec<_>>(),
+            ["parent.rs", "child.rs"]
+        );
+    }
+    let deleted = support::rejected(deleted);
+    assert_eq!(
+        v5::ConnectorError::decode(deleted.payload.as_slice())
+            .unwrap()
+            .code,
+        5
+    );
+    let parent: v5::SessionCapturedChangesListResult = support::success(absent);
+    assert_eq!(parent.data.items.len(), 1);
+    assert_eq!(units(&parent.data.items[0].path), "parent.rs");
+}
+
+#[compio::test]
+async fn captured_background_prepares_changed_family_before_another_request() {
+    #[derive(Clone)]
+    struct SummaryTrace(String, async_channel::Sender<String>);
+
+    impl std::io::Write for SummaryTrace {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let line = String::from_utf8_lossy(bytes);
+            if line.contains("captured summary built")
+                && line.split_whitespace().any(|part| part == self.0)
+            {
+                let _ = self
+                    .1
+                    .try_send(std::thread::current().name().unwrap_or_default().to_owned());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new().await;
+    let (tx, rx) = async_channel::bounded(4);
+    let trace = SummaryTrace(format!("session={}", fixture.root), tx);
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || trace.clone())
+        .try_init()
+        .unwrap();
+    let launch = launch_child(&fixture.child);
+    message(
+        &fixture.root,
+        "launch",
+        "assistant",
+        1,
+        &assistant(vec![launch], true),
+    )
+    .await;
+    message(
+        &fixture.child,
+        "input",
+        "user",
+        1,
+        r#"{"text":"Task","time":{"created":1,"consumed":1}}"#,
+    )
+    .await;
+    message(
+        &fixture.child,
+        "edit",
+        "assistant",
+        2,
+        &assistant(vec![patch("child.rs")], true),
+    )
+    .await;
+    let reads = world().store.read_statement(usize::MAX);
+    let mut services = fixture.environment(true).services.clone();
+    services.core.as_mut().unwrap().sessions =
+        ycoding_core::session::store::Service::new(reads.client().clone());
+    let server = support::start(services, standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let scope = session_scope(&fixture.root);
+    let method = "session.capturedChanges.list";
+    let cold: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(None)).await;
+    assert_eq!(units(&cold.data.items[0].path), "child.rs");
+    let first_worker = rx.try_recv().unwrap();
+    message(
+        &fixture.child,
+        "next",
+        "assistant",
+        3,
+        &assistant(vec![patch("new.rs")], true),
+    )
+    .await;
+    let prepared = ycoding_core::exec::timeout(connector_support::WAIT, rx.recv()).await;
+    let before = reads.usage().rows;
+    let fresh: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope, captured(None)).await;
+    let reloaded = reads.usage().rows - before;
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+    assert_eq!(fresh.data.items.len(), 2);
+    assert_eq!(units(&fresh.data.items[1].path), "new.rs");
+    assert_eq!(
+        fresh.data.items[1].placement_message_id,
+        cold.data.items[0].placement_message_id
+    );
+    assert!(
+        prepared.is_ok(),
+        "child change waited for the next read; query read {reloaded} stored rows"
+    );
+    assert_eq!(reloaded, 0);
+    for worker in [first_worker, prepared.unwrap().unwrap()] {
+        assert!(
+            worker.starts_with("ycoding-projection"),
+            "grouped on {worker}"
+        );
+    }
+    assert!(rx.is_empty());
+}
+
+#[compio::test]
+async fn captured_sparse_history_skips_plain_messages_and_invalidates_same_sequence_edits() {
+    use ycoding_core::ycoding_store::session::MessageTable;
+    let fixture = Fixture::new().await;
+    let root = fixture.root.clone();
+    let step = format!("msg_{root}_edit");
+    let placement = format!("msg_{root}_reply_510");
+    let key = tuple_key(&[KeyPart::String(&step.as_str().into())]);
+    world()
+        .store
+        .submit(move |tx| {
+            let plain = assistant(vec![], true);
+            for seq in 1..=512 {
+                let row = match seq {
+                    256 => support::message(
+                        &root,
+                        &step,
+                        "assistant",
+                        seq,
+                        &assistant(vec![patch("before.rs")], true),
+                    ),
+                    511 => support::message(
+                        &root,
+                        &format!("msg_{root}_next"),
+                        "user",
+                        seq,
+                        r#"{"text":"next","time":{"created":511}}"#,
+                    ),
+                    _ => support::message(
+                        &root,
+                        &format!("msg_{root}_reply_{seq}"),
+                        "assistant",
+                        seq,
+                        &plain,
+                    ),
+                };
+                MessageTable::insert(tx, &row)?;
+            }
+            ycoding_core::ycoding_store::session::reserve_sequence(tx, &root.into(), 512)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let reads = world().store.read_statement(usize::MAX);
+    let mut services = fixture.environment(true).services.clone();
+    services.core.as_mut().unwrap().sessions =
+        ycoding_core::session::store::Service::new(reads.client().clone());
+    let server = support::start(services, standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let mut counts = Vec::new();
+    let mut paths = Vec::new();
+    for changed in [false, true] {
+        if changed {
+            let key = key.clone();
+            world()
+                .store
+                .submit(move |tx| {
+                    let mut row = tx.get::<MessageTable>(&key)?.unwrap();
+                    row.data = parse_json(&assistant(vec![patch("after.rs")], true)).unwrap();
+                    MessageTable::put(tx, &row)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        let before = reads.usage().rows;
+        let result: v5::SessionCapturedChangesListResult = ask(
+            &mut client,
+            "session.capturedChanges.list",
+            session_scope(&fixture.root),
+            captured(None),
+        )
+        .await;
+        counts.push(reads.usage().rows - before);
+        assert_eq!(result.data.items.len(), 1);
+        assert_eq!(units(&result.data.items[0].placement_message_id), placement);
+        paths.push(units(&result.data.items[0].path));
+    }
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+    assert!(
+        counts.iter().all(|count| *count < 32),
+        "stored rows: {counts:?}, paths: {paths:?}"
+    );
+    assert_eq!(paths, ["before.rs", "after.rs"]);
+}
+
+#[compio::test]
+async fn captured_changed_owner_reuses_unmodified_turns_and_invalidates_the_old_cursor() {
+    use ycoding_core::ycoding_store::session::MessageTable;
+    let fixture = Fixture::new().await;
+    let owner = fixture.root.clone();
+    world()
+        .store
+        .submit(move |tx| {
+            for n in 1..=110 {
+                let seq = n * 2;
+                MessageTable::insert(
+                    tx,
+                    &support::message(
+                        &owner,
+                        &format!("msg_{owner}_u{n}"),
+                        "user",
+                        seq - 1,
+                        r#"{"text":"input","time":{"created":1}}"#,
+                    ),
+                )?;
+                MessageTable::insert(
+                    tx,
+                    &support::message(
+                        &owner,
+                        &format!("msg_{owner}_a{n}"),
+                        "assistant",
+                        seq,
+                        &assistant(vec![patch(&format!("file{n}.rs"))], true),
+                    ),
+                )?;
+            }
+            ycoding_core::ycoding_store::session::reserve_sequence(tx, &owner.into(), 220)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let reads = world().store.read_statement(usize::MAX);
+    let mut services = fixture.environment(true).services.clone();
+    services.core.as_mut().unwrap().sessions =
+        ycoding_core::session::store::Service::new(reads.client().clone());
+    let server = support::start(services, standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let scope = session_scope(&fixture.root);
+    let method = "session.capturedChanges.list";
+    let first: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(None)).await;
+    assert_eq!(first.data.items.len(), 100);
+    let cursor = first.cursor.unwrap().next;
+    let before = reads.usage().rows;
+    message(
+        &fixture.root,
+        "ignored",
+        "synthetic",
+        221,
+        r#"{"text":"irrelevant","metadata":{"kind":"notice"},"time":{"created":221}}"#,
+    )
+    .await;
+    let same: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(cursor.clone())).await;
+    assert_eq!(same.data.items.len(), 10);
+    let no_op_reads = reads.usage().rows - before;
+    let owner = fixture.root.clone();
+    world()
+        .store
+        .submit(move |tx| {
+            MessageTable::put(
+                tx,
+                &support::message(
+                    &owner,
+                    &format!("msg_{owner}_a105"),
+                    "assistant",
+                    210,
+                    &assistant(vec![patch("changed.rs")], true),
+                ),
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let before = reads.usage().rows;
+    let stale: v5::ConnectorError =
+        refuse(&mut client, method, scope.clone(), captured(cursor)).await;
+    assert_eq!(stale.code, 1);
+    let current: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(None)).await;
+    assert_eq!(current.data, first.data);
+    let rest: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        method,
+        scope.clone(),
+        captured(current.cursor.clone().unwrap().next),
+    )
+    .await;
+    assert_eq!(units(&rest.data.items[4].path), "changed.rs");
+    let edit_reads = reads.usage().rows - before;
+    let previous_page = current;
+    message(
+        &fixture.root,
+        "final",
+        "assistant",
+        222,
+        &assistant(vec![], true),
+    )
+    .await;
+    let current: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(None)).await;
+    let tail: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        method,
+        scope.clone(),
+        captured(current.cursor.unwrap().next),
+    )
+    .await;
+    assert_eq!(
+        units(&tail.data.items[9].placement_message_id),
+        format!("msg_{}_final", fixture.root)
+    );
+    let owner = fixture.root.clone();
+    world()
+        .store
+        .submit(move |tx| {
+            tx.delete::<MessageTable>(&tuple_key(&[KeyPart::String(
+                &format!("msg_{owner}_final").into(),
+            )]))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let restored: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(None)).await;
+    assert_eq!(restored, previous_page);
+    let owner = fixture.root.clone();
+    world()
+        .store
+        .submit(move |tx| {
+            tx.delete::<MessageTable>(&tuple_key(&[KeyPart::String(
+                &format!("msg_{owner}_u105").into(),
+            )]))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let merged: v5::SessionCapturedChangesListResult =
+        ask(&mut client, method, scope.clone(), captured(None)).await;
+    let tail: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        method,
+        scope,
+        captured(merged.cursor.unwrap().next),
+    )
+    .await;
+    assert_eq!(tail.data.items.len(), 10);
+    assert_eq!(units(&tail.data.items[3].path), "file104.rs");
+    assert_eq!(
+        tail.data.items[3].placement_message_id,
+        tail.data.items[4].placement_message_id
+    );
+    server.shutdown().await.unwrap();
+    fixture.close().await;
+    assert!(
+        no_op_reads < 32 && edit_reads < 32,
+        "unchanged {no_op_reads}, edited {edit_reads} stored rows"
+    );
+}
+
+#[compio::test]
+async fn captured_sparse_child_boundaries_route_launch_send_and_answer_to_distinct_turns() {
+    let fixture = Fixture::new().await;
+    let root = &fixture.root;
+    let child = &fixture.child;
+    let user = r#"{"text":"Input","time":{"created":1,"consumed":1}}"#;
+    for (seq, action) in [(1, "launch"), (3, "send"), (5, "answer")] {
+        message(root, &format!("user_{seq}"), "user", seq, user).await;
+        let tool = if action == "launch" {
+            parse_json(&format!(r#"{{"type":"tool","id":"launch","name":"subagent","state":{{"status":"completed","input":{{}},"content":[],"structured":{{"sessionID":"{child}"}}}},"time":{{"created":1,"completed":2}}}}"#)).unwrap()
+        } else {
+            parse_json(&format!(r#"{{"type":"tool","id":"{action}","name":"subagent_control","state":{{"status":"completed","input":{{"questionID":"q_one"}},"content":[],"structured":{{"action":"{action}","task":{{"sessionID":"{child}"}}}}}},"time":{{"created":1,"completed":2}}}}"#)).unwrap()
+        };
+        message(
+            root,
+            action,
+            "assistant",
+            seq + 1,
+            &assistant(vec![tool], true),
+        )
+        .await;
+    }
+    message(child, "first", "user", 1, user).await;
+    let send = ycoding_core::session::orchestration::send_message_id(
+        root,
+        &format!("msg_{root}_send"),
+        "send",
+    );
+    let sent = support::message(
+        child,
+        send.as_lossless().as_str().unwrap(),
+        "synthetic",
+        3,
+        r#"{"text":"Parent message","metadata":{"source":"subagent_parent","kind":"message"},"time":{"created":3}}"#,
+    );
+    world()
+        .store
+        .submit(move |tx| ycoding_core::ycoding_store::session::MessageTable::insert(tx, &sent))
+        .unwrap()
+        .await
+        .unwrap();
+    message(child, "answer", "synthetic", 5,
+        r#"{"text":"Answer","metadata":{"kind":"answer","questionID":"q_one"},"time":{"created":5}}"#).await;
+    message(child, "unclaimed", "user", 7, user).await;
+    for (seq, name) in [(2, "launch"), (4, "send"), (6, "answer"), (8, "unclaimed")] {
+        message(
+            child,
+            &format!("edit_{seq}"),
+            "assistant",
+            seq,
+            &assistant(vec![patch(name)], true),
+        )
+        .await;
+    }
+    let (server, mut client) = open(&fixture).await;
+    let result: v5::SessionCapturedChangesListResult = ask(
+        &mut client,
+        "session.capturedChanges.list",
+        session_scope(root),
+        captured(None),
+    )
+    .await;
+    server.shutdown().await.unwrap();
+    assert_eq!(
+        result
+            .data
+            .items
+            .iter()
+            .map(|group| (units(&group.path), units(&group.placement_message_id)))
+            .collect::<Vec<_>>(),
+        ["launch", "send", "answer"]
+            .map(|action| (action.to_owned(), format!("msg_{root}_{action}")))
+    );
+    fixture.close().await;
+}
+
 #[compio::test]
 async fn captured_large_diff_and_capped_group_are_available_over_wire() {
     let fixture = Fixture::new().await;
@@ -314,7 +846,7 @@ async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to
         r#"{"text":"Task","time":{"created":1,"consumed":1}}"#,
     )
     .await;
-    let launch = parse_json(&format!(r#"{{"type":"tool","id":"launch","name":"subagent","state":{{"status":"completed","input":{{}},"content":[],"structured":{{"sessionID":"{}"}}}},"time":{{"created":1,"completed":2}}}}"#, fixture.child)).unwrap();
+    let launch = launch_child(&fixture.child);
     let mut content = (0..100)
         .map(|index| patch(&format!("file{index}.txt")))
         .collect::<Vec<_>>();

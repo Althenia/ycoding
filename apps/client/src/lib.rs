@@ -89,6 +89,7 @@ pub enum Error {
     StreamInterrupted,
 }
 
+pub const UNCONFIRMED_RETIREMENT: &str = "protocol owner stopped without a retirement receipt";
 const SOURCE_CHANGED: &str = "event source changed";
 pub(crate) const TRACK_UNAUTHORIZED: &str = "track unauthorized";
 pub(crate) const TRACK_DOES_NOT_EXIST: &str = "track does not exist";
@@ -169,8 +170,18 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(endpoint: Endpoint) -> Result<Self, Error> {
+        Self::connect_with_dial_cancel(endpoint, std::future::pending()).await
+    }
+
+    pub async fn connect_with_dial_cancel(
+        endpoint: Endpoint,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Self, Error> {
         Box::pin(async move {
-            let (health, carrier) = endpoint.open().await?;
+            let (health, carrier) = select_biased! {
+                _ = cancelled.fuse() => return Err(Error::Unsent),
+                result = endpoint.open().fuse() => result?,
+            };
             let mut client = Self::from_carrier(
                 carrier,
                 endpoint.origin.clone(),
@@ -180,7 +191,7 @@ impl Client {
             )
             .await?;
             if let Err(error) = endpoint.verify_registration().await {
-                let _ = client.shutdown().await;
+                client.shutdown().await?;
                 return Err(error);
             }
             client.password = endpoint.password.as_deref().map(Arc::from);
@@ -434,12 +445,13 @@ impl Subscription {
         if self.finished {
             return Ok(None);
         }
-        if let Some(connected) = self.connected.take()
-            && self.owner.as_ref().is_some_and(|owner| !owner.stopping())
-        {
-            return Ok(Some(connected));
-        }
         loop {
+            if self.owner.as_ref().is_some_and(driver::Owner::stopping) {
+                self.end(Err(Error::StreamInterrupted))?;
+            }
+            if let Some(connected) = self.connected.take() {
+                return Ok(Some(connected));
+            }
             if let Some(terminal) = &mut self.terminal {
                 match terminal.try_recv() {
                     Ok(Some(result)) => self.end(result)?,
@@ -516,6 +528,7 @@ impl Subscription {
                 while deltas.try_recv().is_ok() {}
             }
             self.deltas = None;
+            self.connected = None;
             self.batch = None;
             self.finished = true;
             self.owner = None;

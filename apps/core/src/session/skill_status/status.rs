@@ -58,27 +58,30 @@ pub(in crate::session) fn delivered_tools(
     })
 }
 
+pub(super) trait Changes {
+    fn upsert(&mut self, status: Info);
+    fn deactivate(&mut self, changes: Option<&[session_message::SkillDeactivation]>);
+    fn deactivate_all(&mut self, reason: &'static str);
+}
+
 pub(super) fn fold(
-    statuses: &mut Vec<Info>,
+    statuses: &mut impl Changes,
     message: &session_message::Info,
     available_tool: impl Fn(&session_message::AssistantTool) -> bool,
 ) {
     match message {
         session_message::Info::Skill(skill) => {
-            upsert(
-                statuses,
-                Info {
-                    id: skill.skill.clone(),
-                    name: skill.name.clone(),
-                    activated_by: "reference".into(),
-                    activation_message_id: skill.id.clone(),
-                    content: skill.text.clone(),
-                    conflicts: Vec::new(),
-                    declarations: skill.conflicts.clone().unwrap_or_else(no_declarations),
-                    state: State::Active,
-                },
-            );
-            deactivate(statuses, skill.skill_deactivations.as_deref());
+            statuses.upsert(Info {
+                id: skill.skill.clone(),
+                name: skill.name.clone(),
+                activated_by: "reference".into(),
+                activation_message_id: skill.id.clone(),
+                content: skill.text.clone(),
+                conflicts: Vec::new(),
+                declarations: skill.conflicts.clone().unwrap_or_else(no_declarations),
+                state: State::Active,
+            });
+            statuses.deactivate(skill.skill_deactivations.as_deref());
         }
         session_message::Info::Assistant(assistant) => {
             for activation in assistant
@@ -90,26 +93,23 @@ pub(super) fn fold(
                 if activation.already_active {
                     continue;
                 }
-                upsert(
-                    statuses,
-                    Info {
-                        id: activation.id,
-                        name: activation.name,
-                        activated_by: "tool".into(),
-                        activation_message_id: assistant.id.clone(),
-                        content: activation.output,
-                        conflicts: Vec::new(),
-                        declarations: activation.conflicts.unwrap_or_else(no_declarations),
-                        state: State::Active,
-                    },
-                );
+                statuses.upsert(Info {
+                    id: activation.id,
+                    name: activation.name,
+                    activated_by: "tool".into(),
+                    activation_message_id: assistant.id.clone(),
+                    content: activation.output,
+                    conflicts: Vec::new(),
+                    declarations: activation.conflicts.unwrap_or_else(no_declarations),
+                    state: State::Active,
+                });
             }
-            deactivate(statuses, assistant.skill_deactivations.as_deref());
+            statuses.deactivate(assistant.skill_deactivations.as_deref());
         }
-        session_message::Info::AgentSelected(_) => deactivate_all(statuses, "agent_switched"),
+        session_message::Info::AgentSelected(_) => statuses.deactivate_all("agent_switched"),
         session_message::Info::Compaction(
             Compaction::Completed(_) | Compaction::CompletedV1(_),
-        ) => deactivate_all(statuses, "compacted"),
+        ) => statuses.deactivate_all("compacted"),
         _ => {}
     }
 }
@@ -117,16 +117,17 @@ pub(super) fn fold(
 pub(super) fn finish(statuses: Vec<Info>, instruction_keys: &[instruction::Key]) -> Vec<Info> {
     let conflicts = statuses
         .iter()
-        .map(|status| conflicts_of(status, &statuses, instruction_keys))
+        .map(|status| conflicts_of(status, &statuses))
         .collect::<Vec<_>>();
-    statuses
+    let statuses = statuses
         .into_iter()
         .zip(conflicts)
         .map(|(status, conflicts)| Info {
             conflicts,
             ..status
         })
-        .collect()
+        .collect();
+    with_instructions(statuses, instruction_keys)
 }
 
 pub fn mcp_activation(messages: &[session_message::Info], id: &skill::Id) -> Option<McpActivation> {
@@ -198,42 +199,37 @@ fn no_declarations() -> skill::Conflicts {
     }
 }
 
-fn upsert(statuses: &mut Vec<Info>, status: Info) {
-    match statuses
-        .iter_mut()
-        .find(|existing| existing.id == status.id)
-    {
-        Some(existing) => *existing = status,
-        None => statuses.push(status),
+impl Changes for Vec<Info> {
+    fn upsert(&mut self, status: Info) {
+        match self.iter_mut().find(|existing| existing.id == status.id) {
+            Some(existing) => *existing = status,
+            None => self.push(status),
+        }
     }
-}
 
-fn deactivate(statuses: &mut [Info], deactivations: Option<&[session_message::SkillDeactivation]>) {
-    for deactivation in deactivations.unwrap_or_default() {
-        if let Some(status) = statuses
-            .iter_mut()
-            .find(|status| status.id == deactivation.skill)
-        {
+    fn deactivate(&mut self, deactivations: Option<&[session_message::SkillDeactivation]>) {
+        for deactivation in deactivations.unwrap_or_default() {
+            if let Some(status) = self
+                .iter_mut()
+                .find(|status| status.id == deactivation.skill)
+            {
+                status.state = State::Inactive {
+                    inactive_reason: deactivation.reason.clone(),
+                };
+            }
+        }
+    }
+
+    fn deactivate_all(&mut self, reason: &'static str) {
+        for status in self {
             status.state = State::Inactive {
-                inactive_reason: deactivation.reason.clone(),
+                inactive_reason: reason.into(),
             };
         }
     }
 }
 
-fn deactivate_all(statuses: &mut [Info], reason: &str) {
-    for status in statuses {
-        status.state = State::Inactive {
-            inactive_reason: reason.into(),
-        };
-    }
-}
-
-fn conflicts_of(
-    status: &Info,
-    statuses: &[Info],
-    instruction_keys: &[instruction::Key],
-) -> Vec<Conflict> {
+fn conflicts_of(status: &Info, statuses: &[Info]) -> Vec<Conflict> {
     if status.state != State::Active {
         return Vec::new();
     }
@@ -251,7 +247,7 @@ fn conflicts_of(
         related.push(source.id.clone());
     }
     let mut seen = Vec::<&skill::Id>::new();
-    let skills = related
+    related
         .iter()
         .filter(|id| {
             if seen.contains(id) {
@@ -267,21 +263,38 @@ fn conflicts_of(
                 id: id.clone(),
                 name: target.name.clone(),
             })
-        });
-    let instructions = status
-        .declarations
-        .instructions
-        .iter()
-        .filter(|key| instruction_keys.contains(key))
-        .filter_map(|key| match key.encode() {
-            JsonValue::String(text) => Some(Conflict {
-                r#type: "instruction".into(),
-                id: text.clone(),
-                name: text,
-            }),
-            _ => None,
-        });
-    skills.chain(instructions).collect()
+        })
+        .collect()
+}
+
+pub(super) fn with_instructions(
+    mut statuses: Vec<Info>,
+    instruction_keys: &[instruction::Key],
+) -> Vec<Info> {
+    if instruction_keys.is_empty() {
+        return statuses;
+    }
+    for status in statuses
+        .iter_mut()
+        .filter(|status| status.state == State::Active)
+    {
+        status.conflicts.extend(
+            status
+                .declarations
+                .instructions
+                .iter()
+                .filter(|key| instruction_keys.contains(key))
+                .filter_map(|key| match key.encode() {
+                    JsonValue::String(text) => Some(Conflict {
+                        r#type: "instruction".into(),
+                        id: text.clone(),
+                        name: text,
+                    }),
+                    _ => None,
+                }),
+        );
+    }
+    statuses
 }
 
 fn tool_activations(content: &AssistantContent) -> Vec<ToolActivation> {

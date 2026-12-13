@@ -33,6 +33,7 @@ pub const REPORT_DEADLINE: Duration = Duration::from_secs(5);
 pub const MAINTENANCE_DEADLINE: Duration = Duration::from_secs(60);
 pub(super) const MAINTENANCE_SLICE_BUDGET: Duration = Duration::from_millis(2_500);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+const WORKER_SHUTDOWN: Duration = Duration::from_secs(2);
 pub const REPORT_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
@@ -629,10 +630,14 @@ impl Engine {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| Error::Busy)?;
         let (sender, receiver) = mpsc::sync_channel(256);
-        let shutdown = Shutdown(Arc::new(Mutex::new(Dispatch {
-            sender: Some(sender),
-            active: None,
-        })));
+        let shutdown = Shutdown(
+            Arc::new(Mutex::new(Dispatch {
+                sender: Some(sender),
+                ..Dispatch::default()
+            })),
+            Arc::default(),
+        );
+        let lifetime = WriterLifetime(shutdown.clone());
         let inbox = worker::Inbox {
             receiver,
             shutdown: shutdown.clone(),
@@ -650,6 +655,7 @@ impl Engine {
             .name("ycoding-analytics-writer".to_owned())
             .stack_size(REPORT_STACK_BYTES)
             .spawn(move || {
+                let _lifetime = lifetime;
                 #[cfg(test)]
                 numeric::STORAGE_OBSERVER.set(observer);
                 worker::run(
@@ -712,9 +718,17 @@ impl Engine {
             .usage
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = usage::Stage::default();
-        let result = self.writer.take().map_or(Ok(()), |writer| {
-            writer.join().map_err(|_| Error::Unavailable)
-        });
+        let writer = self.writer.take().expect("writer ownership checked");
+        let shutdown = &self.handle.0.shutdown;
+        if !shutdown.wait_retired(WORKER_SHUTDOWN) {
+            let mut dispatch = shutdown.0.lock().unwrap_or_else(|error| error.into_inner());
+            if !dispatch.finished {
+                dispatch.retiring = true;
+                tracing::error!("analytics shutdown timed out; writer ownership remains fenced");
+                return Err(Error::Deadline);
+            }
+        }
+        let result = writer.join().map_err(|_| Error::Unavailable);
         INSTANCE.store(false, Ordering::Release);
         result
     }
@@ -743,18 +757,51 @@ impl Link {
 struct Dispatch {
     sender: Option<mpsc::SyncSender<Command>>,
     active: Option<Cancellation>,
+    operations: Option<Arc<operations::Stop>>,
+    retiring: bool,
+    finished: bool,
 }
 
 #[derive(Clone)]
-pub struct Shutdown(Arc<Mutex<Dispatch>>);
+pub struct Shutdown(Arc<Mutex<Dispatch>>, Arc<Condvar>);
+
+struct WriterLifetime(Shutdown);
+
+impl Drop for WriterLifetime {
+    fn drop(&mut self) {
+        let shutdown = &self.0;
+        let mut dispatch = shutdown.0.lock().unwrap_or_else(|error| error.into_inner());
+        dispatch.finished = true;
+        if dispatch.retiring {
+            INSTANCE.store(false, Ordering::Release);
+            tracing::info!(
+                panicked = thread::panicking(),
+                "late analytics writer retired"
+            );
+        }
+        shutdown.1.notify_all();
+    }
+}
 
 impl Shutdown {
+    pub fn wait_retired(&self, timeout: Duration) -> bool {
+        let dispatch = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        self.1
+            .wait_timeout_while(dispatch, timeout, |state| !state.finished)
+            .unwrap_or_else(|error| error.into_inner())
+            .0
+            .finished
+    }
+
     pub fn stop(&self) {
-        let active = {
+        let (active, operations) = {
             let mut dispatch = self.0.lock().unwrap_or_else(|error| error.into_inner());
             dispatch.sender.take();
-            dispatch.active.take()
+            (dispatch.active.take(), dispatch.operations.take())
         };
+        if let Some(operations) = operations {
+            operations.request();
+        }
         if let Some(active) = active {
             active.cancel();
         }
@@ -1614,8 +1661,9 @@ impl Handle {
         )
     }
 
-    pub fn fence(&self, snapshot: &Snapshot) -> Result<(), Error> {
-        let state = self.captured(snapshot)?;
+    pub fn fence(&self, snapshot: Snapshot) -> Result<(), Error> {
+        let state = self.captured(&snapshot)?;
+        drop(snapshot);
         self.call(
             |reply| Request::Operation(Operation::Fence(state), Some(reply)),
             Cancellation::default(),
@@ -1949,7 +1997,7 @@ mod presentation_tests {
         Handle(Arc::new(Shared {
             store,
             writer: thread::current().id(),
-            shutdown: Shutdown(Arc::default()),
+            shutdown: Shutdown(Arc::default(), Arc::default()),
             presentations: Mutex::default(),
             usage: Mutex::default(),
             root,

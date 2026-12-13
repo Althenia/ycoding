@@ -1242,6 +1242,7 @@ fn every_session_primary_codec_and_named_index_matches_baseline() {
                 "session_message_time_created_idx",
                 Some(k(&[KeyPart::I64(-1)])),
             ),
+            ("session_message_captured_idx", None),
         ],
     );
     contract::<session::PendingTable>(
