@@ -30,6 +30,7 @@ const DAY: i64 = 86_400_000;
 
 fn settings() -> Arc<dyn Fn() -> Settings + Send + Sync> {
     Arc::new(|| Settings {
+        days: 7,
         records_days: 30,
         usage_days: 30,
         latency_days: 30,
@@ -731,11 +732,23 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .await
             .is_err()
     );
-    fixture.clock.sleeping.acquire(9).await.unwrap().forget();
+    fixture
+        .clock
+        .sleeping
+        .acquire(Kind::ALL.len())
+        .await
+        .unwrap()
+        .forget();
     seed(&store, "ses_hourly", OLD);
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
-    fixture.clock.sleeping.acquire(9).await.unwrap().forget();
+    fixture
+        .clock
+        .sleeping
+        .acquire(Kind::ALL.len())
+        .await
+        .unwrap()
+        .forget();
     assert_eq!(count::<tables::FileChangeTable>(&store), 0);
     assert!(
         store

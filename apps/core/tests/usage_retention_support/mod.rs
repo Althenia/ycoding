@@ -351,6 +351,7 @@ impl Harness {
             clock: Arc::new(TestClock(AtomicI64::new(NOW))),
             active: Arc::default(),
             settings: Arc::new(Mutex::new(Settings {
+                days: 7,
                 records_days: 7,
                 usage_days: 30,
                 latency_days: 30,

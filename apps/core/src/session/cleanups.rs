@@ -1,31 +1,38 @@
 use super::{
+    data_housekeeping,
     execution::Execution,
     history_pruning::free_bytes,
     retention::Settings,
     runner::{Clock, WallClock},
 };
-use crate::resources::{config::Roots, tool_output_store};
+use crate::{
+    platform::{filesystem, git},
+    resources::{config::Roots, tool_output_store},
+};
 use futures_util::FutureExt;
 use std::{
     io,
-    path::PathBuf,
+    ops::Bound,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
 };
-use ycoding_schema::session;
+use ycoding_schema::{LosslessString, session};
 use ycoding_store::{
-    Client, analytics,
+    Client, KeyPart, TableSpec, analytics,
     backup::Status,
     model_incident,
+    project::DirectoryTable,
     session::{
-        CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, cleanup_batch, cleanup_sessions,
-        delete_expired_external_invocations, delete_expired_facts, delete_expired_quota_samples,
-        has_cleanup_rows, has_expired_external_invocations, has_expired_facts,
-        has_expired_quota_samples,
+        CLEANUP_BATCH, CLEANUP_ROWS, CleanupCursor, Projection, SessionTable, cleanup_batch,
+        cleanup_sessions, delete_expired_external_invocations, delete_expired_facts,
+        delete_expired_quota_samples, has_cleanup_rows, has_expired_external_invocations,
+        has_expired_facts, has_expired_quota_samples,
     },
+    tuple_key,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -39,6 +46,7 @@ pub enum Error {
     Io(io::Error),
     Worker(crate::exec::TaskError),
     HarnessComparisons,
+    DataHousekeeping(&'static str),
     AlreadyStarted,
 }
 impl std::fmt::Display for Error {
@@ -60,7 +68,9 @@ pub struct Cleanups {
     clock: Arc<dyn Clock>,
     active: Arc<dyn Fn() -> Vec<session::Id> + Send + Sync>,
     settings: Arc<dyn Fn() -> Settings + Send + Sync>,
-    comparison_data: Option<PathBuf>,
+    data_directory: Option<PathBuf>,
+    git: Arc<git::Service>,
+    loaded_directories: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
 }
 impl Cleanups {
     pub fn new(
@@ -76,7 +86,9 @@ impl Cleanups {
             clock,
             active,
             settings,
-            comparison_data: None,
+            data_directory: None,
+            git: Arc::new(git::Service::new(16 * 1024 * 1024)),
+            loaded_directories: Arc::new(Vec::new),
         }
     }
     pub fn process(
@@ -84,15 +96,29 @@ impl Cleanups {
         roots: &Roots,
         settings: Arc<dyn Fn() -> Settings + Send + Sync>,
     ) -> Self {
-        let mut cleanups = Self::new(
+        Self::new(
             client,
             Arc::new(tool_output_store::Store::new(roots)),
             Arc::new(WallClock),
             Arc::new(|| Execution::global().map_or_else(Vec::new, Execution::active)),
             settings,
-        );
-        cleanups.comparison_data = Some(roots.data.clone());
-        cleanups
+        )
+        .with_data_directory(roots.data.clone())
+    }
+    pub fn with_data_directory(mut self, data: PathBuf) -> Self {
+        self.data_directory = Some(data);
+        self
+    }
+    pub fn with_git(mut self, git: Arc<git::Service>) -> Self {
+        self.git = git;
+        self
+    }
+    pub fn with_loaded_directories(
+        mut self,
+        loaded: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
+    ) -> Self {
+        self.loaded_directories = loaded;
+        self
     }
     pub async fn context_exclusions(&self) -> Result<usize, Error> {
         self.projections(Projection::Exclusions).await
@@ -223,11 +249,156 @@ impl Cleanups {
         .await
         .map_err(Error::Worker)?
     }
-    pub async fn tool_outputs(&self) -> Result<(), Error> {
-        self.outputs.cleanup(self.now()).await.map_err(Error::Io)
+    pub async fn tool_outputs(&self) -> Result<usize, Error> {
+        self.outputs
+            .cleanup_with_retention(self.now(), self.retention_duration())
+            .await
+            .map_err(Error::Io)
+    }
+    pub async fn tasks(&self) -> Result<usize, Error> {
+        let Some(data) = self.data_directory.clone() else {
+            return Ok(0);
+        };
+        let cutoff = self.retention_cutoff();
+        let active = (self.active)();
+        let client = self.client.clone();
+        crate::exec::spawn_blocking(move || {
+            data_housekeeping::prune_tasks(&data, &client, &active, cutoff)
+        })
+        .await
+        .map_err(Error::Worker)?
+        .map_err(|_| Error::DataHousekeeping("tasks"))
+    }
+    pub async fn decision_follow(&self) -> Result<usize, Error> {
+        let Some(data) = self.data_directory.clone() else {
+            return Ok(0);
+        };
+        let cutoff = self.retention_cutoff();
+        let active = (self.active)();
+        let client = self.client.clone();
+        crate::exec::spawn_blocking(move || {
+            data_housekeeping::prune_decision_follow(&data, &client, &active, cutoff)
+        })
+        .await
+        .map_err(Error::Worker)?
+        .map_err(|_| Error::DataHousekeeping("decision_follow"))
+    }
+    pub async fn shell_outputs(&self) -> Result<usize, Error> {
+        let Some(data) = self.data_directory.clone() else {
+            return Ok(0);
+        };
+        let cutoff = self.retention_cutoff();
+        let client = self.client.clone();
+        crate::exec::spawn_blocking(move || {
+            data_housekeeping::prune_shell_outputs(&data, &client, cutoff)
+        })
+        .await
+        .map_err(Error::Worker)?
+        .map_err(|_| Error::DataHousekeeping("shell_outputs"))
+    }
+    pub async fn snapshots(&self) -> Result<usize, Error> {
+        let Some(data) = self.data_directory.clone() else {
+            return Ok(0);
+        };
+        let cutoff = self.retention_cutoff();
+        let loaded = (self.loaded_directories)();
+        let client = self.client.clone();
+        let git = self.git.clone();
+        crate::exec::spawn_blocking(move || {
+            data_housekeeping::prune_snapshots(&data, &client, &loaded, &git, cutoff)
+        })
+        .await
+        .map_err(Error::Worker)?
+        .map_err(|_| Error::DataHousekeeping("snapshots"))
+    }
+    pub async fn worktrees(&self) -> Result<usize, Error> {
+        let Some(data) = self.data_directory.clone() else {
+            return Ok(0);
+        };
+        let cutoff = self.retention_cutoff();
+        let client = self.client.clone();
+        let loaded = self.loaded_directories.clone();
+        let git = self.git.clone();
+        let sweep = crate::exec::spawn_blocking(move || {
+            data_housekeeping::prune_worktrees(&data, &client, &loaded, &git, cutoff)
+        })
+        .await
+        .map_err(Error::Worker)?
+        .map_err(|_| Error::DataHousekeeping("worktrees"))?;
+        if !sweep.stale_copy_rows.is_empty()
+            && data_housekeeping::has_table::<DirectoryTable>(&self.client)
+        {
+            let stale = sweep.stale_copy_rows;
+            self.client
+                .submit_background(move |tx| {
+                    let mut session_dirs = Vec::new();
+                    let mut after: Option<Vec<u8>> = None;
+                    loop {
+                        let page = tx.scan::<SessionTable>(
+                            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                            Bound::Unbounded,
+                            200,
+                        )?;
+                        let Some(last) = page.last() else {
+                            break;
+                        };
+                        after = Some(SessionTable::primary_key(last));
+                        for row in page {
+                            if let Ok(directory) = row.directory.to_utf8() {
+                                session_dirs.push(data_housekeeping::canonical_or_normalized(
+                                    Path::new(&directory),
+                                ));
+                            }
+                        }
+                    }
+                    for (project_id, raw_directory) in stale {
+                        let dir_norm = raw_directory.to_utf8().ok().map(|directory| {
+                            data_housekeeping::canonical_or_normalized(Path::new(&directory))
+                        });
+                        if dir_norm.as_ref().is_some_and(|dir| {
+                            session_dirs
+                                .iter()
+                                .any(|session_dir| filesystem::contains(dir, session_dir))
+                        }) {
+                            continue;
+                        }
+                        let row_key = tuple_key(&[
+                            KeyPart::String(&project_id),
+                            KeyPart::String(&raw_directory),
+                        ]);
+                        let Some(row) = tx.get::<DirectoryTable>(&row_key)? else {
+                            continue;
+                        };
+                        if row.type_.as_ref().and_then(LosslessString::as_str) == Some("copy")
+                            && row.strategy.as_ref().and_then(LosslessString::as_str)
+                                == Some("git_worktree")
+                        {
+                            tx.delete::<DirectoryTable>(&row_key)?;
+                        }
+                    }
+                    Ok(())
+                })?
+                .await?;
+        }
+        Ok(sweep.removed)
+    }
+    pub async fn computer_history(&self) -> Result<usize, Error> {
+        let Some(data) = self.data_directory.clone() else {
+            return Ok(0);
+        };
+        let now = self.now();
+        crate::exec::spawn_blocking(move || {
+            crate::platform::computer::history::prune_at(
+                &data.join(crate::platform::computer::history::DIRECTORY_NAME),
+                now,
+            )
+        })
+        .await
+        .map_err(Error::Worker)?
+        .map_err(|_| Error::DataHousekeeping("computer_history"))
     }
     async fn harness_comparisons(&self) -> Result<usize, Error> {
-        let Some(data) = self.comparison_data.clone() else {
+        let Some(data) = self.data_directory.clone() else {
             return Ok(0);
         };
         let now = self.now();
@@ -235,6 +406,15 @@ impl Cleanups {
             .await
             .map_err(|_| Error::HarnessComparisons)?
             .map_err(|_| Error::HarnessComparisons)
+    }
+    fn retention_duration(&self) -> Duration {
+        let days = (self.settings)().days.max(1) as u64;
+        Duration::from_secs(days.saturating_mul(86_400))
+    }
+    fn retention_cutoff(&self) -> SystemTime {
+        self.now()
+            .checked_sub(self.retention_duration())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     }
     fn now(&self) -> SystemTime {
         let now = self.clock.now();
@@ -350,18 +530,8 @@ impl Cleanups {
     }
     pub async fn sweep(&self) -> Sweep {
         let mut sweep = Sweep::default();
-        for (kind, result) in [
-            (Kind::ContextExclusions, self.context_exclusions().await),
-            (Kind::FileChanges, self.file_changes().await),
-            (Kind::Usage, self.usage().await),
-            (Kind::UsageFacts, self.usage_facts().await),
-            (Kind::QuotaSamples, self.quota_samples().await),
-            (Kind::Incidents, self.incidents().await),
-            (Kind::ExternalInvocations, self.external_invocations().await),
-            (Kind::ToolOutputs, self.tool_outputs().await.map(|()| 0)),
-            (Kind::HarnessComparisons, self.harness_comparisons().await),
-        ] {
-            match result {
+        for kind in Kind::ALL {
+            match self.run(kind).await {
                 Ok(count) => match kind {
                     Kind::ContextExclusions => sweep.context_exclusions = count,
                     Kind::FileChanges => sweep.file_changes = count,
@@ -370,8 +540,14 @@ impl Cleanups {
                     Kind::QuotaSamples => sweep.quota_samples = count,
                     Kind::Incidents => sweep.incidents = count,
                     Kind::ExternalInvocations => sweep.external_invocations = count,
+                    Kind::ToolOutputs => sweep.tool_outputs = count,
                     Kind::HarnessComparisons => sweep.harness_comparisons = count,
-                    Kind::ToolOutputs => {}
+                    Kind::Tasks => sweep.tasks = count,
+                    Kind::DecisionFollow => sweep.decision_follow = count,
+                    Kind::ShellOutputs => sweep.shell_outputs = count,
+                    Kind::Worktrees => sweep.worktrees = count,
+                    Kind::Snapshots => sweep.snapshots = count,
+                    Kind::ComputerHistory => sweep.computer_history = count,
                 },
                 Err(error) => {
                     eprintln!("Session maintenance {kind:?} failed: {error}");
@@ -390,8 +566,14 @@ impl Cleanups {
             Kind::QuotaSamples => self.quota_samples().await,
             Kind::Incidents => self.incidents().await,
             Kind::ExternalInvocations => self.external_invocations().await,
-            Kind::ToolOutputs => self.tool_outputs().await.map(|()| 0),
+            Kind::ToolOutputs => self.tool_outputs().await,
             Kind::HarnessComparisons => self.harness_comparisons().await,
+            Kind::Tasks => self.tasks().await,
+            Kind::DecisionFollow => self.decision_follow().await,
+            Kind::ShellOutputs => self.shell_outputs().await,
+            Kind::Worktrees => self.worktrees().await,
+            Kind::Snapshots => self.snapshots().await,
+            Kind::ComputerHistory => self.computer_history().await,
         }
     }
 }
@@ -407,6 +589,31 @@ pub enum Kind {
     ExternalInvocations,
     ToolOutputs,
     HarnessComparisons,
+    Tasks,
+    DecisionFollow,
+    ShellOutputs,
+    Worktrees,
+    Snapshots,
+    ComputerHistory,
+}
+impl Kind {
+    pub const ALL: [Self; 15] = [
+        Self::ContextExclusions,
+        Self::FileChanges,
+        Self::Usage,
+        Self::UsageFacts,
+        Self::QuotaSamples,
+        Self::Incidents,
+        Self::ExternalInvocations,
+        Self::ToolOutputs,
+        Self::HarnessComparisons,
+        Self::Tasks,
+        Self::DecisionFollow,
+        Self::ShellOutputs,
+        Self::Worktrees,
+        Self::Snapshots,
+        Self::ComputerHistory,
+    ];
 }
 #[derive(Debug, Default)]
 pub struct Sweep {
@@ -417,7 +624,14 @@ pub struct Sweep {
     pub quota_samples: usize,
     pub incidents: usize,
     pub external_invocations: usize,
+    pub tool_outputs: usize,
     pub harness_comparisons: usize,
+    pub tasks: usize,
+    pub decision_follow: usize,
+    pub shell_outputs: usize,
+    pub worktrees: usize,
+    pub snapshots: usize,
+    pub computer_history: usize,
     pub failures: Vec<(Kind, Error)>,
 }
 
@@ -447,17 +661,7 @@ impl Maintenance {
                 return Ok(());
             }
             let mut tasks = crate::exec::JoinSet::new();
-            for kind in [
-                Kind::ContextExclusions,
-                Kind::FileChanges,
-                Kind::Usage,
-                Kind::UsageFacts,
-                Kind::QuotaSamples,
-                Kind::Incidents,
-                Kind::ExternalInvocations,
-                Kind::ToolOutputs,
-                Kind::HarnessComparisons,
-            ] {
+            for kind in Kind::ALL {
                 let cleanups = cleanups.clone();
                 let stopped = stopped.clone();
                 tasks.spawn(async move {

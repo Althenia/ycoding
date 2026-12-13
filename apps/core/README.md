@@ -173,15 +173,21 @@ Its v5 payload retains exact UTF-16 identifier and diagnostic-text code units.
 
 ## Derived Session retention and maintenance ownership
 
-`session::cleanups::Cleanups` removes only derived context exclusions, file-change
-ledgers, provider requests and usage aggregates. Each sweep samples its injected
-`session::runner::Clock` once and uses the strict cutoff `now - 30 * 86_400_000`
-milliseconds. `WallClock` uses UTC Unix milliseconds, equivalent to `Date.now()`.
-The only Session exemption is executor-active membership, supplied by
-`Execution::active()` through `Cleanups::process(client, roots)`. Pins, goals,
+`session::cleanups::Cleanups` removes derived context exclusions, file-change
+ledgers, provider requests, usage aggregates, expired `usage_fact` and
+`model_incident` rows, terminal `external_invocation` rows, and expired/orphaned
+artifacts under `Roots.data` (`Kind::ALL`). Record, analytics, and data-folder
+sweeps sample the injected `session::runner::Clock` and read `retention::Settings`
+(`records_days`, `usage_days`, `incident_days`, and `days`, defaulting `days` to
+`7`) on every pass with strict boundary retention.
+The only Session exemption for projection cleanup is executor-active membership, supplied by
+`Execution::active()` through `Cleanups::process(client, roots, settings)`. Pins, goals,
 suspension, pending work, family membership and `time_active` do not independently
 exempt projections. Session rows, transcripts, durable events, context revisions
-and manifest blobs are retained.
+and manifest blobs are retained. `Cleanups::with_data_directory`, `with_git`, and
+`with_loaded_directories` configure data-directory housekeeping (`tasks/`,
+`tasks/decision-follow/`, `shell/`, `worktrees/` before `snapshot/`, `harness/comparisons`,
+and `computer-history/`).
 
 File-change and usage sweeps commit pages of at most 200 Sessions ordered by
 `(time_updated, id)` with SQLite-compatible UTF-8 binary ID ordering. Context
@@ -226,12 +232,14 @@ replace joining before Store shutdown.
    and analytics alive until maintenance has drained.
 
 Tool-output maintenance uses one global `tool_output_store::Store` without
-Location configuration, a seven-day mtime cutoff and the `tool_` name filter.
-Directory, metadata and removal failures are best effort as in TS. Writers hold
-their path during `bound`; consumers retain `Store::hold` while an output is live.
-Holds are process-shared across Location and global Store instances; deletion
-waits until the last hold drops. Shell live outputs use the separate `shell`
-directory and are outside this sweep.
+Location configuration, the configured `session_retention.days` mtime cutoff
+(default seven days, via `Store::cleanup_with_retention`), a bounded per-pass
+limit (`256`), symlink/ownership checks, and the `tool_` name filter.
+Writers hold their path during `bound`; consumers retain `Store::hold` while an
+output is live. Holds are process-shared across Location and global Store
+instances (matching across canonical parent aliases); deletion waits until the
+last hold drops. Shell live outputs use the separate `shell` directory with
+process-wide `OutputHold` tracking and are swept by `Cleanups::shell_outputs`.
 
 Safety rechecks, sweep-boundary write preservation and failure-resilient schedules
 strengthen TS's active-ID snapshot, unchecked ID deletes and uncaught
@@ -242,7 +250,9 @@ counts and retained data match TS.
 
 `tests/session_cleanups.rs` exercises real Store/DuckDB deletion and purge,
 injected clocks, interleaved writes, startup/hourly ownership, failure continuity,
-held outputs and close/drain. Store boundary checks reside in
+held outputs and close/drain; `tests/data_housekeeping.rs` exercises `tasks`,
+`decision-follow`, `shell`, `snapshot`, `worktrees`, `tool-output`, and
+`computer-history` housekeeping. Store boundary checks reside in
 `tests/session_tables.rs`.
 
 ## Diagnostics and OTLP

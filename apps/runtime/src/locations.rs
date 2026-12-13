@@ -269,6 +269,36 @@ impl Locations {
         (bound, standalone, full)
     }
 
+    pub(crate) fn loaded_directories(&self) -> Vec<PathBuf> {
+        let mut directories: BTreeSet<PathBuf> = self
+            .0
+            .services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .filter_map(|(path, _)| path.to_utf8().ok().map(PathBuf::from))
+            .collect();
+        let standalone = self
+            .0
+            .standalone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(|entry| entry.upgrade())
+            .filter_map(|services| {
+                services
+                    .info
+                    .directory
+                    .as_lossless()
+                    .to_utf8()
+                    .ok()
+                    .map(PathBuf::from)
+            })
+            .collect::<Vec<_>>();
+        directories.extend(standalone);
+        directories.into_iter().collect()
+    }
+
     pub(crate) fn retire_directory(&self, directory: &LosslessString) -> Result<(), Failure> {
         let directory = canonical(directory)?;
         let _lifecycle = self

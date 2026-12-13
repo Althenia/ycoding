@@ -3728,12 +3728,21 @@ impl Maintenance {
     }
 
     async fn cleanups(&self, factory: &Factory) -> Result<(), Failure> {
+        let locations = factory.globals.locations.clone();
+        let loaded = Arc::new(move || {
+            locations
+                .get()
+                .and_then(|weak| weak.upgrade())
+                .map_or_else(Vec::new, |locations| locations.loaded_directories())
+        });
         let mut cleanup = ycoding_core::session::cleanups::Maintenance::start(
             ycoding_core::session::cleanups::Cleanups::process(
                 factory.client.clone(),
                 &factory.options.roots,
                 factory.settings.reload.clone(),
-            ),
+            )
+            .with_git(factory.git.clone())
+            .with_loaded_directories(loaded),
         )
         .await
         .map_err(|_| unavailable("session cleanup startup"))?;
@@ -3774,6 +3783,7 @@ impl Maintenance {
         locations: Locations,
     ) -> Result<(), Failure> {
         let started = Instant::now();
+        let _ = factory.globals.locations.set(locations.downgrade());
         self.housekeeping(&factory).await?;
         self.cleanups(&factory).await?;
         self.spawn(
@@ -4733,6 +4743,7 @@ fn session_cleanup_deferral(
 
     match error {
         Error::HarnessComparisons => Some("harness comparison cleanup unavailable"),
+        Error::DataHousekeeping(_) => Some("data directory housekeeping unavailable"),
         Error::Analytics(analytics::Error::Deadline) => {
             Some("analytics maintenance deadline exceeded")
         }

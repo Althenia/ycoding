@@ -35,6 +35,7 @@ pub struct Store {
 pub const MAX_LINES: usize = 2000;
 pub const MAX_BYTES: usize = 50 * 1024;
 pub const RETENTION: Duration = Duration::from_secs(7 * 86400);
+const CLEANUP_LIMIT: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_lines: usize,
@@ -140,33 +141,95 @@ impl Store {
         })
     }
     pub async fn cleanup(&self, now: SystemTime) -> io::Result<()> {
-        let entries = match crate::exec::fs::read_dir_entries(&self.directory).await {
-            Ok(entries) => entries,
-            Err(_) => return Ok(()),
+        self.cleanup_with_retention(now, RETENTION)
+            .await
+            .map(|_| ())
+    }
+    pub async fn cleanup_with_retention(
+        &self,
+        now: SystemTime,
+        retention: Duration,
+    ) -> io::Result<usize> {
+        let directory = self.directory.clone();
+        let cutoff = now.checked_sub(retention).unwrap_or(SystemTime::UNIX_EPOCH);
+        crate::exec::spawn_blocking(move || cleanup_directory(&directory, cutoff))
+            .await
+            .map_err(io::Error::other)?
+    }
+}
+
+fn cleanup_directory(directory: &std::path::Path, cutoff: SystemTime) -> io::Result<usize> {
+    let dir_meta = match std::fs::symlink_metadata(directory) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if !dir_meta.is_dir() || !operator_owned(&dir_meta) {
+        return Ok(0);
+    }
+    let canonical_dir = std::fs::canonicalize(directory).ok();
+    let mut entries = std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.file_name());
+    let mut removed = 0;
+    for entry in entries {
+        if removed >= CLEANUP_LIMIT {
+            break;
+        }
+        let file_name = entry.file_name();
+        if !file_name.to_string_lossy().starts_with("tool_") {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
         };
-        let cutoff = now.checked_sub(RETENTION).unwrap_or(SystemTime::UNIX_EPOCH);
-        for entry in entries {
-            if !entry.file_name().to_string_lossy().starts_with("tool_") {
+        if !metadata.is_file() || !operator_owned(&metadata) {
+            continue;
+        }
+        if !metadata.modified().is_ok_and(|modified| modified < cutoff) {
+            continue;
+        }
+        let normalized = canonical_dir
+            .as_ref()
+            .map(|dir| dir.join(&file_name))
+            .unwrap_or_else(|| path.clone());
+        let same_name_parents: Vec<PathBuf> = {
+            let held = HELD.lock().unwrap_or_else(|error| error.into_inner());
+            if held.contains_key(&path) || held.contains_key(&normalized) {
                 continue;
             }
-            let path = entry.path();
-            crate::exec::spawn_blocking(move || {
-                let held = HELD.lock().unwrap_or_else(|error| error.into_inner());
-                if held.contains_key(&path) {
-                    return;
-                }
-                if std::fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
-                    .is_ok_and(|modified| modified < cutoff)
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-            })
-            .await
-            .map_err(io::Error::other)?;
+            held.keys()
+                .filter(|key| key.file_name() == Some(file_name.as_os_str()))
+                .filter_map(|key| key.parent().map(PathBuf::from))
+                .collect()
+        };
+        if let Some(canonical_dir) = &canonical_dir
+            && same_name_parents
+                .into_iter()
+                .any(|parent| std::fs::canonicalize(parent).ok().as_ref() == Some(canonical_dir))
+        {
+            continue;
         }
-        Ok(())
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
     }
+    Ok(removed)
+}
+
+#[cfg(unix)]
+fn operator_owned(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn operator_owned(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn prefix(text: &str, bytes: usize) -> &str {

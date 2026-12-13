@@ -211,8 +211,12 @@ fn fast_hash(input: &str) -> String {
         .collect()
 }
 
+pub(crate) fn worktree_hash(worktree: &Path) -> String {
+    fast_hash(&worktree.to_string_lossy())
+}
+
 pub fn snapshot_directory(data: &Path, project_id: &str, worktree: &Path) -> PathBuf {
     data.join("snapshot")
         .join(project_id)
-        .join(fast_hash(&worktree.to_string_lossy()))
+        .join(worktree_hash(worktree))
 }

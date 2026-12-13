@@ -171,5 +171,26 @@ fn whole_family_days_keeps_its_own_precedence() {
     let (_directory, configuration) =
         layered(Some(GLOBAL), Some(r#"{"session_retention":{"days":9}}"#));
     assert_eq!(retention::days(&configuration), 9);
+    assert_eq!(retention::settings(&configuration).days, 9);
     assert_eq!(triple(&retention::settings(&configuration)), (3, 10, 20));
+}
+
+#[test]
+fn settings_days_reads_session_retention_days_with_seven_day_fallback() {
+    assert_eq!(Settings::default().days, 7);
+    let (settings, diagnostics) = read(None);
+    assert_eq!(settings.days, 7);
+    assert_eq!(diagnostics, 0);
+
+    let (settings, diagnostics) = read(Some(r#"{"session_retention":{"days":3}}"#));
+    assert_eq!(settings.days, 3);
+    assert_eq!(diagnostics, 0);
+
+    for invalid in ["0", "-1", "1.5", r#""3""#] {
+        let (settings, diagnostics) = read(Some(&format!(
+            r#"{{"session_retention":{{"days":{invalid}}}}}"#
+        )));
+        assert_eq!(settings.days, 7, "{invalid}");
+        assert_eq!(diagnostics, 1, "{invalid}");
+    }
 }

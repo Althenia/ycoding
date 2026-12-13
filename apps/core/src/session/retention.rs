@@ -52,6 +52,7 @@ pub fn days(configuration: &Configuration) -> i64 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub days: i64,
     pub records_days: i64,
     pub usage_days: i64,
     pub latency_days: i64,
@@ -61,6 +62,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            days: DEFAULT_DAYS,
             records_days: DEFAULT_DAYS,
             usage_days: 30,
             latency_days: 30,
@@ -72,6 +74,7 @@ impl Default for Settings {
 pub fn settings(configuration: &Configuration) -> Settings {
     let defaults = Settings::default();
     Settings {
+        days: configured(configuration, "session_retention", "days").unwrap_or(defaults.days),
         records_days: configured(configuration, "session_retention", "records_days")
             .unwrap_or(defaults.records_days),
         usage_days: configured(configuration, "analytics_retention", "usage_days")

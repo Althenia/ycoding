@@ -77,6 +77,10 @@ The YCoding `shell` tool waits in the foreground by default. Explicit background
 
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 
+## Data Directory Housekeeping
+
+Startup and hourly `session::cleanups::Cleanups` maintenance reclaims expired or orphaned `Roots.data` artifacts (`tasks/`, `tasks/decision-follow/`, `shell/`, `tool-output/`, `snapshot/`, `computer-history/`) using `session_retention.days` (default `7`, strict boundary, operator-owned non-symlink containment checks on `ycoding-blocking`), and safely auto-removes clean, merged, unreferenced managed Git worktrees via non-force `git worktree remove` and `git branch -d` while leaving dirty, unmerged, locked, or referenced worktrees intact.[^runtime-doc]
+
 ## Related Concepts
 
 - [Component Architecture and Ownership](./architecture.md)

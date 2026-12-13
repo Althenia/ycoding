@@ -16,13 +16,13 @@ use crate::{
 use futures_util::FutureExt;
 use see::sync as watch;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -62,9 +62,48 @@ struct Preparation {
     shell: String,
     memory_limit_mb: Option<u64>,
 }
+static HELD_OUTPUTS: LazyLock<Mutex<BTreeMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+
+struct OutputHold(PathBuf);
+
+impl Drop for OutputHold {
+    fn drop(&mut self) {
+        let mut held = HELD_OUTPUTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = held.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.0);
+            }
+        }
+    }
+}
+
+fn hold_output_key(key: PathBuf) -> OutputHold {
+    *HELD_OUTPUTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key.clone())
+        .or_default() += 1;
+    OutputHold(key)
+}
+
+pub(crate) fn is_output_held(path: &Path) -> bool {
+    let canonical = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent).ok().map(|dir| dir.join(name)),
+        _ => None,
+    };
+    let held = HELD_OUTPUTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.contains_key(path) || canonical.as_ref().is_some_and(|key| held.contains_key(key))
+}
+
 struct Active {
     info: Mutex<Info>,
     file: PathBuf,
+    _output_hold: OutputHold,
     size: AtomicUsize,
     control: OnceLock<Control>,
     done: Mutex<watch::Sender<Option<Settlement>>>,
@@ -73,10 +112,11 @@ struct Active {
     lifetime: Mutex<Vec<Box<dyn Send>>>,
 }
 impl Active {
-    fn new(info: Info, file: PathBuf) -> Arc<Self> {
+    fn new(info: Info, file: PathBuf, output_hold: OutputHold) -> Arc<Self> {
         Arc::new(Self {
             info: Mutex::new(info),
             file,
+            _output_hold: output_hold,
             size: AtomicUsize::new(0),
             control: OnceLock::new(),
             done: Mutex::new(watch::channel(None).0),
@@ -129,6 +169,7 @@ pub struct Shell {
     pub event_source: crate::event_feed::EventSource,
     directory: PathBuf,
     output_directory: PathBuf,
+    canonical_output_directory: PathBuf,
     owner: Arc<()>,
     state: Arc<Mutex<State>>,
     events: async_broadcast::Sender<Event>,
@@ -161,6 +202,12 @@ impl Shell {
         }
         let output_directory = roots.data.join("shell").join(project);
         crate::exec::fs::create_dir_all(&output_directory).await?;
+        let canonical_output_directory = crate::exec::spawn_blocking({
+            let path = output_directory.clone();
+            move || std::fs::canonicalize(&path).unwrap_or(path)
+        })
+        .await
+        .map_err(io::Error::other)?;
         let (mut events, events_rx) = async_broadcast::broadcast(128);
         events.set_overflow(true);
         let _events_inactive = events_rx.deactivate();
@@ -172,6 +219,7 @@ impl Shell {
             event_source: Default::default(),
             directory,
             output_directory,
+            canonical_output_directory,
             owner: Arc::new(()),
             state: Arc::new(Mutex::new(State {
                 sessions: HashMap::new(),
@@ -369,7 +417,9 @@ impl Shell {
         let id_text = super::identifier("sh_")?;
         let id =
             Id::decode(&JsonValue::String(id_text.clone().into())).map_err(io::Error::other)?;
-        let file = self.output_directory.join(format!("{id_text}.out"));
+        let file_name = format!("{id_text}.out");
+        let file = self.output_directory.join(&file_name);
+        let output_hold = hold_output_key(self.canonical_output_directory.join(&file_name));
         let stream = crate::exec::spawn_blocking({
             let path = file.clone();
             move || {
@@ -429,7 +479,7 @@ impl Shell {
         };
         info.pid = Some(NonNegativeInt::new(i64::from(process.pid())).map_err(io::Error::other)?);
         let created = info.clone();
-        let active = Active::new(info.clone(), file);
+        let active = Active::new(info.clone(), file, output_hold);
         let _ = active.control.set(process.control());
         self.state
             .lock()

@@ -231,38 +231,66 @@ pub fn clear(directory: &Path, session: Option<&str>) -> Result<usize, String> {
     Ok(names.len())
 }
 
-fn prune(directory: &Path) -> Result<(), String> {
-    let cutoff = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_secs()
-        .saturating_sub(RETENTION_SECONDS);
-    let Ok(read) = std::fs::read_dir(directory) else {
-        return Ok(());
+pub(crate) fn prune_at(directory: &Path, now: std::time::SystemTime) -> std::io::Result<usize> {
+    let dir_meta = match std::fs::symlink_metadata(directory) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
     };
-    let mut files: Vec<(u64, PathBuf)> = Vec::new();
-    for item in read {
-        let item = item.map_err(io)?;
+    if !dir_meta.is_dir() || !operator_owned(&dir_meta) {
+        return Ok(0);
+    }
+    let cutoff = now
+        .checked_sub(std::time::Duration::from_secs(RETENTION_SECONDS))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut removed = 0;
+    for item in std::fs::read_dir(directory)? {
+        let item = item?;
         if !item.file_name().to_string_lossy().ends_with(".jsonl") {
             continue;
         }
-        let modified = item
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_secs());
+        let path = item.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || !operator_owned(&meta) {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
         if modified < cutoff {
-            let _ = std::fs::remove_file(item.path());
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
         } else {
-            files.push((modified, item.path()));
+            files.push((modified, path));
         }
     }
-    files.sort_by_key(|(modified, _)| *modified);
+    files.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     while files.len() > MAX_FILES {
-        let _ = std::fs::remove_file(files.remove(0).1);
+        let oldest = files.remove(0).1;
+        if std::fs::remove_file(oldest).is_ok() {
+            removed += 1;
+        }
     }
-    Ok(())
+    Ok(removed)
+}
+
+#[cfg(unix)]
+fn operator_owned(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn operator_owned(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
+fn prune(directory: &Path) -> Result<(), String> {
+    prune_at(directory, std::time::SystemTime::now())
+        .map(|_| ())
+        .map_err(io)
 }
 
 fn parse_event(value: &Value) -> Result<StoredEvent, String> {

@@ -13,6 +13,10 @@ fn session_cleanup_only_defers_unavailable_or_timed_out_derived_analytics() {
         session_cleanup_deferral(&Error::Analytics(AnalyticsError::Unavailable)),
         Some("analytics engine unavailable")
     );
+    assert_eq!(
+        session_cleanup_deferral(&Error::DataHousekeeping("worktrees")),
+        Some("data directory housekeeping unavailable")
+    );
     for error in [
         Error::Store(ycoding_store::Error::Closed),
         Error::Analytics(AnalyticsError::Store(ycoding_store::Error::Closed)),
@@ -605,4 +609,75 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
     .await
     .expect("pruned before the hourly tick");
     maintenance.stop().await.unwrap();
+}
+
+#[compio::test]
+async fn maintenance_cleanups_protects_loaded_worktrees_and_removes_unloaded_expired_worktrees() {
+    use std::fs::{File, FileTimes};
+    use std::process::Command;
+    use std::time::Duration;
+    use ycoding_core::platform::worktree;
+
+    let f = fixture("{}", "{}");
+    let repo_dir = f.directory().to_path_buf();
+    for args in [
+        &["init", "--quiet", "-b", "main"][..],
+        &["config", "user.email", "test@ycoding.test"],
+        &["config", "user.name", "Test"],
+        &["commit", "--allow-empty", "-m", "init"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let repo = f.factory.git.discover(&repo_dir).unwrap().unwrap();
+    let wt_loaded = worktree::create_managed(&f.factory.git, &repo, &f.roots.data, "wt-loaded")
+        .unwrap()
+        .worktree;
+    let wt_idle = worktree::create_managed(&f.factory.git, &repo, &f.roots.data, "wt-idle")
+        .unwrap()
+        .worktree;
+    let old = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
+
+    fn age(path: &std::path::Path, time: std::time::SystemTime) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        if meta.is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                age(&entry.unwrap().path(), time);
+            }
+        }
+        File::open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    for wt in [&wt_loaded, &wt_idle] {
+        let discovered = f.factory.git.discover(wt).unwrap().unwrap();
+        age(&discovered.git_directory, old);
+        age(wt, old);
+    }
+
+    let locations = f.locations();
+    let wt_loaded_location =
+        worktree::managed_destination(&f.roots.data, &repo, "wt-loaded").unwrap();
+    let loaded_str = wt_loaded_location.to_string_lossy().into_owned();
+    let held = locations.location(&loaded_str.into(), None).unwrap();
+
+    let maintenance = Maintenance::new(&f.factory);
+    maintenance.cleanups(&f.factory).await.unwrap();
+    maintenance.stop().await.unwrap();
+    assert!(wt_loaded.exists());
+    assert!(!wt_idle.exists());
+
+    drop(held);
+    locations.close().unwrap();
 }
