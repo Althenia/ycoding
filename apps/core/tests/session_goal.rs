@@ -10,7 +10,7 @@ mod modes;
 use ycoding_core::{
     resources::agent,
     session::{
-        autonomy::{Goal, Steer, SteerRequest},
+        autonomy::{Goal, GoalSupervision, InterventionKind, Steer, SteerDecision, SteerRequest},
         goal,
     },
     tools::code_mode::Cancellation,
@@ -123,11 +123,18 @@ async fn synthesis_and_start_steer_match_ts_messages_and_leave_the_user_owned_st
         assert_eq!(text, "Repair the migration and verify the suite.");
         assert_eq!(message(&f, 0), "Recent conversation context:\nUser: The project uses SQLite.\nAssistant: The build is fixed.\n\nGoal synthesis request:\nFix the migration");
         f.provider.reply(Reply::Text("Inspect the migration next.".into()));
-        assert_eq!(service.start(&session, &Goal::new(&text, Some("Fix the migration"), None), &cancellation).await.unwrap(), "Inspect the migration next.");
+        assert_eq!(
+            service
+                .start(&session, &Goal::new(&text, Some("Fix the migration"), None), &cancellation)
+                .await
+                .unwrap(),
+            SteerDecision::continue_with("Inspect the migration next.").unwrap()
+        );
         let steer = message(&f, 1);
         assert!(steer.starts_with("Recent conversation context:\nUser: The project uses SQLite.\nAssistant: The build is fixed.\n\nGoal steer request:\nActive goal: Repair the migration and verify the suite.\nPhase: start\nCurrent iteration: 0\nGoal phase: active; rework 0; stalled units stopped 0; no progress 0/3\nVerification: no file changes recorded in recent history."));
         assert!(steer.contains("Automatic answering: disabled\nLatest assistant response: The build is fixed."));
-        assert!(steer.ends_with("Preserve the active goal and produce only the next concise steer."));
+        assert!(steer.contains("KIND: continue|verify|challenge_assumption|change_strategy|realign|correct|reconcile|wait"));
+        assert!(steer.contains("Do not repeat the full active goal"));
         assert_eq!(f.sessions.context(&f.id).unwrap(), before);
         assert_eq!(f.autonomy.snapshot(&f.id).unwrap(), autonomy);
         assert_eq!(f.sessions.get(&f.id).unwrap().unwrap().tokens.input.get(), 20.0);
@@ -198,7 +205,12 @@ async fn contextual_goal_steer_uses_the_configured_system_and_records_accounting
         let service = service(&f, Some(configured), Some(ModelSelection::Model(model("goal-role"))));
         let before = f.sessions.context(&f.id).unwrap();
         let autonomy = f.autonomy.snapshot(&f.id).unwrap();
-        assert_eq!(service.steer(request(&f.id, Some("Which migration should I inspect?"))).await.as_deref(), Some("Inspect the SQLite migration next."));
+        assert_eq!(
+            service
+                .steer(request(&f.id, Some("Which migration should I inspect?")))
+                .await,
+            SteerDecision::continue_with("Inspect the SQLite migration next.")
+        );
         assert_eq!(f.sessions.context(&f.id).unwrap(), before);
         assert_eq!(f.autonomy.snapshot(&f.id).unwrap(), autonomy);
         assert_eq!(f.provider.seen().len(), 1);
@@ -210,7 +222,7 @@ async fn contextual_goal_steer_uses_the_configured_system_and_records_accounting
         assert!(steer.contains("Phase: continue\nCurrent iteration: 2\nGoal phase: active; rework 0; stalled units stopped 0; no progress 1/3"));
         assert!(steer.contains("Verification: no file changes recorded in recent history."));
         assert!(steer.contains("Latest assistant response: Which migration should I inspect?"));
-        assert!(steer.ends_with("Preserve the active goal and produce only the next concise steer."));
+        assert!(steer.contains("KIND: continue|verify|challenge_assumption|change_strategy|realign|correct|reconcile|wait"));
         let records = ycoding_store::resources::requests(&f.store.snapshot().unwrap(), f.id.as_lossless(), ycoding_store::IndexOrder::Ascending, None, 10).unwrap();
         let row = &records[0].record;
         assert_eq!((row.source.as_str(), row.agent.as_str(), row.request, row.attempts), (Some("goal"), Some("goal"), 1, 1));
@@ -282,8 +294,8 @@ async fn goal_accepts_a_settled_length_finish_while_prediction_and_prompt_keep_t
         ));
         let service = service(&f, Some(goal::agent()), None);
         assert_eq!(
-            service.steer(request(&f.id, None)).await.as_deref(),
-            Some("Inspect the migration next.")
+            service.steer(request(&f.id, None)).await,
+            SteerDecision::continue_with("Inspect the migration next.")
         );
         assert!(
             f.prediction()
@@ -304,6 +316,105 @@ async fn goal_accepts_a_settled_length_finish_while_prediction_and_prompt_keep_t
                 .await
                 .is_none()
         );
+    })
+    .await;
+}
+
+#[compio::test]
+async fn adaptive_goal_steer_parses_structured_decision_and_surfaces_tool_outcomes_clarification_and_escalation()
+ {
+    within(async {
+        let f = Fixture::new(Options {
+            goal: true,
+            user: Some("Initial request".into()),
+            ..Options::default()
+        })
+        .await;
+        let accepted = 10_000u64;
+        let session_id = f.id.as_lossless().clone();
+        f.store
+            .submit(move |tx| {
+                ycoding_store::session::MessageTable::put(
+                    tx,
+                    &ycoding_store::session::Message {
+                        id: "msg_tool_err".into(),
+                        session_id: session_id.clone(),
+                        type_: "assistant".into(),
+                        seq: 10,
+                        time_created: 10_050,
+                        time_updated: 10_060,
+                        data: parse_json(
+                            r#"{"type":"assistant","id":"msg_tool_err","agent":"build","model":{"providerID":"openai","id":"test"},"time":{"created":10050,"completed":10060},"content":[{"type":"tool","id":"call_1","name":"shell","time":{"created":10050,"completed":10060},"state":{"status":"error","input":{"command":"cargo test"},"structured":{},"content":[],"error":{"type":"tool.timeout","message":"timed out after 60s"}}}]}"#,
+                        )
+                        .unwrap(),
+                    },
+                )?;
+                ycoding_store::session::MessageTable::put(
+                    tx,
+                    &ycoding_store::session::Message {
+                        id: "msg_goal_prev".into(),
+                        session_id: session_id.clone(),
+                        type_: "synthetic".into(),
+                        seq: 11,
+                        time_created: 10_070,
+                        time_updated: 10_070,
+                        data: parse_json(
+                            r#"{"type":"synthetic","id":"msg_goal_prev","description":"Goal · steer","text":"Run the migration check.","metadata":{"autonomy":{"goal":true,"iteration":1,"intervention":"continue"}},"time":{"created":10070}}"#,
+                        )
+                        .unwrap(),
+                    },
+                )?;
+                ycoding_store::session::MessageTable::put(
+                    tx,
+                    &ycoding_store::session::Message {
+                        id: "msg_user_clarify".into(),
+                        session_id,
+                        type_: "user".into(),
+                        seq: 12,
+                        time_created: 10_100,
+                        time_updated: 10_100,
+                        data: parse_json(
+                            r#"{"type":"user","id":"msg_user_clarify","text":"Work in a separate worktree instead.","time":{"created":10100}}"#,
+                        )
+                        .unwrap(),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        f.provider.reply(Reply::Text(
+            "KIND: realign\nFOCUS: target worktree\nDIRECTIVE: Switch edits into the requested worktree and inspect the timed-out test before rerunning."
+                .into(),
+        ));
+        let mut req = request(&f.id, Some("Trying again on main."));
+        req.goal.accepted = Some(accepted);
+        req.goal.supervision = Some(GoalSupervision {
+            last_kind: Some(InterventionKind::Continue),
+            last_focus: Some("migration check".into()),
+            last_directive: Some("Run the migration check.".into()),
+            last_condition: Some("cond_a".into()),
+            repeat_count: 1,
+            suppressed_condition: None,
+            suppressed_reason: None,
+        });
+        let service = service(&f, Some(goal::agent()), None);
+        let decision = service.steer(req).await.unwrap();
+        assert_eq!(
+            decision,
+            SteerDecision {
+                kind: InterventionKind::Realign,
+                focus: Some("target worktree".into()),
+                text: "Switch edits into the requested worktree and inspect the timed-out test before rerunning.".into(),
+            }
+        );
+        let sent = message(&f, 0);
+        assert!(sent.contains("Prior Goal intervention (Goal · steer): Run the migration check."), "{sent}");
+        assert!(sent.contains("Recent tool outcomes:\n- shell: error (tool.timeout: timed out after 60s) [requires reconciliation before retry]"), "{sent}");
+        assert!(sent.contains("Latest user clarification (supersedes prior assumptions and steers): Work in a separate worktree instead."), "{sent}");
+        assert!(sent.contains("Previous Goal intervention: Goal · steer [focus: migration check] (repeat #1 on unchanged evidence) — Run the migration check."), "{sent}");
+        assert!(sent.contains("Escalation: The prior intervention repeated without changing evidence."), "{sent}");
     })
     .await;
 }

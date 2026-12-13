@@ -781,6 +781,17 @@ export function reconcilePendingInputs(view: SessionView, pending: readonly Remo
 const memberEventKinds = ["completed", "failed", "interrupted", "question", "permission", "review", "escalated"] as const
 export type MemberEventKind = (typeof memberEventKinds)[number]
 
+const goalInterventionLabels = new Map<string, string>([
+  ["verify", "Goal · Verify"],
+  ["challenge_assumption", "Goal · Challenge assumption"],
+  ["change_strategy", "Goal · Change strategy"],
+  ["realign", "Goal · Realign"],
+  ["correct", "Goal · Correct"],
+  ["reconcile", "Goal · Reconcile"],
+  ["wait", "Goal · Waiting"],
+  ["continue", "Goal · steer"],
+])
+
 export function classifySyntheticNotice(message: RemoteMessageView):
   | { readonly kind: "subagent"; readonly label: string; readonly status: "completed" | "failed" | "waiting" | "updated"; readonly excerpt?: string }
   | { readonly kind: "completion"; readonly label: string; readonly status: string; readonly description: string }
@@ -812,11 +823,15 @@ export function classifySyntheticNotice(message: RemoteMessageView):
   }
   const autonomy = isRecord(metadata?.autonomy) ? metadata.autonomy : undefined
   if (autonomy?.goal === true || message.id.startsWith("msg_goal_")) {
+    const description = typeof message.description === "string" ? message.description.trim() : ""
+    const intervention = typeof autonomy?.intervention === "string" ? goalInterventionLabels.get(autonomy.intervention) : undefined
     const label = autonomy?.restart === true || message.description === "Goal · restart" || (message.id.startsWith("msg_goal_") && autonomy === undefined && message.description === undefined)
       ? "Goal · restart"
       : autonomy?.recovery !== undefined || message.description === "Goal · recovery"
         ? "Goal · recovery"
-        : "Goal · steer"
+        : description.startsWith("Goal · ") && description.length > "Goal · ".length
+          ? description
+          : intervention ?? "Goal · steer"
     return { kind: "goal", label, text: message.text }
   }
   return undefined

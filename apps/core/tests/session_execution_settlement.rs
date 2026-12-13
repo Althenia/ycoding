@@ -11,7 +11,9 @@ use std::{
 use ycoding_core::{
     job,
     session::{
-        autonomy::{self, Goal, GoalChange, GoalStatus, Steer, SteerFuture, SteerRequest},
+        autonomy::{
+            self, Goal, GoalChange, GoalStatus, Steer, SteerDecision, SteerFuture, SteerRequest,
+        },
         execution::{Execution, Locations, Runner},
         orchestration::{self, Launch},
         pending::Request,
@@ -600,7 +602,7 @@ async fn goal(id: &session::Id) {
         .unwrap();
     WORLD.scripts.generation.lock().unwrap().insert(
         id.clone(),
-        Arc::new(|_| Box::pin(async { Some("next".into()) })),
+        Arc::new(|_| Box::pin(async { SteerDecision::continue_with("next") })),
     );
 }
 
@@ -1029,7 +1031,7 @@ async fn stop_replace_and_resume_fence_a_steer_calculated_during_settlement() {
                 Box::pin(async move {
                     signal.add_permits(1);
                     held.acquire(1).await.unwrap().forget();
-                    Some("late".into())
+                    SteerDecision::continue_with("late")
                 })
             }),
         );

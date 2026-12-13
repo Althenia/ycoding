@@ -93,7 +93,9 @@ impl ycoding_core::session::autonomy::Steer for Steers {
             .unwrap()
             .get_mut(&request.session_id)
             .and_then(std::collections::VecDeque::pop_front);
-        Box::pin(async move { reply })
+        Box::pin(async move {
+            reply.and_then(|text| ycoding_core::session::autonomy::SteerDecision::parse(&text))
+        })
     }
 }
 

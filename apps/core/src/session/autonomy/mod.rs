@@ -7,15 +7,16 @@ mod state;
 pub mod verification;
 
 pub use continuation::{
-    Error as ContinuationError, Steer, SteerFuture, SteerRequest, continue_after_restart,
-    continue_goal,
+    Error as ContinuationError, Steer, SteerDecision, SteerFuture, SteerRequest,
+    continue_after_restart, continue_goal,
 };
 pub(crate) use continuation::{prepare_continuation, prepare_failure};
 pub use defaults::{Defaults, DefaultsChange, Refusal};
 pub use defer::Origin;
 pub(crate) use defer::{inbox, release_removed};
 pub use goal_state::{
-    FailureCause, GoalFailure, GoalPhase, GoalRecovery, GoalRework, GoalWait, RecoverySeen,
+    FailureCause, GoalFailure, GoalPhase, GoalRecovery, GoalRework, GoalSupervision, GoalWait,
+    InterventionKind, RecoverySeen,
 };
 pub use service::{Applied, Changes, Error, Resolved, Service, Snapshot};
 pub(crate) use service::{effective_in, inherited_in, inherited_in_tx};

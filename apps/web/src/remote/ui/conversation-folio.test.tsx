@@ -230,6 +230,22 @@ test("non-steer synthetic notices keep their notice or system rendering", () => 
   }
 })
 
+test("adaptive Goal intervention renders its label without falling back to steer", () => {
+  const realign: RemoteMessageView = {
+    kind: "synthetic",
+    id: "msg_goal_realign",
+    description: "Goal · Realign",
+    text: "Resume from verified state.",
+    metadata: { autonomy: { goal: true, iteration: 2, intervention: "realign" } },
+    created: 3,
+  }
+  const html = render(() => <MessageRow message={() => realign} />)
+  expect(html).toContain("transcript-notice--goal")
+  expect(html).toContain("Goal · Realign")
+  expect(html).toContain("Resume from verified state.")
+  expect(html).not.toContain("Goal · steer")
+})
+
 test("a recall message renders as one collapsed disclosure from the recorded entry", () => {
   const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_1", created: 3, data: { sessionID: "ses_a", key: "k", trigger: "compaction", methods: ["rrf"], outcome: "restored", elapsedMs: 9, injectedTokens: 80, items: [{ kind: "skill", id: "rust-build", stage: "restored", method: "rrf", reason: "", source: { id: "skill:project/rust-build", revision: "pav_1" } }] } }]).entries[0]!
   const html = render(() => <MessageRow message={() => ({ kind: "recall", id: "recall_1", entry, created: 3 })} />)

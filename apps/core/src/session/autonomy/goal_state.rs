@@ -166,6 +166,150 @@ impl DomainDecode for GoalRecovery {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterventionKind {
+    Continue,
+    Verify,
+    ChallengeAssumption,
+    ChangeStrategy,
+    Realign,
+    Correct,
+    Reconcile,
+    Wait,
+}
+
+impl InterventionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Verify => "verify",
+            Self::ChallengeAssumption => "challenge_assumption",
+            Self::ChangeStrategy => "change_strategy",
+            Self::Realign => "realign",
+            Self::Correct => "correct",
+            Self::Reconcile => "reconcile",
+            Self::Wait => "wait",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "continue" | "steer" => Some(Self::Continue),
+            "verify" => Some(Self::Verify),
+            "challenge_assumption" => Some(Self::ChallengeAssumption),
+            "change_strategy" => Some(Self::ChangeStrategy),
+            "realign" => Some(Self::Realign),
+            "correct" => Some(Self::Correct),
+            "reconcile" => Some(Self::Reconcile),
+            "wait" | "waiting" => Some(Self::Wait),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Continue => "Goal · steer",
+            Self::Verify => "Goal · Verify",
+            Self::ChallengeAssumption => "Goal · Challenge assumption",
+            Self::ChangeStrategy => "Goal · Change strategy",
+            Self::Realign => "Goal · Realign",
+            Self::Correct => "Goal · Correct",
+            Self::Reconcile => "Goal · Reconcile",
+            Self::Wait => "Goal · Waiting",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GoalSupervision {
+    pub last_kind: Option<InterventionKind>,
+    pub last_focus: Option<LosslessString>,
+    pub last_directive: Option<LosslessString>,
+    pub last_condition: Option<LosslessString>,
+    pub repeat_count: u64,
+    pub suppressed_condition: Option<LosslessString>,
+    pub suppressed_reason: Option<LosslessString>,
+}
+
+impl GoalSupervision {
+    pub fn bound_text(text: &str, max_units: usize) -> LosslessString {
+        let trimmed = text.trim();
+        let bounded: Vec<u16> = trimmed.encode_utf16().take(max_units).collect();
+        LosslessString::from(String::from_utf16_lossy(&bounded))
+    }
+
+    pub fn cleared_suppression(&self) -> Self {
+        Self {
+            suppressed_condition: None,
+            suppressed_reason: None,
+            ..self.clone()
+        }
+    }
+}
+
+impl DomainEncode for GoalSupervision {
+    fn encode(&self) -> JsonValue {
+        ObjectEncoder::new()
+            .optional(
+                "lastKind",
+                &self
+                    .last_kind
+                    .map(|kind| LosslessString::from(kind.as_str())),
+            )
+            .optional("lastFocus", &self.last_focus)
+            .optional("lastDirective", &self.last_directive)
+            .optional("lastCondition", &self.last_condition)
+            .field("repeatCount", &(self.repeat_count as f64))
+            .optional("suppressedCondition", &self.suppressed_condition)
+            .optional("suppressedReason", &self.suppressed_reason)
+            .finish()
+    }
+}
+
+impl DomainDecode for GoalSupervision {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        let object = ObjectDecoder::new(value, path)?;
+        let last_kind = match object.optional::<LosslessString>("lastKind")? {
+            None => None,
+            Some(kind) => Some(kind.as_str().and_then(InterventionKind::parse).ok_or_else(
+                || {
+                    path.key("lastKind")
+                        .error(ycoding_schema::DecodeErrorKind::Expected(
+                            "known intervention kind",
+                        ))
+                },
+            )?),
+        };
+        let repeat_count = match object.optional::<f64>("repeatCount")? {
+            None => 0,
+            Some(count) => non_negative_count(count, path, "repeatCount")?,
+        };
+        Ok(Self {
+            last_kind,
+            last_focus: object.optional("lastFocus")?,
+            last_directive: object.optional("lastDirective")?,
+            last_condition: object.optional("lastCondition")?,
+            repeat_count,
+            suppressed_condition: object.optional("suppressedCondition")?,
+            suppressed_reason: object.optional("suppressedReason")?,
+        })
+    }
+}
+
+fn non_negative_count(count: f64, path: &JsonPath, key: &str) -> Result<u64, DecodeError> {
+    if !count.is_finite() || count.fract() != 0.0 || !(0.0..=9007199254740991.0).contains(&count) {
+        return Err(path
+            .key(key)
+            .error(ycoding_schema::DecodeErrorKind::NumberRange {
+                minimum: 0.0,
+                maximum: 9007199254740991.0,
+                integer: true,
+            }));
+    }
+    Ok(count as u64)
+}
+
 fn positive_count(object: &ObjectDecoder<'_>, path: &JsonPath) -> Result<u64, DecodeError> {
     let count: f64 = object.field("count")?;
     if !count.is_finite() || count.fract() != 0.0 || !(1.0..=9007199254740991.0).contains(&count) {

@@ -1,4 +1,6 @@
-use super::goal_state::{GoalFailure, GoalPhase, GoalRecovery, GoalRework, GoalWait};
+use super::goal_state::{
+    GoalFailure, GoalPhase, GoalRecovery, GoalRework, GoalSupervision, GoalWait,
+};
 use crate::session::prompt_cache::{canonical_json, sha256};
 use ycoding_schema::{DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString};
 
@@ -49,6 +51,7 @@ pub struct Goal {
     pub stalls: Option<u64>,
     pub failure: Option<GoalFailure>,
     pub recovery: Option<GoalRecovery>,
+    pub supervision: Option<GoalSupervision>,
     pub accepted: Option<u64>,
 }
 
@@ -69,6 +72,7 @@ impl Goal {
             stalls: None,
             failure: None,
             recovery: None,
+            supervision: None,
             accepted: None,
         }
     }
@@ -87,6 +91,13 @@ impl Goal {
         }
         if self.wait.is_some() {
             return GoalPhase::Waiting;
+        }
+        if self
+            .supervision
+            .as_ref()
+            .is_some_and(|supervision| supervision.suppressed_condition.is_some())
+        {
+            return GoalPhase::Stalled;
         }
         if self
             .rework_open
@@ -139,6 +150,47 @@ impl Goal {
                     "; waiting for a changed condition"
                 }
             ));
+        }
+        if let Some(supervision) = &self.supervision {
+            if let Some(kind) = supervision.last_kind {
+                let focus = supervision
+                    .last_focus
+                    .as_ref()
+                    .and_then(|value| value.to_utf8().ok())
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| format!(" [focus: {value}]"))
+                    .unwrap_or_default();
+                let repeat = if supervision.repeat_count > 0 {
+                    format!(
+                        " (repeat #{} on unchanged evidence)",
+                        supervision.repeat_count
+                    )
+                } else {
+                    String::new()
+                };
+                let directive = supervision
+                    .last_directive
+                    .as_ref()
+                    .and_then(|value| value.to_utf8().ok())
+                    .filter(|value| !value.trim().is_empty())
+                    .map(|value| format!(" — {value}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "Previous Goal intervention: {}{focus}{repeat}{directive}",
+                    kind.label()
+                ));
+            }
+            if supervision.suppressed_condition.is_some() {
+                let reason = supervision
+                    .suppressed_reason
+                    .as_ref()
+                    .and_then(|value| value.to_utf8().ok())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        "waiting for new user input, tool outcome, or state change".into()
+                    });
+                lines.push(format!("Supervision hold (stalled): {reason}"));
+            }
         }
         lines.join("\n")
     }
@@ -548,6 +600,7 @@ impl State {
                     failure: None,
                     wait: None,
                     recovery: None,
+                    supervision: None,
                     phase: None,
                     ..goal.with_status(GoalStatus::Active)
                 }),
@@ -590,12 +643,31 @@ impl State {
 
     pub fn advance(&self) -> Option<Self> {
         let goal = self.active_goal()?;
-        Some(self.with_goal(Goal {
+        let mut next = Goal {
             iteration: goal.iteration + 1,
             failure: None,
             wait: None,
+            supervision: goal
+                .supervision
+                .as_ref()
+                .map(GoalSupervision::cleared_suppression),
             ..goal.clone()
-        }))
+        };
+        next.normalize_phase();
+        Some(self.with_goal(next))
+    }
+
+    pub fn advance_with_supervision(&self, supervision: GoalSupervision) -> Option<Self> {
+        let goal = self.active_goal()?;
+        let mut next = Goal {
+            iteration: goal.iteration + 1,
+            failure: None,
+            wait: None,
+            supervision: Some(supervision),
+            ..goal.clone()
+        };
+        next.normalize_phase();
+        Some(self.with_goal(next))
     }
 
     pub fn change(&self, goal: Option<&GoalChange>) -> Option<Self> {
@@ -672,6 +744,7 @@ impl State {
                 "Record reopened work with goal rework, naming the unit and failing evidence. Resolve it only after rerunning its check successfully. Rework does not spend a no-progress attempt.".into(),
                 "Complete the active goal and verify its outcome. Resolve routine implementation choices within the authorized scope rather than requesting repeated confirmation.".into(),
                 "Preserve actual constraints.".into(),
+                "Distinguish explicit user requirements and clarifications from working-agent assumptions; reconcile timed-out or unknown tool effects before retrying.".into(),
                 match self.answers {
                     DecisionMode::Auto => "Answers are Auto for this Session: pending questions are answered for you, and those answers are this Session's answers. Act on them as given and continue toward the goal.",
                     DecisionMode::ApproveForMe => "Answers are Approve for me for this Session: a reviewer model evaluates pending questions and answers when safe and clear, escalating to the user on risk or uncertainty.",
@@ -745,6 +818,9 @@ fn encode_goal(goal: &Goal) -> JsonValue {
     }
     if let Some(recovery) = &goal.recovery {
         object.insert("recovery".into(), recovery.encode());
+    }
+    if let Some(supervision) = &goal.supervision {
+        object.insert("supervision".into(), supervision.encode());
     }
     if let Some(accepted) = goal.accepted {
         object.insert("accepted".into(), JsonValue::Number(accepted as f64));
@@ -844,6 +920,11 @@ fn decode_goal(value: &JsonValue) -> Option<Goal> {
         recovery: object
             .get(&"recovery".into())
             .map(GoalRecovery::decode)
+            .transpose()
+            .ok()?,
+        supervision: object
+            .get(&"supervision".into())
+            .map(GoalSupervision::decode)
             .transpose()
             .ok()?,
         accepted: optional_integer(object, "accepted")?,

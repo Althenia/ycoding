@@ -643,13 +643,17 @@ async fn execution_mode_defaults_to_sandboxed_propagates_to_children_and_records
 
 mod continuation {
     use super::{DecisionMode, goal, id, modes, support};
+    use std::collections::VecDeque;
     use std::sync::Mutex;
     use ycoding_core::session::{
-        autonomy::{Goal, GoalStatus, Service, Steer, SteerFuture, SteerRequest, continue_goal},
+        autonomy::{
+            Goal, GoalPhase, GoalStatus, GoalSupervision, InterventionKind, Service, State, Steer,
+            SteerDecision, SteerFuture, SteerRequest, continue_goal,
+        },
         prompt_cache::sha256,
         store,
     };
-    use ycoding_schema::{session_message, stringify_json};
+    use ycoding_schema::{parse_json, session_message, stringify_json};
 
     struct Fixed {
         text: Option<&'static str>,
@@ -667,7 +671,7 @@ mod continuation {
                 if let Some(service) = &self.stop_during {
                     service.stop(&request.session_id).await.unwrap();
                 }
-                self.text.map(str::to_owned)
+                self.text.and_then(SteerDecision::parse)
             })
         }
     }
@@ -715,7 +719,7 @@ mod continuation {
         let data = stringify_json(&first.data);
         assert!(data.contains("Run the tests next.") && data.contains("Goal · steer"));
         assert!(
-            data.contains(r#""autonomy":{"goal":true,"iteration":1}"#),
+            data.contains(r#""autonomy":{"goal":true,"iteration":1,"intervention":"continue"}"#),
             "{data}"
         );
         assert_eq!(
@@ -906,5 +910,313 @@ mod continuation {
         let state = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
         assert_eq!((state.status, state.iteration), (GoalStatus::Stopped, 0));
         assert!(sessions.pending_list(&id("ses_one")).unwrap().is_empty());
+    }
+
+    struct ScriptedSteer {
+        replies: Mutex<VecDeque<Option<String>>>,
+        calls: Mutex<usize>,
+    }
+
+    impl ScriptedSteer {
+        fn new(replies: Vec<Option<&str>>) -> Self {
+            Self {
+                replies: Mutex::new(
+                    replies
+                        .into_iter()
+                        .map(|reply| reply.map(str::to_owned))
+                        .collect(),
+                ),
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+    }
+
+    impl Steer for ScriptedSteer {
+        fn steer(&self, _request: SteerRequest) -> SteerFuture<'_> {
+            *self.calls.lock().unwrap() += 1;
+            let reply = self.replies.lock().unwrap().pop_front().flatten();
+            Box::pin(async move { reply.and_then(|text| SteerDecision::parse(&text)) })
+        }
+    }
+
+    #[test]
+    fn steer_decision_parses_structured_json_wait_plain_text_and_rejects_empty() {
+        let structured = SteerDecision::parse(
+            "KIND: challenge_assumption\nFOCUS: missing fixture\nDIRECTIVE: Verify the database seed directly.\nDo not assume it is absent.",
+        )
+        .unwrap();
+        assert_eq!(structured.kind, InterventionKind::ChallengeAssumption);
+        assert_eq!(structured.focus.as_deref(), Some("missing fixture"));
+        assert_eq!(
+            structured.text,
+            "Verify the database seed directly. Do not assume it is absent."
+        );
+
+        let json = SteerDecision::parse(
+            "```json\n{\"kind\":\"change_strategy\",\"focus\":\"flaky check\",\"directive\":\"Isolate the failing unit test.\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(json.kind, InterventionKind::ChangeStrategy);
+        assert_eq!(json.focus.as_deref(), Some("flaky check"));
+        assert_eq!(json.text, "Isolate the failing unit test.");
+
+        let wait_minimal = SteerDecision::parse("KIND: wait\nFOCUS: external token").unwrap();
+        assert_eq!(wait_minimal.kind, InterventionKind::Wait);
+        assert_eq!(wait_minimal.focus.as_deref(), Some("external token"));
+        assert_eq!(wait_minimal.text, "external token");
+
+        let plain = SteerDecision::parse("  Inspect\n the migration\t next. ").unwrap();
+        assert_eq!(plain.kind, InterventionKind::Continue);
+        assert_eq!(plain.focus, None);
+        assert_eq!(plain.text, "Inspect the migration next.");
+
+        assert!(SteerDecision::parse("   \n\t ").is_none());
+        assert!(SteerDecision::parse("KIND: continue\nDIRECTIVE:   ").is_none());
+    }
+
+    #[test]
+    fn goal_supervision_round_trips_and_decodes_legacy_goals_without_supervision() {
+        let legacy = parse_json(
+            r#"{"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual","goal":{"text":"Ship it","status":"active","iteration":1,"noProgress":0,"maxNoProgress":3}}"#,
+        )
+        .unwrap();
+        let decoded = State::read(Some(&legacy));
+        let legacy_goal = decoded.goal.as_ref().unwrap();
+        assert!(legacy_goal.supervision.is_none());
+        assert_eq!(legacy_goal.phase(), GoalPhase::Active);
+        assert_eq!(
+            legacy_goal.describe(),
+            "Goal phase: active; rework 0; stalled units stopped 0; no progress 0/3"
+        );
+
+        let mut state = decoded;
+        state.goal.as_mut().unwrap().supervision = Some(GoalSupervision {
+            last_kind: Some(InterventionKind::Realign),
+            last_focus: Some("worktree".into()),
+            last_directive: Some("Switch to worktree.".into()),
+            last_condition: Some("cond_1".into()),
+            repeat_count: 2,
+            suppressed_condition: Some("cond_1".into()),
+            suppressed_reason: Some("Waiting for new input.".into()),
+        });
+        let round_trip = State::read(Some(&state.encode()));
+        assert_eq!(round_trip, state);
+        let supervised = round_trip.goal.as_ref().unwrap();
+        assert_eq!(supervised.phase(), GoalPhase::Stalled);
+        let described = supervised.describe();
+        assert!(described.contains("Previous Goal intervention: Goal · Realign [focus: worktree] (repeat #2 on unchanged evidence) — Switch to worktree."), "{described}");
+        assert!(
+            described.contains("Supervision hold (stalled): Waiting for new input."),
+            "{described}"
+        );
+    }
+
+    #[compio::test]
+    async fn paired_replay_unchanged_evidence_suppresses_loops_and_user_clarification_realigns() {
+        let store = support::store();
+        let autonomy = Service::new(store.client());
+        let sessions = store::Service::new(store.client());
+        autonomy
+            .set_goal(&id("ses_one"), goal("Ship adaptive steering"))
+            .await
+            .unwrap();
+        let steer = ScriptedSteer::new(vec![
+            Some("KIND: continue\nFOCUS: run checks\nDIRECTIVE: Run cargo test."),
+            Some("KIND: continue\nFOCUS: run checks\nDIRECTIVE: Run cargo test."),
+            Some("KIND: continue\nFOCUS: run checks\nDIRECTIVE: Run cargo test."),
+            Some(
+                "KIND: realign\nFOCUS: worktree\nDIRECTIVE: Move edits to the requested worktree.",
+            ),
+        ]);
+
+        let first = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stringify_json(&first.pending.data).contains("Goal · steer"));
+        let g1 = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+        assert_eq!(
+            (g1.iteration, g1.no_progress, g1.phase()),
+            (1, 0, GoalPhase::Active)
+        );
+        assert_eq!(g1.supervision.as_ref().unwrap().repeat_count, 0);
+
+        let second = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(second.pending.id, first.pending.id);
+        let g2 = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+        assert_eq!(
+            (g2.iteration, g2.no_progress, g2.phase()),
+            (2, 0, GoalPhase::Active)
+        );
+        assert_eq!(g2.supervision.as_ref().unwrap().repeat_count, 1);
+
+        let third = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap();
+        assert!(third.is_none());
+        assert_eq!(steer.calls(), 3);
+        let g3 = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+        assert_eq!(
+            (g3.iteration, g3.no_progress, g3.phase()),
+            (2, 0, GoalPhase::Stalled)
+        );
+        assert!(
+            g3.supervision
+                .as_ref()
+                .unwrap()
+                .suppressed_condition
+                .is_some()
+        );
+
+        let fourth = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap();
+        assert!(fourth.is_none());
+        assert_eq!(steer.calls(), 3);
+
+        store
+            .submit(|tx| {
+                ycoding_store::session::AdmissionReceiptTable::put(
+                    tx,
+                    &ycoding_store::session::AdmissionReceipt {
+                        id: "msg_user_clarify".into(),
+                        session_id: "ses_one".into(),
+                        type_: "user".into(),
+                        delivery: Some("steer".into()),
+                        admitted_seq: 42,
+                        time_created: 20,
+                        text_digest: None,
+                        input_origin: None,
+                        coordination_group_id: None,
+                        notice_source: None,
+                        notice_group_id: None,
+                        notice_member_session_id: None,
+                        notice_member_sequence: None,
+                        caused_by: None,
+                        goal_decision: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let realigned = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(steer.calls(), 4);
+        let payload = stringify_json(&realigned.pending.data);
+        assert!(payload.contains("Goal · Realign"), "{payload}");
+        assert!(payload.contains(r#""intervention":"realign""#), "{payload}");
+        assert!(payload.contains(r#""focus":"worktree""#), "{payload}");
+        let g4 = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+        assert_eq!(
+            (g4.iteration, g4.no_progress, g4.phase()),
+            (3, 0, GoalPhase::Active)
+        );
+        let sup = g4.supervision.as_ref().unwrap();
+        assert_eq!(sup.last_kind, Some(InterventionKind::Realign));
+        assert_eq!(sup.repeat_count, 0);
+        assert!(sup.suppressed_condition.is_none());
+    }
+
+    #[compio::test]
+    async fn incremental_read_only_tool_progress_is_never_falsely_suppressed() {
+        let store = support::store();
+        let autonomy = Service::new(store.client());
+        let sessions = store::Service::new(store.client());
+        autonomy
+            .set_goal(&id("ses_one"), goal("Audit modules"))
+            .await
+            .unwrap();
+        let steer = fixed(Some("Inspect the next module."));
+
+        for step in 1..=4 {
+            let msg_id = format!("msg_read_{step}");
+            let path = format!("src/mod_{step}.rs");
+            let body = format!("module {step} content");
+            store
+                .submit(move |tx| {
+                    ycoding_store::session::MessageTable::put(
+                        tx,
+                        &ycoding_store::session::Message {
+                            id: msg_id.as_str().into(),
+                            session_id: "ses_one".into(),
+                            type_: "assistant".into(),
+                            seq: step as i64 * 10,
+                            time_created: step as i64 * 10,
+                            time_updated: step as i64 * 10,
+                            data: parse_json(&format!(
+                                r#"{{"type":"assistant","id":"{msg_id}","agent":"build","model":{{"providerID":"openai","id":"test"}},"time":{{"created":{t},"completed":{t}}},"content":[{{"type":"tool","id":"call_{step}","name":"read","time":{{"created":{t},"completed":{t}}},"state":{{"status":"completed","input":{{"path":"{path}"}},"structured":{{}},"content":[{{"type":"text","text":"{body}"}}]}}}}]}}"#,
+                                t = step * 10
+                            ))
+                            .unwrap(),
+                        },
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+
+            let admitted = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+                .await
+                .unwrap();
+            assert!(admitted.is_some(), "step {step} should not be suppressed");
+            let current = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+            assert_eq!(current.iteration, step as u64);
+            assert_eq!(current.phase(), GoalPhase::Active);
+            assert_eq!(current.supervision.as_ref().unwrap().repeat_count, 0);
+        }
+    }
+
+    #[compio::test]
+    async fn explicit_wait_intervention_suppresses_without_advancing_iteration_or_no_progress() {
+        let store = support::store();
+        let autonomy = Service::new(store.client());
+        let sessions = store::Service::new(store.client());
+        autonomy
+            .set_goal(&id("ses_one"), goal("Deploy release"))
+            .await
+            .unwrap();
+        let steer = ScriptedSteer::new(vec![
+            Some(
+                "KIND: wait\nFOCUS: target environment\nDIRECTIVE: Wait for the user to confirm the target environment.",
+            ),
+            Some("KIND: continue\nDIRECTIVE: Should not be called on unchanged evidence."),
+        ]);
+
+        let first = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap();
+        assert!(first.is_none());
+        assert_eq!(steer.calls(), 1);
+        let g1 = autonomy.get(&id("ses_one")).unwrap().goal.unwrap();
+        assert_eq!(
+            (g1.iteration, g1.no_progress, g1.phase()),
+            (0, 0, GoalPhase::Stalled)
+        );
+        let sup = g1.supervision.as_ref().unwrap();
+        assert!(sup.suppressed_condition.is_some());
+        assert_eq!(
+            sup.suppressed_reason.as_ref().and_then(|s| s.as_str()),
+            Some("Wait for the user to confirm the target environment.")
+        );
+        assert!(sessions.pending_list(&id("ses_one")).unwrap().is_empty());
+
+        let second = continue_goal(&autonomy, &sessions, &steer, &id("ses_one"), None, false)
+            .await
+            .unwrap();
+        assert!(second.is_none());
+        assert_eq!(steer.calls(), 1);
     }
 }

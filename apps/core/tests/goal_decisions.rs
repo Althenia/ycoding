@@ -1848,7 +1848,7 @@ impl autonomy::Steer for RestartSteer {
     fn steer(&self, _request: autonomy::SteerRequest) -> autonomy::SteerFuture<'_> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let text = self.1;
-        Box::pin(async move { text.map(str::to_owned) })
+        Box::pin(async move { text.and_then(autonomy::SteerDecision::parse) })
     }
 }
 

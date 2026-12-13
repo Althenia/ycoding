@@ -1638,3 +1638,37 @@ fn msg_goal_restart_continuation_is_labeled_in_transcript_and_pending() {
         "{pending}"
     );
 }
+
+#[test]
+fn msg_goal_adaptive_intervention_is_labeled_in_transcript_and_pending() {
+    let size = (110, 34);
+    let mut app = live_session();
+    sync_live_session(&mut app, 4, false, Vec::new());
+    app.transcript.messages.push(json!({
+        "id": "msg_goal_realign",
+        "type": "synthetic",
+        "description": "Goal · Realign",
+        "text": "Resume from verified state.",
+        "metadata": {"autonomy": {"goal": true, "iteration": 2, "intervention": "realign"}},
+        "time": {"created": 10}
+    }));
+    let rendered = screen(&app, size);
+    assert!(rendered.contains("Goal · Realign"), "{rendered}");
+    assert!(
+        rendered.contains("Resume from verified state."),
+        "{rendered}"
+    );
+    app.transcript.pending.push(json!({
+        "id": "msg_goal_realign_pending",
+        "type": "synthetic",
+        "delivery": "steer",
+        "data": {
+            "description": "Goal · Realign",
+            "text": "Resume from verified state.",
+            "metadata": {"autonomy": {"goal": true, "iteration": 2, "intervention": "realign"}}
+        }
+    }));
+    app.open_pending();
+    let pending = screen(&app, size);
+    assert!(pending.contains("steer · Goal · Realign"), "{pending}");
+}

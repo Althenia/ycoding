@@ -5,7 +5,7 @@
 ## Owns
 
 - Category modes (`manual`, `approve_for_me`, `auto`) for `permissions`, `guardrails` and `answers`, root-family `execution` mode (`sandboxed` default or `full_access`), inheritance (`auto` > `approve_for_me` > `manual` for permissions and answers; root choice for guardrails) and saved defaults (`autonomy.defaults`).
-- Goal state, the no-progress budget (default 3, minimum 1), phases `waiting`, `rework` and `stalled`, and failure and recovery records.
+- Goal state, the no-progress budget (default 3, minimum 1), phases `waiting`, `rework` and `stalled`, bounded `GoalSupervision` state (`InterventionKind`, focus, directive excerpt, condition digest, repeat count, suppression hold), and failure and recovery records.
 - Defer, Goal continuation, and the required checks extracted from a Goal objective (`verification.rs`).
 
 It does not own permission or guardrail decisions (`../../tools/policy`, `../../process`), the Goal helper call (`../goal.rs`), the decision loop for routine requests (`../goal_decisions.rs`, `../goal_decisions/`) or the review box (`../review.rs`, `../review_fold.rs`).
@@ -16,13 +16,13 @@ It does not own permission or guardrail decisions (`../../tools/policy`, `../../
 | --- | --- |
 | `state.rs` | `State`, `Goal`, `GoalStatus`, `DecisionMode`, `ExecutionMode`, effective-mode helpers (`can_auto_permission`, `can_auto_guardrail`, `can_auto_answer`, `can_review_permission`, `can_review_guardrail`, `can_review_answer`). |
 | `service.rs` | Durable read and write of autonomy state, revisions, generations, inheritance. |
-| `goal_state.rs` | Phases, waits, rework, failure and recovery records. |
-| `continuation.rs` | `continue_goal`, `prepare_continuation`, `prepare_failure`, `continue_after_restart`, the `Steer` trait. |
+| `goal_state.rs` | Phases, waits, rework, `GoalSupervision`, `InterventionKind`, failure and recovery records. |
+| `continuation.rs` | `continue_goal`, `prepare_continuation`, `prepare_failure`, `continue_after_restart`, `SteerDecision`, progress-aware loop-prevention suppression, the `Steer` trait. |
 | `defaults.rs`, `defer.rs`, `verification.rs` | Saved defaults, root-family defer and execution transitions, required-check extraction and the latest-edit verification gate. |
 
 ## Rules
 
-- Continuation runs when an execution drain settles and waits while a child task, an open family review or an active shell exists. At managed startup, `continue_after_restart` admits one `Goal · restart` continuation for an interrupted or input-holding active-Goal root, keyed on the interruption or input, without advancing the iteration or no-progress count ([goal restart continuation](../../../../../docs/runtime.md#goal-restart-continuation)).
+- Continuation runs when an execution drain settles and waits while a child task, an open family review or an active shell exists. Progress-aware loop prevention computes a condition digest from non-goal admissions, autonomy state, mutating tool completions, and normalized distinct read-only/shell tool outcomes: repeating an intervention against unchanged evidence escalates once and then suppresses redundant continuation admissions (`stalled` hold without advancing `iteration` or spending `no_progress`) until non-goal input, new tool evidence, or state changes; an explicit `wait` decision enters the same hold directly. At managed startup, `continue_after_restart` admits one `Goal · restart` continuation for an interrupted or input-holding active-Goal root, keyed on the interruption or input, without advancing the iteration or no-progress count ([goal restart continuation](../../../../../docs/runtime.md#goal-restart-continuation)).
 - Goal state records `accepted` (epoch ms) on every committed set or resume; other updates keep it.
 - Goal completion is rejected while an owner failure is unresolved, a rework unit is open, a required check is unmet, or the latest completed edit, write or patch in the owner family has no later passing `shell` run.
 - The `goal` tool cannot create or replace a Goal; `/goal` and the goal dialog do.

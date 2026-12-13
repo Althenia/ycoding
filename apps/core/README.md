@@ -1833,14 +1833,20 @@ JSON. `State::goal_reminder` renders the visible goal reminder text.
 
 `autonomy::continue_goal` implements one goal continuation: it returns without
 work unless the goal is active, no shell is active, and no child task is active;
-it asks the `Steer` seam for the next steer text, advances the iteration only at
-the snapshot revision, and admits one synthetic `steer` input whose identifier is
+it asks the `Steer` seam for the next `SteerDecision`, applies progress-aware
+loop prevention against `GoalSupervision` (escalating once on a repeated
+intervention with unchanged evidence and otherwise entering a `stalled`
+suppression hold without advancing `iteration` or spending `no_progress` until
+non-goal input, new tool evidence, or state changes; an explicit `wait`
+decision enters the same hold directly), advances the iteration only at the
+snapshot revision, and admits one synthetic `steer` input whose identifier is
 `msg_goal_<sha256(sessionID NUL iteration)[..24]>`. The caller supplies the
 helper-model `Steer` implementation and the active-shell fact.
 Execution uses the same continuation stages, separating the fenced advance from
 admission so the terminal execution and child-settlement events precede the new
 goal input. `Steer::steer(SteerRequest) -> SteerFuture<'_>` receives the Session ID,
-current goal and latest assistant text; `SteerFuture` resolves to `Option<String>`.
+current goal and latest assistant text; `SteerFuture` resolves to `Option<SteerDecision>`
+(carrying `InterventionKind`, optional normalized `focus`, and directive text).
 `None` leaves the goal unchanged. The host-supplied implementation owns model
 generation, provider settlement validation, and request/usage accounting.
 

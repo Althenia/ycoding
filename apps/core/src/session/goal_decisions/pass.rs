@@ -396,7 +396,35 @@ impl GoalDecisions {
             .and_then(|snapshot| snapshot.state.goal)
             .filter(|goal| goal.is_active())
             .ok_or_else(|| "refused".to_owned())?;
-        let prompt = candidate.goal_prompt(&readable(&goal.text));
+        let clarification = self.0.sessions.recent(owner, 20).ok().and_then(|messages| {
+            messages.into_iter().rev().find_map(|message| {
+                let ycoding_schema::session_message::Info::User(user) = message else {
+                    return None;
+                };
+                if let Some(accepted) = goal.accepted
+                    && (user.time.created.epoch_millis().max(0) as u64) < accepted
+                {
+                    return None;
+                }
+                let text = user.text.to_utf8().ok()?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let bounded: Vec<u16> = trimmed.encode_utf16().take(600).collect();
+                Some(String::from_utf16_lossy(&bounded))
+            })
+        });
+        let focus = goal
+            .supervision
+            .as_ref()
+            .and_then(|supervision| supervision.last_focus.as_ref())
+            .map(readable);
+        let prompt = candidate.goal_prompt(
+            &readable(&goal.text),
+            clarification.as_deref(),
+            focus.as_deref(),
+        );
         let text = self.0.synthesize.synthesize(owner, prompt).await?;
         candidate
             .goal_answer(&text)

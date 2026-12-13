@@ -1,5 +1,5 @@
 use super::{
-    autonomy::{self, SteerFuture, SteerRequest},
+    autonomy::{self, SteerDecision, SteerFuture, SteerRequest},
     helper_generation::{Generate, Request, assistant_text, tail, trim, units},
     store,
 };
@@ -9,7 +9,10 @@ use crate::{
     tools::{code_mode::Cancellation, policy::helper::Role},
 };
 use std::{string::FromUtf16Error, sync::Arc};
-use ycoding_schema::{DomainDecode, location, parse_json, permission, session, session_message};
+use ycoding_schema::{
+    DomainDecode, DomainEncode, JsonValue, location, parse_json, permission, session,
+    session_message,
+};
 
 pub fn agent() -> ycoding_schema::agent::Info {
     let mut info = agent::empty("goal".into());
@@ -90,7 +93,7 @@ impl Service {
         session: &session::Info,
         goal: &autonomy::Goal,
         cancellation: &Cancellation,
-    ) -> Result<String, Error> {
+    ) -> Result<SteerDecision, Error> {
         self.steer_request(
             session,
             SteerRequest {
@@ -110,7 +113,7 @@ impl Service {
         request: SteerRequest,
         phase: &str,
         cancellation: &Cancellation,
-    ) -> Result<String, Error> {
+    ) -> Result<SteerDecision, Error> {
         let latest = match request.latest_assistant_text {
             Some(text) => Some(text),
             None => match self
@@ -136,23 +139,85 @@ impl Service {
             }
             autonomy::DecisionMode::Manual => "disabled",
         };
-        let checked = autonomy::verification::verification(
-            &self
-                .store
-                .recent(&session.id, 40)
-                .map_err(|_| Error::CalculationFailed)?,
-        );
+        let recent = self
+            .store
+            .recent(&session.id, 40)
+            .map_err(|_| Error::CalculationFailed)?;
+        let checked = autonomy::verification::verification(&recent);
+        let tool_outcomes = summarize_tool_outcomes(&recent);
+        let clarification = latest_user_clarification(&recent, request.goal.accepted);
         let description = request.goal.describe();
-        self.generate(session, format!(
-            "Goal steer request:\nActive goal: {}\nPhase: {phase}\nCurrent iteration: {}\n{description}\n{checked}\nAutomatic answering: {}\nLatest assistant response: {}\nIdentify unmet acceptance criteria from current evidence and choose the highest-value next action. Run independent work in parallel. After edits, continue through the checks until the outcome is verified or a blocker remains. Preserve the active goal and produce only the next concise steer.",
-            request.goal.text.to_utf8().map_err(|_| Error::CalculationFailed)?,
-            request.goal.iteration,
-            answers_label,
-            latest.as_deref().filter(|text| !text.is_empty()).unwrap_or("(none)"),
-        ), cancellation).await
+        let mut lines = vec![
+            "Goal steer request:".to_owned(),
+            format!(
+                "Active goal: {}",
+                request
+                    .goal
+                    .text
+                    .to_utf8()
+                    .map_err(|_| Error::CalculationFailed)?
+            ),
+            format!("Phase: {phase}"),
+            format!("Current iteration: {}", request.goal.iteration),
+            description,
+            checked.to_owned(),
+        ];
+        if let Some(outcomes) = tool_outcomes {
+            lines.push(format!("Recent tool outcomes:\n{outcomes}"));
+        }
+        if let Some(clarification) = clarification {
+            lines.push(format!(
+                "Latest user clarification (supersedes prior assumptions and steers): {clarification}"
+            ));
+        }
+        if request
+            .goal
+            .supervision
+            .as_ref()
+            .is_some_and(|supervision| supervision.repeat_count >= 1)
+        {
+            lines.push(
+                "Escalation: The prior intervention repeated without changing evidence. Challenge unsupported assumptions, change strategy, or return KIND: wait rather than repeating the same directive."
+                    .to_owned(),
+            );
+        }
+        lines.push(format!("Automatic answering: {answers_label}"));
+        lines.push(format!(
+            "Latest assistant response: {}",
+            latest
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .unwrap_or("(none)")
+        ));
+        lines.push(
+            "Evaluate current evidence against the active goal and respond with:\nKIND: continue|verify|challenge_assumption|change_strategy|realign|correct|reconcile|wait\nFOCUS: <short target or issue>\nDIRECTIVE: <1-2 concise imperative sentences targeting only what changes next>\nDo not repeat the full active goal (the working agent already sees it). Prioritize explicit user requirements and clarifications over working-agent assumptions and prior Goal interventions. Use reconcile when tool effects are unknown or timed out, and wait if no permitted action can advance without new input or state change."
+                .to_owned(),
+        );
+        let raw = self
+            .generate_raw(session, lines.join("\n"), cancellation)
+            .await?;
+        SteerDecision::parse(&raw).ok_or(Error::CalculationFailed)
     }
 
     async fn generate(
+        &self,
+        session: &session::Info,
+        request: String,
+        cancellation: &Cancellation,
+    ) -> Result<String, Error> {
+        let output = self.generate_raw(session, request, cancellation).await?;
+        let text = units(&output)
+            .split(|unit| is_whitespace(*unit))
+            .filter(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!text.is_empty())
+            .then_some(text)
+            .ok_or(Error::CalculationFailed)
+    }
+
+    async fn generate_raw(
         &self,
         session: &session::Info,
         request: String,
@@ -217,14 +282,9 @@ impl Service {
             return Err(Error::Interrupted);
         }
         let output = output.ok_or(Error::CalculationFailed)?;
-        let text = units(&output)
-            .split(|unit| is_whitespace(*unit))
-            .filter(|part| !part.is_empty())
-            .map(String::from_utf16_lossy)
-            .collect::<Vec<_>>()
-            .join(" ");
-        (!text.is_empty())
-            .then_some(text)
+        let trimmed = trim(&output);
+        (!trimmed.is_empty())
+            .then_some(trimmed)
             .ok_or(Error::CalculationFailed)
     }
 }
@@ -248,6 +308,122 @@ impl autonomy::Steer for Service {
                 .ok()
         })
     }
+}
+
+fn is_goal_synthetic(message: &session_message::Synthetic) -> bool {
+    if message
+        .id
+        .as_lossless()
+        .as_str()
+        .is_some_and(|id| id.starts_with("msg_goal_"))
+    {
+        return true;
+    }
+    matches!(
+        message
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.get(&"autonomy".into())),
+        Some(JsonValue::Object(autonomy))
+            if autonomy.get(&"goal".into()) == Some(&JsonValue::Bool(true))
+    )
+}
+
+fn summarize_tool_outcomes(messages: &[session_message::Info]) -> Option<String> {
+    let mut entries = Vec::new();
+    for message in messages {
+        match message {
+            session_message::Info::Assistant(assistant) => {
+                for part in &assistant.content {
+                    let session_message::AssistantContent::Tool(tool) = part else {
+                        continue;
+                    };
+                    let name = tool.name.to_utf8().unwrap_or_default();
+                    let line = match &tool.state {
+                        session_message::ToolState::Completed(state) => {
+                            let exit = match state.structured.get(&"exit".into()) {
+                                Some(JsonValue::Number(code)) => {
+                                    format!(" (exit {})", *code as i64)
+                                }
+                                _ => String::new(),
+                            };
+                            format!("- {name}: completed{exit}")
+                        }
+                        session_message::ToolState::Error(state) => {
+                            let kind = state.error.r#type.to_utf8().unwrap_or_default();
+                            let msg = bound_excerpt(
+                                &state.error.message.to_utf8().unwrap_or_default(),
+                                120,
+                            );
+                            format!(
+                                "- {name}: error ({kind}: {msg}) [requires reconciliation before retry]"
+                            )
+                        }
+                        session_message::ToolState::Running(_) => {
+                            format!(
+                                "- {name}: running/unknown-effect [requires reconciliation before retry]"
+                            )
+                        }
+                        session_message::ToolState::Streaming(_) => {
+                            format!(
+                                "- {name}: incomplete/streaming [requires reconciliation before retry]"
+                            )
+                        }
+                    };
+                    entries.push(line);
+                }
+            }
+            session_message::Info::Shell(shell) => {
+                let status = ycoding_schema::stringify_json(&shell.status.encode());
+                let exit = shell
+                    .exit
+                    .map(|code| format!(" exit {}", code as i64))
+                    .unwrap_or_default();
+                let flag = if shell.exit.is_some_and(|code| code != 0.0) {
+                    " [requires reconciliation before retry]"
+                } else {
+                    ""
+                };
+                entries.push(format!("- shell: {status}{exit}{flag}"));
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let start = entries.len().saturating_sub(12);
+    let summary = entries[start..].join("\n");
+    Some(tail(&summary, 1_200))
+}
+
+fn latest_user_clarification(
+    messages: &[session_message::Info],
+    accepted: Option<u64>,
+) -> Option<String> {
+    let accepted = accepted?;
+    messages.iter().rev().find_map(|message| {
+        let session_message::Info::User(user) = message else {
+            return None;
+        };
+        if (user.time.created.epoch_millis().max(0) as u64) < accepted {
+            return None;
+        }
+        let text = user.text.to_utf8().ok()?;
+        let trimmed = trim(&text);
+        (!trimmed.is_empty()).then(|| tail(&trimmed, 600))
+    })
+}
+
+fn bound_excerpt(text: &str, max_units: usize) -> String {
+    let collapsed = units(text)
+        .split(|unit| is_whitespace(*unit))
+        .filter(|part| !part.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bounded: Vec<u16> = collapsed.encode_utf16().take(max_units).collect();
+    String::from_utf16_lossy(&bounded)
 }
 
 fn context_message(message: session_message::Info) -> Result<Option<String>, FromUtf16Error> {
@@ -291,10 +467,25 @@ fn context_message(message: session_message::Info) -> Result<Option<String>, Fro
         session_message::Info::System(message) => {
             Some(format!("Context: {}", message.text.to_utf8()?))
         }
-        session_message::Info::Synthetic(message) => Some(format!(
-            "Synthetic observation: {}",
-            message.text.to_utf8()?
-        )),
+        session_message::Info::Synthetic(message) => {
+            if is_goal_synthetic(&message) {
+                let label = message
+                    .description
+                    .as_ref()
+                    .and_then(|value| value.to_utf8().ok())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| "Goal · steer".to_owned());
+                Some(format!(
+                    "Prior Goal intervention ({label}): {}",
+                    message.text.to_utf8()?
+                ))
+            } else {
+                Some(format!(
+                    "Synthetic observation: {}",
+                    message.text.to_utf8()?
+                ))
+            }
+        }
         session_message::Info::Skill(message) => {
             Some(format!("Context: {}", message.text.to_utf8()?))
         }
@@ -337,6 +528,11 @@ mod context_tests {
         assert_eq!(
             context_message(synthetic).unwrap().unwrap(),
             "Synthetic observation: Follow-up context"
+        );
+        let goal_synthetic = session_message::Info::decode(&parse_json(r#"{"type":"synthetic","id":"msg_goal_abc","description":"Goal · Realign","text":"Use the worktree.","metadata":{"autonomy":{"goal":true,"iteration":2,"intervention":"realign"}},"time":{"created":2}}"#).unwrap()).unwrap();
+        assert_eq!(
+            context_message(goal_synthetic).unwrap().unwrap(),
+            "Prior Goal intervention (Goal · Realign): Use the worktree."
         );
     }
 }

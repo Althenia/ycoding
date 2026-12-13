@@ -444,7 +444,7 @@ fn request_failure(error: goal::Error) -> autonomy::RequestFailure {
 fn steer_input(
     id: &ycoding_core::ycoding_schema::session::Id,
     generation: u64,
-    steer: &str,
+    steer: &autonomy::SteerDecision,
 ) -> Result<pending::Request, Failure> {
     let event_id =
         ids::event_id().map_err(|_| Failure::Unavailable("event ID generation failed".into()))?;
@@ -462,8 +462,8 @@ fn steer_input(
             .field(
                 "data",
                 &ObjectEncoder::new()
-                    .field("text", steer)
-                    .field("description", "Goal · steer")
+                    .field("text", steer.text.as_str())
+                    .field("description", steer.kind.label())
                     .field(
                         "metadata",
                         &ObjectEncoder::new()
@@ -472,6 +472,13 @@ fn steer_input(
                                 &ObjectEncoder::new()
                                     .field("goal", &true)
                                     .field("iteration", &0.0)
+                                    .field("intervention", steer.kind.as_str())
+                                    .optional(
+                                        "focus",
+                                        &steer.focus.as_deref().map(
+                                            ycoding_core::ycoding_schema::LosslessString::from,
+                                        ),
+                                    )
                                     .finish(),
                             )
                             .finish(),

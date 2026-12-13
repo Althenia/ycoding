@@ -804,6 +804,59 @@ async fn an_explicit_user_reply_keeps_normal_attribution_and_resumes_nothing_by_
     assert!(!harness.forms.answered_automatically(&id).unwrap());
 }
 
+#[compio::test]
+async fn goal_question_prompt_includes_latest_user_clarification_and_premise_check() {
+    let harness = Harness::new();
+    let owner = harness.owner("manual");
+    let owner_key = owner.as_lossless().clone();
+    let now = chrono::Utc::now().timestamp_millis() + 10_000;
+    harness
+        .fixture
+        .store
+        .submit(move |tx| {
+            ycoding_store::session::MessageTable::put(
+                tx,
+                &ycoding_store::session::Message {
+                    id: "msg_user_clarify_q".into(),
+                    session_id: owner_key,
+                    type_: "user".into(),
+                    seq: 100,
+                    time_created: now,
+                    time_updated: now,
+                    data: parse_json(&format!(
+                        r#"{{"type":"user","id":"msg_user_clarify_q","text":"Use branch adaptive-goal-steering in a separate worktree.","time":{{"created":{now}}}}}"#
+                    ))
+                    .unwrap(),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let wait = harness.ask_question(&owner, "que_clarify", BRANCH, "[]");
+    harness.goals().inspect(&owner).await;
+
+    assert_eq!(
+        settled(wait).await.unwrap().unwrap(),
+        vec![vec!["feature/synthetic".into()]]
+    );
+    let prompts = harness.synth.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains(
+            "Latest user clarification: Use branch adaptive-goal-steering in a separate worktree."
+        ),
+        "{}",
+        prompts[0]
+    );
+    assert!(
+        prompts[0].contains("false or superseded premise"),
+        "{}",
+        prompts[0]
+    );
+}
+
 fn goal_gate<T: Send + 'static>() -> Gate<T> {
     Gate {
         validate: Arc::new(|_| Box::pin(async { true })),

@@ -204,7 +204,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "goal",
             "Goal",
-            "e5b4eee9549d55968dff1ddd9a7741e5a2626aa9d80593f0384fd73504a3ab65",
+            "d2dfd62697bb0b0a46aafad541c22eb02eb49b337acbb2624bd376d64113df08",
         ),
         (
             "prediction",
@@ -932,11 +932,12 @@ fn goal_session_helper_sends_the_current_goal_prompt() {
 #[test]
 fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
     for clause in [
-        "preserve the active goal verbatim, identify the unmet criterion and direct the next permitted action",
+        "act as an adaptive supervisor rather than repeating the full active goal",
+        "KIND: continue|verify|challenge_assumption|change_strategy|realign|correct|reconcile|wait",
         "would following it advance the requested outcome, or just complete an activity?",
         "Leave combined verification to integration",
         "Honor explicit check selection, order, target and freshness",
-        "Follow the latest applicable user decision, not prior synthetic steers",
+        "Distinguish explicit user requirements and latest user clarifications from working-agent assumptions, automatic defaults, and prior Goal interventions",
         "fix the cause across affected sites and change approach after failure",
     ] {
         assert!(prompts::GOAL.contains(clause), "{clause}");
@@ -1282,7 +1283,7 @@ fn every_prompt_source_contributes_its_framing_only_to_the_intended_roles() {
             Role("goal"),
             "prompts.rs::GOAL",
             prompts::GOAL,
-            "Before returning it, compare it with the latest goal operation",
+            "Before returning a directive, compare it with the latest goal operation",
         ),
         (
             Role("prediction"),

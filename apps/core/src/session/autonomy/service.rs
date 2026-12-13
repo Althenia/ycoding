@@ -2,7 +2,9 @@ use super::state::{
     DecisionChange, DecisionMode, Effective, ExecutionMode, Goal, GoalChange, Inherited, State,
     resolve,
 };
-use super::{FailureCause, GoalFailure, GoalRecovery, GoalRework, GoalWait, RecoverySeen};
+use super::{
+    FailureCause, GoalFailure, GoalRecovery, GoalRework, GoalSupervision, GoalWait, RecoverySeen,
+};
 use crate::session::{
     family, key,
     prompt_cache::{canonical_json, sha256},
@@ -678,6 +680,28 @@ impl Service {
                 return None;
             }
             goal.wait = Some(wait);
+            goal.failure = None;
+            Some(state.replace_goal(goal))
+        })
+        .await
+    }
+
+    pub async fn record_suppressed(
+        &self,
+        id: &session::Id,
+        expected: i64,
+        supervision: GoalSupervision,
+    ) -> Result<Applied, Error> {
+        self.mutate(id, Some(expected), move |state| {
+            let mut goal = state.goal.clone().filter(Goal::is_active)?;
+            if goal.supervision.as_ref() == Some(&supervision)
+                && goal.wait.is_none()
+                && goal.failure.is_none()
+            {
+                return None;
+            }
+            goal.supervision = Some(supervision);
+            goal.wait = None;
             goal.failure = None;
             Some(state.replace_goal(goal))
         })

@@ -1720,11 +1720,13 @@ async fn child_autonomy_inherits_the_strongest_ancestor_level_but_no_goal_author
 
 #[compio::test]
 async fn goal_continuation_waits_for_active_children() {
-    use ycoding_core::session::autonomy::{Steer, SteerFuture, SteerRequest, continue_goal};
+    use ycoding_core::session::autonomy::{
+        Steer, SteerDecision, SteerFuture, SteerRequest, continue_goal,
+    };
     struct Next;
     impl Steer for Next {
         fn steer(&self, _: SteerRequest) -> SteerFuture<'_> {
-            Box::pin(async { Some("next".to_owned()) })
+            Box::pin(async { SteerDecision::continue_with("next") })
         }
     }
     let harness = harness();

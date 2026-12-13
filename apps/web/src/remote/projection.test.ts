@@ -1364,6 +1364,37 @@ describe("snapshot readers", () => {
     expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_bare", text: "Resume after restart", created: 4 })).toEqual({ kind: "goal", label: "Goal · restart", text: "Resume after restart" })
   })
 
+  test("labels adaptive Goal interventions from description and autonomy.intervention metadata", () => {
+    const descriptions = [
+      "Goal · Realign",
+      "Goal · Change strategy",
+      "Goal · Challenge assumption",
+      "Goal · Verify",
+      "Goal · Correct",
+      "Goal · Reconcile",
+      "Goal · Waiting",
+    ] as const
+    for (const description of descriptions) {
+      expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_desc", description, text: "Adaptive steer", metadata: { autonomy: { goal: true, iteration: 2 } }, created: 1 })).toEqual({ kind: "goal", label: description, text: "Adaptive steer" })
+    }
+    const interventions = [
+      ["verify", "Goal · Verify"],
+      ["challenge_assumption", "Goal · Challenge assumption"],
+      ["change_strategy", "Goal · Change strategy"],
+      ["realign", "Goal · Realign"],
+      ["correct", "Goal · Correct"],
+      ["reconcile", "Goal · Reconcile"],
+      ["wait", "Goal · Waiting"],
+      ["continue", "Goal · steer"],
+    ] as const
+    for (const [intervention, label] of interventions) {
+      expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_meta", text: "Fallback steer", metadata: { autonomy: { goal: true, iteration: 2, intervention } }, created: 2 })).toEqual({ kind: "goal", label, text: "Fallback steer" })
+    }
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_unknown", description: "Goal · ", text: "Empty suffix", metadata: { autonomy: { goal: true, iteration: 2, intervention: "unknown" } }, created: 3 })).toEqual({ kind: "goal", label: "Goal · steer", text: "Empty suffix" })
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_restart_override", description: "Goal · Realign", text: "Restart wins", metadata: { autonomy: { goal: true, iteration: 2, restart: true, intervention: "realign" } }, created: 4 })).toEqual({ kind: "goal", label: "Goal · restart", text: "Restart wins" })
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_recovery_override", description: "Goal · Realign", text: "Recovery wins", metadata: { autonomy: { goal: true, iteration: 2, recovery: { condition: "err" }, intervention: "realign" } }, created: 5 })).toEqual({ kind: "goal", label: "Goal · recovery", text: "Recovery wins" })
+  })
+
   test("names the effective modes before goal and defer", () => {
     const goal = { text: "Ship", status: "active" as const, iteration: 1, noProgress: 0, maxNoProgress: 3 }
     expect(autonomyModeParts(manualAll)).toEqual(["Autonomous Manual"])

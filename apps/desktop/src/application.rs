@@ -13309,6 +13309,47 @@ mod workspace_page_tests {
         }
     }
 
+    #[compio::test]
+    async fn transcript_maps_adaptive_goal_intervention_author() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.snapshot"
+                );
+                Ok(workspace_support::success(
+                    request,
+                    transcript_snapshot(
+                        json!([
+                            {
+                                "id":"msg_goal_change_strategy",
+                                "type":"synthetic",
+                                "text":"Switch to a narrower search.",
+                                "description":"Goal · Change strategy",
+                                "metadata":{"autonomy":{"goal":true,"iteration":2,"intervention":"change_strategy"}},
+                                "time":{"created":10}
+                            }
+                        ]),
+                        None,
+                    ),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let transcript = workspace
+            .transcript("ses_example")
+            .await
+            .unwrap()
+            .value
+            .data;
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].id, "msg_goal_change_strategy");
+        assert_eq!(transcript.messages[0].author, "Goal · Change strategy");
+        assert!(!transcript.messages[0].from_user);
+        assert_eq!(transcript.messages[0].text, "Switch to a narrower search.");
+    }
+
     #[test]
     fn task_index_does_not_reload_an_unrelated_selected_conversation() {
         let task = json!({
