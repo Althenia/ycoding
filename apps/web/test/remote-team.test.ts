@@ -97,6 +97,64 @@ describe("remote team facts", () => {
     } finally { gate.resolve("default"); await h.stop() }
   })
 
+  for (const operation of ["session.team.shell.list", "session.family.activity"] as const) {
+    test(`${operation} publishes each completed read under continuous invalidation`, async () => {
+      const gates = Array.from({ length: 4 }, () => Promise.withResolvers<RelayHandlerOutcome>())
+      const office = operation === "session.family.activity"
+      const clock = createRemoteStoreClock()
+      const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+        (request) => request.operation === operation ? gates[reads() - 1]!.promise : "default", clock)
+      const reads = () => h.sent.filter((name) => name === operation).length
+      const observed = () => office ? h.store.state().familyActivity?.members[0]?.activity?.text : h.store.state().team?.shells[0]?.id
+      try {
+        h.store.watchTeam(true)
+        if (office) h.store.watchFamilyActivity(true)
+        await h.store.selectSession("ses_a")
+        for (const [index, gate] of gates.entries()) {
+          await waitFor(() => h.relay.requests.filter((request) => request.operation === operation).length === index + 1)
+          const request = h.relay.requests.findLast((entry) => entry.operation === operation)!
+          expect(request.sessionID).toBe("ses_a")
+          expect(request.input).toEqual(office ? { sessionIDs: [] } : undefined)
+          if (index > 0) expect(observed()).toBe(`sh_sample_${index - 1}`)
+          const last = index === gates.length - 1
+          if (!last) {
+            h.relay.pushStatus(["ses_a"], [])
+            h.relay.pushStatus([], [])
+            h.relay.pushStatus([`ses_barrier_${index}`], [])
+            await waitFor(() => h.store.state().sessionStatus?.running.has(`ses_barrier_${index}`) === true)
+            expect(reads()).toBe(index + 1)
+          }
+          const sample = `sh_sample_${index}`
+          gate.resolve({ ok: true, value: { data: office
+            ? [{ sessionID: "ses_a", executing: !last, ...(!last ? { activity: { kind: "tool", room: "qa", text: sample } } : {}) }]
+            : last ? [] : [{ id: sample, ownerID: "ses_a", command: "fixture", status: "running", startedAt: index + 1 }] } })
+        }
+        await waitFor(() => office ? h.store.state().familyActivity?.members[0]?.executing === false : h.store.state().team?.shells.length === 0)
+        await clock.advanceBy(60_000)
+        expect(reads()).toBe(gates.length)
+        if (!office) expect(h.sent).not.toContain("session.family.activity")
+      } finally {
+        gates.forEach((gate) => gate.resolve("default"))
+        await h.stop()
+      }
+    })
+  }
+
+  test("Team refresh retries a failed shell list without starting Office polling", async () => {
+    const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+      (request) => request.operation !== "session.team.shell.list" ? "default" : h.sent.filter((name) => name === request.operation).length === 1
+        ? { ok: false, code: "internal_error", message: "Shell list unavailable" }
+        : { ok: true, value: { data: [{ id: "sh_retry", ownerID: "ses_a", command: "fixture", status: "running", startedAt: 1 }] } })
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.shellStatus === "error")
+      await h.store.loadTeamControls()
+      expect(h.store.state().team).toMatchObject({ shellStatus: "ready", shells: [{ id: "sh_retry" }] })
+      expect(h.sent).not.toContain("session.family.activity")
+    } finally { await h.stop() }
+  })
+
   test("an inventory invalidation reconciles family shell deletions without a running-status transition", async () => {
     let live = true
     const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined, (request) => {
@@ -380,7 +438,7 @@ describe("remote team facts", () => {
     } finally { await test.stop() }
   })
 
-  test("one Office activity read reports each member and stops after leaving Office", async () => {
+  test("active Office is event driven even when a family stays running", async () => {
     const clock = createRemoteStoreClock()
     let reads = 0
     const test = await setup(() => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
@@ -396,14 +454,20 @@ describe("remote team facts", () => {
       await waitFor(() => test.store.state().familyActivity?.status === "ready")
       expect(test.store.state().familyActivity?.members).toMatchObject([{ sessionID: "ses_a", executing: false }, { sessionID: "ses_child", executing: true }])
       expect(test.relay.requests.filter((request) => request.operation === "session.family.activity")).toMatchObject([{ sessionID: "ses_a", input: { sessionIDs: ["ses_child"] } }])
-      await clock.advanceBy(2_999)
+      await clock.advanceBy(60_000)
       expect(test.sent.filter((operation) => operation === "session.family.activity")).toHaveLength(1)
-      await clock.advanceBy(1)
+      test.relay.pushStatus(["ses_a"], [])
       await waitFor(() => test.store.state().familyActivity?.members[1]?.activity?.text === "Reading store.ts")
       expect(reads).toBe(2)
-      test.store.watchFamilyActivity(false)
-      await clock.advanceBy(10_000)
+      await clock.advanceBy(60_000)
       expect(test.sent.filter((operation) => operation === "session.family.activity")).toHaveLength(2)
+      test.relay.pushStatus(["ses_a"], [])
+      await waitFor(() => reads === 3)
+      test.store.watchFamilyActivity(false)
+      test.relay.pushStatus([], [])
+      await waitFor(() => test.store.state().sessionStatus?.running.has("ses_a") === false)
+      await clock.advanceBy(10_000)
+      expect(test.sent.filter((operation) => operation === "session.family.activity")).toHaveLength(3)
     } finally { await test.stop() }
   })
 
@@ -500,15 +564,15 @@ describe("remote team facts", () => {
     } finally { gate.resolve(idle); await h.stop() }
   })
 
-  test("disconnect cancels the Office activity refresh", async () => {
+  test("disconnect cancels the Office activity retry", async () => {
     const clock = createRemoteStoreClock()
     const test = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
-      (request) => request.operation === "session.family.activity" ? { ok: true, value: { data: [{ sessionID: "ses_a", executing: true }] } } : "default", clock)
+      (request) => request.operation === "session.family.activity" ? { ok: false, code: "internal_error", message: "Temporary failure" } : "default", clock)
     try {
       test.store.watchTeam(true)
       test.store.watchFamilyActivity(true)
       await test.store.selectSession("ses_a")
-      await waitFor(() => test.store.state().familyActivity?.status === "ready")
+      await waitFor(() => test.store.state().familyActivity?.status === "error")
       const before = test.sent.filter((operation) => operation === "session.family.activity").length
       expect(clock.pendingDelays()).toContain(3_000)
       test.store.disconnect()
@@ -606,6 +670,52 @@ describe("remote team facts", () => {
     } finally { held.resolve("default"); await test.stop() }
   })
 
+  for (const action of ["cancel", "answer"] as const) {
+    test(`a late ${action} reply preserves the newer terminal roster revision`, async () => {
+      const held = Promise.withResolvers<RelayHandlerOutcome>()
+      const operation = `session.subagent.${action}`
+      const waiting = { ...task("ses_child", "ses_a", "waiting"), question: { id: "qst_1", text: "Which scope?", time: 2 } }
+      const terminal = { ...task("ses_child", "ses_a", "completed"), revision: 3 }
+      let reads = 0
+      const h = await setup(() => ({ ok: true, value: { data: [++reads === 1 ? waiting : terminal],
+        summary: { total: 1, active: reads === 1 ? 1 : 0, running: 0, waiting: reads === 1 ? 1 : 0 }, cursor: {} } }),
+        undefined, (request) => request.operation === operation ? held.promise : "default")
+      try {
+        h.store.watchTeam(true)
+        await h.store.selectSession("ses_a")
+        await waitFor(() => h.store.state().team?.status === "ready")
+        const reply = action === "cancel" ? h.store.cancelSubagent("ses_child") : h.store.answerSubagent("ses_child", "qst_1", "staging")
+        await waitFor(() => h.relay.requests.some((request) => request.operation === operation && request.sessionID === "ses_a" && request.input?.childID === "ses_child"))
+        h.relay.pushEvent("ses_a", { id: "evt_refresh", type: "session.tool.success", durable: { aggregateID: "ses_a", seq: 1, version: 1 },
+          data: { sessionID: "ses_a", assistantMessageID: "msg_1", callID: "call_1", structured: { sessionID: "ses_child", status: "running" }, content: [], executed: false } })
+        await waitFor(() => h.store.state().team?.tasks[0]?.revision === 3)
+        held.resolve({ ok: true, value: { data: { ...task("ses_child", "ses_a", action === "cancel" ? "cancelling" : "running"), revision: 2 } } })
+        expect((await reply).status).toBe("ok")
+        expect(h.store.state().team?.tasks[0]).toMatchObject({ state: "completed", revision: 3 })
+      } finally { held.resolve("default"); await h.stop() }
+    })
+  }
+
+  test("a completed roster refresh keeps a cancellation confirmed after the read began", async () => {
+    const held = Promise.withResolvers<RelayHandlerOutcome>()
+    const ready = { ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } } as const
+    let reads = 0
+    const h = await setup(() => ++reads === 1 ? ready : held.promise, undefined,
+      (request) => request.operation === "session.subagent.cancel" ? { ok: true, value: { data: { ...task("ses_child", "ses_a", "cancelling"), revision: 2 } } } : "default")
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.status === "ready")
+      h.relay.pushEvent("ses_a", { id: "evt_refresh", type: "session.tool.success", durable: { aggregateID: "ses_a", seq: 1, version: 1 },
+        data: { sessionID: "ses_a", assistantMessageID: "msg_1", callID: "call_1", structured: { sessionID: "ses_child", status: "running" }, content: [], executed: false } })
+      await waitFor(() => reads === 2)
+      expect((await h.store.cancelSubagent("ses_child")).status).toBe("ok")
+      held.resolve(ready)
+      await waitFor(() => h.store.state().team?.refreshing === false)
+      expect(h.store.state().team?.tasks[0]).toMatchObject({ state: "cancelling", revision: 2 })
+    } finally { held.resolve("default"); await h.stop() }
+  })
+
   test("a refresh queued behind an in-flight read keeps the ready Office roster", async () => {
     const second = Promise.withResolvers<RelayHandlerOutcome>()
     const third = Promise.withResolvers<RelayHandlerOutcome>()
@@ -665,6 +775,47 @@ describe("remote team facts", () => {
       await Bun.sleep(20)
       expect(test.relay.requests.filter((request) => request.operation === "session.subagent.list")).toHaveLength(1)
     } finally { unsubscribe(); await test.stop() }
+  })
+
+  test("reopening the same root revalidates unsupported family reads on the new connection", async () => {
+    let supported = false
+    const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined, (request) => {
+      if (!["session.team.shell.list", "session.family.activity"].includes(request.operation)) return "default"
+      if (!supported) return { ok: false, code: "unknown_operation", message: "Update YCoding" }
+      return { ok: true, value: { data: request.operation === "session.family.activity" ? [{ sessionID: "ses_a", executing: false }] : [] } }
+    })
+    try {
+      h.store.watchTeam(true)
+      h.store.watchFamilyActivity(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().familyActivity?.status === "unsupported" && h.store.state().team?.shellStatus === "unsupported")
+      supported = true
+      h.relay.dropConnections(1006, "")
+      await waitFor(() => h.store.state().familyActivity?.status === "ready" && h.store.state().team?.shellStatus === "ready")
+      expect(h.store.state().familyActivity?.members).toEqual([{ sessionID: "ses_a", executing: false }])
+    } finally { await h.stop() }
+  })
+
+  test("a replacement Office watcher can publish before the abandoned read settles", async () => {
+    const old = Promise.withResolvers<RelayHandlerOutcome>()
+    let reads = 0
+    const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+      (request) => request.operation !== "session.family.activity" ? "default" : ++reads === 1 ? old.promise
+        : { ok: true, value: { data: [{ sessionID: "ses_a", executing: false }] } })
+    try {
+      h.store.watchTeam(true)
+      h.store.watchFamilyActivity(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => reads === 1)
+      h.store.watchFamilyActivity(false)
+      h.store.watchFamilyActivity(true)
+      await waitFor(() => h.store.state().familyActivity?.status === "ready")
+      old.resolve({ ok: true, value: { data: [{ sessionID: "ses_a", executing: true }] } })
+      h.relay.pushStatus(["ses_barrier"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_barrier") === true)
+      expect(h.store.state().familyActivity?.members).toEqual([{ sessionID: "ses_a", executing: false }])
+      expect(reads).toBe(2)
+    } finally { old.resolve("default"); await h.stop() }
   })
 
   test("a disabled and re-enabled watcher cannot publish its predecessor's page", async () => {
@@ -752,6 +903,50 @@ describe("remote team facts", () => {
       expect(test.store.state().teamCues).toEqual([])
     } finally { old.resolve("default"); await test.stop() }
   })
+
+  for (const mode of ["page", "page with a trailing invalidation", "roster refresh"] as const) {
+    test(`same-family selection retires a held ${mode}`, async () => {
+      const held = Promise.withResolvers<RelayHandlerOutcome>()
+      const cursors: unknown[] = []
+      const page = (id: string, first = false): RelayHandlerOutcome => ({ ok: true, value: {
+        data: [task(id)], summary: { total: 2, active: 2, running: 2, waiting: 0 }, cursor: first ? { next: "more" } : {},
+      } })
+      const h = await setup((_operation, root, cursor) => {
+        expect(root).toBe("ses_a")
+        cursors.push(cursor)
+        if (cursors.length === 2) return held.promise
+        return cursor === undefined ? page("ses_child", true) : page("ses_next")
+      }, (id) => ({ session: { id, parentID: id === "ses_child" ? "ses_a" : undefined, title: id, time: { created: 1, updated: 2 } },
+        messages: [], watermark: { seq: 0 }, sourceEpoch: "epoch_1" }))
+      try {
+        h.store.watchTeam(true)
+        await h.store.selectSession("ses_a")
+        await waitFor(() => h.store.state().team?.status === "ready")
+        const abandoned = mode === "roster refresh" ? undefined : h.store.loadMoreTeam()
+        if (abandoned) await waitFor(() => cursors.length === 2)
+        if (mode !== "page") {
+          h.relay.pushEvent("ses_a", { id: "evt_refresh", type: "session.tool.success", durable: { aggregateID: "ses_a", seq: 1, version: 1 },
+            data: { sessionID: "ses_a", assistantMessageID: "msg_1", callID: "call_1", structured: { sessionID: "ses_child", status: "running" }, content: [], executed: false } })
+          await waitFor(() => h.store.state().view?.watermark === 1)
+        }
+        await waitFor(() => cursors.length === 2)
+        expect(h.store.state().team).toMatchObject({ pageLoading: mode !== "roster refresh", refreshing: mode === "roster refresh" })
+        const selecting = h.store.selectSession("ses_child")
+        expect(h.store.state().team).toMatchObject({ pageLoading: false, refreshing: false })
+        await selecting
+        expect(h.store.state().team).toMatchObject({ rootID: "ses_a", status: "ready", pageLoading: false, next: "more" })
+        if (mode !== "page") await waitFor(() => cursors.length === 3 && !h.store.state().team?.refreshing)
+        await h.store.loadMoreTeam()
+        expect(cursors).toEqual([undefined, mode === "roster refresh" ? undefined : "more", ...(mode === "page" ? [] : [undefined]), "more"])
+        held.resolve(page("ses_abandoned"))
+        await abandoned
+        h.relay.pushStatus(["ses_barrier"], [])
+        await waitFor(() => h.store.state().sessionStatus?.running.has("ses_barrier") === true)
+        expect(h.store.state().team?.tasks.map((item) => item.sessionID)).toEqual(["ses_child", "ses_next"])
+        expect(h.store.state().team?.next).toBeUndefined()
+      } finally { held.resolve("default"); await h.stop() }
+    })
+  }
 
   test("loads one bounded direct-child page, filters foreign rows, and pages only on demand", async () => {
     const test = await setup((_operation, _parent, cursor) => ({ ok: true, value: cursor === undefined

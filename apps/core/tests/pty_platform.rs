@@ -42,6 +42,151 @@ async fn until(attachment: &mut ycoding_core::platform::pty::Attachment, needle:
 }
 
 #[compio::test]
+async fn ownership_repair_pty_exit_cleans_descendant_holding_slave_before_shutdown() {
+    use ycoding_core::platform::process::is_alive;
+    let pty = Pty::new(PathBuf::from("/tmp"));
+    let command = r#"perl -e '$SIG{HUP}="IGNORE"; $|=1; print "$$ READY"; sleep 15' & read x; printf TAIL; exit 7"#;
+    let info = pty.create(create(command, 4096), None).await.unwrap();
+    let owner = session("ses_pty_test");
+    let mut attachment = pty
+        .attach(&info.id, &owner, Some(1), 0, Access::Inspect, None)
+        .unwrap();
+    attachment.activate();
+    let text = until(&mut attachment, "READY").await;
+    let child: i32 = text.split_whitespace().next().unwrap().parse().unwrap();
+    let leader = info.pid.get() as i32;
+    assert_eq!(unsafe { libc::getpgid(child) }, leader);
+    pty.write(&info.id, &owner, 1, 1, Actor::Agent, "go\n")
+        .await
+        .unwrap();
+    until(&mut attachment, "TAIL").await;
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
+        while is_alive(leader as u32).unwrap() {
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let exit =
+        ycoding_core::exec::timeout(Duration::from_secs(5), pty.wait(&info.id, &owner)).await;
+    let result = ycoding_core::exec::timeout(Duration::from_secs(5), pty.shutdown()).await;
+    let alive = is_alive(child as u32).unwrap();
+    if alive
+        && unsafe { libc::getpgid(child) } == leader
+        && unsafe { libc::getsid(child) } == leader
+    {
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+        }
+    }
+    assert!(!alive, "PTY left the slave holder running");
+    assert_eq!(exit.unwrap().unwrap().exit_code.unwrap().get(), 7);
+    result
+        .expect("PTY shutdown stalled after leader exit")
+        .unwrap();
+}
+
+#[compio::test]
+async fn ownership_retry_pty_denied_after_exit_keeps_slave_holder_for_removal() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use ycoding_core::platform::process::{
+        GroupSystem, KillSignal, Members, NativeGroupSystem, is_alive,
+    };
+    #[derive(Debug, Default)]
+    struct Denied(AtomicU32);
+    impl GroupSystem for Denied {
+        fn read(&self, pid: u32, grouped: bool) -> Members<'_> {
+            if grouped && self.0.load(Ordering::Acquire) == pid {
+                return Box::pin(async { Err(std::io::Error::from_raw_os_error(libc::EACCES)) });
+            }
+            NativeGroupSystem.read(pid, grouped)
+        }
+        fn signal(&self, target: i32, signal: KillSignal) -> std::io::Result<()> {
+            assert_ne!(target.unsigned_abs(), self.0.load(Ordering::Acquire));
+            NativeGroupSystem.signal(target, signal)
+        }
+    }
+    let system = Arc::new(Denied::default());
+    let pty = Pty::new(PathBuf::from("/tmp")).with_process_system(system.clone());
+    let owner = session("ses_pty_test");
+    let command =
+        r#"perl -e '$SIG{HUP}="IGNORE"; $|=1; print "$$ READY"; sleep 20' & read x; exit 7"#;
+    let info = pty.create(create(command, 4096), None).await.unwrap();
+    let mut attachment = pty
+        .attach(&info.id, &owner, Some(1), 0, Access::Inspect, None)
+        .unwrap();
+    attachment.activate();
+    let text = until(&mut attachment, "READY").await;
+    let child: i32 = text.split_whitespace().next().unwrap().parse().unwrap();
+    let leader = info.pid.get() as i32;
+    assert_eq!(unsafe { libc::getpgid(child) }, leader);
+    system.0.store(leader as u32, Ordering::Release);
+    pty.write(&info.id, &owner, 1, 1, Actor::Agent, "go\n")
+        .await
+        .unwrap();
+    let failed = ycoding_core::exec::timeout(Duration::from_secs(3), pty.wait(&info.id, &owner))
+        .await
+        .unwrap();
+    assert!(failed.is_err());
+    assert!(is_alive(child as u32).unwrap());
+    async fn terminal_delivery(
+        attachment: &mut ycoding_core::platform::pty::Attachment,
+    ) -> std::io::Result<Delivery> {
+        loop {
+            match attachment.recv().await {
+                Ok(Delivery::Chunk(_)) => {}
+                result => return result,
+            }
+        }
+    }
+    let attachment_error =
+        ycoding_core::exec::timeout(Duration::from_secs(1), terminal_delivery(&mut attachment))
+            .await;
+    let sibling = pty
+        .create(create("exec sleep 20", 4096), None)
+        .await
+        .unwrap();
+    let shutdown = ycoding_core::exec::timeout(Duration::from_secs(5), pty.shutdown()).await;
+    let sibling_alive = is_alive(sibling.pid.get() as u32).unwrap();
+    let retained = pty.get(&info.id, &owner).is_ok() && is_alive(child as u32).unwrap();
+    system.0.store(0, Ordering::Release);
+    let removed =
+        ycoding_core::exec::timeout(Duration::from_secs(5), pty.remove(&info.id, &owner)).await;
+    let alive = is_alive(child as u32).unwrap();
+    if alive
+        && unsafe { libc::getpgid(child) } == leader
+        && unsafe { libc::getsid(child) } == leader
+    {
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+        }
+    }
+    if sibling_alive {
+        let _ = pty.remove(&sibling.id, &owner).await;
+    }
+    assert!(shutdown.unwrap().is_err());
+    assert!(retained);
+    removed
+        .expect("retry hung")
+        .expect("retry lost the PTY cleanup owner");
+    assert!(!alive && !sibling_alive);
+    assert!(
+        attachment_error
+            .expect("attachment never woke on denial")
+            .is_err()
+    );
+    assert!(matches!(
+        ycoding_core::exec::timeout(Duration::from_secs(1), terminal_delivery(&mut attachment))
+            .await,
+        Ok(Ok(Delivery::End(_)))
+    ));
+    pty.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn native_pty_input_resize_exit_and_ownership_fences() {
     let pty = Pty::new(PathBuf::from("/tmp"));
     let info = pty

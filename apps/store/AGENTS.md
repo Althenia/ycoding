@@ -15,6 +15,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 
 | Path | Responsibility |
 | --- | --- |
+| `src/dispatch.rs` | Ordered per-observer mailboxes, lag notifications, callback isolation and the test drain fence. |
 | `src/engine.rs` | Writer thread, priority interactive (`submit`) and background (`submit_background`) queues with 8:1 fairness, group-commit `Durability::Immediate` flushing (aborting `!dirty` transactions), `RwLock` database handle, fast `Observers` + `observe_shutdown`, snapshot limits, `Database::close()`, offline `Store::compact`, index maintenance |
 | `src/compression.rs` | Transparent version-flagged (`0x80`) `flate2` raw-deflate framing (`>= 256 B`, bounded inflate) for domain tables and `usage_cells` |
 | `src/catalog.rs`, `src/key.rs`, `src/metadata.rs` | Table and index declarations, key codec, `storage_metadata` verification |

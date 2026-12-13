@@ -5,7 +5,7 @@ pub mod identity;
 pub mod protected_http;
 pub mod secret_box;
 
-use crate::event_feed::{Feed, Payload as FeedPayload, Scope, Subscriber};
+use crate::event_feed::{Feed, Payload as FeedPayload, Subscriber};
 pub use crate::tools::code_mode::Cancellation;
 use std::ops::Bound;
 use std::{
@@ -741,7 +741,7 @@ impl Service {
         let notify = Arc::new(maitake_sync::WaitQueue::new());
         let wake = notify.clone();
         let mut subscriber = feed
-            .subscribe_types(Scope::Global, capture::TYPES, move || wake.wake())
+            .subscribe_recovery(capture::TYPES, move || wake.wake())
             .map_err(|_| unavailable())?;
         let mut owner = self
             .worker
@@ -994,7 +994,7 @@ impl Service {
                     );
                     let wake = notify.clone();
                     *subscriber = feed
-                        .subscribe_types(Scope::Global, capture::TYPES, move || wake.wake())
+                        .subscribe_recovery(capture::TYPES, move || wake.wake())
                         .map_err(|_| unavailable())?;
                     break;
                 }

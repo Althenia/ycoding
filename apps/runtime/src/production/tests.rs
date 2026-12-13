@@ -3195,9 +3195,11 @@ async fn ownership_end_cancels_held_generation_requests_and_native_work_without_
         );
         let (native, calls) = async_channel::unbounded();
         let feed = f.feed.clone();
+        let client = f.client();
         Arc::get_mut(&mut Arc::get_mut(&mut f.factory).unwrap().globals)
             .unwrap()
             .replace_computer(
+                &client,
                 Coordinator::new(Arc::new(NativeBoundary(native)), "darwin"),
                 feed,
             )
@@ -3485,6 +3487,7 @@ async fn control_lifecycle_keeps_processing_after_release_failure_and_reports_it
     let f = fixture("{}", "{}");
     let (send, received) = async_channel::unbounded();
     let owner = controls::Owner::start(
+        &f.client(),
         f.feed.clone(),
         Arc::new(|_| {}),
         Arc::new(move |session, lifecycle| {
@@ -3636,6 +3639,175 @@ fn next_generation(f: &Fixture, locations: &Locations, after: u64) -> Arc<Locati
 }
 
 #[compio::test]
+async fn delayed_control_release_does_not_interrupt_the_next_execution() {
+    use ycoding_core::{
+        platform::browser::service::Lifecycle,
+        session::run_coordinator::{
+            Cancellation, Coordinator, Drain, DrainRequest, InterruptReason, RunFuture,
+        },
+        ycoding_store::session::NewEvent,
+    };
+
+    struct Running(async_channel::Sender<Cancellation>);
+
+    impl Drain for Running {
+        fn drain(&self, mut request: DrainRequest) -> RunFuture {
+            self.0.try_send(request.cancellation.clone()).unwrap();
+            Box::pin(async move {
+                request.cancellation.cancelled().await;
+                Ok(())
+            })
+        }
+    }
+
+    let f = fixture("{}", "{}");
+    let id = session::Id::new("ses_one").unwrap();
+    let (started, runs) = async_channel::unbounded();
+    let coordinator = Coordinator::new(Arc::new(Running(started)));
+    let owner = controls::Owner::start(
+        &f.client(),
+        f.feed.clone(),
+        Arc::new(|_| {}),
+        Arc::new({
+            let coordinator = coordinator.clone();
+            move |id, lifecycle| {
+                assert!(matches!(lifecycle, Lifecycle::Moved));
+                coordinator
+                    .request_interrupt(&id, InterruptReason::User)
+                    .unwrap();
+                Box::pin(async { Ok(()) })
+            }
+        }),
+    )
+    .unwrap();
+    let mut stale = Vec::new();
+    for (index, kind, data) in [
+        (
+            0,
+            "session.agent.selected.1",
+            r#"{"sessionID":"ses_one","agent":"god"}"#.to_string(),
+        ),
+        (
+            1,
+            "session.moved.1",
+            format!(
+                r#"{{"sessionID":"ses_one","location":{{"directory":"{}"}}}}"#,
+                f.directory().display()
+            ),
+        ),
+    ] {
+        let publish = |suffix: &str| NewEvent {
+            id: format!("evt_control_{index}_{suffix}").into(),
+            aggregate_id: "ses_one".into(),
+            created: crate::ids::now_millis(),
+            type_: kind.into(),
+            data: parse_json(&data).unwrap(),
+        };
+        coordinator.request_resume(&id).await.unwrap();
+        let before = runs.recv().await.unwrap();
+        owner.hold_feed.store(true, Ordering::Release);
+        owner.flush().await.unwrap();
+        f.sessions().publish(publish("explicit")).await.unwrap();
+        ycoding_core::exec::timeout(
+            Duration::from_secs(5),
+            owner.release(id.clone(), Lifecycle::Moved),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(before.reason(), Some(InterruptReason::User));
+        coordinator.await_idle(&id).await;
+        coordinator.request_resume(&id).await.unwrap();
+        let next = runs.recv().await.unwrap();
+        assert!(f.client().drain_observers(Duration::from_secs(5)));
+        owner.hold_feed.store(false, Ordering::Release);
+        owner.flush().await.unwrap();
+        if next.reason().is_some() {
+            stale.push(kind);
+        }
+        f.sessions().publish(publish("direct")).await.unwrap();
+        assert!(f.client().drain_observers(Duration::from_secs(5)));
+        owner.flush().await.unwrap();
+        assert_eq!(next.reason(), Some(InterruptReason::User));
+        coordinator.await_idle(&id).await;
+    }
+    owner.close().await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    assert!(
+        stale.is_empty(),
+        "late lifecycle events interrupted the next execution: {stale:?}"
+    );
+}
+
+#[compio::test]
+async fn delayed_control_release_coalesces_commits_through_a_catalog_gap() {
+    use ycoding_core::{
+        event_feed::Data, platform::browser::service::Lifecycle, ycoding_store::session::NewEvent,
+    };
+    let f = fixture("{}", "{}");
+    let feed = Feed::attach_with(&f.client(), 2, 1);
+    let (entered, calls) = async_channel::unbounded();
+    let (resume, blocked) = oneshot::channel();
+    let blocked = Mutex::new(Some(blocked));
+    let owner = controls::Owner::start(
+        &f.client(),
+        feed.clone(),
+        Arc::new(|_| {}),
+        Arc::new(move |session, lifecycle| {
+            entered.try_send((session, lifecycle)).unwrap();
+            let gate = blocked.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.await.unwrap();
+                }
+                Ok(())
+            })
+        }),
+    )
+    .unwrap();
+    let id = session::Id::new("ses_one").unwrap();
+    let event = |index: usize| NewEvent {
+        id: format!("evt_control_gap_{index}").into(),
+        aggregate_id: id.as_lossless().clone(),
+        created: crate::ids::now_millis(),
+        type_: "session.agent.selected.1".into(),
+        data: parse_json(r#"{"sessionID":"ses_one","agent":"god"}"#).unwrap(),
+    };
+    f.sessions().publish(event(0)).await.unwrap();
+    assert_eq!(
+        ycoding_core::exec::timeout(Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        (id.clone(), Lifecycle::Moved)
+    );
+    for index in 1..=8 {
+        feed.emit(
+            Data::CatalogUpdated(Box::new(ycoding_schema::catalog::Empty)),
+            None,
+        )
+        .unwrap();
+        f.sessions().publish(event(index)).await.unwrap();
+    }
+    f.sessions()
+        .change(&id, ycoding_core::session::lifecycle::Change::Archive)
+        .await
+        .unwrap();
+    assert!(calls.try_recv().is_err());
+    assert_eq!(feed.subscribers(), 0);
+    resume.send(()).unwrap();
+    owner.flush().await.unwrap();
+    assert_eq!(feed.subscribers(), 1);
+    assert_eq!(calls.try_recv().unwrap(), (id.clone(), Lifecycle::Moved));
+    assert_eq!(calls.try_recv().unwrap(), (id.clone(), Lifecycle::Archived));
+    assert!(calls.try_recv().is_err());
+    f.sessions().remove(&id).await.unwrap();
+    owner.close().await.unwrap();
+    assert_eq!(calls.try_recv().unwrap(), (id, Lifecycle::Deleted));
+    assert!(calls.try_recv().is_err());
+}
+
+#[compio::test]
 async fn durable_and_explicit_control_releases_share_one_serial_owner_and_flush_boundary() {
     let f = fixture("{}", "{}");
     let (entered, calls) = async_channel::unbounded();
@@ -3643,6 +3815,7 @@ async fn durable_and_explicit_control_releases_share_one_serial_owner_and_flush_
     let blocked = Arc::new(Mutex::new(Some(blocked)));
     let owner = Arc::new(
         controls::Owner::start(
+            &f.client(),
             f.feed.clone(),
             Arc::new(|_| {}),
             Arc::new(move |session, _| {
@@ -4172,4 +4345,26 @@ async fn codex_quota_command_comes_only_from_global_config() {
         );
         quota.shutdown().await.unwrap();
     }
+}
+
+#[test]
+fn settled_history_deadlines_coalesce_by_owner_and_bound_the_fast_path() {
+    let mut deadlines = Deadlines::default();
+    let owner = session::Id::new("ses_settled").unwrap();
+    for created in 0..10_000 {
+        schedule_settled(&mut deadlines, created, owner.clone());
+    }
+    assert_eq!(deadlines.len(), 1);
+    assert_eq!(
+        deadlines.first().unwrap().0,
+        9_999 + history_pruning::SETTLE_GRACE_MS
+    );
+    for n in 0..5_000 {
+        schedule_settled(
+            &mut deadlines,
+            n,
+            session::Id::new(format!("ses_owner_{n}")).unwrap(),
+        );
+    }
+    assert!(deadlines.len() <= 4_096);
 }

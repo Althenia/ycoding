@@ -9,6 +9,8 @@ import {
   FailureCategory,
   encodeLossless,
   encodeStrict,
+  event_subscribe_RequestSchema,
+  event_subscribe_ResultSchema,
   FrameSchema,
   LedgerClass,
   operations,
@@ -16,6 +18,7 @@ import {
   PongSchema,
   ResultSchema,
   ScopeSchema,
+  StreamEndSchema,
   session_attachment_read_RequestSchema,
   session_attachment_read_ResultSchema,
   session_interrupt_RequestSchema,
@@ -26,8 +29,9 @@ import {
 import type { Frame } from "../src/protocol/v5"
 import type { Decision } from "../src/protocol/v5/connection"
 import { Connection, defaultBudgets } from "../src/protocol/v5/connection"
+import { MoqCarrier } from "../src/protocol/v5/moq"
 
-function makePair(now = 0, tracks = false, tinyCount: number = defaultBudgets.tinyCount) {
+function makePair(now = 0, tracks = false, tinyCount: number = defaultBudgets.tinyCount, eventWindowBytes: number = defaultBudgets.eventWindowBytes) {
   const client = new Connection({
     role: PeerRole.REMOTE_CLIENT,
     peer: PeerRole.RELAY,
@@ -35,7 +39,7 @@ function makePair(now = 0, tracks = false, tinyCount: number = defaultBudgets.ti
     eventTypes: [],
     now,
     tracks,
-    budgets: { tinyCount },
+    budgets: { tinyCount, eventWindowBytes },
   })
   const relay = new Connection({
     role: PeerRole.RELAY,
@@ -105,6 +109,254 @@ function nextWake(now: number, peers: readonly Connection[]) {
   const deadlines = peers.map((peer) => peer.nextDeadline()).filter((value): value is number => value !== undefined)
   return deadlines.length ? Math.max(now + 1, Math.min(...deadlines)) : now + 1
 }
+
+function pairWithQueuedStreamEnd(window = 4096, fillFirst = false) {
+  const pair = makePair(0, true, defaultBudgets.tinyCount, window)
+  const operation = operations.find((item) => item.diagnosticName === "event.subscribe")!
+  const scope = create(ScopeSchema, { target: { case: "session", value: "ses_flow" } })
+  const input = encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope }))
+  const request = pair.client.request(operation.operationId, scope, input, 1024, 1)
+  const id = request.requestID!
+  const sent = handoff(pair.client, 1)!
+  receive(pair.relay, sent, 1)
+  pair.relay.consume(LedgerClass.NORMAL, sent.deliveryOrdinal, 1)
+  const payload = encodeStrict(event_subscribe_ResultSchema, create(event_subscribe_ResultSchema, { subscriptionId: encodeLossless("ordinary") }))
+  pair.relay.enqueue({ case: "result", value: create(ResultSchema, {
+    requestId: id, operationId: operation.operationId, settlement: operation.settlement,
+    outcome: { case: "success", value: { typeName: operation.resultType, payload } },
+  }) }, 1024, 1)
+  receive(pair.client, handoff(pair.relay, 1)!, 1)
+  pair.relay.acceptSubscription(id, "ordinary", scope, 1, "send", "source-epoch")
+  pair.client.acceptSubscription(id, "ordinary", scope, 1)
+  if (fillFirst) expect(pair.relay.reserveDynamicSend(window)).toBe(true)
+  pair.relay.enqueue({ case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: "ordinary" }) }, 512, 1)
+  expect(pair.relay.state).toBe("established")
+  return pair
+}
+
+test("a full dynamic window blocks rather than closes the relay when ordinary work queues", () => {
+  const window = defaultBudgets.eventWindowBytes
+  const pair = pairWithQueuedStreamEnd(window, true)
+  expect(pair.relay.prepareHandoff(1)).toBeUndefined()
+  pair.relay.releaseDynamicSend(window)
+  expect(handoff(pair.relay, 1)?.body.case).toBe("streamEnd")
+})
+
+test("a cumulative dynamic grant frees only its admitted prefix across sibling tracks", () => {
+  const pair = makePair(0, true, defaultBudgets.tinyCount, 4096)
+  for (const ordinal of [1n, 2n, 3n]) expect(pair.client.admitDynamicEvent("delivery:4", ordinal, 1024)).toBe(true)
+  expect(pair.client.admitDynamicEvent("delivery:6", 1n, 1024)).toBe(true)
+  expect(pair.client.admitDynamicEvent("delivery:6", 3n, 1)).toBe(false)
+  pair.client.consumeTrack("delivery:4", LedgerClass.EVENT, 2n, 1, 2048)
+  expect(pair.client.admitDynamicEvent("delivery:6", 2n, 1)).toBe(false)
+  const due = 1 + defaultBudgets.creditDelayMs
+  const credit = handoff(pair.client, due)!
+  expect(credit.body.case === "control" && credit.body.value.kind.case === "credit" && credit.body.value.kind.value.consumedThrough).toBe(2n)
+  expect(pair.client.admitDynamicEvent("delivery:6", 2n, 2049)).toBe(false)
+  expect(pair.client.admitDynamicEvent("delivery:6", 2n, 2048)).toBe(true)
+  pair.client.consumeTrack("delivery:4", LedgerClass.EVENT, 2n, due, 2048)
+  expect(handoff(pair.client, due * 2)).toBeUndefined()
+  expect(pair.client.admitDynamicEvent("delivery:6", 3n, 1)).toBe(false)
+})
+
+test("a consumed dynamic EVENT leaves no room for an ordinary stream end until credit handoff", () => {
+  const pair = pairWithQueuedStreamEnd()
+  const frame = handoff(pair.relay, 1)!
+  expect(frame.body.case).toBe("streamEnd")
+  pair.client.consumeTrack("delivery:4", LedgerClass.EVENT, 1n, 1, 4096)
+  expect(pair.client.state).toBe("established")
+  const token = pair.client.admitIncoming(encodeStrict(FrameSchema, frame).byteLength)!
+  expect(pair.client.acceptIncoming(token, frame, 1)).toContainEqual(expect.objectContaining({ type: "closed", category: FailureCategory.LIMIT }))
+})
+
+test("ordinary and dynamic EVENTs share the negotiated send and receive windows until handoff", () => {
+  const pair = pairWithQueuedStreamEnd()
+  expect(pair.relay.reserveDynamicSend(4096)).toBe(true)
+  expect(pair.relay.prepareHandoff(1)).toBeUndefined()
+  pair.relay.releaseDynamicSend(4096)
+  const prepared = pair.relay.prepareHandoff(1)!
+  expect(prepared.frame.body.case).toBe("streamEnd")
+  expect(pair.relay.reserveDynamicSend(4096)).toBe(false)
+  pair.relay.abortPrepared(prepared)
+  const frame = handoff(pair.relay, 1)!
+  const bytes = receive(pair.client, frame, 1).bytes
+  const remaining = 4096 - bytes
+  expect(pair.relay.reserveDynamicSend(remaining + 1)).toBe(false)
+  expect(pair.relay.reserveDynamicSend(remaining)).toBe(true)
+  expect(pair.client.admitDynamicEvent("delivery:4", 1n, remaining + 1)).toBe(false)
+  expect(pair.client.admitDynamicEvent("delivery:4", 1n, remaining)).toBe(true)
+  pair.client.consumeTrack("delivery:4", LedgerClass.EVENT, 1n, 1, remaining)
+  expect(pair.client.admitDynamicEvent("delivery:6", 1n, 1)).toBe(false)
+  const due = 1 + defaultBudgets.creditDelayMs
+  const grant = pair.client.prepareHandoff(due)!
+  pair.client.abortPrepared(grant)
+  expect(pair.client.admitDynamicEvent("delivery:6", 1n, 1)).toBe(false)
+  drain(pair.client, pair.relay, due)
+  pair.relay.releaseDynamicSend(remaining)
+  expect(pair.relay.reserveDynamicSend(4096)).toBe(true)
+  expect(pair.client.admitDynamicEvent("delivery:6", 1n, 4096)).toBe(true)
+  pair.client.resetTrack("delivery:6", due)
+  expect(pair.client.admitDynamicEvent("delivery:4", 2n, 4096)).toBe(true)
+})
+
+test("receive capacity remains charged until the credit is handed off", () => {
+  const pair = makePair(0, true)
+  const operation = operations.find((item) => item.diagnosticName === "session.todo.list")!
+  const scope = create(ScopeSchema, { target: { case: "session", value: "ses_flow" } })
+  const payload = encodeStrict(session_todo_list_RequestSchema, create(session_todo_list_RequestSchema, {
+    params: { sessionID: encodeLossless("ses_flow") },
+  }))
+  pair.client.request(operation.operationId, scope, payload, 1024, 1)
+  const frame = handoff(pair.client, 1)!
+  const received = receive(pair.relay, frame, 1)
+  pair.relay.consume(LedgerClass.NORMAL, frame.deliveryOrdinal, 1)
+  expect(pair.relay.ledger(LedgerClass.NORMAL).receivedBytes).toBe(0)
+  expect(pair.relay.ledger(LedgerClass.NORMAL).outstandingBytes).toBe(received.bytes)
+  const now = 1 + defaultBudgets.creditDelayMs
+  const prepared = pair.relay.prepareHandoff(now)!
+  pair.relay.abortPrepared(prepared)
+  expect(pair.relay.ledger(LedgerClass.NORMAL).outstandingBytes).toBe(received.bytes)
+  expect(handoff(pair.relay, now)?.body.case).toBe("control")
+  expect(pair.relay.ledger(LedgerClass.NORMAL).outstandingBytes).toBe(0)
+})
+
+function carrierPair() {
+  const client = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: 64 })
+  const server = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: 64 })
+  const exchangeRecords = (a: MoqCarrier, b: MoqCarrier, records: readonly Uint8Array[]) => {
+    for (const record of records) {
+      const incoming = b.receive(record)
+      expect(incoming.failure).toBeUndefined()
+      exchangeRecords(b, a, incoming.send)
+    }
+  }
+  const start = server.start()
+  exchangeRecords(client, server, client.start())
+  exchangeRecords(server, client, start)
+  return { client, server, exchangeRecords }
+}
+
+test("reset revokes a prepared dynamic receipt and releases only its reservation", () => {
+  const pair = makePair(0, true)
+  const connection = pair.client
+  const before = connection.retainedBytes
+  connection.consumeTrack("delivery:4", LedgerClass.EVENT, 1n, 1, 65536)
+  connection.consumeTrack("delivery:6", LedgerClass.EVENT, 1n, 1, 65536)
+  const prepared = connection.prepareHandoff(1)!
+  expect(prepared.frame.body.case).toBe("control")
+  connection.resetTrack("delivery:4", 1)
+  expect(connection.retainedBytes).toBe(before + prepared.reservedBytes)
+  const next = handoff(connection, 1)
+  expect(next?.body.case === "control" && next.body.value.kind.case === "credit" && next.body.value.kind.value.trackId).toBe("delivery:6")
+})
+
+test("cancelling blocked subscriptions does not consume the next request grant", () => {
+  const pair = carrierPair()
+  const grant = Array.from({ length: 30 }, (_, index) => pair.client.subscribe("session/ses_" + index + "/live"))
+    .flatMap((entry) => entry.send.flatMap((record) => pair.server.receive(record).send))
+  for (let index = 0; index < 70; index++) {
+    const blocked = pair.client.subscribe("index")
+    for (const record of blocked.send) grant.push(...pair.server.receive(record).send)
+    expect(pair.client.unsubscribe(blocked.requestID)).toHaveLength(0)
+  }
+  const next = pair.client.subscribe("session/ses_new/live", true)
+  expect(next.requestID).toBe(204)
+  const requests = grant.flatMap((record) => pair.client.receive(record).send)
+    .flatMap((record) => pair.server.receive(record).events)
+  expect(requests).toContainEqual(expect.objectContaining({ type: "subscribe", requestID: 64, receiptID: "delivery:64" }))
+  const reply = pair.server.acceptSubscribe(64).flatMap((record) => pair.client.receive(record).events)
+  expect(reply).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: next.requestID }))
+})
+
+test.each([0, 1])("a second stream for the base alias on subgroup %i is a connection fault", (subgroup) => {
+  const pair = carrierPair()
+  const duplicate = Uint8Array.of(0x0a, 7, 5, 0x14, 2, 0, subgroup, 0)
+  expect(pair.client.receive(duplicate).failure).toBe("protocol")
+  expect(pair.client.ended).toBe(true)
+})
+
+test("a dynamic oversize stays on its subgroup and control survives", () => {
+  const { client, server, exchangeRecords } = carrierPair()
+  const sub = client.subscribe("session/ses_flow/live")
+  exchangeRecords(client, server, sub.send)
+  exchangeRecords(server, client, server.acceptSubscribe(sub.requestID))
+  const bad = server.sendOnTrack(sub.requestID, new Uint8Array(65), { subgroup: 1 })
+  const failed = bad.map((record) => client.receive(record))
+  expect(client.ended).toBe(false)
+  expect(failed.flatMap((entry) => entry.events)).toContainEqual(expect.objectContaining({ type: "subgroupReset", subgroup: 1 }))
+  const good = server.sendOnTrack(sub.requestID, new Uint8Array([7]))
+  expect(good.flatMap((record) => client.receive(record).trackFrames)).toHaveLength(1)
+  expect(server.send(new Uint8Array([8])).flatMap((record) => client.receive(record).frames)).toHaveLength(1)
+})
+
+test("a queued survivor takes the first grant after non-tail cancellations without changing its handle", () => {
+  const pair = carrierPair()
+  const grants = Array.from({ length: 30 }, (_, index) => pair.client.subscribe("session/ses_" + index + "/live"))
+    .flatMap((entry) => entry.send.flatMap((record) => pair.server.receive(record).send))
+  const cancelled = Array.from({ length: 70 }, () => pair.client.subscribe("index"))
+  for (const queued of cancelled) for (const record of queued.send) grants.push(...pair.server.receive(record).send)
+  const survivor = pair.client.subscribe("session/ses_survivor/live", true)
+  for (const queued of cancelled) expect(pair.client.unsubscribe(queued.requestID)).toHaveLength(0)
+  const accepted = grants.flatMap((record) => pair.client.receive(record).send)
+    .flatMap((record) => pair.server.receive(record).events)
+  expect(accepted).toEqual([expect.objectContaining({ type: "subscribe", requestID: 64, receiptID: "delivery:64" })])
+  const replies = pair.server.acceptSubscribe(64).flatMap((record) => pair.client.receive(record).events)
+  expect(replies).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: survivor.requestID }))
+  for (let id = 4; id < 64; id += 2) pair.exchangeRecords(pair.server, pair.client, pair.server.acceptSubscribe(id))
+  const restored = MoqCarrier.restore(pair.client.snapshot(), { maxIncomingFrameBytes: 64 })
+  const frame = pair.server.sendOnTrack(64, Uint8Array.of(7)).flatMap((record) => restored.receive(record).trackFrames)
+  expect(frame).toContainEqual(expect.objectContaining({ requestID: survivor.requestID, wireRequestID: 64 }))
+  const ended = restored.unsubscribe(survivor.requestID).flatMap((record) => pair.server.receive(record).events)
+  expect(ended).toContainEqual(expect.objectContaining({ type: "unsubscribe", requestID: 64 }))
+})
+
+test("an oversized object arriving ahead of its alias fails only that subscription", () => {
+  const pair = carrierPair()
+  const sub = pair.client.subscribe("session/ses_pending/live")
+  pair.exchangeRecords(pair.client, pair.server, sub.send)
+  const accepted = pair.server.acceptSubscribe(sub.requestID)
+  const bad = pair.server.sendOnTrack(sub.requestID, new Uint8Array(65))
+  for (const record of bad) expect(pair.client.receive(record).failure).toBeUndefined()
+  const events = accepted.flatMap((record) => pair.client.receive(record).events)
+  expect(events).toContainEqual(expect.objectContaining({ type: "trackFailed", requestID: sub.requestID }))
+  expect(pair.server.send(Uint8Array.of(5)).flatMap((record) => pair.client.receive(record).frames)).toHaveLength(1)
+})
+
+test("small repeated connection grants rotate equally ready dynamic streams", () => {
+  const pair = carrierPair()
+  const subscriptions = Array.from({ length: 4 }, (_, index) => {
+    const sub = pair.client.subscribe("session/ses_" + index + "/live")
+    pair.exchangeRecords(pair.client, pair.server, sub.send)
+    pair.exchangeRecords(pair.server, pair.client, pair.server.acceptSubscribe(sub.requestID, 1))
+    return sub.requestID
+  })
+  for (const id of subscriptions) pair.server.sendOnTrack(id, new Uint8Array(2 * 1024 * 1024))
+  const last = subscriptions.at(-1)!
+  const before = pair.server.trackQueuedBytes(last)
+  for (let index = 1; index <= 3; index++) {
+    const record = Uint8Array.of(0x10, 0x80, 0x40, 0, index * 32)
+    expect(pair.server.receive(record).failure).toBeUndefined()
+  }
+  expect(pair.server.trackQueuedBytes(last)).toBeLessThan(before)
+})
+
+test("a cancelled stream that wrote no header is not advertised in clean completion", () => {
+  const pair = carrierPair()
+  const first = pair.client.subscribe("session/ses_one/live")
+  const second = pair.client.subscribe("session/ses_two/live")
+  const survivor = pair.client.subscribe("session/ses_survivor/live")
+  for (const sub of [first, second, survivor]) {
+    pair.exchangeRecords(pair.client, pair.server, sub.send)
+    pair.exchangeRecords(pair.server, pair.client, pair.server.acceptSubscribe(sub.requestID, 1))
+  }
+  for (const id of [first.requestID, second.requestID]) pair.server.sendOnTrack(id, new Uint8Array(2 * 1024 * 1024))
+  expect(pair.server.sendOnTrack(survivor.requestID, Uint8Array.of(1), { subgroup: 1 })).toHaveLength(0)
+  expect(pair.server.resetSubgroup(survivor.requestID, 1)).toHaveLength(0)
+  pair.server.publishDone(survivor.requestID, 2, "complete")
+  const grant = pair.server.receive(Uint8Array.of(0x10, 0x80, 0x40, 1, 0))
+  const events = grant.send.flatMap((record) => pair.client.receive(record).events)
+  expect(events).toContainEqual(expect.objectContaining({ type: "publishDone", requestID: survivor.requestID, streamCount: 0 }))
+})
 
 test("idle relay accepts traffic after its trailing Pong is unacknowledged for thirty seconds", () => {
   const { relay } = makePair()

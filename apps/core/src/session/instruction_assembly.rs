@@ -16,6 +16,7 @@ use ycoding_store::{
 };
 
 pub struct Observation {
+    repair: bool,
     pub session_id: session::Id,
     pub initial: bool,
     pub delta: instruction::Delta,
@@ -151,10 +152,9 @@ impl Service {
         })
         .await
         .map_err(|_| ycoding_store::Error::WriterPanicked)??;
-        if state != cached {
-            self.rebuild_instruction_state(id).await?;
-        }
-        observation(id, observed, state.as_ref())
+        let mut result = observation(id, observed, state.as_ref())?;
+        result.repair = state != cached;
+        Ok(result)
     }
 
     pub async fn commit_instructions(
@@ -162,6 +162,10 @@ impl Service {
         observation: Observation,
         now: i64,
     ) -> Result<(), Error> {
+        if observation.repair {
+            self.rebuild_instruction_state(&observation.session_id)
+                .await?;
+        }
         if !observation.initial && observation.delta.0.is_empty() {
             return Ok(());
         }
@@ -267,6 +271,7 @@ fn observation(
         .transpose()?;
     let admission = instructions::diff(&observed, previous.as_ref())?;
     Ok(Observation {
+        repair: false,
         session_id: id.clone(),
         initial: state.is_none(),
         current: instructions::apply_hash_delta(

@@ -35,6 +35,11 @@ pub const TABLES: &[TableDeclaration] = &[
 
 pub(crate) mod tool_result;
 
+pub const DIAGNOSTIC_TABLES: &[TableDeclaration] = &[
+    TableDeclaration::of::<DiagnosticMessageTable>(),
+    TableDeclaration::of::<crate::resources::DiagnosticRequestTable>(),
+];
+
 pub const TRANSCRIPT_TABLES: &[TableDeclaration] = &[
     TableDeclaration::of::<TranscriptRowTable>(),
     TableDeclaration::of::<TranscriptBodyTable>(),

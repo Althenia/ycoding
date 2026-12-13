@@ -72,6 +72,7 @@ fn an_unbounded_subscription_delivers_every_matching_item_in_order_past_the_defa
         rejected(&feed, index);
         replied(&feed, index);
     }
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert!(wakes.load(Ordering::SeqCst) >= 1);
     assert_eq!(
         drained(&subscriber),
@@ -138,6 +139,7 @@ fn streaming_flood_preserves_execution_event_and_subscriber() {
         .unwrap()
         .wait()
         .unwrap();
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     let mut delivered = false;
     while let Some(item) = subscriber.next().unwrap() {
         delivered |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str() == Some("session.execution.started.1"));
@@ -201,6 +203,276 @@ fn positions(subscriber: &Subscriber) -> Vec<u64> {
 }
 
 #[test]
+fn oversized_nested_answer_overflows_only_matching_subscribers() {
+    let (_store, feed) = feed(8, 8);
+    let owner = session::Id::new("ses_owner").unwrap();
+    let (strict, _) = feed
+        .subscribe_with_watermark(Scope::Session(owner.clone()), None, || {})
+        .unwrap();
+    let sibling = feed
+        .subscribe(
+            Scope::Session(session::Id::new("ses_other").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    let mut answer = String::with_capacity(MAX_SUBSCRIBER_BYTES + 1);
+    answer.push('x');
+    feed.emit(
+        Data::QuestionReplied(Box::new(question::RepliedData {
+            session_id: owner,
+            request_id: request(1),
+            answers: vec![vec![answer.into()]],
+        })),
+        None,
+    )
+    .unwrap();
+    assert!(
+        strict.next().is_err(),
+        "one answer retains more than the entire subscriber budget"
+    );
+    assert_eq!(feed.subscribers(), 1);
+    assert_eq!(feed.watermark(), 1);
+    assert!(matches!(
+        feed.subscribe(Scope::Global, Some(0), || {}),
+        Err(ResumeError::Gap { oldest: 2 })
+    ));
+    feed.publish(event("evt_other", Some("ses_other"), "question.replied"));
+    assert_eq!(positions(&sibling), [2]);
+}
+
+fn resident_usage(feed: &Feed) -> (usize, usize) {
+    let state = lock(&feed.0.state);
+    lock(&state.budget).usage()
+}
+
+#[test]
+fn live_and_replay_share_a_reservation_until_the_last_buffer_releases_it() {
+    let (_store, feed) = feed(1, 4);
+    let global = feed.subscribe(Scope::Global, None, || {}).unwrap();
+    let owner = Scope::Session(session::Id::new("ses_synthetic").unwrap());
+    let live = feed.subscribe(owner.clone(), None, || {}).unwrap();
+    replied(&feed, 1);
+    let original = resident_usage(&feed);
+    assert_eq!(original.1, 1);
+    assert_eq!(lock(&global.queue.state).queued_bytes, original.0);
+    assert_eq!(lock(&live.queue.state).queued_bytes, original.0);
+    let replay = feed.subscribe(owner, Some(0), || {}).unwrap();
+    assert_eq!(resident_usage(&feed), original);
+    assert!(Arc::ptr_eq(
+        &global.next().unwrap().unwrap(),
+        &live.next().unwrap().unwrap(),
+    ));
+    feed.publish(event("evt_other", None, "config.updated"));
+    let ring_bytes = lock(&feed.0.state).ring_bytes;
+    assert_eq!(resident_usage(&feed), (original.0 + ring_bytes, 1));
+    drop(replay);
+    assert_eq!(resident_usage(&feed), (ring_bytes, 0));
+}
+
+fn large_event(data: Data, index: usize) -> Ephemeral {
+    let mut id = String::with_capacity(22 * 1024 * 1024);
+    id.push_str(&format!("evt_{index}"));
+    Ephemeral {
+        id: id.into(),
+        created: 1,
+        session: data.session().unwrap(),
+        location: None,
+        metadata: None,
+        data,
+    }
+}
+
+#[test]
+fn session_limit_spans_disjoint_global_filters_and_recovers_after_drop() {
+    let (_store, feed) = feed(1, 8);
+    let owner = session::Id::new("ses_owner").unwrap();
+    let first = feed
+        .subscribe_types(Scope::Global, &["question.replied"], || {})
+        .unwrap();
+    let second = feed
+        .subscribe_types(Scope::Global, &["question.rejected"], || {})
+        .unwrap();
+    let third = feed
+        .subscribe_types(Scope::Global, &["session.idle"], || {})
+        .unwrap();
+    let sibling = feed
+        .subscribe(
+            Scope::Session(session::Id::new("ses_sibling").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    feed.publish(large_event(
+        Data::QuestionReplied(Box::new(question::RepliedData {
+            session_id: owner.clone(),
+            request_id: request(1),
+            answers: vec![],
+        })),
+        1,
+    ));
+    feed.publish(large_event(
+        Data::QuestionRejected(Box::new(question::RejectedData {
+            session_id: owner.clone(),
+            request_id: request(2),
+        })),
+        2,
+    ));
+    let idle = Data::SessionIdle(Box::new(ycoding_schema::session_status_event::IdleData {
+        session_id: owner,
+    }));
+    feed.publish(large_event(idle.clone(), 3));
+    assert!(third.next().is_err());
+    assert_eq!(resident_usage(&feed).1, 1);
+    assert!(resident_usage(&feed).0 <= 64 * 1024 * 1024);
+    assert!(matches!(
+        feed.subscribe(Scope::Global, Some(2), || {}),
+        Err(ResumeError::Gap { oldest: 4 })
+    ));
+    drop(first);
+    let recovered = feed
+        .subscribe_types(Scope::Global, &["session.idle"], || {})
+        .unwrap();
+    feed.publish(large_event(idle, 4));
+    assert_eq!(positions(&recovered), [4]);
+    assert_eq!(positions(&second), [2]);
+    feed.publish(event(
+        "evt_sibling",
+        Some("ses_sibling"),
+        "question.replied",
+    ));
+    assert_eq!(positions(&sibling), [5]);
+}
+
+#[test]
+fn feed_limit_includes_sessionless_payloads_and_releases_on_dequeue() {
+    let (_store, feed) = feed(0, 8);
+    let mut subscribers = Vec::new();
+    for index in 0..5 {
+        let session_id = session::Id::new(format!("ses_owner_{index}")).unwrap();
+        subscribers.push(
+            feed.subscribe(Scope::Session(session_id.clone()), None, || {})
+                .unwrap(),
+        );
+        feed.publish(large_event(
+            Data::SessionIdle(Box::new(ycoding_schema::session_status_event::IdleData {
+                session_id,
+            })),
+            index,
+        ));
+    }
+    let global = feed
+        .subscribe_types(Scope::Global, &["config.updated"], || {})
+        .unwrap();
+    let config = Data::ConfigUpdated(Box::new(ycoding_schema::config::Empty));
+    feed.publish(large_event(config.clone(), 5));
+    assert!(global.next().is_err());
+    assert_eq!(resident_usage(&feed).1, 5);
+    assert!(resident_usage(&feed).0 <= 128 * 1024 * 1024);
+    assert_eq!(positions(&subscribers[0]), [1]);
+    let recovered = feed
+        .subscribe_types(Scope::Global, &["config.updated"], || {})
+        .unwrap();
+    feed.publish(large_event(config, 6));
+    assert_eq!(positions(&recovered), [7]);
+    drop(subscribers);
+    assert_eq!(resident_usage(&feed), (0, 0));
+}
+
+#[test]
+fn registry_refuses_excess_admission_without_displacing_existing_routes() {
+    let (_store, feed) = feed(0, 1);
+    assert!(matches!(
+        feed.subscribe_types(Scope::Global, &[&"x".repeat(MAX_FILTER_BYTES + 1)], || {}),
+        Err(ResumeError::Capacity)
+    ));
+    let mut subscribers: Vec<_> = (0..MAX_SUBSCRIBERS)
+        .map(|_| feed.subscribe(Scope::Global, None, || {}).unwrap())
+        .collect();
+    assert!(matches!(
+        feed.subscribe(Scope::Global, None, || {}),
+        Err(ResumeError::Capacity)
+    ));
+    subscribers.pop();
+    let replacement = feed.subscribe(Scope::Global, None, || {}).unwrap();
+    replied(&feed, 1);
+    assert_eq!(positions(&subscribers[0]), [1]);
+    assert_eq!(positions(&replacement), [1]);
+    drop(subscribers);
+    assert_eq!(resident_usage(&feed), (0, 0));
+}
+
+#[test]
+fn durable_weight_includes_json_slots_and_lossless_backing_storage() {
+    let mut units = Vec::with_capacity(4096);
+    units.push(0xd800);
+    let mut values = Vec::with_capacity(256);
+    let minimum = units.capacity() * size_of::<u16>() + values.capacity() * size_of::<JsonValue>();
+    values.push(JsonValue::String(LosslessString::from_utf16(units)));
+    let item = Item {
+        position: 1,
+        payload: Payload::Durable(Event {
+            id: "evt_nested".into(),
+            aggregate_id: "ses_nested".into(),
+            type_: "session.tool.success.1".into(),
+            seq: 1,
+            created: 1,
+            data: JsonValue::Array(values),
+        }),
+    };
+    assert!(estimate_item_bytes(&item) >= size_of::<Item>() + minimum);
+}
+
+#[test]
+fn empty_data_still_charges_location_session_and_metadata_capacity() {
+    let mut publication = event("evt_envelope", Some("ses_owner"), "config.updated");
+    let directory = format!("/{}", "a".repeat(4096));
+    let mut metadata = JsonObject::new();
+    let slots = Vec::<JsonValue>::with_capacity(512);
+    let minimum = directory.len() + slots.capacity() * size_of::<JsonValue>();
+    metadata.insert("nested".into(), JsonValue::Array(slots));
+    publication.location = Some(location::Ref {
+        directory: ycoding_schema::schema::AbsolutePath::new(directory).unwrap(),
+        workspace_id: None,
+    });
+    publication.metadata = Some(metadata);
+    let item = Item {
+        position: 1,
+        payload: Payload::Ephemeral(publication),
+    };
+    assert!(estimate_item_bytes(&item) >= size_of::<Item>() + minimum);
+}
+
+#[test]
+fn oversized_tool_content_slots_are_shed_before_reliable_delivery() {
+    let (_store, feed) = feed(8, 8);
+    let (lossy, _) = feed
+        .subscribe_with_watermark_lossy(Scope::Global, None, || {})
+        .unwrap();
+    let (strict, _) = feed
+        .subscribe_with_watermark(Scope::Global, None, || {})
+        .unwrap();
+    feed.emit(
+        Data::SessionToolProgress(Box::new(ephemeral::ToolProgress {
+            session_id: session::Id::new("ses_synthetic").unwrap(),
+            assistant_message_id: ycoding_schema::session_message::Id::new("msg_synthetic")
+                .unwrap(),
+            call_id: "call_synthetic".into(),
+            structured: JsonObject::new(),
+            content: Vec::with_capacity(
+                MAX_SUBSCRIBER_BYTES / size_of::<ycoding_schema::llm::ToolContent>() + 1,
+            ),
+        })),
+        None,
+    )
+    .unwrap();
+    assert!(strict.next().is_err());
+    assert!(lossy.next().unwrap().is_none());
+    replied(&feed, 1);
+    assert_eq!(positions(&lossy), [2]);
+}
+
+#[test]
 fn wake_is_coalesced_until_the_queue_is_drained_then_rearmed() {
     let (_store, feed) = feed(16, 8);
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -214,12 +486,15 @@ fn wake_is_coalesced_until_the_queue_is_drained_then_rearmed() {
     for index in 0..3 {
         feed.publish(event(&format!("evt_{index}"), None, "config.updated"));
     }
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(subscriber.next().unwrap().unwrap().position, 1);
     feed.publish(event("evt_3", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(positions(&subscriber), [2, 3, 4]);
     feed.publish(event("evt_4", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert_eq!(positions(&subscriber), [5]);
 }
@@ -235,13 +510,17 @@ fn live_event_wakes_a_subscriber_with_undrained_replay() {
             counter.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     feed.publish(event("evt_2", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     feed.publish(event("evt_3", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(positions(&subscriber), [1, 2, 3]);
     feed.publish(event("evt_4", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert_eq!(positions(&subscriber), [4]);
 }
@@ -277,6 +556,8 @@ fn a_durable_commit_batch_wakes_once_and_preserves_append_order() {
         .unwrap()
         .wait()
         .unwrap();
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(positions(&subscriber), [1, 2, 3]);
 }
@@ -294,11 +575,13 @@ fn overflow_notifies_a_nonempty_queue_and_removes_only_the_slow_subscriber() {
     let fast = feed.subscribe(Scope::Global, None, || {}).unwrap();
 
     feed.publish(event("evt_1", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(positions(&fast), [1]);
     feed.publish(event("evt_2", None, "config.updated"));
     assert_eq!(positions(&fast), [2]);
     feed.publish(event("evt_3", None, "config.updated"));
     assert_eq!(positions(&fast), [3]);
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert_eq!(slow.next().unwrap_err(), Overflow { capacity: 2 });
     assert_eq!(feed.subscribers(), 1);
@@ -351,6 +634,7 @@ fn scope_and_type_filters_route_once_and_share_each_payload() {
         .unwrap()
         .wait()
         .unwrap();
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
 
     let global_first = all.next().unwrap().unwrap();
     let scoped_first = only_one.next().unwrap().unwrap();
@@ -471,9 +755,11 @@ fn a_panicking_wake_does_not_disconnect_durable_events_or_other_subscribers() {
             .unwrap()
             .wait()
             .unwrap();
+        assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
         assert_eq!(positions(&failed), [index + 1]);
         assert_eq!(positions(&healthy), [index + 1]);
     }
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert_eq!(feed.watermark(), 2);
 }
@@ -492,6 +778,7 @@ fn a_later_event_retries_a_failed_wake_without_losing_queued_items() {
         .unwrap();
     feed.publish(event("evt_1", None, "config.updated"));
     feed.publish(event("evt_2", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(positions(&subscriber), [1, 2]);
     assert_eq!(feed.subscribers(), 1);
@@ -549,6 +836,7 @@ fn repeated_wake_panics_cannot_retry_indefinitely_during_publication() {
         })
         .unwrap();
     feed.publish(event("evt_1", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(positions(&subscriber), [1, 2, 3]);
     assert_eq!(feed.subscribers(), 1);
@@ -584,6 +872,7 @@ fn an_old_failed_callback_cannot_rearm_a_newer_successful_wake() {
     release.send(()).unwrap();
     publisher.join().unwrap();
     feed.publish(event("evt_3", None, "config.updated"));
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(positions(&subscriber), [2, 3]);
 }
@@ -623,6 +912,7 @@ fn lossless_durable_ids_route_without_treating_invalid_utf16_as_a_type_name() {
         .unwrap()
         .wait()
         .unwrap();
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
     assert_eq!(positions(&all), [1, 2]);
     assert_eq!(positions(&scoped), [1, 2]);
     assert_eq!(positions(&typed), [1]);
@@ -663,4 +953,134 @@ fn concurrent_publish_and_replay_handoff_has_one_shared_total_order() {
     }
     assert!(live.next().unwrap().is_none());
     assert!(replay.next().unwrap().is_none());
+}
+
+#[test]
+fn internal_consumers_can_resubscribe_when_client_slots_fill_after_a_gap() {
+    let (_store, feed) = feed(0, 1);
+    let consumer = feed
+        .subscribe_recovery(&["question.replied"], || {})
+        .unwrap();
+    feed.gap();
+    assert!(consumer.next().is_err());
+    let _clients: Vec<_> = (0..MAX_SUBSCRIBERS)
+        .map(|_| feed.subscribe(Scope::Global, None, || {}).unwrap())
+        .collect();
+    let _locations: Vec<_> = (0..32)
+        .map(|_| {
+            feed.subscribe_consumer(&["integration.connection.updated"], || {})
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        feed.subscribe_consumer(&["integration.connection.updated"], || {}),
+        Err(ResumeError::Capacity)
+    ));
+    let next = feed
+        .subscribe_recovery(&["question.replied"], || {})
+        .unwrap();
+    let _other_owners: Vec<_> = (1..8)
+        .map(|_| {
+            feed.subscribe_recovery(&["session.task.updated.1"], || {})
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        feed.subscribe_recovery(&["question.replied"], || {}),
+        Err(ResumeError::Capacity)
+    ));
+    replied(&feed, 1);
+    assert_eq!(positions(&next), [2]);
+}
+
+#[test]
+fn lossy_reordering_keeps_reliable_items_under_delta_pressure() {
+    let (_store, feed) = feed(2, 1);
+    let subscriber = feed.subscribe(Scope::Global, None, || {}).unwrap();
+    let budget = lock(&feed.0.state).budget.clone();
+    let make = |position, streaming| {
+        Resident::new(
+            Item {
+                position,
+                payload: Payload::Ephemeral(event("evt", None, "config.updated")),
+            },
+            64,
+            streaming,
+            &budget,
+        )
+    };
+    let mut backlog = lock(&subscriber.queue.state);
+    for ticket in 1..5000 {
+        backlog.deliver(&subscriber.queue, ticket, &make(ticket + 1, true));
+    }
+    backlog.deliver(&subscriber.queue, 0, &make(1, false));
+    drop(backlog);
+    assert_eq!(positions(&subscriber), [1]);
+    lock(&subscriber.queue.state).deliver(&subscriber.queue, 5000, &make(5001, false));
+    assert_eq!(positions(&subscriber), [5001]);
+}
+
+#[test]
+fn usage_recovery_advances_while_fresh_work_remains_queued() {
+    let mut state = UsageState {
+        overflow_rescan: true,
+        ..Default::default()
+    };
+    for n in 0..10 {
+        state
+            .queue
+            .push_back(session::Id::new(format!("ses_{n}")).unwrap());
+    }
+    let first = state.next_work();
+    let second = state.next_work();
+    assert!(matches!(
+        (first, second),
+        (Some(UsageWork::Session(_)), Some(UsageWork::Rescan))
+            | (Some(UsageWork::Rescan), Some(UsageWork::Session(_)))
+    ));
+}
+
+#[test]
+fn saturated_wakes_leave_an_independent_waiter_and_shutdown_runnable() {
+    use std::sync::mpsc;
+    let (_store, feed) = feed(4, 4);
+    let (entered, started) = mpsc::channel();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let entered = entered.clone();
+        held.push((
+            release,
+            feed.subscribe_types(Scope::Global, &["question.replied"], move || {
+                entered.send(()).unwrap();
+                let _ = lock(&wait).recv_timeout(Duration::from_secs(5));
+            })
+            .unwrap(),
+        ));
+    }
+    replied(&feed, 1);
+    for _ in 0..2 {
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    let (wake, ready) = mpsc::channel();
+    let _healthy = feed
+        .subscribe(Scope::Global, None, move || {
+            let _ = wake.send(());
+        })
+        .unwrap();
+    rejected(&feed, 2);
+    let progress = ready.recv_timeout(Duration::from_secs(1));
+    let (done, finished) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        drop(feed);
+        let _ = done.send(());
+    });
+    let stopped = finished.recv_timeout(Duration::from_secs(1));
+    drop(held);
+    worker.join().unwrap();
+    assert!(
+        progress.is_ok() && stopped.is_ok(),
+        "healthy={progress:?} shutdown={stopped:?}"
+    );
 }

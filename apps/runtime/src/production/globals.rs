@@ -300,7 +300,7 @@ impl Globals {
             globals.locations.clone(),
         );
         globals.composition.run(async {
-            *globals.controls.lock().await = Some(globals.control_owner(events)?);
+            *globals.controls.lock().await = Some(globals.control_owner(&client, events)?);
             Ok(())
         })?;
         Ok(globals)
@@ -369,7 +369,11 @@ impl Globals {
         result
     }
 
-    fn control_owner(&self, events: Feed) -> Result<super::controls::Owner, Failure> {
+    fn control_owner(
+        &self,
+        client: &Client,
+        events: Feed,
+    ) -> Result<super::controls::Owner, Failure> {
         let paired = self.browser.clone();
         let native = self.computer.clone();
         let locations = self.locations.clone();
@@ -377,6 +381,7 @@ impl Globals {
         let wake = self.composition.wake();
         let usage_locations = self.locations.clone();
         super::controls::Owner::start(
+            client,
             events,
             Arc::new(move |location| {
                 if let Some(location) = location
@@ -464,12 +469,13 @@ impl Globals {
     #[cfg(test)]
     pub async fn replace_computer(
         &mut self,
+        client: &Client,
         computer: Arc<computer::service::Coordinator>,
         events: Feed,
     ) -> Result<(), Failure> {
         self.stop_controls().await?;
         self.computer = computer;
-        *self.controls.lock().await = Some(self.control_owner(events)?);
+        *self.controls.lock().await = Some(self.control_owner(client, events)?);
         Ok(())
     }
 
@@ -700,7 +706,10 @@ fn interaction(
             .map_err(|_| unavailable("Interaction platforms"))
     })?;
     let weak = Arc::downgrade(&authority);
-    client.observe_events(move |events| {
+    client.observe_projections(move |_, _, events, _| {
+        if events.is_empty() {
+            return true;
+        }
         let Some(authority) = weak.upgrade() else {
             return false;
         };

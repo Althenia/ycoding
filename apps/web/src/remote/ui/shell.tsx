@@ -576,6 +576,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       {(interaction) => <InteractionPreview view={interaction()} />}
     </Show>
     <TeamView
+    connected={state().transport.kind === "open"}
     connectionKey={`${state().activeDeviceID}:${state().generation}`}
     reviewEnabled reviewRequest={reviewRequest()} reviewCount={() => reviewView()?.items.length ?? 0} reviewContent={<ReviewBox review={reviewView} onOpenSession={openFromTeam} />}
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={true}
@@ -597,7 +598,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       <Show when={!phoneLayout()}><button type="button" class="companion__close" aria-label="Close Session companion" onClick={closeTeam}><Icon name="close" size={16} /></button></Show>
     </>} beforeTabs={<SessionStatusDetails />}
     activitySubtitle={<>{state().view?.status ?? "Status unreported"} · {activeDeviceName()} · {activeSession()?.directory ? sessionProjectLabel(activeSession() ?? {}) : "No workspace selected"}</>}
-    onRefresh={() => void remote.store.loadTeamControls()}
+    onRefresh={() => void remote.store.loadTeamControls(true)}
     activityContent={<>{teamView()}<Show when={state().view?.capturedChanges?.length}><button type="button" class="companion__action" onClick={() => setCompanionTab("changes")}>Changes</button></Show></>}
     changesContent={<>
       <h2 class="companion__heading">Changes</h2>

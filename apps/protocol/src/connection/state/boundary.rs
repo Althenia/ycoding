@@ -52,6 +52,7 @@ pub(super) struct PreparedState {
     pub request_id: Option<String>,
     pub transfer_id: Option<String>,
     pub subscription_id: Option<String>,
+    pub event_credit: Option<String>,
     pub ticket: Option<u64>,
     pub event_fence: Option<u64>,
     pub event_key: Option<String>,
@@ -177,6 +178,12 @@ impl Connection {
             Some(v5::frame::Body::StreamEnd(end)) => Some(end.subscription_id.clone()),
             _ => None,
         };
+        let event_credit = match &frame.body {
+            Some(v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Credit(credit)),
+            })) if credit.ledger == v5::LedgerClass::Event as i32 => credit.track_id.clone(),
+            _ => None,
+        };
         let event_count = match &frame.body {
             Some(v5::frame::Body::EventBatch(batch)) => batch.events.len(),
             _ => 0,
@@ -197,6 +204,7 @@ impl Connection {
             request_id,
             transfer_id,
             subscription_id,
+            event_credit,
             ticket: record.ticket,
             event_fence: record.event_fence,
             event_key: record.event_key,
@@ -270,10 +278,22 @@ impl Connection {
             if let Err(error) = self.rate(class, exact_bytes, false) {
                 return Ok(self.close(error));
             }
+            if class == 1
+                && let Some(pool) = &self.event_capacity
+                && !pool.reserve(self.class_window_cap(1), exact_bytes)
+            {
+                self.abort_prepared(token)?;
+                return Ok(Vec::new());
+            }
             if self
                 .hand_send(track_id.as_deref(), class, exact_bytes, self.now)
                 .is_err()
             {
+                if class == 1
+                    && let Some(pool) = &self.event_capacity
+                {
+                    pool.release(exact_bytes);
+                }
                 return Ok(self.close(ProtocolError::Limit));
             }
         }

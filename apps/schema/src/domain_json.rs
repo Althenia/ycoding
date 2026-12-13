@@ -14,7 +14,57 @@ pub enum JsonValue {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JsonObject(Vec<(LosslessString, JsonValue)>);
 
+impl JsonValue {
+    pub fn heap_bytes(&self) -> usize {
+        enum Children<'a> {
+            Array(std::slice::Iter<'a, JsonValue>),
+            Object(std::slice::Iter<'a, (LosslessString, JsonValue)>),
+        }
+
+        let mut bytes = 0;
+        let mut stack = Vec::new();
+        let mut value = self;
+        loop {
+            match value {
+                Self::Null | Self::Bool(_) | Self::Number(_) => {}
+                Self::String(text) => bytes += text.heap_bytes(),
+                Self::Array(items) => {
+                    bytes += items.capacity() * size_of::<Self>();
+                    stack.push(Children::Array(items.iter()));
+                }
+                Self::Object(object) => {
+                    bytes += object.0.capacity() * size_of::<(LosslessString, Self)>();
+                    stack.push(Children::Object(object.0.iter()));
+                }
+            }
+            loop {
+                let next = match stack.last_mut() {
+                    None => return bytes,
+                    Some(Children::Array(items)) => items.next(),
+                    Some(Children::Object(entries)) => entries.next().map(|(key, value)| {
+                        bytes += key.heap_bytes();
+                        value
+                    }),
+                };
+                if let Some(next) = next {
+                    value = next;
+                    break;
+                }
+                stack.pop();
+            }
+        }
+    }
+}
+
 impl JsonObject {
+    pub fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(LosslessString, JsonValue)>()
+            + self
+                .iter()
+                .map(|(key, value)| key.heap_bytes() + value.heap_bytes())
+                .sum::<usize>()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

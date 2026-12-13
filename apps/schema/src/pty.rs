@@ -12,6 +12,11 @@ pub const MAX_ACTIVE: usize = 8;
 pub const MAX_ATTACHMENTS: usize = 8;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Id(LosslessString);
+impl Id {
+    pub fn heap_bytes(&self) -> usize {
+        self.0.heap_bytes()
+    }
+}
 impl DomainDecode for Id {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
         crate::domain::branded_string(v, "pty", p).map(Self)

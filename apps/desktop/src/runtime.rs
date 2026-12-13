@@ -12,7 +12,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     thread::{self, JoinHandle as ThreadHandle},
@@ -176,7 +176,32 @@ impl<T> Future for TaskHandle<T> {
 
 type CompioJob = Box<dyn FnOnce() + Send + 'static>;
 
+const MAX_REMOTE_TASKS: usize = 256;
+
+#[derive(Default)]
+struct Admission(Arc<AtomicUsize>);
+
+impl Admission {
+    fn acquire(&self) -> Option<Permit> {
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_REMOTE_TASKS).then_some(active + 1)
+            })
+            .ok()?;
+        Some(Permit(self.0.clone()))
+    }
+}
+
+struct Permit(Arc<AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub struct CompioHandle {
+    admission: Admission,
     sender: async_channel::Sender<CompioJob>,
     thread: Mutex<Option<ThreadHandle<()>>>,
 }
@@ -191,7 +216,7 @@ impl fmt::Debug for CompioHandle {
 
 impl CompioHandle {
     pub fn new(name: impl Into<String>) -> io::Result<Self> {
-        let (tx, rx) = async_channel::unbounded::<CompioJob>();
+        let (tx, rx) = async_channel::bounded::<CompioJob>(MAX_REMOTE_TASKS);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
             let runtime = match compio::runtime::Runtime::new() {
@@ -212,6 +237,7 @@ impl CompioHandle {
         })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
+                admission: Admission::default(),
                 sender: tx,
                 thread: Mutex::new(Some(thread)),
             }),
@@ -238,9 +264,18 @@ impl CompioHandle {
         let finished = Arc::new(AtomicBool::new(false));
         let done = finished.clone();
         let (result_tx, result_rx) = oneshot::channel();
+        let Some(permit) = self.admission.acquire() else {
+            finished.store(true, Ordering::Release);
+            return TaskHandle {
+                kind: HandleKind::Remote(result_rx),
+                abort,
+                finished,
+            };
+        };
         let job: CompioJob = Box::new(move || {
             let task = compio::runtime::spawn(future);
             compio::runtime::spawn(async move {
+                let _permit = permit;
                 let _guard = FinishGuard(done);
                 let mut task = task;
                 let outcome = match select(pin!(signal.wait()), Pin::new(&mut task)).await {
@@ -269,10 +304,12 @@ impl CompioHandle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        let permit = self.admission.acquire().ok_or(TaskError::Cancelled)?;
         let (tx, rx) = async_channel::bounded(1);
         let job: CompioJob = Box::new(move || {
             let task = compio::runtime::spawn(future);
             compio::runtime::spawn(async move {
+                let _permit = permit;
                 let outcome = task.await.map_err(TaskError::from);
                 let _ = tx.try_send(outcome);
             })
@@ -485,6 +522,19 @@ impl Drop for KillOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_admission_is_bounded() {
+        let handle = CompioHandle::new("ycoding-bounded-bridge").unwrap();
+        assert_eq!(handle.sender.capacity(), Some(MAX_REMOTE_TASKS));
+        let slots = (0..MAX_REMOTE_TASKS)
+            .map(|_| handle.admission.acquire().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(handle.block_on(async { 1 }), Err(TaskError::Cancelled));
+        drop(slots);
+        assert_eq!(handle.block_on(async { 2 }), Ok(2));
+        handle.shutdown();
+    }
 
     #[test]
     fn compio_handle_bridges_spawn_block_on_and_cancellation() {

@@ -290,17 +290,17 @@ impl Service {
             Err(analytics::Error::Preparation | analytics::Error::StorageBudgetExceeded) => None,
             Err(error) => return Err(usage_read::analytics_error(error)),
         };
-        if published.is_some() {
-            if !self
-                .prices
-                .lock()
-                .map_err(|_| Error::Rejected("Usage prices unavailable"))?
-                .values()
-                .any(|(at, value)| value.is_none() && at.elapsed() >= Duration::from_secs(60))
-            {
-                let _ = usage_read::register_standard_summary(&self.sessions.client);
-                return Ok(true);
-            }
+        let expired_price = self
+            .prices
+            .lock()
+            .map_err(|_| Error::Rejected("Usage prices unavailable"))?
+            .values()
+            .any(|(at, value)| value.is_none() && at.elapsed() >= Duration::from_secs(60));
+        if published.is_some() && !expired_price {
+            let _ = usage_read::register_standard_summary(&self.sessions.client);
+            return Ok(true);
+        }
+        if expired_price {
             let mut epoch = self
                 .epoch
                 .lock()
@@ -333,11 +333,18 @@ impl Service {
             Err(analytics::Error::Unavailable) => return Ok(false),
             Err(error) => return Err(usage_read::analytics_error(error)),
         };
-        let result = self
-            .prepare(&handle, &build)
-            .and_then(|()| self.prepare_prices(&handle, &build))
-            .and_then(|()| self.prepare_buckets(&handle, &build))
-            .and_then(|()| prepare_costs(&self.sessions.client, &handle, &build))
+        let result = handle
+            .reuse_usage(build)
+            .map_err(usage_read::analytics_error)
+            .and_then(|reused| {
+                if reused {
+                    return Ok(());
+                }
+                self.prepare(&handle, &build)?;
+                self.prepare_prices(&handle, &build)?;
+                self.prepare_buckets(&handle, &build)?;
+                prepare_costs(&self.sessions.client, &handle, &build)
+            })
             .and_then(|()| {
                 let versions = {
                     let snapshot = self.sessions.client.snapshot()?;
@@ -425,7 +432,7 @@ impl Service {
                             family: UsageFamily::Backend,
                             source_key: key,
                             session_id: row.session_id,
-                            session_updated: row.session_updated,
+                            session_updated: Some(row.session_updated),
                             request: row.request,
                             time_created: row.time_created,
                             invalidation: row.invalidation,
@@ -456,7 +463,7 @@ impl Service {
                     let next = rows.last().map(RequestTable::primary_key);
                     let mut page = UsageStagePage::default();
                     for row in rows {
-                        let Some(session) =
+                        let Some(_) =
                             snapshot.get::<SessionTable>(&super::session::key(&row.session_id))?
                         else {
                             continue;
@@ -477,7 +484,7 @@ impl Service {
                             family: UsageFamily::Session,
                             source_key: RequestTable::primary_key(&row),
                             session_id: row.session_id,
-                            session_updated: session.time_updated,
+                            session_updated: None,
                             request: row.request,
                             time_created: row.time_created,
                             invalidation: row.invalidation,

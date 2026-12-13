@@ -117,6 +117,24 @@ test("a failed Team shell poll stays paused after row removal until an explicit 
   } finally { await page.close() }
 }, 15_000)
 
+test("Team output advances under continuous task updates and reads one final statusless page", async () => {
+  if (!browser) throw new Error("Browser not started")
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/team-fixture.html?mode=team&statuslessShell`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view [data-tab="shell"]') !== null`); attempt += 1) await Bun.sleep(25)
+    await page.evaluate(`document.querySelector('.team-view [data-tab="shell"]').click(); document.querySelector('.team-view__shell [data-action="output"]').click(); window.pressure = setInterval(() => window.teamRefresh(), 50)`)
+    const count = () => page.evaluate(`window.teamEvents().filter((event) => event.startsWith('output:')).length`, decodeNumber)
+    for (let attempt = 0; attempt < 100 && await count() < 2; attempt += 1) await Bun.sleep(25)
+    expect(await count()).toBe(2)
+    await page.evaluate(`clearInterval(window.pressure); window.teamDropShell()`)
+    for (let attempt = 0; attempt < 100 && await count() < 3; attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`document.querySelector('.team-view__output')?.textContent.includes('Final bytes before exit')`)).toBe(true)
+    await Bun.sleep(1_100)
+    expect(await count()).toBe(3)
+  } finally { await page.close() }
+}, 15_000)
+
 test("an opened Team shell catches final output after its live row disappears", async () => {
   if (!browser) throw new Error("Browser not started")
   const page = await browser.openPage()

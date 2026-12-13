@@ -33,7 +33,6 @@ pub(crate) struct ShellSync {
 
 impl ShellSync {
     pub fn mark(&mut self) {
-        self.generation += 1;
         self.dirty = true;
     }
 
@@ -47,15 +46,17 @@ impl ShellSync {
             return None;
         }
         self.dirty = false;
+        self.generation = self.generation.wrapping_add(1);
         self.loading = Some(self.generation);
         Some(self.generation)
     }
 
     pub fn settle(&mut self, generation: u64) -> bool {
-        if self.loading == Some(generation) {
-            self.loading = None;
+        if self.loading != Some(generation) {
+            return false;
         }
-        generation == self.generation
+        self.loading = None;
+        true
     }
 }
 

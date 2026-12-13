@@ -93,6 +93,14 @@ fn drain_controls(client: &mut Connection, server: &mut Connection, now: u64) {
 }
 
 fn establish_pair(budgets: Budgets, tracks: bool) -> (Connection, Connection) {
+    establish_with(budgets, tracks, |_| {})
+}
+
+fn establish_with(
+    budgets: Budgets,
+    tracks: bool,
+    bind: impl FnOnce(&mut Connection),
+) -> (Connection, Connection) {
     let mut client = Connection::new(
         Config {
             local_role: v5::PeerRole::LocalClient,
@@ -128,6 +136,7 @@ fn establish_pair(budgets: Budgets, tracks: bool) -> (Connection, Connection) {
     )
     .unwrap();
 
+    bind(&mut server);
     client.start(1).unwrap();
     let (hello, track, prio) = handoff_one(&mut client, 1).unwrap();
     assert_eq!(track, None);
@@ -572,6 +581,204 @@ fn credit_with_track_id_and_index_notice_validation() {
         .expect("index.unsubscribe");
     assert_eq!(unsubscribe.diagnostic_name, "index.unsubscribe");
     assert_eq!(unsubscribe.scope, v5::ScopeKind::Machine as i32);
+}
+
+#[test]
+fn keyed_receive_window_survives_prepare_abort_and_retires_only_its_credit() {
+    let (mut client, _) = establish_pair(Budgets::default(), true);
+    let object = 150 * 1024;
+    client
+        .consume_dynamic_events("delivery:4", 1, object, 4)
+        .unwrap();
+    let first = client.prepare_handoff(4).unwrap();
+    assert_eq!(
+        client.consume_dynamic_events("delivery:4", 2, object, 4),
+        Err(ProtocolError::Limit)
+    );
+    client.abort_prepared(first).unwrap();
+    assert_eq!(
+        client.consume_dynamic_events("delivery:4", 2, object, 4),
+        Err(ProtocolError::Limit)
+    );
+    let (frame, _, _) = handoff_one(&mut client, 4).unwrap();
+    assert!(
+        matches!(frame.body, Some(v5::frame::Body::Control(v5::Control {
+        kind: Some(v5::control::Kind::Credit(credit)),
+    })) if credit.track_id.as_deref() == Some("delivery:4") && credit.consumed_through == 1)
+    );
+    client
+        .consume_dynamic_events("delivery:4", 2, object, 5)
+        .unwrap();
+    client
+        .consume_dynamic_events("delivery:6", 1, object, 5)
+        .unwrap();
+    let stale = client.prepare_handoff(5).unwrap();
+    client.retire_dynamic_events("delivery:4").unwrap();
+    let bytes = stale.frame().encoded_len() as u64;
+    assert_eq!(client.handoff(stale, bytes, 5), Err(ProtocolError::Unknown));
+    let (frame, _, _) = handoff_one(&mut client, 5).unwrap();
+    assert!(
+        matches!(frame.body, Some(v5::frame::Body::Control(v5::Control {
+        kind: Some(v5::control::Kind::Credit(credit)),
+    })) if credit.track_id.as_deref() == Some("delivery:6"))
+    );
+    assert!(client.is_established());
+}
+
+#[test]
+fn keyed_receive_window_releases_only_the_handed_prefix() {
+    let (mut client, _) = establish_pair(
+        Budgets {
+            event_window_bytes: 4096,
+            credit_bytes: 1024,
+            ..Budgets::default()
+        },
+        true,
+    );
+    for ordinal in 1..=3 {
+        client
+            .admit_dynamic_event("delivery:4", ordinal, 1024)
+            .unwrap();
+    }
+    client.admit_dynamic_event("delivery:6", 1, 1024).unwrap();
+    client
+        .consume_dynamic_events("delivery:4", 2, 2048, 4)
+        .unwrap();
+    assert_eq!(
+        client.admit_dynamic_event("delivery:6", 2, 1),
+        Err(ProtocolError::Limit)
+    );
+    handoff_one(&mut client, 4).unwrap();
+    assert_eq!(
+        client.admit_dynamic_event("delivery:6", 2, 2049),
+        Err(ProtocolError::Limit)
+    );
+    client.admit_dynamic_event("delivery:6", 2, 2048).unwrap();
+    client
+        .consume_dynamic_events("delivery:4", 2, 2048, 4)
+        .unwrap();
+    assert!(client.prepare_handoff(4).is_none());
+    client
+        .consume_dynamic_events("delivery:6", 2, 3072, 5)
+        .unwrap();
+    client.advance(5);
+    assert!(client.reset_track("delivery:6", 5).is_empty());
+    assert!(client.prepare_handoff(5).is_none());
+    client.admit_dynamic_event("delivery:8", 1, 3072).unwrap();
+    assert_eq!(
+        client.admit_dynamic_event("delivery:8", 2, 1),
+        Err(ProtocolError::Limit)
+    );
+}
+
+#[test]
+fn keyed_receive_window_includes_ordinary_debt_until_credit_handoff() {
+    let budgets = Budgets {
+        event_window_bytes: 4096,
+        interactive_coalesce_ms: 0,
+        ..Budgets::default()
+    };
+    let (mut client, mut server) = establish_pair(budgets, true);
+    subscribe_session(&mut client, &mut server, "ses_a", "sub-a", 11);
+    drain_controls(&mut client, &mut server, 45);
+    server
+        .enqueue_event(
+            durable_event("e-a1", 1),
+            EventMetadata {
+                subscription_id: "sub-a".into(),
+                scope: session_scope("ses_a"),
+                source_epoch: "source".into(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            50,
+        )
+        .unwrap();
+    let (frame, track, _) = handoff_one(&mut server, 50).unwrap();
+    let remaining = 4096 - frame.encoded_len() as u64;
+    assert!(
+        deliver(&mut client, frame, 50)
+            .iter()
+            .any(|d| matches!(d, Decision::Events(_)))
+    );
+    client
+        .consume_track(&track.unwrap(), v5::LedgerClass::Event, 1, 50)
+        .unwrap();
+    assert_eq!(
+        client.consume_dynamic_events("delivery:4", 1, remaining + 1, 50),
+        Err(ProtocolError::Limit)
+    );
+    client
+        .consume_dynamic_events("delivery:4", 1, remaining, 50)
+        .unwrap();
+    assert_eq!(
+        client.consume_dynamic_events("delivery:6", 1, 1, 50),
+        Err(ProtocolError::Limit)
+    );
+    client.retire_dynamic_events("delivery:4").unwrap();
+    client
+        .consume_dynamic_events("delivery:6", 1, remaining, 50)
+        .unwrap();
+    assert!(client.is_established());
+}
+
+#[test]
+fn ordinary_event_handoff_rechecks_shared_capacity_and_refunds_on_drop() {
+    use std::sync::{Arc, Mutex};
+    use ycoding_protocol::connection::EventCapacity;
+    #[derive(Default)]
+    struct Pool(Mutex<u64>);
+    impl EventCapacity for Pool {
+        fn available(&self, limit: u64) -> u64 {
+            limit - *self.0.lock().unwrap()
+        }
+        fn reserve(&self, limit: u64, bytes: u64) -> bool {
+            let mut used = self.0.lock().unwrap();
+            if *used + bytes > limit {
+                return false;
+            }
+            *used += bytes;
+            true
+        }
+        fn release(&self, bytes: u64) {
+            *self.0.lock().unwrap() -= bytes;
+        }
+    }
+    let pool = Arc::new(Pool::default());
+    let budgets = Budgets {
+        event_window_bytes: 4096,
+        interactive_coalesce_ms: 0,
+        ..Budgets::default()
+    };
+    let (mut client, mut server) = establish_with(budgets, true, |server| {
+        server.bind_event_capacity(pool.clone())
+    });
+    subscribe_session(&mut client, &mut server, "ses_a", "sub-a", 11);
+    drain_controls(&mut client, &mut server, 45);
+    server
+        .enqueue_event(
+            durable_event("e-a1", 1),
+            EventMetadata {
+                subscription_id: "sub-a".into(),
+                scope: session_scope("ses_a"),
+                source_epoch: "source".into(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            50,
+        )
+        .unwrap();
+    let prepared = server.prepare_handoff(50).unwrap();
+    let bytes = prepared.frame().encoded_len() as u64;
+    assert!(pool.reserve(4096, 4096));
+    assert!(server.handoff(prepared, bytes, 50).unwrap().is_empty());
+    assert!(server.prepare_handoff(50).is_none());
+    pool.release(4096);
+    let (frame, _, _) = handoff_one(&mut server, 51).unwrap();
+    assert_eq!(frame.delivery_ordinal, Some(1));
+    assert_eq!(pool.available(4096), 4096 - bytes);
+    drop(server);
+    assert_eq!(pool.available(4096), 4096);
 }
 
 #[test]

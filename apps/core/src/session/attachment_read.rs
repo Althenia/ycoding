@@ -4,7 +4,11 @@ use std::ops::Bound;
 use ycoding_schema::{
     LosslessString, prompt::FileAttachment, session, session_message, session_pending,
 };
-use ycoding_store::{Error, IndexOrder, IndexQuery, KeyPart, session::MessageTable, tuple_key};
+use ycoding_store::{
+    Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    session::{MessageTable, SessionTable},
+    tuple_key,
+};
 
 pub const MAX_READ_BYTES: i64 = 10 * 1024 * 1024;
 
@@ -37,13 +41,15 @@ impl Service {
         }) {
             return Err(ReadError::InvalidDigest);
         }
-        self.get(id)
+        let snapshot = self.client.snapshot().map_err(ReadError::Store)?;
+        snapshot
+            .get::<SessionTable>(&super::key(id.as_lossless()))
             .map_err(ReadError::Store)?
             .ok_or(ReadError::SessionNotFound)?;
-        let file = self
-            .attachment(id, digest)
+        let file = Self::attachment(&snapshot, id, digest)
             .map_err(ReadError::Store)?
             .ok_or(ReadError::NotFound)?;
+        drop(snapshot);
         if file.content.bytes.get() > MAX_READ_BYTES {
             return Err(ReadError::TooLarge);
         }
@@ -58,7 +64,7 @@ impl Service {
     }
 
     fn attachment(
-        &self,
+        snapshot: &Snapshot,
         id: &session::Id,
         digest: &LosslessString,
     ) -> Result<Option<FileAttachment>, Error> {
@@ -68,7 +74,6 @@ impl Service {
                 .flatten()
                 .find(|file| file.content.digest.0 == *digest)
         };
-        let snapshot = self.client.snapshot()?;
         let prefix = tuple_key(&[
             KeyPart::String(id.as_lossless()),
             KeyPart::String(&"user".into()),
@@ -98,7 +103,7 @@ impl Service {
                 }
             }
         }
-        for row in self.pending_list(id)? {
+        for row in Self::pending_list_in(snapshot, id)? {
             if let session_pending::LegacyInfo::User(user) = row.info()?
                 && let Some(file) = matching(user.data.files)
             {

@@ -30,6 +30,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |
 | `src/remote_derived/` | Operations derived from a Session or the workspace inventory (`workspace.list`, `catalog.get`, `session.status`, family and team reads) and `target::verify`, the placement check for remote callers |
 | `src/dots.rs`, `src/dots/` | Dots host, executor carrier and conversation socket |
+| `tests/combined_pressure.rs`, `tests/combined_pressure/` | Synthetic provider, loopback tracks, browser projection, pressure and crash/reopen fixture. |
 | `tests/*.rs`, `tests/support/` | One Cargo target per file; shared harness in `support/`; TypeScript helpers run through Bun |
 
 [`README.md`](./README.md) records per-feature contracts and their tests. [Architecture: Transport](../../docs/architecture.md#transport) and [Runtime](../../docs/runtime.md) specify the behavior.
@@ -70,6 +71,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 ## Checks
 
 ```sh
+cargo test --locked -p ycoding-runtime --test combined_pressure -- --nocapture
 cargo test --locked -p ycoding-runtime --test coverage_manifest --test wire_groups --test events --test session_log_events --test moq_tracks --test track_churn
 cargo test --locked -p ycoding-runtime --test launcher --test connector --test remote_placement --test session_read_latency --test remote_session_list --test usage_dashboard_staged
 cargo fmt --all -- --check

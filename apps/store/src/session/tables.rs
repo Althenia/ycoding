@@ -76,6 +76,112 @@ impl Message {
     }
 }
 
+table!(DiagnosticMessageTable, DiagnosticMessage, "session_diagnostic_message", {
+    id: LosslessString, session_id: LosslessString, seq: i64, measured: Option<JsonValue>,
+    compaction: Option<JsonValue>, completed: i64, legacy: i64, skill_status: i64
+}, r, key(&r.id), &[
+    IndexDefinition::unique("session_diagnostic_message_measured_idx"),
+    IndexDefinition::unique("session_diagnostic_message_compaction_idx"),
+    IndexDefinition::unique("session_diagnostic_message_completed_idx"),
+    IndexDefinition::unique("session_diagnostic_message_legacy_idx"),
+    IndexDefinition::unique("session_diagnostic_message_skill_idx"),
+], index, {
+    let selected = match index.name {
+        "session_diagnostic_message_measured_idx" => r.measured.is_some(),
+        "session_diagnostic_message_compaction_idx" => r.compaction.is_some(),
+        "session_diagnostic_message_completed_idx" => r.completed != 0,
+        "session_diagnostic_message_legacy_idx" => r.legacy != 0,
+        "session_diagnostic_message_skill_idx" => r.skill_status != 0,
+        _ => return Err(Error::UnregisteredIndex),
+    };
+    Ok(selected.then(|| tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.seq)])))
+}, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+impl DiagnosticMessage {
+    pub(crate) fn project(row: &Message) -> Self {
+        let field = |name: &str| match &row.data {
+            JsonValue::Object(data) => data.get(&name.into()),
+            _ => None,
+        };
+        let subset = |keys: &[&str]| {
+            let mut data = ycoding_schema::JsonObject::new();
+            for &name in keys {
+                if let Some(value) = field(name) {
+                    data.insert(name.into(), value.clone());
+                }
+            }
+            JsonValue::Object(data)
+        };
+        let measured = row.type_.as_str() == Some("assistant")
+            && matches!(field("tokens"), Some(JsonValue::Object(_)));
+        let compaction = row.type_.as_str() == Some("compaction");
+        let completed = compaction
+            && matches!(field("status"), Some(JsonValue::String(value)) if value.as_str() == Some("completed"));
+        let legacy = completed
+            && matches!(field("reason"), Some(JsonValue::String(_)))
+            && matches!(field("summary"), Some(JsonValue::String(_)));
+        Self {
+            id: row.id.clone(),
+            session_id: row.session_id.clone(),
+            seq: row.seq,
+            measured: measured.then(|| subset(&["model", "tokens", "cost", "diagnostics"])),
+            compaction: (compaction && matches!(field("jobID"), Some(JsonValue::String(_))))
+                .then(|| subset(&["jobID", "trigger", "status", "time", "metrics", "code"])),
+            completed: i64::from(completed),
+            legacy: i64::from(legacy),
+            skill_status: i64::from(
+                matches!(row.type_.as_str(), Some(kind @ ("skill" | "agent-switched" | "compaction" | "assistant")) if changes_status(kind, &row.data)),
+            ),
+        }
+    }
+}
+
+fn changes_status(type_: &str, data: &JsonValue) -> bool {
+    let JsonValue::Object(data) = data else {
+        return true;
+    };
+    match type_ {
+        "compaction" => data.get(&"status".into()) == Some(&JsonValue::String("completed".into())),
+        "assistant" => {
+            matches!(data.get(&"skillDeactivations".into()), Some(JsonValue::Array(items)) if !items.is_empty())
+                || matches!(data.get(&"content".into()), Some(JsonValue::Array(parts)) if parts.iter().any(completed_skill_tool))
+        }
+        _ => true,
+    }
+}
+
+fn completed_skill_tool(part: &JsonValue) -> bool {
+    let JsonValue::Object(part) = part else {
+        return false;
+    };
+    if part.get(&"type".into()) != Some(&JsonValue::String("tool".into())) {
+        return false;
+    }
+    let Some(JsonValue::Object(state)) = part.get(&"state".into()) else {
+        return false;
+    };
+    if part.get(&"name".into()) == Some(&JsonValue::String("skill".into())) {
+        return state.get(&"status".into()) == Some(&JsonValue::String("completed".into()));
+    }
+    if part.get(&"name".into()) != Some(&JsonValue::String("execute".into())) {
+        return false;
+    }
+    let Some(JsonValue::Object(structured)) = state.get(&"structured".into()) else {
+        return false;
+    };
+    let Some(JsonValue::Array(calls)) = structured.get(&"toolCalls".into()) else {
+        return false;
+    };
+    calls.iter().any(|call| {
+        let JsonValue::Object(call) = call else {
+            return false;
+        };
+        matches!(call.get(&"id".into()), Some(JsonValue::String(_)))
+            && call.get(&"name".into()) == Some(&JsonValue::String("skill".into()))
+            && call.get(&"status".into()) == Some(&JsonValue::String("completed".into()))
+    })
+}
+
 table!(PendingTable, Pending, "session_pending", {
     id: LosslessString, session_id: LosslessString, type_: LosslessString, data: JsonValue, delivery: Option<LosslessString>, admitted_seq: i64, time_created: i64
 }, r, key(&r.id), &[

@@ -159,11 +159,11 @@ fn encode_client_setup() -> Bytes {
     encode_message(CLIENT_SETUP, body)
 }
 
-fn encode_server_setup() -> Bytes {
+fn encode_server_setup(limit: u64) -> Bytes {
     let mut body = BytesMut::new();
     put_varint(&mut body, 1);
     put_varint(&mut body, PARAM_MAX_REQUEST_ID);
-    put_varint(&mut body, REQUEST_LIMIT);
+    put_varint(&mut body, limit);
     encode_message(SERVER_SETUP, body)
 }
 
@@ -453,14 +453,28 @@ async fn initiator_tracks_handshake(session: &QmuxSession) -> TracksPeer {
 }
 
 async fn responder_tracks_handshake(session: &QmuxSession) -> TracksPeer {
+    responder_with_limit(session, REQUEST_LIMIT).await
+}
+
+async fn responder_with_limit(session: &QmuxSession, limit: u64) -> TracksPeer {
     let (mut ctrl_send, ctrl_recv_raw) = session.accept_bi().await.unwrap();
     ctrl_send.set_priority(u8::MAX);
     let mut ctrl_recv = MoqReader::new(ctrl_recv_raw);
     let (kind, _) = ctrl_recv.message().await.unwrap();
     assert_eq!(kind, CLIENT_SETUP);
-    write_all(&mut ctrl_send, encode_server_setup())
+    write_all(&mut ctrl_send, encode_server_setup(limit))
         .await
         .unwrap();
+    if limit == 0 {
+        let (kind, body) = ctrl_recv.message().await.unwrap();
+        assert_eq!((kind, Body(body).varint()), (0x1a, 0));
+        write_all(
+            &mut ctrl_send,
+            encode_message(0x15, BytesMut::from(&[1u8][..])),
+        )
+        .await
+        .unwrap();
+    }
 
     let (mut probe_send, probe_recv_raw) = session.accept_bi().await.unwrap();
     let mut probe_recv = MoqReader::new(probe_recv_raw);
@@ -478,6 +492,18 @@ async fn responder_tracks_handshake(session: &QmuxSession) -> TracksPeer {
         .await
         .unwrap();
 
+    if limit <= 2 {
+        let (kind, body) = ctrl_recv.message().await.unwrap();
+        assert_eq!((kind, Body(body).varint()), (0x1a, limit.max(1)));
+        for _ in 0..2 {
+            write_all(
+                &mut ctrl_send,
+                encode_message(0x15, BytesMut::from(&[3u8][..])),
+            )
+            .await
+            .unwrap();
+        }
+    }
     let (sub_kind, sub_body) = ctrl_recv.message().await.unwrap();
     assert_eq!(sub_kind, SUBSCRIBE);
     let mut sub = Body(sub_body);
@@ -522,6 +548,33 @@ async fn responder_tracks_handshake(session: &QmuxSession) -> TracksPeer {
         base_send,
         base_recv,
         base_extensions,
+    }
+}
+
+#[compio::test]
+async fn namespace_and_base_wait_for_small_request_grants() {
+    for limit in 0..=2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = format!("ws://{}{AGENT_PATH}", listener.local_addr().unwrap())
+            .into_client_request()
+            .unwrap();
+        let server = compio::runtime::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let session = accept_qmux(tcp).await.unwrap();
+            let peer = responder_with_limit(&session, limit).await;
+            (session, peer)
+        });
+        let carrier = timeout(Duration::from_secs(5), dial_websocket(request, 1024))
+            .await
+            .unwrap();
+        assert!(
+            carrier.is_ok(),
+            "base rejected initial request window {limit}"
+        );
+        let _peer = timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
@@ -663,7 +716,7 @@ const server = Bun.serve({
       if (received.failure) say(`FAILURE ${received.failure}`)
       for (const event of received.events) {
         if (event.type === "subscribe") {
-          say(`SUB ${event.track}`)
+          say(`SUB ${event.track} ${event.receiptID ?? "legacy"}`)
           for (const record of carrier.acceptSubscribe(event.requestID, 1)) socket.send(record)
           const big = new Uint8Array(40960)
           for (let i = 0; i < big.length; i++) big[i] = (i * 7 + 3) & 255
@@ -701,7 +754,7 @@ say(`LISTENING ${server.port}`)
     )
     .await
     .unwrap();
-    assert_eq!(dyn_peer.line().await, "SUB session/s1/live");
+    assert_eq!(dyn_peer.line().await, "SUB session/s1/live legacy");
 
     let (ok_kind, ok_body) = timeout(WAIT, tracks.ctrl_recv.message())
         .await
@@ -736,6 +789,32 @@ say(`LISTENING ${server.port}`)
     assert_eq!(closed.session_error(), Some((1066, "dynamic close".into())));
     assert_eq!(dyn_peer.line().await, "DONE");
     dyn_peer.wait().await;
+
+    let mut keyed_peer = Peer::spawn_eval(dynamic_responder_script, &[]);
+    let listening = keyed_peer.line().await;
+    let port = listening.strip_prefix("LISTENING ").unwrap();
+    let request = format!("ws://127.0.0.1:{port}{AGENT_PATH}")
+        .into_client_request()
+        .unwrap();
+    let carrier = timeout(WAIT, dial_websocket(request, 1 << 20))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut receiver = carrier
+        .subscribe_receipted_track("session/s1/live")
+        .unwrap();
+    assert_eq!(keyed_peer.line().await, "SUB session/s1/live delivery:4");
+    assert_eq!(receiver.receipt_id(), Some(4));
+    assert_eq!(
+        timeout(WAIT, receiver.recv()).await.unwrap(),
+        Some(TrackEvent::Frame {
+            subgroup: 0,
+            payload: Bytes::from(expected)
+        })
+    );
+    assert!(carrier.send(Bytes::from_static(b"ack")));
+    assert_eq!(keyed_peer.line().await, "DONE");
+    keyed_peer.wait().await;
 }
 
 #[compio::test]

@@ -57,15 +57,21 @@ export class Ledger {
     record.consumed = true
     const bytes = record.bytes
     record.bytes = 0
-    const count = this.received.findIndex((record) => !record.consumed)
-    const consumed = this.received.splice(0, count < 0 ? this.received.length : count)
-    const latest = consumed[consumed.length - 1]
-    if (latest) this.consumed = latest.ordinal
-    if (bytes && this.kind !== LedgerClass.TINY) {
-      this.grantBytes += bytes
+    for (const item of this.received) {
+      if (!item.consumed) break
+      if (item.ordinal <= this.consumed) continue
+      this.consumed = item.ordinal
+      if (this.kind === LedgerClass.TINY) continue
+      this.grantBytes += item.charge
       this.grantTime ??= now
     }
+    if (this.kind === LedgerClass.TINY) this.granted(this.consumed)
     return bytes
+  }
+
+  granted(through: bigint) {
+    const count = this.received.findIndex((record) => record.ordinal > through)
+    this.received.splice(0, count < 0 ? this.received.length : count)
   }
 
   stalled(now: number, budgets: Budgets) {

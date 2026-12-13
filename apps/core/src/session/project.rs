@@ -344,9 +344,15 @@ impl Service {
         if page.data.is_empty() {
             return Ok(page);
         }
-        crate::exec::spawn_read_blocking(move || check_availability(page))
+        crate::exec::spawn_blocking(move || check_availability(page))
             .await
-            .map_err(|_| Error::Closed)
+            .map_err(|error| {
+                if error.is_overloaded() {
+                    Error::QueueFull
+                } else {
+                    Error::Closed
+                }
+            })
     }
 }
 

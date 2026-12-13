@@ -39,6 +39,7 @@ const PARAM_AUTHORIZATION_TOKEN: u64 = 0x03;
 const TOKEN_USE_VALUE: u64 = 0x03;
 const TOKEN_OUT_OF_BAND: u64 = 0x00;
 pub(crate) const PARAM_FORWARD: u64 = 0x10;
+pub(crate) const PARAM_DELIVERY: u64 = 0x594302;
 pub(crate) const EXTENSION_BYTES: u64 = 64 * 1024;
 const CONTROL_BYTES: usize = 65_535;
 const READ_AHEAD: usize = 4096;
@@ -112,14 +113,27 @@ pub(crate) fn server_setup() -> Bytes {
 }
 
 pub(crate) fn subscribe(request: u64, parts: &[&str], track: &str) -> Bytes {
+    subscribe_with_receipts(request, parts, track, false)
+}
+
+pub(crate) fn subscribe_with_receipts(
+    request: u64,
+    parts: &[&str],
+    track: &str,
+    receipts: bool,
+) -> Bytes {
     let ns_len: usize = parts.iter().map(|part| part.len() + 2).sum();
     encode_message(SUBSCRIBE, 24 + ns_len + track.len(), |body| {
         varint(body, request);
         namespace(body, parts);
         sized(body, track.as_bytes());
-        varint(body, 1);
+        varint(body, if receipts { 2 } else { 1 });
         varint(body, PARAM_FORWARD);
         varint(body, 1);
+        if receipts {
+            varint(body, PARAM_DELIVERY - PARAM_FORWARD);
+            varint(body, 1);
+        }
     })
 }
 

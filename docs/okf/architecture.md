@@ -32,10 +32,9 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T16:15:08Z'
+  at: '2026-12-13T03:05:57Z'
 verified: []
 ---
-
 
 ## Components
 
@@ -69,7 +68,7 @@ On an agent reconnect, the relay continues processing results while it admits pa
 
 Each group flush makes redb facts and write-model changes durable before observer publication and receipt settlement. Readers can share the preceding committed view while the group is flushing.[^arch-doc] Core publishes Session order, family reviews, activity, parent task pages, repository inventory and Board history through `SessionIndex`. When the index degrades, it returns `projection_recovering` until the recovery worker rebuilds and catches up. A closed or fenced store is not a missing Session.[^arch-doc]
 
-`ReadPipeline` coalesces pending and todo misses per owner. Invalidation replaces that owner's slot. Workspace queries can use the committed view and readiness without waiting for staging. Event subscribers have independent item and byte limits. `ViewConsumers` separates workspace projection, usage projection, index recovery and journal retirement. Failed work holds its checkpoint without preventing another projection from advancing. Usage and quota reads use prepared data; own-Session summaries use incremental all-time cells.[^arch-doc] Publication, queue pressure, delivery lag, commit overlap and cache weight have fixed machine-wide measurements.[^monitoring-spec]
+Core catalog 9 maintains diagnostic projections from message and request rows, including during upgrade.[^arch-doc] `ReadPipeline` coalesces pending and todo misses per owner. Invalidation replaces that owner's slot. Workspace queries can use the committed view and readiness without waiting for staging. Ordinary Store callbacks run independently of receipt settlement. Event subscribers have independent item and byte limits, shared payload budgets and asynchronous wakes. A mailbox gap invalidates live replay; durable recovery reads through a fixed sequence without pinning a snapshot between pages. `ViewConsumers` separates workspace projection, usage projection, index recovery and journal retirement. Failed work holds its checkpoint without preventing another projection from advancing. A Session rename can refresh report labels without rebuilding unchanged Usage aggregates. Usage and quota reads use prepared data; own-Session summaries use incremental all-time cells.[^arch-doc] Publication, queue pressure, delivery lag, commit overlap and cache weight have fixed machine-wide measurements.[^monitoring-spec]
 
 The YCoding core store is one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on `beta` and `ycoding-<channel>.redb` on any other channel, with a runtime lock file that follows the channel, every write transaction committing with immediate durability, later writes reusing pages freed by deletes, no compaction while the store is open (compaction would take the database exclusively and stall every Session read), and `Client::storage_metrics()` and `Client::active_snapshots()` measuring growth.[^arch-doc] YCoding memory bundles and Harness² versions are authoritative files, the recall index and the vector cache are rebuildable caches, and the embedding model is installed only on request.[^arch-doc] A `session.snapshot` read returns a window of projected messages with a watermark, and a client that detects a gap reads a fresh snapshot because `event.subscribe` replays nothing.[^arch-doc]
 

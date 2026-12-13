@@ -5,13 +5,12 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec,
+    analytics::{USAGE_PROMOTED, USAGE_REVERTED},
     session::{AdmissionReceiptTable, EventTable, MessageTable, SessionTable, TaskTable},
     tuple_key,
 };
 
 const PAGE: usize = 200;
-const PROMOTED: &str = "session.input.promoted.1";
-const REVERTED: &str = "session.revert.committed.1";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Attribution {
@@ -111,12 +110,12 @@ pub fn current<R: Reader>(
     reader: &mut R,
     session: &LosslessString,
 ) -> Result<Option<usage_anchor::Ref>, Error> {
-    let reverted = descending::<R>(reader, session, REVERTED, None)?
+    let reverted = descending::<R>(reader, session, USAGE_REVERTED, None)?
         .first()
         .map(|event| event.record.seq);
     let mut after = None;
     loop {
-        let page = descending::<R>(reader, session, PROMOTED, after.as_ref())?;
+        let page = descending::<R>(reader, session, USAGE_PROMOTED, after.as_ref())?;
         let Some(last) = page.last() else {
             break;
         };
@@ -318,7 +317,7 @@ fn descending<R: Reader>(
             prefix: Some(&prefix),
             order: IndexOrder::Descending,
             after,
-            limit: if kind == REVERTED { 1 } else { PAGE },
+            limit: if kind == USAGE_REVERTED { 1 } else { PAGE },
         },
     )
 }

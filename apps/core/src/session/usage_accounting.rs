@@ -107,6 +107,8 @@ pub(crate) fn stage(snapshot: &Snapshot, data: &UsageData) -> Result<Staged, yco
                 .push(id.clone());
         }
     }
+    let empty_unit = Arc::<UsageCostUnit>::default();
+    let empty_cost = Arc::<UsageCost>::default();
     let mut scopes = data
         .sessions
         .keys()
@@ -114,8 +116,8 @@ pub(crate) fn stage(snapshot: &Snapshot, data: &UsageData) -> Result<Staged, yco
             (
                 id.clone(),
                 UsageCostScope {
-                    unit: UsageCostUnit::default(),
-                    unattributed: UsageCost::default(),
+                    unit: empty_unit.clone(),
+                    unattributed: empty_cost.clone(),
                     oldest: i64::MAX,
                     pruned_through: None,
                     task_active: false,
@@ -137,8 +139,10 @@ pub(crate) fn stage(snapshot: &Snapshot, data: &UsageData) -> Result<Staged, yco
             scope.pruned_through = scope.pruned_through.max(member.pruned_through);
             scope.task_active |= task_active;
             if let Some((unit, unattributed)) = cells {
-                merge(&mut scope.unit, unit, ancestor == id)?;
-                add(&mut scope.unattributed, unattributed)?;
+                merge(Arc::make_mut(&mut scope.unit), unit, ancestor == id)?;
+                if unattributed.requests > 0 {
+                    add(Arc::make_mut(&mut scope.unattributed), unattributed)?;
+                }
             }
         }
         if index.is_multiple_of(128) {

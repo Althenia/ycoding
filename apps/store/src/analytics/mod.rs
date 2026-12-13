@@ -18,10 +18,12 @@ mod usage;
 mod worker;
 pub use state::{Change, Delivery, DeliveryTable, Intent, IntentTable, privacy_changed, record};
 pub use usage::{
-    UsageBuild, UsageCorrection, UsageCost, UsageCostPrompt, UsageCostScope, UsageCostUnit,
-    UsageCosts, UsageData, UsageFamily, UsageHint, UsagePresentation, UsagePrice, UsagePriceKey,
-    UsageRepresentative, UsageSession, UsageStageFence, UsageStagePage, UsageTask,
+    USAGE_PROMOTED, USAGE_REVERTED, UsageAggregates, UsageBuild, UsageCorrection, UsageCost,
+    UsageCostPrompt, UsageCostScope, UsageCostUnit, UsageCosts, UsageData, UsageFamily, UsageHint,
+    UsagePresentation, UsagePrice, UsagePriceKey, UsageRepresentative, UsageSession,
+    UsageStageFence, UsageStagePage, UsageTask,
 };
+pub(crate) use usage::{attribution_event, same_usage_session};
 
 pub const INTENT_LIMIT: usize = 4096;
 pub const INTENT_BYTES: usize = 8 * 1024 * 1024;
@@ -1516,6 +1518,10 @@ impl Handle {
         usage.begin(fence)
     }
 
+    pub fn reuse_usage(&self, build: UsageBuild) -> Result<bool, Error> {
+        self.usage_stage()?.reuse(build)
+    }
+
     pub fn append_usage(&self, build: &UsageBuild, page: UsageStagePage) -> Result<(), Error> {
         let mut usage = self.usage_stage()?;
         if !usage.candidate(*build)?.current(&self.0.store) {
@@ -1990,7 +1996,10 @@ mod presentation_tests {
             let data = UsageData {
                 revision: revision.into(),
                 source_revision: "src-1".into(),
-                prices,
+                aggregates: Arc::new(UsageAggregates {
+                    prices,
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             pub_value.data = Arc::new(data);

@@ -407,9 +407,39 @@ pub struct MessageDecoder {
     buffered: Vec<u8>,
 }
 
+#[cfg(test)]
+#[test]
+fn decoder_releases_completed_message_storage_behind_partial_prefix() {
+    let message = vec![42; 3 * 1024 * 1024];
+    let mut framed = frame_message(&message).unwrap();
+    framed.push(0);
+    let mut decoder = MessageDecoder::default();
+    let mut decoded = Vec::new();
+    for chunk in framed.chunks(RECORD_PLAINTEXT_BYTES) {
+        decoded.extend(decoder.push(chunk).unwrap());
+    }
+    assert_eq!(decoded, [message]);
+    assert_eq!(decoder.buffered_bytes(), 1);
+    assert_eq!(
+        decoder.buffered.capacity(),
+        1,
+        "a partial prefix must not pin the completed message allocation"
+    );
+    assert_eq!(decoder.push(&[0, 0, 1, 7]).unwrap(), [vec![7]]);
+    assert_eq!(decoder.buffered.capacity(), 0);
+}
+
 impl MessageDecoder {
     pub fn buffered_bytes(&self) -> usize {
         self.buffered.len()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.buffered.capacity()
+    }
+
+    pub fn compact(&mut self) {
+        self.buffered.shrink_to_fit();
     }
 
     pub fn push(&mut self, record: &[u8]) -> Result<Vec<Vec<u8>>, Invalid> {
@@ -418,24 +448,20 @@ impl MessageDecoder {
         }
         self.buffered.extend_from_slice(record);
         let mut messages = Vec::new();
-        while self.buffered.len() >= 4 {
-            let length = u32::from_be_bytes([
-                self.buffered[0],
-                self.buffered[1],
-                self.buffered[2],
-                self.buffered[3],
-            ]) as usize;
+        let mut tail = self.buffered.as_slice();
+        while let Some(prefix) = tail.first_chunk::<4>() {
+            let length = u32::from_be_bytes(*prefix) as usize;
             if length == 0 || length > MAX_JSONRPC_MESSAGE_BYTES {
                 return Err(Invalid);
             }
-            if self.buffered.len() < 4 + length {
+            if tail.len() < 4 + length {
                 break;
             }
-            messages.push(self.buffered[4..4 + length].to_vec());
-            self.buffered.drain(..4 + length);
+            messages.push(tail[4..4 + length].to_vec());
+            tail = &tail[4 + length..];
         }
-        if self.buffered.len() > 4 + MAX_JSONRPC_MESSAGE_BYTES {
-            return Err(Invalid);
+        if !messages.is_empty() {
+            self.buffered = tail.to_vec();
         }
         Ok(messages)
     }
@@ -470,7 +496,7 @@ impl OrderedCiphertexts {
             if seq - self.next > u64::from(MAX_REORDER_DISTANCE) {
                 return Err(Invalid);
             }
-            let pending_bytes = self.pending_bytes + payload.len();
+            let pending_bytes = self.pending_bytes + payload.capacity();
             if pending_bytes > MAX_PENDING_BYTES {
                 return Err(Invalid);
             }
@@ -481,7 +507,7 @@ impl OrderedCiphertexts {
         let mut ready = vec![payload];
         self.advance()?;
         while let Some(buffered) = self.pending.remove(&self.next) {
-            self.pending_bytes -= buffered.len();
+            self.pending_bytes -= buffered.capacity();
             ready.push(buffered);
             self.advance()?;
         }

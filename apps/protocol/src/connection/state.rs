@@ -158,6 +158,7 @@ pub struct RelayInterestDelta {
 }
 
 pub struct Connection {
+    event_capacity: Option<std::sync::Arc<dyn super::EventCapacity + Send + Sync>>,
     config: Config,
     reservation: SharedReservation,
     descriptors: Vec<v5::OperationDescriptor>,
@@ -1523,6 +1524,7 @@ impl Connection {
             send: windows.map(Ledger::new),
             receive: std::array::from_fn(|_| ReceiveLedger::default()),
             track_send: BTreeMap::new(),
+            event_capacity: None,
             track_receive: BTreeMap::new(),
             queues: std::array::from_fn(|_| VecDeque::new()),
             queued_bytes: [0; 4],
@@ -1716,7 +1718,13 @@ impl Connection {
         let class = classify(body);
         let track_id = self.incoming_track_id(body);
         let ordinal = frame.delivery_ordinal.ok_or(ProtocolError::Malformed)?;
-        self.admit_received_for(track_id.as_deref(), class, ordinal, encoded_bytes)?;
+        self.admit_received_for(
+            track_id.as_deref(),
+            class,
+            ordinal,
+            encoded_bytes,
+            encoded_bytes,
+        )?;
         if let Some(receipt) = frame.tiny_consumed_through
             && (!self.config.tracks || receipt >= self.send[3].consumed_through())
         {
@@ -2544,6 +2552,9 @@ impl Connection {
                                 .credit(credit.consumed_through)
                                 .map_err(|_| ProtocolError::Malformed)?;
                             if class == 1 {
+                                if let Some(pool) = &self.event_capacity {
+                                    pool.release(released);
+                                }
                                 let tickets = track
                                     .handed_events
                                     .range(..=credit.consumed_through)
@@ -2567,6 +2578,11 @@ impl Connection {
                         let released = self.send[class]
                             .credit(credit.consumed_through)
                             .map_err(|_| ProtocolError::Malformed)?;
+                        if class == 1
+                            && let Some(pool) = &self.event_capacity
+                        {
+                            pool.release(released);
+                        }
                         self.release(released)?;
                         if class == 0 {
                             self.resync_fences
@@ -2703,6 +2719,25 @@ impl Connection {
         Ok(freed)
     }
 
+    pub fn admit_dynamic_event(
+        &mut self,
+        track_id: &str,
+        ordinal: u64,
+        bytes: u64,
+    ) -> Result<(), ProtocolError> {
+        if self.phase != Phase::Established
+            || !self.config.tracks
+            || !track_id.starts_with("delivery:")
+            || bytes == 0
+        {
+            return Err(ProtocolError::Malformed);
+        }
+        if bytes > limits::EVENT_BATCH_BYTES {
+            return Err(ProtocolError::Limit);
+        }
+        self.admit_received_for(Some(track_id), 1, ordinal, bytes, 0)
+    }
+
     pub fn consume_dynamic_events(
         &mut self,
         track_id: &str,
@@ -2713,6 +2748,35 @@ impl Connection {
         self.time(now)?;
         if !self.config.tracks || track_id.is_empty() || through == 0 || bytes == 0 {
             return Err(ProtocolError::Malformed);
+        }
+        if track_id.starts_with("delivery:") {
+            let ledger = self
+                .track_receive
+                .get(track_id)
+                .and_then(|track| track.ledgers[1].as_ref());
+            let consumed = ledger.map_or(0, |ledger| ledger.consumed);
+            if through <= consumed {
+                return Ok(());
+            }
+            let first = consumed + 1;
+            if let Some(ledger) = ledger.filter(|ledger| ledger.last > consumed) {
+                if through > ledger.last
+                    || ledger
+                        .bytes
+                        .range(first..=through)
+                        .map(|(_, item)| item.bytes)
+                        .sum::<u64>()
+                        != bytes
+                {
+                    return Err(ProtocolError::Malformed);
+                }
+            } else {
+                self.admit_dynamic_event(track_id, through, bytes)?;
+            }
+            for ordinal in first..=through {
+                self.consume_track_inner(track_id, v5::LedgerClass::Event, ordinal)?;
+            }
+            return Ok(());
         }
         let ledger = self
             .track_receive
@@ -2732,12 +2796,20 @@ impl Connection {
         if !self.track_receive.get(track_id).is_some_and(|track| {
             track.ledgers[1]
                 .as_ref()
-                .is_some_and(|ledger| ledger.last == 0)
+                .is_some_and(|ledger| ledger.last == 0 || track_id.starts_with("delivery:"))
         }) {
             return Ok(());
         }
         self.track_receive.remove(track_id);
         let mut released = 0;
+        if self
+            .prepared
+            .as_ref()
+            .is_some_and(|state| state.event_credit.as_deref() == Some(track_id))
+            && let Some(state) = self.prepared.take()
+        {
+            released += state.bytes;
+        }
         self.queues[3].retain(|queued| {
             if matches!(&queued.frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Credit(credit)) })) if credit.track_id.as_deref() == Some(track_id) && credit.ledger == v5::LedgerClass::Event as i32) {
                 released += queued.bytes;
@@ -2769,6 +2841,11 @@ impl Connection {
             return self.close(ProtocolError::Clock);
         }
         self.now = now;
+        if track_id.starts_with("delivery:")
+            && let Err(error) = self.retire_dynamic_events(track_id)
+        {
+            return self.close(error);
+        }
         let mut decisions = Vec::new();
         let mut released = 0u64;
         for (class, queue) in self.queues.iter_mut().enumerate() {
@@ -2834,6 +2911,9 @@ impl Connection {
             }
         }
         if let Some(track) = self.track_send.remove(track_id) {
+            if let (Some(pool), Some(ledger)) = (&self.event_capacity, &track.ledgers[1]) {
+                pool.release(ledger.outstanding_bytes());
+            }
             for ledger in track.ledgers.into_iter().flatten() {
                 released += ledger.outstanding_bytes();
             }
@@ -2967,6 +3047,24 @@ impl Connection {
             .bytes
             .get(&ordinal)
             .is_some_and(|record| !record.consumed)
+    }
+
+    pub fn bind_event_capacity(
+        &mut self,
+        pool: std::sync::Arc<dyn super::EventCapacity + Send + Sync>,
+    ) {
+        assert!(self.phase == Phase::Initial && self.event_capacity.is_none());
+        self.event_capacity = Some(pool);
+    }
+
+    pub fn is_established(&self) -> bool {
+        self.phase == Phase::Established
+    }
+
+    pub fn has_event_sender(&self, name: &str) -> bool {
+        self.track_send
+            .get(name)
+            .is_some_and(|track| track.ledgers[1].is_some())
     }
 
     pub fn event_delivery_limits(&self) -> (u64, u64, u64) {
@@ -3373,6 +3471,7 @@ impl Connection {
         class: usize,
         ordinal: u64,
         bytes: u64,
+        charge: u64,
     ) -> Result<(), ProtocolError> {
         self.rate(class, bytes, true)?;
         let cap = self.class_window_cap(class);
@@ -3412,7 +3511,7 @@ impl Connection {
                 Received {
                     bytes,
                     consumed: false,
-                    charge: bytes,
+                    charge,
                 },
             );
             return Ok(());
@@ -3442,7 +3541,7 @@ impl Connection {
             Received {
                 bytes,
                 consumed: false,
-                charge: bytes,
+                charge,
             },
         );
         Ok(())
@@ -3913,6 +4012,9 @@ impl Connection {
                 return queued.ready_at <= self.now;
             }
             if queued.ready_at > self.now {
+                return false;
+            }
+            if class == 1 && self.event_capacity.as_ref().is_some_and(|pool| queued.bytes > pool.available(self.class_window_cap(1))) {
                 return false;
             }
             if let Some(tid) = queued.track_id.as_deref()
@@ -4502,6 +4604,7 @@ impl Connection {
         self.pending_pong = None;
         self.pending_cancels = 0;
         self.deferred_cancels.clear();
+        self.release_event_capacity();
         self.send = std::array::from_fn(|_| Ledger::new(0));
         self.receive = std::array::from_fn(|_| ReceiveLedger::default());
         self.track_send.clear();
@@ -4513,10 +4616,17 @@ impl Connection {
         }));
         decisions
     }
+
+    fn release_event_capacity(&mut self) {
+        if let Some(pool) = self.event_capacity.take() {
+            pool.release(self.total_handed_bytes(1));
+        }
+    }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.release_event_capacity();
         let released = self.reservation.borrow_mut().release(self.owned_charge);
         debug_assert!(released.is_ok());
     }

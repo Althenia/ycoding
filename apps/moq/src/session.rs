@@ -177,12 +177,29 @@ pub(crate) async fn respond<S: TransportSession>(
 
 pub(crate) async fn initiate<S: TransportSession>(
     session: S,
-    control: Control<S>,
+    mut control: Control<S>,
     options: Options,
 ) -> Result<Carrier, Error> {
     let (mapping, next_request_id, held_namespace) = if options.allow_tracks {
         if control.peer_max == 0 {
-            return Err(Error::Protocol);
+            timeout(SETUP_TIMEOUT, async {
+                control
+                    .send
+                    .write_all(&wire::requests_blocked(0))
+                    .await
+                    .map_err(transport_error)?;
+                while control.peer_max == 0 {
+                    let (kind, body) = control.reader.message().await.map_err(read_error)?;
+                    if kind != wire::MAX_REQUEST_ID {
+                        return Err(Error::Protocol);
+                    }
+                    control.peer_max = wire::parse_max_request_id(Body(body))
+                        .map_err(|Malformed| Error::Protocol)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::Timeout)??;
         }
         let result = negotiate_tracks(&session).await;
         if let Err(Error::Protocol | Error::Transport(_)) = result
@@ -431,6 +448,7 @@ enum InternalEvent {
 }
 
 pub(crate) struct QueuedSubscribe {
+    pub request_id: Option<Arc<std::sync::OnceLock<u64>>>,
     pub track: String,
     pub durable: async_channel::Sender<TrackEvent>,
     pub delta: async_channel::Sender<TrackEvent>,
@@ -550,11 +568,22 @@ impl<S: TransportSession> Driver<S> {
         }
     }
 
-    fn send_control_subscribe(&mut self, mapping: Mapping) -> Result<(), Malformed> {
-        let req_id = self.next_request_id;
-        if self.peer_max <= req_id {
-            return Err(Malformed);
+    fn request_blocked(&mut self) -> Result<bool, Malformed> {
+        if self.next_request_id < self.peer_max {
+            return Ok(false);
         }
+        if self.blocked_sent_for != Some(self.peer_max) {
+            self.blocked_sent_for = Some(self.peer_max);
+            self.write(wire::requests_blocked(self.peer_max))?;
+        }
+        Ok(true)
+    }
+
+    fn send_control_subscribe(&mut self, mapping: Mapping) -> Result<(), Malformed> {
+        if self.request_blocked()? {
+            return Ok(());
+        }
+        let req_id = self.next_request_id;
         self.next_request_id += 2;
         self.control_req = Some(req_id);
         let track = match mapping {
@@ -574,6 +603,11 @@ impl<S: TransportSession> Driver<S> {
             wire::MAX_REQUEST_ID => {
                 let limit = wire::parse_max_request_id(body)?;
                 self.peer_max = self.peer_max.max(limit);
+                if self.control_req.is_none()
+                    && let Some(mapping) = self.mapping
+                {
+                    self.send_control_subscribe(mapping)?;
+                }
                 self.drain_queued_subscribes()?;
             }
             wire::REQUESTS_BLOCKED => {
@@ -624,8 +658,9 @@ impl<S: TransportSession> Driver<S> {
         self.peer_requests.accept(id)?;
         let namespace = body.namespace()?;
         let track = body.sized()?;
-        let forward = body.params()?.into_iter().all(|(key, value)| {
-            key != wire::PARAM_FORWARD || !matches!(value, wire::Param::Int(0))
+        let params = body.params()?;
+        let forward = params.iter().all(|(key, value)| {
+            *key != wire::PARAM_FORWARD || !matches!(value, wire::Param::Int(0))
         });
         body.end()?;
 
@@ -729,6 +764,12 @@ impl<S: TransportSession> Driver<S> {
                 }
                 let (decision_tx, decision_rx) = oneshot::channel();
                 let request = TrackRequest {
+                    receipt_id: params
+                        .iter()
+                        .any(|(key, value)| {
+                            *key == wire::PARAM_DELIVERY && matches!(value, wire::Param::Int(1))
+                        })
+                        .then_some(id),
                     track: name.to_owned(),
                     decision: Some(decision_tx),
                 };
@@ -902,15 +943,11 @@ impl<S: TransportSession> Driver<S> {
     }
 
     fn drain_queued_subscribes(&mut self) -> Result<(), Malformed> {
-        if self.mapping != Some(Mapping::Tracks) {
+        if self.mapping != Some(Mapping::Tracks) || self.control_req.is_none() {
             return Ok(());
         }
         while !self.queued_subscribes.is_empty() && self.control_ready() {
-            if self.next_request_id >= self.peer_max {
-                if self.blocked_sent_for != Some(self.peer_max) {
-                    self.blocked_sent_for = Some(self.peer_max);
-                    self.write(wire::requests_blocked(self.peer_max))?;
-                }
+            if self.request_blocked()? {
                 break;
             }
             let queued = self.queued_subscribes.pop_front().unwrap();
@@ -934,10 +971,14 @@ impl<S: TransportSession> Driver<S> {
                     done_timer: None,
                 },
             );
-            self.write(wire::subscribe(
+            if let Some(id) = &queued.request_id {
+                let _ = id.set(req_id);
+            }
+            self.write(wire::subscribe_with_receipts(
                 req_id,
                 &wire::TRACKS_NAMESPACE_PARTS,
                 &queued.track,
+                queued.request_id.is_some(),
             ))?;
         }
         Ok(())
@@ -2156,7 +2197,14 @@ async fn read_dynamic_subgroup<R: TransportRecvStream>(
             }
             Err(ObjectError::Malformed) => {
                 drop(reader);
-                return SubgroupOutcome::Failed;
+                if subgroup == 0 {
+                    return SubgroupOutcome::Failed;
+                }
+                let _ = deliver.try_send(TrackEvent::SubgroupReset {
+                    subgroup,
+                    code: RESET_DELIVERY_TIMEOUT,
+                });
+                return SubgroupOutcome::Reset;
             }
             Err(ObjectError::TransportLost) => {
                 drop(reader);
@@ -2523,6 +2571,36 @@ mod tests {
         assert!(matches!(
             rx.try_recv(),
             Ok(TrackEvent::Frame { subgroup: 1, .. })
+        ));
+    }
+
+    #[compio::test]
+    async fn malformed_delta_does_not_fail_the_durable_subgroup() {
+        struct MalformedDelta;
+        impl TransportRecvStream for MalformedDelta {
+            type Error = FakeError;
+            fn stop(&mut self, _: u32) {}
+            async fn read_chunk(&mut self, _: usize) -> Result<Option<Bytes>, Self::Error> {
+                Ok(Some(Bytes::from_static(&[1, 1, 5])))
+            }
+            async fn closed(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        let outcome = read_dynamic_subgroup(
+            Reader::new(MalformedDelta),
+            1,
+            false,
+            1024,
+            tx,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await;
+        assert!(matches!(outcome, SubgroupOutcome::Reset));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(TrackEvent::SubgroupReset { subgroup: 1, .. })
         ));
     }
 

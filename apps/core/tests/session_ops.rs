@@ -825,7 +825,11 @@ async fn file_changes_accumulate_counts_keep_latest_patch_and_include_completed_
     for child in ["ses_run", "ses_failed", "ses_grandchild", "ses_unrelated"] {
         record_change(&sessions, child, child, "hidden.ts", "hidden", 1.0, 0.0).await;
     }
-    let changes = sessions.file_changes(&id("ses_one")).unwrap();
+    let read = store.read_statement(32);
+    let changes = Service::new(read.client().clone())
+        .file_changes(&id("ses_one"))
+        .unwrap();
+    assert_eq!(read.usage().tables.get("session_file_change"), Some(&3));
     assert_eq!(
         changes
             .iter()

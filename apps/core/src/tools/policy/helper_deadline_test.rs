@@ -660,7 +660,7 @@ async fn helper_drop_during_queued_settlement_keeps_both_ledger_events() {
     let active_at_commit = Arc::new(AtomicUsize::new(0));
     let observed = active_at_commit.clone();
     let client = world.store.client();
-    world.store.observe_events(move |events| {
+    world.store.observe_projections(move |_, _, events, _| {
         if !events
             .iter()
             .any(|event| event.type_.as_str() == Some("session.provider.request.recorded.2"))

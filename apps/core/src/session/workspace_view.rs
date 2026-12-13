@@ -71,9 +71,15 @@ impl Service {
     pub fn wake_on_view_progress(
         &self,
         wake: Weak<WaitQueue>,
-    ) -> usage_cells::ValidationSubscription {
+    ) -> Result<
+        (
+            usage_cells::ValidationSubscription,
+            ycoding_store::Observation,
+        ),
+        Error,
+    > {
         let validation_wake = wake.clone();
-        self.client.observe_commits(move |tables| {
+        let observation = self.client.observe_commit_batches(move |tables| {
             let Some(wake) = wake.upgrade() else {
                 return false;
             };
@@ -85,12 +91,13 @@ impl Service {
                 wake.wake();
             }
             true
-        });
-        usage_cells::on_validated(&self.client, move || {
+        })?;
+        let validation = usage_cells::on_validated(&self.client, move || {
             if let Some(wake) = validation_wake.upgrade() {
                 wake.wake();
             }
-        })
+        });
+        Ok((validation, observation))
     }
 
     fn workspace_snapshot(&self) -> Result<ycoding_store::Snapshot, Error> {

@@ -421,7 +421,7 @@ async fn production_flow(host: &production_owner::Host) {
     let backup_source = root.join("store.redb");
     let backed_up_before_deletion = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed_backup = backed_up_before_deletion.clone();
-    store.observe_events(move |events| {
+    store.observe_projections(move |_, _, events, _| {
         if events
             .iter()
             .any(|event| event.type_.as_str() == Some("session.deleted.2"))
@@ -1131,8 +1131,6 @@ async fn production_flow(host: &production_owner::Host) {
     assert_eq!(
         names,
         vec![
-            "browser",
-            "computer",
             "decision",
             "demo_echo",
             "edit",
@@ -1161,6 +1159,18 @@ async fn production_flow(host: &production_owner::Host) {
             "execute"
         ]
     );
+    let shell_job = |session: &str, invocation: &str| {
+        let mut jobs = core.execution.jobs().list().into_iter().filter(|job| {
+            job.metadata.as_ref().is_some_and(|metadata| {
+                metadata.get("sessionID").and_then(|v| v.as_str()) == Some(session)
+                    && metadata.get("invocationID").and_then(|v| v.as_str()) == Some(invocation)
+            })
+        });
+        let job = jobs.next().expect("Execution owns the Location shell");
+        assert!(jobs.next().is_none(), "one job per test invocation");
+        assert_eq!(core.execution.jobs().get(&job.id).unwrap(), job);
+        job
+    };
     let shell = tools
         .invoke(
             "shell",
@@ -1173,7 +1183,7 @@ async fn production_flow(host: &production_owner::Host) {
     let shell = shell.output.unwrap();
     assert!(shell.content.iter().any(|part| matches!(part, ycoding_core::ycoding_schema::llm::ToolContent::Text(text) if text.text.as_str().is_some_and(|text| text.contains("production-shell")))));
     assert_eq!(
-        core.execution.jobs().get("call_shell").unwrap().kind,
+        shell_job("ses_production", "call_shell").kind,
         "shell",
         "factory shell must use Execution's Jobs"
     );
@@ -1192,7 +1202,7 @@ async fn production_flow(host: &production_owner::Host) {
         .unwrap();
     assert!(other_shell.error.is_none());
     assert_eq!(
-        core.execution.jobs().get("call_other_shell").unwrap().kind,
+        shell_job("ses_other_location", "call_other_shell").kind,
         "shell",
         "every Location must share the one process-global Jobs owner"
     );
@@ -1233,7 +1243,7 @@ async fn production_flow(host: &production_owner::Host) {
             .unwrap();
             assert!(running.error.is_none(), "{:?}", running.error);
             assert_eq!(
-                core.execution.jobs().get(&call_id).unwrap().status,
+                shell_job(session, &call_id).status,
                 ycoding_core::job::Status::Running
             );
         }
@@ -1304,11 +1314,7 @@ async fn production_flow(host: &production_owner::Host) {
         }
         for command in ["first", "second"] {
             assert_eq!(
-                core.execution
-                    .jobs()
-                    .get(&format!("call_{session}_{command}"))
-                    .unwrap()
-                    .status,
+                shell_job(session, &format!("call_{session}_{command}")).status,
                 ycoding_core::job::Status::Running
             );
         }
@@ -1374,11 +1380,7 @@ async fn production_flow(host: &production_owner::Host) {
         .expect("background command cleanup did not settle for the deleted Session");
         for command in ["first", "second"] {
             assert_eq!(
-                core.execution
-                    .jobs()
-                    .get(&format!("call_{session}_{command}"))
-                    .unwrap()
-                    .status,
+                shell_job(session, &format!("call_{session}_{command}")).status,
                 ycoding_core::job::Status::Cancelled
             );
         }
@@ -1479,9 +1481,40 @@ async fn production_flow(host: &production_owner::Host) {
         prediction.data.data.kind,
         Some(v5::session_prediction_response_data::Kind::Value1(_))
     ));
-    assert!(
-        ycoding_core::ycoding_schema::stringify_json(&received.recv().await.unwrap())
-            .contains("Predict the next request message")
+    fn helper_messages(request: &JsonValue) -> (&str, &str) {
+        let JsonValue::Object(body) = request else {
+            panic!("missing helper request")
+        };
+        assert!(body.get(&"tools".into()).is_none());
+        let Some(JsonValue::Array(messages)) = body.get(&"messages".into()) else {
+            panic!("missing helper messages")
+        };
+        let Some(JsonValue::Object(system)) = messages.first() else {
+            panic!("missing helper system message")
+        };
+        assert_eq!(
+            system.get(&"role".into()),
+            Some(&JsonValue::String("system".into()))
+        );
+        let Some(JsonValue::String(content)) = system.get(&"content".into()) else {
+            panic!("missing helper instructions")
+        };
+        let Some(JsonValue::Object(user)) = messages.last() else {
+            panic!("missing helper input")
+        };
+        assert_eq!(
+            user.get(&"role".into()),
+            Some(&JsonValue::String("user".into()))
+        );
+        let Some(JsonValue::String(input)) = user.get(&"content".into()) else {
+            panic!("missing helper input text")
+        };
+        (content.as_str().unwrap(), input.as_str().unwrap())
+    }
+    let request = received.recv().await.unwrap();
+    assert_eq!(
+        helper_messages(&request).0.trim(),
+        ycoding_core::session::prediction::SYSTEM.trim(),
     );
     for agent in [
         "invalid",
@@ -1500,23 +1533,41 @@ async fn production_flow(host: &production_owner::Host) {
         // Context observations precede request validation and remain durable even
         // when invalid options prevent a Step or provider request from starting.
         let history = core.sessions.model_history(&invalid).unwrap();
-        assert_eq!(history.len(), 1);
-        let session_message::Info::System(observation) = &history[0].message else {
-            panic!("invalid requests may retain only the Session-state observation");
+        let invalid_id = format!("ses_{agent}");
+        let observed = events(&store, &invalid_id, "session.context.observed.1");
+        assert_eq!(history.len(), 2);
+        assert_eq!(observed.len(), 2);
+        let session_message::Info::System(state) = &history[0].message else {
+            panic!("missing Session-state observation");
+        };
+        let session_message::Info::Synthetic(team) = &history[1].message else {
+            panic!("missing TeamView observation");
         };
         assert_eq!(
-            observation
-                .metadata
-                .as_ref()
-                .unwrap()
-                .get(&"contextSource".into()),
-            Some(&JsonValue::String("session-state".into()))
+            team.description.as_ref().unwrap().as_str(),
+            Some("TeamView update")
         );
-        let invalid_id = format!("ses_{agent}");
-        assert_eq!(
-            events(&store, &invalid_id, "session.context.observed.1").len(),
-            1
-        );
+        assert!(team.text.as_str().unwrap().ends_with(
+            r#"{"activeShellJobs":{"count":0,"jobs":[],"omitted":0},"children":[],"omitted":0}"#
+        ));
+        for (event, (source, metadata, text)) in observed.iter().zip([
+            ("session-state", &state.metadata, &state.text),
+            ("team-view", &team.metadata, &team.text),
+        ]) {
+            let JsonValue::Object(data) = &event.data else {
+                panic!("missing context observation payload");
+            };
+            let expected = JsonValue::String(source.into());
+            assert_eq!(
+                metadata.as_ref().unwrap().get(&"contextSource".into()),
+                Some(&expected)
+            );
+            assert_eq!(data.get(&"source".into()), Some(&expected));
+            assert_eq!(
+                data.get(&"text".into()),
+                Some(&JsonValue::String(text.clone()))
+            );
+        }
         assert!(events(&store, &invalid_id, "session.step.started.1").is_empty());
         assert!(events(&store, &invalid_id, "session.provider.request.recorded.2").is_empty());
     }
@@ -1576,15 +1627,23 @@ async fn production_flow(host: &production_owner::Host) {
         "analysis keeps only its system prompt and the bounded input"
     );
 
-    let browser_status = tools
-        .invoke(
-            "browser",
-            parse_json(r#"{"operation":"status"}"#).unwrap(),
-            Context::new("ses_production", "god", "msg_tool", "call_browser_status").unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(browser_status.error.is_none(), "{:?}", browser_status.error);
+    for name in ["browser", "computer"] {
+        let status = tools
+            .invoke(
+                name,
+                parse_json(r#"{"operation":"status"}"#).unwrap(),
+                Context::new(
+                    "ses_production",
+                    "god",
+                    "msg_tool",
+                    &format!("call_{name}_status"),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status.error.unwrap().r#type.as_str(), Some("tool.unknown"));
+    }
     assert!(
         core.isolated_browser.as_ref().unwrap()(&location::Ref {
             directory: info.directory.clone(),
@@ -1742,9 +1801,13 @@ async fn production_flow(host: &production_owner::Host) {
         assert!(!reply.contains("failure"), "{operation}: {reply}");
         if operation == "generate" {
             assert!(reply.contains("Run the focused tests"), "{reply}");
-            let request = stringify_json(&received.recv().await.unwrap());
-            assert!(request.contains("Generate only"));
-            assert!(!request.contains(r#""tools":[{"#));
+            let request = received.recv().await.unwrap();
+            let (system, input) = helper_messages(&request);
+            let agents = reloaded.agents.snapshot();
+            let agent = agents.default().unwrap();
+            let instructions = agent.system.as_ref().unwrap().as_str().unwrap();
+            assert!(!instructions.is_empty() && system.starts_with(instructions));
+            assert_eq!(input, "Generate only");
         }
     }
     let extension_session = session::Id::new("ses_extension").unwrap();
@@ -2340,7 +2403,7 @@ async fn production_event_sources(
         .events
         .subscribe_types(Scope::Global, &types, || {})
         .unwrap();
-    let foreign = Feed::attach(&store.clone());
+    let foreign = Feed::attach_with(store, 16, 16);
     let excluded = foreign
         .subscribe_types(Scope::Global, &types, || {})
         .unwrap();

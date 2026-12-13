@@ -20,6 +20,10 @@ pub const RETAINED_ITEMS: usize = 4_096;
 pub const SUBSCRIBER_CAPACITY: usize = 4_096;
 pub const MAX_SUBSCRIBER_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_RING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SUBSCRIBERS: usize = 1_024;
+const WATCHER_LIMIT: usize = MAX_SUBSCRIBERS + 32;
+const RECOVERY_LIMIT: usize = WATCHER_LIMIT + 8;
+const MAX_FILTER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope {
@@ -49,10 +53,17 @@ pub struct Item {
     pub payload: Payload,
 }
 
+impl Item {
+    pub fn retained_bytes(&self) -> usize {
+        estimate_item_bytes(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeError {
     Gap { oldest: u64 },
     Ahead { latest: u64 },
+    Capacity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +89,8 @@ pub struct DurableRecovery {
     pub position: u64,
     pub sequence: i64,
     session: session::Id,
-    snapshot: Snapshot,
+    client: Client,
+    first: Mutex<Vec<Buffered>>,
     reserved_through: i64,
 }
 
@@ -125,12 +137,13 @@ const USAGE_RETRY_MIN: Duration = Duration::from_millis(100);
 const USAGE_RETRY_MAX: Duration = Duration::from_secs(1);
 
 struct Shared {
+    observation: OnceLock<ycoding_store::Observation>,
     client: Client,
     retained: usize,
     capacity: usize,
     max_ring_bytes: usize,
     max_subscriber_bytes: usize,
-    publication: Mutex<()>,
+    wakes: wake::Pool,
     state: Mutex<State>,
     usage: Arc<UsagePublisher>,
 }
@@ -152,6 +165,8 @@ struct UsageState {
     queue: VecDeque<session::Id>,
     pending: HashSet<session::Id>,
     overflow_rescan: bool,
+    rescan_after: Option<Vec<u8>>,
+    prefer_scan: bool,
     retry_after: Option<Instant>,
     dropped_retries: u64,
     started: bool,
@@ -162,6 +177,26 @@ struct UsageState {
 enum UsageWork {
     Session(session::Id),
     Rescan,
+}
+
+impl UsageState {
+    fn next_work(&mut self) -> Option<UsageWork> {
+        if (self.overflow_rescan || self.rescan_after.is_some())
+            && (self.prefer_scan || self.queue.is_empty())
+        {
+            if self.rescan_after.is_none() {
+                self.overflow_rescan = false;
+            }
+            self.prefer_scan = false;
+            return Some(UsageWork::Rescan);
+        }
+        if let Some(id) = self.queue.pop_front() {
+            self.prefer_scan = true;
+            self.pending.remove(&id);
+            return Some(UsageWork::Session(id));
+        }
+        None
+    }
 }
 
 impl UsagePublisher {
@@ -178,16 +213,26 @@ impl UsagePublisher {
     }
 
     fn enqueue(self: &Arc<Self>, shared: &Arc<Shared>, id: session::Id) {
+        self.schedule(shared, Some(id));
+    }
+
+    fn rescan(self: &Arc<Self>, shared: &Arc<Shared>) {
+        self.schedule(shared, None);
+    }
+
+    fn schedule(self: &Arc<Self>, shared: &Arc<Shared>, id: Option<session::Id>) {
         let should_spawn = {
             let mut state = lock(&self.state);
-            if state.stopped || state.pending.contains(&id) {
+            if state.stopped || id.as_ref().is_some_and(|id| state.pending.contains(id)) {
                 return;
             }
-            if state.queue.len() >= self.capacity {
-                state.overflow_rescan = true;
-            } else {
+            if let Some(id) = id.filter(|id| {
+                state.queue.len() < self.capacity && id.as_lossless().heap_bytes() <= 2048
+            }) {
                 state.pending.insert(id.clone());
                 state.queue.push_back(id);
+            } else {
+                state.overflow_rescan = true;
             }
             if !state.started {
                 state.started = true;
@@ -278,13 +323,8 @@ impl UsagePublisher {
                         }
                         state.retry_after = None;
                     }
-                    if let Some(id) = state.queue.pop_front() {
-                        state.pending.remove(&id);
-                        break UsageWork::Session(id);
-                    }
-                    if state.overflow_rescan {
-                        state.overflow_rescan = false;
-                        break UsageWork::Rescan;
+                    if let Some(work) = state.next_work() {
+                        break work;
                     }
                     state = self
                         .wake
@@ -370,9 +410,9 @@ impl UsagePublisher {
                 }
             },
             UsageWork::Rescan => {
-                let mut after: Option<Vec<u8>> = None;
+                let mut after = lock(&self.state).rescan_after.take();
                 let mut rescan_failed = false;
-                loop {
+                'page: {
                     if lock(&self.state).stopped {
                         return false;
                     }
@@ -387,12 +427,12 @@ impl UsagePublisher {
                         Err(ycoding_store::Error::Closed) => return false,
                         Err(_) => {
                             rescan_failed = true;
-                            break;
+                            break 'page;
                         }
                     };
                     let count = rows.len();
                     let Some(last) = rows.last() else {
-                        break;
+                        break 'page;
                     };
                     after = Some(tuple_key(&[KeyPart::String(&last.id)]));
                     for row in rows {
@@ -429,8 +469,8 @@ impl UsagePublisher {
                             }
                         }
                     }
-                    if rescan_failed || count < USAGE_RESCAN_PAGE {
-                        break;
+                    if !rescan_failed && count == USAGE_RESCAN_PAGE {
+                        lock(&self.state).rescan_after = after;
                     }
                 }
                 if rescan_failed {
@@ -456,23 +496,12 @@ impl UsagePublisher {
     }
 }
 
-#[derive(Clone)]
-struct Buffered {
-    item: Arc<Item>,
-    published: Instant,
-    bytes: usize,
-    streaming: bool,
-}
-
-impl std::ops::Deref for Buffered {
-    type Target = Item;
-    fn deref(&self) -> &Item {
-        &self.item
-    }
-}
+mod budget;
+use budget::{Budget, Buffered, Resident};
 
 struct State {
     latest: u64,
+    budget: Arc<Mutex<Budget>>,
     ring: VecDeque<Buffered>,
     ring_bytes: usize,
     entries: routing::Registry,
@@ -484,16 +513,130 @@ struct Queue {
     max_bytes: usize,
     strict: bool,
     active: AtomicBool,
+    issued: std::sync::atomic::AtomicU64,
     state: Mutex<Backlog>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
+#[derive(Default)]
 struct Backlog {
+    expected: u64,
+    pending: std::collections::BTreeMap<u64, Buffered>,
+    pending_bytes: usize,
+    skipped: std::collections::BTreeMap<u64, u64>,
     items: VecDeque<Buffered>,
     streaming_count: usize,
     queued_bytes: usize,
     overflowed: bool,
     wake_position: Option<u64>,
+}
+
+impl Backlog {
+    fn overflow(&mut self, position: u64) {
+        *self = Self {
+            overflowed: true,
+            wake_position: Some(position),
+            ..Self::default()
+        };
+    }
+
+    fn skip(&mut self, ticket: u64) -> bool {
+        let start = self
+            .skipped
+            .range(..ticket)
+            .next_back()
+            .and_then(|(&start, &end)| (end == ticket).then_some(start))
+            .unwrap_or(ticket);
+        let end = self.skipped.remove(&(ticket + 1)).unwrap_or(ticket + 1);
+        self.skipped.insert(start, end);
+        self.skipped.len() <= SUBSCRIBER_CAPACITY
+    }
+
+    fn deliver(&mut self, queue: &Queue, ticket: u64, item: &Buffered) -> Option<u64> {
+        if self.overflowed {
+            return None;
+        }
+        if ticket != self.expected {
+            if !self.make_room(queue, item) {
+                if !queue.strict && item.streaming && self.skip(ticket) {
+                    return None;
+                }
+                self.overflow(item.position);
+                return self.wake_position;
+            }
+            self.pending_bytes += item.bytes;
+            self.pending.insert(ticket, item.clone());
+            return None;
+        }
+        let mut wake = None;
+        let mut next = Some(item.clone());
+        while let Some(item) = next {
+            self.expected += 1;
+            if self.make_room(queue, &item) {
+                if self.wake_position.is_none() {
+                    self.wake_position = Some(item.position);
+                    wake = self.wake_position;
+                }
+                self.streaming_count += usize::from(item.streaming);
+                self.queued_bytes += item.bytes;
+                self.items.push_back(item);
+            } else if queue.strict || !item.streaming {
+                self.overflow(item.position);
+                return self.wake_position;
+            }
+            if let Some(end) = self.skipped.remove(&self.expected) {
+                self.expected = end;
+            }
+            next = self.pending.remove(&self.expected);
+            if let Some(queued) = &next {
+                self.pending_bytes -= queued.bytes;
+            }
+        }
+        wake
+    }
+
+    fn make_room(&mut self, queue: &Queue, item: &Buffered) -> bool {
+        if !item.admitted() || item.bytes > queue.max_bytes || queue.capacity == 0 {
+            return false;
+        }
+        let available = queue.max_bytes - item.bytes;
+        let fits = |state: &Self| {
+            state.items.len() + state.pending.len() < queue.capacity
+                && state.queued_bytes + state.pending_bytes <= available
+        };
+        if fits(self) {
+            return true;
+        }
+        if queue.strict || item.streaming {
+            return false;
+        }
+        if self.streaming_count > 0 {
+            let mut count = self.items.len() + self.pending.len();
+            self.items.retain(|queued| {
+                if queued.streaming
+                    && (count >= queue.capacity
+                        || self.queued_bytes + self.pending_bytes > available)
+                {
+                    count -= 1;
+                    self.streaming_count -= 1;
+                    self.queued_bytes -= queued.bytes;
+                    return false;
+                }
+                true
+            });
+        }
+        while !fits(self) {
+            let Some((&ticket, item)) = self.pending.iter().find(|(_, item)| item.streaming) else {
+                return false;
+            };
+            self.pending_bytes -= item.bytes;
+            self.pending.remove(&ticket);
+            if !self.skip(ticket) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub struct Subscriber {
@@ -504,7 +647,17 @@ pub struct Subscriber {
 
 impl Feed {
     pub fn attach(client: &Client) -> Self {
-        Self::attach_with(client, RETAINED_ITEMS, SUBSCRIBER_CAPACITY)
+        static FEEDS: OnceLock<Mutex<std::collections::HashMap<usize, Weak<Shared>>>> =
+            OnceLock::new();
+        let mut feeds = lock(FEEDS.get_or_init(Mutex::default));
+        feeds.retain(|_, feed| feed.strong_count() != 0);
+        let key = std::ptr::from_ref(client.metadata()).addr();
+        if let Some(shared) = feeds.get(&key).and_then(Weak::upgrade) {
+            return Self(shared);
+        }
+        let feed = Self::attach_with(client, RETAINED_ITEMS, SUBSCRIBER_CAPACITY);
+        feeds.insert(key, Arc::downgrade(&feed.0));
+        feed
     }
 
     pub fn attach_with(client: &Client, retained: usize, capacity: usize) -> Self {
@@ -527,14 +680,16 @@ impl Feed {
         usage: Arc<UsagePublisher>,
     ) -> Self {
         let feed = Self(Arc::new(Shared {
+            observation: OnceLock::new(),
             client: client.clone(),
             retained,
             capacity,
             max_ring_bytes,
             max_subscriber_bytes,
-            publication: Mutex::new(()),
+            wakes: wake::Pool::new(),
             state: Mutex::new(State {
                 latest: 0,
+                budget: Arc::default(),
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 entries: routing::Registry::default(),
@@ -543,38 +698,78 @@ impl Feed {
             usage,
         }));
         let shared = Arc::downgrade(&feed.0);
-        client.observe_events(move |events| {
-            let Some(shared) = shared.upgrade() else {
-                return false;
-            };
-            let feed = Feed(shared);
-            feed.publish_all(events.iter().cloned().map(Payload::Durable));
-            for event in events.iter().filter(|event| {
-                matches!(
-                    event.type_.as_str(),
-                    Some(
-                        "session.step.ended.1"
-                            | "session.step.failed.1"
-                            | "session.usage.recorded.1"
+        let lagged = shared.clone();
+        let observation = client.observe_event_batches(
+            move |events| {
+                let Some(shared) = shared.upgrade() else {
+                    return false;
+                };
+                let feed = Feed(shared);
+                feed.publish_all(events.iter().cloned().map(Payload::Durable));
+                for event in events.iter().filter(|event| {
+                    matches!(
+                        event.type_.as_str(),
+                        Some(
+                            "session.step.ended.1"
+                                | "session.step.failed.1"
+                                | "session.usage.recorded.1"
+                        )
                     )
-                )
-            }) {
-                if event.type_.as_str() == Some("session.step.failed.1") {
-                    let ycoding_schema::JsonValue::Object(data) = &event.data else {
+                }) {
+                    if event.type_.as_str() == Some("session.step.failed.1") {
+                        let ycoding_schema::JsonValue::Object(data) = &event.data else {
+                            continue;
+                        };
+                        if data.get(&"cost".into()).is_none()
+                            || data.get(&"tokens".into()).is_none()
+                        {
+                            continue;
+                        }
+                    }
+                    let Ok(id) = session::Id::new(event.aggregate_id.clone()) else {
                         continue;
                     };
-                    if data.get(&"cost".into()).is_none() || data.get(&"tokens".into()).is_none() {
-                        continue;
-                    }
+                    feed.0.usage.enqueue(&feed.0, id);
                 }
-                let Ok(id) = session::Id::new(event.aggregate_id.clone()) else {
-                    continue;
-                };
-                feed.0.usage.enqueue(&feed.0, id);
+                true
+            },
+            move || {
+                if let Some(shared) = lagged.upgrade() {
+                    Feed(shared).gap();
+                }
+            },
+        );
+        match observation {
+            Ok(lease) => {
+                let _ = feed.0.observation.set(lease);
             }
-            true
-        });
+            Err(error) => tracing::error!(%error, "feed registration failed"),
+        }
         feed
+    }
+
+    fn gap(&self) {
+        let (entries, position, expired) = {
+            let mut state = lock(&self.0.state);
+            state.latest += 1;
+            state.ring_bytes = 0;
+            (
+                std::mem::take(&mut state.entries),
+                state.latest,
+                std::mem::take(&mut state.ring),
+            )
+        };
+        drop(expired);
+        for (id, queue) in entries.drain() {
+            queue.active.store(false, Ordering::Release);
+            {
+                let mut backlog = lock(&queue.state);
+                backlog.overflow(position);
+            }
+            operations::record(Metric::EventSubscriberOverflow, 1, Outcome::Busy);
+            self.0.wakes.schedule(id, &queue, position);
+        }
+        self.0.usage.rescan(&self.0);
     }
 
     pub fn watermark(&self) -> u64 {
@@ -611,8 +806,17 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Subscriber, ResumeError> {
-        self.subscribe_inner(scope, after, None, false, self.0.capacity, false, wake)
-            .map(|(subscriber, _)| subscriber)
+        self.subscribe_inner(
+            scope,
+            after,
+            None,
+            false,
+            self.0.capacity,
+            false,
+            MAX_SUBSCRIBERS,
+            wake,
+        )
+        .map(|(subscriber, _)| subscriber)
     }
 
     pub fn subscribe_with_watermark(
@@ -621,7 +825,16 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Subscriber, u64), ResumeError> {
-        self.subscribe_inner(scope, after, None, false, self.0.capacity, true, wake)
+        self.subscribe_inner(
+            scope,
+            after,
+            None,
+            false,
+            self.0.capacity,
+            true,
+            MAX_SUBSCRIBERS,
+            wake,
+        )
     }
 
     pub fn subscribe_with_watermark_lossy(
@@ -630,7 +843,16 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Subscriber, u64), ResumeError> {
-        self.subscribe_inner(scope, after, None, false, self.0.capacity, false, wake)
+        self.subscribe_inner(
+            scope,
+            after,
+            None,
+            false,
+            self.0.capacity,
+            false,
+            MAX_SUBSCRIBERS,
+            wake,
+        )
     }
 
     pub fn subscribe_durable_only(
@@ -639,8 +861,17 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Subscriber, ResumeError> {
-        self.subscribe_inner(scope, after, None, true, self.0.capacity, false, wake)
-            .map(|(subscriber, _)| subscriber)
+        self.subscribe_inner(
+            scope,
+            after,
+            None,
+            true,
+            self.0.capacity,
+            false,
+            MAX_SUBSCRIBERS,
+            wake,
+        )
+        .map(|(subscriber, _)| subscriber)
     }
 
     pub fn subscribe_durable_session(
@@ -658,16 +889,62 @@ impl Feed {
             .and_then(|row| row.fork_session_id.and(row.fork_seq))
             .unwrap_or(0)
             .max(0);
-        Ok((
-            subscriber,
-            DurableRecovery {
-                position,
-                sequence,
-                session,
-                snapshot,
-                reserved_through,
-            },
-        ))
+        let recovery = DurableRecovery {
+            position,
+            sequence,
+            session,
+            client: self.0.client.clone(),
+            reserved_through,
+            first: Mutex::default(),
+        };
+        if sequence >= 0 {
+            let budget = lock(&self.0.state).budget.clone();
+            let mut first = lock(&recovery.first);
+            let mut remaining = 64 * 1024usize;
+            let mut after = -1;
+            while after < sequence && first.len() < 16 {
+                let event = match recovery.read_page(&snapshot, after, 1) {
+                    Ok(mut events) => match events.pop() {
+                        Some(event) => event,
+                        None => break,
+                    },
+                    Err(DurableResumeError::Gap { .. }) => break,
+                    Err(error) => return Err(error),
+                };
+                after = event.seq;
+                let item = Item {
+                    position,
+                    payload: Payload::Durable(event),
+                };
+                let bytes = estimate_item_bytes(&item);
+                let Some(rest) = remaining.checked_sub(bytes) else {
+                    break;
+                };
+                let buffered = Resident::new(item, bytes, false, &budget);
+                if !buffered.admitted() {
+                    break;
+                }
+                first.push(buffered);
+                remaining = rest;
+            }
+        }
+        Ok((subscriber, recovery))
+    }
+
+    pub fn subscribe_recovery(
+        &self,
+        types: &[&str],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Subscriber, ResumeError> {
+        self.filtered(Scope::Global, types, RECOVERY_LIMIT, wake)
+    }
+
+    pub fn subscribe_consumer(
+        &self,
+        types: &[&str],
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Subscriber, ResumeError> {
+        self.filtered(Scope::Global, types, WATCHER_LIMIT, wake)
     }
 
     pub fn subscribe_types(
@@ -676,6 +953,24 @@ impl Feed {
         types: &[&str],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Subscriber, ResumeError> {
+        self.filtered(scope, types, MAX_SUBSCRIBERS, wake)
+    }
+
+    fn filtered(
+        &self,
+        scope: Scope,
+        types: &[&str],
+        subscriber_limit: usize,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Subscriber, ResumeError> {
+        let bytes = types.iter().try_fold(0usize, |total, name| {
+            total
+                .checked_add(size_of::<String>())?
+                .checked_add(name.len())
+        });
+        if bytes.is_none_or(|bytes| bytes > MAX_FILTER_BYTES) {
+            return Err(ResumeError::Capacity);
+        }
         self.subscribe_inner(
             scope,
             None,
@@ -683,6 +978,7 @@ impl Feed {
             false,
             self.0.capacity,
             false,
+            subscriber_limit,
             wake,
         )
         .map(|(subscriber, _)| subscriber)
@@ -702,6 +998,7 @@ impl Feed {
             false,
             usize::MAX,
             false,
+            MAX_SUBSCRIBERS,
             wake,
         )
         .map(|(subscriber, _)| subscriber)
@@ -716,85 +1013,96 @@ impl Feed {
         durable_only: bool,
         capacity: usize,
         strict: bool,
+        subscriber_limit: usize,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Subscriber, u64), ResumeError> {
-        let max_bytes = if capacity == usize::MAX {
-            usize::MAX
-        } else {
-            self.0.max_subscriber_bytes
-        };
-        let _publication = lock(&self.0.publication);
-        let mut state = lock(&self.0.state);
-        let mut items = VecDeque::new();
-        let mut streaming_count = 0usize;
-        let mut queued_bytes = 0usize;
-        if let Some(after) = after {
-            if after > state.latest {
-                return Err(ResumeError::Ahead {
-                    latest: state.latest,
-                });
-            }
-            let oldest = state
-                .ring
-                .front()
-                .map_or(state.latest + 1, |item| item.position);
-            if after + 1 < oldest {
-                return Err(ResumeError::Gap { oldest });
-            }
-            items = state
-                .ring
-                .iter()
-                .filter(|item| {
-                    item.position > after
-                        && (!durable_only || matches!(item.payload, Payload::Durable(_)))
-                        && matches(&scope, item)
-                        && matches_types(types.as_deref(), item)
-                })
-                .cloned()
-                .collect();
-            for item in &items {
-                if item.streaming {
-                    streaming_count += 1;
-                }
-                queued_bytes = queued_bytes.saturating_add(item.bytes);
-            }
-            if items.len() > capacity || queued_bytes > max_bytes {
-                return Err(ResumeError::Gap { oldest });
-            }
+        if self.0.observation.get().is_none() || !self.0.wakes.available() {
+            return Err(ResumeError::Capacity);
         }
+        let max_bytes = self.0.max_subscriber_bytes;
         let queue = Arc::new(Queue {
             capacity,
             max_bytes,
             strict,
             active: AtomicBool::new(true),
-            state: Mutex::new(Backlog {
-                items,
-                streaming_count,
-                queued_bytes,
-                overflowed: false,
-                wake_position: None,
-            }),
+            issued: std::sync::atomic::AtomicU64::new(0),
+            state: Mutex::new(Backlog::default()),
             wake: Box::new(wake),
         });
-        let id = state.next_entry;
-        state.next_entry += 1;
-        state
-            .entries
-            .insert(id, scope, types, durable_only, queue.clone());
-        Ok((
-            Subscriber {
-                queue,
-                shared: Arc::downgrade(&self.0),
+        let (id, latest, oldest, replay) = {
+            let mut state = lock(&self.0.state);
+            if state.entries.len() >= subscriber_limit
+                || matches!(&scope, Scope::Session(id) if id.as_lossless().heap_bytes() > MAX_FILTER_BYTES)
+            {
+                return Err(ResumeError::Capacity);
+            }
+            let latest = state.latest;
+            let oldest = state.ring.front().map_or(latest + 1, |item| item.position);
+            let replay = if let Some(after) = after {
+                if after > latest {
+                    return Err(ResumeError::Ahead { latest });
+                }
+                if after + 1 < oldest {
+                    return Err(ResumeError::Gap { oldest });
+                }
+                let skip = (after + 1 - oldest) as usize;
+                state
+                    .ring
+                    .iter()
+                    .skip(skip)
+                    .cloned()
+                    .collect::<VecDeque<_>>()
+            } else {
+                VecDeque::new()
+            };
+            let id = state.next_entry;
+            state.next_entry += 1;
+            state.entries.insert(
                 id,
-            },
-            state.latest,
-        ))
+                scope.clone(),
+                types.clone(),
+                durable_only,
+                queue.clone(),
+            );
+            (id, latest, oldest, replay)
+        };
+        let subscriber = Subscriber {
+            queue: queue.clone(),
+            shared: Arc::downgrade(&self.0),
+            id,
+        };
+        if !replay.is_empty() {
+            let mut prefix = replay;
+            prefix.retain(|item| {
+                (!durable_only || matches!(item.payload, Payload::Durable(_)))
+                    && matches(&scope, item)
+                    && matches_types(types.as_deref(), item)
+            });
+            let bytes: usize = prefix.iter().map(|item| item.bytes).sum();
+            let streaming = prefix.iter().filter(|item| item.streaming).count();
+            let mut backlog = lock(&queue.state);
+            if backlog.overflowed
+                || prefix.len() + backlog.items.len() + backlog.pending.len() > capacity
+                || bytes + backlog.queued_bytes + backlog.pending_bytes > max_bytes
+            {
+                return Err(ResumeError::Gap { oldest });
+            }
+            prefix.append(&mut backlog.items);
+            backlog.items = prefix;
+            backlog.streaming_count += streaming;
+            backlog.queued_bytes += bytes;
+        }
+        Ok((subscriber, latest))
+    }
+
+    pub fn drain_notifications(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        self.0.client.drain_observers(timeout)
+            && self.0.wakes.drain(timeout.saturating_sub(start.elapsed()))
     }
 
     fn publish_all(&self, payloads: impl IntoIterator<Item = Payload>) {
         let started = Instant::now();
-        let _publication = lock(&self.0.publication);
-        let mut woken = Vec::new();
         for payload in payloads {
             let mut event = Item {
                 position: 0,
@@ -806,28 +1114,31 @@ impl Feed {
                 let mut state = lock(&self.0.state);
                 state.latest += 1;
                 event.position = state.latest;
-                let item = Buffered {
-                    item: Arc::new(event),
-                    published: Instant::now(),
-                    bytes: item_bytes,
-                    streaming: item_is_streaming,
-                };
-                if self.0.retained > 0 {
+                while state.ring.len() >= self.0.retained
+                    || state.ring_bytes.saturating_add(item_bytes) > self.0.max_ring_bytes
+                {
+                    let Some(evicted) = state.ring.pop_front() else {
+                        break;
+                    };
+                    state.ring_bytes -= evicted.bytes;
+                }
+                let item = Resident::new(event, item_bytes, item_is_streaming, &state.budget);
+                if !item.admitted() {
+                    state.ring.clear();
+                    state.ring_bytes = 0;
+                } else if self.0.retained > 0 && item_bytes <= self.0.max_ring_bytes {
                     state.ring.push_back(item.clone());
-                    state.ring_bytes = state.ring_bytes.saturating_add(item_bytes);
-                    while state.ring.len() > self.0.retained
-                        || state.ring_bytes > self.0.max_ring_bytes
-                    {
-                        if let Some(evicted) = state.ring.pop_front() {
-                            state.ring_bytes = state.ring_bytes.saturating_sub(evicted.bytes);
-                        }
-                    }
+                    state.ring_bytes += item_bytes;
                 }
                 let mut queues = Vec::new();
                 for id in state.entries.matching(&item) {
                     if let Some(queue) = state.entries.queue(id) {
                         if queue.active.load(Ordering::Acquire) {
-                            queues.push((id, queue.clone()));
+                            queues.push((
+                                id,
+                                queue.clone(),
+                                queue.issued.fetch_add(1, Ordering::Relaxed),
+                            ));
                         } else {
                             state.entries.remove(id);
                         }
@@ -835,55 +1146,18 @@ impl Feed {
                 }
                 (item, queues)
             };
-            for (id, queue) in queues {
+            for (id, queue, ticket) in queues {
                 if !queue.active.load(Ordering::Acquire) {
                     continue;
                 }
-                let over_limit = |backlog: &Backlog| -> bool {
-                    backlog.items.len() >= queue.capacity
-                        || backlog.queued_bytes.saturating_add(item_bytes) > queue.max_bytes
-                };
-                let overflowed = {
+                let (wake, overflowed) = {
                     let mut backlog = lock(&queue.state);
-                    if over_limit(&backlog) && !queue.strict {
-                        if item_is_streaming {
-                            continue;
-                        }
-                        while over_limit(&backlog) && backlog.streaming_count > 0 {
-                            let Some(index) =
-                                backlog.items.iter().position(|queued| queued.streaming)
-                            else {
-                                backlog.streaming_count = 0;
-                                break;
-                            };
-                            if let Some(removed) = backlog.items.remove(index) {
-                                backlog.streaming_count -= 1;
-                                backlog.queued_bytes =
-                                    backlog.queued_bytes.saturating_sub(removed.bytes);
-                            }
-                        }
-                    }
-                    if !over_limit(&backlog) {
-                        if backlog.wake_position.is_none() {
-                            backlog.wake_position = Some(item.position);
-                            woken.push((id, queue.clone(), item.position));
-                        }
-                        backlog.items.push_back(item.clone());
-                        if item_is_streaming {
-                            backlog.streaming_count += 1;
-                        }
-                        backlog.queued_bytes = backlog.queued_bytes.saturating_add(item_bytes);
-                        false
-                    } else {
-                        backlog.items.clear();
-                        backlog.streaming_count = 0;
-                        backlog.queued_bytes = 0;
-                        backlog.overflowed = true;
-                        backlog.wake_position = Some(item.position);
-                        woken.push((id, queue.clone(), item.position));
-                        true
-                    }
+                    let wake = backlog.deliver(&queue, ticket, &item);
+                    (wake, backlog.overflowed)
                 };
+                if let Some(position) = wake {
+                    self.0.wakes.schedule(id, &queue, position);
+                }
                 if overflowed {
                     operations::record(Metric::EventSubscriberOverflow, 1, Outcome::Busy);
                     queue.active.store(false, Ordering::Release);
@@ -891,15 +1165,11 @@ impl Feed {
                 }
             }
         }
-        drop(_publication);
         operations::record(
             Metric::EventPublicationMicros,
             started.elapsed().as_micros() as u64,
             Outcome::Ok,
         );
-        for (id, queue, position) in woken {
-            wake::notify(id, &queue, position);
-        }
     }
 }
 
@@ -916,11 +1186,29 @@ impl DurableRecovery {
         if after == self.sequence {
             return Ok(Vec::new());
         }
+        let first = std::mem::take(&mut *lock(&self.first));
+        if after == -1 && (first.len() >= limit || first.last().is_some_and(|item| {
+            matches!(&item.payload, Payload::Durable(event) if event.seq == self.sequence)
+        })) {
+            return Ok(first.into_iter().take(limit).map(|item| {
+                let Payload::Durable(event) = &item.payload else { unreachable!() };
+                event.clone()
+            }).collect());
+        }
+        self.read_page(&self.client.snapshot()?, after, limit)
+    }
+
+    fn read_page(
+        &self,
+        snapshot: &Snapshot,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<Event>, DurableResumeError> {
         let aggregate = self.session.as_lossless();
         let prefix = tuple_key(&[KeyPart::String(aggregate)]);
         let lower = tuple_key(&[KeyPart::String(aggregate), KeyPart::I64(after)]);
         let upper = tuple_key(&[KeyPart::String(aggregate), KeyPart::I64(self.sequence)]);
-        let rows = self.snapshot.index_range::<EventTable>(
+        let rows = snapshot.index_range::<EventTable>(
             "event_aggregate_seq_idx",
             IndexQuery {
                 lower: Bound::Excluded(&lower),
@@ -990,7 +1278,7 @@ impl Subscriber {
                 Outcome::Ok,
             );
         }
-        Ok(item.map(|buffered| buffered.item))
+        Ok(item.map(|buffered| buffered.item.clone()))
     }
 }
 
@@ -999,6 +1287,7 @@ impl Drop for Subscriber {
         self.queue.active.store(false, Ordering::Release);
         if let Some(shared) = self.shared.upgrade() {
             lock(&shared.state).entries.remove(self.id);
+            shared.wakes.cancel(self.id);
         }
     }
 }
@@ -1018,70 +1307,8 @@ fn streaming(item: &Item) -> bool {
     )
 }
 
-fn string_bytes(value: &LosslessString) -> usize {
-    value.as_str().map_or_else(
-        || value.as_utf16_units().map_or(0, std::mem::size_of_val),
-        str::len,
-    )
-}
-
-pub(crate) fn json_bytes(value: &ycoding_schema::JsonValue) -> usize {
-    match value {
-        ycoding_schema::JsonValue::Null
-        | ycoding_schema::JsonValue::Bool(_)
-        | ycoding_schema::JsonValue::Number(_) => 8,
-        ycoding_schema::JsonValue::String(s) => string_bytes(s),
-        ycoding_schema::JsonValue::Array(items) => items.iter().map(json_bytes).sum::<usize>() + 24,
-        ycoding_schema::JsonValue::Object(obj) => json_object_bytes(obj),
-    }
-}
-
-fn json_object_bytes(obj: &JsonObject) -> usize {
-    obj.iter()
-        .map(|(k, v)| string_bytes(k) + json_bytes(v) + 16)
-        .sum::<usize>()
-        + 24
-}
-
-fn estimate_item_bytes(item: &Item) -> usize {
-    let base = std::mem::size_of::<Item>();
-    match &item.payload {
-        Payload::Durable(event) => {
-            base + string_bytes(&event.id)
-                + string_bytes(&event.aggregate_id)
-                + string_bytes(&event.type_)
-                + json_bytes(&event.data)
-        }
-        Payload::Ephemeral(event) => {
-            let meta = event.metadata.as_ref().map_or(0, json_object_bytes);
-            let data = match &event.data {
-                Data::SessionTextDelta(d) | Data::SessionReasoningDelta(d) => {
-                    string_bytes(&d.delta)
-                }
-                Data::SessionToolInputDelta(d) => string_bytes(&d.delta) + string_bytes(&d.call_id),
-                Data::SessionToolProgress(d) => {
-                    string_bytes(&d.call_id)
-                        + json_object_bytes(&d.structured)
-                        + d.content
-                            .iter()
-                            .map(|c| match c {
-                                ycoding_schema::llm::ToolContent::Text(t) => string_bytes(&t.text),
-                                ycoding_schema::llm::ToolContent::File(f) => {
-                                    string_bytes(&f.uri)
-                                        + string_bytes(&f.mime)
-                                        + f.name.as_ref().map_or(0, string_bytes)
-                                }
-                            })
-                            .sum::<usize>()
-                }
-                Data::SessionCompactionDelta(d) => string_bytes(&d.text),
-                Data::SessionPredictionUpdated(d) => string_bytes(&d.text),
-                _ => 128,
-            };
-            base + string_bytes(&event.id) + meta + data
-        }
-    }
-}
+mod weight;
+use weight::estimate_item_bytes;
 
 fn matches(scope: &Scope, item: &Item) -> bool {
     match (scope, &item.payload) {
@@ -1299,6 +1526,7 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
+        assert!(store.drain_observers(std::time::Duration::from_secs(5)));
 
         let mut saw_durable = false;
         while let Some(item) = lossy.next().unwrap() {
@@ -1346,6 +1574,7 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
+        assert!(store.drain_observers(std::time::Duration::from_secs(5)));
         assert!(strict.next().is_err());
         assert_eq!(lock(&feed.0.state).ring_bytes, 0);
         assert!(matches!(
@@ -1434,6 +1663,7 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
+        assert!(store.drain_observers(std::time::Duration::from_secs(5)));
 
         let mut saw_durable = false;
         while let Some(item) = lossy.next().unwrap() {

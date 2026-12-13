@@ -59,6 +59,10 @@ Member notifications go to the member's recorded owner, material items escalate 
 
 Only the YCoding managed service recovers managed child Sessions after a restart.[^arch-doc] Depending on its state, a recovered YCoding child task stays waiting on a durable question, becomes `lost`, is completed from its final text, is held behind a durable `recovery` review item when dispatched tools have unknown effects, or runs one new Step from projected history.[^arch-doc] A held child stays `waiting`, and task reads mark its question `deferred` because the `recovery` item owns it, so clients offer only that item's typed Continue or Stop.[^runtime-doc] In other runtime modes YCoding marks dead-owner tasks `lost`, except a waiting task with a complete durable question.[^arch-doc] YCoding subagent indicators come from durable state and are correct after a reconnect or restart without opening each child.[^agents]
 
+## Remote family refresh
+
+Office refreshes a visible family on status and action notifications, not a periodic sampling timer. A current read may publish before one coalesced follow-up. Transient errors retain previously reported members and schedule a retry.[^runtime-doc]
+
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)

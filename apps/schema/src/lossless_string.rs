@@ -12,6 +12,13 @@ enum Repr {
 }
 
 impl LosslessString {
+    pub fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            Repr::Utf8(text) => text.capacity(),
+            Repr::Utf16(units) => units.capacity() * size_of::<u16>(),
+        }
+    }
+
     pub fn from_utf16(units: Vec<u16>) -> Self {
         match String::from_utf16(&units) {
             Ok(text) => Self(Repr::Utf8(text)),

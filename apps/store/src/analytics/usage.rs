@@ -26,10 +26,53 @@ pub type UsagePriceKey = (
     Option<LosslessString>,
 );
 
+pub const USAGE_PROMOTED: &str = "session.input.promoted.1";
+pub const USAGE_REVERTED: &str = "session.revert.committed.1";
+
+pub(crate) fn attribution_event<T: crate::TableSpec>(record: &T::Record) -> bool {
+    (record as &dyn std::any::Any)
+        .downcast_ref::<crate::session::Event>()
+        .is_none_or(|row| matches!(row.type_.as_str(), Some(USAGE_PROMOTED | USAGE_REVERTED)))
+}
+
+pub(crate) fn same_usage_session<T: crate::TableSpec>(
+    old: Option<&T::Record>,
+    new: &T::Record,
+) -> bool {
+    let Some(old) =
+        old.and_then(|row| (row as &dyn std::any::Any).downcast_ref::<crate::session::Session>())
+    else {
+        return false;
+    };
+    let Some(new) = (new as &dyn std::any::Any).downcast_ref::<crate::session::Session>() else {
+        return false;
+    };
+    old.id == new.id
+        && old.parent_id == new.parent_id
+        && old.directory == new.directory
+        && old.workspace_id == new.workspace_id
+        && old.project_id == new.project_id
+        && old.time_created == new.time_created
+        && old.usage_pruned_through == new.usage_pruned_through
+}
+
 pub struct UsageData {
     pub revision: LosslessString,
     pub source_revision: String,
     pub as_of: NonNegativeInt,
+    pub(super) aggregates: Arc<UsageAggregates>,
+}
+
+impl std::ops::Deref for UsageData {
+    type Target = UsageAggregates;
+    fn deref(&self) -> &Self::Target {
+        &self.aggregates
+    }
+}
+
+#[derive(Default)]
+pub struct UsageAggregates {
+    pub(super) digests: Option<(String, String)>,
     pub range: Option<(i64, i64)>,
     pub hints: BTreeMap<String, UsageHint>,
     pub prices: BTreeMap<UsagePriceKey, UsageCosts>,
@@ -62,8 +105,8 @@ pub struct UsageCostUnit {
 }
 
 pub struct UsageCostScope {
-    pub unit: UsageCostUnit,
-    pub unattributed: UsageCost,
+    pub unit: Arc<UsageCostUnit>,
+    pub unattributed: Arc<UsageCost>,
     pub oldest: i64,
     pub pruned_through: Option<i64>,
     pub task_active: bool,
@@ -81,17 +124,7 @@ impl Default for UsageData {
             revision: "".into(),
             source_revision: String::new(),
             as_of: NonNegativeInt::new(0).expect("nonnegative time"),
-            range: None,
-            hints: BTreeMap::new(),
-            prices: BTreeMap::new(),
-            corrections: BTreeMap::new(),
-            buckets: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            tasks: BTreeMap::new(),
-            projects: BTreeMap::new(),
-            representatives: BTreeMap::new(),
-            cost_scopes: BTreeMap::new(),
-            cost_prompts: BTreeMap::new(),
+            aggregates: Arc::default(),
         }
     }
 }
@@ -200,7 +233,7 @@ pub struct UsageRepresentative {
     pub family: UsageFamily,
     pub source_key: Vec<u8>,
     pub session_id: LosslessString,
-    pub session_updated: i64,
+    pub session_updated: Option<i64>,
     pub request: i64,
     pub time_created: i64,
     pub invalidation: LosslessString,
@@ -298,7 +331,7 @@ pub(super) fn prices(data: &UsageData, key: &UsagePriceKey) -> String {
     hash.finish()
 }
 
-fn revisions(data: &UsageData, delivery: &Delivery) -> (String, LosslessString) {
+fn digests(data: &UsageData) -> (String, String) {
     let mut source = crate::digest::Digest::new();
     for (id, (name, worktree)) in &data.projects {
         source.update(
@@ -362,7 +395,8 @@ fn revisions(data: &UsageData, delivery: &Delivery) -> (String, LosslessString) 
             ycoding_schema::stringify_json(&JsonValue::Array(vec![
                 family.encode(),
                 row.session_id.encode(),
-                JsonValue::Number(row.session_updated as f64),
+                row.session_updated
+                    .map_or(JsonValue::Null, |time| JsonValue::Number(time as f64)),
                 JsonValue::Number(row.request as f64),
                 JsonValue::Number(row.time_created as f64),
                 row.invalidation.encode(),
@@ -388,19 +422,12 @@ fn revisions(data: &UsageData, delivery: &Delivery) -> (String, LosslessString) 
             source.update(&bucket.to_be_bytes());
         }
     }
-    let source = format!(
-        "native-usage-4-{}-{}-{}",
-        delivery.source_generation,
-        delivery.order,
-        source.finish()
-    );
     let mut pricing = crate::digest::Digest::new();
     for key in data.prices.keys() {
         pricing.update(ycoding_schema::stringify_json(&price_key(key)).as_bytes());
         pricing.update(prices(data, key).as_bytes());
     }
-    let revision = format!("{source}-{}", pricing.finish()).into();
-    (source, revision)
+    (source.finish(), pricing.finish())
 }
 
 pub(super) fn payload(data: &UsageData, value: &UsagePresentation) -> String {
@@ -462,6 +489,29 @@ impl Stage {
         self.candidate = Some((build, fence, UsageData::default()));
         Ok(build)
     }
+    pub(super) fn reuse(&mut self, build: UsageBuild) -> Result<bool, Error> {
+        let next = self.candidate(build)?;
+        let Some(active) = &self.active else {
+            return Ok(false);
+        };
+        let previous = &active.fence;
+        if self.failed
+            || previous.expected_epoch != next.expected_epoch
+            || !Arc::ptr_eq(&previous.epoch, &next.epoch)
+            || !Arc::ptr_eq(&previous.price_epochs, &next.price_epochs)
+            || previous.delivery.privacy != next.delivery.privacy
+            || previous.delivery.source_generation != next.delivery.source_generation
+            || !previous
+                .source_versions
+                .same_usage_inputs(&next.source_versions)
+        {
+            return Ok(false);
+        }
+        self.candidate.as_mut().ok_or(Error::Invalid)?.2.aggregates =
+            active.data.aggregates.clone();
+        Ok(true)
+    }
+
     pub(super) fn append(&mut self, build: UsageBuild, page: UsageStagePage) -> Result<(), Error> {
         self.candidate(build)?;
         if [
@@ -482,6 +532,7 @@ impl Stage {
             return Err(Error::Limit);
         }
         let (_, _, data) = self.candidate.as_mut().ok_or(Error::Invalid)?;
+        let data = Arc::get_mut(&mut data.aggregates).ok_or(Error::Invalid)?;
         for row in page.representatives {
             let key = (
                 LosslessString::from(row.family.name()),
@@ -594,7 +645,19 @@ impl Stage {
             .as_millis();
         let now = i64::try_from(now).map_err(|_| Error::Limit)?;
         let (_, _, mut data) = self.candidate.take().ok_or(Error::Invalid)?;
-        (data.source_revision, data.revision) = revisions(&data, &fence.delivery);
+        if data.digests.is_none() {
+            let hashes = digests(&data);
+            Arc::get_mut(&mut data.aggregates)
+                .ok_or(Error::Invalid)?
+                .digests = Some(hashes);
+        }
+        let (source, pricing) = data.digests.as_ref().ok_or(Error::Invalid)?;
+        let source = format!(
+            "native-usage-4-{}-{}-{source}",
+            fence.delivery.source_generation, fence.delivery.order
+        );
+        data.revision = format!("{source}-{pricing}").into();
+        data.source_revision = source;
         data.as_of = NonNegativeInt::new(now).map_err(|_| Error::Invalid)?;
         let revision = data.revision.clone();
         if !fence.current(store) || !store.versions_current(&versions) {
@@ -625,6 +688,15 @@ impl Stage {
 mod tests {
     use super::*;
     use crate::{Metadata, Options, Store, TableSpec, native};
+
+    #[test]
+    fn idle_session_cost_scope_has_a_bounded_inline_footprint() {
+        let bytes = size_of::<UsageCostScope>();
+        assert!(
+            bytes <= 64,
+            "retained {bytes} bytes per Session before any usage"
+        );
+    }
 
     #[test]
     fn stage_failed_preserves_last_valid_active_publication() {

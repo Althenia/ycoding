@@ -192,3 +192,13 @@ async fn drop_is_abort_only_for_outer_and_nested_work() {
         .unwrap();
     assert!(result.unwrap_err().is_cancelled());
 }
+
+#[compio::test]
+async fn in_flight_goal_work_is_bounded_until_an_owner_settles() {
+    let mut work = Work::default();
+    for _ in 0..32 {
+        assert!(work.spawn(std::future::pending()));
+    }
+    assert!(!work.spawn(std::future::pending()));
+    work.tasks.abort_all();
+}

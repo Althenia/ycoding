@@ -105,6 +105,7 @@ pub fn with_removed(tables: &[TableDeclaration]) -> Vec<TableDeclaration> {
         .chain(REMOVED)
         .copied()
         .filter(|table| !table.name.starts_with("session_transcript_"))
+        .filter(|table| !table.name.starts_with("session_diagnostic_"))
         .collect()
 }
 
@@ -131,12 +132,18 @@ const USAGE_VIEWS: &[&str] = &[
     "provider_quota_sample",
 ];
 
+pub fn v5_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
+    target
+        .iter()
+        .copied()
+        .filter(|table| {
+            !USAGE_VIEWS.contains(&table.name)
+                && !table.name.starts_with("session_transcript_")
+                && !table.name.starts_with("session_diagnostic_")
+        })
+        .collect()
+}
+
 pub fn predecessor_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
-    with_removed(
-        &target
-            .iter()
-            .copied()
-            .filter(|table| !USAGE_VIEWS.contains(&table.name))
-            .collect::<Vec<_>>(),
-    )
+    with_removed(&v5_tables(target))
 }

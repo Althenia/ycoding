@@ -70,7 +70,7 @@ struct Active {
     done: Mutex<watch::Sender<Option<Settlement>>>,
     removing: AtomicBool,
     task: maitake_sync::Mutex<Option<TaskHandle<io::Result<()>>>>,
-    lifetime: Mutex<Option<Box<dyn Send>>>,
+    lifetime: Mutex<Vec<Box<dyn Send>>>,
 }
 impl Active {
     fn new(info: Info, file: PathBuf) -> Arc<Self> {
@@ -82,7 +82,7 @@ impl Active {
             done: Mutex::new(watch::channel(None).0),
             removing: AtomicBool::new(false),
             task: maitake_sync::Mutex::new(None),
-            lifetime: Mutex::new(None),
+            lifetime: Mutex::new(Vec::new()),
         })
     }
     fn control(&self) -> io::Result<&Control> {
@@ -164,6 +164,10 @@ impl Shell {
         let (mut events, events_rx) = async_broadcast::broadcast(128);
         events.set_overflow(true);
         let _events_inactive = events_rx.deactivate();
+        let ledger_owner = ledger::identify(std::process::id()).await;
+        if cfg!(target_os = "macos") && ledger_owner.is_none() {
+            return Err(io::Error::other("Unable to verify shell owner"));
+        }
         Ok(Self {
             event_source: Default::default(),
             directory,
@@ -176,7 +180,7 @@ impl Shell {
             events,
             _events_inactive,
             ledger: ledger::Ledger::new(store.clone()),
-            ledger_owner: ledger::identify(std::process::id()).await,
+            ledger_owner,
             autonomy: autonomy::Service::new(store),
             selection: select::Options::default(),
             system: Arc::new(NativeGroupSystem),
@@ -450,19 +454,24 @@ impl Shell {
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Shell not found"))
     }
-    pub(crate) fn retain_until_exit(&self, id: &Id, lease: impl Send + 'static) -> io::Result<()> {
+    pub(crate) fn retain_until_exit(
+        &self,
+        id: &Id,
+        lease: impl Send + 'static,
+    ) -> io::Result<bool> {
         let session = self.require(id)?;
         let info = session.info.lock().map_err(poison)?;
         // A cleanup failure wakes waiters while the process may remain live.
         // Admission ownership follows confirmed process settlement, not that waiter.
         if info.status == Status::Running {
-            let mut lifetime = session.lifetime.lock().map_err(poison)?;
-            if lifetime.is_some() {
-                return Err(io::Error::other("Shell lifetime lease already assigned"));
-            }
-            *lifetime = Some(Box::new(lease));
+            session
+                .lifetime
+                .lock()
+                .map_err(poison)?
+                .push(Box::new(lease));
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
     pub async fn wait(&self, id: &Id) -> io::Result<Info> {
         wait(self.require(id)?.as_ref()).await
@@ -521,7 +530,7 @@ impl Shell {
                     info.time.completed =
                         Some(Finite::new(super::now()).map_err(io::Error::other)?);
                 }
-                session.lifetime.lock().map_err(poison)?.take();
+                session.lifetime.lock().map_err(poison)?.clear();
                 info.clone()
             };
             session.settle(Ok(killed));
@@ -651,7 +660,7 @@ async fn drive(
     output: process::OutputReceiver,
     memory: Option<u64>,
     probe: &Arc<dyn MemoryProbe>,
-) -> io::Result<Option<Info>> {
+) -> io::Result<Option<(Info, Option<io::Error>)>> {
     let mut file = Some(stream);
     let control = process.control();
     let capture = async {
@@ -690,41 +699,26 @@ async fn drive(
         }
         Ok(())
     };
+    let started = process.leader_started();
     let monitor = async {
-        if memory.is_none() {
+        let (Some(limit), Some(started)) = (memory, started.as_deref()) else {
             return std::future::pending::<io::Result<()>>().await;
-        }
-        let initial = match probe.sample(control.pid()).await {
-            Ok(Some(initial)) => initial,
-            Ok(None) => return std::future::pending::<io::Result<()>>().await,
-            Err(error) if memory.is_some() => return Err(error),
-            Err(_) => return std::future::pending::<io::Result<()>>().await,
         };
-        let interval = Duration::from_millis(250);
         loop {
-            crate::exec::sleep(interval).await;
-            match probe.sample(control.pid()).await {
-                Ok(Some((current, resident))) if current == initial.0 => {
-                    if memory.is_some_and(|limit| resident > limit * 1024) {
-                        return match control.terminate(Termination::MemoryLimit).await {
-                            Ok(()) => Ok(()),
-                            Err(_) => std::future::pending::<io::Result<()>>().await,
-                        };
+            match probe.sample(control.pid()).await? {
+                Some((current, resident)) if current == started => {
+                    if resident > limit * 1024 {
+                        return Ok(());
                     }
                 }
-                Ok(_) => {
-                    return std::future::pending::<io::Result<()>>().await;
-                }
-                Err(error) => {
-                    if memory.is_none() {
-                        return std::future::pending::<io::Result<()>>().await;
+                _ => {
+                    if process::identity(control.pid()).await?.as_deref() == Some(started) {
+                        return Err(io::Error::other("Missing memory sample for live shell"));
                     }
-                    return match control.terminate(Termination::MemoryLimit).await {
-                        Ok(()) => Err(error),
-                        Err(_) => std::future::pending::<io::Result<()>>().await,
-                    };
+                    return std::future::pending().await;
                 }
             }
+            crate::exec::sleep(Duration::from_millis(250)).await;
         }
     };
     let settle = async {
@@ -741,13 +735,21 @@ async fn drive(
             }
         };
         match event {
-            SettleEvent::Exit(exit) => exit,
+            SettleEvent::Exit(exit) => exit.map(|exit| (exit, None)),
             SettleEvent::Monitored(monitored) => {
-                if let Err(error) = monitored {
-                    process.wait().await?;
-                    return Err(error);
-                }
-                process.wait().await
+                let reason = if monitored.is_err() {
+                    Termination::Killed
+                } else {
+                    Termination::MemoryLimit
+                };
+                let stopped = control.terminate(reason).await;
+                let exit = process.wait().await?;
+                let error = if stopped.is_ok() && exit.reason == reason {
+                    monitored.err()
+                } else {
+                    None
+                };
+                Ok((exit, error))
             }
         }
     };
@@ -789,7 +791,7 @@ async fn drive(
             }
         }
     };
-    let exit = exit?;
+    let (exit, monitor_error) = exit?;
     capture?;
     if session.removing.load(Ordering::Acquire) {
         return Ok(None);
@@ -807,8 +809,8 @@ async fn drive(
         .map(|code| Finite::new(f64::from(code)).map_err(io::Error::other))
         .transpose()?;
     info.time.completed = Some(Finite::new(super::now()).map_err(io::Error::other)?);
-    session.lifetime.lock().map_err(poison)?.take();
-    Ok(Some(info.clone()))
+    session.lifetime.lock().map_err(poison)?.clear();
+    Ok(Some((info.clone(), monitor_error)))
 }
 fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("Shell state lock poisoned")
@@ -854,8 +856,12 @@ async fn settle_session(
     let result = drive(session, process, stream, output, memory, &parts.probe).await;
     match result {
         Ok(None) => Ok(()),
-        Ok(Some(info)) => {
-            if !session.settle(Ok(info.clone())) {
+        Ok(Some((info, monitor_error))) => {
+            let settlement = match monitor_error {
+                Some(error) => Err((error.kind(), error.to_string())),
+                None => Ok(info.clone()),
+            };
+            if !session.settle(settlement) {
                 return Ok(());
             }
             let exited = ycoding_schema::shell::ExitedData {

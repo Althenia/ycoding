@@ -7,7 +7,7 @@ use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use see::sync as watch;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -918,8 +918,12 @@ fn event_batch_frame(
     }
 }
 
+fn event_frame_cap() -> u64 {
+    limits::EVENT_BATCH_BYTES.min(limits::SERVER_FRAME_BYTES)
+}
+
 fn bounded_frame(frame: &v5::Frame) -> Option<Vec<u8>> {
-    (frame.encoded_len() <= limits::SERVER_FRAME_BYTES as usize).then(|| frame.encode_to_vec())
+    (frame.encoded_len() <= event_frame_cap() as usize).then(|| frame.encode_to_vec())
 }
 
 const EVENT_TRANSFER_BOUND: &str = "event exceeds transfer bound";
@@ -943,6 +947,8 @@ pub(crate) fn dynamic_credit(frame: &v5::Frame) -> Option<v5::Credit> {
 
 struct TrackWindow {
     name: String,
+    enforced: bool,
+    accept_credit: bool,
     updated: watch::Sender<()>,
     through: u64,
     last: u64,
@@ -950,51 +956,112 @@ struct TrackWindow {
     handed: VecDeque<(u64, u64, Instant)>,
 }
 
+#[derive(Default)]
+struct Charges {
+    ordinary: u64,
+    windows: HashMap<u64, TrackWindow>,
+}
+
+impl Charges {
+    fn available(&self, limit: u64) -> u64 {
+        let dynamic = self
+            .windows
+            .values()
+            .filter(|entry| entry.enforced)
+            .map(|entry| entry.bytes)
+            .sum::<u64>();
+        limit.saturating_sub(self.ordinary).saturating_sub(dynamic)
+    }
+}
+
 struct CreditPool {
-    windows: Mutex<HashMap<u64, TrackWindow>>,
+    charges: Mutex<Charges>,
+    wake: Arc<WaitQueue>,
     changed: watch::Sender<()>,
+}
+
+impl ycoding_protocol::connection::EventCapacity for CreditPool {
+    fn available(&self, limit: u64) -> u64 {
+        self.charges.lock().unwrap().available(limit)
+    }
+
+    fn reserve(&self, limit: u64, bytes: u64) -> bool {
+        let mut charges = self.charges.lock().unwrap();
+        if bytes > charges.available(limit) {
+            return false;
+        }
+        charges.ordinary += bytes;
+        true
+    }
+
+    fn release(&self, bytes: u64) {
+        self.charges.lock().unwrap().ordinary -= bytes;
+        let () = self.changed.send_replace(());
+    }
 }
 
 pub(crate) struct DynamicTracks {
     pool: Arc<CreditPool>,
+    legacy_names: HashSet<String>,
     next: u64,
 }
 
 impl Default for DynamicTracks {
     fn default() -> Self {
-        Self {
-            pool: Arc::new(CreditPool {
-                windows: Mutex::default(),
-                changed: watch::channel(()).0,
-            }),
-            next: 0,
-        }
+        Self::new(Arc::new(WaitQueue::new()))
     }
 }
 
 impl DynamicTracks {
+    pub(crate) fn new(wake: Arc<WaitQueue>) -> Self {
+        Self {
+            pool: Arc::new(CreditPool {
+                charges: Mutex::default(),
+                wake,
+                changed: watch::channel(()).0,
+            }),
+            legacy_names: HashSet::new(),
+            next: 0,
+        }
+    }
+    pub(crate) fn bind(&self, machine: &mut ycoding_protocol::connection::Connection) {
+        machine.bind_event_capacity(self.pool.clone());
+    }
+
     pub(crate) fn open(
         &mut self,
-        name: &str,
+        request: &ycoding_moq::TrackRequest,
         machine: &ycoding_protocol::connection::Connection,
         stop: watch::Receiver<bool>,
     ) -> Delivery {
-        self.open_with_limits(name, machine.event_delivery_limits(), stop)
+        self.open_with_limits(
+            request.track(),
+            request.receipt_id(),
+            machine.event_delivery_limits(),
+            stop,
+        )
     }
 
     fn open_with_limits(
         &mut self,
         name: &str,
+        request_id: Option<u64>,
         (aggregate, window, timeout): (u64, u64, u64),
         stop: watch::Receiver<bool>,
     ) -> Delivery {
         let id = self.next;
         self.next = self.next.wrapping_add(1);
         let (updated, receipt) = watch::channel(());
-        self.pool.windows.lock().unwrap().insert(
+        let receipt_id = request_id.map(|id| format!("delivery:{id}"));
+        let accept_credit = receipt_id.is_some()
+            || (self.legacy_names.len() < limits::SUBSCRIPTIONS as usize
+                && self.legacy_names.insert(name.to_owned()));
+        self.pool.charges.lock().unwrap().windows.insert(
             id,
             TrackWindow {
-                name: name.to_owned(),
+                name: receipt_id.clone().unwrap_or_else(|| name.to_owned()),
+                enforced: receipt_id.is_some(),
+                accept_credit,
                 updated,
                 through: 0,
                 last: 0,
@@ -1003,6 +1070,7 @@ impl DynamicTracks {
             },
         );
         Delivery {
+            receipt_id,
             pool: self.pool.clone(),
             changed: self.pool.changed.subscribe(),
             receipt,
@@ -1020,13 +1088,21 @@ impl DynamicTracks {
         if credit.ledger != v5::LedgerClass::Event as i32 || credit.transfer_id.is_some() {
             return;
         }
-        let mut windows = self.pool.windows.lock().unwrap();
-        let mut matching = windows.values_mut().filter(|entry| &entry.name == name);
+        let mut charges = self.pool.charges.lock().unwrap();
+        let mut matching = charges
+            .windows
+            .values_mut()
+            .filter(|entry| &entry.name == name);
         let Some(entry) = matching.next() else { return };
         let through = credit.consumed_through;
-        if matching.next().is_some() || through <= entry.through || through > entry.last {
+        if !entry.accept_credit
+            || matching.next().is_some()
+            || through <= entry.through
+            || through > entry.last
+        {
             return;
         }
+        entry.enforced = true;
         entry.through = through;
         while entry
             .handed
@@ -1036,12 +1112,13 @@ impl DynamicTracks {
             entry.bytes -= entry.handed.pop_front().unwrap().1;
         }
         let () = entry.updated.send_replace(());
-        drop(windows);
+        drop(charges);
         let () = self.pool.changed.send_replace(());
     }
 }
 
 pub(crate) struct Delivery {
+    receipt_id: Option<String>,
     pool: Arc<CreditPool>,
     changed: watch::Receiver<()>,
     receipt: watch::Receiver<()>,
@@ -1055,8 +1132,9 @@ pub(crate) struct Delivery {
 
 impl Drop for Delivery {
     fn drop(&mut self) {
-        self.pool.windows.lock().unwrap().remove(&self.id);
+        self.pool.charges.lock().unwrap().windows.remove(&self.id);
         let () = self.pool.changed.send_replace(());
+        self.pool.wake.wake();
     }
 }
 
@@ -1069,35 +1147,31 @@ enum Wait {
 
 impl Delivery {
     fn deadline(&self) -> Option<Instant> {
-        let windows = self.pool.windows.lock().unwrap();
-        let entry = &windows[&self.id];
-        if entry.through == 0 {
+        let charges = self.pool.charges.lock().unwrap();
+        let entry = &charges.windows[&self.id];
+        if !entry.enforced {
             return None;
         }
         entry.handed.front()?.2.checked_add(self.timeout)
     }
 
     fn reserve(&self, bytes: u64) -> bool {
-        let mut windows = self.pool.windows.lock().unwrap();
-        let charged = windows
-            .values()
-            .filter(|entry| entry.through > 0)
-            .map(|entry| entry.bytes)
-            .sum::<u64>();
-        let entry = windows.get_mut(&self.id).unwrap();
-        if entry.through != 0
+        let mut charges = self.pool.charges.lock().unwrap();
+        let available = charges.available(self.aggregate);
+        let entry = charges.windows.get_mut(&self.id).unwrap();
+        if entry.enforced
             && (entry
                 .handed
                 .front()
                 .is_some_and(|(ordinal, ..)| *ordinal > entry.through.saturating_add(1))
                 || bytes > self.window.saturating_sub(entry.bytes)
-                || bytes > self.aggregate.saturating_sub(charged))
+                || bytes > available)
         {
             return false;
         }
         entry.bytes += bytes;
         entry.handed.push_back((self.next, bytes, Instant::now()));
-        while entry.through == 0 && entry.bytes > self.window && entry.handed.len() > 1 {
+        while !entry.enforced && entry.bytes > self.window && entry.handed.len() > 1 {
             entry.bytes -= entry.handed.pop_front().unwrap().1;
         }
         true
@@ -1156,10 +1230,32 @@ impl Delivery {
         }
     }
 
+    async fn finish(&mut self, publisher: TrackPublisher, reason: &str) {
+        while self.receipt_id.is_some()
+            && let Some(deadline) = self.deadline()
+        {
+            match self.wait(&publisher, None, Some(deadline)).await {
+                Wait::Closed => return,
+                Wait::Expired => {
+                    return publisher.end(PublishDoneCode::TooFarBehind, "track credit expired");
+                }
+                Wait::Stopped => {
+                    return publisher.end(PublishDoneCode::GoingAway, "connection closing");
+                }
+                Wait::Woke => {}
+            }
+        }
+        publisher.end(PublishDoneCode::TrackEnded, reason);
+    }
+
     async fn send(&mut self, publisher: &TrackPublisher, bytes: Vec<u8>) -> bool {
-        let until = Instant::now().checked_add(self.timeout);
         loop {
-            let deadline = self.deadline().or(until);
+            let deadline = self.deadline();
+            if bytes.len() as u64 > self.window
+                && self.pool.charges.lock().unwrap().windows[&self.id].enforced
+            {
+                return false;
+            }
             if deadline.is_some_and(|at| at <= Instant::now()) || *self.stop.borrow() {
                 return false;
             }
@@ -1171,24 +1267,28 @@ impl Delivery {
             }
         }
         use futures_util::FutureExt as _;
-        let Some(deadline) = self.deadline().or(until) else {
+        let Some(deadline) = self
+            .deadline()
+            .or_else(|| Instant::now().checked_add(self.timeout))
+        else {
             return false;
         };
-        let mut send = std::pin::pin!(
-            ycoding_core::exec::timeout_at(deadline, publisher.send_wait(bytes)).fuse()
-        );
+        let ordinal = self.next;
+        let mut enqueue = std::pin::pin!(publisher.send_wait(bytes));
+        let handoff = std::future::poll_fn(|cx| {
+            let mut charges = self.pool.charges.lock().unwrap();
+            let result = enqueue.as_mut().poll(cx);
+            if result == std::task::Poll::Ready(true) {
+                charges.windows.get_mut(&self.id).unwrap().last = ordinal;
+            }
+            result
+        });
+        let mut send = std::pin::pin!(ycoding_core::exec::timeout_at(deadline, handoff).fuse());
         let mut stopped = std::pin::pin!(self.stop.wait_for(|stop| *stop).fuse());
         futures_util::select_biased! {
             _ = stopped => return false,
             sent = send => if !matches!(sent, Ok(true)) { return false },
         }
-        self.pool
-            .windows
-            .lock()
-            .unwrap()
-            .get_mut(&self.id)
-            .unwrap()
-            .last = self.next;
         self.next += 1;
         true
     }
@@ -1205,9 +1305,17 @@ async fn publish_event(
         .as_deref()
         .map_or(0, crate::wire_trace::connection_key);
     frame.delivery_ordinal = Some(delivery.next);
-    let fits_window = frame.encoded_len() as u64 <= delivery.window
-        || delivery.pool.windows.lock().unwrap()[&delivery.id].through == 0;
-    if fits_window && let Some(bytes) = bounded_frame(&frame) {
+    if let Some(identity) = &delivery.receipt_id
+        && let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body
+    {
+        batch.subscription_id.clone_from(identity);
+    }
+    let mut cap = event_frame_cap();
+    if delivery.pool.charges.lock().unwrap().windows[&delivery.id].enforced {
+        cap = cap.min(delivery.window);
+    }
+    if frame.encoded_len() as u64 <= cap {
+        let bytes = frame.encode_to_vec();
         if !delivery.send(publisher, bytes).await {
             if !publisher.is_closed() {
                 operations::record_keyed(
@@ -1248,30 +1356,42 @@ async fn publish_event(
     }
     let fragment_type = v5::TrackEventFragment::full_name();
     let record_bytes = record.encode_to_vec();
-    let piece_bytes = limits::BULK_PIECE_BYTES as usize;
-    for (index, data) in record_bytes.chunks(piece_bytes).enumerate() {
-        if let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body {
-            batch.events.clear();
-            batch.events.push(v5::EventRecord {
-                event_id: record.event_id.clone(),
-                created_ms: record.created_ms,
-                durable: None,
-                event: v5::TypedPayload {
-                    type_name: fragment_type.clone(),
-                    payload: v5::TrackEventFragment {
-                        total_bytes: total_bytes as u32,
-                        offset: (index * piece_bytes) as u32,
-                        data: data.to_vec(),
-                    }
-                    .encode_to_vec(),
-                },
-            });
-        }
+    let mut offset = 0;
+    while offset < total_bytes {
+        let mut count = (total_bytes - offset).min(limits::BULK_PIECE_BYTES.min(cap) as usize);
         frame.delivery_ordinal = Some(delivery.next);
-        let bytes = bounded_frame(&frame).ok_or((
-            PublishDoneCode::InternalError,
-            "event fragment exceeds frame bound",
-        ))?;
+        let bytes = loop {
+            let data = &record_bytes[offset..offset + count];
+            if let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body {
+                batch.events.clear();
+                batch.events.push(v5::EventRecord {
+                    event_id: record.event_id.clone(),
+                    created_ms: record.created_ms,
+                    durable: None,
+                    event: v5::TypedPayload {
+                        type_name: fragment_type.clone(),
+                        payload: v5::TrackEventFragment {
+                            total_bytes: total_bytes as u32,
+                            offset: offset as u32,
+                            data: data.to_vec(),
+                        }
+                        .encode_to_vec(),
+                    },
+                });
+            }
+            let excess = frame.encoded_len().saturating_sub(cap as usize);
+            if excess == 0 {
+                break frame.encode_to_vec();
+            }
+            if delivery.receipt_id.is_none() || excess >= count {
+                return Err((
+                    PublishDoneCode::InternalError,
+                    "event fragment exceeds delivery window",
+                ));
+            }
+            count -= excess;
+        };
+        offset += count;
         if !delivery.send(publisher, bytes).await {
             if !publisher.is_closed() {
                 operations::record_keyed(
@@ -1457,7 +1577,7 @@ pub(crate) async fn run_session_live_track(
                                 for (_, delta) in subgroups.drain() {
                                     delta.finish();
                                 }
-                                publisher.end(PublishDoneCode::TrackEnded, reason);
+                                delivery.finish(publisher, reason).await;
                                 return;
                             }
                         }
@@ -1876,7 +1996,7 @@ async fn run_session_log_track_with_subscribe<S>(
                 break;
             }
             if !follow {
-                publisher.end(PublishDoneCode::TrackEnded, "log complete");
+                delivery.finish(publisher, "log complete").await;
                 return;
             }
         }
@@ -1948,6 +2068,73 @@ mod tests {
     use ycoding_protocol::validate_binary;
 
     #[test]
+    fn overlapping_receipts_only_release_their_own_shared_window_charge() {
+        use ycoding_protocol::connection::EventCapacity;
+        let mut tracks = DynamicTracks::default();
+        let (_stop, stop) = watch::channel(false);
+        let mut first = tracks.open_with_limits("index", Some(4), (4096, 4096, 1000), stop.clone());
+        let second = tracks.open_with_limits("index", Some(6), (4096, 4096, 1000), stop);
+        assert!(tracks.pool.reserve(4096, 1024));
+        assert!(first.reserve(2048));
+        assert!(!second.reserve(1025));
+        assert!(second.reserve(1024));
+        assert!(!tracks.pool.reserve(4096, 1));
+        for entry in tracks.pool.charges.lock().unwrap().windows.values_mut() {
+            entry.last = 1;
+        }
+        let receipt = |id: &str, through| v5::Credit {
+            ledger: v5::LedgerClass::Event as i32,
+            consumed_through: through,
+            track_id: Some(id.into()),
+            transfer_id: None,
+        };
+        tracks.credit(&receipt("delivery:4", 2));
+        tracks.credit(&receipt("index", 1));
+        assert_eq!(tracks.pool.available(4096), 0);
+        tracks.credit(&receipt("delivery:4", 1));
+        first.next = 2;
+        assert!(first.reserve(2048));
+        tracks.credit(&receipt("delivery:4", 1));
+        assert_eq!(tracks.pool.available(4096), 0);
+        drop(first);
+        tracks.credit(&receipt("delivery:4", 2));
+        assert_eq!(tracks.pool.available(4096), 2048);
+        tracks.pool.release(1024);
+        tracks.credit(&receipt("delivery:6", 1));
+        assert_eq!(tracks.pool.available(4096), 4096);
+    }
+
+    #[test]
+    fn delayed_credit_does_not_activate_a_reused_track_name() {
+        let mut tracks = DynamicTracks::default();
+        let (_stop, rx) = watch::channel(false);
+        let open = |tracks: &mut DynamicTracks| {
+            tracks.open_with_limits("index", None, (4096, 4096, 1000), rx.clone())
+        };
+        let old = open(&mut tracks);
+        let new = open(&mut tracks);
+        assert!(new.reserve(3000));
+        tracks
+            .pool
+            .charges
+            .lock()
+            .unwrap()
+            .windows
+            .get_mut(&new.id)
+            .unwrap()
+            .last = 1;
+        drop(old);
+        tracks.credit(&v5::Credit {
+            ledger: v5::LedgerClass::Event as i32,
+            consumed_through: 1,
+            track_id: Some("index".into()),
+            transfer_id: None,
+        });
+        let remaining = tracks.pool.charges.lock().unwrap().windows[&new.id].bytes;
+        assert_eq!(remaining, 3000);
+    }
+
+    #[test]
     fn track_frame_bound_includes_the_envelope() {
         let mut frame = event_batch_frame(
             "connection",
@@ -1962,14 +2149,15 @@ mod tests {
                 durable: None,
                 event: v5::TypedPayload {
                     type_name: v5::IndexNotice::full_name(),
-                    payload: vec![0; limits::SERVER_FRAME_BYTES as usize],
+                    payload: vec![0; limits::EVENT_BATCH_BYTES as usize],
                 },
             },
         );
         frame.delivery_ordinal = Some(128);
-        let cap = limits::SERVER_FRAME_BYTES as usize;
+        let cap = limits::EVENT_BATCH_BYTES.min(limits::SERVER_FRAME_BYTES) as usize;
         let overhead = frame.encoded_len() - cap;
-        for size in [cap - 1, cap, cap + 1] {
+        let server = limits::SERVER_FRAME_BYTES as usize;
+        for size in [cap - 1, cap, cap + 1, server - 1, server, server + 1] {
             let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body else {
                 unreachable!()
             };
@@ -2577,6 +2765,7 @@ mod tests {
             None,
             DynamicTracks::default().open_with_limits(
                 "test",
+                None,
                 (
                     limits::EVENT_WINDOW_BYTES,
                     limits::EVENT_WINDOW_BYTES,

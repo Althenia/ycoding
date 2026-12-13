@@ -1080,7 +1080,7 @@ fn skill_row(index: usize) -> Message {
 #[test]
 fn skill_statuses_retain_chronology_without_decoding_unrelated_assistant_payloads() {
     let store = support::store();
-    let service = Service::new(store.client());
+    let _session_index = Service::new(store.client());
     insert(
         &store,
         vec![
@@ -1094,7 +1094,23 @@ fn skill_statuses_retain_chronology_without_decoding_unrelated_assistant_payload
             ),
         ],
     );
+    insert(
+        &store,
+        (3..=260)
+            .map(|seq| {
+                row(
+                    &format!("msg_unrelated_{seq}"),
+                    "assistant",
+                    seq,
+                    r#"{"bogus":true}"#,
+                )
+            })
+            .collect(),
+    );
+    let read = store.read_statement(12);
+    let service = Service::new(read.client().clone());
     let statuses = service.skills(&id(), &[]).unwrap();
+    assert_eq!(read.usage().tables.get("session_message"), Some(&2));
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].content.as_str(), Some("guidance"));
     assert_eq!(
@@ -1103,6 +1119,25 @@ fn skill_statuses_retain_chronology_without_decoding_unrelated_assistant_payload
             inactive_reason: "agent_switched".into()
         }
     );
+}
+
+#[test]
+fn skill_lookup_keeps_malformed_relevant_rows_visible() {
+    let store = support::store();
+    insert(&store, vec![row("msg_malformed", "assistant", 0, "null")]);
+    let service = Service::new(store.client());
+    assert!(matches!(
+        service.skills(&id(), &[]),
+        Err(ycoding_store::Error::Rejected(
+            "message data must be an object"
+        ))
+    ));
+    store
+        .submit(|tx| MessageTable::put(tx, &row("msg_malformed", "assistant", 0, "{}")))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(service.skills(&id(), &[]).unwrap().is_empty());
 }
 
 #[test]

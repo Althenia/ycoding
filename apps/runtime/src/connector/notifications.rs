@@ -30,8 +30,16 @@ pub(super) const TYPES: &[&str] = &[
     "session.task.updated.1",
     "session.shell.started.1",
     "session.shell.ended.1",
+    "session.step.started.1",
     "session.step.ended.1",
     "session.step.failed.1",
+    "session.text.started.1",
+    "session.reasoning.started.1",
+    "session.reasoning.ended.1",
+    "session.tool.input.started.1",
+    "session.tool.called.1",
+    "session.tool.success.1",
+    "session.tool.failed.1",
     "session.review.deferred.1",
     "session.review.decided.1",
     "session.review.withdrawn.1",
@@ -66,6 +74,7 @@ pub(super) const COORDINATION_TYPES: &[&str] = &["coordination.updated"];
 
 pub(super) struct Notifications {
     last_status: Option<v5::Status>,
+    activity_changed: bool,
     due: Option<Instant>,
     status_read: Option<TaskHandle<Result<v5::Status, Error>>>,
     initial_status: bool,
@@ -98,6 +107,7 @@ impl Notifications {
     pub(super) fn new() -> Self {
         Self {
             last_status: None,
+            activity_changed: false,
             due: Some(Instant::now()),
             status_read: None,
             initial_status: true,
@@ -242,6 +252,20 @@ impl Driver {
             .due
             .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
         if let Payload::Durable(event) = &item.payload
+            && let Some(name) = event.type_.as_str()
+            && [
+                "session.execution.",
+                "session.step.",
+                "session.text.",
+                "session.reasoning.",
+                "session.tool.",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            self.notifications.activity_changed = true;
+        }
+        if let Payload::Durable(event) = &item.payload
             && event.type_.as_str() == Some("session.work.completed.1")
         {
             if self.notifications.live.len() >= SUBSCRIBER_CAPACITY {
@@ -262,7 +286,10 @@ impl Driver {
         match finished {
             Finished::Status(result) => match result {
                 Ok(status) => {
-                    if self.notifications.last_status.as_ref() == Some(&status) {
+                    if self.notifications.last_status.as_ref() == Some(&status)
+                        && (!self.notifications.activity_changed || status.running.is_empty())
+                    {
+                        self.notifications.activity_changed = false;
                         return;
                     }
                     if let Err(error) = self.notification(v5::control::Kind::Status(status.clone()))
@@ -272,6 +299,7 @@ impl Driver {
                             .due
                             .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
                     } else {
+                        self.notifications.activity_changed = false;
                         self.notifications.last_status = Some(status);
                     }
                 }

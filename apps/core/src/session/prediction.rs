@@ -7,7 +7,7 @@ use super::{
     history, key, projector,
 };
 use crate::{
-    event_feed::{Data, Ephemeral, Item, Payload, Scope as FeedScope},
+    event_feed::{Data, Ephemeral, Item, Payload},
     exec::TaskHandle,
     resources::{agent, memory::Scope},
     tools::policy::helper::{PredictionMode, Role},
@@ -311,11 +311,11 @@ impl Service {
         }
         let wake = Arc::new(WaitQueue::new());
         let subscribe = |service: &Self, signal: Arc<WaitQueue>| {
-            service.0.dependencies.feed.subscribe_types(
-                FeedScope::Global,
-                &WATCHED_EVENTS,
-                move || signal.wake(),
-            )
+            service
+                .0
+                .dependencies
+                .feed
+                .subscribe_consumer(&WATCHED_EVENTS, move || signal.wake())
         };
         let Ok(mut subscriber) = subscribe(self, wake.clone()) else {
             return;

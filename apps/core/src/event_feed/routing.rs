@@ -130,6 +130,12 @@ impl Registry {
         }
     }
 
+    pub(super) fn drain(self) -> impl Iterator<Item = (u64, Arc<Queue>)> {
+        self.entries
+            .into_iter()
+            .map(|(id, entry)| (id, entry.queue))
+    }
+
     pub(super) fn matching(&self, item: &Item) -> Vec<u64> {
         let (durable, session, event_type) = match &item.payload {
             Payload::Durable(event) => (true, Some(&event.aggregate_id), event.type_.as_str()),

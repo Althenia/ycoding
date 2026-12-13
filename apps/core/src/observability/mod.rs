@@ -8,7 +8,7 @@ pub mod rotation;
 pub use rotation::Rotation;
 
 use crate::{
-    event_feed::{Feed, Payload, Scope, Subscriber},
+    event_feed::{Feed, Payload, Subscriber},
     resources::config::Roots,
 };
 use chrono::{SecondsFormat, Utc};
@@ -83,7 +83,7 @@ struct EventSubscription {
 
 fn subscribe_events(feed: &Feed, shared: &Arc<Shared>) -> Result<Subscriber, Error> {
     let shared = Arc::downgrade(shared);
-    feed.subscribe_types(Scope::Global, OBSERVED_EVENTS, move || {
+    feed.subscribe_consumer(OBSERVED_EVENTS, move || {
         if let Some(shared) = shared.upgrade() {
             shared.send(Command::Wake);
         }

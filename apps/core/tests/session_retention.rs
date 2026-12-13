@@ -515,6 +515,7 @@ async fn publishes_session_deleted_for_every_member_children_first() {
 
     assert_eq!(cleanup(&store, 7, &Active::default()).await, 2);
 
+    assert!(store.drain_observers(std::time::Duration::from_secs(5)));
     assert_eq!(
         *published.lock().unwrap(),
         vec![

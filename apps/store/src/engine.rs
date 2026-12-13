@@ -1,6 +1,7 @@
 use crate::analytics::operations::{self, Metric, Outcome};
 use crate::budget::{Backend, Budget};
 use crate::catalog::{definition, index_definition};
+use crate::dispatch::{Dispatch, Notice};
 use crate::metadata::{bootstrap, commit_error};
 use crate::session::{Event, tool_result};
 use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
@@ -340,8 +341,6 @@ impl WeakClient {
     }
 }
 
-type EventObserver = Arc<dyn Fn(&[Event]) -> bool + Send + Sync>;
-type CommitObserver = Arc<dyn Fn(&[&'static str]) -> bool + Send + Sync>;
 type ProjectionObserver =
     Arc<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event], u64) -> bool + Send + Sync>;
 
@@ -382,8 +381,8 @@ impl<O: Clone> ObserverList<O> {
 
 #[derive(Default)]
 struct Observers {
-    events: ObserverList<EventObserver>,
-    commits: ObserverList<CommitObserver>,
+    events: Dispatch,
+    commits: Dispatch,
     projections: ObserverList<ProjectionObserver>,
 }
 
@@ -541,6 +540,7 @@ impl Store {
                 epoch: AtomicU64::new(0),
                 projection_position: AtomicU64::new(0),
                 analytics_privacy: AtomicU64::new(0),
+                usage_structure: AtomicU64::new(0),
                 tables: TableVersions::new(catalog),
             }),
             committed_writes: AtomicU64::new(0),
@@ -686,8 +686,10 @@ impl Store {
         state.stabilize();
         let (result, changes) = outcome?;
         if let Some(changes) = changes {
-            state.publish(&changes);
+            state.publish(changes);
         }
+        state.observers.commits.stop();
+        state.observers.events.stop();
         Ok((database, result))
     }
 
@@ -698,6 +700,8 @@ impl Store {
         let result = self.writer.take().map_or(Ok(()), |writer| {
             writer.join().map_err(|_| Error::WriterPanicked)
         });
+        self.client.0.write.observers.commits.stop();
+        self.client.0.write.observers.events.stop();
         let database = self
             .client
             .0
@@ -1045,14 +1049,65 @@ impl Client {
     }
 
     pub fn observe_events(&self, observer: impl Fn(&[Event]) -> bool + Send + Sync + 'static) {
-        self.0.write.observers.events.register(Arc::new(observer));
+        match self.observe_event_batches(observer, || {
+            tracing::error!("event observer exceeded its delivery budget; replay required");
+        }) {
+            Ok(lease) => lease.detach(),
+            Err(error) => tracing::error!(%error, "store event observer registration refused"),
+        }
+    }
+
+    pub fn observe_event_batches(
+        &self,
+        observer: impl Fn(&[Event]) -> bool + Send + 'static,
+        gap: impl Fn() + Send + 'static,
+    ) -> Result<crate::Observation, Error> {
+        self.0
+            .write
+            .observers
+            .events
+            .register(self.0.writer, move |notice| match notice {
+                Notice::Events(events, _) => observer(events),
+                Notice::Gap => {
+                    gap();
+                    true
+                }
+                Notice::Commit(_) => unreachable!(),
+            })
     }
 
     pub fn observe_commits(
         &self,
         observer: impl Fn(&[&'static str]) -> bool + Send + Sync + 'static,
     ) {
-        self.0.write.observers.commits.register(Arc::new(observer));
+        match self.observe_commit_batches(observer) {
+            Ok(lease) => lease.detach(),
+            Err(error) => tracing::error!(%error, "store commit observer registration refused"),
+        }
+    }
+
+    pub fn observe_commit_batches(
+        &self,
+        observer: impl Fn(&[&'static str]) -> bool + Send + 'static,
+    ) -> Result<crate::Observation, Error> {
+        self.0
+            .write
+            .observers
+            .commits
+            .register(self.0.writer, move |notice| {
+                let Notice::Commit(tables) = notice else {
+                    unreachable!()
+                };
+                observer(tables)
+            })
+    }
+
+    pub fn drain_observers(&self, timeout: Duration) -> bool {
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return false;
+        };
+        self.0.write.observers.commits.drain(deadline)
+            && self.0.write.observers.events.drain(deadline)
     }
 
     pub fn observe_projections(
@@ -1099,7 +1154,7 @@ impl Client {
     ) -> Result<Receipt<V>, Error> {
         self.0.ensure_open()?;
         let writer = self.0.writer;
-        if writer == thread::current().id() {
+        if writer == thread::current().id() || crate::dispatch::observing(writer) {
             return Err(Error::Reentrant);
         }
         let completion = Arc::new(Completion {
@@ -1415,6 +1470,7 @@ struct Stamp {
     epoch: AtomicU64,
     projection_position: AtomicU64,
     analytics_privacy: AtomicU64,
+    usage_structure: AtomicU64,
     tables: TableVersions,
 }
 
@@ -1468,6 +1524,7 @@ fn stamped(
     let before = stamp.epoch.load(Ordering::SeqCst);
     let versions = stamp.tables.capture();
     let analytics_privacy = stamp.analytics_privacy.load(Ordering::SeqCst);
+    let usage_structure = stamp.usage_structure.load(Ordering::SeqCst);
     let projection_position = stamp.projection_position.load(Ordering::SeqCst);
     let read = database.begin_read()?;
     let after = stamp.epoch.load(Ordering::SeqCst);
@@ -1476,6 +1533,7 @@ fn stamped(
         stamp: Arc::clone(stamp),
         versions,
         analytics_privacy,
+        usage_structure,
         projection_position,
     });
     Ok((read, view))
@@ -1492,6 +1550,7 @@ struct Changes {
     keys: Vec<(&'static str, Vec<u8>)>,
     events: Vec<Event>,
     analytics_privacy: bool,
+    usage_structure: bool,
 }
 
 type Settle = Box<dyn FnOnce(Result<(), Error>, &Arc<Database>, &WriteState)>;
@@ -1554,7 +1613,7 @@ impl WriteBatch<'_> {
         self.state.stabilize();
         for write in self.pending.drain(..) {
             if let Some(changes) = write.changes {
-                self.state.publish(&changes);
+                self.state.publish(changes);
             }
             (write.settle)(Ok(()), self.database, self.state);
         }
@@ -1593,6 +1652,9 @@ impl WriteState {
         };
         changes.position = previous + 1;
         self.stamp.tables.bump(&changes.tables);
+        if changes.usage_structure {
+            epoch_advance(&self.stamp.usage_structure);
+        }
         if changes.analytics_privacy {
             epoch_advance(&self.stamp.analytics_privacy);
         }
@@ -1611,7 +1673,7 @@ impl WriteState {
         }
     }
 
-    fn publish(&self, changes: &Changes) {
+    fn publish(&self, changes: Changes) {
         self.committed_writes.fetch_add(1, Ordering::Relaxed);
         let observers = &self.observers;
         if !changes.tables.is_empty() || !changes.events.is_empty() {
@@ -1627,12 +1689,10 @@ impl WriteState {
         if !changes.tables.is_empty() {
             observers
                 .commits
-                .publish(|observer| observer(&changes.tables));
+                .offer(Notice::Commit(Arc::new(changes.tables)));
         }
         if !changes.events.is_empty() {
-            observers
-                .events
-                .publish(|observer| observer(&changes.events));
+            observers.events.offer(Notice::events(changes.events));
         }
     }
 
@@ -1651,6 +1711,7 @@ impl WriteState {
             catalog: self.catalog,
             dirty: false,
             analytics_privacy_changed: false,
+            usage_structure_changed: false,
             changed: Vec::new(),
             changed_keys: Vec::new(),
             failed: false,
@@ -1668,6 +1729,7 @@ impl WriteState {
             keys: std::mem::take(&mut write.changed_keys),
             events: std::mem::take(&mut write.events),
             analytics_privacy: write.analytics_privacy_changed,
+            usage_structure: write.usage_structure_changed,
         };
         let result = match result {
             Ok(Ok(value)) if !failed && dirty => {
@@ -1724,6 +1786,7 @@ pub struct Write<'a> {
     catalog: Catalog,
     dirty: bool,
     analytics_privacy_changed: bool,
+    usage_structure_changed: bool,
     changed: Vec<&'static str>,
     changed_keys: Vec<(&'static str, Vec<u8>)>,
     failed: bool,
@@ -1977,6 +2040,16 @@ impl Write<'_> {
                 .map(|value| decode_record::<T>(&key, value.value()))
                 .transpose()?
         };
+        if T::NAME == crate::session::SessionTable::NAME {
+            self.usage_structure_changed |=
+                !crate::analytics::same_usage_session::<T>(old.as_ref(), record);
+        }
+        if T::NAME == crate::session::EventTable::NAME {
+            self.usage_structure_changed |= old
+                .as_ref()
+                .is_some_and(crate::analytics::attribution_event::<T>)
+                || crate::analytics::attribution_event::<T>(record);
+        }
         self.update_indexes::<T>(old.as_ref(), Some(record), &key)?;
         if let Some(old) = &old {
             tool_result::remove::<T>(self, old, &key)?;
@@ -1993,6 +2066,8 @@ impl Write<'_> {
             )?;
         } else if T::NAME == crate::session::JobTable::NAME {
             crate::session::transcript::job_changed::<T>(self, record, false)?;
+        } else if T::NAME == crate::resources::RequestTable::NAME {
+            crate::resources::request_changed::<T>(self, old.as_ref(), Some(record))?;
         }
         if PROJECTION_KEY_TABLES.contains(&T::NAME) {
             self.changed_keys.push((T::NAME, key));
@@ -2014,6 +2089,9 @@ impl Write<'_> {
             let Some(old) = old else {
                 return Ok(false);
             };
+            self.usage_structure_changed |= T::NAME == crate::session::SessionTable::NAME
+                || (T::NAME == crate::session::EventTable::NAME
+                    && crate::analytics::attribution_event::<T>(&old));
             self.update_indexes::<T>(Some(&old), None, key)?;
             tool_result::remove::<T>(self, &old, key)?;
             self.transaction
@@ -2023,6 +2101,8 @@ impl Write<'_> {
                 crate::session::transcript::message_changed::<T>(self, Some(&old), None)?;
             } else if T::NAME == crate::session::JobTable::NAME {
                 crate::session::transcript::job_changed::<T>(self, &old, true)?;
+            } else if T::NAME == crate::resources::RequestTable::NAME {
+                crate::resources::request_changed::<T>(self, Some(&old), None)?;
             }
             crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
             Ok(true)
@@ -2120,6 +2200,7 @@ pub(crate) struct SnapshotView {
     stamp: Arc<Stamp>,
     versions: Vec<u64>,
     analytics_privacy: u64,
+    usage_structure: u64,
     projection_position: u64,
 }
 
@@ -2153,6 +2234,20 @@ pub struct Versions {
 }
 
 impl Versions {
+    pub(crate) fn same_usage_inputs(&self, next: &Self) -> bool {
+        if self.view.usage_structure != next.view.usage_structure
+            || self.tables != next.tables
+            || !self.tables.contains(crate::session::SessionTable::NAME)
+        {
+            return false;
+        }
+        let mut inputs = self.tables.clone();
+        inputs.remove(crate::session::SessionTable::NAME);
+        inputs.remove(crate::analytics::facts::CursorTable::NAME);
+        inputs.insert(crate::session::MessageTable::NAME);
+        self.view.same_reads(&next.view, &inputs)
+    }
+
     pub(crate) fn exclude<T: TableSpec>(&mut self) {
         self.tables.remove(T::NAME);
     }
@@ -4495,10 +4590,13 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        assert_eq!(
-            *order.lock().unwrap(),
-            vec!["project", "committed", "notify"]
-        );
+        assert!(store.drain_observers(Duration::from_secs(2)));
+        {
+            let order = order.lock().unwrap();
+            assert_eq!(order[0], "project");
+            assert_eq!(order.len(), 3);
+            assert!(order.contains(&"notify") && order.contains(&"committed"));
+        }
 
         let delete_key = expected_shell_key.clone();
         store
@@ -4509,10 +4607,8 @@ mod tests {
             .unwrap()
             .wait()
             .unwrap();
-        assert_eq!(
-            *order.lock().unwrap(),
-            vec!["project", "committed", "notify", "project", "committed"]
-        );
+        assert!(store.drain_observers(Duration::from_secs(2)));
+        assert_eq!(order.lock().unwrap()[3..], ["project", "committed"]);
 
         let recorded = observed_keys.lock().unwrap();
         assert_eq!(recorded.len(), 2);

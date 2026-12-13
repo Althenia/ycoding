@@ -46,6 +46,7 @@ Generated bindings follow `protocol/ycoding/v5`. Several contracts below still n
 
 | Document                                                        | Status                      | Job                                                                                |
 | --------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------- |
+| [Projection isolation](./projection-isolation.md) | Implemented | Separate durability, notification, recovery and read admission. |
 | [Event stream](./event-stream-architecture.md)                  | Historical (TypeScript edition); the v5 feed is in [Architecture: events](../docs/architecture.md#events) | Record why public events use one encoded feed with independent queues. |
 | [Task MCP](./task-mcp.md)                                       | Proposed and unimplemented  | Define an opt-in OAuth-protected task gateway. The current endpoint is in [Task MCP](../docs/task-mcp.md). |
 | [Managed restart suspension](./session-restart-continuation.md) | Accepted and implemented    | Record private Session suspension on graceful managed restart and managed child-task recovery.       |

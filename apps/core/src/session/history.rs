@@ -201,8 +201,7 @@ impl Service {
             && boundary.is_none()
             && let Some((model, live)) = activity.current(id)
         {
-            let mut speed = cache
-                .speed(&snapshot, id, &model, None)?
+            let mut speed = super::diagnostics::settled_speed(&snapshot, id, &model, None)?
                 .expect("live model registered");
             speed.live =
                 Some(GenerationLive::decode(&live).map_err(super::projector::record_error)?);
@@ -223,7 +222,12 @@ impl Service {
                 } else {
                     session.model.as_ref().unwrap_or(&measured_model)
                 };
-                cache.speed(&snapshot, id, selected, boundary.map(|_| &measured.id))?
+                super::diagnostics::settled_speed(
+                    &snapshot,
+                    id,
+                    selected,
+                    boundary.map(|_| &measured.id),
+                )?
             } else {
                 None
             }
@@ -296,29 +300,20 @@ impl Service {
 }
 
 pub fn latest_compaction(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i64>, Error> {
-    let prefix = tuple_key(&[
-        KeyPart::String(id.as_lossless()),
-        KeyPart::String(&"compaction".into()),
-    ]);
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<MessageTable>(
-            "session_message_session_type_seq_idx",
+    Ok(snapshot
+        .index_range::<tables::DiagnosticMessageTable>(
+            "session_diagnostic_message_legacy_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
                 upper: Bound::Unbounded,
-                prefix: Some(&prefix),
+                prefix: Some(&key(id.as_lossless())),
                 order: IndexOrder::Descending,
-                after: after.as_ref(),
-                limit: 128,
+                after: None,
+                limit: 1,
             },
-        )?;
-        if let Some(row) = rows.iter().find(|row| matches!(&row.record.data, JsonValue::Object(data) if data.get(&"status".into()) == Some(&JsonValue::String("completed".into())) && matches!(data.get(&"reason".into()), Some(JsonValue::String(_))) && matches!(data.get(&"summary".into()), Some(JsonValue::String(_))))) { return Ok(Some(row.record.seq)) }
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        after = rows.last().map(|row| row.cursor.clone());
-    }
+        )?
+        .pop()
+        .map(|entry| entry.record.seq))
 }
 
 pub fn load(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<session_message::Info>, Error> {

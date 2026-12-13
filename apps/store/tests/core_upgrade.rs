@@ -171,7 +171,11 @@ fn added_since_usage() -> Vec<&'static str> {
     target()
         .tables()
         .iter()
-        .filter(|table| ADDED_SINCE_USAGE.contains(&table.name))
+        .filter(|table| {
+            ADDED_SINCE_USAGE.contains(&table.name)
+                || table.name.starts_with("session_transcript_")
+                || table.name.starts_with("session_diagnostic_")
+        })
         .flat_map(|table| {
             std::iter::once(table.name).chain(table.indexes.iter().map(|index| index.name))
         })
@@ -579,6 +583,77 @@ fn strip_origin(path: &Path) {
 }
 
 #[test]
+fn diagnostics_upgrade_prepares_existing_requests_and_messages_once() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let previous = target()
+        .tables()
+        .iter()
+        .copied()
+        .filter(|table| {
+            !matches!(
+                table.name,
+                "session_diagnostic_message" | "session_diagnostic_request"
+            )
+        })
+        .collect::<Vec<_>>();
+    let previous = Catalog::new(8, Box::leak(previous.into_boxed_slice()));
+    let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+    seed(&store);
+    store.submit(|tx| {
+        let mut row = request();
+        row.assistant_message_id = Some(message().id);
+        row.timing = Some(Document::new(json(r#"{"generatedTokens":42,"observedGenerationDurationNs":1000000000}"#))?);
+        resources::RequestTable::put(tx, &row)?;
+        let mut measured = message();
+        measured.data = json(r#"{"model":{"providerID":"openai","id":"gpt"},"tokens":{"input":1,"output":42,"reasoning":0,"cache":{"read":0,"write":0}},"content":[],"skillDeactivations":[{"skill":"alpha","reason":"conflict_resolved"}]}"#);
+        session::MessageTable::put(tx, &measured)
+    }).unwrap().wait().unwrap();
+    store.shutdown().unwrap();
+    let before = dump(&path);
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::ActiveTranscript)
+    );
+    let after = dump(&path);
+    for (name, rows) in &before {
+        if name != "storage_metadata" {
+            assert_eq!(after.get(name), Some(rows), "{name}");
+        }
+    }
+    for name in [
+        "session_diagnostic_message",
+        "session_diagnostic_message_measured_idx",
+        "session_diagnostic_message_skill_idx",
+        "session_diagnostic_request",
+        "session_diagnostic_request_sample_idx",
+        "session_diagnostic_request_assistant_idx",
+        "session_diagnostic_request_step_idx",
+    ] {
+        assert_eq!(after[name].len(), 1, "{name}");
+    }
+    assert!(after["session_transcript_rebuild"].is_empty());
+    let backup = PathBuf::from(format!(
+        "{}.pre-upgrade-v{}-backup",
+        path.display(),
+        target().version
+    ));
+    assert_eq!(dump(&backup), before);
+    let reopened = open(&path);
+    assert_eq!(
+        reopened
+            .snapshot()
+            .unwrap()
+            .get::<session::TaskTable>(&session::TaskTable::primary_key(&task()))
+            .unwrap(),
+        Some(task())
+    );
+    reopened.shutdown().unwrap();
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert_eq!(dump(&path), after);
+}
+
+#[test]
 fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
     let directory = Directory::new();
     let path = directory.database();
@@ -587,6 +662,7 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
         .iter()
         .copied()
         .filter(|table| !table.name.starts_with("session_transcript_"))
+        .filter(|table| !table.name.starts_with("session_diagnostic_"))
         .collect::<Vec<_>>();
     let previous = Catalog::new(7, Box::leak(previous.into_boxed_slice()));
     let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
@@ -669,8 +745,8 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 8);
-    assert_eq!(current.tables().len(), 68);
+    assert_eq!(current.version, 9);
+    assert_eq!(current.tables().len(), 70);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -977,32 +1053,7 @@ fn open(path: &Path) -> Store {
 fn v5_usage_fact_backfill_resumes_without_changing_exact_request_totals() {
     let directory = Directory::new();
     let path = directory.database();
-    let previous = Catalog::new(
-        5,
-        Box::leak(
-            target()
-                .tables()
-                .iter()
-                .copied()
-                .filter(|table| {
-                    ![
-                        "usage_fact",
-                        "usage_fact_backfill",
-                        "consumer_cursor",
-                        "workspace_view",
-                        "workspace_view_source",
-                        "external_invocation",
-                        "session_admission_receipt",
-                        "session_attachment_retirement",
-                        "provider_quota_snapshot",
-                        "provider_quota_sample",
-                    ]
-                    .contains(&table.name)
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ),
-    );
+    let previous = Catalog::new(5, common::v5_tables(target().tables()).leak());
     let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
     seed_project(&store);
     const REQUESTS: usize = 3 * (BATCH_SIZE + 1);
@@ -1125,7 +1176,11 @@ fn a_sealed_current_pruning_backup_allows_startup_without_any_write_or_copy() {
 }
 
 fn interrupted_first_prune_backup(path: &Path) -> Store {
-    let store = Store::initialize(path, Options::core(), target(), identity()).unwrap();
+    interrupted_first_prune_backup_in(path, target())
+}
+
+fn interrupted_first_prune_backup_in(path: &Path, catalog: Catalog) -> Store {
+    let store = Store::initialize(path, Options::core(), catalog, identity()).unwrap();
     store
         .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_root", None)))
         .unwrap()
@@ -1144,6 +1199,160 @@ fn interrupted_first_prune_backup(path: &Path) -> Store {
     assert!(backup::path(path).is_file());
     std::fs::remove_dir(marker).unwrap();
     store
+}
+
+fn transcript_predecessor(version: u64) -> Catalog {
+    Catalog::new(
+        version,
+        Box::leak(
+            target()
+                .tables()
+                .iter()
+                .copied()
+                .filter(|table| {
+                    !table.name.starts_with("session_diagnostic_")
+                        && (version == 8 || !table.name.starts_with("session_transcript_"))
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    )
+}
+
+fn versioned_copy(path: &Path, version: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".pre-upgrade-v{version}-backup"));
+    name.into()
+}
+
+#[test]
+fn diagnostic_migration_refuses_unsealed_v8_backup_missing_later_commits() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = interrupted_first_prune_backup_in(&path, transcript_predecessor(8));
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_later", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+    let before = bytes(&path);
+    assert!(
+        run(&path).is_err(),
+        "unsealed predecessor backup certified despite later commits"
+    );
+    assert_eq!(bytes(&path), before);
+    assert!(!versioned_copy(&path, 9).exists());
+    assert!(!versioned_copy(&backup::path(&path), 9).exists());
+}
+
+#[test]
+fn diagnostic_migration_accepts_exact_unsealed_v8_backup() {
+    let directory = Directory::new();
+    let path = directory.database();
+    interrupted_first_prune_backup_in(&path, transcript_predecessor(8))
+        .shutdown()
+        .unwrap();
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::ActiveTranscript)
+    );
+    assert_eq!(dump(&backup::path(&path)), dump(&path));
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+}
+
+fn interrupted_v8_backup(path: &Path) -> PathBuf {
+    let store =
+        Store::initialize(path, Options::core(), transcript_predecessor(7), identity()).unwrap();
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_root", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store
+        .submit(|tx| tx.put::<session::SessionTable>(&session_row("ses_later", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+    let backup = backup::path(path);
+    let proof = versioned_copy(&backup, 8);
+    std::fs::rename(&backup, &proof).unwrap();
+    let staged = Directory::new();
+    let converted = Store::initialize(
+        staged.database(),
+        Options::core(),
+        transcript_predecessor(8),
+        identity(),
+    )
+    .unwrap();
+    converted
+        .submit(|tx| {
+            tx.put::<session::SessionTable>(&session_row("ses_root", None))?;
+            tx.put::<session::TranscriptRebuildTable>(&session::TranscriptRebuild {
+                message_after: None,
+                session_after: None,
+                messages_done: 0,
+            })
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    converted.shutdown().unwrap();
+    place(&staged.database(), &backup);
+    let old = dump(&proof);
+    let new = dump(&backup);
+    for (name, rows) in old {
+        if name != "storage_metadata" {
+            assert_eq!(rows, new[&name], "{name}");
+        }
+    }
+    proof
+}
+
+#[test]
+fn diagnostic_migration_recovers_unclean_v8_pruning_backup_from_v7_proof() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let proof = interrupted_v8_backup(&path);
+    let original = std::fs::read(&proof).unwrap();
+    let backup = backup::path(&path);
+    make_unclean(&backup);
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::ProviderQuota)
+    );
+    assert_eq!(dump(&backup)["session"].len(), 1);
+    assert_eq!(dump(&path)["session"].len(), 2);
+    assert_eq!(std::fs::read(proof).unwrap(), original);
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let store = open(&path);
+    assert_eq!(
+        store.prepare_pruning(NOW + 1, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn diagnostic_migration_rejects_mismatched_v8_proof_without_replacing_originals() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let proof = interrupted_v8_backup(&path);
+    place(&path, &proof);
+    std::fs::remove_file(backup::marker(&path)).unwrap();
+    let before = bytes(&path);
+    let original = std::fs::read(&proof).unwrap();
+    assert!(
+        run(&path).is_err(),
+        "mismatched v7 source rows accepted as v8 migration proof"
+    );
+    assert_eq!(bytes(&path), before);
+    assert_eq!(std::fs::read(proof).unwrap(), original);
 }
 
 #[test]
@@ -1885,7 +2094,14 @@ fn the_analytics_predecessor_gains_only_the_incident_and_events_tables() {
     expected.sort();
     assert_eq!(added, expected);
     for name in &added {
-        let cursor = *name == "usage_fact_backfill";
+        let cursor = matches!(
+            *name,
+            "usage_fact_backfill"
+                | "session_transcript_rebuild"
+                | "session_diagnostic_message"
+                | "session_diagnostic_request"
+                | "session_diagnostic_request_step_idx"
+        );
         assert_eq!(after[*name].len(), usize::from(cursor), "{name}");
     }
     let store = open(&path);
@@ -1925,7 +2141,15 @@ fn the_head_predecessor_rewrites_four_layouts_and_preserves_every_other_row() {
     expected.sort();
     assert_eq!(added, expected);
     for name in &added {
-        let facts = name.starts_with("usage_analytics_request") || *name == "usage_fact_backfill";
+        let facts = name.starts_with("usage_analytics_request")
+            || matches!(
+                *name,
+                "usage_fact_backfill"
+                    | "session_transcript_rebuild"
+                    | "session_diagnostic_message"
+                    | "session_diagnostic_request"
+                    | "session_diagnostic_request_step_idx"
+            );
         assert_eq!(after[*name].len(), usize::from(facts), "{name}");
     }
 
@@ -2154,6 +2378,75 @@ fn place(from: &Path, to: &Path) {
 }
 
 #[test]
+fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
+    let directory = Directory::new();
+    let path = head_store_with_pruned_backup(&directory);
+    let history = backup::path(&path);
+    let proof = backup_copy(&path);
+    let source = dump(&history);
+    let mut marker = std::fs::read(backup::marker(&path)).unwrap();
+    assert_eq!(
+        run(&history).unwrap(),
+        Outcome::Upgraded(Predecessor::BeforeAnalytics)
+    );
+    assert_eq!(dump(&proof), source);
+    let staged = Directory::new();
+    let v8 = staged.database();
+    Store::initialize(&v8, Options::core(), transcript_predecessor(8), identity())
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let converted = dump(&history);
+    let database = redb::Database::open(&v8).unwrap();
+    let write = database.begin_write().unwrap();
+    for (name, rows) in converted {
+        if name == "storage_metadata" || name.starts_with("session_diagnostic_") {
+            continue;
+        }
+        let mut table = write
+            .open_table(TableDefinition::<&[u8], &[u8]>::new(&name))
+            .unwrap();
+        for (key, value) in rows {
+            table.insert(key.as_slice(), value.as_slice()).unwrap();
+        }
+    }
+    write.commit().unwrap();
+    drop(database);
+    place(&v8, &history);
+    let tail = marker.len() - 8;
+    if marker[tail..] == std::fs::metadata(&history).unwrap().len().to_be_bytes() {
+        marker[tail..].copy_from_slice(
+            &std::fs::metadata(&history)
+                .unwrap()
+                .len()
+                .saturating_sub(4096)
+                .to_be_bytes(),
+        );
+        std::fs::write(backup::marker(&path), &marker).unwrap();
+    }
+    prune_setting(&history);
+    let before = bytes(&path);
+    assert!(
+        upgrade::core(&path, Options::core(), |_| panic!(
+            "tampered history requested backup space"
+        ))
+        .is_err()
+    );
+    assert!(bytes(&path) == before);
+    assert!(!versioned_copy(&history, 9).exists());
+    place(&v8, &history);
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::BeforeAnalytics)
+    );
+    assert_eq!(dump(&history)["kv"], source["kv"]);
+    assert_ne!(dump(&history)["kv"], dump(&path)["kv"]);
+    assert_eq!(dump(&proof), source);
+    assert_eq!(dump(&versioned_copy(&history, 9)), dump(&v8));
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+}
+
+#[test]
 fn the_sole_pre_prune_backup_keeps_its_own_verified_copy_before_it_is_upgraded() {
     let directory = Directory::new();
     let path = head_store_with_pruned_backup(&directory);
@@ -2350,7 +2643,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 62);
+    assert_eq!(names.len(), 70);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

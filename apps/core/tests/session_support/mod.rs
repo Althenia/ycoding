@@ -25,6 +25,8 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<ycoding_store::workspace_view::ViewTable>(),
         TableDeclaration::of::<ycoding_store::workspace_view::SourceTable>(),
         TableDeclaration::of::<session::MessageTable>(),
+        TableDeclaration::of::<session::DiagnosticMessageTable>(),
+        TableDeclaration::of::<ycoding_store::resources::DiagnosticRequestTable>(),
         TableDeclaration::of::<session::TranscriptRowTable>(),
         TableDeclaration::of::<session::TranscriptBodyTable>(),
         TableDeclaration::of::<session::TranscriptCheckpointTable>(),

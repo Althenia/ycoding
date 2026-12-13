@@ -231,12 +231,13 @@ impl Service {
                     limit: 128,
                 },
             )?;
-            if rows.is_empty() {
-                return Ok(pending);
-            }
+            let done = rows.len() < 128;
             after = rows.last().map(|row| row.cursor.clone());
             for row in rows {
                 pending.push(validate(row.record)?);
+            }
+            if done {
+                return Ok(pending);
             }
         }
     }

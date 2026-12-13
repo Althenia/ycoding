@@ -513,3 +513,107 @@ async fn a_failed_recording_leaves_no_event_ledger_row_or_fact() {
     assert_eq!(count::<resources::RequestTable>(&world), 0);
     assert_eq!(count::<resources::UsageAnalyticsRequestTable>(&world), 0);
 }
+
+#[compio::test]
+async fn session_metadata_reuses_usage_aggregates_without_reusing_stale_labels() {
+    let h = harness::Harness::new();
+    std::fs::create_dir_all(&h.root).unwrap();
+    let path = h.root.join("core.redb");
+    let store = harness::file_store(&path);
+    store
+        .submit(|tx| {
+            tables::SessionTable::insert(tx, &session("ses_root", None, "/project/root", None, 777))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let world = World {
+        service: Service::new(store.client()),
+        _reports: report_support::start(store.client()),
+        store,
+    };
+    publish(&world, "ses_root", "prq_title", 1, "abcdefghijkl").await;
+    let client = world.client();
+    let views = ycoding_core::usage_view::Service::new(world.service.clone(), None);
+    let handle = client.analytics().unwrap();
+    let input =
+        provider_request::ReportInput::decode(&parse_json(r#"{"group":"session"}"#).unwrap())
+            .unwrap();
+    let prepare = || {
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        while ycoding_store::usage_cells::consume(&client)
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
+        while handle.maintain().unwrap() == analytics::Maintenance::Pending {}
+        assert!(views.publish().unwrap());
+        world
+            .service
+            .request_usage(None, None, Some(&input))
+            .unwrap();
+        handle.prepare_presentations().unwrap();
+        handle.usage_data().unwrap().unwrap()
+    };
+    let initial = prepare();
+    let id = ycoding_schema::LosslessString::from("ses_root");
+    assert!(
+        world
+            .service
+            .change(
+                &ycoding_schema::session::Id::new("ses_root").unwrap(),
+                ycoding_core::session::lifecycle::Change::Rename("Renamed".into())
+            )
+            .await
+            .unwrap()
+    );
+    assert!(handle.usage_data().unwrap().is_none());
+    let renamed = prepare();
+    let report = views
+        .read_prepared(std::slice::from_ref(&input))
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.reports[0].rows[0].label.as_str(), Some("Renamed"));
+    assert_ne!(initial.revision, renamed.revision);
+    assert!(
+        std::ptr::eq(&initial.sessions[&id], &renamed.sessions[&id]),
+        "metadata-only writes must not reconstruct usage sessions"
+    );
+    assert!(std::ptr::eq(
+        &initial.cost_scopes[&id],
+        &renamed.cost_scopes[&id]
+    ));
+    world
+        .submit(|tx| {
+            let mut row = tx.get::<tables::SessionTable>(&key("ses_root"))?.unwrap();
+            row.directory = "/project/changed".into();
+            tables::SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let moved = prepare();
+    assert_eq!(
+        moved.sessions[&id].directory.as_str(),
+        Some("/project/changed")
+    );
+    assert_eq!(
+        renamed.sessions[&id].directory.as_str(),
+        Some("/project/root")
+    );
+    drop((handle, views, client, world.service, world._reports));
+    world.store.shutdown().unwrap();
+    let reopened = Store::open(&path, ycoding_store::Options::core(), harness::catalog()).unwrap();
+    let _reports = report_support::start(reopened.client());
+    let views = ycoding_core::usage_view::Service::new(Service::new(reopened.client()), None);
+    assert!(views.publish().unwrap());
+    let current = reopened
+        .client()
+        .analytics()
+        .unwrap()
+        .usage_data()
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.revision, current.revision);
+}

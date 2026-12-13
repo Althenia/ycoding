@@ -4,6 +4,11 @@ use crate::{
 };
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Id(LosslessString);
+impl Id {
+    pub fn heap_bytes(&self) -> usize {
+        self.0.heap_bytes()
+    }
+}
 impl DomainDecode for Id {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
         crate::domain::branded_string(v, "que", p).map(Self)

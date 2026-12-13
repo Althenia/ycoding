@@ -1485,6 +1485,7 @@ async fn cqrs_read_event_and_storage_benchmark() {
     let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
         .await
         .unwrap();
+    print_resources("cqrs_before_local_calls");
     let mut decision_list = Vec::with_capacity(200);
     let (a0, _, c0) = alloc_snapshot();
     for _ in 0..200 {
@@ -1496,6 +1497,16 @@ async fn cqrs_read_event_and_storage_benchmark() {
         decision_list.push(t0.elapsed().as_micros());
     }
     let (a1, _, c1) = alloc_snapshot();
+    let slowest = decision_list
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, elapsed)| *elapsed)
+        .unwrap();
+    println!(
+        "decision_list first_us={} max_index={} max_us={}",
+        decision_list[0], slowest.0, slowest.1
+    );
+    summarize_us("local_decision_list_warm", decision_list[1..].to_vec());
     summarize_us_alloc(
         "local_decision_list_e2e",
         decision_list,
@@ -1523,6 +1534,7 @@ async fn cqrs_read_event_and_storage_benchmark() {
         commit_to_client.push(delivered);
     }
     summarize_us("local_commit_to_client_index", commit_to_client);
+    print_resources("cqrs_after_index_delivery");
     drop(index_sub);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
@@ -1778,19 +1790,20 @@ async fn cqrs_scale_inventory_benchmark() {
         let mut republish_samples = Vec::with_capacity(5);
         let mut refresh_samples = Vec::with_capacity(5);
         let (a0, _, c0) = alloc_snapshot();
+        let renamed = session_schema::Id::new("ses_s_000019").unwrap();
         for round in 0..5_i64 {
-            let ts = 500_000 + round;
-            client
-                .submit(move |tx| {
-                    let key = tuple_key(&[KeyPart::String(&LosslessString::from("ses_s_000019"))]);
-                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
-                    row.title = format!("Republished {round}").into();
-                    row.time_updated = ts;
-                    tx.put::<SessionTable>(&row)
-                })
-                .unwrap()
-                .await
-                .unwrap();
+            let before = engine.usage_data().unwrap().unwrap();
+            assert!(
+                sessions
+                    .change(
+                        &renamed,
+                        ycoding_core::session::lifecycle::Change::Rename(
+                            format!("Republished {round}").into()
+                        )
+                    )
+                    .await
+                    .unwrap()
+            );
             while !usage_cells::maintain(&client).unwrap() {}
             while usage_cells::consume(&client).unwrap().position.behind() > 0 {}
             while engine.maintain().unwrap() == Maintenance::Pending {}
@@ -1801,6 +1814,16 @@ async fn cqrs_scale_inventory_benchmark() {
             let t0 = Instant::now();
             engine.prepare_presentations().unwrap();
             refresh_samples.push(t0.elapsed().as_micros());
+            let after = engine.usage_data().unwrap().unwrap();
+            assert_ne!(before.revision, after.revision);
+            assert!(std::ptr::eq(
+                &before.sessions[renamed.as_lossless()],
+                &after.sessions[renamed.as_lossless()]
+            ));
+            assert_eq!(
+                views.read_prepared(&[]).unwrap().unwrap().revision,
+                after.revision
+            );
         }
         let (a1, _, c1) = alloc_snapshot();
         summarize_us_alloc(

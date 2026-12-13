@@ -3717,6 +3717,7 @@ async fn profile_creation_commits_binding_with_creation_and_dispatches_the_selec
         type_: "session.created.2".into(),
         data: parse_json(r#"{"sessionID":"ses_created","projectID":"prj_one","location":{"directory":"/project"},"model":{"providerID":"openai","id":"gpt-reasoning","profile":"Work"},"title":"Profile creation","created":3}"#).unwrap(),
     }, None).await.unwrap();
+    assert!(store.drain_observers(std::time::Duration::from_secs(5)));
     assert_eq!(
         *batches.lock().unwrap(),
         vec![vec![

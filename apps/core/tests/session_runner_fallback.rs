@@ -1495,6 +1495,7 @@ fn store(setup: &Setup) -> Store {
         .iter()
         .chain(tables::TABLES)
         .chain(tables::TRANSCRIPT_TABLES)
+        .chain(tables::DIAGNOSTIC_TABLES)
         .chain(resources::TABLES)
         .chain(if setup.without_incidents {
             &[]

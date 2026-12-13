@@ -189,6 +189,91 @@ async fn append_batch_renames(session_id: &str, prefix: &str, count: usize) {
 }
 
 #[compio::test]
+async fn dynamic_window_matrix_reassembles_first_record_before_sync() {
+    let _serial = SERIAL.lock().await;
+    for window in [4096, 16384, 65536, limits::EVENT_WINDOW_BYTES] {
+        let session = format!("ses_window_{window}");
+        insert_session(&session, "/project", None).await;
+        append_tool_success(&session, &"x".repeat(300 * 1024)).await;
+        let mut configured = services(LocalAuth::with_password("secret"), true);
+        configured.budgets.event_window_bytes = window;
+        let server = start(configured, standard().unwrap()).await;
+        let client = ycoding_client::Client::connect(
+            ycoding_client::Endpoint::explicit(
+                &format!("http://{}", server.address()),
+                Some("secret".into()),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut log = client.subscribe_session_log(&session).await.unwrap();
+        let mut kinds = Vec::new();
+        while let Some(event) = timeout(WAIT, log.next())
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{window} byte window: {error:?}"))
+        {
+            if let ycoding_core::ycoding_schema::JsonValue::Object(map) =
+                ycoding_client::to_json(event).unwrap()
+                && let Some(ycoding_core::ycoding_schema::JsonValue::String(kind)) =
+                    map.get(&LosslessString::from("type"))
+                && matches!(kind.as_str(), Some("session.tool.success" | "log.synced"))
+            {
+                kinds.push(kind.as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(kinds, ["session.tool.success", "log.synced"]);
+        assert!(log.cursor().is_some());
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn overlapping_live_receivers_return_independent_credits_and_survive_cancel() {
+    let _serial = SERIAL.lock().await;
+    let session = "ses_overlap_window";
+    insert_session(session, "/project", None).await;
+    let mut configured = services(LocalAuth::with_password("secret"), true);
+    configured.budgets.event_window_bytes = 4096;
+    configured.core.as_mut().unwrap().events = Feed::attach(&world().store);
+    let server = start(configured, standard().unwrap()).await;
+    let client = ycoding_client::Client::connect(
+        ycoding_client::Endpoint::explicit(
+            &format!("http://{}", server.address()),
+            Some("secret".into()),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut first = client.subscribe_session(session).await.unwrap();
+    let mut second = client.subscribe_session(session).await.unwrap();
+    append_tool_success(session, &"x".repeat(32 * 1024)).await;
+    for stream in [&mut first, &mut second] {
+        assert!(
+            timeout(WAIT, stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+    }
+    drop(first);
+    append_rename(session, "evt_after_overlap", &"y".repeat(8 * 1024)).await;
+    assert!(
+        timeout(WAIT, second.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn transport_audit_dynamic_live_respects_explicit_credit_and_scopes_timeout() {
     let _serial = SERIAL.lock().await;
     let slow = "ses_credit_slow";

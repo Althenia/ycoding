@@ -28,8 +28,8 @@ impl<F: FnOnce(&Request)> Callback for InspectHandshake<F> {
     }
 }
 
-const SOURCE: &str = "source-current";
-const EPOCH: &str = "connection-current";
+pub(super) const SOURCE: &str = "source-current";
+pub(super) const EPOCH: &str = "connection-current";
 const SESSION: &str = "ses_fixture";
 const PID: u32 = 713;
 const GUARD: Duration = Duration::from_secs(5);
@@ -251,12 +251,7 @@ async fn boot_with_digest(
     .await
 }
 
-async fn boot_with_options(
-    health_source: &str,
-    server_source: &str,
-    mismatch_digest: bool,
-    server_options: Options,
-) -> (Result<Client, Error>, Peer) {
+pub(super) async fn carrier_pair(server_options: Options) -> (Carrier, Carrier) {
     let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     let url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
         .parse()
@@ -272,7 +267,16 @@ async fn boot_with_options(
             request.accept_with_options(server_options).await.unwrap()
         }
     );
-    let local = local.unwrap();
+    (local.unwrap(), socket)
+}
+
+async fn boot_with_options(
+    health_source: &str,
+    server_source: &str,
+    mismatch_digest: bool,
+    server_options: Options,
+) -> (Result<Client, Error>, Peer) {
+    let (local, socket) = carrier_pair(server_options).await;
     let connection = Connection::new(
         Config {
             local_role: v5::PeerRole::Server,
@@ -1087,7 +1091,7 @@ async fn accepted<T>(
     (subscription.unwrap(), track, publisher)
 }
 
-fn track_event_frame(
+pub(super) fn track_event_frame(
     subscription_id: &str,
     scope: v5::Scope,
     delivery_ordinal: Option<u64>,
@@ -1109,7 +1113,11 @@ fn track_event_frame(
     .encode_to_vec()
 }
 
-fn durable_text_ended_record(session_id: &str, seq: u64, text_len: usize) -> v5::EventRecord {
+pub(super) fn durable_text_ended_record(
+    session_id: &str,
+    seq: u64,
+    text_len: usize,
+) -> v5::EventRecord {
     let event_id = format!("evt-{session_id}-{seq}");
     let body = "x".repeat(text_len);
     let value = wire::object([

@@ -8,6 +8,7 @@ pub mod coordination;
 pub mod database_format;
 mod decimal;
 pub(crate) mod digest;
+mod dispatch;
 mod engine;
 mod error;
 mod key;
@@ -25,6 +26,7 @@ pub mod workspace_view;
 
 pub use catalog::{Catalog, IndexDefinition, TableDeclaration, TableSpec};
 pub use decimal::Decimal;
+pub use dispatch::Observation;
 pub use engine::{
     AnalyticsPrivacyFence, Client, IndexCursor, IndexEntry, IndexOrder, IndexQuery, Options,
     ReadStatement, ReadUsage, Receipt, Snapshot, SnapshotStatement, StorageMetrics, Store,

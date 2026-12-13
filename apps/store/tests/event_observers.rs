@@ -117,15 +117,15 @@ fn event_observer_registration_during_publication_preserves_commit_order() {
         .unwrap()
         .wait()
         .unwrap();
-    assert_eq!(
-        *observed.lock().unwrap(),
-        vec![
-            ("first", vec![0, 1]),
-            ("first", vec![2]),
-            ("concurrent", vec![2]),
-            ("direct", vec![2]),
-        ]
-    );
+    assert!(client.drain_observers(Duration::from_secs(2)));
+    {
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 4);
+        assert_eq!(observed[0], ("first", vec![0, 1]));
+        for name in ["first", "concurrent", "direct"] {
+            assert!(observed[1..].contains(&(name, vec![2])));
+        }
+    }
     store.shutdown().unwrap();
 }
 
@@ -196,9 +196,160 @@ fn commit_observer_registration_during_event_commit_does_not_block_publication()
         .unwrap()
         .wait()
         .unwrap();
+    assert!(client.drain_observers(Duration::from_secs(2)));
+    let mut calls = calls.lock().unwrap().clone();
+    calls.sort_unstable();
     assert_eq!(
-        *calls.lock().unwrap(),
-        vec!["first", "event", "first", "concurrent", "direct", "event"]
+        calls,
+        ["concurrent", "direct", "event", "event", "first", "first"]
     );
     store.shutdown().unwrap();
+}
+
+#[test]
+fn stalled_observers_do_not_gate_receipts_or_other_observers() {
+    for stall_commit in [false, true] {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            ycoding_store::Metadata::new([3; 16], 1),
+        )
+        .unwrap();
+        let (entered, waiting) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::sync_channel(1);
+        let held = Mutex::new(held);
+        let stall = move || {
+            entered.send(()).unwrap();
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            false
+        };
+        if stall_commit {
+            store.observe_commits(move |_| stall());
+        } else {
+            store.observe_events(move |_| stall());
+        }
+        let (send, seen) = mpsc::sync_channel(2);
+        store.observe_events(move |batch| send.send(batch[0].id.clone()).is_ok());
+        let first = store
+            .submit(|tx| session::append(tx, &event("first"), None))
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = std::time::Instant::now();
+        let second = store
+            .submit(|tx| {
+                let mut other = event("second");
+                other.aggregate_id = "other".into();
+                session::append(tx, &other, None)
+            })
+            .unwrap();
+        let progress = second.wait_timeout(Duration::from_secs(1));
+        let receipt_us = started.elapsed().as_micros();
+        let healthy = seen.recv_timeout(Duration::from_secs(1));
+        let sibling = seen.recv_timeout(Duration::from_secs(1));
+        eprintln!(
+            "stall_commit={stall_commit} receipt_us={receipt_us} sibling_delivery_us={}",
+            started.elapsed().as_micros()
+        );
+        let _ = release.send(());
+        assert!(
+            matches!(progress, Some(Ok(_))),
+            "unrelated receipt waited for observer"
+        );
+        assert_eq!(healthy.unwrap(), "first".into());
+        assert_eq!(sibling.unwrap(), "second".into());
+        first.wait().unwrap();
+        store.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn observer_overload_signals_a_gap_and_the_log_recovers_the_acknowledged_suffix() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([4; 16], 1),
+    )
+    .unwrap();
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (release, held) = mpsc::sync_channel(1);
+    let (gap, gaps) = mpsc::sync_channel(1);
+    let _observation = store
+        .observe_event_batches(
+            move |batch| {
+                if batch[0].seq == 0 {
+                    entered.send(()).unwrap();
+                    held.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                true
+            },
+            move || gap.try_send(()).unwrap(),
+        )
+        .unwrap();
+    store
+        .submit(|tx| session::append(tx, &event("zero"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    for index in 1..=260 {
+        store
+            .submit(move |tx| session::append(tx, &event(&format!("evt_{index}")), None))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    gaps.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(store.drain_observers(Duration::from_secs(2)));
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(
+        session::latest_sequence(&snapshot, &"session".into()).unwrap(),
+        260
+    );
+    for index in 1..=260 {
+        let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(
+            &format!("evt_{index}").into(),
+        )]);
+        assert_eq!(
+            snapshot
+                .get::<session::EventTable>(&key)
+                .unwrap()
+                .unwrap()
+                .seq,
+            index
+        );
+    }
+    drop(snapshot);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn stalled_observer_does_not_own_store_shutdown() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([5; 16], 1),
+    )
+    .unwrap();
+    let (entered, waiting) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    store.observe_events(move |_| {
+        entered.send(()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        false
+    });
+    store
+        .submit(|tx| session::append(tx, &event("first"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = std::time::Instant::now();
+    store.shutdown().unwrap();
+    drop(release);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "observer still owns shutdown"
+    );
 }

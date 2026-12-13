@@ -371,15 +371,15 @@ impl Harness {
         let refuse_output = Arc::new(AtomicBool::new(false));
         let output: Output = {
             let (sent, ready, refuse) = (sent.clone(), output_ready.clone(), refuse_output.clone());
-            Arc::new(move |bytes| {
+            Arc::new(move |_, bytes| {
                 if refuse.load(Ordering::SeqCst) {
-                    return Err(());
+                    return Box::pin(std::future::ready(Err(())));
                 }
                 sent.lock()
                     .unwrap()
                     .push(wire::decode(&bytes).expect("carrier emitted an undecodable frame"));
                 ready.wake();
-                Ok(())
+                Box::pin(std::future::ready(Ok(())))
             })
         };
         let validations = Arc::new(Mutex::new(Vec::new()));
@@ -715,6 +715,29 @@ async fn a_repeated_handshake_resets_without_disturbing_the_open_stream() {
 }
 
 #[compio::test]
+async fn blocked_handshake_bounds_queued_frames_and_spares_the_sibling() {
+    let mut harness = Harness::new(1024, 4096);
+    let sibling = harness.open("sibling").await;
+    *harness.fake.mode.lock().unwrap() = Mode::Block;
+    harness.handshake("slow");
+    eventually(|| harness.fake.calls.load(Ordering::SeqCst) == 2).await;
+    for seq in 0..3 {
+        harness.message("slow", seq, &[7; 512]);
+    }
+    harness.message("sibling", 0, b"still-open");
+    assert_eq!(sibling.next().await.unwrap(), b"still-open");
+    let reset = harness.resets("slow");
+    harness.fake.gate.add_permits(1);
+    settle().await;
+    assert!(
+        reset > 0,
+        "excess frames must retire the blocked stream before validation completes"
+    );
+    assert!(harness.channels.try_recv().is_err());
+    harness.close().await;
+}
+
+#[compio::test]
 async fn frames_for_one_stream_are_processed_in_arrival_order() {
     let harness = Harness::standard();
     *harness.fake.mode.lock().unwrap() = Mode::Block;
@@ -765,6 +788,65 @@ async fn a_reset_during_validation_discards_the_pending_handshake_silently() {
             .any(|frame| frame.stream_id == "pending")
     );
     harness.carrier.close().await.unwrap();
+}
+
+#[compio::test]
+async fn reset_cannot_reuse_a_still_running_validation_slot() {
+    let harness = Harness::standard();
+    *harness.fake.mode.lock().unwrap() = Mode::Block;
+    for index in 0..32 {
+        harness.handshake(&format!("pending-{index}"));
+    }
+    eventually(|| harness.fake.calls.load(Ordering::SeqCst) == 32).await;
+    harness.deliver(
+        "pending-0",
+        Body::Reset {
+            reason: "peer".into(),
+        },
+    );
+    harness.handshake("excess");
+    eventually(|| harness.resets("excess") == 1 || harness.fake.calls.load(Ordering::SeqCst) > 32)
+        .await;
+    let calls = harness.fake.calls.load(Ordering::SeqCst);
+    harness.fake.gate.add_permits(33);
+    assert_eq!(
+        calls, 32,
+        "reset must not release an in-flight validation slot"
+    );
+    assert_eq!(harness.resets("excess"), 1);
+    for _ in 0..31 {
+        let channel = ycoding_core::exec::timeout(Duration::from_secs(5), harness.channels.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(channel.stream_id(), "pending-0");
+    }
+    harness.handshake("recovered");
+    eventually(|| harness.fake.calls.load(Ordering::SeqCst) == 33).await;
+    harness.close().await;
+}
+
+#[compio::test]
+async fn partial_prefix_and_reordered_bytes_share_the_unread_stream_budget() {
+    let mut harness = Harness::new(16, 1024);
+    let first = harness.open("first").await;
+    let sibling = harness.open("second").await;
+    let mut partial = wire::frame_message(b"12345678").unwrap();
+    partial.extend([0, 0]);
+    harness.data("first", 0, &partial);
+    settle().await;
+    harness.data("first", 2, b"1234567");
+    settle().await;
+    assert_eq!(
+        harness.resets("first"),
+        1,
+        "partial prefix, unread messages and reordered bytes must count together"
+    );
+    assert_eq!(first.next().await.unwrap(), b"12345678");
+    assert_eq!(first.next().await, None);
+    harness.message("second", 0, b"ok");
+    assert_eq!(sibling.next().await.unwrap(), b"ok");
+    harness.close().await;
 }
 
 #[compio::test]
@@ -899,6 +981,45 @@ async fn a_finished_consumer_retires_its_stream() {
     eventually(|| harness.resets("s") == 1).await;
     assert!(*channel.closed().borrow());
     harness.carrier.close().await.unwrap();
+}
+
+#[compio::test]
+async fn retired_unread_messages_hold_capacity_until_dequeue_or_final_drop() {
+    for drain in [true, false] {
+        let mut harness = Harness::new(16, 16);
+        let first = harness.open("first").await;
+        let second = harness.open("second").await;
+        let sibling = harness.open("sibling").await;
+        harness.message("first", 0, b"1234567890");
+        eventually(|| first.has_unread_messages()).await;
+        harness.deliver(
+            "first",
+            Body::Reset {
+                reason: "peer".into(),
+            },
+        );
+        assert!(*first.closed().borrow());
+        harness.message("second", 0, b"1234567890");
+        eventually(|| harness.resets("second") > 0 || second.has_unread_messages()).await;
+        assert_eq!(
+            harness.resets("second"),
+            1,
+            "a readable retired queue must still consume carrier capacity"
+        );
+        assert_eq!(second.next().await, None);
+        harness.message("sibling", 0, b"x");
+        assert_eq!(sibling.next().await.unwrap(), b"x");
+        if drain {
+            assert_eq!(first.next().await.unwrap(), b"1234567890");
+            assert_eq!(first.next().await, None);
+        } else {
+            drop(first);
+        }
+        harness.message("sibling", 1, b"123456789012");
+        assert_eq!(sibling.next().await.unwrap(), b"123456789012");
+        assert_eq!(harness.resets("sibling"), 0);
+        harness.close().await;
+    }
 }
 
 #[compio::test]

@@ -68,6 +68,11 @@ macro_rules! events {
     ($($variant:ident($data:ty) => $name:literal),* $(,)?) => {
         #[derive(Clone, Debug, PartialEq)]
         pub enum Data { $($variant(Box<$data>)),* }
+        impl super::weight::Heap for Data {
+            fn heap_bytes(&self) -> usize {
+                match self { $(Self::$variant(data) => super::weight::Heap::heap_bytes(data)),* }
+            }
+        }
         impl Data {
             pub fn name(&self) -> &'static str { match self { $(Self::$variant(_) => $name),* } }
             pub fn decode(name: &str, value: &JsonValue) -> Result<Self, String> {

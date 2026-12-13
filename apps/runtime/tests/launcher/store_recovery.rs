@@ -21,6 +21,7 @@ fn previous() -> Catalog {
                 .copied()
                 .filter(|t| {
                     !t.name.starts_with("session_transcript_")
+                        && !t.name.starts_with("session_diagnostic_")
                         && ![
                             "provider_quota_snapshot",
                             "provider_quota_sample",

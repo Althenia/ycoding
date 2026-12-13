@@ -253,6 +253,25 @@ async fn output_backpressure_does_not_prevent_timeout_tree_cleanup() {
 }
 
 #[compio::test]
+async fn ownership_process_drop_runs_confirmed_group_cleanup() {
+    let child = process::spawn(command("exec sleep 30")).await.unwrap();
+    let pid = child.pid();
+    let mut teardown = child.control().teardown();
+    drop(child);
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
+        while teardown.changed().await.is_ok() {
+            assert!(teardown.borrow_and_update().failure.is_none());
+        }
+    })
+    .await
+    .expect("process supervisor did not finish after drop");
+    let settled = teardown.borrow();
+    assert!(settled.attempt > 0, "supervisor exited without cleanup");
+    assert!(settled.failure.is_none(), "{settled:?}");
+    assert!(!process::is_alive(pid).unwrap());
+}
+
+#[compio::test]
 async fn blocked_stdin_write_does_not_prevent_cancellation() {
     let mut child = process::spawn(command("printf READY; exec tail -f /dev/null"))
         .await
@@ -383,7 +402,7 @@ async fn ledger_and_group_observation_share_native_process_identity() {
 
     let owner = owner.expect("the live child must have a ledger identity");
     assert_eq!((owner.pid, owner.pgid), (pid, pid));
-    let started = chrono::NaiveDateTime::parse_from_str(&owner.started, "%a %b %e %T %Y")
+    let started = chrono::NaiveDateTime::parse_from_str(&owner.started, "%a %b %e %T%.6f %Y")
         .unwrap()
         .and_utc()
         .timestamp();

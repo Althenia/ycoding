@@ -13,7 +13,8 @@ use ycoding_schema::{
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot, Write,
     resources::{
-        Request, RequestTable, Usage, UsageAnalyticsRequest, UsageAnalyticsRequestTable, UsageTable,
+        DiagnosticRequest, DiagnosticRequestTable, Request, RequestTable, Usage,
+        UsageAnalyticsRequest, UsageAnalyticsRequestTable, UsageTable,
     },
     session::{Document, JobTable, SessionTable, TaskTable},
     tuple_key,
@@ -35,6 +36,7 @@ pub(crate) fn summary_in(
     id: &session::Id,
 ) -> Result<provider_request::Summary, Error> {
     let prefix = key(id.as_lossless());
+    let end = super::usage_read::upper(&prefix);
     let mut after = None;
     let mut rows = Vec::new();
     loop {
@@ -44,7 +46,7 @@ pub(crate) fn summary_in(
                 .map_or(Bound::Included(prefix.as_slice()), |after: &Vec<u8>| {
                     Bound::Excluded(after.as_slice())
                 }),
-            Bound::Unbounded,
+            Bound::Excluded(&end),
             128,
         )?;
         let Some(last) = page.last() else {
@@ -54,11 +56,8 @@ pub(crate) fn summary_in(
             KeyPart::String(&last.session_id),
             KeyPart::String(&last.model_key),
         ]));
-        let finished = page.iter().any(|row| row.session_id != *id.as_lossless());
-        rows.extend(
-            page.into_iter()
-                .filter(|row| row.session_id == *id.as_lossless()),
-        );
+        let finished = page.len() < 128;
+        rows.extend(page);
         if finished {
             break;
         }
@@ -125,35 +124,8 @@ pub(crate) fn summary_in(
             .finish()
     };
     let sum = |value: fn(&Usage) -> i64| rows.iter().map(value).sum::<i64>() as f64;
-    let mut last_any = None;
-    let mut last_step = None;
-    let mut request_after = None;
-    loop {
-        let page = ycoding_store::resources::requests(
-            snapshot,
-            id.as_lossless(),
-            IndexOrder::Descending,
-            request_after.as_ref(),
-            128,
-        )?;
-        let Some(last) = page.last() else {
-            break;
-        };
-        request_after = Some(last.cursor.clone());
-        if last_any.is_none()
-            && let Some(first) = page.first()
-        {
-            last_any = Some(first.record.clone());
-        }
-        if let Some(entry) = page
-            .into_iter()
-            .find(|entry| entry.record.source.as_str() == Some("step"))
-        {
-            last_step = Some(entry.record);
-            break;
-        }
-    }
-    let last = last_step.as_ref().or(last_any.as_ref());
+    let last = newest_request(snapshot, "session_diagnostic_request_step_idx", &prefix)?;
+    let last = last.as_ref();
     provider_request::Summary::decode(
         &ObjectEncoder::new()
             .field("scope", &JsonValue::String("session".into()))
@@ -212,14 +184,11 @@ pub(crate) fn summary_in(
             )
             .optional(
                 "latestInvalidation",
-                &last_step.as_ref().map(|row| row.invalidation.clone()),
+                &last
+                    .filter(|row| row.step == 1)
+                    .map(|row| row.invalidation.clone()),
             )
-            .optional(
-                "latestNamespace",
-                &last.map(|row| {
-                    LosslessString::from_utf16(row.prompt_cache_key.code_units().take(8).collect())
-                }),
-            )
+            .optional("latestNamespace", &last.map(|row| row.namespace.clone()))
             .optional(
                 "latestTiming",
                 &last.and_then(|row| row.timing.as_ref().map(|timing| timing.value().clone())),
@@ -232,88 +201,80 @@ pub(crate) fn summary_in(
 pub(crate) fn recent_steps_in(
     snapshot: &Snapshot,
     id: &session::Id,
-    selected: Option<&model::Ref>,
+    selected: &model::Ref,
     before: Option<i64>,
 ) -> Result<Vec<(model::Ref, Option<provider_request::Timing>)>, Error> {
-    let prefix = key(id.as_lossless());
+    let prefix = tuple_key(&[
+        KeyPart::String(id.as_lossless()),
+        KeyPart::String(&selected.provider_id.0),
+        KeyPart::String(&selected.id),
+    ]);
     let ceiling =
-        before.map(|before| tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(before)]));
-    let mut after = None;
-    let mut records = Vec::new();
-    let mut selected = selected.cloned();
-    const MAX_RECENT_STEP_SCAN_PAGES: usize = 8;
-    for _ in 0..MAX_RECENT_STEP_SCAN_PAGES {
-        let page = snapshot.index_range::<RequestTable>(
-            "session_provider_request_session_request_idx",
+        before.map(|before| [prefix.as_slice(), &tuple_key(&[KeyPart::I64(before)])].concat());
+    snapshot
+        .index_range::<DiagnosticRequestTable>(
+            "session_diagnostic_request_sample_idx",
             IndexQuery {
                 lower: Bound::Unbounded,
                 upper: ceiling.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                 prefix: Some(&prefix),
                 order: IndexOrder::Descending,
-                after: after.as_ref(),
-                limit: 128,
+                after: None,
+                limit: 8,
             },
-        )?;
-        let Some(last) = page.last() else {
-            break;
-        };
-        after = Some(last.cursor.clone());
-        for row in page
-            .into_iter()
-            .map(|entry| entry.record)
-            .filter(|row| row.source.as_str() == Some("step"))
-        {
-            let model = row.model.domain()?;
-            let selected = selected.get_or_insert_with(|| model.clone());
-            if selected.provider_id != model.provider_id || selected.id != model.id {
-                continue;
-            }
+        )?
+        .into_iter()
+        .rev()
+        .map(|row| {
+            let model = row.record.model.domain()?;
             let timing = row
+                .record
                 .timing
                 .as_ref()
-                .map(|timing| timing.domain())
+                .map(Document::domain)
                 .transpose()?;
             if super::cache_diagnostics::generation_sample(&model, timing.as_ref()).is_none() {
-                continue;
+                return Err(Error::Incompatible("invalid generation sample index"));
             }
-            records.push((model, timing));
-            if records.len() == 8 {
-                records.reverse();
-                return Ok(records);
-            }
-        }
-        std::thread::yield_now();
-    }
-    records.reverse();
-    Ok(records)
+            Ok((model, timing))
+        })
+        .collect()
+}
+
+fn newest_request(
+    snapshot: &Snapshot,
+    index: &str,
+    prefix: &[u8],
+) -> Result<Option<DiagnosticRequest>, Error> {
+    Ok(snapshot
+        .index_range::<DiagnosticRequestTable>(
+            index,
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(prefix),
+                order: IndexOrder::Descending,
+                after: None,
+                limit: 1,
+            },
+        )?
+        .pop()
+        .map(|entry| entry.record))
 }
 
 pub(crate) fn newest_step_of(
     snapshot: &Snapshot,
     id: &session::Id,
     assistant: &LosslessString,
-) -> Result<Option<Request>, Error> {
-    let mut after = None;
-    loop {
-        let page = ycoding_store::resources::requests(
-            snapshot,
-            id.as_lossless(),
-            IndexOrder::Descending,
-            after.as_ref(),
-            128,
-        )?;
-        let Some(last) = page.last() else {
-            return Ok(None);
-        };
-        after = Some(last.cursor.clone());
-        if let Some(entry) = page.into_iter().find(|entry| {
-            entry.record.source.as_str() == Some("step")
-                && entry.record.assistant_message_id.as_ref() == Some(assistant)
-        }) {
-            return Ok(Some(entry.record));
-        }
-        std::thread::yield_now();
-    }
+) -> Result<Option<DiagnosticRequest>, Error> {
+    newest_request(
+        snapshot,
+        "session_diagnostic_request_assistant_idx",
+        &tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(assistant),
+        ]),
+    )
 }
 
 #[derive(Clone)]

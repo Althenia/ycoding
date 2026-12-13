@@ -254,10 +254,20 @@ impl Carrier {
     }
 
     pub fn subscribe_track(&self, track: impl Into<String>) -> Result<TrackReceiver, Error> {
+        self.subscribe(track.into(), false)
+    }
+
+    pub fn subscribe_receipted_track(
+        &self,
+        track: impl Into<String>,
+    ) -> Result<TrackReceiver, Error> {
+        self.subscribe(track.into(), true)
+    }
+
+    fn subscribe(&self, track: String, receipts: bool) -> Result<TrackReceiver, Error> {
         if self.mapping != Mapping::Tracks {
             return Err(Error::Protocol);
         }
-        let track = track.into();
         if track.is_empty() || track == CONTROL_TRACK {
             return Err(Error::Protocol);
         }
@@ -268,9 +278,11 @@ impl Carrier {
         let (delta_tx, delta_rx) = async_channel::bounded(64);
         let (status_tx, status_rx) = async_channel::bounded(STATUS_QUEUE_CAP);
         let (accepted_tx, accepted_rx) = oneshot::channel();
+        let request_id = receipts.then(|| Arc::new(std::sync::OnceLock::new()));
         commands
             .try_send(session::QueuedSubscribe {
                 track,
+                request_id: request_id.clone(),
                 durable: durable_tx,
                 delta: delta_tx,
                 status: status_tx,
@@ -283,6 +295,7 @@ impl Carrier {
                 async_channel::TrySendError::Closed(_) => Error::Closed(None),
             })?;
         Ok(TrackReceiver {
+            request_id,
             durable: durable_rx,
             delta: delta_rx,
             status: status_rx,
@@ -323,11 +336,16 @@ impl Drop for Carrier {
 }
 
 pub struct TrackRequest {
+    receipt_id: Option<u64>,
     track: String,
     decision: Option<oneshot::Sender<session::TrackDecision>>,
 }
 
 impl TrackRequest {
+    pub fn receipt_id(&self) -> Option<u64> {
+        self.receipt_id
+    }
+
     pub fn track(&self) -> &str {
         &self.track
     }
@@ -555,6 +573,7 @@ impl Drop for SubgroupPublisher {
 }
 
 pub struct TrackReceiver {
+    request_id: Option<Arc<std::sync::OnceLock<u64>>>,
     durable: async_channel::Receiver<TrackEvent>,
     delta: async_channel::Receiver<TrackEvent>,
     status: async_channel::Receiver<TrackEvent>,
@@ -568,6 +587,10 @@ pub struct TrackReceiver {
 }
 
 impl TrackReceiver {
+    pub fn receipt_id(&self) -> Option<u64> {
+        self.request_id.as_ref()?.get().copied()
+    }
+
     /// Resolves once the publisher answered SUBSCRIBE_OK; fails if the subscription ended first.
     pub fn take_accepted(&mut self) -> Option<oneshot::Receiver<()>> {
         self.accepted.take()

@@ -1,5 +1,6 @@
 pub(crate) mod artifact_removal;
 pub(crate) mod decimal;
+mod diagnostics;
 
 use crate::{
     Catalog, Error, Metadata, Options, TableDeclaration, TableSpec,
@@ -49,6 +50,7 @@ pub enum Predecessor {
     UsageFacts,
     ProviderQuota,
     ActiveTranscript,
+    SessionDiagnostics,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,24 +150,36 @@ fn upgrade_open(
     let mut budget = decimal::Budget::default();
     let decimals = if matches!(
         predecessor,
-        Predecessor::ProviderQuota | Predecessor::ActiveTranscript
+        Predecessor::ProviderQuota
+            | Predecessor::ActiveTranscript
+            | Predecessor::SessionDiagnostics
     ) && decimal::current_layout(&read)?
     {
         None
     } else {
         decimal::prepare(&read, predecessor.catalog()?, &mut budget)?
     };
+    let current = manifest == target.manifest() && decimals.is_none();
+    let pruned = Pruned::inspect(path, &read, &metadata, current, &mut budget)?;
     let outcome = if matches!(
         predecessor,
-        Predecessor::ProviderQuota | Predecessor::ActiveTranscript | Predecessor::BeforeUsageFacts
-    ) && decimals.is_some()
-    {
+        Predecessor::ProviderQuota
+            | Predecessor::ActiveTranscript
+            | Predecessor::SessionDiagnostics
+            | Predecessor::BeforeUsageFacts
+    ) && (decimals.is_some()
+        || (current
+            && matches!(
+                &pruned,
+                Pruned::Predecessor {
+                    predecessor: Predecessor::SessionDiagnostics,
+                    decimals: Some(_)
+                }
+            ))) {
         Predecessor::BeforeNonnegativeUsageCost
     } else {
         predecessor
     };
-    let current = manifest == target.manifest() && decimals.is_none();
-    let pruned = Pruned::inspect(path, &metadata, current, &mut budget)?;
     if matches!(&pruned, Pruned::UnsealedFirst) {
         backup::seal_first_backup(path, &read, target, &metadata, storage)?;
         return Ok(Outcome::Current);
@@ -178,7 +192,7 @@ fn upgrade_open(
         backup::preserve(
             &read,
             path,
-            &predecessor.backup_path(path),
+            &predecessor.backup_path(path, target.version),
             predecessor.catalog()?,
             &metadata,
             free_bytes,
@@ -202,12 +216,13 @@ fn upgrade_open(
 }
 
 fn prune_upgrade_copy(path: &Path, target_version: u64) -> Result<std::path::PathBuf, Error> {
-    let latest = backup::catalog_upgrade_path(path, target_version);
-    if latest.try_exists()? {
-        Ok(latest)
-    } else {
-        Ok(backup::upgrade_path(path))
+    for version in (8..=target_version).rev() {
+        let copy = backup::catalog_upgrade_path(path, version);
+        if copy.try_exists()? {
+            return Ok(copy);
+        }
     }
+    Ok(backup::upgrade_path(path))
 }
 
 // A writer can die while migrating the published pre-prune snapshot. Its own
@@ -245,23 +260,35 @@ fn repair_prune_migration(
             return Err(Error::Rejected("pre-prune backup integrity mismatch"));
         }
         let read = db.begin_read()?;
-        if stored_manifest(&read)? == catalog.manifest() {
-            if inspect(&read, catalog)? != *metadata {
-                return Err(Error::Rejected("pre-prune backup identity mismatch"));
-            }
-            let mut available = budget;
-            let plan = decimal::prepare(&read, catalog, &mut available)?;
-            if catalog.version != target.version || plan.is_some() {
+        let recovered = Predecessor::identify(&stored_manifest(&read)?)?;
+        let recovered_catalog = recovered.catalog()?;
+        if inspect(&read, recovered_catalog)? != *metadata {
+            return Err(Error::Rejected("pre-prune backup identity mismatch"));
+        }
+        let mut available = budget;
+        let plan = decimal::prepare(&read, recovered_catalog, &mut available)?;
+        if recovered_catalog.version != target.version || plan.is_some() {
+            if recovered == Predecessor::ActiveTranscript
+                && (recovered != predecessor
+                    || (plan.is_none() && copy == backup::catalog_upgrade_path(path, 8)))
+            {
+                if predecessor.backup_path(path, recovered_catalog.version) != copy {
+                    return Err(mismatch());
+                }
+                migrated_rows(&original, &read, predecessor, recovered_catalog, available)?;
+            } else if recovered == predecessor {
                 backup::same_rows(&original, &read, catalog)?;
-                drop(read);
-                migrate(&db, predecessor, plan)?;
+            } else {
+                return Err(mismatch());
             }
+            drop(read);
+            migrate(&db, recovered, plan)?;
         }
         let read = db.begin_read()?;
         if inspect(&read, target)? != *metadata {
             return Err(Error::Rejected("pre-prune backup identity mismatch"));
         }
-        migrated_rows(&original, &read, predecessor, budget)
+        migrated_rows(&original, &read, predecessor, target, budget)
     })
 }
 
@@ -281,6 +308,7 @@ enum Pruned {
 impl Pruned {
     fn inspect(
         database: &Path,
+        source: &ReadTransaction,
         metadata: &Metadata,
         current: bool,
         budget: &mut decimal::Budget,
@@ -339,7 +367,7 @@ impl Pruned {
             if inspect(&original, predecessor.catalog()?)? != *metadata {
                 return Err(Error::Rejected("pre-upgrade copy identity mismatch"));
             }
-            migrated_rows(&original, &read, predecessor, *budget)?;
+            migrated_rows(&original, &read, predecessor, target, *budget)?;
             return Ok(Self::Upgraded {
                 sealed: sealed == Some(true),
             });
@@ -349,17 +377,46 @@ impl Pruned {
             Some(plan) => Some(plan),
             None => decimal::prepare(&read, predecessor.catalog()?, budget)?,
         };
-        if sealed == Some(false) {
+        let catalog = predecessor.catalog()?;
+        if inspect(&read, catalog)? != *metadata {
+            return Err(Error::Rejected("pre-prune backup identity mismatch"));
+        }
+        let prior = if predecessor == Predecessor::ActiveTranscript {
+            prune_upgrade_copy(&backup, catalog.version)?
+        } else {
+            backup::catalog_upgrade_path(&backup, 8)
+        };
+        let has_prior = prior.try_exists()?;
+        if predecessor == Predecessor::ActiveTranscript && has_prior {
+            let original = backup::open_copy(&prior)?.begin_read()?;
+            let previous = Predecessor::identify(&stored_manifest(&original)?)?;
+            let previous_catalog = previous.catalog()?;
+            if previous.backup_path(&backup, catalog.version) != prior
+                || inspect(&original, previous_catalog)? != *metadata
+            {
+                return Err(Error::Rejected("pre-upgrade copy identity mismatch"));
+            }
+            if previous == predecessor && decimals.is_some() && sealed == Some(true) {
+                backup::same_rows(&original, &read, catalog)?;
+            } else {
+                migrated_rows(&original, &read, previous, catalog, *budget)?;
+            }
+        } else if sealed == Some(false) {
             return Err(Error::Rejected(
                 "pre-prune backup completion marker mismatch",
             ));
+        } else if sealed.is_none() {
+            if inspect(source, catalog)? != *metadata {
+                return Err(Error::Rejected("pre-prune backup identity mismatch"));
+            }
+            backup::same_rows(source, &read, catalog)?;
         }
-        if inspect(&read, predecessor.catalog()?)? != *metadata {
-            return Err(Error::Rejected("pre-prune backup identity mismatch"));
+        if catalog.version < 8 && has_prior {
+            backup::proven(&read, &prior, catalog, metadata)?;
         }
-        let copy = predecessor.backup_path(&backup);
+        let copy = predecessor.backup_path(&backup, target.version);
         if copy.try_exists()? {
-            backup::proven(&read, &copy, predecessor.catalog()?, metadata)?;
+            backup::proven(&read, &copy, catalog, metadata)?;
         }
         Ok(Self::Predecessor {
             predecessor,
@@ -403,7 +460,8 @@ impl Pruned {
                     backup::preserve(
                         &file.begin_read()?,
                         &backup,
-                        &predecessor.backup_path(&backup),
+                        &predecessor
+                            .backup_path(&backup, native::catalog(DatabaseKind::Core).version),
                         predecessor.catalog()?,
                         metadata,
                         free_bytes,
@@ -430,14 +488,13 @@ impl Pruned {
 }
 
 impl Predecessor {
-    fn backup_path(self, database: &Path) -> std::path::PathBuf {
+    fn backup_path(self, database: &Path, target_version: u64) -> std::path::PathBuf {
         match self {
             Self::BeforeUsageFacts
             | Self::UsageFacts
             | Self::ProviderQuota
-            | Self::ActiveTranscript => {
-                backup::catalog_upgrade_path(database, native::catalog(DatabaseKind::Core).version)
-            }
+            | Self::ActiveTranscript
+            | Self::SessionDiagnostics => backup::catalog_upgrade_path(database, target_version),
             Self::BeforeAnalytics
             | Self::BeforeIncidents
             | Self::BeforeMcpEvents
@@ -458,6 +515,9 @@ impl Predecessor {
     fn pinned(manifest: &[u8]) -> Option<Self> {
         let target = native::catalog(DatabaseKind::Core);
         if manifest == target.manifest() {
+            return Some(Self::SessionDiagnostics);
+        }
+        if manifest == Catalog::new(8, active_transcript_tables()).manifest() {
             return Some(Self::ActiveTranscript);
         }
         if manifest == Catalog::new(7, provider_quota_tables()).manifest() {
@@ -535,7 +595,8 @@ impl Predecessor {
             }
             Self::BeforeArtifactRemoval => (&BEFORE_ARTIFACT_REMOVAL_TABLES, &[] as &[&str], 5),
             Self::ProviderQuota => return Ok(Catalog::new(7, provider_quota_tables())),
-            Self::ActiveTranscript => return Ok(native::catalog(DatabaseKind::Core)),
+            Self::ActiveTranscript => return Ok(Catalog::new(8, active_transcript_tables())),
+            Self::SessionDiagnostics => return Ok(native::catalog(DatabaseKind::Core)),
         };
         let artifacts = !matches!(
             self,
@@ -578,7 +639,10 @@ impl Predecessor {
 
     fn converter(self, table: &str) -> Option<Convert> {
         match self {
-            Self::ActiveTranscript | Self::ProviderQuota | Self::UsageFacts => None,
+            Self::SessionDiagnostics
+            | Self::ActiveTranscript
+            | Self::ProviderQuota
+            | Self::UsageFacts => None,
             Self::BeforeExternalInvocation
             | Self::BeforeUsageFacts
             | Self::BeforeArtifactRemoval
@@ -625,16 +689,28 @@ impl Predecessor {
             | Self::BeforeExternalInvocation
             | Self::UsageFacts
             | Self::ProviderQuota
-            | Self::ActiveTranscript => false,
+            | Self::ActiveTranscript
+            | Self::SessionDiagnostics => false,
         }
     }
+}
+
+fn active_transcript_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        native::catalog(DatabaseKind::Core)
+            .tables()
+            .iter()
+            .copied()
+            .filter(|table| !crate::session::DIAGNOSTIC_TABLES.contains(table))
+            .collect()
+    })
 }
 
 fn provider_quota_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
-        native::catalog(DatabaseKind::Core)
-            .tables()
+        active_transcript_tables()
             .iter()
             .copied()
             .filter(|table| !crate::session::TRANSCRIPT_TABLES.contains(table))
@@ -735,6 +811,10 @@ fn migrate(
     }
     if let Some(decimals) = decimals {
         decimals.apply(&write)?;
+    }
+    if !previous.contains(crate::session::DiagnosticMessageTable::NAME) {
+        diagnostics::backfill(&write)?;
+        diagnostics::verify(|name| write.open_table(definition(name)))?;
     }
     if !previous.contains(facts::BackfillTable::NAME) {
         write
@@ -1031,15 +1111,32 @@ fn migrated_rows(
     original: &ReadTransaction,
     upgraded: &ReadTransaction,
     predecessor: Predecessor,
+    target: Catalog,
     budget: decimal::Budget,
 ) -> Result<(), Error> {
     let catalog = predecessor.catalog()?;
     let transformed = decimal::verify_transform(original, upgraded, catalog, budget)?;
+    if catalog.version > target.version || (catalog.version == target.version && !transformed) {
+        return Err(mismatch());
+    }
     let previous = catalog.names();
     let mapped = executors(&original.open_table(definition(KvTable::NAME))?)?;
     let scrub = artifact_removal::Expected::new(original, catalog)?;
     scrub.removed(upgraded, catalog)?;
-    for name in native::catalog(DatabaseKind::Core).names() {
+    let names = target.names();
+    let derived = names.contains(crate::session::DiagnosticMessageTable::NAME)
+        && !previous.contains(crate::session::DiagnosticMessageTable::NAME);
+    if derived {
+        diagnostics::verify(|name| upgraded.open_table(definition(name)))?;
+    }
+    for name in names {
+        if derived
+            && crate::session::DIAGNOSTIC_TABLES.iter().any(|table| {
+                table.name == name || table.indexes.iter().any(|index| index.name == name)
+            })
+        {
+            continue;
+        }
         if transformed && decimal::changed(name) {
             continue;
         }
@@ -1368,6 +1465,8 @@ mod mcp_events_tests {
                     .filter(|table| {
                         !ADDED.contains(&table.name)
                             && !super::ADDED_SINCE_USAGE.contains(&table.name)
+                            && !table.name.starts_with("session_transcript_")
+                            && !table.name.starts_with("session_diagnostic_")
                     })
                     .collect()
             }),
@@ -1378,7 +1477,11 @@ mod mcp_events_tests {
         target()
             .tables()
             .iter()
-            .filter(|table| super::ADDED_SINCE_USAGE.contains(&table.name))
+            .filter(|table| {
+                super::ADDED_SINCE_USAGE.contains(&table.name)
+                    || table.name.starts_with("session_transcript_")
+                    || table.name.starts_with("session_diagnostic_")
+            })
             .flat_map(|table| {
                 std::iter::once(table.name).chain(table.indexes.iter().map(|index| index.name))
             })
@@ -1642,7 +1745,13 @@ mod mcp_events_tests {
             .collect::<Vec<_>>();
         assert_eq!(after.len(), before.len() + added.len() - removed.len());
         for name in added {
-            let cursor = name == "usage_fact_backfill";
+            let cursor = matches!(
+                name,
+                "usage_fact_backfill"
+                    | "session_transcript_rebuild"
+                    | "session_diagnostic_request"
+                    | "session_diagnostic_request_step_idx"
+            );
             assert_eq!(after[name].len(), usize::from(cursor), "{name}");
         }
         let store = Store::open(&path, Options::core(), target()).unwrap();
@@ -1675,6 +1784,73 @@ mod mcp_events_tests {
     }
 
     #[test]
+    fn diagnostic_migration_refuses_extraneous_index_before_catalog_commit() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let predecessor = Predecessor::ActiveTranscript;
+        let catalog = predecessor.catalog().unwrap();
+        Store::initialize(&path, Options::core(), catalog, identity())
+            .unwrap()
+            .shutdown()
+            .unwrap();
+        let database = Database::open(&path).unwrap();
+        let tx = database.begin_write().unwrap();
+        tx.open_table(definition("session_diagnostic_request_sample_idx"))
+            .unwrap()
+            .insert(b"unexpected".as_slice(), b"orphan".as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(
+            super::migrate(&database, predecessor, None).is_err(),
+            "conversion accepted extra diagnostic index entry"
+        );
+        assert_eq!(
+            super::stored_manifest(&database.begin_read().unwrap()).unwrap(),
+            catalog.manifest()
+        );
+    }
+
+    #[test]
+    fn migrated_diagnostic_backup_rejects_missing_rows_and_extraneous_indexes() {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        seed(&path);
+        let predecessor = Predecessor::BeforeMcpEvents;
+        assert_eq!(run(&path).unwrap(), Outcome::Upgraded(predecessor));
+        let before = ReadOnlyDatabase::open(backup::upgrade_path(&path)).unwrap();
+        let after = Database::open(&path).unwrap();
+        let verify = || {
+            super::migrated_rows(
+                &before.begin_read().unwrap(),
+                &after.begin_read().unwrap(),
+                predecessor,
+                target(),
+                super::decimal::Budget::default(),
+            )
+        };
+        verify().unwrap();
+        let tx = after.begin_write().unwrap();
+        tx.open_table(definition("session_diagnostic_message_skill_idx"))
+            .unwrap()
+            .insert(b"extra".as_slice(), b"unexpected".as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(verify().is_err());
+        let tx = after.begin_write().unwrap();
+        tx.open_table(definition("session_diagnostic_message_skill_idx"))
+            .unwrap()
+            .remove(b"extra".as_slice())
+            .unwrap();
+        tx.open_table(definition("session_diagnostic_request"))
+            .unwrap()
+            .pop_first()
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(verify().is_err());
+    }
+
+    #[test]
     fn migrated_backup_requires_exact_initial_transcript_rebuild_marker() {
         use crate::session::{TranscriptRebuild, TranscriptRebuildTable};
 
@@ -1700,6 +1876,7 @@ mod mcp_events_tests {
                 &before.begin_read().unwrap(),
                 &after.begin_read().unwrap(),
                 predecessor,
+                target(),
                 super::decimal::Budget::default(),
             )
         };
@@ -1877,7 +2054,12 @@ mod mcp_events_tests {
 
     #[test]
     fn current_and_additive_predecessors_attach_no_legacy_row_converters() {
-        for predecessor in [Predecessor::UsageFacts, Predecessor::ProviderQuota] {
+        for predecessor in [
+            Predecessor::UsageFacts,
+            Predecessor::ProviderQuota,
+            Predecessor::ActiveTranscript,
+            Predecessor::SessionDiagnostics,
+        ] {
             for table in target().tables() {
                 assert!(
                     predecessor.converter(table.name).is_none(),

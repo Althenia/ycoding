@@ -119,11 +119,16 @@ export async function startRelayCore(options: RelayCoreOptions) {
     newID: () => crypto.randomUUID(),
     scheduleProtocol: armProtocolTimer,
     send: (connectionID, bytes) => transmit(connectionID, legs.get(connectionID)?.carrier.send(bytes) ?? []),
-    sendTrack: (connectionID, requestID, bytes, sendOptions) =>
-      transmit(connectionID, legs.get(connectionID)?.carrier.sendOnTrack(requestID, bytes, sendOptions) ?? []),
+    sendTrack: (connectionID, requestID, bytes, sendOptions) => {
+      const leg = legs.get(connectionID)
+      if (!leg || leg.carrier.ended) return false
+      transmit(connectionID, leg.carrier.sendOnTrack(requestID, bytes, sendOptions))
+      return true
+    },
     subscribeTrack: (connectionID, track) => {
-      const subscribed = legs.get(connectionID)?.carrier.subscribe(track)
-      if (!subscribed) return undefined
+      const leg = legs.get(connectionID)
+      if (!leg || leg.carrier.ended) return undefined
+      const subscribed = leg.carrier.subscribe(track, true)
       transmit(connectionID, subscribed.send)
       return subscribed.requestID
     },

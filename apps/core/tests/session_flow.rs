@@ -644,7 +644,7 @@ fn flow_worker() {
 // The process dies right after the tool result commits and before the next provider
 // request: the committed mutation must stay the only one.
 async fn mutation_arm(world: &flow::World, endpoint: &str, marker: &std::path::Path) -> i32 {
-    world.client.observe_events(|events| {
+    world.client.observe_projections(|_, _, events, _| {
         if events
             .iter()
             .any(|event| event.type_.as_str() == Some("session.tool.success.1"))
@@ -781,7 +781,7 @@ async fn blocker_restart(world: &flow::World, endpoint: &str) -> i32 {
         "the restart settles the child as {state}"
     );
     let (ended, steps) = async_channel::unbounded();
-    world.client.observe_events(move |events| {
+    world.client.observe_projections(move |_, _, events, _| {
         for event in events {
             if event.type_.as_str() == Some("session.step.ended.1") {
                 let _ = ended.try_send(());
@@ -1246,28 +1246,50 @@ async fn test011_same_and_different_session_interleaving_real_runners() {
 #[compio::test]
 async fn test012_settlement_table_exactly_one_terminal_per_step() {
     // Malformed / read failure: the provider stream cannot be read as events.
-    for replies in [
-        vec![Reply::Status(200, MALFORMED)],
-        vec![Reply::Truncated(TEXT_HEAD, "data: [DONE]\n\n")],
+    struct Immediate;
+    impl ycoding_core::session::runner::Clock for Immediate {
+        fn now(&self) -> i64 {
+            10
+        }
+        fn sleep(&self, _: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+    for (replies, steps, attempts) in [
+        (
+            vec![Reply::Status(200, MALFORMED), Reply::Status(200, MALFORMED)],
+            2,
+            2,
+        ),
+        (
+            (0..10)
+                .map(|_| Reply::Truncated(TEXT_HEAD, "data: [DONE]\n\n"))
+                .collect(),
+            1,
+            10,
+        ),
     ] {
         let root = Root::new();
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
         let (endpoint, requests, server) = server_replies(replies).await;
-        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
-        assert!(coordinator.run(&sid("ses_one")).await.is_err());
-        requests.recv().await.unwrap();
-        assert!(
-            requests.try_recv().is_err(),
-            "only a context overflow earns a second physical attempt"
-        );
+        let coordinator = Coordinator::new(Arc::new(local_clock(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(Immediate),
+        )));
+        let outcome = coordinator.run(&sid("ses_one")).await;
+        assert_eq!(outcome.is_err(), steps == 1, "{outcome:?}");
+        assert_eq!(requests.len(), attempts);
         let types = event_types(&store, "ses_one");
-        assert_eq!(count(&types, "session.step.started"), 1);
-        assert_eq!(
-            count(&types, "session.step.ended") + count(&types, "session.step.failed"),
-            1
-        );
+        let settlements = types
+            .iter()
+            .filter_map(|name| name.strip_prefix("session.step."))
+            .filter(|name| matches!(*name, "started.1" | "ended.1" | "failed.1"))
+            .collect::<Vec<_>>();
+        assert_eq!(settlements, ["started.1", "failed.1"].repeat(steps));
         server.await.unwrap();
         coordinator.shutdown().await.unwrap();
     }

@@ -239,6 +239,7 @@ export class Connection {
   private transferAbortNegotiated = false
   private ledgers: Map<LedgerClass, Ledger>
   private trackLedgers = new Map<string, TrackState>()
+  private dynamicSendBytes = 0
   private trackRotations: (string | undefined)[] = [undefined, undefined, undefined, undefined]
   private sendWindows: Map<LedgerClass, number>
   private rates: Rate[] = []
@@ -1440,8 +1441,7 @@ export class Connection {
             : undefined,
       }
       if (trackID !== undefined && kind !== LedgerClass.TINY) {
-        if (exactBytes > this.classWindowCap(kind) - this.totalHandedBytes(kind))
-          return this.close(FailureCategory.LIMIT)
+        if (exactBytes > this.sendAvailable(kind)) return this.close(FailureCategory.LIMIT)
         const trackLedger = this.ensureTrackLedger(trackID, kind)
         if (exactBytes > trackLedger.window - trackLedger.handedBytes) return this.close(FailureCategory.LIMIT)
         trackLedger.sentOrdinal++
@@ -1453,7 +1453,7 @@ export class Connection {
         if (
           this.tracksEnabled &&
           kind !== LedgerClass.TINY &&
-          exactBytes > this.classWindowCap(kind) - this.totalHandedBytes(kind)
+          exactBytes > this.sendAvailable(kind)
         )
           return this.close(FailureCategory.LIMIT)
         const ledger = this.ledgers.get(kind)!
@@ -1472,6 +1472,11 @@ export class Connection {
       }
     }
     if (!kind) this.reservation.release(token.reservedBytes)
+    if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "credit") {
+      const credit = token.frame.body.value.kind.value
+      const ledger = credit.trackId ? this.trackLedgers.get(credit.trackId)?.ledgers : this.ledgers
+      if (!credit.transferId) ledger?.get(credit.ledger)?.granted(credit.consumedThrough)
+    }
     if (token.frame.body.case === "hello") this.helloHanded = true
     if (token.frame.body.case === "control" && token.frame.body.value.kind.case === "cancel") this.pendingCancels--
     const mutation = this.mutation(token.frame)
@@ -1586,6 +1591,7 @@ export class Connection {
   snapshot(): ConnectionSnapshot | undefined {
     if (
       this.phase !== "established" ||
+      this.dynamicSendBytes ||
       this.queue.length ||
       this.prepared ||
       this.pendingPong !== undefined ||
@@ -1812,6 +1818,7 @@ export class Connection {
     const httpReleased = [...this.httpSending.keys()].flatMap((id) => this.releaseHttpBulk(id))
     this.reservation.release(this.assetMetadataRetainedBytes + this.relayInterestRetainedBytes)
     this.phase = "closed"
+    this.dynamicSendBytes = 0
     this.httpCredits.clear()
     this.incoming.forEach((token) => this.reservation.release(token.byteLength))
     this.incoming.clear()
@@ -1886,6 +1893,35 @@ export class Connection {
     return [...decisions, ...this.flushCredits(now)]
   }
 
+  reserveDynamicSend(bytes: number): boolean {
+    if (this.phase !== "established" || !this.tracksEnabled || !Number.isSafeInteger(bytes) || bytes < 1) return false
+    const kind = LedgerClass.EVENT
+    const prepared = this.prepared && this.classify(this.prepared.record.frame) === kind ? this.prepared.record.bytes : 0
+    if (bytes > this.sendAvailable(kind) - prepared) return false
+    this.dynamicSendBytes += bytes
+    return true
+  }
+
+  releaseDynamicSend(bytes: number): void {
+    if (this.phase === "closed") return
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.dynamicSendBytes) throw new Error("dynamic send reservation")
+    this.dynamicSendBytes -= bytes
+  }
+
+  admitDynamicEvent(trackID: string, ordinal: bigint, bytes: number): boolean {
+    if (this.phase !== "established" || !this.tracksEnabled || !trackID.startsWith("delivery:") ||
+      !Number.isSafeInteger(bytes) || bytes < 1 || bytes > this.budgets.eventBatchBytes) return false
+    const kind = LedgerClass.EVENT
+    const ledger = this.trackLedgers.get(trackID)?.ledgers.get(kind)
+    if (ordinal !== (ledger?.receivedOrdinal ?? 0n) + 1n ||
+      bytes > this.trackWindowCap(kind) - (ledger?.outstandingBytes ?? 0) ||
+      bytes > this.classWindowCap(kind) - this.totalOutstandingReceivedBytes(kind)) return false
+    const target = ledger ?? this.ensureTrackLedger(trackID, kind)
+    target.receivedOrdinal = ordinal
+    target.received.push({ ordinal, charge: bytes, bytes: 0, time: this.now, consumed: false })
+    return true
+  }
+
   consumeTrack(
     trackID: string,
     kind: LedgerClass,
@@ -1904,6 +1940,21 @@ export class Connection {
           : 0n
     if (ord < 1n) return this.close(FailureCategory.MALFORMED)
     const existing = this.trackLedgers.get(trackID)?.ledgers.get(kind)
+    if (kind === LedgerClass.EVENT && trackID.startsWith("delivery:")) {
+      if (ord <= (existing?.consumed ?? 0n)) return decisions
+      if (ord > (existing?.receivedOrdinal ?? 0n) && !this.admitDynamicEvent(trackID, ord, bytes ?? 0))
+        return [...decisions, { type: "trackStalled", trackID }]
+      const ledger = this.ensureTrackLedger(trackID, kind)
+      for (const item of ledger.received) {
+        if (item.ordinal > ord) break
+        if (item.consumed) continue
+        item.consumed = true
+        ledger.grantBytes += item.charge
+      }
+      ledger.consumed = ord
+      ledger.grantTime ??= now
+      return [...decisions, ...this.flushCredits(now)]
+    }
     if (existing && existing.receivedOrdinal > 0n) {
       const freed = existing.consume(ord, now)
       if (freed === undefined) return this.close(FailureCategory.MALFORMED)
@@ -1931,15 +1982,20 @@ export class Connection {
       if ((incoming && !incoming.complete) || this.outgoingTransfers.has(id))
         decisions.push(...this.cancelTransfer(id, now))
     }
+    const belongs = (record: Queued) => {
+      const body = record.frame.body
+      return record.trackID === trackID ||
+        (body.case === "control" && body.value.kind.case === "credit" && body.value.kind.value.trackId === trackID)
+    }
     let released = 0
     this.queue = this.queue.filter((record) => {
-      if (record.trackID !== trackID) return true
+      if (!belongs(record)) return true
       released += record.bytes
       if (record.forwarded)
         decisions.push({ type: "eventBatchReleased", ticket: record.ticket!, consumed: false })
       return false
     })
-    if (this.prepared?.record.trackID === trackID) {
+    if (this.prepared && belongs(this.prepared.record)) {
       released += this.prepared.record.bytes
       if (this.prepared.record.forwarded)
         decisions.push({ type: "eventBatchReleased", ticket: this.prepared.record.ticket!, consumed: false })
@@ -2931,13 +2987,13 @@ export class Connection {
         if (track?.stalled) return false
         const trackLedger = track?.ledgers.get(kind)
         const trackAvail = trackLedger ? trackLedger.window - trackLedger.handedBytes : this.trackWindowCap(kind)
-        const aggAvail = this.classWindowCap(kind) - this.totalHandedBytes(kind) - httpBulk
+        const aggAvail = this.sendAvailable(kind) - httpBulk
         return record.bytes <= trackAvail && record.bytes <= aggAvail
       }
       if (
         this.tracksEnabled &&
         kind !== LedgerClass.TINY &&
-        record.bytes > this.classWindowCap(kind) - this.totalHandedBytes(kind) - httpBulk
+        record.bytes > this.sendAvailable(kind) - httpBulk
       )
         return false
       return record.bytes <= this.sendWindows.get(kind)! - this.ledgers.get(kind)!.handedBytes - httpBulk
@@ -3051,6 +3107,11 @@ export class Connection {
     const maxPieces = Math.floor(window / pieceCap)
     const targetPieces = maxPieces >= 4 ? Math.max(Math.floor(maxPieces / 2) + 1, 3) : maxPieces
     return Math.max(base, targetPieces * this.budgets.pieceBytes)
+  }
+
+  private sendAvailable(kind: LedgerClass) {
+    const dynamic = kind === LedgerClass.EVENT ? this.dynamicSendBytes : 0
+    return this.classWindowCap(kind) - this.totalHandedBytes(kind) - dynamic
   }
 
   private totalHandedBytes(kind: LedgerClass) {

@@ -4,14 +4,10 @@ use std::{
     ops::{Bound, RangeBounds},
     sync::{Arc, Mutex},
 };
-use ycoding_schema::{
-    DomainDecode, DomainEncode, LosslessString, model, session,
-    session_cache_diagnostics::GenerationSpeedHistory, session_message, stringify_json,
-};
+use ycoding_schema::{DomainDecode, LosslessString, session, session_message, stringify_json};
 use ycoding_store::{
-    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    Client, Error, IndexOrder, IndexQuery, Snapshot, TableSpec, Write,
     analytics::operations::{self, Metric, Outcome},
-    resources::RequestTable,
     session::{
         ContextStateTable, Event, JobTable, MessageTable, SessionTable, TranscriptBodyTable,
         TranscriptCheckpoint, TranscriptCheckpointTable, TranscriptEpoch, TranscriptEpochTable,
@@ -20,7 +16,6 @@ use ycoding_store::{
         transcript::{self as stored, CHECKPOINT, MESSAGE, NOTICE},
         transcript_row_key,
     },
-    tuple_key,
 };
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -30,7 +25,6 @@ const RESTORE_MESSAGES: usize = 32;
 #[derive(Default)]
 pub(super) struct Cache {
     windows: Mutex<Windows>,
-    speed: Mutex<BTreeMap<Vec<u8>, GenerationSpeedHistory>>,
 }
 
 type WindowKey = (Vec<u8>, usize, Option<i64>);
@@ -64,6 +58,7 @@ pub(super) struct Window {
     pub(super) cursors: Vec<String>,
     pub(super) revisions: Vec<String>,
     messages: Option<Vec<Arc<session_message::Info>>>,
+    checkpoint_job: Option<Vec<u8>>,
 }
 
 impl Window {
@@ -104,6 +99,7 @@ impl Window {
             cursors,
             revisions,
             messages: None,
+            checkpoint_job: floor.checkpoint.map(|row| key(&row.job_id)),
         })
     }
 
@@ -166,49 +162,6 @@ impl Window {
 }
 
 impl Cache {
-    pub(super) fn speed(
-        &self,
-        snapshot: &Snapshot,
-        id: &session::Id,
-        model: &model::Ref,
-        boundary_assistant: Option<&LosslessString>,
-    ) -> Result<Option<GenerationSpeedHistory>, Error> {
-        let key = snapshot.table_version::<RequestTable>().map(|version| {
-            let selected = LosslessString::from(stringify_json(&model.encode()));
-            tuple_key(&[
-                KeyPart::String(id.as_lossless()),
-                KeyPart::String(&selected),
-                boundary_assistant.map_or(KeyPart::Null, KeyPart::String),
-                KeyPart::U64(version),
-            ])
-        });
-        if let Some(key) = &key
-            && let Some(speed) = self
-                .speed
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(key)
-                .cloned()
-        {
-            return Ok(Some(speed));
-        }
-        let before = boundary_assistant
-            .map(|assistant| super::provider_request::newest_step_of(snapshot, id, assistant))
-            .transpose()?
-            .map(|request| request.map_or(1, |request| request.request + 1));
-        let mut rows = super::provider_request::recent_steps_in(snapshot, id, Some(model), before)?;
-        rows.push((model.clone(), None));
-        let speed = super::diagnostics::generation_speed(&rows);
-        if let (Some(key), Some(speed)) = (key, &speed) {
-            let mut cache = self.speed.lock().unwrap_or_else(|error| error.into_inner());
-            if cache.len() >= 128 {
-                cache.pop_first();
-            }
-            cache.insert(key, speed.clone());
-        }
-        Ok(speed)
-    }
-
     pub(super) fn observe(&self, position: u64, tables: &[&str], keys: &[(&str, Vec<u8>)]) {
         let mut windows = self
             .windows
@@ -223,13 +176,16 @@ impl Cache {
             windows.entries.clear();
             windows.bytes = 0;
         }
-        if tables.contains(&JobTable::NAME) {
-            for entry in windows.entries.values_mut() {
-                entry.stale = true;
-            }
-        }
         for (table, key) in keys {
             let (owner, retire) = match *table {
+                JobTable::NAME => {
+                    for entry in windows.entries.values_mut() {
+                        if entry.page.checkpoint_job.as_ref() == Some(key) {
+                            entry.stale = true;
+                        }
+                    }
+                    continue;
+                }
                 TranscriptRowTable::NAME => (
                     key.split_last_chunk::<{ 2 * (1 + size_of::<i64>()) }>()
                         .expect("transcript key includes kind and sequence")

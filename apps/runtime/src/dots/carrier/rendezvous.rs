@@ -17,7 +17,33 @@ pub const KEEPALIVE_INTERVAL_MS: u64 = 30_000;
 pub const PONG_TIMEOUT_MS: u64 = 60_000;
 pub const WRITE_TIMEOUT_MS: u64 = 60_000;
 pub const CONNECT_TIMEOUT_MS: u64 = 10_000;
-pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = super::relay_wire::MAX_WEBSOCKET_MESSAGE_BYTES;
+const OUTGOING_FRAMES: usize = 128;
+const DATA_FRAMES: usize = OUTGOING_FRAMES - relay::MAX_PENDING_VALIDATIONS;
+type OutgoingFrame = (Box<[u8]>, Option<maitake_sync::semaphore::OwnedPermit>);
+
+fn output_queue() -> (relay::Output, async_channel::Receiver<OutgoingFrame>) {
+    let (output, outgoing) = async_channel::bounded(OUTGOING_FRAMES);
+    let slots = Arc::new(maitake_sync::Semaphore::new(DATA_FRAMES));
+    let send: relay::Output = Arc::new(move |delivery, bytes| {
+        let output = output.clone();
+        let slots = slots.clone();
+        Box::pin(async move {
+            if bytes.len() > MAX_MESSAGE_BYTES {
+                return Err(());
+            }
+            let bytes = bytes.into_boxed_slice();
+            match delivery {
+                relay::Delivery::Data => {
+                    let slot = slots.acquire_owned(1).await.map_err(|_| ())?;
+                    output.send((bytes, Some(slot))).await.map_err(|_| ())
+                }
+                relay::Delivery::Control => output.try_send((bytes, None)).map_err(|_| ()),
+            }
+        })
+    });
+    (send, outgoing)
+}
 
 pub fn socket_config() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -96,15 +122,18 @@ async fn waiting(deadline: &mut Pending<'_>) {
     }
 }
 
-async fn write(socket: &mut Socket, message: Message) -> Result<(), ()> {
-    match ycoding_core::exec::timeout(
-        Duration::from_millis(WRITE_TIMEOUT_MS),
-        SinkExt::<Message>::send(socket, message),
-    )
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        _ => Err(()),
+async fn write(socket: &mut Socket, message: Option<Message>, clock: &dyn Clock) -> Result<(), ()> {
+    let write = async {
+        match message {
+            Some(message) => socket.send(message).await,
+            None => SinkExt::<Message>::flush(socket).await,
+        }
+    };
+    let mut write = std::pin::pin!(write.fuse());
+    let mut deadline = clock.sleep_until(clock.now() + WRITE_TIMEOUT_MS).fuse();
+    futures_util::select_biased! {
+        result = write => result.map_err(|_| ()),
+        _ = deadline => Err(()),
     }
 }
 
@@ -157,10 +186,8 @@ pub async fn serve(
         Some(Ok(socket)) => socket,
     };
     let connected_at = clock.now();
-    let (output, outgoing) = async_channel::unbounded::<Vec<u8>>();
-    let carrier = relay::Carrier::new(carrier(Arc::new(move |bytes| {
-        output.try_send(bytes).map_err(|_| ())
-    })));
+    let (output, outgoing) = output_queue();
+    let carrier = relay::Carrier::new(carrier(output));
     let mut next_ping = clock.sleep_until(connected_at + KEEPALIVE_INTERVAL_MS);
     let mut pong_deadline: Pending<'_> = None;
     let mut tick_pending = false;
@@ -168,7 +195,7 @@ pub async fn serve(
     enum Event {
         Cancelled,
         Message(Option<Result<Message, SocketError>>),
-        Outgoing(Vec<u8>),
+        Outgoing(Box<[u8]>),
         PingTick,
         PongTimeout,
     }
@@ -179,7 +206,7 @@ pub async fn serve(
             let mut send_next = std::pin::pin!(
                 async {
                     match outgoing.recv().await {
-                        Ok(bytes) => bytes,
+                        Ok((bytes, _)) => bytes,
                         Err(_) => std::future::pending().await,
                     }
                 }
@@ -195,60 +222,54 @@ pub async fn serve(
                 _ = pong => Event::PongTimeout,
             }
         };
-        match event {
+        let message = match event {
             Event::Cancelled => {
                 stopped = true;
                 break;
             }
             Event::Message(message) => match message {
-                Some(Ok(Message::Binary(bytes))) => carrier.handle(&bytes),
-                Some(Ok(Message::Ping(_))) => {
-                    if SinkExt::<Message>::flush(&mut socket).await.is_err() {
-                        break;
-                    }
+                Some(Ok(Message::Binary(bytes))) => {
+                    carrier.handle(&bytes);
+                    continue;
                 }
+                Some(Ok(Message::Ping(_))) => None,
                 Some(Ok(Message::Pong(_))) => {
-                    if pong_deadline.take().is_some() && tick_pending {
-                        tick_pending = false;
-                        if write(&mut socket, Message::Ping(Default::default()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        pong_deadline = Some(clock.sleep_until(clock.now() + PONG_TIMEOUT_MS));
+                    if pong_deadline.take().is_none() || !tick_pending {
+                        continue;
                     }
+                    tick_pending = false;
+                    Some(Message::Ping(Default::default()))
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => continue,
             },
-            Event::Outgoing(bytes) => {
-                if write(&mut socket, Message::Binary(bytes.into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            Event::Outgoing(bytes) => Some(Message::Binary(bytes.into())),
             Event::PingTick => {
                 next_ping = clock.sleep_until(clock.now() + KEEPALIVE_INTERVAL_MS);
                 if pong_deadline.is_some() {
                     tick_pending = true;
-                } else {
-                    if write(&mut socket, Message::Ping(Default::default()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    pong_deadline = Some(clock.sleep_until(clock.now() + PONG_TIMEOUT_MS));
+                    continue;
                 }
+                Some(Message::Ping(Default::default()))
             }
             Event::PongTimeout => break,
+        };
+        let ping = matches!(message, Some(Message::Ping(_)));
+        match until(cancel, write(&mut socket, message, clock.as_ref())).await {
+            None => {
+                stopped = true;
+                break;
+            }
+            Some(Err(())) => break,
+            Some(Ok(())) if ping => {
+                pong_deadline = Some(clock.sleep_until(clock.now() + PONG_TIMEOUT_MS));
+            }
+            Some(Ok(())) => {}
         }
     }
     let connected_ms = clock.now().saturating_sub(connected_at);
     let _ = ended.send_replace(true);
+    outgoing.close();
     let mut failures = Vec::new();
     if let Err(error) = carrier.close().await {
         failures.push(CleanupFailure::Relay(error));

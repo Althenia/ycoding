@@ -9,7 +9,10 @@ use std::{
 };
 use ycoding_core::{
     job::{self, Status},
-    platform::shell::Shell,
+    platform::{
+        process::{GroupSystem, NativeGroupSystem},
+        shell::{MemoryProbe, MemorySampleFuture, Shell},
+    },
     resources::config::{Configuration, LoadOptions, Roots},
     tools::{
         builtin::shell::{AUTO_BACKGROUND, Deliver, JobShells, NoticeFuture, ShellTool},
@@ -36,6 +39,18 @@ struct Harness {
 
 impl Harness {
     async fn new(auto_background: Duration) -> Self {
+        Self::with_system(auto_background, Arc::new(NativeGroupSystem)).await
+    }
+
+    async fn with_system(auto_background: Duration, system: Arc<dyn GroupSystem>) -> Self {
+        Self::with_probes(auto_background, system, None).await
+    }
+
+    async fn with_probes(
+        auto_background: Duration,
+        system: Arc<dyn GroupSystem>,
+        probe: Option<Arc<dyn MemoryProbe>>,
+    ) -> Self {
         let fixture = ToolFixture::new();
         fixture.authority.session("ses_tool", None, 0, false, None);
         let store = ycoding_store::Store::disposable(
@@ -56,11 +71,14 @@ impl Harness {
             })
             .unwrap(),
         );
-        let shell = Arc::new(
-            Shell::new(&roots, fixture.root.clone(), "project", store.client())
-                .await
-                .unwrap(),
-        );
+        let shell = Shell::new(&roots, fixture.root.clone(), "project", store.client())
+            .await
+            .unwrap()
+            .with_process_system(system);
+        let shell = Arc::new(match probe {
+            Some(probe) => shell.with_memory_probe(probe),
+            None => shell,
+        });
         let jobs = job::Jobs::new();
         let delivered = Delivered::default();
         let gate = Arc::new(Mutex::new(None::<Arc<WaitQueue>>));
@@ -292,6 +310,92 @@ async fn a_completion_notice_for_a_deleted_session_is_discarded_without_keeping_
     until(|| (shell_rows(&harness.store) == 0).then_some(())).await;
     assert_eq!(harness.delivered.lock().unwrap().len(), 1);
     harness.finish().await;
+}
+
+#[compio::test]
+async fn ownership_retry_dead_probe_failure_owes_only_the_gated_error_notice() {
+    #[derive(Debug)]
+    struct Denied;
+    impl MemoryProbe for Denied {
+        fn sample(&self, _: u32) -> MemorySampleFuture<'_> {
+            Box::pin(async { Err(std::io::Error::from_raw_os_error(libc::EACCES)) })
+        }
+    }
+    let harness = Harness::with_probes(
+        AUTO_BACKGROUND,
+        Arc::new(NativeGroupSystem),
+        Some(Arc::new(Denied)),
+    )
+    .await;
+    let gate = Arc::new(WaitQueue::new());
+    *harness.gate.lock().unwrap() = Some(gate.clone());
+    harness.call(serde_json::json!({"command":"exec sleep 15", "background":true, "memory_limit_mb":100})).await;
+    until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
+    let status = harness.job().unwrap().status;
+    let outstanding = harness.outstanding();
+    let rows = shell_rows(&harness.store);
+    let running = harness.shell.list();
+    gate.wake();
+    until(|| (!harness.outstanding() && shell_rows(&harness.store) == 0).then_some(())).await;
+    let delivered = harness.delivered.lock().unwrap().clone();
+    harness.finish().await;
+    assert!(running.is_empty());
+    assert!(outstanding);
+    assert_eq!(rows, 1);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&synthetic(&delivered[0].1).2).unwrap()["state"],
+        "error"
+    );
+    assert_eq!(
+        status,
+        Status::Completed,
+        "dead shell still marked running during delivery"
+    );
+}
+
+#[compio::test]
+async fn ownership_background_cleanup_error_does_not_complete_the_live_job() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ycoding_core::platform::process::{KillSignal, Members};
+
+    #[derive(Debug, Default)]
+    struct Observation(AtomicBool);
+
+    impl GroupSystem for Observation {
+        fn read(&self, pid: u32, grouped: bool) -> Members<'_> {
+            if grouped && self.0.load(Ordering::Acquire) {
+                return Box::pin(async { Err(std::io::Error::from_raw_os_error(libc::EPERM)) });
+            }
+            NativeGroupSystem.read(pid, grouped)
+        }
+
+        fn signal(&self, target: i32, signal: KillSignal) -> std::io::Result<()> {
+            assert!(!self.0.load(Ordering::Acquire));
+            NativeGroupSystem.signal(target, signal)
+        }
+    }
+
+    let system = Arc::new(Observation::default());
+    let harness = Harness::with_system(AUTO_BACKGROUND, system.clone()).await;
+    harness
+        .call(serde_json::json!({"command":"exec sleep 30", "background":true}))
+        .await;
+    let id = harness.shell.list().pop().unwrap().id;
+    system.0.store(true, Ordering::Release);
+    harness.shell.timeout(&id, 1).await.unwrap();
+    until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
+    let status = harness.job().unwrap().status;
+    let outstanding = harness.outstanding();
+    let rows = shell_rows(&harness.store);
+    system.0.store(false, Ordering::Release);
+    harness.shell.remove(&id).await.unwrap();
+    until(|| (!harness.outstanding()).then_some(())).await;
+    assert_eq!(harness.delivered.lock().unwrap().len(), 1);
+    harness.finish().await;
+    assert_eq!(status, Status::Running);
+    assert!(outstanding);
+    assert_eq!(rows, 1);
 }
 
 #[compio::test]

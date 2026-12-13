@@ -57,6 +57,8 @@ The TUI resolves a lost autonomy reply by checking the requested stored settings
 
 ## Restart
 
+Shell recovery verifies process ownership and settlement before changing the ledger. Permission failures do not establish exit. Current macOS records retain fractional start times; older entries have only whole-second precision.[^runtime-doc]
+
 After a restart the YCoding runtime settles interrupted executions as history without replaying provider requests or tool calls; in managed service mode, active root Goals run one goal-decision inspection pass and receive one restart continuation from projected history under the owner-resume gates.[^arch-doc] YCoding startup also wakes a Project member that has eligible admitted input, while other admitted inputs wait for the next wake.[^arch-doc]
 
 ## Current Behavior and Proposals

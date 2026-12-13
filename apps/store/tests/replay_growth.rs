@@ -111,6 +111,7 @@ fn retained_snapshot_during_reconnect_replay() {
         latencies[latencies.len() / 2],
         latencies[latencies.len() * 95 / 100]
     );
+    assert!(store.drain_observers(std::time::Duration::from_secs(5)));
     assert_eq!(event_count.load(Ordering::Relaxed), events.len());
     let expected = held
         .scan::<EventTable>(Bound::Unbounded, Bound::Unbounded, 100)

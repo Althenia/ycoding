@@ -13,6 +13,8 @@ use std::{
     thread::JoinHandle,
 };
 
+const MAX_COMPOSITIONS: usize = 64;
+
 type CompositionJob = Box<dyn FnOnce() + Send + 'static>;
 type Erased = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -34,6 +36,15 @@ impl Drop for Inbox {
 #[derive(Clone)]
 struct CompositionHandle {
     jobs: async_channel::Sender<CompositionJob>,
+    admission: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct Permit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Owns a lifetime-erased `block_on` future. It drops the future before it signals the waiting
@@ -65,6 +76,16 @@ impl CompositionHandle {
         F: Future + Send,
         F::Output: Send,
     {
+        let admission = self.admission.clone();
+        if admission
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_COMPOSITIONS).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(unavailable("composition overloaded"));
+        }
+        let permit = Permit(admission);
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let mut outcome: Option<std::thread::Result<F::Output>> = None;
         let outcome_ptr = (&mut outcome as *mut Option<std::thread::Result<F::Output>>) as usize;
@@ -83,7 +104,11 @@ impl CompositionHandle {
             done: done_tx,
         };
         let job: CompositionJob = Box::new(move || {
-            compio::runtime::spawn(completion.run()).detach();
+            compio::runtime::spawn(async move {
+                let _permit = permit;
+                completion.run().await;
+            })
+            .detach();
         });
         if let Err(rejected) = self.jobs.try_send(job) {
             drop(rejected);
@@ -272,8 +297,11 @@ impl Composition {
         let source = inputs.clone();
         let owners = maintainers.clone();
         let signal = wake.clone();
-        let (jobs_tx, jobs_rx) = async_channel::unbounded::<CompositionJob>();
-        let handle = CompositionHandle { jobs: jobs_tx };
+        let (jobs_tx, jobs_rx) = async_channel::bounded::<CompositionJob>(MAX_COMPOSITIONS);
+        let handle = CompositionHandle {
+            jobs: jobs_tx,
+            admission: Arc::default(),
+        };
         let worker_handle = handle.clone();
         let task = std::thread::Builder::new()
             .name("ycoding-composition".into())
@@ -1105,8 +1133,15 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn composition_admission_is_bounded() {
+        let composition = Composition::start().unwrap();
+        assert!(composition.handle.jobs.capacity().is_some());
+        composition.close().unwrap();
+    }
+
+    #[test]
     fn closing_composition_releases_queued_callers_while_a_handle_survives() {
-        let (jobs, receiver) = async_channel::unbounded::<CompositionJob>();
+        let (jobs, receiver) = async_channel::bounded::<CompositionJob>(MAX_COMPOSITIONS);
         let inbox = Inbox(receiver);
         let (done, finished) = std::sync::mpsc::sync_channel(1);
         let pending = Completion {

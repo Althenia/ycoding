@@ -1,4 +1,3 @@
-import { fromBinary, isFieldSet } from "@bufbuild/protobuf"
 import {
   Connection,
   MutationClass,
@@ -234,6 +233,8 @@ type EventSubscription = {
   retired: boolean
 }
 type TrackSub = {
+  receiptID?: string
+  through?: bigint
   readonly moqRequestID: number
   readonly track: string
   readonly id: string
@@ -313,11 +314,10 @@ function assembleTrackBatch(owner: Owner, requestID: number, batch: EventBatch) 
   const piece = decodeCompatible(TrackEventFragmentSchema, marker.event.payload)
   const end = piece.offset + piece.data.byteLength
   if (
-    piece.totalBytes > WireLimit.BULK_MESSAGE_BYTES ||
+    piece.totalBytes > owner.connection.budgets.messageBytes ||
     !piece.data.byteLength ||
-    piece.offset % WireLimit.BULK_PIECE_BYTES !== 0 ||
     end > piece.totalBytes ||
-    piece.data.byteLength !== Math.min(WireLimit.BULK_PIECE_BYTES, piece.totalBytes - piece.offset)
+    piece.data.byteLength > owner.connection.budgets.pieceBytes
   ) throw new Error("invalid event fragment extent")
   if (!pending && (piece.offset !== 0 || !owner.trackFragmentBudget.reserve(piece.totalBytes)))
     throw new Error("event fragment budget or position")
@@ -346,7 +346,6 @@ function assembleTrackBatch(owner: Owner, requestID: number, batch: EventBatch) 
   return { batch: { ...batch, events: [record] }, bytes: end }
 }
 
-const deliveryOrdinalField = FrameSchema.fields.find((field) => field.localName === "deliveryOrdinal")!
 const neverWritten = new WeakSet<RemoteRequestOutcome>()
 const readTimedOut: RemoteRequestOutcome = { status: "failed", error: { code: "timeout", message: "The request timed out." } }
 // Track rejection reasons that name a lost or replaced machine connection rather than the Session.
@@ -820,8 +819,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           const sessionID = entry.scope.target.value
           if (typeof sourceEpoch === "string" && sourceEpoch && (snapshotSession === undefined || snapshotSession === sessionID) &&
             (watermarkSession === undefined || watermarkSession === sessionID)) {
-            value.sessionEpochs.set(sessionID, sourceEpoch)
             if (subscription?.requestID === entry.admissionRequestID) {
+              value.sessionEpochs.set(sessionID, sourceEpoch)
               const trackSub = value.trackSubsByID.get(subscription.id)
               if (trackSub) completeTrackHydration(trackSub, sourceEpoch)
               if (!trackSub) {
@@ -829,6 +828,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
                 process(value, value.connection.completeHydration(subscription.id, sourceEpoch, now()))
               }
             } else if (hasPendingAdmission(value, entry.admissionRequestID)) {
+              value.sessionEpochs.set(sessionID, sourceEpoch)
               value.snapshots.set(entry.admissionRequestID, sourceEpoch)
             }
           }
@@ -876,9 +876,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     trackSub.bufferedBytes = 0
     if (options?.unsubscribe && value.carrier && value.socket.readyState === 1)
       write(value, value.carrier.unsubscribe(trackSub.moqRequestID))
-    const shared = [...value.trackSubsByRequest.values()].some((other) => other.track === trackSub.track)
-    if (!shared && value.connection.state !== "closed")
-      process(value, value.connection.resetTrack(trackSub.track, now()))
+    const shared = [...value.trackSubsByRequest.values()].some((other) => other.receiptID === trackSub.receiptID)
+    if (trackSub.receiptID && !shared && value.connection.state !== "closed")
+      process(value, value.connection.resetTrack(trackSub.receiptID, now()))
     trackSub.subscription.ended = true
     if (options?.notify && !trackSub.subscription.withdrawals && !trackSub.subscription.retired)
       handlers.onSubscriptionLost?.(trackSub.sessionID, trackSub.id, options.detail)
@@ -960,7 +960,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (!currentOwner(value)) return
     process(value, value.connection.advance(now()))
     pump(value)
-    if (currentOwner(value)) value.cancelTick = schedule(() => tick(value), 25)
+    if (!currentOwner(value)) return
+    const deadline = value.connection.nextDeadline()
+    const delay = deadline === undefined ? 25 : Math.max(1, Math.min(25, deadline - now()))
+    value.cancelTick = schedule(() => tick(value), delay)
   }
   const enqueuePriority = (value: Owner) => {
     const body: Frame["body"] = {
@@ -1160,46 +1163,58 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (!trackSub && !isIndex) return
       let decoded: Frame
       try {
-        decoded = fromBinary(FrameSchema, trackFrame.bytes)
+        decoded = decodeCompatible(FrameSchema, trackFrame.bytes)
       } catch {
-        if (trackSub)
+        if (trackSub && trackFrame.subgroup === 0)
           removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "malformed_track_frame" } })
         return
       }
-      if (
-        trackFrame.subgroup === 0 &&
-        isFieldSet(decoded, deliveryOrdinalField) &&
-        decoded.deliveryOrdinal > 0n
-      ) {
-        process(
-          value,
-          value.connection.consumeTrack(
-            trackFrame.track,
-            LedgerClass.EVENT,
-            Number(decoded.deliveryOrdinal),
-            now(),
-            trackFrame.bytes.byteLength,
-          ),
-        )
-      }
       if (decoded.body.case === "eventBatch") {
         const incoming = decoded.body.value
+        const reliable = trackFrame.subgroup === 0
+        const keyed = incoming.subscriptionId.startsWith("delivery:")
+        const receiptID = keyed ? incoming.subscriptionId : trackFrame.track
+        const acknowledge = () => {
+          if (!reliable || !currentOwner(value)) return
+          if (trackSub) {
+            if (value.trackSubsByRequest.get(trackFrame.requestID) !== trackSub) return
+            trackSub.receiptID = receiptID
+            trackSub.through = decoded.deliveryOrdinal
+          }
+          process(value, value.connection.consumeTrack(
+            receiptID, LedgerClass.EVENT, decoded.deliveryOrdinal, now(), trackFrame.bytes.byteLength,
+          ))
+        }
         let assembled: ReturnType<typeof assembleTrackBatch>
         try {
+          const revision: number = WireLimit.REVISION
+          if (decoded.revision !== revision || decoded.ledger !== LedgerClass.EVENT) throw new Error("invalid event envelope")
+          if (reliable) {
+            const through = trackSub?.through ?? 0n
+            const wireID = trackFrame.wireRequestID ?? trackFrame.requestID
+            if (decoded.deliveryOrdinal <= through || (trackSub?.receiptID && trackSub.receiptID !== receiptID))
+              throw new Error("event receipt changed")
+            if (keyed && (receiptID !== "delivery:" + wireID || decoded.connectionEpoch !== value.connection.connectionEpoch ||
+              !incoming.sourceEpoch || decoded.deliveryOrdinal !== through + 1n)) throw new Error("event delivery gap")
+          }
           if ((isIndex && incoming.scope?.target.case !== "machine") ||
             (!isIndex && (!trackSub || incoming.scope?.target.case !== "session" ||
               incoming.scope.target.value !== trackSub.sessionID))) throw new Error("event track scope changed")
+          if (keyed && reliable && !value.connection.admitDynamicEvent(receiptID, decoded.deliveryOrdinal, trackFrame.bytes.byteLength))
+            throw new Error("event delivery window exceeded")
+          if (keyed && reliable && trackSub) trackSub.receiptID = receiptID
           assembled = trackFrame.subgroup === 0
             ? assembleTrackBatch(value, trackFrame.requestID, incoming)
             : { batch: incoming, bytes: 0 }
         } catch {
+          if (!reliable) return
           releaseTrackFragment(value, trackFrame.requestID)
           if (trackSub)
             removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "invalid_event_fragment" } })
           else if (value.carrier) write(value, value.carrier.unsubscribe(trackFrame.requestID))
           return
         }
-        if (!assembled) return
+        if (!assembled) return acknowledge()
         const batch = assembled.batch
         const eventBytes = assembled.bytes || trackFrame.bytes.byteLength
         if (isIndex) {
@@ -1225,6 +1240,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
               )
             })
           } catch {
+            if (!reliable) return
             removeTrackSub(value, trackSub, {
               notify: true,
               unsubscribe: true,
@@ -1233,7 +1249,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             return
           }
           if (trackSub.subscription.hydration === "active") {
-            if (trackSub.bufferedBytes + eventBytes > value.connection.budgets.eventQueueBytes) {
+            const budgets = value.connection.budgets
+            if (trackSub.bufferedBytes + eventBytes > budgets.eventQueueBytes || trackSub.buffered.length >= budgets.eventQueueCount) {
               trackSub.buffered.length = 0
               trackSub.bufferedBytes = 0
               trackSub.subscription.hydration = "invalidated"
@@ -1253,9 +1270,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
               handlers.onEvents?.(trackSub.sessionID, events)
           }
         }
+        acknowledge()
       }
-      if (decoded.body.case === "streamEnd" && trackSub && currentOwner(value)) {
-        removeTrackSub(value, trackSub, { notify: true, detail: { reason: "stream_ended" } })
+      if (decoded.body.case !== "eventBatch" && trackFrame.subgroup === 0 && trackSub && currentOwner(value)) {
+        removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "stream_ended" } })
       }
     }
     const receiveFrame = (bytes: Uint8Array) => {
@@ -1396,7 +1414,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         )
           existing.superseded = true
       const started = now()
-      const subscribed = carrier.subscribe(track)
+      const subscribed = carrier.subscribe(track, true)
       const id = `track:${subscribed.requestID}`
       return new Promise((resolve) => {
         let settled = false

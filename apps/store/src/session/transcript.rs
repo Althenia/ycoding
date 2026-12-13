@@ -1,7 +1,7 @@
 use super::{
-    Document, Job, Message, MessageTable, TranscriptBody, TranscriptBodyTable,
-    TranscriptCheckpoint, TranscriptCheckpointTable, TranscriptRetirementTable, TranscriptRow,
-    TranscriptRowTable, transcript_row_key,
+    DiagnosticMessage, DiagnosticMessageTable, Document, Job, Message, MessageTable,
+    TranscriptBody, TranscriptBodyTable, TranscriptCheckpoint, TranscriptCheckpointTable,
+    TranscriptRetirementTable, TranscriptRow, TranscriptRowTable, transcript_row_key,
 };
 use crate::{Error, IndexOrder, IndexQuery, KeyPart, TableSpec, Write, digest::Digest, tuple_key};
 use std::{any::Any, ops::Bound};
@@ -76,15 +76,25 @@ pub(crate) fn message_changed<T: TableSpec>(
 where
     T::Record: 'static,
 {
-    if !tx.registered::<TranscriptRowTable>() {
-        return Ok(());
-    }
     let old = old.and_then(|row| (row as &dyn Any).downcast_ref::<Message>());
     let new = new.and_then(|(row, stored)| {
         (row as &dyn Any)
             .downcast_ref::<Message>()
             .map(|row| (row, stored))
     });
+    if tx.registered::<DiagnosticMessageTable>() {
+        if let Some((row, _)) = new {
+            let projection = DiagnosticMessage::project(row);
+            if old.is_none_or(|old| DiagnosticMessage::project(old) != projection) {
+                DiagnosticMessageTable::put(tx, &projection)?;
+            }
+        } else if let Some(old) = old {
+            tx.delete::<DiagnosticMessageTable>(&MessageTable::primary_key(old))?;
+        }
+    }
+    if !tx.registered::<TranscriptRowTable>() {
+        return Ok(());
+    }
     if let Some(old) = old
         && new.is_none_or(|(new, _)| (new.seq, &new.session_id) != (old.seq, &old.session_id))
     {

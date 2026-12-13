@@ -106,8 +106,8 @@ impl<'a> Step<'a> {
         }
     }
 
-    fn insert(self, store: &Store) {
-        let row = Request {
+    fn row(self) -> Request {
+        Request {
             id: format!("prq_{}_{}", self.session, self.ordinal)
                 .as_str()
                 .into(),
@@ -143,7 +143,11 @@ impl<'a> Step<'a> {
             time_created: self.ordinal,
             usage_anchor: None,
             outcome: None,
-        };
+        }
+    }
+
+    fn insert(self, store: &Store) {
+        let row = self.row();
         store
             .submit(move |tx| RequestTable::insert(tx, &row))
             .unwrap()
@@ -183,6 +187,86 @@ fn tokens(history: &GenerationSpeedHistory) -> Vec<i64> {
         .iter()
         .map(|sample| sample.tokens.get())
         .collect()
+}
+
+#[test]
+fn prepared_diagnostics_keep_sparse_samples_without_loading_source_history() {
+    let store = support::store();
+    timeline(&store, "ses_gen", &tested(), None);
+    store
+        .submit(|tx| {
+            for ordinal in 4..=1030 {
+                let mut step = Step::new("ses_gen", ordinal, "other", 5);
+                match ordinal % 3 {
+                    0 => step.model = other(),
+                    1 => step.source = "title",
+                    _ => step.timing = None,
+                }
+                RequestTable::insert(tx, &step.row())?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let sessions = Service::new(store.client());
+    assert_eq!(tokens(&speed(&sessions, "ses_gen", None)), [100, 200, 400]);
+    let read = store.read_statement(48);
+    let bounded = Service::new(read.client().clone());
+    assert_eq!(
+        tokens(&speed(&bounded, "ses_gen", Some("msg_ses_gen_boundary"))),
+        [100, 200]
+    );
+    for name in ["session_provider_request", "session_message"] {
+        assert_eq!(read.usage().tables.get(name), None, "decoded {name}");
+    }
+}
+
+#[test]
+fn prepared_samples_follow_timing_removal_and_message_replacement() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    timeline(&store, "ses_gen", &tested(), None);
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    let snapshot = || {
+        service
+            .snapshot(&id("ses_gen"), 100, None, &activity)
+            .unwrap()
+    };
+    let before = snapshot();
+    assert_eq!(tokens(&before.generation_speed.unwrap()), [100, 200, 400]);
+    store
+        .submit(|tx| {
+            let mut row = Step::new("ses_gen", 3, "a3", 400).row();
+            row.timing = None;
+            RequestTable::put(tx, &row)?;
+            tx.delete::<RequestTable>(&ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(&"prq_ses_gen_1".into()),
+            ]))?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let after = snapshot();
+    assert_eq!(before.watermark, after.watermark);
+    assert_eq!(tokens(&after.generation_speed.unwrap()), [200]);
+    store.submit(|tx| {
+        for name in ["a0", "a1", "a3"] {
+            let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&format!("msg_ses_gen_{name}").as_str().into())]);
+            let mut row = tx.get::<MessageTable>(&key)?.unwrap();
+            row.data = parse_json(r#"{"time":{"created":1},"agent":"build","model":{"providerID":"local","id":"test"},"content":[]}"#).unwrap();
+            MessageTable::put(tx, &row)?;
+        }
+        Ok(())
+    }).unwrap().wait().unwrap();
+    assert!(
+        service
+            .current_diagnostics(&id("ses_gen"), &activity)
+            .unwrap()
+            .is_none()
+    );
+    assert!(snapshot().generation_speed.is_none());
 }
 
 #[test]

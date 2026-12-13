@@ -35,3 +35,154 @@ pub(super) fn notify(id: u64, queue: &Queue, mut position: u64) {
         retried = true;
     }
 }
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Condvar, Mutex, Weak},
+    thread,
+    time::Duration,
+};
+
+const BASE_WORKERS: usize = 2;
+const MAX_WORKERS: usize = 16;
+
+#[derive(Default)]
+struct Pending {
+    ready: VecDeque<u64>,
+    notices: HashMap<u64, (Weak<Queue>, u64)>,
+    workers: usize,
+    running: usize,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Work {
+    state: Mutex<Pending>,
+    ready: Condvar,
+    idle: Condvar,
+}
+
+impl Work {
+    fn run(self: Arc<Self>) {
+        let mut state = lock(&self.state);
+        loop {
+            if state.stopped {
+                return;
+            }
+            let Some(id) = state.ready.pop_front() else {
+                if state.workers > BASE_WORKERS {
+                    let (next, idle) = self
+                        .ready
+                        .wait_timeout(state, Duration::from_secs(10))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = next;
+                    if idle.timed_out() && state.ready.is_empty() && state.workers > BASE_WORKERS {
+                        state.workers -= 1;
+                        return;
+                    }
+                } else {
+                    state = self
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                continue;
+            };
+            let Some((queue, position)) = state.notices.remove(&id) else {
+                continue;
+            };
+            state.running += 1;
+            let grow = state.running == state.workers && state.workers < MAX_WORKERS;
+            if grow {
+                state.workers += 1;
+            }
+            drop(state);
+            if grow {
+                self.start();
+            }
+            if let Some(queue) = queue.upgrade() {
+                notify(id, &queue, position);
+            }
+            state = lock(&self.state);
+            state.running -= 1;
+            if state.running == 0 && state.ready.is_empty() {
+                self.idle.notify_all();
+            }
+        }
+    }
+
+    fn start(self: &Arc<Self>) {
+        let work = self.clone();
+        if let Err(error) = thread::Builder::new()
+            .name("ycoding-feed-wake".into())
+            .spawn(move || work.run())
+        {
+            lock(&self.state).workers -= 1;
+            tracing::error!(%error,"feed wake worker unavailable");
+        }
+    }
+}
+
+pub(super) struct Pool {
+    work: Arc<Work>,
+}
+
+impl Pool {
+    pub(super) fn new() -> Self {
+        let work = Arc::new(Work::default());
+        lock(&work.state).workers = BASE_WORKERS;
+        for _ in 0..BASE_WORKERS {
+            work.start();
+        }
+        Self { work }
+    }
+
+    pub(super) fn available(&self) -> bool {
+        lock(&self.work.state).workers > 0
+    }
+
+    pub(super) fn schedule(&self, id: u64, queue: &Arc<Queue>, position: u64) {
+        let mut state = lock(&self.work.state);
+        if state
+            .notices
+            .insert(id, (Arc::downgrade(queue), position))
+            .is_none()
+        {
+            state.ready.push_back(id);
+            self.work.ready.notify_one();
+        }
+    }
+
+    pub(super) fn cancel(&self, id: u64) {
+        let mut state = lock(&self.work.state);
+        if state.notices.remove(&id).is_some() {
+            state.ready.retain(|&queued| queued != id);
+            if state.running == 0 && state.ready.is_empty() {
+                self.work.idle.notify_all();
+            }
+        }
+    }
+
+    pub(super) fn drain(&self, timeout: Duration) -> bool {
+        let state = lock(&self.work.state);
+        let (state, _) = self
+            .work
+            .idle
+            .wait_timeout_while(state, timeout, |state| {
+                state.running > 0 || !state.ready.is_empty()
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.running == 0 && state.ready.is_empty()
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let mut state = lock(&self.work.state);
+        state.stopped = true;
+        state.notices.clear();
+        state.ready.clear();
+        drop(state);
+        self.work.ready.notify_all();
+    }
+}

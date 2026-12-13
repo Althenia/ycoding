@@ -499,8 +499,11 @@ impl Drop for Process {
         for task in &mut self.pumps {
             task.abort();
         }
-        if self.task.is_some() && self.force_on_drop {
+        if self.force_on_drop
+            && let Some(task) = self.task.take()
+        {
             self.control.terminate_now();
+            task.detach();
         }
     }
 }
@@ -674,14 +677,14 @@ async fn spawn_standard(command: Command) -> io::Result<Process> {
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let spawned = cmd.spawn()?;
         crate::exec::set_nonblocking_pipes(&spawned)?;
-        let mut child = tree::Owned::new(spawned, command.detached);
+        let (mut child, group) =
+            tree::Owned::with_group(spawned, command.detached, command.system.clone()).await?;
         let pid = child
             .id()
             .ok_or_else(|| io::Error::other("Spawn returned no process ID"))?;
         let (sender, receiver) = async_channel::bounded(16);
         let (output, receive) = async_channel::unbounded();
         let output_budget = Arc::new(Semaphore::new(OUTPUT_CAPACITY));
-        let group = tree::Group::new(command.system.clone(), pid, command.detached).await;
         let started = group.started();
         let group = Arc::new(maitake_sync::Mutex::new(group));
         let abandon = Arc::new(WaitQueue::new());
@@ -842,6 +845,10 @@ async fn supervise(
         inputs.insert(0, InputSink::Stdin(stdin));
     }
     let kill = settings.kill;
+    #[cfg(unix)]
+    {
+        child.released = true;
+    }
     let group = settings.group.clone();
     let cleanup = settings.cleanup;
     let abandon = settings.abandon.clone();

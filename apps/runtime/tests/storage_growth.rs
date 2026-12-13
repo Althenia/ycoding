@@ -220,29 +220,44 @@ async fn workload(hold_snapshot: bool) {
         .unwrap();
     let client = store.client();
     let service = Service::new(client.clone());
-    // The Store runs registered callbacks in order on the committed batch.
-    // These two probes bracket dispatch by the actual native feed observer.
-    let dispatch_start = Arc::new(Mutex::new(None));
+    let dispatch_start = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let start = dispatch_start.clone();
-    client.observe_events(move |_| {
-        *start.lock().unwrap() = Some(Instant::now());
+    client.observe_projections(move |_, _, events, _| {
+        if let Some(last) = events.last() {
+            start
+                .lock()
+                .unwrap()
+                .push_back((last.id.clone(), Instant::now()));
+        }
         true
     });
     let feed = Feed::attach(&client);
     let dispatch_times = Arc::new(Mutex::new(Vec::new()));
     let samples = dispatch_times.clone();
-    client.observe_events(move |_| {
-        samples.lock().unwrap().push(
-            dispatch_start
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap()
-                .elapsed()
-                .as_micros(),
-        );
-        true
-    });
+    let pending = dispatch_start.clone();
+    let monitor = Arc::new(std::sync::OnceLock::<ycoding_core::event_feed::Subscriber>::new());
+    let reader = Arc::downgrade(&monitor);
+    let subscriber = feed
+        .subscribe_durable_only(ycoding_core::event_feed::Scope::Global, None, move || {
+            let Some(reader) = reader.upgrade() else {
+                return;
+            };
+            let Some(subscriber) = reader.get() else {
+                return;
+            };
+            let mut pending = pending.lock().unwrap();
+            while let Some(item) = subscriber.next().unwrap() {
+                let ycoding_core::event_feed::Payload::Durable(event) = &item.payload else {
+                    unreachable!()
+                };
+                if pending.front().is_some_and(|(id, _)| *id == event.id) {
+                    let (_, at) = pending.pop_front().unwrap();
+                    samples.lock().unwrap().push(at.elapsed().as_micros());
+                }
+            }
+        })
+        .unwrap();
+    assert!(monitor.set(subscriber).is_ok());
     for id in sessions {
         checkpoint::session(&client, id);
     }
@@ -380,6 +395,9 @@ async fn workload(hold_snapshot: bool) {
             );
         }
     }
+    assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
+    assert!(dispatch_start.lock().unwrap().is_empty());
+    drop(monitor);
     let allocation_count = ALLOCATIONS.load(Ordering::Relaxed) - count_start;
     let allocated = ALLOCATED.load(Ordering::Relaxed) - allocation_start;
     latency.sort_unstable();
@@ -391,7 +409,7 @@ async fn workload(hold_snapshot: bool) {
         let mut times = dispatch_times.lock().unwrap();
         times.sort_unstable();
         eprintln!(
-            "journal_batches={} feed_dispatch_p50_us={} p95_us={}",
+            "journal_batches={} commit_to_feed_wake_p50_us={} p95_us={}",
             times.len(),
             times[times.len() / 2],
             times[times.len() * 95 / 100]

@@ -98,6 +98,9 @@ impl Attachment {
                         state.detached = true;
                         return Ok(Delivery::End(end));
                     }
+                    if let Some(Err(error)) = self.session.done.borrow().as_ref() {
+                        return Err(io::Error::other(error.clone()));
+                    }
                 }
                 if state.detached {
                     return Err(io::Error::new(
@@ -160,7 +163,7 @@ enum Request {
         bytes: Vec<u8>,
         reply: oneshot::Sender<io::Result<()>>,
     },
-    Kill(&'static str),
+    Kill(&'static str, oneshot::Sender<io::Error>),
 }
 struct ActiveState {
     info: Info,
@@ -174,6 +177,16 @@ struct Active {
     abandon: WaitQueue,
     done: watch::Sender<Option<Result<Info, String>>>,
     task: maitake_sync::Mutex<Option<TaskHandle<io::Result<()>>>>,
+}
+impl Active {
+    fn fail(&self, error: &io::Error) {
+        let _ = self.done.send_replace(Some(Err(error.to_string())));
+        if let Ok(state) = self.state.lock() {
+            for subscriber in state.subscribers.values() {
+                subscriber.notify.wake();
+            }
+        }
+    }
 }
 struct State {
     sessions: HashMap<Id, Arc<Active>>,
@@ -193,6 +206,7 @@ pub struct Pty {
     events: async_broadcast::Sender<Event>,
     _events_inactive: async_broadcast::InactiveReceiver<Event>,
     selection: super::shell::select::Options,
+    system: Arc<dyn super::process::GroupSystem>,
     creating: maitake_sync::Mutex<()>,
 }
 impl Pty {
@@ -213,8 +227,13 @@ impl Pty {
             events,
             _events_inactive,
             selection: super::shell::select::Options::default(),
+            system: Arc::new(super::process::NativeGroupSystem),
             creating: maitake_sync::Mutex::new(()),
         }
+    }
+    pub fn with_process_system(mut self, system: Arc<dyn super::process::GroupSystem>) -> Self {
+        self.system = system;
+        self
     }
     pub fn with_shell_options(mut self, selection: super::shell::select::Options) -> Self {
         self.selection = selection;
@@ -305,6 +324,7 @@ impl Pty {
                 cols: PositiveInt::new(80).map_err(io::Error::other)?,
             });
             let mut process_command = super::process::Command::new(command.clone(), args.clone());
+            process_command.system = self.system.clone();
             process_command.env = env;
             process_command.cwd = Some(cwd.clone());
             #[cfg(unix)]
@@ -434,7 +454,7 @@ impl Pty {
                     Ok(())
                 }
                 Err(error) => {
-                    let _ = active.done.send_replace(Some(Err(error.to_string())));
+                    active.fail(&error);
                     Err(error)
                 }
             }
@@ -653,14 +673,7 @@ impl Pty {
     }
     pub async fn remove(&self, id: &Id, owner: &SessionId) -> io::Result<()> {
         let session = self.owned(id, owner)?;
-        if session.state.lock().map_err(poison)?.info.status == Status::Running {
-            session
-                .control
-                .send(Request::Kill("terminated"))
-                .await
-                .map_err(io::Error::other)?;
-        }
-        join(&session).await?;
+        stop(&session, "terminated").await?;
         {
             let mut state = self.state.lock().map_err(poison)?;
             state.sessions.remove(id);
@@ -683,17 +696,14 @@ impl Pty {
             .values()
             .cloned()
             .collect::<Vec<_>>();
-        for session in &sessions {
-            if session.state.lock().map_err(poison)?.info.status == Status::Running {
-                session
-                    .control
-                    .send(Request::Kill("service_shutdown"))
-                    .await
-                    .map_err(io::Error::other)?;
-            }
-        }
-        for session in &sessions {
-            join(session).await?;
+        let results = futures_util::future::join_all(
+            sessions
+                .iter()
+                .map(|session| stop(session, "service_shutdown")),
+        )
+        .await;
+        for result in results {
+            result?;
         }
         self.state.lock().map_err(poison)?.sessions.clear();
         Ok(())
@@ -703,7 +713,6 @@ impl Drop for Pty {
     fn drop(&mut self) {
         if let Ok(state) = self.state.lock() {
             for session in state.sessions.values() {
-                let _ = session.control.try_send(Request::Kill("service_shutdown"));
                 if session
                     .state
                     .lock()
@@ -715,9 +724,31 @@ impl Drop for Pty {
         }
     }
 }
-async fn join(session: &Active) -> io::Result<()> {
-    if let Some(task) = session.task.lock().await.take() {
-        task.await.map_err(io::Error::other)??;
+async fn stop(session: &Active, reason: &'static str) -> io::Result<()> {
+    if session.state.lock().map_err(poison)?.info.status == Status::Running {
+        let (reply, failed) = oneshot::channel();
+        if session
+            .control
+            .send(Request::Kill(reason, reply))
+            .await
+            .is_ok()
+        {
+            futures_util::select! {
+                failure = failed.fuse() => if let Ok(error) = failure {
+                    return Err(error);
+                },
+                _ = session.control.closed().fuse() => {},
+            }
+        }
+    }
+    let mut task = session.task.lock().await;
+    if let Some(handle) = task.as_mut() {
+        let result = handle.await;
+        *task = None;
+        result.map_err(io::Error::other)??;
+    }
+    if let Some(Err(error)) = session.done.borrow().as_ref() {
+        return Err(io::Error::other(error.clone()));
     }
     Ok(())
 }
@@ -834,9 +865,11 @@ async fn drive(
     let mut held = Vec::new();
     let mut exit = None;
     let mut reading = true;
+    let mut cleanup_failed = false;
     let mut reason = "exit";
     let result = async {
-        while exit.is_none() || reading {
+        while exit.is_none() || reading || cleanup_failed {
+            let draining = exit.is_some() && !cleanup_failed;
             enum DriveEvent {
                 Read(Result<io::Result<Vec<u8>>, async_channel::RecvError>),
                 Exit(io::Result<i32>),
@@ -847,7 +880,7 @@ async fn drive(
             let event = {
                 let mut read_fut = pin!(
                     async {
-                        if reading {
+                        if reading && !cleanup_failed {
                             out_rx.recv().await
                         } else {
                             std::future::pending().await
@@ -865,30 +898,10 @@ async fn drive(
                     }
                     .fuse()
                 );
-                let mut req_fut = pin!(
-                    async {
-                        if exit.is_none() {
-                            requests.recv().await
-                        } else {
-                            std::future::pending().await
-                        }
-                    }
-                    .fuse()
-                );
                 let mut timeout_fut = pin!(
                     async {
-                        if exit.is_none() {
+                        if !draining || cfg!(unix) {
                             (&mut deadline).await
-                        } else {
-                            std::future::pending().await
-                        }
-                    }
-                    .fuse()
-                );
-                let mut abandon_fut = pin!(
-                    async {
-                        if exit.is_none() {
-                            let _ = session.abandon.wait().await;
                         } else {
                             std::future::pending().await
                         }
@@ -898,12 +911,13 @@ async fn drive(
                 futures_util::select! {
                     read = read_fut => DriveEvent::Read(read),
                     code = wait_fut => DriveEvent::Exit(code),
-                    request = req_fut => DriveEvent::Request(request),
+                    request = requests.recv().fuse() => DriveEvent::Request(request),
                     () = timeout_fut => DriveEvent::Timeout,
-                    () = abandon_fut => DriveEvent::Abandon,
+                    _ = session.abandon.wait().fuse() => DriveEvent::Abandon,
                 }
             };
-            match event {
+            let mut reply_failure = None;
+            let stopped = match event {
                 DriveEvent::Read(read) => {
                     match read {
                         Ok(chunk) => {
@@ -921,52 +935,90 @@ async fn drive(
                     if !data.is_empty() {
                         append(session, data)?;
                     }
+                    continue;
                 }
                 DriveEvent::Exit(code) => {
-                    exit = Some(code?);
+                    let code = code?;
+                    exit = Some(code);
+                    #[cfg(unix)]
+                    {
+                        native.stop_group().await.map(|()| code)
+                    }
+                    #[cfg(windows)]
+                    {
+                        Ok(code)
+                    }
                 }
-                DriveEvent::Request(request) => match request {
-                    Ok(Request::Write {
+                DriveEvent::Request(Ok(Request::Write {
+                    generation,
+                    fence,
+                    actor,
+                    bytes,
+                    reply,
+                })) => {
+                    let valid = valid_fence(
+                        &session.state.lock().map_err(poison)?.info,
                         generation,
                         fence,
                         actor,
-                        bytes,
-                        reply,
-                    }) => {
-                        let valid = valid_fence(
-                            &session.state.lock().map_err(poison)?.info,
-                            generation,
-                            fence,
-                            actor,
-                        );
-                        if !valid {
-                            let _ = reply.send(Err(fence_error()));
-                            continue;
-                        }
-                        if let Err(error) = input.try_send((generation, fence, actor, bytes, reply))
-                        {
-                            let (_, _, _, _, reply) = error.into_inner();
-                            let _ = reply.send(Err(limit("input")));
-                        }
+                    );
+                    if draining || cleanup_failed || !valid {
+                        let _ = reply.send(Err(fence_error()));
+                        continue;
                     }
-                    Ok(Request::Kill(termination)) => {
-                        reason = termination;
-                        exit = Some(native.kill().await?);
+                    if let Err(error) = input.try_send((generation, fence, actor, bytes, reply)) {
+                        let (_, _, _, _, reply) = error.into_inner();
+                        let _ = reply.send(Err(limit("input")));
                     }
-                    Err(_) => {
-                        reason = "service_shutdown";
-                        exit = Some(native.kill().await?);
+                    continue;
+                }
+                DriveEvent::Request(Ok(Request::Kill(termination, reply))) => {
+                    reason = termination;
+                    if draining {
+                        break;
                     }
-                },
+                    reply_failure = Some(reply);
+                    native.kill().await
+                }
+                DriveEvent::Timeout if draining => break,
                 DriveEvent::Timeout => {
                     reason = "timeout";
-                    exit = Some(native.kill().await?);
+                    native.kill().await
                 }
-                DriveEvent::Abandon => {
+                DriveEvent::Abandon | DriveEvent::Request(Err(_)) => {
                     reason = "service_shutdown";
+                    if draining {
+                        break;
+                    }
+                    cleanup_failed = true;
                     exit = Some(native.kill().await?);
+                    break;
+                }
+            };
+            match stopped {
+                Ok(code) => {
+                    exit = Some(code);
+                    cleanup_failed = false;
+                }
+                Err(error) => {
+                    cleanup_failed = true;
+                    session.fail(&error);
+                    if let Some(reply) = reply_failure {
+                        let _ = reply.send(error);
+                    }
+                    continue;
                 }
             }
+            #[cfg(unix)]
+            if reading {
+                deadline.set(crate::exec::sleep(Duration::from_secs(1)).fuse());
+            }
+        }
+        if !held.is_empty() {
+            append(
+                session,
+                String::from_utf8_lossy(&held).into_owned().into_bytes(),
+            )?;
         }
         let exit = exit.ok_or_else(|| io::Error::other("PTY exit settlement missing"))?;
         native.finish().await?;
@@ -992,7 +1044,7 @@ async fn drive(
         Ok(state.info.clone())
     }
     .await;
-    if result.is_err() {
+    if result.is_err() && exit.is_none() && !cleanup_failed {
         native.kill().await?;
     }
     read_task.abort();

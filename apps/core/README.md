@@ -3783,11 +3783,11 @@ cargo test --locked --offline -p ycoding-core --test repository_cache --test rip
 
 ## Event feed
 
-`event_feed::Feed::attach(&Client)` publishes every durable Session event after its
-store transaction commits. `Client::observe_events` runs on the single store writer in
-commit order, once per committed transaction, with the events in append order; a
-rolled-back or uncertain commit publishes nothing. `Feed::publish` adds ephemeral
-events (no durable position, optional Session) to the same total order.
+`event_feed::Feed::attach(&Client)` receives committed batches in append order on
+an independent Store observer. A rolled-back or uncertain commit publishes nothing.
+A write receipt does not wait for fan-out. `Feed::publish` adds ephemeral events
+(no durable sequence, optional Session) to the live order. An observer gap invalidates
+the replay ring and signals the subscribers to resynchronize.
 
 Each published item gets the next feed `position` (1-based, per feed instance). The
 feed retains the newest `RETAINED_ITEMS` items. `Feed::subscribe(scope, after, wake)`
@@ -3806,8 +3806,24 @@ removed and `next()` reports `Overflow`, without blocking publishers or other
 subscribers. `subscribe_with_watermark_lossy` drops streaming deltas under pressure to
 protect durable events; `subscribe_durable_only` delivers durable items only; and
 `UsagePublisher` recovers from overflow via bounded batched `SessionTable` rescan rather
-than silently dropping updates. `wake` runs outside the feed lock after each matching
-enqueue and on overflow. Dropping the `Subscriber` unsubscribes.
+than silently dropping updates. Wake workers coalesce notifications until the
+queue drains and notify on overflow. Dropping the `Subscriber` unsubscribes.
+
+Ordinary admission stops at 1,024 subscriptions. Internal watchers can use
+32 additional slots. Only process-level recovery owners (Goal decisions,
+coordination, MCP event capture and task notifications) use the final eight
+slots via `subscribe_recovery`. Location watchers cannot prevent those owners
+from reattaching before catch-up. Type filters and Session keys
+are limited to 64 KiB each. Two wake workers can expand to 16 when callbacks
+occupy every worker. Extra workers retire after ten idle seconds. Callbacks
+must signal readiness and return: blocking all 16 delays further wakes, but
+neither holds the writer nor prevents dequeue. Shared buffered payload reservations are capped at 64 MiB per
+Session and 128 MiB per feed. A queued out-of-order delivery counts against
+both the item and byte bounds. `subscribe_durable_session` captures a fixed
+sequence and prefetches up to 16 initial events within 64 KiB. It releases the
+snapshot before returning. The first page can use that prefix; a later read
+reports `DurableResumeError::Gap` for a missing non-reserved sequence. See the
+[recovery decision](../../specs/projection-isolation.md#decision-2-separate-a-live-cursor-from-durable-progress).
 
 The runtime serves `event.subscribe` (Global or one Session) and dynamic MoQ tracks from
 this feed. The v5 wire carries only `SessionLogItem`, so events without a v5

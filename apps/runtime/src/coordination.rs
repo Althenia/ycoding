@@ -26,7 +26,7 @@ use ycoding_core::{
             ModelServicesFactory, Options, Runtime, ValidateModel,
         },
     },
-    event_feed::{Feed, Payload, Scope, Subscriber},
+    event_feed::{Feed, Payload, Subscriber},
     resources::config,
     session::{execution::Execution, store},
     tools::{
@@ -583,7 +583,7 @@ fn subscribe(
     notify: &Arc<WaitQueue>,
 ) -> Result<Subscriber, ycoding_core::event_feed::ResumeError> {
     let wake = notify.clone();
-    feed.subscribe_types(Scope::Global, HANDLED_EVENTS, move || wake.wake())
+    feed.subscribe_recovery(HANDLED_EVENTS, move || wake.wake())
 }
 
 async fn ensure_durable_consumer(

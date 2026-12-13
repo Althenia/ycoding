@@ -1126,6 +1126,10 @@ mod tests {
         }
 
         fn decimal(unknown: bool, mixed_sign: bool) -> Self {
+            Self::decimal_in(unknown, mixed_sign, native::catalog(DatabaseKind::Core))
+        }
+
+        fn decimal_in(unknown: bool, mixed_sign: bool, catalog: Catalog) -> Self {
             let fixture = Self::new(unknown);
             let database = redb::Database::open(fixture.path()).unwrap();
             let read = database.begin_read().unwrap();
@@ -1211,7 +1215,6 @@ mod tests {
                         .unwrap();
                 }
             }
-            let catalog = native::catalog(DatabaseKind::Core);
             super::super::artifact_removal::apply(&write, previous()).unwrap();
             let existing = previous().names();
             for name in catalog.names() {
@@ -1315,8 +1318,9 @@ mod tests {
             drop(snapshot);
             store.shutdown().unwrap();
         }
-        assert!(backup::upgrade_path(&path).exists());
-        assert!(backup::upgrade_path(&backup::path(&path)).exists());
+        let version = native::catalog(DatabaseKind::Core).version;
+        assert!(backup::catalog_upgrade_path(&path, version).exists());
+        assert!(backup::catalog_upgrade_path(&backup::path(&path), version).exists());
         assert_eq!(
             super::super::core(&path, Options::core(), |_| panic!(
                 "current store requested backup space"
@@ -1714,8 +1718,112 @@ mod tests {
                 assert_eq!(std::fs::read(&pruned).unwrap(), history_before);
                 assert!(!backup::upgrade_path(&path).exists());
                 assert!(!backup::upgrade_path(&pruned).exists());
+                let version = native::catalog(DatabaseKind::Core).version;
+                assert!(!backup::catalog_upgrade_path(&path, version).exists());
+                assert!(!backup::catalog_upgrade_path(&pruned, version).exists());
             }
         }
+    }
+
+    #[test]
+    fn v8_history_proof_requires_exact_same_catalog_decimal_transform() {
+        let catalog = Predecessor::ActiveTranscript.catalog().unwrap();
+        let fixture = Fixture::decimal_in(false, true, catalog);
+        let path = fixture.path();
+        let pruned = backup::path(&path);
+        let proof = backup::catalog_upgrade_path(&pruned, 8);
+        std::fs::copy(&path, &proof).unwrap();
+        std::fs::copy(&path, &pruned).unwrap();
+        let database = redb::Database::open(&pruned).unwrap();
+        let plan = prepare(
+            &database.begin_read().unwrap(),
+            catalog,
+            &mut Budget::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let write = database.begin_write().unwrap();
+        plan.apply(&write).unwrap();
+        write.commit().unwrap();
+        drop(database);
+        let canonical = std::fs::read(&path).unwrap();
+        let converted = std::fs::read(&pruned).unwrap();
+        let prior = std::fs::read(&proof).unwrap();
+        for tamper in ["duplicate", "changed", "wrong generation"] {
+            match tamper {
+                "duplicate" => std::fs::write(&proof, &converted).unwrap(),
+                "changed" => {
+                    let database = redb::Database::open(&pruned).unwrap();
+                    let write = database.begin_write().unwrap();
+                    let mut table = write.open_table(definition(CellTable::NAME)).unwrap();
+                    let mut cell = CellTable::decode(
+                        table.get(fixture.key.as_slice()).unwrap().unwrap().value(),
+                    )
+                    .unwrap();
+                    cell.amounts[10] = Decimal::from_f64(4.0).unwrap();
+                    table
+                        .insert(
+                            fixture.key.as_slice(),
+                            CellTable::encode(&cell).unwrap().as_slice(),
+                        )
+                        .unwrap();
+                    drop(table);
+                    write.commit().unwrap();
+                }
+                _ => {
+                    let database = redb::Database::open(&proof).unwrap();
+                    let write = database.begin_write().unwrap();
+                    write
+                        .open_table(definition("storage_metadata"))
+                        .unwrap()
+                        .insert(b"generation".as_slice(), 2u64.to_be_bytes().as_slice())
+                        .unwrap();
+                    write.commit().unwrap();
+                }
+            }
+            let backup_before = std::fs::read(&pruned).unwrap();
+            let proof_before = std::fs::read(&proof).unwrap();
+            assert!(
+                upgrade::core(&path, Options::core(), |_| panic!(
+                    "unproven {tamper} requested backup space"
+                ))
+                .is_err()
+            );
+            assert!(std::fs::read(&path).unwrap() == canonical);
+            assert!(std::fs::read(&pruned).unwrap() == backup_before);
+            assert!(std::fs::read(&proof).unwrap() == proof_before);
+            assert!(!backup::marker(&path).exists());
+            std::fs::write(&pruned, &converted).unwrap();
+            std::fs::write(&proof, &prior).unwrap();
+        }
+        assert_eq!(
+            upgrade::core(&path, Options::core(), |_| Ok(u64::MAX)).unwrap(),
+            Outcome::Upgraded(Predecessor::BeforeNonnegativeUsageCost)
+        );
+        assert!(std::fs::read(&proof).unwrap() == prior);
+        assert_eq!(
+            upgrade::core(&path, Options::core(), |_| panic!(
+                "unexpected second upgrade"
+            ))
+            .unwrap(),
+            Outcome::Current
+        );
+        let store = Store::open(
+            fixture.restored(),
+            Options::core(),
+            native::catalog(DatabaseKind::Core),
+        )
+        .unwrap();
+        let spend = store
+            .snapshot()
+            .unwrap()
+            .get::<CellTable>(&fixture.key)
+            .unwrap()
+            .unwrap()
+            .amounts[10]
+            .clone();
+        assert_eq!(spend, Decimal::from_f64(3.0).unwrap());
+        store.shutdown().unwrap();
     }
 
     #[test]
@@ -1755,6 +1863,13 @@ mod tests {
                 assert_eq!(std::fs::read(&path).unwrap(), main_before);
                 assert_eq!(std::fs::read(&pruned).unwrap(), history_before);
                 assert!(!backup::upgrade_path(&path).exists());
+                assert!(
+                    !backup::catalog_upgrade_path(
+                        &path,
+                        native::catalog(DatabaseKind::Core).version
+                    )
+                    .exists()
+                );
             } else {
                 assert_eq!(
                     result.unwrap(),
@@ -1778,7 +1893,22 @@ mod tests {
             let fixture = Fixture::decimal(false, true);
             let path = fixture.path();
             let pruned = backup::path(&path);
-            std::fs::copy(&path, &pruned).unwrap();
+            let catalog = native::catalog(DatabaseKind::Core);
+            let store = Store::open(&path, Options::core(), catalog).unwrap();
+            let mut state = backup::State::new(Some(path.clone()));
+            assert_eq!(
+                state
+                    .prepare(
+                        1,
+                        |_| Ok(u64::MAX),
+                        catalog,
+                        &Metadata::new([89; 16], 1),
+                        || store.snapshot()
+                    )
+                    .unwrap(),
+                backup::Status::Ready
+            );
+            store.shutdown().unwrap();
             let database = redb::Database::open(&path).unwrap();
             let read = database.begin_read().unwrap();
             let plan = prepare(
@@ -1813,7 +1943,8 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), main_before);
             assert!(!backup::upgrade_path(&path).exists());
-            assert!(backup::upgrade_path(&pruned).exists());
+            assert!(!backup::catalog_upgrade_path(&path, catalog.version).exists());
+            assert!(backup::catalog_upgrade_path(&pruned, catalog.version).exists());
             let store = Store::open(
                 fixture.restored(),
                 Options::core(),

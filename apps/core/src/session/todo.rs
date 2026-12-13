@@ -28,21 +28,29 @@ impl Service {
         snapshot: &ycoding_store::Snapshot,
         id: &session::Id,
     ) -> Result<Vec<Todo>, Error> {
-        let mut rows = snapshot.index::<TodoTable>(
-            "session_todo_session_idx",
-            &key(id.as_lossless()),
-            None,
-            usize::MAX,
-        )?;
-        rows.sort_by_key(|row| row.position);
-        Ok(rows
-            .into_iter()
-            .map(|row| Todo {
+        let prefix = key(id.as_lossless());
+        let end = super::usage_read::upper(&prefix);
+        let mut after = None;
+        let mut todos = Vec::new();
+        loop {
+            let rows = snapshot.scan::<TodoTable>(
+                after
+                    .as_deref()
+                    .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+                Bound::Excluded(&end),
+                128,
+            )?;
+            let done = rows.len() < 128;
+            after = rows.last().map(TodoTable::primary_key);
+            todos.extend(rows.into_iter().map(|row| Todo {
                 content: row.content,
                 status: row.status,
                 priority: row.priority,
-            })
-            .collect())
+            }));
+            if done {
+                return Ok(todos);
+            }
+        }
     }
 
     pub async fn update_todos(

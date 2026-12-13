@@ -108,6 +108,7 @@ pub(crate) struct State {
     waiting: BTreeSet<String>,
     running: BTreeSet<String>,
     live_running: BTreeSet<String>,
+    activity_changes: Option<BTreeSet<String>>,
     pub dot_threads: Vec<DotThreadSummary>,
     pub dot_threads_loading: bool,
     pub dot_threads_error: Option<String>,
@@ -180,6 +181,7 @@ pub(crate) fn open(app: &mut App) {
 }
 
 pub(crate) fn disconnected(app: &mut App) {
+    app.switcher.activity_changes = None;
     app.switcher.live_running.clear();
     app.switcher.running.clear();
     app.switcher.waiting.clear();
@@ -277,6 +279,12 @@ pub(crate) fn observe(app: &mut App, event: &Value) -> bool {
     }
     if !matches!(app.modal, Modal::Sessions(_)) {
         return false;
+    }
+    if !matches!(change, Change::Refresh)
+        && let Some(id) = target
+        && let Some(changes) = &mut app.switcher.activity_changes
+    {
+        changes.insert(id.to_owned());
     }
     if app.online {
         match (change, target) {
@@ -926,6 +934,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             false
         }
         Outcome::Activity(activity) => {
+            app.switcher.activity_changes = None;
             if let Some(pinned) = activity.pinned {
                 app.switcher.pinned = pinned;
             }
@@ -995,13 +1004,24 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
     }
 }
 
-pub(crate) fn apply_stale_activity(app: &mut App, activity: Activity) {
-    if let Some(pinned) = activity.pinned {
-        app.switcher.pinned = pinned;
+pub(crate) fn begin_activity(app: &mut App) {
+    app.switcher.activity_changes = Some(BTreeSet::new());
+}
+
+pub(crate) fn apply_stale_activity(app: &mut App, mut activity: Activity) {
+    let Some(changes) = app.switcher.activity_changes.take() else {
+        return;
+    };
+    if let Some(running) = &mut activity.running {
+        for id in changes {
+            if app.switcher.running.contains(&id) {
+                running.insert(id);
+            } else {
+                running.remove(&id);
+            }
+        }
     }
-    if let Some(dot_threads) = activity.dot_threads {
-        app.switcher.dot_threads = dot_threads;
-    }
+    apply(app, Outcome::Activity(activity));
 }
 
 pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
@@ -1541,6 +1561,7 @@ mod tests {
             crate::projects::SPINNER[0]
         );
 
+        begin_activity(&mut app);
         assert!(observe(
             &mut app,
             &json!({
@@ -1556,11 +1577,13 @@ mod tests {
         apply_stale_activity(
             &mut app,
             Activity {
-                running: Some(BTreeSet::new()),
-                waiting: Some(BTreeSet::new()),
+                running: Some(BTreeSet::from(["new_runner".into()])),
+                waiting: Some(BTreeSet::from(["new_waiter".into()])),
                 ..Default::default()
             },
         );
+        assert!(app.switcher.running.contains("new_runner"));
+        assert!(app.switcher.waiting.contains("new_waiter"));
         assert!(
             app.switcher.running.contains("other"),
             "stale Activity must not overwrite newer live Running state"

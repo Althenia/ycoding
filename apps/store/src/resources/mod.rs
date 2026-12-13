@@ -27,6 +27,22 @@ pub const TABLES: &[TableDeclaration] = &[
     TableDeclaration::of::<ProviderQuotaSampleTable>(),
 ];
 
+pub(crate) fn request_changed<T: crate::TableSpec>(
+    tx: &mut Write<'_>,
+    old: Option<&T::Record>,
+    new: Option<&T::Record>,
+) -> Result<(), Error> {
+    if !tx.registered::<DiagnosticRequestTable>() {
+        return Ok(());
+    }
+    if let Some(row) = new.and_then(|row| (row as &dyn std::any::Any).downcast_ref::<Request>()) {
+        DiagnosticRequestTable::put(tx, &DiagnosticRequest::project(row))?;
+    } else if let Some(row) = old {
+        tx.delete::<DiagnosticRequestTable>(&T::primary_key(row))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn source_changed(
     tx: &mut Write<'_>,
     source: &'static str,

@@ -129,245 +129,139 @@ enum SocketCommand {
 }
 
 pub(super) struct SendSocket {
-    incoming: Pin<Box<async_channel::Receiver<Result<Message, SocketError>>>>,
-    outbound: async_channel::Sender<SocketCommand>,
+    incoming: futures_channel::mpsc::Receiver<Result<Message, SocketError>>,
+    outbound: futures_channel::mpsc::Sender<SocketCommand>,
     flushing: Option<futures_channel::oneshot::Receiver<Result<(), SocketError>>>,
     closing: Option<futures_channel::oneshot::Receiver<Result<(), SocketError>>>,
     _driver: compio::runtime::JoinHandle<()>,
 }
 
 impl SendSocket {
-    pub(super) fn spawn(socket: compio_ws::WebSocketStream<compio::net::TcpStream>) -> Self {
-        let (incoming_tx, incoming_rx) = async_channel::unbounded();
-        let (outbound_tx, outbound_rx) = async_channel::unbounded();
-        let driver = compio::runtime::spawn(drive_socket(socket, incoming_tx, outbound_rx));
+    pub(super) fn spawn(
+        socket: impl Stream<Item = Result<Message, SocketError>>
+        + Sink<Message, Error = SocketError>
+        + 'static,
+    ) -> Self {
+        use futures_channel::mpsc;
+        use futures_util::{SinkExt, StreamExt};
+
+        let (mut incoming_tx, incoming) = mpsc::channel(0);
+        let (outbound, mut outbound_rx) = mpsc::channel(0);
+        let driver = compio::runtime::spawn(async move {
+            let (mut writer, mut reader) = socket.split();
+            let read = async move {
+                while poll_fn(|cx| incoming_tx.poll_ready(cx)).await.is_ok() {
+                    let Some(item) = reader.next().await else {
+                        break;
+                    };
+                    let failed = item.is_err();
+                    if incoming_tx.start_send(item).is_err() || failed {
+                        break;
+                    }
+                }
+            };
+            let write = async move {
+                while let Some(command) = outbound_rx.next().await {
+                    match command {
+                        SocketCommand::Message(message) => {
+                            if writer.feed(message).await.is_err() {
+                                break;
+                            }
+                        }
+                        SocketCommand::Flush(waiter) => {
+                            let result = writer.flush().await;
+                            let failed = result.is_err();
+                            let _ = waiter.send(result);
+                            if failed {
+                                break;
+                            }
+                        }
+                        SocketCommand::Close(waiter) => {
+                            let _ = waiter.send(writer.close().await);
+                            break;
+                        }
+                    }
+                }
+            };
+            futures_util::join!(read, write);
+        });
         Self {
-            incoming: Box::pin(incoming_rx),
-            outbound: outbound_tx,
+            incoming,
+            outbound,
             flushing: None,
             closing: None,
             _driver: driver,
         }
     }
-}
 
-async fn drive_socket(
-    socket: compio_ws::WebSocketStream<compio::net::TcpStream>,
-    incoming_tx: async_channel::Sender<Result<Message, SocketError>>,
-    outbound_rx: async_channel::Receiver<SocketCommand>,
-) {
-    let mut ws = Box::pin(socket);
-    let mut outbound_rx = Box::pin(outbound_rx);
-    let mut incoming_done = false;
-    let mut outbound_done = false;
-    let mut closing = false;
-    let mut pending_msg: Option<Message> = None;
-    let mut flush_waiters: Vec<futures_channel::oneshot::Sender<Result<(), SocketError>>> =
-        Vec::new();
-    let mut close_waiters: Vec<futures_channel::oneshot::Sender<Result<(), SocketError>>> =
-        Vec::new();
-
-    poll_fn(|cx| {
-        let mut received = 0usize;
-        while !incoming_done && !incoming_tx.is_closed() && received < 64 {
-            match ws.as_mut().poll_next(cx) {
-                Poll::Ready(Some(item)) => {
-                    let is_err = item.is_err();
-                    received += 1;
-                    if incoming_tx.try_send(item).is_err() || is_err {
-                        incoming_done = true;
-                        incoming_tx.close();
-                        break;
-                    }
-                }
-                Poll::Ready(None) => {
-                    incoming_done = true;
-                    incoming_tx.close();
-                    break;
-                }
-                Poll::Pending => break,
-            }
+    fn poll_control(
+        outbound: &mut futures_channel::mpsc::Sender<SocketCommand>,
+        waiting: &mut Option<futures_channel::oneshot::Receiver<Result<(), SocketError>>>,
+        command: fn(futures_channel::oneshot::Sender<Result<(), SocketError>>) -> SocketCommand,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), SocketError>> {
+        if waiting.is_none() {
+            std::task::ready!(outbound.poll_ready(cx))
+                .map_err(|_| SocketError::ConnectionClosed)?;
+            let (sender, receiver) = futures_channel::oneshot::channel();
+            outbound
+                .start_send(command(sender))
+                .map_err(|_| SocketError::ConnectionClosed)?;
+            *waiting = Some(receiver);
         }
-        if received == 64 && !incoming_done {
-            cx.waker().wake_by_ref();
-        }
-
-        let fail_outbound = |err: SocketError,
-                             flush_waiters: &mut Vec<
-            futures_channel::oneshot::Sender<Result<(), SocketError>>,
-        >,
-                             close_waiters: &mut Vec<
-            futures_channel::oneshot::Sender<Result<(), SocketError>>,
-        >| {
-            let mut err = Some(err);
-            for waiter in flush_waiters.drain(..).chain(close_waiters.drain(..)) {
-                let _ = waiter.send(Err(err.take().unwrap_or(SocketError::ConnectionClosed)));
-            }
-        };
-
-        while !outbound_done {
-            let mut progressed = false;
-            if let Some(message) = pending_msg.take() {
-                match ws.as_mut().poll_ready(cx) {
-                    Poll::Ready(Ok(())) => {
-                        if let Err(err) = ws.as_mut().start_send(message) {
-                            fail_outbound(err, &mut flush_waiters, &mut close_waiters);
-                            outbound_done = true;
-                            outbound_rx.close();
-                            break;
-                        }
-                        progressed = true;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        fail_outbound(err, &mut flush_waiters, &mut close_waiters);
-                        outbound_done = true;
-                        outbound_rx.close();
-                        break;
-                    }
-                    Poll::Pending => {
-                        pending_msg = Some(message);
-                    }
-                }
-            }
-            if pending_msg.is_none() && flush_waiters.is_empty() && !closing {
-                match outbound_rx.as_mut().poll_next(cx) {
-                    Poll::Ready(Some(SocketCommand::Message(message))) => {
-                        pending_msg = Some(message);
-                        progressed = true;
-                    }
-                    Poll::Ready(Some(SocketCommand::Flush(waiter))) => {
-                        flush_waiters.push(waiter);
-                        progressed = true;
-                    }
-                    Poll::Ready(Some(SocketCommand::Close(waiter))) => {
-                        close_waiters.push(waiter);
-                        closing = true;
-                        progressed = true;
-                    }
-                    Poll::Ready(None) => {
-                        outbound_done = true;
-                        break;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if pending_msg.is_none() && !flush_waiters.is_empty() {
-                match ws.as_mut().poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {
-                        for waiter in flush_waiters.drain(..) {
-                            let _ = waiter.send(Ok(()));
-                        }
-                        progressed = true;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        fail_outbound(err, &mut flush_waiters, &mut close_waiters);
-                        outbound_done = true;
-                        outbound_rx.close();
-                        break;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if pending_msg.is_none() && flush_waiters.is_empty() && closing {
-                match ws.as_mut().poll_close(cx) {
-                    Poll::Ready(Ok(())) => {
-                        for waiter in close_waiters.drain(..) {
-                            let _ = waiter.send(Ok(()));
-                        }
-                        outbound_done = true;
-                        outbound_rx.close();
-                        break;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        fail_outbound(err, &mut flush_waiters, &mut close_waiters);
-                        outbound_done = true;
-                        outbound_rx.close();
-                        break;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-
-        if (incoming_done || incoming_tx.is_closed()) && outbound_done {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
+        let result = std::task::ready!(Pin::new(waiting.as_mut().unwrap()).poll(cx));
+        *waiting = None;
+        Poll::Ready(result.unwrap_or(Err(SocketError::ConnectionClosed)))
+    }
 }
 
 impl Stream for SendSocket {
     type Item = Result<Message, SocketError>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().incoming.as_mut().poll_next(cx)
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.incoming).poll_next(cx)
     }
 }
 
 impl Sink<Message> for SendSocket {
     type Error = SocketError;
 
-    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.outbound.is_closed() {
-            Poll::Ready(Err(SocketError::ConnectionClosed))
-        } else {
-            Poll::Ready(Ok(()))
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.closing.is_some() {
+            return Poll::Ready(Err(SocketError::ConnectionClosed));
         }
+        if self.flushing.is_some() {
+            std::task::ready!(self.as_mut().poll_flush(cx))?;
+        }
+        self.outbound
+            .poll_ready(cx)
+            .map_err(|_| SocketError::ConnectionClosed)
     }
 
-    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
         self.outbound
-            .try_send(SocketCommand::Message(item))
+            .start_send(SocketCommand::Message(item))
             .map_err(|_| SocketError::ConnectionClosed)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        if this.flushing.is_none() {
-            let (tx, rx) = futures_channel::oneshot::channel();
-            if this.outbound.try_send(SocketCommand::Flush(tx)).is_err() {
-                return Poll::Ready(Err(SocketError::ConnectionClosed));
-            }
-            this.flushing = Some(rx);
-        }
-        match Pin::new(this.flushing.as_mut().unwrap()).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(result)) => {
-                this.flushing = None;
-                Poll::Ready(result)
-            }
-            Poll::Ready(Err(_)) => {
-                this.flushing = None;
-                Poll::Ready(Err(SocketError::ConnectionClosed))
-            }
-        }
+        Self::poll_control(
+            &mut this.outbound,
+            &mut this.flushing,
+            SocketCommand::Flush,
+            cx,
+        )
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        if this.closing.is_none() {
-            let (tx, rx) = futures_channel::oneshot::channel();
-            if this.outbound.try_send(SocketCommand::Close(tx)).is_err() {
-                return Poll::Ready(Ok(()));
-            }
-            this.closing = Some(rx);
-        }
-        match Pin::new(this.closing.as_mut().unwrap()).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(result)) => {
-                this.closing = None;
-                Poll::Ready(result)
-            }
-            Poll::Ready(Err(_)) => {
-                this.closing = None;
-                Poll::Ready(Err(SocketError::ConnectionClosed))
-            }
-        }
+        Self::poll_control(
+            &mut this.outbound,
+            &mut this.closing,
+            SocketCommand::Close,
+            cx,
+        )
     }
 }
 

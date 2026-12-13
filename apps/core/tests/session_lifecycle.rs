@@ -215,6 +215,43 @@ async fn changes_to_an_unknown_session_report_it_missing_and_record_nothing() {
 }
 
 #[compio::test]
+async fn todo_primary_pages_do_not_double_read_or_truncate_large_owners() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    store
+        .submit(|tx| {
+            for position in (0..260).rev() {
+                TodoTable::insert(
+                    tx,
+                    &Todo {
+                        session_id: "ses_one".into(),
+                        content: format!("item {position}").into(),
+                        status: "pending".into(),
+                        priority: "medium".into(),
+                        position,
+                        time_created: 1,
+                        time_updated: 1,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let read = store.read_statement(270);
+    let rows = Service::new(read.client().clone())
+        .todos(&id("ses_one"))
+        .unwrap();
+    assert_eq!(rows.len(), 260);
+    assert_eq!(rows[128].content.as_str(), Some("item 128"));
+    assert_eq!(
+        service.todos_staged_async(&id("ses_one")).await.unwrap(),
+        rows
+    );
+}
+
+#[compio::test]
 async fn todos_come_back_in_position_order_for_one_session_only() {
     let store = support::store();
     let sessions = Service::new(store.client());

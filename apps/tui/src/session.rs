@@ -3296,11 +3296,12 @@ impl App {
 
     fn resubscribed(&mut self) {
         self.fresh = false;
+        self.shell_sync.invalidate();
         self.receipt_refreshed = false;
         self.transcript.reset_execution_observation();
         self.composer.dirty = true;
         if let Some(swarm) = &mut self.rail_swarm {
-            swarm.dirty = true;
+            swarm.invalidate();
         }
     }
 
@@ -9076,6 +9077,7 @@ fn refresh_switcher(
                 continue;
             }
             state.activity_reading = true;
+            crate::switcher::begin_activity(app);
         }
         let location_gen = state.location_gen;
         let client = client.clone();
@@ -10398,8 +10400,7 @@ async fn connected(
     feed.set_sessions(desired_sessions(app));
     app.rail_blockers.connect(&app.epoch);
     if let Some(swarm) = &mut app.rail_swarm {
-        swarm.read = None;
-        swarm.dirty = true;
+        swarm.invalidate();
     }
     let mut state = LiveState {
         session_gen: 0,
@@ -11069,8 +11070,9 @@ async fn connected(
                         state.needs_mcp = true;
                         state.needs_chrome = true;
                         app.attention.reconnect();
+                        app.shell_sync.invalidate();
                         if let Some(swarm) = &mut app.rail_swarm {
-                            swarm.dirty = true;
+                            swarm.invalidate();
                         }
                         state.project_snapshot = None;
                         if app.inline_projects.is_some() || app.rail_swarm.is_some() {
@@ -21544,6 +21546,38 @@ mod tests {
     }
 
     #[test]
+    fn family_refresh_publishes_shells_during_repeated_unrelated_changes() {
+        let location = Location {
+            directory: "/workspace".into(),
+            workspace_id: None,
+        };
+        let mut app = App::new(location.clone(), Selection::Exact("ses_root".into()));
+        app.fresh = true;
+        app.id = Some("ses_root".into());
+        app.observe_event(&json!({"type":"shell.created"}));
+        for id in ["sh_a", "sh_b", "sh_c"] {
+            let read = app.due_shells().unwrap().1;
+            app.observe_event(&json!({"type":"shell.created"}));
+            app.observe_event(&json!({"type":"shell.exited","data":{"id":"sh_other"}}));
+            assert!(app.due_shells().is_none());
+            app.settle_shells(
+                read,
+                Ok(vec![shell::Shell {
+                    id: id.into(),
+                    owner: "ses_root".into(),
+                    label: "Main chat".into(),
+                    location: location.clone(),
+                    info: json!({"id":id,"status":"running"}),
+                }]),
+            );
+            assert_eq!(app.shells.first().map(|shell| shell.id.as_str()), Some(id));
+        }
+        let last = app.due_shells().unwrap().1;
+        app.settle_shells(last, Ok(Vec::new()));
+        assert!(app.shells.is_empty() && app.due_shells().is_none());
+    }
+
+    #[test]
     fn footer_shell_count_follows_shell_lifecycle_with_team_view_closed() {
         let location = Location {
             directory: "/workspace".into(),
@@ -21614,7 +21648,10 @@ mod tests {
         let exited = app.due_shells().expect("an exited shell triggers a read").1;
         app.observe_event(&event("shell.deleted"));
         app.settle_shells(exited, listed("running"));
-        assert!(shows(&app, 1), "a read overtaken by an event is dropped");
+        assert!(
+            shows(&app, 1),
+            "the last confirmed count remains until the trailing read"
+        );
         let latest = app
             .due_shells()
             .expect("the overtaking event triggers a read")

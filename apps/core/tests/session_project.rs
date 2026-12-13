@@ -193,6 +193,50 @@ fn lone_surrogates_compare_as_replacement_scalars_with_lossless_tiebreaks() {
 }
 
 #[compio::test]
+async fn project_availability_is_independent_of_the_store_read_pool() {
+    let (store, service) = setup();
+    store
+        .submit(|tx| {
+            ProjectTable::insert(tx, &project("prj_a", "/project"))?;
+            DirectoryTable::insert(tx, &directory("prj_a", "/project", 1))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(4, 8)
+    {
+        let (started, entered) = futures_channel::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let job = ycoding_core::exec::spawn_read_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        entered.await.unwrap();
+        held.push((release, job));
+    }
+    let result = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(1),
+        service.project_inventory_staged_async(&query(1)),
+    )
+    .await;
+    for (release, job) in held {
+        drop(release);
+        job.await.unwrap();
+    }
+    assert_eq!(
+        result
+            .expect("availability queued behind store reads")
+            .unwrap()
+            .data
+            .len(),
+        1
+    );
+}
+
+#[compio::test]
 async fn inventory_ports_recorded_session_counts_availability_search_and_forget_family() {
     let (store, service) = setup();
     let root =

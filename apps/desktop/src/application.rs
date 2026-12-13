@@ -4012,6 +4012,9 @@ fn companion_activity_event(value: Option<&Value>, data: &companion::Snapshot) -
         ) {
             return false;
         }
+        if unscoped_shell(event, index_kind) {
+            return true;
+        }
         return [
             event.get("session_id"),
             event.get("parent_id"),
@@ -5263,6 +5266,13 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     }
 }
 
+fn unscoped_shell(event: &Value, index_kind: &str) -> bool {
+    index_kind == "INDEX_NOTICE_SHELL_CHANGED"
+        && ["session_id", "parent_id", "root_session_id"]
+            .iter()
+            .all(|field| event[*field].as_str().is_none())
+}
+
 fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -> Reads {
     let session = event.get("session_id").and_then(Value::as_str);
     let parent = event.get("parent_id").and_then(Value::as_str);
@@ -5352,7 +5362,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 transcript: false,
                 rail: false,
                 chat,
-                page: chat,
+                page: chat || selected.is_some() && unscoped_shell(event, index_kind),
                 directories: false,
                 transcript_history: false,
             }
@@ -13303,6 +13313,17 @@ mod workspace_page_tests {
         for id in ["ses_child", "ses_parent", "ses_root"] {
             assert!(invalidation(Some(&task), Some(id)).chat);
         }
+    }
+
+    #[test]
+    fn family_refresh_handles_unscoped_shell_notices_without_loading_history() {
+        let mut notice = json!({"kind":"INDEX_NOTICE_SHELL_CHANGED","request_id":"sh_fixture"});
+        let reads = invalidation(Some(&notice), Some("ses_root"));
+        assert!(reads.page);
+        assert!(!reads.transcript_history && !reads.transcript);
+        assert!(!invalidation(Some(&notice), None).page);
+        notice["session_id"] = json!("ses_other");
+        assert!(!invalidation(Some(&notice), Some("ses_root")).page);
     }
 
     #[test]

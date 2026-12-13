@@ -5,10 +5,7 @@ use crate::{
 use serde_json::{Value, json};
 use ycoding_client::{Client, Scope};
 
-pub(crate) fn apply_event<'a>(
-    board: &mut Value,
-    event: &'a Value,
-) -> Option<(&'a str, Option<usize>)> {
+fn apply_event(board: &mut Value, event: &Value) -> Option<bool> {
     let id = event_session(event).as_str()?;
     if !board["nodes"]
         .as_array()
@@ -17,7 +14,9 @@ pub(crate) fn apply_event<'a>(
         return None;
     }
     let kind = event["type"].as_str().unwrap_or("");
-    let inserted = BlockedNotice::parse(event).and_then(|notice| notice.insert(board));
+    if let Some(notice) = BlockedNotice::parse(event) {
+        notice.insert(board);
+    }
     let state = match kind {
         "session.execution.started" => Some("running"),
         "session.execution.succeeded" | "session.execution.interrupted" => Some("idle"),
@@ -56,7 +55,7 @@ pub(crate) fn apply_event<'a>(
             node.remove("detail");
         }
     }
-    Some((kind, inserted))
+    Some(state.is_some())
 }
 
 fn event_session(event: &Value) -> &Value {
@@ -186,6 +185,7 @@ pub(crate) struct RailSwarm {
     pub data: Value,
     pub dirty: bool,
     pub read: Option<u64>,
+    changed: std::collections::HashSet<String>,
 }
 
 impl RailSwarm {
@@ -197,16 +197,23 @@ impl RailSwarm {
             data: Value::Null,
             dirty: true,
             read: None,
+            changed: Default::default(),
         }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.read = None;
+        self.changed.clear();
+        self.dirty = true;
     }
 
     pub(crate) fn settle(&mut self, result: Result<Value, String>) {
         self.read = None;
-        if self.dirty {
-            return;
-        }
+        let changed = std::mem::take(&mut self.changed);
         let Ok(mut board) = result else {
-            self.data = Value::Null;
+            if !self.dirty {
+                self.data = Value::Null;
+            }
             return;
         };
         let valid = board["groupID"] == self.group
@@ -221,6 +228,27 @@ impl RailSwarm {
             return;
         }
         if let Some(nodes) = board["nodes"].as_array_mut() {
+            if !changed.is_empty() {
+                let live = self.data["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| {
+                        let id = field(node, "sessionID")?;
+                        changed.contains(id).then_some((id, node))
+                    })
+                    .collect::<std::collections::HashMap<_, _>>();
+                for node in nodes.iter_mut() {
+                    if let Some(newer) = field(node, "sessionID").and_then(|id| live.get(id)) {
+                        node["state"] = newer["state"].clone();
+                        if let Some(detail) = newer.get("detail") {
+                            node["detail"] = detail.clone();
+                        } else if let Some(object) = node.as_object_mut() {
+                            object.remove("detail");
+                        }
+                    }
+                }
+            }
             let current = nodes
                 .iter()
                 .filter_map(|node| field(node, "sessionID"))
@@ -257,8 +285,14 @@ impl RailSwarm {
                 | "form.cancelled"
                 | "form.timed_out"
         );
-        let known = apply_event(&mut self.data, event).is_some();
-        if known
+        let applied = apply_event(&mut self.data, event);
+        if applied == Some(true)
+            && self.read.is_some()
+            && let Some(id) = event_session(event).as_str()
+        {
+            self.changed.insert(id.to_owned());
+        }
+        if applied.is_some()
             && (settling
                 || (self.read.is_some()
                     && matches!(
@@ -278,16 +312,15 @@ impl RailSwarm {
             self.dirty = true;
         }
         let change = field(&event["data"]["change"], "type");
-        if (kind == "session.task.updated"
+        if kind == "session.task.updated"
             && change == Some("launched")
             && field(&event["data"]["change"], "parentID")
-                .is_some_and(|parent| parent == self.owner || contains_node(&self.data, parent)))
-            || (kind == "session.deleted"
-                && event_session(event)
-                    .as_str()
-                    .is_some_and(|session| contains_node(&self.data, session)))
+                .is_some_and(|parent| parent == self.owner || contains_node(&self.data, parent))
         {
             self.dirty = true;
+        }
+        if kind == "session.deleted" && applied.is_some() {
+            self.invalidate();
         }
     }
 }
@@ -427,6 +460,33 @@ mod tests {
         );
         history.connect("epoch-b");
         assert_eq!(ids(&history, "ses_master"), ["ses_master", "ses_member"]);
+    }
+
+    #[test]
+    fn family_refresh_merges_new_roster_rows_without_rolling_back_live_tasks() {
+        let mut swarm = RailSwarm::new(
+            "proj_swarm".into(),
+            "ses_master".into(),
+            "ses_master".into(),
+        );
+        let mut board = json!({"groupID":"proj_swarm","nodes":[
+            {"sessionID":"ses_master","role":"master","state":"running"},
+            {"sessionID":"ses_worker","parentSessionID":"ses_master","role":"subagent","state":"running"}
+        ]});
+        swarm.dirty = false;
+        swarm.settle(Ok(board.clone()));
+        swarm.read = Some(1);
+        swarm.event(&json!({"type":"session.task.updated","data":{
+            "sessionID":"ses_worker","change":{"type":"completed"}
+        }}));
+        board["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"sessionID":"ses_new","role":"member","state":"idle"}));
+        swarm.settle(Ok(board));
+        assert!(swarm.dirty && swarm.read.is_none());
+        assert_eq!(swarm.data["nodes"][1]["state"], "completed");
+        assert!(contains_node(&swarm.data, "ses_new"));
     }
 
     #[test]

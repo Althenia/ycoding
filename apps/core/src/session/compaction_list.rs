@@ -9,9 +9,8 @@ use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, ObjectEncoder, session, session_compaction,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
-    session::{MessageTable, SessionTable},
-    tuple_key,
+    Error, IndexOrder, IndexQuery,
+    session::{DiagnosticMessageTable, SessionTable},
 };
 
 const WINDOW: usize = 100;
@@ -40,29 +39,49 @@ impl Service {
         }
         let mut window: Vec<Job> = Vec::new();
         let (mut total, mut completed, mut saved) = (0_usize, 0_usize, 0_i64);
-        for data in compaction_messages(&snapshot, id.as_lossless())? {
-            let Some(JsonValue::String(job_id)) = field(&data, &["jobID"]) else {
-                continue;
-            };
-            total += 1;
-            let is_completed = status_is(&data, "completed");
-            if is_completed {
-                completed += 1;
-                saved += match (
-                    field(&data, &["metrics", "inputTokens"]).and_then(number),
-                    field(&data, &["metrics", "retainedTokens"]).and_then(number),
-                ) {
-                    (Some(input), Some(retained)) => (input - retained) as i64,
-                    _ => 0,
+        let prefix = key(id.as_lossless());
+        let mut after = None;
+        loop {
+            let page = snapshot.index_range::<DiagnosticMessageTable>(
+                "session_diagnostic_message_compaction_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: after.as_ref(),
+                    limit: PAGE,
+                },
+            )?;
+            let done = page.len() < PAGE;
+            after = page.last().map(|row| row.cursor.clone());
+            for data in page.into_iter().filter_map(|row| row.record.compaction) {
+                let Some(JsonValue::String(job_id)) = field(&data, &["jobID"]) else {
+                    continue;
                 };
+                total += 1;
+                let is_completed = status_is(&data, "completed");
+                if is_completed {
+                    completed += 1;
+                    saved += match (
+                        field(&data, &["metrics", "inputTokens"]).and_then(number),
+                        field(&data, &["metrics", "retainedTokens"]).and_then(number),
+                    ) {
+                        (Some(input), Some(retained)) => (input - retained) as i64,
+                        _ => 0,
+                    };
+                }
+                window.push(Job {
+                    id: job_id.to_utf8().unwrap_or_default(),
+                    created: field(&data, &["time", "created"]).and_then(number),
+                    entry: entry(&data, job_id, is_completed),
+                });
+                if window.len() >= 2 * WINDOW {
+                    newest_first(&mut window);
+                }
             }
-            window.push(Job {
-                id: job_id.to_utf8().unwrap_or_default(),
-                created: field(&data, &["time", "created"]).and_then(number),
-                entry: entry(&data, job_id, is_completed),
-            });
-            if window.len() >= 2 * WINDOW {
-                newest_first(&mut window);
+            if done {
+                break;
             }
         }
         newest_first(&mut window);
@@ -84,36 +103,6 @@ impl Service {
             .field("totalSavedTokens", &(saved as f64))
             .finish();
         session_compaction::History::decode(&history).map_err(record_error)
-    }
-}
-
-fn compaction_messages(
-    snapshot: &Snapshot,
-    session: &LosslessString,
-) -> Result<Vec<JsonValue>, Error> {
-    let prefix = tuple_key(&[
-        KeyPart::String(session),
-        KeyPart::String(&"compaction".into()),
-    ]);
-    let mut data = Vec::new();
-    let mut after = None;
-    loop {
-        let page = snapshot.index_range::<MessageTable>(
-            "session_message_session_type_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: PAGE,
-            },
-        )?;
-        let Some(last) = page.last() else {
-            return Ok(data);
-        };
-        after = Some(last.cursor.clone());
-        data.extend(page.into_iter().map(|entry| entry.record.data));
     }
 }
 

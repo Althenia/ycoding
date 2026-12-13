@@ -124,6 +124,7 @@ async function device(db: Database) {
     browserSessionID = role === "agent" ? "device" : "browser",
     descriptors: readonly OperationDescriptor[] = operations,
     mode: MoqMode = "auto",
+    eventWindowBytes: number = WireLimit.EVENT_WINDOW_BYTES,
   ) {
     const output: Uint8Array[] = []
     const frames: Frame[] = []
@@ -151,7 +152,7 @@ async function device(db: Database) {
       },
     } as unknown as WebSocket & { readyState: number }
     const connection = new Connection({ role: role === "agent" ? PeerRole.AGENT : PeerRole.REMOTE_CLIENT, peer: PeerRole.RELAY,
-      operations: [...descriptors], eventTypes: remoteEventTypes, now: performance.now() })
+      operations: [...descriptors], eventTypes: remoteEventTypes, now: performance.now(), budgets: { eventWindowBytes } })
     const carrier = MoqCarrier.create({
       side: "initiator",
       maxIncomingFrameBytes: role === "agent" ? WireLimit.CLIENT_FRAME_BYTES : WireLimit.SERVER_FRAME_BYTES,

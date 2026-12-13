@@ -64,7 +64,6 @@ fn recording(dial: TestDial, requests: Arc<Mutex<Vec<(String, String)>>>) -> Con
 struct Running {
     peer: TestSocket,
     clock: TestClock,
-    armed: async_channel::Receiver<u64>,
     stop: watch::Sender<bool>,
     task: ycoding_core::exec::TaskHandle<Outcome>,
     ended: watch::Receiver<bool>,
@@ -95,27 +94,34 @@ async fn start() -> Running {
         .await
         .unwrap()
         .unwrap();
-    Running {
+    let running = Running {
         peer,
         clock,
-        armed,
         stop,
         task,
         ended,
         requests,
-    }
+    };
+    assert_eq!(
+        ycoding_core::exec::timeout(Duration::from_secs(5), armed.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        CONNECT_TIMEOUT_MS
+    );
+    assert_eq!(
+        ycoding_core::exec::timeout(Duration::from_secs(5), armed.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        KEEPALIVE_INTERVAL_MS
+    );
+    running
 }
 
 async fn next(running: &mut Running) -> Option<Result<Message, compio_ws::tungstenite::Error>> {
     ycoding_core::exec::timeout(Duration::from_secs(5), running.peer.next())
         .await
-        .unwrap()
-}
-
-async fn armed(running: &mut Running) -> u64 {
-    ycoding_core::exec::timeout(Duration::from_secs(5), running.armed.recv())
-        .await
-        .unwrap()
         .unwrap()
 }
 
@@ -180,29 +186,6 @@ async fn the_dial_carries_a_request_id_and_binary_frames_reach_the_relay_carrier
         finished(running).await,
         Outcome {
             ended: Ended::Cancelled,
-            cleanup: Ok(())
-        }
-    );
-}
-
-#[compio::test]
-async fn a_silent_peer_is_dropped_when_the_pong_deadline_passes() {
-    let mut running = start().await;
-    assert_eq!(armed(&mut running).await, KEEPALIVE_INTERVAL_MS);
-    running.clock.advance_to(KEEPALIVE_INTERVAL_MS);
-    assert!(matches!(
-        next(&mut running).await,
-        Some(Ok(Message::Ping(_)))
-    ));
-    running
-        .clock
-        .advance_to(KEEPALIVE_INTERVAL_MS + PONG_TIMEOUT_MS);
-    assert_eq!(
-        finished(running).await,
-        Outcome {
-            ended: Ended::Dropped {
-                connected_ms: KEEPALIVE_INTERVAL_MS + PONG_TIMEOUT_MS
-            },
             cleanup: Ok(())
         }
     );

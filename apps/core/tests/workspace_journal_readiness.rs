@@ -52,7 +52,9 @@ async fn family_backfill_and_validation_completion_wake_pending_inventory() {
         assert!(!usage_cells::maintain(&store).unwrap());
         assert!(!service.views_current().unwrap());
         let wake = Arc::new(WaitQueue::new());
-        let _subscription = service.wake_on_view_progress(Arc::downgrade(&wake));
+        let _subscription = service
+            .wake_on_view_progress(Arc::downgrade(&wake))
+            .unwrap();
         timeout(Duration::from_secs(1), wake.wait())
             .await
             .unwrap()
@@ -70,7 +72,9 @@ async fn family_backfill_and_validation_completion_wake_pending_inventory() {
         let service = Service::new(store.client());
         assert!(!service.views_current().unwrap());
         let wake = Arc::new(WaitQueue::new());
-        let _subscription = service.wake_on_view_progress(Arc::downgrade(&wake));
+        let _subscription = service
+            .wake_on_view_progress(Arc::downgrade(&wake))
+            .unwrap();
         assert!(usage_cells::maintain(&store).unwrap());
         timeout(Duration::from_secs(1), wake.wait())
             .await

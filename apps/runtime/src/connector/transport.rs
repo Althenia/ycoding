@@ -729,7 +729,7 @@ async fn connect(
     } else {
         None
     };
-    let machine = Connection::new(
+    let mut machine = Connection::new(
         Config {
             local_role: v5::PeerRole::Agent,
             peer_role: v5::PeerRole::Relay,
@@ -751,6 +751,8 @@ async fn connect(
     )
     .map_err(|_| Error::Setup)?;
     let (track_stop, _) = watch::channel(false);
+    let dynamic_tracks = crate::tracks::DynamicTracks::new(tasks.pacing.wake.clone());
+    dynamic_tracks.bind(&mut machine);
     let mut driver = Driver {
         machine,
         peer,
@@ -765,7 +767,7 @@ async fn connect(
         events: events::Interests::new(environment.clone(), tasks.pacing.wake.clone()),
         notifications: notifications::Notifications::new(),
         track_stop,
-        dynamic_tracks: crate::tracks::DynamicTracks::default(),
+        dynamic_tracks,
         bound_tracks: BTreeMap::new(),
     };
     let wake = tasks.pacing.wake.clone();
@@ -783,7 +785,10 @@ async fn connect(
             move || wake.wake()
         })
         .map_err(|_| Error::Transport)?;
-    let _view_progress = core.sessions.wake_on_view_progress(Arc::downgrade(&wake));
+    let _view_progress = core
+        .sessions
+        .wake_on_view_progress(Arc::downgrade(&wake))
+        .map_err(|_| Error::Transport)?;
     let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (read_completions, reads) =
@@ -793,6 +798,7 @@ async fn connect(
     let mut results = CompletionReceivers::new(reads, writes);
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
+    let mut shell_invalidation = None;
     let mut woken = false;
     let mut credential_expires_at = credential.expires_at;
     let mut expiry_at = Instant::now()
@@ -829,17 +835,23 @@ async fn connect(
             let mut raised = false;
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
                 driver.notification_event(&item);
+                if matches!(&item.payload, Payload::Ephemeral(event) if matches!(event.data.name(), "shell.created" | "shell.exited" | "shell.deleted"))
+                {
+                    shell_invalidation
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                }
                 raised |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
             }
             while coordination.next().map_err(|_| Error::Transport)?.is_some() {
                 raised = true;
             }
             invalidation_pending |= raised || quota_changed;
-            if invalidation_pending
+            let inventory_ready = invalidation_pending
                 && (raised || woke)
-                && core.sessions.views_current().unwrap_or(false)
-            {
-                invalidation_pending = false;
+                && core.sessions.views_current().unwrap_or(false);
+            if inventory_ready || shell_invalidation.is_some_and(|due| due <= Instant::now()) {
+                shell_invalidation = None;
+                invalidation_pending &= !inventory_ready;
                 let body = v5::frame::Body::Control(v5::Control {
                     kind: Some(v5::control::Kind::InventoryInvalidated(
                         v5::InventoryInvalidated {},
@@ -975,6 +987,9 @@ async fn connect(
         } else {
             None
         };
+        if let Some(due) = shell_invalidation {
+            deadline = Some(deadline.map_or(due, |value| value.min(due)));
+        }
         if let Some(due) = driver.machine.next_deadline() {
             let due = driver.started + Duration::from_millis(due);
             deadline = Some(deadline.map_or(due, |value| value.min(due)));
@@ -1242,6 +1257,9 @@ async fn connect(
                         .map_err(protocol_error)?;
                     if !driver.machine.is_closed()
                         && let Some(credit) = credit
+                        && !driver
+                            .machine
+                            .has_event_sender(credit.track_id.as_deref().unwrap_or_default())
                     {
                         driver.dynamic_tracks.credit(&credit);
                     }
@@ -1908,9 +1926,9 @@ impl Driver {
             .source_epoch
             .clone();
         let epoch = self.epoch.clone();
-        let stop =
-            self.dynamic_tracks
-                .open(request.track(), &self.machine, self.track_stop.subscribe());
+        let stop = self
+            .dynamic_tracks
+            .open(&request, &self.machine, self.track_stop.subscribe());
         let core = core.clone();
         match track {
             crate::tracks::TrackName::Index => {

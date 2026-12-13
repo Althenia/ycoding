@@ -1,14 +1,10 @@
-#[cfg(test)]
-use compio::io::{AsyncBufRead, AsyncWrite};
-use compio::{
-    BufResult,
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use compio::{BufResult, io::AsyncWriteExt, net::TcpStream};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read as _, Write},
+    time::Duration,
 };
 use url::Url;
 
@@ -97,14 +93,41 @@ pub(crate) fn run(options: Options) -> io::Result<()> {
     })
 }
 
+const MAX_LINE: usize = 16 * 1024 * 1024;
+const MAX_IN_FLIGHT: usize = 16;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
+const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
+
+fn oversized() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "MCP message exceeds byte limit")
+}
+
 async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
-    let (tx, rx) = async_channel::bounded::<io::Result<String>>(64);
+    bridge(io::stdin(), io::stdout(), origin, password)
+        .await
+        .map(drop)
+}
+
+async fn bridge<W: Write + Send + 'static>(
+    reader: impl io::Read + Send + 'static,
+    mut stdout: W,
+    origin: &Url,
+    password: Option<&str>,
+) -> io::Result<W> {
+    let (tx, rx) = async_channel::bounded::<io::Result<String>>(2);
     std::thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut locked = stdin.lock();
+        let mut locked = io::BufReader::new(reader);
         loop {
             let mut line = String::new();
-            match locked.read_line(&mut line) {
+            match locked
+                .by_ref()
+                .take((MAX_LINE + 1) as u64)
+                .read_line(&mut line)
+            {
+                Ok(n) if n > MAX_LINE => {
+                    let _ = tx.send_blocking(Err(oversized()));
+                    break;
+                }
                 Ok(0) => break,
                 Ok(_) => {
                     if tx.send_blocking(Ok(line)).is_err() {
@@ -118,140 +141,107 @@ async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
             }
         }
     });
-    let (out_tx, out_rx) = async_channel::unbounded::<String>();
-    let writer = compio::runtime::spawn_blocking(move || -> io::Result<()> {
-        let mut stdout = io::stdout();
+    let (out_tx, out_rx) = async_channel::bounded::<String>(2);
+    let writer = compio::runtime::spawn_blocking(move || -> io::Result<W> {
         while let Ok(reply) = out_rx.recv_blocking() {
             stdout.write_all(reply.as_bytes())?;
             stdout.write_all(b"\n")?;
             stdout.flush()?;
         }
-        Ok(())
+        Ok(stdout)
     });
-    let mut in_flight: Vec<compio::runtime::JoinHandle<()>> = Vec::new();
-    let mut read_error = None;
-    while let Ok(item) = rx.recv().await {
-        match item {
-            Ok(line) => {
-                in_flight.retain(|task| !task.is_finished());
-                let origin = origin.clone();
-                let password = password.map(str::to_owned);
-                let out_tx = out_tx.clone();
-                in_flight.push(compio::runtime::spawn(async move {
-                    if let Some(reply) = handle_line(&line, &origin, password.as_deref()).await {
-                        let _ = out_tx.try_send(reply);
-                    }
-                }));
-            }
-            Err(error) => {
-                read_error = Some(error);
-                break;
-            }
-        }
-    }
-    for task in in_flight {
-        let _ = task.await;
-    }
-    drop(out_tx);
+    let dispatched = dispatch(rx, out_tx, origin, password).await;
     let write_result = writer
         .await
         .map_err(|error| io::Error::other(format!("stdout writer failed: {error}")))?;
-    if let Some(error) = read_error {
-        return Err(error);
-    }
-    write_result
+    dispatched.and(write_result)
 }
 
-#[cfg(test)]
-async fn read_line<R: AsyncBufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            break;
-        }
-        let (done, used) = match available.iter().position(|&b| b == b'\n') {
-            Some(pos) => (true, pos + 1),
-            None => (false, available.len()),
-        };
-        buf.extend_from_slice(&available[..used]);
-        reader.consume(used);
-        if done {
-            break;
-        }
-    }
-    let n = buf.len();
-    let text = String::from_utf8(buf)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    out.push_str(&text);
-    Ok(n)
-}
-
-#[cfg(test)]
-pub(crate) async fn bridge<R, W>(
-    mut reader: R,
-    mut writer: W,
+async fn dispatch(
+    rx: async_channel::Receiver<io::Result<String>>,
+    out_tx: async_channel::Sender<String>,
     origin: &Url,
     password: Option<&str>,
-) -> io::Result<W>
-where
-    R: AsyncBufRead,
-    W: AsyncWrite + 'static,
-{
-    let (out_tx, out_rx) = async_channel::unbounded::<String>();
-    let write_task = compio::runtime::spawn(async move {
-        while let Ok(reply) = out_rx.recv().await {
-            writer.write_all(reply).await.0?;
-            writer.write_all(b"\n").await.0?;
-            writer.flush().await?;
-        }
-        Ok::<W, io::Error>(writer)
-    });
-    let mut in_flight: Vec<compio::runtime::JoinHandle<()>> = Vec::new();
-    let mut line = String::new();
+) -> io::Result<()> {
+    type Lane = FuturesUnordered<compio::runtime::JoinHandle<io::Result<()>>>;
+    let mut requests = Lane::new();
+    let mut pings = Lane::new();
+    let mut notifications = Lane::new();
     let mut read_error = None;
-    loop {
-        line.clear();
-        match read_line(&mut reader, &mut line).await {
-            Ok(0) => break,
-            Ok(_) => {
-                in_flight.retain(|task| !task.is_finished());
-                let line = line.clone();
-                let origin = origin.clone();
-                let password = password.map(str::to_owned);
-                let out_tx = out_tx.clone();
-                in_flight.push(compio::runtime::spawn(async move {
-                    if let Some(reply) = handle_line(&line, &origin, password.as_deref()).await {
-                        let _ = out_tx.try_send(reply);
-                    }
-                }));
-            }
+    while let Ok(item) = rx.recv().await {
+        let line = match item {
+            Ok(line) => line,
             Err(error) => {
                 read_error = Some(error);
                 break;
             }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (id, lane, limit, timeout) = {
+            let message = serde_json::from_str::<Value>(&line).ok();
+            let method = message
+                .as_ref()
+                .and_then(|v| v.get("method"))
+                .and_then(Value::as_str);
+            let id = match message.as_ref() {
+                Some(value) if method.is_some() => value.get("id").cloned(),
+                Some(value) if value.get("result").is_some() || value.get("error").is_some() => {
+                    None
+                }
+                _ => Some(Value::Null),
+            };
+            let (lane, limit, timeout) = match method {
+                _ if id.is_none() => (&mut notifications, 1, CONTROL_TIMEOUT),
+                Some("ping") => (&mut pings, 1, CONTROL_TIMEOUT),
+                Some("tools/call") => (&mut requests, MAX_IN_FLIGHT, CALL_TIMEOUT),
+                _ => (&mut requests, MAX_IN_FLIGHT, CONTROL_TIMEOUT),
+            };
+            (id, lane, limit, timeout)
+        };
+        while let Some(Some(done)) = lane.next().now_or_never() {
+            done??;
+        }
+        if lane.len() >= limit {
+            if let Some(id) = id {
+                let reply = error_json(id, -32000, "MCP bridge overloaded; request not sent");
+                out_tx.send(reply).await.map_err(io::Error::other)?;
+                continue;
+            }
+            if let Some(done) = lane.next().await {
+                done??;
+            }
+        }
+        let origin = origin.clone();
+        let password = password.map(str::to_owned);
+        let out_tx = out_tx.clone();
+        lane.push(compio::runtime::spawn(async move {
+            if let Some(reply) =
+                handle_line(line.trim(), id, &origin, password.as_deref(), timeout).await
+            {
+                out_tx.send(reply).await.map_err(io::Error::other)?;
+            }
+            Ok(())
+        }));
+    }
+    for mut lane in [requests, pings, notifications] {
+        while let Some(done) = lane.next().await {
+            done??;
         }
     }
-    for task in in_flight {
-        let _ = task.await;
-    }
-    drop(out_tx);
-    let writer = write_task
-        .await
-        .map_err(|error| io::Error::other(format!("stdout writer failed: {error}")))??;
-    if let Some(error) = read_error {
-        return Err(error);
-    }
-    Ok(writer)
+    read_error.map_or(Ok(()), Err)
 }
 
-async fn handle_line(line: &str, origin: &Url, password: Option<&str>) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let id = request_id(trimmed);
-    match post_mcp(origin, password, trimmed).await {
+async fn handle_line(
+    line: &str,
+    id: Option<Value>,
+    origin: &Url,
+    password: Option<&str>,
+    timeout: Duration,
+) -> Option<String> {
+    let result = compio::time::timeout(timeout, post_mcp(origin, password, line)).await;
+    match result.unwrap_or_else(|_| Err(timed_out())) {
         Ok((202, _)) => None,
         Ok((200, body)) => {
             let body = body.trim();
@@ -269,9 +259,11 @@ async fn handle_line(line: &str, origin: &Url, password: Option<&str>) -> Option
     }
 }
 
-fn request_id(line: &str) -> Option<Value> {
-    let parsed: Value = serde_json::from_str(line).ok()?;
-    parsed.get("id").cloned()
+fn timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "MCP request timed out; outcome unknown",
+    )
 }
 
 fn error_json(id: Value, code: i32, message: &str) -> String {
@@ -303,7 +295,6 @@ async fn post_mcp(origin: &Url, password: Option<&str>, body: &str) -> io::Resul
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
     };
-    let mut stream = TcpStream::connect((host, port)).await?;
     let mut request = format!(
         "POST /mcp HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -313,12 +304,29 @@ async fn post_mcp(origin: &Url, password: Option<&str>, body: &str) -> io::Resul
         request.push_str(&format!("Authorization: Basic {token}\r\n"));
     }
     request.push_str("\r\n");
-    stream.write_all(request).await.0?;
-    stream.write_all(body.to_owned()).await.0?;
-    compio::io::AsyncWrite::flush(&mut stream).await?;
+    let mut stream = compio::time::timeout(CONTROL_TIMEOUT, async {
+        let mut stream = TcpStream::connect((host, port)).await?;
+        stream.write_all(request).await.0?;
+        stream.write_all(body.to_owned()).await.0?;
+        compio::io::AsyncWrite::flush(&mut stream).await?;
+        Ok::<_, io::Error>(stream)
+    })
+    .await
+    .map_err(|_| timed_out())??;
 
-    let BufResult(res, raw) = stream.read_to_end(Vec::new()).await;
-    res?;
+    let mut raw = Vec::new();
+    loop {
+        let BufResult(read, bytes) =
+            compio::io::AsyncRead::read(&mut stream, Vec::with_capacity(16 * 1024)).await;
+        let count = read?;
+        if count == 0 {
+            break;
+        }
+        if raw.len() + count > MAX_LINE {
+            return Err(oversized());
+        }
+        raw.extend_from_slice(&bytes[..count]);
+    }
     parse_http_response(&raw)
 }
 
@@ -379,7 +387,7 @@ mod tests {
     use super::*;
     use compio::{
         BufResult,
-        io::{AsyncRead, AsyncWriteExt, BufReader},
+        io::{AsyncRead, AsyncWrite, AsyncWriteExt},
         net::TcpListener,
     };
     use serde_json::{Value, json};
@@ -517,7 +525,7 @@ mod tests {
                 + "\n";
             let origin = Url::parse(&format!("http://{addr}")).unwrap();
             let out = bridge(
-                BufReader::new(input.as_bytes()),
+                io::Cursor::new(input),
                 Vec::new(),
                 &origin,
                 Some("secret-pass"),
@@ -544,6 +552,154 @@ mod tests {
             let second = lines.iter().find(|line| line["id"] == 2).unwrap();
             assert_eq!(second["error"]["code"], -32001);
         });
+    }
+
+    #[test]
+    fn bridge_rejects_oversized_unterminated_input_before_dispatch() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let line = vec![b'a'; 16 * 1024 * 1024 + 1];
+            let origin = Url::parse("http://127.0.0.1:0").unwrap();
+            let result = bridge(io::Cursor::new(line), Vec::new(), &origin, None).await;
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        });
+    }
+
+    #[test]
+    fn stdio_stalled_http_response_reports_unknown_outcome_with_request_id() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let request = json!({"jsonrpc":"2.0","method":"tools/call","id":"slow",
+                "params":{"name":"session_wait","arguments":{"sessionID":"ses_fixture"}}});
+            let line = request.to_string();
+            let (reply, (socket, received)) =
+                compio::time::timeout(Duration::from_secs(5), async {
+                    futures_util::join!(
+                        handle_line(
+                            &line,
+                            Some(json!("slow")),
+                            &origin,
+                            None,
+                            Duration::from_millis(250)
+                        ),
+                        receive_post(&listener)
+                    )
+                })
+                .await
+                .expect("a stalled HTTP response must release the dispatch slot");
+            drop(socket);
+            assert_eq!(received, request);
+            let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+            assert_eq!(reply["id"], "slow");
+            assert_eq!(reply["error"]["code"], -32001);
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("outcome unknown")
+            );
+        });
+    }
+
+    #[test]
+    fn stdio_saturation_keeps_cancellation_live_and_rejects_excess_calls() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let (tx, rx) = async_channel::bounded(2);
+            let (out_tx, out_rx) = async_channel::bounded::<String>(2);
+            let call = |id: usize| json!({"jsonrpc":"2.0","method":"tools/call","id":id,
+                "params":{"name":"session_wait","arguments":{"sessionID":"ses_fixture"}}});
+            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
+            let ping = json!({"jsonrpc":"2.0","method":"ping","id":"check"});
+            let peer = async {
+                let mut held = std::collections::BTreeMap::new();
+                for id in 1..=16 {
+                    tx.send(Ok(call(id).to_string())).await.unwrap();
+                    let (socket, message) = receive_post(&listener).await;
+                    assert_eq!(message, call(id));
+                    held.insert(id, socket);
+                }
+                tx.send(Ok(call(17).to_string())).await.unwrap();
+                tx.send(Ok(ping.to_string())).await.unwrap();
+                tx.send(Ok(cancel.to_string())).await.unwrap();
+                drop(tx);
+                let mut cancelled = false;
+                let mut pinged = false;
+                for _ in 0..2 {
+                    let (mut socket, message) = receive_post(&listener).await;
+                    if message == cancel {
+                        cancelled = true;
+                        socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.0.unwrap();
+                    } else {
+                        assert_eq!(message, ping, "excess tools/call reached the backend");
+                        pinged = true;
+                        respond(socket, json!({"jsonrpc":"2.0","id":"check","result":{}})).await;
+                    }
+                }
+                assert!(cancelled && pinged);
+                for (id, socket) in held {
+                    respond(socket, json!({"jsonrpc":"2.0","id":id,"result":{"finished":id}})).await;
+                }
+            };
+            let output = async {
+                let mut replies = Vec::new();
+                while let Ok(reply) = out_rx.recv().await {
+                    replies.push(serde_json::from_str::<Value>(&reply).unwrap());
+                }
+                replies
+            };
+            let (result, (), replies) = compio::time::timeout(std::time::Duration::from_secs(5), async {
+                futures_util::join!(dispatch(rx, out_tx, &origin, None), peer, output)
+            }).await.expect("16 held calls blocked notifications/cancelled");
+            result.unwrap();
+            assert_eq!(replies.len(), 18, "notifications have no reply");
+            for id in 1..=16 {
+                assert!(replies.contains(&json!({"jsonrpc":"2.0","id":id,"result":{"finished":id}})));
+            }
+            assert!(replies.contains(&json!({"jsonrpc":"2.0","id":"check","result":{}})));
+            let excess = replies.iter().find(|reply| reply["id"] == 17).unwrap();
+            assert_eq!(excess["error"]["code"], -32000);
+            assert!(excess["error"]["message"].as_str().unwrap().contains("overloaded"));
+        });
+    }
+
+    async fn receive_post(listener: &TcpListener) -> (TcpStream, Value) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        loop {
+            let BufResult(res, buf) = socket.read(Vec::with_capacity(4096)).await;
+            let count = res.unwrap();
+            assert_ne!(count, 0);
+            raw.extend_from_slice(&buf[..count]);
+            let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = std::str::from_utf8(&raw[..end]).unwrap();
+            assert_eq!(head.lines().next(), Some("POST /mcp HTTP/1.1"));
+            assert!(
+                head.lines()
+                    .any(|line| line == "Content-Type: application/json")
+            );
+            let size: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            if raw.len() >= end + 4 + size {
+                return (socket, serde_json::from_slice(&raw[end + 4..]).unwrap());
+            }
+        }
+    }
+
+    async fn respond(mut socket: TcpStream, reply: Value) {
+        let body = reply.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response).await.0.unwrap();
     }
 
     #[test]
@@ -607,7 +763,7 @@ mod tests {
             .join("\n")
                 + "\n";
             let origin = Url::parse(&format!("http://{addr}")).unwrap();
-            let out = bridge(BufReader::new(input.as_bytes()), Vec::new(), &origin, None)
+            let out = bridge(io::Cursor::new(input), Vec::new(), &origin, None)
                 .await
                 .unwrap();
             server.await.unwrap();

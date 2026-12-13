@@ -87,9 +87,6 @@ pub fn for_client(client: &ycoding_store::Client) -> Arc<Boundary> {
     let state = Arc::new(Boundary::default());
     states.insert(key, Arc::downgrade(&state));
     let retained = state.clone();
-    client.observe_events(move |_| {
-        let _ = &retained;
-        true
-    });
+    client.observe_shutdown(move || drop(retained));
     state
 }

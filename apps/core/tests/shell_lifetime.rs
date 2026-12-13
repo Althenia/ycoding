@@ -421,6 +421,113 @@ async fn leader_exited(info: &ycoding_schema::shell::Info) {
 }
 
 #[compio::test]
+async fn ownership_failed_first_memory_sample_does_not_leave_an_unmonitored_command() {
+    use ycoding_core::platform::{
+        process,
+        shell::{MemoryProbe, MemorySampleFuture},
+    };
+
+    #[derive(Debug)]
+    struct Denied;
+
+    impl MemoryProbe for Denied {
+        fn sample(&self, _: u32) -> MemorySampleFuture<'_> {
+            Box::pin(async { Err(std::io::Error::from_raw_os_error(libc::EACCES)) })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
+    let shell = Shell::new(
+        &Roots::development(&fixture.0).unwrap(),
+        fixture.0.clone(),
+        "project",
+        fixture.1.client(),
+    )
+    .await
+    .unwrap()
+    .with_memory_probe(std::sync::Arc::new(Denied));
+    let mut prepared = shell
+        .prepare(input("exec sleep 30", 0, Some(100)), &config)
+        .unwrap();
+    let created = shell.create(&mut prepared).await.unwrap();
+    let result = ycoding_core::exec::timeout(Duration::from_secs(5), shell.wait(&created.id)).await;
+    let alive = process::is_alive(created.pid.unwrap().get() as u32).unwrap();
+    let active = shell.list();
+    let removed = shell.remove(&created.id).await;
+    let shutdown = shell.shutdown().await;
+    assert!(
+        !alive,
+        "a shell with a failed first sample continued without enforcement"
+    );
+    assert!(active.is_empty());
+    assert_eq!(
+        result.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    removed.unwrap();
+    shutdown.unwrap();
+}
+
+#[compio::test]
+async fn ownership_repair_late_memory_denial_settles_once_for_all_waiters() {
+    use ycoding_core::platform::{
+        process,
+        shell::{MemoryProbe, MemorySampleFuture},
+    };
+
+    #[derive(Debug, Default)]
+    struct LateDenial(AtomicU64);
+
+    impl MemoryProbe for LateDenial {
+        fn sample(&self, pid: u32) -> MemorySampleFuture<'_> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Box::pin(process::process_group_memory(pid));
+            }
+            Box::pin(async { Err(std::io::Error::from_raw_os_error(libc::EACCES)) })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let config = fixture.configuration(r#"{"shell":"/bin/sh"}"#);
+    let probe = std::sync::Arc::new(LateDenial::default());
+    let shell = Shell::new(
+        &Roots::development(&fixture.0).unwrap(),
+        fixture.0.clone(),
+        "project",
+        fixture.1.client(),
+    )
+    .await
+    .unwrap()
+    .with_memory_probe(probe.clone());
+    let mut prepared = shell
+        .prepare(input("exec sleep 15", 0, Some(100)), &config)
+        .unwrap();
+    let created = shell.create(&mut prepared).await.unwrap();
+    let first = ycoding_core::exec::timeout(Duration::from_secs(5), shell.wait(&created.id)).await;
+    let second =
+        ycoding_core::exec::timeout(Duration::from_millis(500), shell.wait(&created.id)).await;
+    let alive = process::is_alive(created.pid.unwrap().get() as u32).unwrap();
+    let active = shell.list();
+    let removed = shell.remove(&created.id).await;
+    let shutdown = shell.shutdown().await;
+    assert_eq!(probe.0.load(Ordering::Relaxed), 2);
+    assert!(!alive);
+    assert!(
+        active.is_empty(),
+        "confirmed exit retained a running reservation"
+    );
+    for result in [first, second] {
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    removed.unwrap();
+    shutdown.unwrap();
+}
+
+#[compio::test]
 async fn timeout_and_memory_enforcement_bound_the_drain_of_an_escaped_writer() {
     for memory in [false, true] {
         let fixture = Fixture::new();

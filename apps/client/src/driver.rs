@@ -9,7 +9,7 @@ use maitake_sync::{Semaphore, WaitQueue, semaphore::OwnedPermit};
 use prost::{Message as _, Name as _};
 use see::sync as watch;
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
     rc::Rc,
@@ -481,13 +481,14 @@ struct Stream {
 }
 
 struct TrackEntry {
+    identity: Rc<OnceCell<Option<String>>>,
     track_id: String,
     cancel: oneshot::Sender<Error>,
     receipt: Rc<Cell<(u64, u64)>>,
 }
 
 struct Driver {
-    connection: Connection,
+    connection: Rc<RefCell<Connection>>,
     tracks_enabled: bool,
     source_epoch: Arc<str>,
     connection_epoch: Option<String>,
@@ -590,7 +591,7 @@ async fn run(
         }
     };
     let mut driver = Driver {
-        connection,
+        connection: Rc::new(RefCell::new(connection)),
         tracks_enabled,
         source_epoch,
         connection_epoch: None,
@@ -648,7 +649,10 @@ impl Driver {
         wake: &WaitQueue,
         stop: &Stop,
     ) -> Result<(), Error> {
-        self.connection.start(0).map_err(Error::Protocol)?;
+        self.connection
+            .borrow_mut()
+            .start(0)
+            .map_err(Error::Protocol)?;
         loop {
             loop {
                 for commands in [read_commands, write_commands] {
@@ -678,6 +682,7 @@ impl Driver {
             }
             let timer = self
                 .connection
+                .borrow()
                 .next_deadline()
                 .into_iter()
                 .chain(
@@ -741,7 +746,7 @@ impl Driver {
                                 next = (processed < 16).then(|| carrier.try_recv()).flatten();
                             }
                             Incoming::Oversized(length) => {
-                                let _ = self.connection.admit_incoming(length);
+                                let _ = self.connection.borrow_mut().admit_incoming(length);
                                 return Err(Error::Protocol(ProtocolError::Limit));
                             }
                             Incoming::Failed => {
@@ -769,7 +774,7 @@ impl Driver {
             .ok_or(ProtocolError::Epoch)?;
         let reserved = request.reserve(epoch);
         let now = self.now();
-        self.connection.request(
+        self.connection.borrow_mut().request(
             request.operation.operation_id,
             request.scope.clone(),
             request.payload.clone(),
@@ -837,7 +842,7 @@ impl Driver {
                 }
                 Err(ProtocolError::Limit)
                     if self.connection_epoch.as_deref().is_some_and(|epoch| {
-                        self.connection.can_fit_normal(
+                        self.connection.borrow().can_fit_normal(
                             command.request.payload.len(),
                             command.request.reserve(epoch),
                         )
@@ -882,7 +887,7 @@ impl Driver {
             let _ = reply.send(Err(Error::RequestRejected(ProtocolError::Limit)));
             return;
         };
-        let mut receiver = match carrier.subscribe_track(track.clone()) {
+        let mut receiver = match carrier.subscribe_receipted_track(track.clone()) {
             Ok(receiver) => receiver,
             Err(ycoding_moq::Error::Closed(_)) => {
                 let _ = reply.send(Err(Error::Unsent));
@@ -928,15 +933,19 @@ impl Driver {
         let track_key = self.next_track;
         self.next_track = self.next_track.wrapping_add(1);
         let receipt = Rc::new(Cell::new((0, 0)));
+        let identity = Rc::new(OnceCell::new());
         self.tracks.insert(
             track_key,
             TrackEntry {
+                identity: identity.clone(),
                 receipt: receipt.clone(),
                 track_id: track,
                 cancel: cancel_tx,
             },
         );
         compio::runtime::spawn(run_track(TrackTask {
+            connection: self.connection.clone(),
+            identity,
             receipt,
             wake: self.wake.clone(),
             receiver,
@@ -958,26 +967,36 @@ impl Driver {
         let mut retired = Vec::new();
         self.tracks.retain(|_, entry| {
             if entry.cancel.is_canceled() {
-                retired.push(entry.track_id.clone());
+                if let Some(identity) = entry.identity.get() {
+                    retired.push(identity.as_ref().unwrap_or(&entry.track_id).clone());
+                }
                 return false;
             }
             true
         });
         for name in retired {
             self.connection
+                .borrow_mut()
                 .retire_dynamic_events(&name)
                 .map_err(Error::Protocol)?;
         }
         for entry in self.tracks.values() {
             let (through, bytes) = entry.receipt.take();
+            let identity = entry.identity.get().and_then(Option::as_deref);
             if bytes != 0
-                && !self
-                    .tracks
-                    .values()
-                    .any(|other| other.track_id == entry.track_id && !std::ptr::eq(other, entry))
+                && (identity.is_some()
+                    || !self.tracks.values().any(|other| {
+                        other.track_id == entry.track_id && !std::ptr::eq(other, entry)
+                    }))
             {
                 self.connection
-                    .consume_dynamic_events(&entry.track_id, through, bytes, now)
+                    .borrow_mut()
+                    .consume_dynamic_events(
+                        identity.unwrap_or(&entry.track_id),
+                        through,
+                        bytes,
+                        now,
+                    )
                     .map_err(Error::Protocol)?;
             }
         }
@@ -993,9 +1012,10 @@ impl Driver {
             .collect::<Vec<_>>();
         for id in abandoned {
             let now = self.now();
-            let decisions = match self.connection.cancel_request(&id, now) {
+            let cancelled = self.connection.borrow_mut().cancel_request(&id, now);
+            let decisions = match cancelled {
                 Ok(decisions) => decisions,
-                Err(ProtocolError::Limit) if !self.connection.is_closed() => break,
+                Err(ProtocolError::Limit) if !self.connection.borrow().is_closed() => break,
                 Err(error) => return Err(Error::Protocol(error)),
             };
             self.apply(decisions, 0)?;
@@ -1071,11 +1091,11 @@ impl Driver {
         loop {
             let now = self.now();
             if carrier.send_capacity() == 0 {
-                let decisions = self.connection.advance(now);
+                let decisions = self.connection.borrow_mut().advance(now);
                 return self.apply(decisions, 0);
             }
-            let prepared = self.connection.prepare_handoff(now);
-            let notifications = self.connection.take_decisions();
+            let prepared = self.connection.borrow_mut().prepare_handoff(now);
+            let notifications = self.connection.borrow_mut().take_decisions();
             self.apply(notifications, 0)?;
             let Some(prepared) = prepared else {
                 return Ok(());
@@ -1087,6 +1107,7 @@ impl Driver {
                     .is_some_and(|work| work.reply.abandoned(&work.sent))
             {
                 self.connection
+                    .borrow_mut()
                     .abort_prepared(prepared)
                     .map_err(Error::Protocol)?;
                 self.cancel_abandoned()?;
@@ -1100,6 +1121,7 @@ impl Driver {
             }
             let decisions = self
                 .connection
+                .borrow_mut()
                 .handoff(prepared, bytes.len() as u64, now)
                 .map_err(Error::Protocol)?;
             for decision in decisions {
@@ -1120,12 +1142,17 @@ impl Driver {
     }
 
     fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let Some(token) = self.connection.admit_incoming(bytes.len() as u64) else {
+        let Some(token) = self
+            .connection
+            .borrow_mut()
+            .admit_incoming(bytes.len() as u64)
+        else {
             return Err(Error::Protocol(ProtocolError::Limit));
         };
         let Ok(frame) = decode_strict::<v5::Frame>(bytes) else {
             let decisions = self
                 .connection
+                .borrow_mut()
                 .reject_incoming(&token)
                 .map_err(Error::Protocol)?;
             return self.apply(decisions, 0);
@@ -1166,6 +1193,7 @@ impl Driver {
         let now = self.now();
         let decisions = self
             .connection
+            .borrow_mut()
             .accept_incoming(&token, frame, now)
             .map_err(Error::Protocol)?;
         let receipt = if normal
@@ -1210,12 +1238,14 @@ impl Driver {
                 if !track_stalled {
                     let more = self
                         .connection
+                        .borrow_mut()
                         .consume_track(&track_id, class, ordinal, now)
                         .map_err(Error::Protocol)?;
                     self.apply(more, 0)?;
                 }
             } else {
                 self.connection
+                    .borrow_mut()
                     .consume(class, ordinal, now)
                     .map_err(Error::Protocol)?;
             }
@@ -1267,7 +1297,7 @@ impl Driver {
                 }
                 Decision::TrackStalled { track_id } => {
                     let now = self.now();
-                    let reset = self.connection.reset_track(&track_id, now);
+                    let reset = self.connection.borrow_mut().reset_track(&track_id, now);
                     self.invalidate_track(&track_id)?;
                     for decision in reset {
                         if let Decision::Closed(close) = decision {
@@ -1292,7 +1322,11 @@ impl Driver {
         let matching_tracks = self
             .tracks
             .iter()
-            .filter(|(_, entry)| entry.track_id == track_id)
+            .filter(|(_, entry)| match entry.identity.get() {
+                Some(Some(id)) => id == track_id,
+                Some(None) => entry.track_id == track_id,
+                None => false,
+            })
             .map(|(key, _)| *key)
             .collect::<Vec<_>>();
         for key in matching_tracks {
@@ -1332,6 +1366,7 @@ impl Driver {
             Outcome::Success { payload, .. } => wire::decode(&payload),
             Outcome::BulkSuccess { start, bytes, .. } => {
                 self.connection
+                    .borrow_mut()
                     .release_bulk(&start.transfer_id)
                     .map_err(Error::Protocol)?;
                 domain_json::decode(&start.type_name, &bytes)
@@ -1344,6 +1379,7 @@ impl Driver {
                 ..
             } => {
                 self.connection
+                    .borrow_mut()
                     .release_bulk(&start.transfer_id)
                     .map_err(Error::Protocol)?;
                 wire::decode(&metadata.metadata).map(|metadata| {
@@ -1376,7 +1412,7 @@ impl Driver {
                 };
                 let scope = plan.scope();
                 let now = self.now();
-                if let Err(error) = self.connection.accept_subscription(
+                if let Err(error) = self.connection.borrow_mut().accept_subscription(
                     id,
                     sub_id.clone(),
                     scope.clone(),
@@ -1485,21 +1521,25 @@ impl Driver {
         }
         let now = self.now();
         self.connection
+            .borrow_mut()
             .begin_hydration(id)
             .map_err(Error::Protocol)?;
         self.connection
+            .borrow_mut()
             .complete_hydration(id, self.source_epoch.to_string(), now)
             .map_err(Error::Protocol)?;
         Ok(())
     }
 
     fn finish(&mut self, error: Option<Error>) -> Option<Close> {
-        let notifications = self.connection.take_decisions();
+        let notifications = self.connection.borrow_mut().take_decisions();
         let _ = self.apply(notifications, 0);
         let decisions = match error.as_ref() {
-            Some(Error::Protocol(category)) => self.connection.close(*category),
-            Some(Error::IdentityMismatch) => self.connection.close(ProtocolError::Epoch),
-            _ => self.connection.disconnect(false),
+            Some(Error::Protocol(category)) => self.connection.borrow_mut().close(*category),
+            Some(Error::IdentityMismatch) => {
+                self.connection.borrow_mut().close(ProtocolError::Epoch)
+            }
+            _ => self.connection.borrow_mut().disconnect(false),
         };
         let _ = self.apply(decisions, 0);
         if let Some(ready) = self.ready.take() {
@@ -1532,6 +1572,8 @@ impl Driver {
 }
 
 struct TrackTask {
+    connection: Rc<RefCell<Connection>>,
+    identity: Rc<OnceCell<Option<String>>>,
     receipt: Rc<Cell<(u64, u64)>>,
     wake: Arc<WaitQueue>,
     receiver: TrackReceiver,
@@ -1588,9 +1630,8 @@ fn assemble_event_batch(
     let bound = limits::BULK_PIECE_BYTES as usize;
     if total > limits::BULK_MESSAGE_BYTES as usize
         || piece.data.is_empty()
-        || !offset.is_multiple_of(bound)
         || offset >= total
-        || piece.data.len() != (total - offset).min(bound)
+        || piece.data.len() > (total - offset).min(bound)
     {
         return Err(MALFORMED_FRAGMENT);
     }
@@ -1706,8 +1747,11 @@ async fn run_track(mut task: TrackTask) {
                             }
                             continue;
                         }
+                        let keyed = batch.subscription_id.starts_with("delivery:");
                         let droppable = subgroup >= 1
                             || (matches!(task.kind, TrackKind::Session(_))
+                                && !keyed
+                                && !matches!(task.identity.get(), Some(Some(_)))
                                 && frame.delivery_ordinal.is_none()
                                 && batch.events.iter().all(|record| record.durable.is_none()));
                         if droppable {
@@ -1737,7 +1781,29 @@ async fn run_track(mut task: TrackTask) {
                                 Err(async_channel::TrySendError::Closed(_)) => return,
                             }
                         } else {
-                            if frame.ledger != Some(v5::LedgerClass::Event as i32)
+                            if !batch.source_epoch.is_empty()
+                                && batch.source_epoch != task.source_epoch.as_ref()
+                            {
+                                finish(Err(Error::ResyncRequired(crate::SOURCE_CHANGED)));
+                                return;
+                            }
+                            let identity = task.identity.get_or_init(|| {
+                                if !keyed {
+                                    return None;
+                                }
+                                task.receiver
+                                    .receipt_id()
+                                    .map(|id| format!("delivery:{id}"))
+                            });
+                            if keyed != identity.is_some()
+                                || identity.as_ref().is_some_and(|id| {
+                                    id != &batch.subscription_id
+                                        || frame.connection_epoch.as_ref()
+                                            != Some(&task.connection_epoch)
+                                })
+                                || frame.revision != limits::REVISION as u32
+                                || (keyed && batch.source_epoch.is_empty())
+                                || frame.ledger != Some(v5::LedgerClass::Event as i32)
                                 || frame.delivery_ordinal != through.checked_add(1)
                                 || through == u64::MAX
                             {
@@ -1745,6 +1811,18 @@ async fn run_track(mut task: TrackTask) {
                                 return;
                             }
                             through += 1;
+                            if let Some(id) = identity
+                                && task
+                                    .connection
+                                    .borrow_mut()
+                                    .admit_dynamic_event(id, through, frame_bytes as u64)
+                                    .is_err()
+                            {
+                                finish(Err(Error::ResyncRequired(
+                                    "event delivery window exceeded",
+                                )));
+                                return;
+                            }
                             let (batch, reassembled) = match assemble_event_batch(
                                 &mut fragment,
                                 batch,
@@ -1955,20 +2033,27 @@ mod budget_tests {
     }
 
     fn driver_with_budget(budgets: Budgets) -> Driver {
-        fn config(role: v5::PeerRole, peer: v5::PeerRole) -> Config {
-            Config {
-                local_role: role,
-                peer_role: peer,
-                source_epoch: "source".into(),
-                connection_epoch: "epoch".into(),
-                budgets: Budgets::default(),
-                authorized_sessions: BTreeSet::new(),
-                authorized_workspaces: BTreeSet::new(),
-                reservation: None,
-                event_types: BTreeSet::new(),
-                tracks: false,
-            }
-        }
+        configured_driver(budgets, false)
+    }
+
+    fn configured_driver(budgets: Budgets, tracks: bool) -> Driver {
+        let (source, epoch) = if tracks {
+            (crate::tests::SOURCE, crate::tests::EPOCH)
+        } else {
+            ("source", "epoch")
+        };
+        let config = |role, peer| Config {
+            local_role: role,
+            peer_role: peer,
+            source_epoch: source.into(),
+            connection_epoch: epoch.into(),
+            budgets: Budgets::default(),
+            authorized_sessions: BTreeSet::new(),
+            authorized_workspaces: BTreeSet::new(),
+            reservation: None,
+            event_types: BTreeSet::new(),
+            tracks,
+        };
         fn transfer(from: &mut Connection, to: &mut Connection) {
             while let Some(prepared) = from.prepare_handoff(0) {
                 let bytes = prepared.frame().encode_to_vec();
@@ -1993,10 +2078,10 @@ mod budget_tests {
             transfer(&mut server, &mut client);
         }
         Driver {
-            connection: client,
-            tracks_enabled: false,
-            source_epoch: Arc::from("source"),
-            connection_epoch: Some("epoch".into()),
+            connection: Rc::new(RefCell::new(client)),
+            tracks_enabled: tracks,
+            source_epoch: Arc::from(source),
+            connection_epoch: Some(epoch.into()),
             ready: None,
             start: Instant::now(),
             pending: HashMap::new(),
@@ -2012,6 +2097,63 @@ mod budget_tests {
             close: None,
             stop: Arc::new(Stop::default()),
         }
+    }
+
+    #[compio::test]
+    async fn keyed_receive_window_stops_only_the_overrunning_delivery_before_flush() {
+        let mut driver = configured_driver(Budgets::default(), true);
+        let (carrier, mut peer) =
+            crate::tests::carrier_pair(ycoding_moq::Options::new(limits::CLIENT_FRAME_BYTES)).await;
+        let requests = peer.take_track_requests().unwrap();
+        let mut live = Vec::new();
+        for _ in 0..2 {
+            let (reply, answer) = oneshot::channel();
+            driver.subscribe_track(
+                &carrier,
+                "session/ses_window/live".into(),
+                TrackKind::Session("ses_window".into()),
+                reply,
+            );
+            let sub = answer.await.unwrap().unwrap();
+            let request = timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let id = format!("delivery:{}", request.receipt_id().unwrap());
+            live.push((sub, id, request.accept(1)));
+        }
+        let send = |index: usize, ordinal| {
+            let (_, id, publisher) = &live[index];
+            let bytes = crate::tests::track_event_frame(
+                id,
+                wire::scope(v5::scope::Target::Session("ses_window".into())),
+                Some(ordinal),
+                vec![crate::tests::durable_text_ended_record(
+                    "ses_window",
+                    ordinal,
+                    150 * 1024,
+                )],
+            );
+            assert!((129 * 1024..=256 * 1024).contains(&bytes.len()));
+            assert!(publisher.send(bytes));
+        };
+        let receive = |index: usize| timeout(Duration::from_secs(5), live[index].0.receive.recv());
+        send(0, 1);
+        assert!(receive(0).await.unwrap().is_ok());
+        send(0, 2);
+        assert!(
+            receive(0).await.unwrap().is_err(),
+            "over-window delivery reached subscriber before any Credit handoff"
+        );
+        driver.cancel_abandoned().unwrap();
+        send(1, 1);
+        assert!(receive(1).await.unwrap().is_ok());
+        driver.cancel_abandoned().unwrap();
+        assert!(driver.connection.borrow().is_established());
+        assert!(matches!(
+            (&mut live[0].0.terminal).await,
+            Ok(Err(Error::ResyncRequired("event delivery window exceeded")))
+        ));
     }
 
     fn test_command(operation: &str) -> (Command, oneshot::Receiver<Result<Domain, Error>>) {
@@ -2070,11 +2212,14 @@ mod budget_tests {
         driver.admit(large);
         driver.admit(small);
         assert!(driver.drain_backlog(), "capacity for the sibling is idle");
-        assert_eq!(driver.connection.stats().queued_bytes[0], 2 * small_bytes);
+        assert_eq!(
+            driver.connection.borrow().stats().queued_bytes[0],
+            2 * small_bytes
+        );
         assert_eq!(driver.read_backlog.len(), 1);
         for expected in ["server.get", "server.get", "project.current"] {
             let now = driver.now();
-            let prepared = driver.connection.prepare_handoff(now).unwrap();
+            let prepared = driver.connection.borrow_mut().prepare_handoff(now).unwrap();
             let Some(v5::frame::Body::Request(request)) = &prepared.frame().body else {
                 panic!("expected a request")
             };
@@ -2083,11 +2228,15 @@ mod budget_tests {
                 .find(|op| op.operation_id == request.operation_id);
             assert_eq!(operation.unwrap().diagnostic_name, expected);
             let size = prepared.frame().encoded_len() as u64;
-            driver.connection.handoff(prepared, size, now).unwrap();
+            driver
+                .connection
+                .borrow_mut()
+                .handoff(prepared, size, now)
+                .unwrap();
             driver.drain_backlog();
         }
         assert!(driver.read_backlog.is_empty());
-        assert_eq!(driver.connection.stats().pending_requests, 3);
+        assert_eq!(driver.connection.borrow().stats().pending_requests, 3);
     }
 
     #[test]
@@ -2110,7 +2259,7 @@ mod budget_tests {
         ));
         assert_eq!(driver.pending.len(), 2);
         assert!(driver.read_backlog.is_empty());
-        assert!(!driver.connection.is_closed());
+        assert!(!driver.connection.borrow().is_closed());
     }
 
     #[test]
@@ -2155,7 +2304,11 @@ mod budget_tests {
         driver.write_backlog.push_back(write);
         driver.read_backlog.push_back(read);
         assert!(driver.drain_backlog());
-        let first = driver.connection.prepare_handoff(driver.now()).unwrap();
+        let first = driver
+            .connection
+            .borrow_mut()
+            .prepare_handoff(driver.now())
+            .unwrap();
         assert!(
             matches!(first.frame().body.as_ref(), Some(v5::frame::Body::Request(request)) if request.operation_id == read_operation)
         );
@@ -2169,15 +2322,19 @@ mod budget_tests {
         for _ in 0..limits::PENDING_REQUESTS {
             let id = driver.enqueue(&request).unwrap();
             let now = driver.now();
-            let prepared = driver.connection.prepare_handoff(now).unwrap();
+            let prepared = driver.connection.borrow_mut().prepare_handoff(now).unwrap();
             let bytes = prepared.frame().encoded_len() as u64;
-            driver.connection.handoff(prepared, bytes, now).unwrap();
+            driver
+                .connection
+                .borrow_mut()
+                .handoff(prepared, bytes, now)
+                .unwrap();
             ids.push(id);
         }
         let mut blocked = None;
         for id in ids {
             let now = driver.now();
-            match driver.connection.cancel_request(&id, now) {
+            match driver.connection.borrow_mut().cancel_request(&id, now) {
                 Ok(_) => {}
                 Err(ProtocolError::Limit) => {
                     blocked = Some(id);
@@ -2201,7 +2358,7 @@ mod budget_tests {
         );
         assert!(driver.cancel_abandoned().is_ok());
         assert!(driver.pending.contains_key(&id));
-        assert!(!driver.connection.is_closed());
+        assert!(!driver.connection.borrow().is_closed());
     }
 
     #[test]

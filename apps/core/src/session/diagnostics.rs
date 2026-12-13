@@ -1,18 +1,15 @@
-use super::{history, key, store::Service};
+use super::{key, store::Service};
 use std::ops::Bound;
 use ycoding_ai::cache;
 use ycoding_schema::{
-    DomainDecode, JsonPath, JsonValue, LosslessString, ObjectDecoder, model, money,
-    schema::NonNegativeInt, session, session_cache_diagnostics as cache_diagnostics,
-    session_message, token_usage,
+    DomainDecode, JsonPath, LosslessString, ObjectDecoder, model, money, schema::NonNegativeInt,
+    session, session_cache_diagnostics as cache_diagnostics, session_message, token_usage,
 };
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
-    session::{Message, MessageTable},
+    session::{DiagnosticMessage, DiagnosticMessageTable},
     tuple_key,
 };
-
-const TYPE_INDEX: &str = "session_message_session_type_seq_idx";
 
 pub struct StepDiagnostics {
     pub info: cache_diagnostics::Info,
@@ -28,7 +25,7 @@ impl Service {
     ) -> Result<Option<cache_diagnostics::GenerationSpeedHistory>, Error> {
         let snapshot = self.client.snapshot()?;
         let mut records =
-            super::provider_request::recent_steps_in(&snapshot, id, Some(&current.0), None)?;
+            super::provider_request::recent_steps_in(&snapshot, id, &current.0, None)?;
         records.push((
             current.0,
             current
@@ -128,7 +125,7 @@ pub(crate) fn active_speed_for_session(
     let Some((model, live)) = activity.current(id) else {
         return Ok(None);
     };
-    let mut records = super::provider_request::recent_steps_in(snapshot, id, Some(&model), None)?;
+    let mut records = super::provider_request::recent_steps_in(snapshot, id, &model, None)?;
     records.push((model, None));
     let mut history = generation_speed(&records).expect("active model registered");
     history.live = Some(
@@ -145,7 +142,10 @@ fn read(
     let Some(assistant) = measured_before(snapshot, id, boundary)? else {
         return Ok(None);
     };
-    let data = &assistant.data;
+    let data = assistant
+        .measured
+        .as_ref()
+        .ok_or(Error::Incompatible("missing assistant diagnostics"))?;
     let path = JsonPath::default();
     let object = ObjectDecoder::new(data, &path).map_err(super::projector::record_error)?;
     let tokens: Option<token_usage::Info> = object
@@ -192,13 +192,20 @@ fn read(
         provider_cache: diagnostics.and_then(|value| value.provider_cache),
     })?;
     diagnostics.requests = Some(super::provider_request::summary_in(snapshot, id)?);
-    diagnostics.generation_speed = recent_speed(
+    let selected = if boundary.is_none() {
+        snapshot
+            .get::<ycoding_store::session::SessionTable>(&key(id.as_lossless()))?
+            .and_then(|row| row.model)
+            .map(|model| model.domain())
+            .transpose()?
+    } else {
+        None
+    };
+    diagnostics.generation_speed = settled_speed(
         snapshot,
         id,
-        boundary,
-        &assistant.id,
-        &diagnostics.model,
-        None,
+        selected.as_ref().unwrap_or(&diagnostics.model),
+        boundary.map(|_| &assistant.id),
     )?;
     Ok(Some(StepDiagnostics {
         occupancy: (context_used.is_some() || estimate_occupancy)
@@ -211,52 +218,69 @@ fn measured_before(
     snapshot: &Snapshot,
     id: &session::Id,
     boundary: Option<&session_message::Id>,
-) -> Result<Option<Message>, Error> {
-    let legacy = history::latest_compaction(snapshot, id)?;
-    let anchor = match boundary {
-        None => None,
-        Some(boundary) => {
-            let Some(row) = snapshot
-                .get::<MessageTable>(&key(boundary.as_lossless()))?
-                .filter(|row| &row.session_id == id.as_lossless())
-            else {
-                return Ok(None);
-            };
-            Some(row.seq)
-        }
+) -> Result<Option<DiagnosticMessage>, Error> {
+    let prefix = key(id.as_lossless());
+    let at = |seq| tuple_key(&[KeyPart::String(id.as_lossless()), KeyPart::I64(seq)]);
+    let anchor = if let Some(boundary) = boundary {
+        let Some(row) = snapshot
+            .get::<DiagnosticMessageTable>(&key(boundary.as_lossless()))?
+            .filter(|row| &row.session_id == id.as_lossless())
+        else {
+            return Ok(None);
+        };
+        Some(at(row.seq))
+    } else {
+        None
     };
-    let compaction = completed_compaction(snapshot, id, anchor)?;
-    let floor = compaction
-        .map(Bound::Excluded)
-        .or(legacy.map(Bound::Included));
-    latest_measured_assistant(snapshot, id, anchor, floor)
+    let newest = |index: &str,
+                  lower: Bound<Vec<u8>>,
+                  upper: Option<&[u8]>|
+     -> Result<Option<DiagnosticMessage>, Error> {
+        Ok(snapshot
+            .index_range::<DiagnosticMessageTable>(
+                index,
+                IndexQuery {
+                    lower: lower.as_ref().map(Vec::as_slice),
+                    upper: upper.map_or(Bound::Unbounded, Bound::Excluded),
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Descending,
+                    after: None,
+                    limit: 1,
+                },
+            )?
+            .pop()
+            .map(|entry| entry.record))
+    };
+    let floor = if let Some(completed) = newest(
+        "session_diagnostic_message_completed_idx",
+        Bound::Unbounded,
+        anchor.as_deref(),
+    )? {
+        Bound::Excluded(at(completed.seq))
+    } else if let Some(legacy) = super::history::latest_compaction(snapshot, id)? {
+        Bound::Included(at(legacy))
+    } else {
+        Bound::Unbounded
+    };
+    newest(
+        "session_diagnostic_message_measured_idx",
+        floor,
+        anchor.as_deref(),
+    )
 }
 
-fn recent_speed(
+pub(super) fn settled_speed(
     snapshot: &Snapshot,
     id: &session::Id,
-    boundary: Option<&session_message::Id>,
-    assistant: &LosslessString,
-    measured: &model::Ref,
-    selected: Option<Option<&model::Ref>>,
+    selected: &model::Ref,
+    boundary_assistant: Option<&LosslessString>,
 ) -> Result<Option<cache_diagnostics::GenerationSpeedHistory>, Error> {
-    let selected = match (boundary, selected) {
-        (None, Some(selected)) => selected.cloned(),
-        (Some(_), _) => None,
-        (None, None) => snapshot
-            .get::<ycoding_store::session::SessionTable>(&key(id.as_lossless()))?
-            .and_then(|row| row.model)
-            .map(|model| model.domain())
-            .transpose()?,
-    }
-    .unwrap_or_else(|| measured.clone());
-    let before = boundary
-        .map(|_| super::provider_request::newest_step_of(snapshot, id, assistant))
+    let before = boundary_assistant
+        .map(|assistant| super::provider_request::newest_step_of(snapshot, id, assistant))
         .transpose()?
         .map(|request| request.map_or(1, |request| request.request + 1));
-    let mut records =
-        super::provider_request::recent_steps_in(snapshot, id, Some(&selected), before)?;
-    records.push((selected, None));
+    let mut records = super::provider_request::recent_steps_in(snapshot, id, selected, before)?;
+    records.push((selected.clone(), None));
     Ok(generation_speed(&records))
 }
 
@@ -275,82 +299,6 @@ pub(crate) struct Calculation {
     pub context_limit: Option<NonNegativeInt>,
     pub context_breakdown: Option<cache_diagnostics::ContextBreakdown>,
     pub provider_cache: Option<cache_diagnostics::ProviderCache>,
-}
-
-fn type_key(id: &session::Id, type_: &str, seq: i64) -> Vec<u8> {
-    tuple_key(&[
-        KeyPart::String(id.as_lossless()),
-        KeyPart::String(&LosslessString::from(type_)),
-        KeyPart::I64(seq),
-    ])
-}
-
-fn scan(
-    snapshot: &Snapshot,
-    id: &session::Id,
-    type_: &str,
-    anchor: Option<i64>,
-    floor: Option<Bound<i64>>,
-    matches: impl Fn(&Message) -> bool,
-) -> Result<Option<Message>, Error> {
-    let prefix = tuple_key(&[
-        KeyPart::String(id.as_lossless()),
-        KeyPart::String(&LosslessString::from(type_)),
-    ]);
-    let ceiling = anchor.map(|seq| type_key(id, type_, seq));
-    let floor = match floor {
-        Some(Bound::Included(seq)) => Bound::Included(type_key(id, type_, seq)),
-        Some(Bound::Excluded(seq)) => Bound::Excluded(type_key(id, type_, seq)),
-        _ => Bound::Unbounded,
-    };
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<MessageTable>(
-            TYPE_INDEX,
-            IndexQuery {
-                lower: floor.as_ref().map(Vec::as_slice),
-                upper: ceiling.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                prefix: Some(&prefix),
-                order: IndexOrder::Descending,
-                after: after.as_ref(),
-                limit: 16,
-            },
-        )?;
-        if let Some(row) = rows.iter().find(|row| matches(&row.record)) {
-            return Ok(Some(row.record.clone()));
-        }
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        after = rows.last().map(|row| row.cursor.clone());
-    }
-}
-
-fn completed_compaction(
-    snapshot: &Snapshot,
-    id: &session::Id,
-    anchor: Option<i64>,
-) -> Result<Option<i64>, Error> {
-    scan(snapshot, id, "compaction", anchor, None, |row| {
-        matches!(&row.data, JsonValue::Object(data) if data.get(&"status".into()) == Some(&JsonValue::String("completed".into())))
-    })
-    .map(|row| row.map(|row| row.seq))
-}
-
-fn latest_measured_assistant(
-    snapshot: &Snapshot,
-    id: &session::Id,
-    anchor: Option<i64>,
-    floor: Option<Bound<i64>>,
-) -> Result<Option<Message>, Error> {
-    scan(
-        snapshot,
-        id,
-        "assistant",
-        anchor,
-        floor,
-        |row| matches!(&row.data, JsonValue::Object(data) if matches!(data.get(&"tokens".into()), Some(JsonValue::Object(_)))),
-    )
 }
 
 pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, Error> {

@@ -2,7 +2,7 @@ use super::{key, projector::record_error, store::Service};
 use std::{cmp::Ordering, ops::Bound};
 use ycoding_schema::{LosslessString, ObjectDecoder, schema::NonNegativeInt, session};
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Write,
+    Error, IndexOrder, IndexQuery, KeyPart, TableSpec, Write,
     session::{Event, FileChange, FileChangeTable, SessionTable, TaskTable},
     tuple_key,
 };
@@ -16,42 +16,58 @@ impl Service {
                 kind: "not_found",
                 message: "Session not found",
             })?;
-        let mut after = None;
         let mut changes = Vec::new();
+        let mut collect = |owner: &LosslessString| -> Result<(), Error> {
+            let prefix = key(owner);
+            let upper = super::usage_read::upper(&prefix);
+            let mut after = None;
+            loop {
+                let page = snapshot.scan::<FileChangeTable>(
+                    after
+                        .as_deref()
+                        .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+                    Bound::Excluded(&upper),
+                    128,
+                )?;
+                let done = page.len() < 128;
+                after = page.last().map(FileChangeTable::primary_key);
+                changes.extend(page);
+                if done {
+                    return Ok(());
+                }
+            }
+        };
+        collect(id.as_lossless())?;
+        let prefix = tuple_key(&[
+            KeyPart::String(id.as_lossless()),
+            KeyPart::String(&"completed".into()),
+        ]);
+        let mut after = None;
         loop {
-            let page = snapshot.index_range::<FileChangeTable>(
-                "session_file_change_path_session_idx",
+            let page = snapshot.index_range::<TaskTable>(
+                "session_task_parent_state_updated_idx",
                 IndexQuery {
                     lower: Bound::Unbounded,
                     upper: Bound::Unbounded,
-                    prefix: None,
+                    prefix: Some(&prefix),
                     order: IndexOrder::Ascending,
                     after: after.as_ref(),
                     limit: 128,
                 },
             )?;
-            if page.is_empty() {
-                changes.sort_by(|left: &FileChange, right| {
-                    text_order(&left.path, &right.path)
-                        .then_with(|| text_order(&left.session_id, &right.session_id))
-                });
-                return Ok(changes);
-            }
             after = page.last().map(|entry| entry.cursor.clone());
-            for entry in page {
-                let row = entry.record;
-                if &row.session_id == id.as_lossless()
-                    || snapshot
-                        .get::<TaskTable>(&key(&row.session_id))?
-                        .is_some_and(|task| {
-                            &task.parent_id == id.as_lossless()
-                                && task.state.as_str() == Some("completed")
-                        })
-                {
-                    changes.push(row);
-                }
+            for entry in &page {
+                collect(&entry.record.session_id)?;
+            }
+            if page.len() < 128 {
+                break;
             }
         }
+        changes.sort_by(|left, right| {
+            text_order(&left.path, &right.path)
+                .then_with(|| text_order(&left.session_id, &right.session_id))
+        });
+        Ok(changes)
     }
 }
 

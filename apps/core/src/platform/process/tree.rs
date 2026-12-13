@@ -30,6 +30,47 @@ pub struct Member {
     pub started: String,
 }
 
+impl Member {
+    #[cfg(any(test, not(target_os = "macos")))]
+    pub(crate) fn from_ps(pid: &str, pgid: &str, start: &[&str]) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid ps process row");
+        let started = start.join(" ");
+        chrono::NaiveDateTime::parse_from_str(&started, "%a %b %e %T %Y").map_err(|_| invalid())?;
+        let number = |text: &str| {
+            text.parse::<u32>()
+                .ok()
+                .filter(|id| *id <= i32::MAX as u32)
+                .ok_or_else(invalid)
+        };
+        Ok(Self {
+            pid: number(pid)?,
+            pgid: number(pgid)?,
+            started,
+        })
+    }
+
+    pub(crate) fn matches_start(&self, recorded: &str) -> bool {
+        if self.started == recorded {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if !recorded.contains('.')
+            && let Ok(started) =
+                chrono::NaiveDateTime::parse_from_str(&self.started, "%a %b %e %T%.6f %Y")
+        {
+            return started.format("%a %b %-d %T %Y").to_string() == recorded;
+        }
+        false
+    }
+}
+
+pub(crate) fn owns_group(snapshot: &[Member], pid: u32, started: Option<&str>) -> bool {
+    if let Some(leader) = snapshot.iter().find(|member| member.pid == pid) {
+        return leader.pgid == pid && started.is_some_and(|start| leader.matches_start(start));
+    }
+    snapshot.iter().any(|member| member.pgid == pid)
+}
+
 pub type Members<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<Member>>> + Send + 'a>>;
 
 pub trait GroupSystem: std::fmt::Debug + Send + Sync {
@@ -74,7 +115,11 @@ use super::macos::members as read_members;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn read_members(_: u32, _: bool) -> io::Result<Vec<Member>> {
-    Ok(snapshot().await?.lines().filter_map(member).collect())
+    Ok(snapshot()
+        .await?
+        .into_iter()
+        .map(|(member, _)| member)
+        .collect())
 }
 
 #[cfg(windows)]
@@ -85,17 +130,20 @@ async fn read_members(_: u32, _: bool) -> io::Result<Vec<Member>> {
     ))
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn member(line: &str) -> Option<Member> {
-    let fields: Vec<_> = line.split_whitespace().collect();
-    if fields.len() < 5 || fields[3].starts_with('Z') {
-        return None;
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum CleanupError {
+    Observation(io::Error),
+    Signal(io::Error),
+}
+
+#[cfg(unix)]
+impl From<CleanupError> for io::Error {
+    fn from(error: CleanupError) -> Self {
+        match error {
+            CleanupError::Observation(error) | CleanupError::Signal(error) => error,
+        }
     }
-    Some(Member {
-        pid: fields[0].parse().ok()?,
-        pgid: fields[1].parse().ok()?,
-        started: fields[4..].join(" "),
-    })
 }
 
 #[cfg(unix)]
@@ -103,114 +151,138 @@ pub(crate) struct Group {
     system: Arc<dyn GroupSystem>,
     leader: u32,
     grouped: bool,
-    original: Result<Option<String>, (io::ErrorKind, String)>,
+    original: Option<String>,
     closed: bool,
 }
 
 #[cfg(unix)]
 impl Group {
-    pub(crate) async fn new(system: Arc<dyn GroupSystem>, leader: u32, grouped: bool) -> Self {
-        let original = match system.read(leader, false).await {
-            Ok(members) => Ok(members
-                .into_iter()
-                .find(|member| member.pid == leader)
-                .map(|member| member.started)),
-            Err(error) => Err((error.kind(), error.to_string())),
-        };
-        Self {
+    pub(crate) async fn new(
+        system: Arc<dyn GroupSystem>,
+        leader: u32,
+        grouped: bool,
+    ) -> io::Result<Self> {
+        let original = system
+            .read(leader, false)
+            .await?
+            .into_iter()
+            .find(|member| member.pid == leader)
+            .map(|member| member.started);
+        Ok(Self {
             system,
             leader,
             grouped,
             original,
             closed: false,
-        }
+        })
     }
 
     pub(crate) fn started(&self) -> Option<String> {
-        self.original.as_ref().ok().cloned().flatten()
+        self.original.clone()
     }
 
-    async fn members(&mut self) -> io::Result<Vec<Member>> {
+    pub(crate) fn recorded(
+        system: Arc<dyn GroupSystem>,
+        leader: u32,
+        started: Option<String>,
+    ) -> Self {
+        Self {
+            system,
+            leader,
+            grouped: true,
+            original: started,
+            closed: false,
+        }
+    }
+
+    pub(crate) async fn populated(&mut self) -> io::Result<bool> {
         if self.closed {
-            return Ok(Vec::new());
+            return Ok(false);
         }
-        let snapshot = self.system.read(self.leader, self.grouped).await?;
-        let leader = self.leader;
-        let grouped = self.grouped;
-        let current: Vec<Member> = snapshot
-            .iter()
-            .filter(|member| {
-                if grouped {
-                    member.pgid == leader
-                } else {
-                    member.pid == leader
-                }
+        let snapshot = crate::exec::timeout(
+            KILL_CONFIRMATION,
+            self.system.read(self.leader, self.grouped),
+        )
+        .await??;
+        let original = self.original.as_deref();
+        self.closed = if self.grouped {
+            !owns_group(&snapshot, self.leader, original)
+        } else {
+            !snapshot.iter().any(|member| {
+                member.pid == self.leader
+                    && original.is_some_and(|start| member.matches_start(start))
             })
-            .cloned()
-            .collect();
-        if current.is_empty() {
-            self.closed = true;
-            return Ok(current);
-        }
-        if let Err((kind, message)) = &self.original {
-            return Err(io::Error::new(*kind, message.clone()));
-        }
-        let original = self.original.as_ref().ok().and_then(Option::as_ref);
-        let replaced = snapshot
-            .iter()
-            .any(|member| member.pid == leader && Some(&member.started) != original);
-        if replaced {
-            self.closed = true;
-            return Ok(Vec::new());
-        }
-        Ok(current)
+        };
+        Ok(!self.closed)
     }
 
     pub(crate) async fn signal(&mut self, signal: KillSignal) -> io::Result<()> {
-        if self.members().await?.is_empty() {
+        self.send(signal).await.map_err(Into::into)
+    }
+
+    async fn send(&mut self, signal: KillSignal) -> Result<(), CleanupError> {
+        if !self.populated().await.map_err(CleanupError::Observation)? {
             return Ok(());
         }
         let leader = self.leader as i32;
         let target = if self.grouped { -leader } else { leader };
         match self.system.signal(target, signal) {
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-            result => result,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                self.closed = true;
+                Ok(())
+            }
+            result => result.map_err(CleanupError::Signal),
         }
     }
 
     async fn gone(&mut self, within: Duration) -> io::Result<bool> {
         let deadline = Instant::now() + within;
         loop {
-            if self.members().await?.is_empty() {
+            if self.closed {
                 return Ok(true);
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(false);
             }
-            crate::exec::sleep(MEMBERSHIP_POLL.min(deadline - now)).await;
+            let Ok(populated) = crate::exec::timeout_at(deadline, self.populated()).await else {
+                return Ok(false);
+            };
+            if !populated? {
+                return Ok(true);
+            }
+            crate::exec::sleep(
+                MEMBERSHIP_POLL.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await;
         }
     }
 
-    async fn escalate(&mut self, options: KillOptions) -> io::Result<()> {
-        self.signal(options.signal).await?;
+    pub(crate) async fn escalate(&mut self, options: KillOptions) -> Result<(), CleanupError> {
+        self.send(options.signal).await?;
+        if options.signal == KillSignal::Term {
+            if self
+                .gone(options.force_kill_after.unwrap_or(TERMINATE_GRACE))
+                .await
+                .map_err(CleanupError::Observation)?
+            {
+                return Ok(());
+            }
+            self.send(KillSignal::Kill).await?;
+        }
         if self
-            .gone(options.force_kill_after.unwrap_or(TERMINATE_GRACE))
-            .await?
+            .gone(KILL_CONFIRMATION)
+            .await
+            .map_err(CleanupError::Observation)?
         {
             return Ok(());
         }
-        self.signal(KillSignal::Kill).await?;
-        if self.gone(KILL_CONFIRMATION).await? {
-            return Ok(());
-        }
-        Err(io::Error::other(
+        Err(CleanupError::Signal(io::Error::other(
             "Process group remained alive after SIGKILL",
-        ))
+        )))
     }
 
     pub(crate) async fn stop(&mut self, options: KillOptions) -> io::Result<()> {
-        self.escalate(options).await
+        self.escalate(options).await.map_err(Into::into)
     }
 
     pub(crate) async fn terminate(
@@ -237,8 +309,12 @@ pub(crate) struct Group {
 
 #[cfg(windows)]
 impl Group {
-    pub(crate) async fn new(_system: Arc<dyn GroupSystem>, leader: u32, _grouped: bool) -> Self {
-        Self { pid: leader }
+    pub(crate) async fn new(
+        _system: Arc<dyn GroupSystem>,
+        leader: u32,
+        _grouped: bool,
+    ) -> io::Result<Self> {
+        Ok(Self { pid: leader })
     }
 
     pub(crate) fn started(&self) -> Option<String> {
@@ -313,7 +389,22 @@ pub(crate) struct Owned {
 }
 
 impl Owned {
-    pub(crate) fn new(mut child: compio::process::Child, grouped: bool) -> Self {
+    pub(crate) fn new(child: compio::process::Child, grouped: bool) -> Self {
+        Self::pending(child, grouped).0
+    }
+
+    pub(crate) async fn with_group(
+        child: compio::process::Child,
+        grouped: bool,
+        system: Arc<dyn GroupSystem>,
+    ) -> io::Result<(Self, Group)> {
+        let (owned, begin_reap) = Self::pending(child, grouped);
+        let group = Group::new(system, owned.pid, grouped).await?;
+        drop(begin_reap);
+        Ok((owned, group))
+    }
+
+    fn pending(mut child: compio::process::Child, grouped: bool) -> (Self, oneshot::Sender<()>) {
         let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -325,7 +416,9 @@ impl Owned {
         #[cfg(unix)]
         let observed_exit = unix_exit.clone();
         let (tx, rx) = oneshot::channel();
+        let (begin_reap, ready) = oneshot::channel();
         crate::exec::spawn_local(async move {
+            let _ = ready.await;
             #[cfg(unix)]
             let result = reap(child, &observed_exit).await;
             #[cfg(windows)]
@@ -334,19 +427,22 @@ impl Owned {
             let _ = tx.send(result);
         })
         .detach();
-        Self {
-            pid,
-            grouped,
-            released: false,
-            reaped,
-            status: None,
-            #[cfg(unix)]
-            unix_exit,
-            waiter: Some(rx),
-            stdin,
-            stdout,
-            stderr,
-        }
+        (
+            Self {
+                pid,
+                grouped,
+                released: false,
+                reaped,
+                status: None,
+                #[cfg(unix)]
+                unix_exit,
+                waiter: Some(rx),
+                stdin,
+                stdout,
+                stderr,
+            },
+            begin_reap,
+        )
     }
 
     pub(crate) fn id(&self) -> Option<u32> {
@@ -435,8 +531,17 @@ impl Drop for Owned {
         #[cfg(unix)]
         {
             let leader = pid as i32;
-            unsafe {
-                libc::kill(if self.grouped { -leader } else { leader }, libc::SIGKILL);
+            let exit = self
+                .unix_exit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if exit.is_none()
+                && leader > 1
+                && (!self.grouped || unsafe { libc::getpgid(leader) } == leader)
+            {
+                unsafe {
+                    libc::kill(if self.grouped { -leader } else { leader }, libc::SIGKILL);
+                }
             }
         }
         #[cfg(windows)]
@@ -491,7 +596,7 @@ fn try_reap(
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn snapshot() -> io::Result<String> {
+async fn snapshot() -> io::Result<Vec<(Member, u64)>> {
     crate::exec::spawn_blocking(|| {
         use std::{
             io::Read,
@@ -523,24 +628,52 @@ async fn snapshot() -> io::Result<String> {
         if !status?.success() {
             return Err(io::Error::other("Process listing failed"));
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let mut members = Vec::new();
+        for line in ps_lines(&bytes)? {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [pid, pgid, rss, status, start @ ..] = fields.as_slice() else {
+                return Err(io::ErrorKind::InvalidData.into());
+            };
+            let member = Member::from_ps(pid, pgid, start)?;
+            let rss = rss.parse::<u64>().map_err(|_| io::ErrorKind::InvalidData)?;
+            if !status.starts_with('Z') {
+                members.push((member, rss));
+            }
+        }
+        Ok(members)
     })
     .await
     .map_err(io::Error::other)?
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) fn ps_lines(stdout: &[u8]) -> io::Result<std::str::Lines<'_>> {
+    if !stdout.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Incomplete ps inventory",
+        ));
+    }
+    Ok(std::str::from_utf8(stdout)
+        .map_err(|_| io::ErrorKind::InvalidData)?
+        .lines())
+}
+
 pub async fn identity(pid: u32) -> io::Result<Option<String>> {
     #[cfg(target_os = "macos")]
     {
-        Ok(super::macos::member(pid)?.map(|member| member.started))
+        Ok(super::macos::members(pid, false)
+            .await?
+            .pop()
+            .map(|member| member.started))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Ok(snapshot().await?.lines().find_map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            (fields.len() >= 5 && fields[0].parse::<u32>() == Ok(pid))
-                .then(|| fields[4..].join(" "))
-        }))
+        Ok(snapshot()
+            .await?
+            .into_iter()
+            .find(|(member, _)| member.pid == pid)
+            .map(|(member, _)| member.started))
     }
     #[cfg(windows)]
     {
@@ -559,32 +692,17 @@ pub async fn process_group_memory(pid: u32) -> io::Result<Option<(String, u64)>>
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let snapshot = snapshot().await?;
-        let processes: Vec<_> = snapshot
-            .lines()
-            .filter_map(|line| {
-                let fields: Vec<_> = line.split_whitespace().collect();
-                if fields.len() < 5 {
-                    return None;
-                }
-                Some((
-                    fields[0].parse::<u32>().ok()?,
-                    fields[1].parse::<u32>().ok()?,
-                    fields[2].parse::<u64>().ok()?,
-                    fields[4..].join(" "),
-                ))
-            })
-            .collect();
+        let processes = snapshot().await?;
         Ok(processes
             .iter()
-            .find(|process| process.0 == pid && process.1 == pid)
-            .map(|root| {
+            .find(|(member, _)| member.pid == pid && member.pgid == pid)
+            .map(|(root, _)| {
                 (
-                    root.3.clone(),
+                    root.started.clone(),
                     processes
                         .iter()
-                        .filter(|process| process.1 == pid)
-                        .map(|process| process.2)
+                        .filter(|(member, _)| member.pgid == pid)
+                        .map(|(_, rss)| rss)
                         .sum(),
                 )
             }))
@@ -646,7 +764,8 @@ mod windows_tests {
             decoy.id().expect("decoy is live"),
             false,
         )
-        .await;
+        .await
+        .unwrap();
         let status = group
             .terminate(&mut exited, KillOptions::default())
             .await

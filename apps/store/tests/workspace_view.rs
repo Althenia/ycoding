@@ -366,6 +366,7 @@ fn source_writes_commit_without_touching_the_view_and_report_behind() {
     for round in 0..120 {
         step(&store, &mut random, round);
     }
+    assert!(store.drain_observers(std::time::Duration::from_secs(5)));
     let tables = touched.lock().unwrap().clone();
     assert!(!tables.is_empty());
     assert!(

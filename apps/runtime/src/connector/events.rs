@@ -28,7 +28,8 @@ pub(super) struct Interests {
     ready: BTreeSet<String>,
     observer: Option<Subscriber>,
     wake: Arc<maitake_sync::WaitQueue>,
-    pending: BTreeMap<String, VecDeque<Arc<Item>>>,
+    pending: BTreeMap<String, VecDeque<(Arc<Item>, usize)>>,
+    pending_bytes: usize,
     observed_reads: BTreeMap<String, Read<ObservedRecord>>,
     pending_count: usize,
     starting: BTreeMap<String, Starting>,
@@ -108,6 +109,13 @@ impl<T> Read<T> {
 }
 
 impl Interests {
+    fn discard_pending(&mut self, session: &str) {
+        if let Some(pending) = self.pending.remove(session) {
+            self.pending_count -= pending.len();
+            self.pending_bytes -= pending.iter().map(|(_, bytes)| bytes).sum::<usize>();
+        }
+    }
+
     pub(super) fn new(environment: Arc<Environment>, wake: Arc<maitake_sync::WaitQueue>) -> Self {
         Self {
             pending_logs: BTreeMap::new(),
@@ -120,6 +128,7 @@ impl Interests {
             observer: None,
             wake,
             pending: BTreeMap::new(),
+            pending_bytes: 0,
             observed_reads: BTreeMap::new(),
             pending_count: 0,
             starting: BTreeMap::new(),
@@ -172,9 +181,7 @@ impl Interests {
             .strip_prefix("session/")
             .and_then(|rest| rest.strip_suffix("/live"))
         {
-            if let Some(pending) = self.pending.remove(session) {
-                self.pending_count -= pending.len();
-            }
+            self.discard_pending(session);
             self.observed_reads.remove(session);
             if let Some(id) = self.identities.remove(session) {
                 self.ready.remove(&id);
@@ -219,9 +226,7 @@ impl Driver {
             .update_relay_interests(snapshot, self.now())
             .map_err(super::protocol_error)?;
         for session in delta.removed {
-            if let Some(pending) = self.events.pending.remove(&session) {
-                self.events.pending_count -= pending.len();
-            }
+            self.events.discard_pending(&session);
             self.events.observed_reads.remove(&session);
             if let Some(id) = self.events.identities.remove(&session) {
                 self.events.ready.remove(&id);
@@ -243,6 +248,7 @@ impl Driver {
             self.events.observer = None;
             self.events.pending.clear();
             self.events.pending_count = 0;
+            self.events.pending_bytes = 0;
         }
         let retried = named
             .into_iter()
@@ -589,7 +595,7 @@ impl Driver {
         }
         let pending_sessions = self.events.pending.keys().cloned().collect::<Vec<_>>();
         for session in pending_sessions {
-            while let Some(item) = self
+            while let Some((item, bytes)) = self
                 .events
                 .pending
                 .get(&session)
@@ -602,6 +608,7 @@ impl Driver {
                 if let Some(pending) = self.events.pending.get_mut(&session) {
                     pending.pop_front();
                     self.events.pending_count -= 1;
+                    self.events.pending_bytes -= bytes;
                 }
             }
             if self
@@ -649,12 +656,16 @@ impl Driver {
             if self.events.pending.contains_key(&session)
                 || !self.enqueue_observed(&session, &item)?
             {
-                if self.events.pending_count >= SUBSCRIBER_CAPACITY {
+                let bytes = item.retained_bytes();
+                while self.events.pending_count >= SUBSCRIBER_CAPACITY
+                    || self.events.pending_bytes.saturating_add(bytes)
+                        > ycoding_core::event_feed::MAX_SUBSCRIBER_BYTES
+                {
                     let victim = self
                         .events
                         .pending
                         .iter()
-                        .max_by_key(|(_, queue)| queue.len())
+                        .max_by_key(|(_, queue)| queue.iter().map(|(_, size)| size).sum::<usize>())
                         .map(|(id, _)| id.clone())
                         .unwrap_or_else(|| session.clone());
                     tracing::warn!(
@@ -672,15 +683,19 @@ impl Driver {
                         return Err(Error::Transport);
                     }
                     if victim == session {
-                        continue;
+                        break;
                     }
+                }
+                if !self.events.identities.contains_key(&session) {
+                    continue;
                 }
                 self.events
                     .pending
                     .entry(session)
                     .or_default()
-                    .push_back(item);
+                    .push_back((item, bytes));
                 self.events.pending_count += 1;
+                self.events.pending_bytes += bytes;
             }
         }
     }
@@ -784,9 +799,7 @@ impl Driver {
         self.events.identities.remove(session);
         self.events.ready.remove(&id);
         self.events.observed_reads.remove(session);
-        if let Some(pending) = self.events.pending.remove(session) {
-            self.events.pending_count -= pending.len();
-        }
+        self.events.discard_pending(session);
         self.events
             .environment
             .subscriptions
@@ -1365,8 +1378,8 @@ mod tests {
         assert!(!driver.machine.is_closed());
     }
 
-    #[test]
-    fn observed_event_starts_log_replay_without_blocking_sibling_events() {
+    #[compio::test]
+    async fn observed_event_starts_log_replay_without_blocking_sibling_events() {
         if !isolated("observed_event_starts_log_replay_without_blocking_sibling_events") {
             return;
         }
@@ -1399,35 +1412,33 @@ mod tests {
         else {
             panic!("the observed event must start a replay worker");
         };
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let (release, gate) = futures_channel::oneshot::channel();
-            fixture.driver.events.logs.get_mut("log_a").unwrap().replay =
-                Replay::Reading(Read::Pending(ycoding_core::exec::spawn_local(async move {
-                    gate.await.unwrap();
-                    job.await.unwrap()
-                })));
-            publish(&fixture.feed, "ses_b", "event_b", "independent");
-            fixture.driver.feed_events().unwrap();
-            assert_eq!(
-                next_event(&mut fixture.driver),
-                ("sub_b".into(), vec!["event_b".into()])
-            );
-            assert!(matches!(
-                fixture.driver.events.logs["log_a"].replay,
-                Replay::Reading(Read::Pending(_))
-            ));
-            release.send(()).unwrap();
-            ycoding_core::exec::timeout(
-                std::time::Duration::from_secs(2),
-                fixture.driver.events.read_ready(),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(
-                fixture.driver.feed_events(),
-                Err(Error::Transport)
-            ));
-        });
+        let (release, gate) = futures_channel::oneshot::channel();
+        fixture.driver.events.logs.get_mut("log_a").unwrap().replay =
+            Replay::Reading(Read::Pending(ycoding_core::exec::spawn_local(async move {
+                gate.await.unwrap();
+                job.await.unwrap()
+            })));
+        publish(&fixture.feed, "ses_b", "event_b", "independent");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["event_b".into()])
+        );
+        assert!(matches!(
+            fixture.driver.events.logs["log_a"].replay,
+            Replay::Reading(Read::Pending(_))
+        ));
+        release.send(()).unwrap();
+        ycoding_core::exec::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.driver.events.read_ready(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
     }
 
     #[test]
@@ -1485,6 +1496,31 @@ mod tests {
         assert_eq!(
             next_event(&mut fixture.driver),
             ("sub_a".into(), vec!["a_second".into()])
+        );
+    }
+
+    #[test]
+    fn pending_bytes_retire_stalled_interest_before_item_limit() {
+        if !isolated("pending_bytes_retire_stalled_interest_before_item_limit") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        let delta = "q".repeat(128 * 1024);
+        for index in 0..257 {
+            publish(&fixture.feed, "ses_a", &format!("a_{index}"), &delta);
+            fixture.driver.feed_events().unwrap();
+        }
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert_eq!(fixture.driver.events.pending_count, 0);
+        publish(&fixture.feed, "ses_b", "b_after_pressure", "ok");
+        fixture.driver.feed_events().unwrap();
+        assert!(matches!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(_)
+        ));
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_after_pressure".into()])
         );
     }
 
@@ -1580,14 +1616,18 @@ mod tests {
             return;
         }
         let mut fixture = fixture(budgets(), false);
-        fixture.driver.events.pending.insert(
-            "ses_a".into(),
-            VecDeque::from([Arc::new(unrepresentable_durable_item(
-                "ses_a",
-                "evt_pending_future_a",
-                1,
-            ))]),
-        );
+        let item = Arc::new(unrepresentable_durable_item(
+            "ses_a",
+            "evt_pending_future_a",
+            1,
+        ));
+        let bytes = item.retained_bytes();
+        fixture
+            .driver
+            .events
+            .pending
+            .insert("ses_a".into(), VecDeque::from([(item, bytes)]));
+        fixture.driver.events.pending_bytes = bytes;
         fixture.driver.events.pending_count = 1;
         fixture.driver.events.ready.insert("sub_a".into());
         publish(&fixture.feed, "ses_b", "b_while_a_retires", "still live");

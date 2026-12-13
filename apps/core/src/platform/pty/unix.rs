@@ -77,11 +77,10 @@ pub async fn spawn(command: Command, cols: u16, rows: u16) -> io::Result<Native>
             Ok(())
         });
     }
-    let child = Owned::new(cmd.spawn()?, true);
+    let (child, group) = Owned::with_group(cmd.spawn()?, true, system).await?;
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("PTY spawn returned no process ID"))?;
-    let group = Group::new(system, pid, true).await;
     Ok(Native {
         pid,
         child,
@@ -162,17 +161,11 @@ impl Native {
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
     }
+    pub(super) async fn stop_group(&mut self) -> io::Result<()> {
+        self.group.stop(KillOptions::default()).await
+    }
     pub async fn kill(&mut self) -> io::Result<i32> {
-        use std::os::unix::process::ExitStatusExt;
-        self.group
-            .stop(KillOptions {
-                force_kill_after: Some(std::time::Duration::from_secs(3)),
-                ..Default::default()
-            })
-            .await?;
-        let status = self.child.wait().await?;
-        Ok(status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+        self.stop_group().await?;
+        self.wait().await
     }
 }

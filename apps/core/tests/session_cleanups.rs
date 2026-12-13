@@ -649,7 +649,7 @@ async fn projections_release_snapshots_before_backup_and_between_batches() {
         let observed = client.clone();
         let commit_count = commit_count.clone();
         let max_commit_snapshots = max_commit_snapshots.clone();
-        client.observe_commits(move |_| {
+        client.observe_projections(move |_, _, _, _| {
             commit_count.fetch_add(1, Ordering::SeqCst);
             max_commit_snapshots.fetch_max(observed.active_snapshots(), Ordering::SeqCst);
             true
@@ -731,11 +731,11 @@ async fn startup_hourly_single_owner_failures_and_close_drain() {
             .await
             .is_err()
     );
-    fixture.clock.sleeping.acquire(8).await.unwrap().forget();
+    fixture.clock.sleeping.acquire(9).await.unwrap().forget();
     seed(&store, "ses_hourly", OLD);
     assert_eq!(count::<tables::FileChangeTable>(&store), 1);
     fixture.clock.tick.send_modify(|tick| *tick += 1);
-    fixture.clock.sleeping.acquire(8).await.unwrap().forget();
+    fixture.clock.sleeping.acquire(9).await.unwrap().forget();
     assert_eq!(count::<tables::FileChangeTable>(&store), 0);
     assert!(
         store

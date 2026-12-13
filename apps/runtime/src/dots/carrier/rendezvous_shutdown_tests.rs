@@ -19,6 +19,8 @@ enum Close {
 }
 
 struct Wire {
+    stalled_flush: Option<Arc<AtomicUsize>>,
+    sent: Option<async_channel::Sender<Message>>,
     incoming: Pin<Box<async_channel::Receiver<Result<Message, SocketError>>>>,
     close: Close,
     closes: Arc<AtomicUsize>,
@@ -36,10 +38,17 @@ impl Sink<Message> for Wire {
     fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
-    fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+    fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
+        if let Some(sent) = &self.sent {
+            sent.try_send(message).unwrap();
+        }
         Ok(())
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if let Some(attempts) = &self.stalled_flush {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(()))
     }
     fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -90,6 +99,8 @@ fn socket(
     let closes = Arc::new(AtomicUsize::new(0));
     (
         Box::new(Wire {
+            stalled_flush: None,
+            sent: None,
             incoming: Box::pin(receiver),
             close,
             closes: closes.clone(),
@@ -97,6 +108,34 @@ fn socket(
         incoming,
         closes,
     )
+}
+
+#[compio::test]
+async fn full_data_queue_preserves_control_space_and_fifo_on_resume() {
+    let (output, outgoing) = output_queue();
+    for index in 0..DATA_FRAMES {
+        output(relay::Delivery::Data, vec![index as u8])
+            .await
+            .unwrap();
+    }
+    let mut waiting = output(relay::Delivery::Data, vec![255]);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    output(relay::Delivery::Control, vec![254]).await.unwrap();
+    assert_eq!(outgoing.len(), DATA_FRAMES + 1);
+    for index in 0..DATA_FRAMES {
+        let (bytes, slot) = outgoing.try_recv().unwrap();
+        assert_eq!(bytes.as_ref(), &[index as u8]);
+        assert!(slot.is_some());
+    }
+    waiting.await.unwrap();
+    assert_eq!(outgoing.try_recv().unwrap().0.as_ref(), &[254]);
+    assert_eq!(outgoing.try_recv().unwrap().0.as_ref(), &[255]);
+    assert!(
+        output(relay::Delivery::Data, vec![0; MAX_MESSAGE_BYTES + 1])
+            .await
+            .is_err()
+    );
+    assert!(outgoing.is_empty());
 }
 
 #[compio::test]
@@ -262,4 +301,123 @@ async fn serve_keeps_the_end_reason_and_both_cleanup_failures_and_closes_after_r
         ));
         assert!(!format!("{error:?} {error}").contains("synthetic"));
     }
+}
+
+#[compio::test]
+async fn stalled_pong_flush_and_ping_send_obey_cancellation_and_write_deadline() {
+    for (pong, cancel_write) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (clock, _armed) = test_support::clock();
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let (input, incoming) = async_channel::bounded(1);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let socket = Mutex::new(Some(Wire {
+            stalled_flush: Some(attempts.clone()),
+            sent: None,
+            incoming: Box::pin(incoming),
+            close: Close::Success,
+            closes: closes.clone(),
+        }));
+        let connect: Connect = Arc::new(move |_| {
+            let wire = socket.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(Box::new(wire) as Socket) })
+        });
+        let (stop, mut cancel) = watch::channel(false);
+        let (ended, finished) = watch::channel(false);
+        let mut server = Box::pin(serve(
+            &connect,
+            &shared,
+            "wss://example.invalid/ws",
+            "synthetic",
+            |output| settings(output, shared.clone()),
+            &mut cancel,
+            &ended,
+        ));
+        assert!(server.as_mut().now_or_never().is_none());
+        if pong {
+            input
+                .try_send(Ok(Message::Ping(Default::default())))
+                .unwrap();
+        } else {
+            clock.advance_to(KEEPALIVE_INTERVAL_MS);
+        }
+        assert!(server.as_mut().now_or_never().is_none());
+        assert!(attempts.load(Ordering::SeqCst) > 0);
+        let deadline = clock.now() + WRITE_TIMEOUT_MS;
+        let expected = if cancel_write {
+            let _ = stop.send_replace(true);
+            Ended::Cancelled
+        } else {
+            clock.advance_to(deadline - 1);
+            assert!(server.as_mut().now_or_never().is_none());
+            clock.advance_to(deadline);
+            Ended::Dropped {
+                connected_ms: deadline,
+            }
+        };
+        let outcome = server
+            .as_mut()
+            .now_or_never()
+            .expect("a stalled socket write must not hold shutdown past cancellation or deadline");
+        assert_eq!(outcome.ended, expected);
+        assert_eq!(outcome.cleanup, Ok(()));
+        assert!(*finished.borrow());
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[compio::test]
+async fn a_silent_peer_is_dropped_when_the_pong_deadline_passes() {
+    let (clock, armed) = test_support::clock();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let (_held, incoming) = async_channel::bounded(1);
+    let (sent, messages) = async_channel::bounded(1);
+    let socket = Mutex::new(Some(Wire {
+        stalled_flush: None,
+        incoming: Box::pin(incoming),
+        sent: Some(sent),
+        close: Close::Success,
+        closes: Arc::default(),
+    }));
+    let connect: Connect = Arc::new(move |_| {
+        let wire = socket.lock().unwrap().take().unwrap();
+        Box::pin(async move { Ok(Box::new(wire) as Socket) })
+    });
+    let (_stop, mut cancel) = watch::channel(false);
+    let (ended, _receiver) = watch::channel(false);
+    let server = serve(
+        &connect,
+        &shared,
+        "wss://example.invalid/ws",
+        "synthetic",
+        |output| settings(output, shared.clone()),
+        &mut cancel,
+        &ended,
+    );
+    let peer = async {
+        assert_eq!(armed.recv().await.unwrap(), KEEPALIVE_INTERVAL_MS);
+        clock.advance_to(KEEPALIVE_INTERVAL_MS);
+        assert!(matches!(messages.recv().await, Ok(Message::Ping(_))));
+        assert_eq!(armed.recv().await.unwrap(), KEEPALIVE_INTERVAL_MS * 2);
+        assert_eq!(
+            armed.recv().await.unwrap(),
+            KEEPALIVE_INTERVAL_MS + PONG_TIMEOUT_MS
+        );
+        clock.advance_to(KEEPALIVE_INTERVAL_MS + PONG_TIMEOUT_MS);
+    };
+    let (outcome, ()) = ycoding_core::exec::timeout(Duration::from_secs(5), async {
+        futures_util::join!(server, peer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome {
+            ended: Ended::Dropped {
+                connected_ms: KEEPALIVE_INTERVAL_MS + PONG_TIMEOUT_MS
+            },
+            cleanup: Ok(())
+        }
+    );
+    assert!(messages.is_empty());
 }

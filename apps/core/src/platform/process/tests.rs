@@ -10,6 +10,93 @@ use std::{
 #[derive(Debug)]
 struct Quiet;
 
+#[cfg(unix)]
+#[compio::test]
+async fn ownership_signal_esrch_closes_the_group_before_pid_reuse() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct Vanished(AtomicUsize);
+
+    impl tree::GroupSystem for Vanished {
+        fn read(&self, pid: u32, grouped: bool) -> tree::Members<'_> {
+            Box::pin(async move {
+                let member = tree::Member {
+                    pid: if grouped { pid + 1 } else { pid },
+                    pgid: pid,
+                    started: "start".into(),
+                };
+                Ok(vec![member])
+            })
+        }
+        fn signal(&self, target: i32, _: KillSignal) -> io::Result<()> {
+            assert_eq!(target, -42);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::from_raw_os_error(libc::ESRCH))
+        }
+    }
+
+    let system = Arc::new(Vanished::default());
+    let mut group = tree::Group::new(system.clone(), 42, true).await.unwrap();
+    group.signal(KillSignal::Term).await.unwrap();
+    group.signal(KillSignal::Kill).await.unwrap();
+    assert_eq!(system.0.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(unix)]
+#[compio::test]
+async fn ownership_repair_slow_grace_read_requires_fresh_kill_verification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct Slow {
+        reads: AtomicUsize,
+        denied: bool,
+        signals: std::sync::Mutex<Vec<KillSignal>>,
+    }
+    impl tree::GroupSystem for Slow {
+        fn read(&self, pid: u32, grouped: bool) -> tree::Members<'_> {
+            assert!(grouped);
+            let read = self.reads.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                match read {
+                    1 => crate::exec::sleep(Duration::from_secs(2)).await,
+                    2 if self.denied => return Err(io::ErrorKind::PermissionDenied.into()),
+                    3 => return Ok(Vec::new()),
+                    0 | 2 => (),
+                    _ => panic!("unexpected group read"),
+                }
+                Ok(vec![tree::Member {
+                    pid,
+                    pgid: pid,
+                    started: "start".into(),
+                }])
+            })
+        }
+        fn signal(&self, target: i32, signal: KillSignal) -> io::Result<()> {
+            assert_eq!(target, -42);
+            self.signals.lock().unwrap().push(signal);
+            Ok(())
+        }
+    }
+    for denied in [false, true] {
+        let system = Arc::new(Slow {
+            denied,
+            ..Default::default()
+        });
+        let mut group = tree::Group::recorded(system.clone(), 42, Some("start".into()));
+        let result = group.sweep(Duration::from_millis(50)).await;
+        let signals = system.signals.lock().unwrap();
+        if denied {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(*signals, [KillSignal::Term]);
+        } else {
+            assert_eq!(*signals, [KillSignal::Term, KillSignal::Kill]);
+            result.unwrap();
+        }
+    }
+}
+
 impl tree::GroupSystem for Quiet {
     fn read(&self, _: u32, _: bool) -> tree::Members<'_> {
         Box::pin(async { Ok(Vec::new()) })
@@ -38,7 +125,7 @@ struct Harness {
 async fn harness() -> Harness {
     let (sender, requests) = async_channel::bounded(16);
     let (teardown_sender, teardown) = watch::channel(Teardown::default());
-    let group = tree::Group::new(Arc::new(Quiet), 1, false).await;
+    let group = tree::Group::new(Arc::new(Quiet), 1, false).await.unwrap();
     Harness {
         control: Control {
             running: Arc::new(AtomicBool::new(true)),

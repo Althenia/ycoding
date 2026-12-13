@@ -177,7 +177,7 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
     let terminal_goals = Arc::new(Mutex::new(HashMap::<session::Id, Vec<u64>>::new()));
     let observed = terminal_goals.clone();
     let autonomy = autonomy::Service::new(client.clone());
-    client.observe_events(move |events| {
+    client.observe_projections(move |_, _, events, _| {
         for event in events {
             if event.type_.as_str() == Some("session.execution.succeeded.1") {
                 let id = session::Id::new(event.aggregate_id.clone()).unwrap();
@@ -785,7 +785,7 @@ async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_
 }
 
 #[compio::test]
-async fn goal_advance_precedes_terminal_and_admission_follows_it_with_latest_text_only() {
+async fn goal_advance_and_admission_follow_terminal_with_latest_text_only() {
     let _execution = EXECUTION_TESTS.lock().await;
     let session = seed("ses_settle_goal_order");
     goal(&session).await;
@@ -832,7 +832,7 @@ async fn goal_advance_precedes_terminal_and_admission_follows_it_with_latest_tex
             Some("Selected answer".into())
         ]
     );
-    assert_eq!(WORLD.terminal_goals.lock().unwrap()[&session], [1, 2, 2]);
+    assert_eq!(WORLD.terminal_goals.lock().unwrap()[&session], [0, 1, 2]);
     let goal = autonomy::Service::new(WORLD.client.clone())
         .get(&session)
         .unwrap()

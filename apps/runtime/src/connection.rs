@@ -277,13 +277,16 @@ pub(crate) async fn run(
         ]),
         tracks,
     };
-    let Ok(connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
+    let Ok(mut connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
         return;
     };
     let (read_completions, reads) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
     let (write_completions, writes) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
     let mut results = CompletionReceivers::new(reads, writes);
     let (track_stop, _) = watch::channel(false);
+    let wake = Arc::new(WaitQueue::new());
+    let dynamic_tracks = crate::tracks::DynamicTracks::new(wake.clone());
+    dynamic_tracks.bind(&mut connection);
     let mut driver = Driver {
         connection,
         shared,
@@ -308,12 +311,11 @@ pub(crate) async fn run(
         pending_events: HashMap::new(),
         streams: Vec::new(),
         follow: None,
-        wake: Arc::new(WaitQueue::new()),
+        wake: wake.clone(),
         track_stop,
-        dynamic_tracks: crate::tracks::DynamicTracks::default(),
+        dynamic_tracks,
         bound_tracks: HashMap::new(),
     };
-    let wake = driver.wake.clone();
     loop {
         let capacity = carrier.send_capacity().min(32);
         let frames = driver.pump_up_to(capacity);
@@ -388,9 +390,10 @@ pub(crate) async fn run(
                     )
                     .fuse()
             );
+            let established = driver.connection.is_established();
             let mut track = std::pin::pin!(
                 async {
-                    match &track_requests {
+                    match track_requests.as_ref().filter(|_| established) {
                         Some(receiver) => receiver.recv().await,
                         None => std::future::pending().await,
                     }
@@ -574,6 +577,9 @@ impl Driver {
             Ok(decisions) => {
                 if !self.connection.is_closed()
                     && let Some(credit) = credit
+                    && !self
+                        .connection
+                        .has_event_sender(credit.track_id.as_deref().unwrap_or_default())
                 {
                     self.dynamic_tracks.credit(&credit);
                 }
@@ -695,7 +701,7 @@ impl Driver {
                 };
                 let epoch = self.epoch.clone();
                 let stop = self.dynamic_tracks.open(
-                    request.track(),
+                    &request,
                     &self.connection,
                     self.track_stop.subscribe(),
                 );
@@ -721,7 +727,7 @@ impl Driver {
                 };
                 let epoch = self.epoch.clone();
                 let stop = self.dynamic_tracks.open(
-                    request.track(),
+                    &request,
                     &self.connection,
                     self.track_stop.subscribe(),
                 );
@@ -771,7 +777,7 @@ impl Driver {
                     });
                 let epoch = self.epoch.clone();
                 let stop = self.dynamic_tracks.open(
-                    request.track(),
+                    &request,
                     &self.connection,
                     self.track_stop.subscribe(),
                 );

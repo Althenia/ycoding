@@ -14,7 +14,7 @@ mod shutdown_tests;
 use crate::exec::{TaskError, TaskHandle};
 use crate::{
     coordination::decisions::{Clock, Current, Settings},
-    event_feed::{Feed, Payload, ResumeError, Scope},
+    event_feed::{Feed, Payload, ResumeError},
     process::guardrails::Guardrails,
     session::{autonomy, orchestration, store},
     tools::policy::{forms::Forms, permissions::Permissions, questions::Questions},
@@ -342,9 +342,33 @@ fn locked_work(work: &Mutex<Work>) -> MutexGuard<'_, Work> {
     work.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+const MAX_ACTIVE_DECISIONS: usize = 32;
+
+async fn admit_work(
+    work: &Mutex<Work>,
+    stopped: &mut watch::Receiver<bool>,
+    future: impl Future<Output = ()> + Send + 'static,
+) {
+    let capacity = std::future::poll_fn(|cx| {
+        let mut work = locked_work(work);
+        while !work.stopped && work.admitted.len() >= MAX_ACTIVE_DECISIONS {
+            match work.tasks.poll_join_next_with_id(cx) {
+                std::task::Poll::Ready(Some(result)) => work.record(result),
+                std::task::Poll::Ready(None) => break,
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::task::Poll::Ready(())
+    });
+    futures_util::select_biased! {
+        _ = stopped.wait_for(|stopped| *stopped).fuse() => {},
+        _ = capacity.fuse() => { locked_work(work).spawn(future); },
+    }
+}
+
 impl Work {
     fn spawn(&mut self, future: impl Future<Output = ()> + Send + 'static) -> bool {
-        if self.stopped {
+        if self.stopped || self.admitted.len() >= MAX_ACTIVE_DECISIONS {
             return false;
         }
         let id = self.next;
@@ -512,8 +536,7 @@ impl GoalDecisions {
     pub fn start(&self, feed: &Feed, autonomy: autonomy::Service) -> Result<Started, ResumeError> {
         let notify = Arc::new(WaitQueue::new());
         let wake = notify.clone();
-        let mut subscriber =
-            feed.subscribe_types(Scope::Global, HANDLED_EVENTS, move || wake.wake())?;
+        let mut subscriber = feed.subscribe_recovery(HANDLED_EVENTS, move || wake.wake())?;
         let feed = feed.clone();
         let mut changes = autonomy.changes();
         let work: [Arc<Mutex<Work>>; 2] =
@@ -562,8 +585,10 @@ impl GoalDecisions {
                                     continue;
                                 }
                                 let this = this.clone();
-                                locked_work(&work)
-                                    .spawn(async move { this.handle(&item.payload).await });
+                                admit_work(&work, &mut stopped, async move {
+                                    this.handle(&item.payload).await
+                                })
+                                .await;
                             }
                             Ok(None) => break,
                             Err(_) => {
@@ -571,11 +596,7 @@ impl GoalDecisions {
                                     "Goal decision feed overflowed; resubscribing and draining durable facts"
                                 );
                                 let wake = notify.clone();
-                                match feed.subscribe_types(
-                                    Scope::Global,
-                                    HANDLED_EVENTS,
-                                    move || wake.wake(),
-                                ) {
+                                match feed.subscribe_recovery(HANDLED_EVENTS, move || wake.wake()) {
                                     Ok(next) => subscriber = next,
                                     Err(_) => {
                                         tracing::error!("Goal decision subscription failed");
@@ -592,7 +613,12 @@ impl GoalDecisions {
                     }
                     if overflowed && !*stopped.borrow() {
                         let this = this.clone();
-                        locked_work(&work).spawn(async move { this.recover_overflow().await });
+                        admit_work(
+                            &work,
+                            &mut stopped,
+                            async move { this.recover_overflow().await },
+                        )
+                        .await;
                     }
                     locked_work(&work).reap();
                 }
@@ -616,7 +642,12 @@ impl GoalDecisions {
                     };
                     let Some(id) = id else { return };
                     let this = this.clone();
-                    locked_work(&work).spawn(async move { this.reconcile(&id).await });
+                    admit_work(
+                        &work,
+                        &mut stopped,
+                        async move { this.reconcile(&id).await },
+                    )
+                    .await;
                     locked_work(&work).reap();
                 }
             })

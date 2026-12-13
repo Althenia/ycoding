@@ -2888,11 +2888,20 @@ impl Factory {
             };
             loop {
                 let mut items = Vec::new();
-                loop {
+                let mut bytes = 0usize;
+                let mut more = true;
+                while items.len() < 32 && bytes < 1024 * 1024 {
                     match subscriber.next() {
-                        Ok(Some(item)) => items.push(item),
-                        Ok(None) => break,
+                        Ok(Some(item)) => {
+                            bytes += item.retained_bytes();
+                            items.push(item);
+                        }
+                        Ok(None) => {
+                            more = false;
+                            break;
+                        }
                         Err(_) => {
+                            tracing::warn!("plugin event subscription exceeded delivery budget");
                             let Ok(next) = subscribe(&feed, &notify) else {
                                 return;
                             };
@@ -2909,7 +2918,8 @@ impl Factory {
                                 event.aggregate_id.clone(),
                             )
                             && !sessions
-                                .get(&id)
+                                .get_async(&id)
+                                .await
                                 .ok()
                                 .flatten()
                                 .is_some_and(|session| session.location == reference)
@@ -2927,6 +2937,10 @@ impl Factory {
                 }
                 if *stopped.borrow() {
                     return;
+                }
+                if more {
+                    ycoding_core::exec::yield_now().await;
+                    continue;
                 }
                 if matches!(
                     futures_util::future::select(
@@ -3025,11 +3039,7 @@ impl Factory {
         let notified = notify.clone();
         let connections = self
             .events
-            .subscribe_types(
-                ycoding_core::event_feed::Scope::Global,
-                &["integration.connection.updated"],
-                move || notified.wake(),
-            )
+            .subscribe_consumer(&["integration.connection.updated"], move || notified.wake())
             .map_err(|_| unavailable("connection source subscription"))?;
         let events = self.events.clone();
         Ok(Box::pin(async move {
@@ -3183,11 +3193,10 @@ async fn run_watch_loop<F, Fut>(
                         "connection update subscription overflowed; resubscribing and reloading configuration"
                     );
                     let notified = notify.clone();
-                    match events.subscribe_types(
-                        ycoding_core::event_feed::Scope::Global,
-                        &["integration.connection.updated"],
-                        move || notified.wake(),
-                    ) {
+                    match events
+                        .subscribe_consumer(&["integration.connection.updated"], move || {
+                            notified.wake()
+                        }) {
                         Ok(resubscribed) => connections = resubscribed,
                         Err(_) => {
                             tracing::error!("connection source resubscription failed");
@@ -3546,6 +3555,44 @@ fn reconcile_retention_analytics(
     client.analytics()?.purge()
 }
 
+#[derive(Default)]
+struct Deadlines {
+    due: std::collections::BTreeSet<(i64, session::Id)>,
+    owners: std::collections::BTreeMap<session::Id, i64>,
+}
+
+impl Deadlines {
+    fn first(&self) -> Option<&(i64, session::Id)> {
+        self.due.first()
+    }
+
+    fn len(&self) -> usize {
+        self.owners.len()
+    }
+
+    fn remove(&mut self, entry: &(i64, session::Id)) -> bool {
+        if !self.due.remove(entry) {
+            return false;
+        }
+        self.owners.remove(&entry.1);
+        true
+    }
+}
+
+fn schedule_settled(pending: &mut Deadlines, created: i64, id: session::Id) -> bool {
+    let deadline = created.saturating_add(history_pruning::SETTLE_GRACE_MS);
+    if let Some(&previous) = pending.owners.get(&id) {
+        if previous >= deadline {
+            return false;
+        }
+        pending.due.remove(&(previous, id.clone()));
+    } else if pending.len() >= 4096 || id.as_lossless().heap_bytes() > 2048 {
+        return false;
+    }
+    pending.owners.insert(id.clone(), deadline);
+    pending.due.insert((deadline, id))
+}
+
 pub(crate) struct Maintenance {
     stop: watch::Sender<bool>,
     startup: Mutex<Option<TaskHandle<Result<(), Failure>>>>,
@@ -3750,11 +3797,7 @@ impl Maintenance {
         let notified = notify.clone();
         let subscriber = factory
             .events
-            .subscribe_types(
-                ycoding_core::event_feed::Scope::Global,
-                &["session.task.updated.1"],
-                move || notified.wake(),
-            )
+            .subscribe_recovery(&["session.task.updated.1"], move || notified.wake())
             .map_err(|_| unavailable("task notifications subscription"))?;
         *self
             .notifications
@@ -3784,8 +3827,7 @@ impl Maintenance {
         let eviction_stopped = self.stop.subscribe();
         let memory_stopped = self.stop.subscribe();
         let settle_stopped = self.stop.subscribe();
-        let (deadlines, mut due) =
-            watch::channel(std::collections::BTreeSet::<(i64, session::Id)>::new());
+        let (deadlines, mut due) = watch::channel(Deadlines::default());
         let deadlines = Arc::new(deadlines);
         let updates = Arc::downgrade(&deadlines);
         factory.client.observe_events(move |events| {
@@ -3801,12 +3843,7 @@ impl Maintenance {
                         .is_some_and(|kind| history_pruning::TERMINALS.contains(&kind))
                         && let Ok(id) = session::Id::new(event.aggregate_id.clone())
                     {
-                        changed |= pending.insert((
-                            event
-                                .created
-                                .saturating_add(history_pruning::SETTLE_GRACE_MS),
-                            id,
-                        ));
+                        changed |= schedule_settled(pending, event.created, id);
                     }
                 }
                 changed
@@ -3842,8 +3879,12 @@ impl Maintenance {
                         options.directory = options.roots.config.clone();
                     }
                     options.project = false;
-                    match config::Configuration::load(options) {
-                        Ok(configuration) => {
+                    match ycoding_core::exec::spawn_blocking(move || {
+                        config::Configuration::load(options)
+                    })
+                    .await
+                    {
+                        Ok(Ok(configuration)) => {
                             let retaining = active.clone();
                             match sessions
                                 .retain(clock.now(), retention::days(&configuration), move || {
@@ -3875,7 +3916,7 @@ impl Maintenance {
                                 Err(_) => tracing::error!("session retention sweep failed"),
                             }
                         }
-                        Err(_) => tracing::error!("session retention configuration unavailable"),
+                        _ => tracing::error!("session retention configuration unavailable"),
                     }
                     #[cfg(unix)]
                     if let Ok(now) = u64::try_from(clock.now()) {
@@ -4023,9 +4064,13 @@ impl Maintenance {
                             _ = timer => continue,
                         }
                     }
+                    let mut claimed = false;
                     deadlines.send_modify(|pending| {
-                        pending.remove(&(deadline, id.clone()));
+                        claimed = pending.remove(&(deadline, id.clone()));
                     });
+                    if !claimed {
+                        continue;
+                    }
                     let pruning = active.clone();
                     if let Err(error) = sessions
                         .prune_settled(&id, clock.now(), move || pruning(), limit.clone())
@@ -4200,11 +4245,9 @@ async fn notifications(
                 Err(_) => {
                     updated = true;
                     let notified = notify.clone();
-                    match feed.subscribe_types(
-                        ycoding_core::event_feed::Scope::Global,
-                        &["session.task.updated.1"],
-                        move || notified.wake(),
-                    ) {
+                    match feed
+                        .subscribe_recovery(&["session.task.updated.1"], move || notified.wake())
+                    {
                         Ok(resubscribed) => subscriber = resubscribed,
                         Err(_) => {
                             tracing::error!("task notification subscription failed");
@@ -4780,11 +4823,7 @@ mod watch_tests {
         let notify = Arc::new(maitake_sync::WaitQueue::new());
         let notified = notify.clone();
         let connections = events
-            .subscribe_types(
-                ycoding_core::event_feed::Scope::Global,
-                &["integration.connection.updated"],
-                move || notified.wake(),
-            )
+            .subscribe_consumer(&["integration.connection.updated"], move || notified.wake())
             .unwrap();
         let (stop_tx, stop_rx) = watch::channel(false);
         let (models_tx, models_rx) = watch::channel(0u64);

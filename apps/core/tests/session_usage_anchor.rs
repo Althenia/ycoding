@@ -11,7 +11,7 @@ use ycoding_core::{
         autonomy,
         compaction_job::AdmitInput,
         orchestration::{Execution, LaunchInput, Prepared, Service},
-        pending::{Promotion, Request},
+        pending::{Control, Promotion, Request},
         provider_request::{self, Begin, Completion, recorded_fields},
         run_coordinator::{Outcome, RunFuture},
         store, usage,
@@ -21,14 +21,14 @@ use ycoding_core::{
 };
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, ObjectEncoder, model, parse_json, permission, session,
-    session_message, session_pending,
+    session_message, session_pending, usage_anchor,
 };
 use ycoding_store::{
     KeyPart, Store,
     resources::{RequestTable, UsageAnalyticsRequestTable},
     session::{
-        Append, ContextState, ContextStateTable, EventTable, Message, MessageTable, NewEvent,
-        Pending, PendingTable, Revision, RevisionTable, TaskTable, append,
+        ContextState, ContextStateTable, Document, EventTable, Message, MessageTable, NewEvent,
+        Revision, RevisionTable, TaskTable,
     },
     tuple_key,
 };
@@ -1053,7 +1053,7 @@ async fn step_anchor(harness: &Harness, session: &str, event: &str) -> Option<Js
     ledger_anchor(&harness.store, pending.id.as_lossless().as_str().unwrap()).unwrap()
 }
 
-fn admit_raw(
+async fn admit_prompt(
     harness: &Harness,
     session: &str,
     input: &str,
@@ -1061,48 +1061,44 @@ fn admit_raw(
     pending: bool,
     created: i64,
 ) {
-    let (session, input) = (session.to_owned(), input.to_owned());
+    let session = id(session);
+    let input_id = message(input);
     harness
-        .store
-        .submit(move |tx| {
-            let event = append(
-                tx,
-                &NewEvent {
-                    id: format!("evt_{input}").into(),
-                    aggregate_id: session.as_str().into(),
-                    created,
-                    type_: "session.input.admitted.1".into(),
-                    data: ObjectEncoder::new()
-                        .field("sessionID", session.as_str())
-                        .field("inputID", input.as_str())
-                        .field("input", &user("Work"))
-                        .optional("causedBy", &caused_by)
-                        .finish(),
-                },
-                None,
-            )?;
-            let Append::Appended(event) = event else {
-                return Err(ycoding_store::Error::Rejected("duplicate admitted event"));
-            };
-            if pending {
-                PendingTable::insert(
-                    tx,
-                    &Pending {
-                        id: input.as_str().into(),
-                        session_id: session.as_str().into(),
-                        type_: "user".into(),
-                        data: parse_json(r#"{"text":"Work"}"#).unwrap(),
-                        delivery: Some("steer".into()),
-                        admitted_seq: event.seq,
-                        time_created: created,
-                    },
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap()
-        .wait()
+        .sessions
+        .admit_input_attributed(
+            Request {
+                id: input_id.clone(),
+                session_id: session.clone(),
+                input: user("Work"),
+                event_id: ycoding_schema::event::Id::new(format!("evt_{input}")).unwrap(),
+                created,
+            },
+            caused_by
+                .as_ref()
+                .map(usage_anchor::Ref::decode)
+                .transpose()
+                .unwrap(),
+        )
+        .await
         .unwrap();
+    if !pending {
+        assert!(
+            harness
+                .sessions
+                .control_pending(&session, &input_id, Control::Remove, created + 1)
+                .await
+                .unwrap()
+        );
+    }
+    let receipt = harness
+        .sessions
+        .admission(&session, &input_id, "user")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt.caused_by.as_ref().map(Document::value),
+        caused_by.as_ref()
+    );
 }
 
 async fn promote(harness: &Harness, session: &str, input: &str, now: i64) {
@@ -1162,15 +1158,16 @@ async fn reverting_every_prompt_leaves_no_anchor_until_a_new_prompt_is_promoted(
 #[compio::test]
 async fn a_prompt_caused_by_another_sessions_prompt_attributes_to_that_prompt() {
     let harness = harness();
-    admit_raw(&harness, "ses_two", "msg_origin", None, false, 5);
-    admit_raw(
+    admit_prompt(&harness, "ses_two", "msg_origin", None, false, 5).await;
+    admit_prompt(
         &harness,
         "ses_one",
         "msg_follow",
         Some(anchor("ses_two", "msg_origin")),
         true,
         10,
-    );
+    )
+    .await;
     promote(&harness, "ses_one", "msg_follow", 11).await;
     assert_eq!(
         step_anchor(&harness, "ses_one", "evt_follow").await,
@@ -1189,19 +1186,20 @@ async fn causal_cycles_and_dangling_references_resolve_to_nothing_and_fall_back_
             let cause = match cycle {
                 "self" => anchor("ses_one", "msg_loop"),
                 "pair" => {
-                    admit_raw(
+                    admit_prompt(
                         &harness,
                         "ses_two",
                         "msg_partner",
                         Some(anchor("ses_one", "msg_loop")),
                         false,
                         8,
-                    );
+                    )
+                    .await;
                     anchor("ses_two", "msg_partner")
                 }
                 _ => anchor("ses_two", "msg_missing"),
             };
-            admit_raw(&harness, "ses_one", "msg_loop", Some(cause), true, 10);
+            admit_prompt(&harness, "ses_one", "msg_loop", Some(cause), true, 10).await;
             promote(&harness, "ses_one", "msg_loop", 11).await;
             let expected = older.then(|| anchor("ses_one", "msg_older"));
             assert_eq!(
@@ -1254,7 +1252,7 @@ async fn a_task_stored_without_an_anchor_resolves_to_the_parent_prompt_before_it
         })
         .await
         .unwrap();
-    admit_raw(&harness, "ses_two", "msg_child_legacy", None, true, 40);
+    admit_prompt(&harness, "ses_two", "msg_child_legacy", None, true, 40).await;
     promote(&harness, "ses_two", "msg_child_legacy", 41).await;
     assert_eq!(
         step_anchor(&harness, "ses_two", "evt_legacy").await,

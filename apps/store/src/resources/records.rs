@@ -169,6 +169,73 @@ table!(StateLinkTable, StateLink, "session_provider_state_link", {
     require::<StateBlobTable>(tx, &key(&r.blob_digest))?;
 });
 
+table!(DiagnosticRequestTable, DiagnosticRequest, "session_diagnostic_request", {
+    id: LosslessString, session_id: LosslessString, request: i64, step: i64,
+    assistant_message_id: Option<LosslessString>, model: Document<model::Ref>,
+    timing: Option<Document<provider_request::Timing>>, cost: Option<f64>,
+    invalidation: LosslessString, namespace: LosslessString
+}, r, key(&r.id), &[
+    IndexDefinition::unique("session_diagnostic_request_step_idx"),
+    IndexDefinition::unique("session_diagnostic_request_assistant_idx"),
+    IndexDefinition::unique("session_diagnostic_request_sample_idx"),
+], index, match index.name {
+    "session_diagnostic_request_step_idx" => Ok(Some(tuple_key(&[KeyPart::String(&r.session_id), KeyPart::I64(r.step), KeyPart::I64(r.request)]))),
+    "session_diagnostic_request_assistant_idx" => Ok(r.assistant_message_id.as_ref().map(|assistant| tuple_key(&[KeyPart::String(&r.session_id), KeyPart::String(assistant), KeyPart::I64(r.request)]))),
+    "session_diagnostic_request_sample_idx" => r.sample_key(),
+    _ => Err(Error::UnregisteredIndex)
+}, Ok::<_, Error>(()), tx, { let _ = tx; });
+
+impl DiagnosticRequest {
+    pub(crate) fn project(row: &Request) -> Self {
+        let step = row.source.as_str() == Some("step");
+        Self {
+            id: row.id.clone(),
+            session_id: row.session_id.clone(),
+            request: row.request,
+            step: i64::from(step),
+            assistant_message_id: if step {
+                row.assistant_message_id.clone()
+            } else {
+                None
+            },
+            model: row.model.clone(),
+            timing: row.timing.clone(),
+            cost: row.cost,
+            invalidation: row.invalidation.clone(),
+            namespace: LosslessString::from_utf16(
+                row.prompt_cache_key.code_units().take(8).collect(),
+            ),
+        }
+    }
+
+    fn sample_key(&self) -> Result<Option<Vec<u8>>, Error> {
+        let Some(timing) = self.timing.as_ref().filter(|_| self.step == 1) else {
+            return Ok(None);
+        };
+        let timing = timing.domain()?;
+        let measured = timing.generated_tokens.is_some_and(|n| n.get() > 0)
+            && (timing
+                .generation_duration_ns
+                .is_some_and(|n| n.get() >= 1_000_000_000)
+                || timing
+                    .observed_generation_duration_ns
+                    .is_some_and(|n| n.get() >= 1_000_000_000));
+        let received = timing
+            .received_output
+            .is_some_and(|sample| sample.duration_ns.get() >= 1_000_000_000);
+        if !measured && !received {
+            return Ok(None);
+        }
+        let model = self.model.domain()?;
+        Ok(Some(tuple_key(&[
+            KeyPart::String(&self.session_id),
+            KeyPart::String(&model.provider_id.0),
+            KeyPart::String(&model.id),
+            KeyPart::I64(self.request),
+        ])))
+    }
+}
+
 table!(versioned 3, RequestTable, Request, "session_provider_request", {
     id: LosslessString, session_id: LosslessString, input_id: Option<LosslessString>, assistant_message_id: Option<LosslessString>,
     connection_identity_digest: Option<LosslessString>, source: LosslessString, agent: LosslessString, model: Document<model::Ref>,

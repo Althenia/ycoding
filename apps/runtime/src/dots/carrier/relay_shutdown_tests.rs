@@ -15,7 +15,7 @@ fn carrier() -> Carrier {
     Carrier::new(Settings {
         acceptor: Arc::new(Reject),
         authorize: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
-        output: Arc::new(|_| Ok(())),
+        output: Arc::new(|_, _| Box::pin(std::future::ready(Ok(())))),
         clock: Arc::new(test_support::clock().0),
         on_channel: Arc::new(|_| Box::pin(async {})),
         max_stream_queued_bytes: DEFAULT_MAX_STREAM_QUEUED_BYTES,
@@ -140,6 +140,69 @@ impl Cipher for Identity {
 }
 
 #[compio::test]
+async fn cancelled_frame_admission_retires_only_the_partial_stream() {
+    let mut carrier = carrier();
+    let (reset, observed) = async_channel::bounded(1);
+    let settings = &mut Arc::get_mut(&mut carrier.inner).unwrap().settings;
+    settings.max_carrier_inbound_bytes = 1024;
+    settings.output = Arc::new(move |delivery, bytes| match delivery {
+        Delivery::Data => Box::pin(std::future::pending()),
+        Delivery::Control => {
+            reset.try_send(bytes).unwrap();
+            Box::pin(std::future::ready(Ok(())))
+        }
+    });
+    let open = |id: &str, instance| {
+        let stream = Arc::new(Stream {
+            instance,
+            cipher: Arc::new(Identity),
+            closed: watch::channel(false).0,
+            inbound: Mutex::default(),
+            queue: Mutex::default(),
+            ready: WaitQueue::new(),
+            outbound_seq: maitake_sync::Mutex::new(0),
+        });
+        carrier
+            .inner
+            .state()
+            .streams
+            .insert(id.into(), stream.clone());
+        Channel {
+            stream_id: id.into(),
+            stream,
+            inner: carrier.inner.clone(),
+        }
+    };
+    let first = open("first", 1);
+    let sibling = open("second", 2);
+    carrier.inner.data("first", 0, vec![0]);
+    carrier.inner.data("first", 2, vec![1, 2, 3]);
+    let available = || {
+        carrier.inner.inbound_limit(
+            &carrier.inner.state(),
+            &locked(&carrier.inner.queues),
+            "second",
+        )
+    };
+    let retained = locked(&first.stream.inbound).decoder.retained_bytes();
+    assert!(retained > 0);
+    assert_eq!(locked(&first.stream.inbound).ciphertexts.pending_bytes(), 3);
+    assert_eq!(available(), 1024 - retained - 3);
+    let mut send = Box::pin(first.send(b"synthetic"));
+    pending(send.as_mut());
+    drop(send);
+    assert!(*first.closed().borrow());
+    assert!(!*sibling.closed().borrow());
+    assert_eq!(locked(&first.stream.inbound).decoder.retained_bytes(), 0);
+    assert_eq!(locked(&first.stream.inbound).ciphertexts.pending_bytes(), 0);
+    assert_eq!(available(), 1024);
+    let frame = wire::decode(&observed.try_recv().unwrap()).unwrap();
+    assert_eq!(frame.stream_id, "first");
+    assert!(matches!(frame.body, Body::Reset { .. }));
+    carrier.close().await.unwrap();
+}
+
+#[compio::test]
 async fn close_clears_queues_and_signals_streams_before_waiting_for_workers() {
     let carrier = carrier();
     let (closed, _) = watch::channel(false);
@@ -151,6 +214,7 @@ async fn close_clears_queues_and_signals_streams_before_waiting_for_workers() {
         queue: Mutex::new(Queue {
             messages: VecDeque::from([vec![1]]),
             bytes: 1,
+            retired: None,
         }),
         ready: WaitQueue::new(),
         outbound_seq: maitake_sync::Mutex::new(0),
@@ -167,10 +231,11 @@ async fn close_clears_queues_and_signals_streams_before_waiting_for_workers() {
     };
     locked(&carrier.inner.queues).insert(
         "synthetic".into(),
-        VecDeque::from([Frame::new(
-            "synthetic",
-            Body::Handshake { payload: vec![1] },
-        )]),
+        Frames {
+            items: VecDeque::from([Body::Handshake { payload: vec![1] }]),
+            bytes: 1,
+            validating: 0,
+        },
     );
     let (release, wait) = oneshot::channel();
     locked(&carrier.inner.tasks).spawn(Worker::Channel, async move { wait.await.unwrap() });

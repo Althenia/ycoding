@@ -14,6 +14,8 @@ pub const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<session::EventTable>(),
         TableDeclaration::of::<session::SessionTable>(),
         TableDeclaration::of::<session::MessageTable>(),
+        TableDeclaration::of::<session::DiagnosticMessageTable>(),
+        TableDeclaration::of::<resources::DiagnosticRequestTable>(),
         TableDeclaration::of::<session::TranscriptRowTable>(),
         TableDeclaration::of::<session::TranscriptBodyTable>(),
         TableDeclaration::of::<session::TranscriptCheckpointTable>(),

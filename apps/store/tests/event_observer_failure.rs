@@ -67,6 +67,7 @@ fn failed_observers_are_removed_without_interrupting_publication() {
             .wait()
             .unwrap();
     }
+    assert!(store.drain_observers(std::time::Duration::from_secs(2)));
     assert_eq!(retired.load(Ordering::SeqCst), 1);
     assert_eq!(failed.load(Ordering::SeqCst), 1);
     assert_eq!(active.load(Ordering::SeqCst), 2);

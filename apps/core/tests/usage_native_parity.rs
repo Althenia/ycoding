@@ -169,11 +169,24 @@ fn native_usage_publishes_backend_facts_with_a_bounded_source_read() {
         .unwrap();
     let _reports = report_support::start(client.clone());
 
+    let startup = client.read_statement(88);
+    let sessions = Service::new(startup.client().clone());
+    assert_eq!(sessions.index_snapshot().unwrap().len(), 0);
     let statement = client.read_statement(88);
     let views =
         ycoding_core::usage_view::Service::new(Service::new(statement.client().clone()), None);
-    assert!(views.publish().unwrap());
+    assert_eq!(statement.usage().work, 0);
+    let result = views.publish();
+    assert!(
+        matches!(result, Ok(true)),
+        "{result:?}; publication={:?}",
+        statement.usage()
+    );
 
+    assert_eq!(
+        statement.usage().tables.get("usage_analytics_request"),
+        Some(&64)
+    );
     let input = provider_request::ReportInput::decode(
         &parse_json(r#"{"group":"model","from":900000,"to":58500000}"#).unwrap(),
     )
@@ -197,10 +210,7 @@ fn native_usage_publishes_backend_facts_with_a_bounded_source_read() {
         "{prepared:?}; {:?}",
         report_statement.usage()
     );
-    let report = Service::new(client)
-        .usage_report_all(&input)
-        .unwrap()
-        .encode();
+    let report = sessions.usage_report_all(&input).unwrap().encode();
     assert_eq!(number(&report, "total.logical"), Some(64.0));
     assert_eq!(number(&report, "total.cost"), Some(16.0));
     assert_eq!(number(&report, "speed.generationSamples"), Some(64.0));

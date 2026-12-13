@@ -270,6 +270,110 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_
 }
 
 #[compio::test]
+async fn family_refresh_wakes_after_shell_deletion_without_a_status_change() {
+    let _serial = SERIAL.lock().await;
+    catch_up().await;
+    let mut session = connect().await;
+    let generation = session.opening.generation;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0
+    );
+    let data = Data::decode(
+        "shell.deleted",
+        &parse_json(r#"{"id":"sh_external"}"#).unwrap(),
+    )
+    .unwrap();
+    world().core.events.publish(Ephemeral {
+        id: "evt_shell_deleted".into(),
+        created: now(),
+        session: data.session().unwrap(),
+        location: None,
+        metadata: None,
+        data,
+    });
+    first_invalidation(
+        &mut session.relay,
+        generation,
+        "shell deletion",
+        PUSH_WITHIN,
+    )
+    .await;
+    assert_eq!(
+        invalidations_within(&mut session.relay, generation, QUIET).await,
+        0
+    );
+    session.close().await;
+}
+
+#[compio::test]
+async fn family_refresh_coalesces_child_action_changes_while_the_root_stays_running() {
+    let _serial = SERIAL.lock().await;
+    insert_session_of("prj_one", "ses_family_wake", "/project", None).await;
+    world()
+        .store
+        .submit(|tx| {
+            let mut child = support::record("ses_family_worker");
+            child.parent_id = Some("ses_family_wake".into());
+            session::SessionTable::insert(tx, &child)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    catch_up().await;
+    let running = world()
+        .core
+        .sessions
+        .live_source(ycoding_core::session::index::Live::Running);
+    running.publish(["ses_family_worker".into()].into());
+    let mut session = connect().await;
+    let generation = session.opening.generation;
+    let active = |frame: &v5::Frame| {
+        matches!(&frame.body, Some(v5::frame::Body::Control(v5::Control {
+        kind: Some(v5::control::Kind::Status(status))
+    })) if status.running.iter().any(|id| id == "ses_family_wake"))
+    };
+    session.relay.matching(generation, active).await;
+    let event = session::NewEvent {
+        id: "evt_family_action".into(),
+        aggregate_id: "ses_family_worker".into(),
+        created: now(),
+        type_: "session.reasoning.started.1".into(),
+        data: parse_json(
+            r#"{"sessionID":"ses_family_worker","assistantMessageID":"msg_action","ordinal":0}"#,
+        )
+        .unwrap(),
+    };
+    world().store.submit(move |tx| {
+        session::append(tx, &event, None)?;
+        session::append(tx, &session::NewEvent {
+            id: "evt_family_next".into(), type_: "session.reasoning.ended.1".into(),
+            data: parse_json(r#"{"sessionID":"ses_family_worker","assistantMessageID":"msg_action","ordinal":0,"text":""}"#).unwrap(), ..event
+        }, None).map(|_| ())
+    }).unwrap().await.unwrap();
+    let frame = ycoding_core::exec::timeout(
+        PUSH_WITHIN,
+        session
+            .relay
+            .matching(generation, |frame| active(frame) || is_invalidation(frame)),
+    )
+    .await
+    .expect("child action did not wake Office");
+    assert!(active(&frame));
+    assert!(
+        ycoding_core::exec::timeout(
+            QUIET,
+            session
+                .relay
+                .matching(generation, |frame| active(frame) || is_invalidation(frame))
+        )
+        .await
+        .is_err()
+    );
+    session.close().await;
+}
+
+#[compio::test]
 async fn a_session_change_pushes_one_inventory_invalidation_after_the_lagging_views_catch_up() {
     push_follows_catch_up(
         async |id| session_updated(id).await,

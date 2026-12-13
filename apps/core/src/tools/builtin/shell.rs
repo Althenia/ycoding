@@ -81,6 +81,7 @@ pub trait Jobs: Send + Sync {
         _exit: Option<Finite>,
         _timeout: bool,
         _memory_limit: bool,
+        _running: bool,
     ) -> NoticeFuture {
         self.deliver(notice)
     }
@@ -183,7 +184,7 @@ impl Jobs for JobShells {
     }
 
     fn deliver(&self, notice: Notice) -> NoticeFuture {
-        self.deliver_with_outcome(notice, None, false, false)
+        self.deliver_with_outcome(notice, None, false, false, false)
     }
 
     fn deliver_with_outcome(
@@ -192,6 +193,7 @@ impl Jobs for JobShells {
         exit: Option<Finite>,
         timeout: bool,
         memory_limit: bool,
+        running: bool,
     ) -> NoticeFuture {
         let (session_id, text, description, metadata, admitted, resume) = match notice {
             Notice::Steer { session_id, text } => (session_id, text, None, None, None, true),
@@ -201,8 +203,10 @@ impl Jobs for JobShells {
                 text,
                 resume,
             } => {
-                self.jobs
-                    .settle_shell_notice(&job.shell_id, state == "cancelled");
+                if !running {
+                    self.jobs
+                        .settle_shell_notice(&job.shell_id, state == "cancelled");
+                }
                 (
                     job.session_id,
                     format!(
@@ -361,8 +365,13 @@ impl ShellTool {
             create_input(&input, &cwd, timeout, &context)
                 .map_err(|_| generic())
                 .map(|created| {
-                    self.shell
-                        .prepare_tool(created, &self.configuration, mode, escalate, restrictions)
+                    self.shell.prepare_tool(
+                        created,
+                        &self.configuration,
+                        mode,
+                        escalate,
+                        restrictions,
+                    )
                 })
         };
         let mut escalation = None;
@@ -373,8 +382,7 @@ impl ShellTool {
                 Some(reason) => {
                     escalate = true;
                     escalation = Some(reason);
-                    prepare(true, &rules)?
-                        .map_err(|error| prepare_failure(error, &command))?
+                    prepare(true, &rules)?.map_err(|error| prepare_failure(error, &command))?
                 }
                 None => return Err(prepare_failure(error, &command)),
             },
@@ -480,7 +488,7 @@ impl ShellTool {
         }
 
         let background = Arc::new(WaitQueue::new());
-        let _lease = self.jobs.foreground(&job, background.clone());
+        let lease = self.jobs.foreground(&job, background.clone());
         let mut waiting = std::pin::pin!(self.shell.wait(&id).fuse());
         let has_deadline = Duration::from_millis(timeout) > self.auto_background;
         let mut deadline = std::pin::pin!(
@@ -532,10 +540,15 @@ impl ShellTool {
         };
         match exit {
             Exit::Cancelled => {
-                let _ = self.shell.remove(&id).await;
+                if self.shell.remove(&id).await.is_err() {
+                    let _ = self.shell.retain_until_exit(&id, lease);
+                }
                 Err(Failure::Cancelled)
             }
-            Exit::Settled(Err(_)) => Err(generic()),
+            Exit::Settled(Err(_)) => {
+                let _ = self.shell.retain_until_exit(&id, lease);
+                Err(generic())
+            }
             Exit::Settled(Ok(_)) => {
                 let mut outcome = settle_shell(&self.shell, &watch)
                     .await
@@ -594,10 +607,12 @@ impl ShellTool {
             let exit = outcome.and_then(|outcome| outcome.exit);
             let timeout = outcome.is_some_and(|outcome| outcome.timeout);
             let memory_limit = outcome.is_some_and(|outcome| outcome.memory_limit);
+            let running =
+                settled.is_err() && shell.retain_until_exit(&watch.id, lease).unwrap_or(false);
             let (state, text) = match settled {
                 Ok(outcome) if outcome.killed => ("cancelled", "Command cancelled".into()),
                 Ok(outcome) => ("completed", outcome.output),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(error) if !running && error.kind() == io::ErrorKind::NotFound => {
                     ("cancelled", "Command cancelled".into())
                 }
                 Err(error) => ("error", error.to_string()),
@@ -613,6 +628,7 @@ impl ShellTool {
                     exit,
                     timeout,
                     memory_limit,
+                    running,
                 )
                 .await;
             if delivered
@@ -622,7 +638,6 @@ impl ShellTool {
             {
                 let _ = shell.notice_admitted(&watch.id).await;
             }
-            drop(lease);
         })
         .detach();
         Ok(started.into_output())

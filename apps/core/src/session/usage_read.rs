@@ -1553,6 +1553,7 @@ fn latest(
                 depth as i64
             } else {
                 rep.session_updated
+                    .ok_or(Error::Rejected("Backend Usage timestamp is missing"))?
             },
             position,
             if id.is_none() {

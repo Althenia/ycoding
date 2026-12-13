@@ -81,6 +81,7 @@ export function TeamView(props: {
   readonly onOpen: (sessionID: string) => void
   readonly onCancel: (childID: string) => Promise<TeamActionOutcome>
   readonly connectionKey?: string
+  readonly connected?: boolean
   readonly answerBlocked?: boolean
   readonly onAnswer: (childID: string, questionID: string, text: string) => Promise<TeamActionOutcome>
   readonly onPin: (childID: string, pinned: boolean) => Promise<TeamActionOutcome>
@@ -122,7 +123,7 @@ export function TeamView(props: {
   const [error, setError] = createSignal<string>()
   const [answerID, setAnswerID] = createSignal<string>()
   const [continuing, setContinuing] = createSignal<string>()
-  const [output, setOutput] = createSignal<{ readonly ownerID: string; readonly shellID: string; readonly page?: TeamShellOutput; readonly loading: boolean; readonly error?: string }>()
+  const [output, setOutput] = createSignal<{ readonly ownerID: string; readonly shellID: string; readonly page?: TeamShellOutput; readonly loading: boolean; readonly readWhileLive?: boolean; readonly error?: string }>()
   const familyKey = () => `${props.connectionKey ?? ""}:${props.data().rootID}`
   let familyID = familyKey()
   createEffect(() => {
@@ -184,25 +185,29 @@ export function TeamView(props: {
     if (output()?.loading) return
     const family = familyKey()
     const previous = output()?.shellID === shellID ? output()?.page : undefined
+    const readWhileLive = props.data().shells.some((item) => item.id === shellID && item.ownerID === ownerID && item.status === "running")
     setOutput({ ownerID, shellID, page: previous, loading: true })
     setError(undefined)
     void props.onViewShell(ownerID, shellID, cursor).then((page) => {
       if (family !== familyKey() || output()?.shellID !== shellID) return
-      setOutput({ ownerID, shellID, page: previous && cursor !== undefined
+      setOutput({ ownerID, shellID, readWhileLive, page: previous && cursor !== undefined
         ? { ...page, text: appendTeamShellOutput(previous.text, page.text) } : { ...page, text: appendTeamShellOutput("", page.text) }, loading: false })
     }, (cause: unknown) => {
       if (family !== familyKey() || output()?.shellID !== shellID) return
       setOutput({ ownerID, shellID, page: previous, loading: false, error: cause instanceof Error ? cause.message : "Shell output is unavailable." })
     })
   }
+  const connected = createMemo(() => props.connected !== false)
+  const outputLive = createMemo(() => {
+    const current = output()
+    return current !== undefined && props.data().shells.some((item) => item.id === current.shellID && item.ownerID === current.ownerID && item.status === "running")
+  })
   createEffect(() => {
     const current = output()
-    if (!current || current.loading || current.error || (!props.sheet && tab() !== "shell")) return
-    const item = props.data().shells.find((entry) => entry.id === current.shellID)
-    const status = current.page?.status ?? item?.status
-    const live = status === "running"
+    if (!current || current.loading || current.error || !connected() || (!props.sheet && tab() !== "shell")) return
+    const live = outputLive() && (current.page?.status ?? "running") === "running"
     const more = current.page !== undefined && current.page.cursor < current.page.size
-    if (!live && !more) return
+    if (!live && !more && !(current.readWhileLive && !outputLive())) return
     const interval = setInterval(() => {
       const open = output()
       if (open) readOutput(open.ownerID, open.shellID, open.page?.cursor)

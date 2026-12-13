@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -151,24 +153,7 @@ fn startup_backup_distinguishes_filesystem_headroom_from_store_budget() {
     const STORE_BUDGET: u64 = 64 * 1024 * 1024 * 1024;
     const SPARSE_PROBE_BYTES: u64 = 1024 * 1024;
     const BALLAST_SENTINEL: &[u8] = b"startup budget fixture";
-    const POST_V5_TABLES: &[&str] = &[
-        "usage_fact",
-        "usage_fact_backfill",
-        "consumer_cursor",
-        "workspace_view",
-        "workspace_view_source",
-        "external_invocation",
-        "session_admission_receipt",
-        "session_attachment_retirement",
-        "provider_quota_snapshot",
-        "provider_quota_sample",
-    ];
-    let tables = core_catalog()
-        .tables()
-        .iter()
-        .copied()
-        .filter(|table| !POST_V5_TABLES.contains(&table.name))
-        .collect::<Vec<_>>();
+    let tables = common::v5_tables(core_catalog().tables());
     let fixture = Fixture::new(Catalog::new(5, tables.leak()));
     let path = fixture.database();
     let before = fixture.retained();

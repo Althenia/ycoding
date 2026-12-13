@@ -161,9 +161,14 @@ async fn reads_only_managed_attachments_referenced_by_that_session() {
         .unwrap();
     assert_eq!(read.bytes, b"sent with a message");
     assert_eq!(read.mime, "text/plain".into());
+    let mut pinned = std::iter::repeat_with(|| store.snapshot())
+        .map_while(Result::ok)
+        .collect::<Vec<_>>();
+    drop(pinned.pop().unwrap());
     let read = sessions
         .attachment_read(&attachments, &one, &digest(&queued))
         .unwrap();
+    drop(pinned);
     assert_eq!(read.bytes, b"queued input");
     assert_eq!(read.mime, "image/png".into());
     for missing in [digest(&foreign), digest(&unreferenced)] {

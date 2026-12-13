@@ -853,3 +853,45 @@ async fn forked_session_preserves_copied_skill_origin_metadata() {
         Some(JsonValue::Bool(true))
     );
 }
+
+#[compio::test]
+async fn observing_effective_instructions_does_not_repair_a_missing_projection() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let sources = vec![ycoding_core::instructions::constant(
+        "api/task",
+        "Initial instructions",
+    )];
+    service
+        .prepare_instructions(&id(), &sources, 1)
+        .await
+        .unwrap();
+    let state_key = || tuple_key(&[KeyPart::String(id().as_lossless())]);
+    assert!(
+        store
+            .submit(move |tx| tx.delete::<InstructionStateTable>(&state_key()))
+            .unwrap()
+            .await
+            .unwrap()
+    );
+    let observation = service.observe_instructions(&id(), &sources).await.unwrap();
+    assert!(observation.delta.0.is_empty());
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<InstructionStateTable>(&state_key())
+            .unwrap()
+            .is_none(),
+        "observation submitted a repair write"
+    );
+    service.commit_instructions(observation, 2).await.unwrap();
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<InstructionStateTable>(&state_key())
+            .unwrap()
+            .is_some()
+    );
+}

@@ -140,8 +140,10 @@ fn seeded() -> (Store, Service) {
 
 #[test]
 fn summarizes_every_job_keyed_compaction_of_one_session_bounded_to_the_newest_100() {
-    let (_store, service) = seeded();
-    let history = history(&service, "ses_one");
+    let (store, _service) = seeded();
+    let read = store.read_statement(300);
+    let history = history(&Service::new(read.client().clone()), "ses_one");
+    assert_eq!(read.usage().tables.get("session_message"), None);
     let completed = (0..JOBS)
         .filter(|index| status(*index) == "completed")
         .collect::<Vec<_>>();

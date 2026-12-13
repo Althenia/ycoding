@@ -19,10 +19,8 @@ impl Process {
         let _ = command.stderr(Stdio::null());
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = Owned::new(command.spawn()?, cfg!(unix));
-        let pid = child
-            .id()
-            .ok_or_else(|| io::Error::other("ACP child has no process ID"))?;
+        let (mut child, group) =
+            Owned::with_group(command.spawn()?, cfg!(unix), Arc::new(NativeGroupSystem)).await?;
         let input = child
             .stdin
             .take()
@@ -31,7 +29,6 @@ impl Process {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("ACP stdout unavailable"))?;
-        let group = Group::new(Arc::new(NativeGroupSystem), pid, cfg!(unix)).await;
         Ok((Self { child, group }, input, output))
     }
 
@@ -43,9 +40,16 @@ impl Process {
             };
             let (stopped, reaped) =
                 futures_util::join!(self.group.stop(options), self.child.wait());
-            stopped?;
             reaped?;
-            Ok(())
+            #[cfg(unix)]
+            if stopped
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+                && !self.group.populated().await?
+            {
+                return Ok(());
+            }
+            stopped
         };
         crate::exec::timeout(Duration::from_secs(5), cleanup)
             .await

@@ -10,7 +10,7 @@ use super::{
 #[path = "relay_shutdown_tests.rs"]
 mod shutdown_tests;
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use maitake_sync::WaitQueue;
 use see::sync as watch;
 use std::{
@@ -19,7 +19,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -35,6 +35,9 @@ pub const MAX_PENDING_VALIDATIONS: usize = 32;
 pub const MAX_AUTHORIZATION_BYTES: usize = 4096;
 pub const DEFAULT_MAX_STREAM_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_CARRIER_INBOUND_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STREAM_FRAMES: usize = 256;
+const MAX_STREAM_MESSAGES: usize = 4096;
+const MAX_DISPATCH_STREAMS: usize = MAX_ACTIVE_STREAMS + MAX_PENDING_VALIDATIONS;
 
 type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -107,7 +110,11 @@ impl Acceptor for NoiseAcceptor {
     }
 }
 
-pub type Output = Arc<dyn Fn(Vec<u8>) -> Result<(), ()> + Send + Sync>;
+pub enum Delivery {
+    Data,
+    Control,
+}
+pub type Output = Arc<dyn Fn(Delivery, Vec<u8>) -> Boxed<Result<(), ()>> + Send + Sync>;
 pub type OnChannel = Arc<dyn Fn(Channel) -> Boxed<()> + Send + Sync>;
 
 pub struct Settings {
@@ -192,6 +199,14 @@ struct Tasks {
 }
 
 impl Tasks {
+    fn has_capacity(&mut self) -> bool {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while let Poll::Ready(Some(result)) = self.tasks.poll_next_unpin(&mut cx) {
+            self.record(result);
+        }
+        self.tasks.len() + self.failures.len() < MAX_DISPATCH_STREAMS * 2
+    }
+
     fn spawn(&mut self, worker: Worker, future: impl Future<Output = ()> + Send + 'static) {
         let task = self.next;
         self.next += 1;
@@ -219,12 +234,76 @@ impl Tasks {
 struct Queue {
     messages: VecDeque<Vec<u8>>,
     bytes: usize,
+    retired: Option<Arc<AtomicUsize>>,
+}
+
+impl Queue {
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let message = self.messages.pop_front()?;
+        self.bytes -= message.capacity();
+        if let Some(retired) = &self.retired {
+            retired.fetch_sub(message.capacity(), Ordering::Relaxed);
+        }
+        Some(message)
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        if let Some(retired) = &self.retired {
+            retired.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Frames {
+    items: VecDeque<Body>,
+    bytes: usize,
+    validating: usize,
+}
+
+impl Frames {
+    fn weight(body: &Body) -> usize {
+        match body {
+            Body::Data { payload, .. } | Body::Handshake { payload } => payload.capacity(),
+            Body::Reset { reason } => reason.capacity(),
+            Body::Ack | Body::Resume { .. } | Body::Heartbeat => 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<Body> {
+        self.validating = 0;
+        let body = self.items.pop_front()?;
+        self.bytes -= Self::weight(&body);
+        if let Body::Handshake { payload } = &body {
+            self.validating = payload.capacity();
+        }
+        Some(body)
+    }
+
+    fn retained(&self) -> usize {
+        self.bytes + self.validating
+    }
 }
 
 #[derive(Default)]
 struct Inbound {
     ciphertexts: OrderedCiphertexts,
     decoder: MessageDecoder,
+}
+
+impl Inbound {
+    fn fits(&mut self, limit: usize, other: usize) -> bool {
+        let used = self.ciphertexts.pending_bytes() + other;
+        if used + self.decoder.buffered_bytes() > limit {
+            return false;
+        }
+        if used + self.decoder.retained_bytes() > limit {
+            self.decoder.compact();
+        }
+        used + self.decoder.retained_bytes() <= limit
+    }
 }
 
 struct Stream {
@@ -244,6 +323,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct State {
     streams: HashMap<String, Arc<Stream>>,
+    retired_bytes: Arc<AtomicUsize>,
     pending: HashMap<String, u64>,
     failed: u32,
     cooldown_until: Option<u64>,
@@ -254,8 +334,9 @@ struct State {
 
 struct Inner {
     settings: Settings,
+    validations: maitake_sync::Semaphore,
     state: Mutex<State>,
-    queues: Mutex<HashMap<String, VecDeque<Frame>>>,
+    queues: Mutex<HashMap<String, Frames>>,
     tasks: Mutex<Tasks>,
     drain: maitake_sync::Mutex<()>,
 }
@@ -270,7 +351,24 @@ pub struct Channel {
     inner: Arc<Inner>,
 }
 
+struct PendingSend<'a>(Option<&'a Channel>);
+
+impl Drop for PendingSend<'_> {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0 {
+            channel
+                .inner
+                .retire(&channel.stream_id, channel.stream.instance);
+        }
+    }
+}
+
 impl Channel {
+    #[cfg(test)]
+    pub(super) fn has_unread_messages(&self) -> bool {
+        !locked(&self.stream.queue).messages.is_empty()
+    }
+
     #[cfg(test)]
     pub fn stream_id(&self) -> &str {
         &self.stream_id
@@ -281,14 +379,6 @@ impl Channel {
     }
 
     pub async fn send(&self, message: &[u8]) -> Result<(), Closed> {
-        let result = self.transmit(message).await;
-        if result.is_err() {
-            self.inner.retire(&self.stream_id, self.stream.instance);
-        }
-        result
-    }
-
-    async fn transmit(&self, message: &[u8]) -> Result<(), Closed> {
         if *self.stream.closed.borrow() {
             return Err(Closed);
         }
@@ -296,7 +386,9 @@ impl Channel {
         if *self.stream.closed.borrow() {
             return Err(Closed);
         }
+        let mut pending = PendingSend(Some(self));
         let framed = wire::frame_message(message).map_err(|_| Closed)?;
+        let mut closed = self.closed();
         for chunk in framed.chunks(RECORD_PLAINTEXT_BYTES) {
             let seq = *next;
             if seq == u32::MAX {
@@ -313,8 +405,14 @@ impl Channel {
                     payload: ciphertext,
                 },
             ));
-            (self.inner.settings.output)(frame).map_err(|_| Closed)?;
+            let mut stop = std::pin::pin!(closed.wait_for(|closed| *closed).fuse());
+            let mut send = (self.inner.settings.output)(Delivery::Data, frame).fuse();
+            futures_util::select_biased! {
+                _ = stop => return Err(Closed),
+                result = send => result.map_err(|_| Closed)?,
+            }
         }
+        pending.0 = None;
         Ok(())
     }
 
@@ -322,12 +420,8 @@ impl Channel {
         loop {
             let mut notified = std::pin::pin!(self.stream.ready.wait());
             let _ = notified.as_mut().subscribe();
-            {
-                let mut queue = locked(&self.stream.queue);
-                if let Some(message) = queue.messages.pop_front() {
-                    queue.bytes = queue.bytes.saturating_sub(message.len());
-                    return Some(message);
-                }
+            if let Some(message) = locked(&self.stream.queue).pop() {
+                return Some(message);
             }
             if *self.stream.closed.borrow() {
                 return None;
@@ -342,6 +436,7 @@ impl Carrier {
         Self {
             inner: Arc::new(Inner {
                 settings,
+                validations: maitake_sync::Semaphore::new(MAX_PENDING_VALIDATIONS),
                 state: Mutex::new(State {
                     next_instance: 1,
                     next_attempt: 1,
@@ -406,7 +501,9 @@ impl Inner {
                 reason: RESET_REASON.into(),
             },
         ));
-        let _ = (self.settings.output)(frame);
+        if (self.settings.output)(Delivery::Control, frame).now_or_never() != Some(Ok(())) {
+            tracing::warn!("CCA relay reset could not be queued");
+        }
     }
 
     fn record_failed(&self, state: &mut State) {
@@ -422,18 +519,26 @@ impl Inner {
     fn close_stream(&self, stream_id: &str, instance: Option<u64>) {
         let stream = {
             let mut state = self.state();
-            match state.streams.get(stream_id) {
-                Some(stream) if instance.is_none_or(|instance| stream.instance == instance) => {
-                    state.streams.remove(stream_id)
-                }
-                _ => None,
+            let Some(stream) = state.streams.get(stream_id) else {
+                return;
+            };
+            if instance.is_some_and(|instance| stream.instance != instance) {
+                return;
             }
-        };
-        if let Some(stream) = stream {
-            locked(&stream.queue).bytes = 0;
+            let stream = state.streams.remove(stream_id).unwrap();
             let _ = stream.closed.send_replace(true);
-            stream.ready.wake_all();
-        }
+            *locked(&stream.inbound) = Inbound::default();
+            let mut queue = locked(&stream.queue);
+            if queue.bytes != 0 {
+                state
+                    .retired_bytes
+                    .fetch_add(queue.bytes, Ordering::Relaxed);
+                queue.retired = Some(state.retired_bytes.clone());
+            }
+            drop(queue);
+            stream
+        };
+        stream.ready.wake_all();
     }
 
     fn retire(&self, stream_id: &str, instance: u64) {
@@ -463,17 +568,30 @@ impl Inner {
         locked(&self.queues).clear();
     }
 
-    fn inbound_bytes(&self) -> usize {
-        self.state()
+    fn inbound_limit(&self, state: &State, queues: &HashMap<String, Frames>, id: &str) -> usize {
+        let other = state
             .streams
-            .values()
-            .map(|stream| {
+            .iter()
+            .filter(|(key, _)| key.as_str() != id)
+            .map(|(_, stream)| {
                 let inbound = locked(&stream.inbound);
                 locked(&stream.queue).bytes
                     + inbound.ciphertexts.pending_bytes()
-                    + inbound.decoder.buffered_bytes()
+                    + inbound.decoder.retained_bytes()
             })
-            .sum()
+            .sum::<usize>();
+        let queued = queues.values().map(Frames::retained).sum::<usize>();
+        let stream = if state.streams.contains_key(id) {
+            self.settings
+                .max_stream_queued_bytes
+                .max(MAX_CIPHERTEXT_BYTES)
+        } else {
+            self.settings.max_stream_queued_bytes
+        };
+        self.settings
+            .max_carrier_inbound_bytes
+            .saturating_sub(other + queued + state.retired_bytes.load(Ordering::Relaxed))
+            .min(stream.saturating_sub(queues.get(id).map_or(0, Frames::retained)))
     }
 
     fn handle(self: &Arc<Self>, bytes: &[u8]) {
@@ -483,23 +601,51 @@ impl Inner {
         let Ok(frame) = wire::decode(bytes) else {
             return;
         };
-        let state = self.state();
+        let mut state = self.state();
         if state.closed {
             return;
         }
-        if matches!(frame.body, Body::Reset { .. }) {
-            drop(state);
-            self.state().pending.remove(&frame.stream_id);
-            self.close_stream(&frame.stream_id, None);
+        if matches!(
+            frame.body,
+            Body::Ack | Body::Resume { .. } | Body::Heartbeat
+        ) {
             return;
         }
-        let stream_id = frame.stream_id.clone();
+        let stream_id = frame.stream_id;
         let mut queues = locked(&self.queues);
-        if let Some(queue) = queues.get_mut(&stream_id) {
-            queue.push_back(frame);
+        let reset = matches!(frame.body, Body::Reset { .. });
+        let bytes = Frames::weight(&frame.body);
+        let existing = queues.get(&stream_id);
+        let limit = self.inbound_limit(&state, &queues, &stream_id);
+        if reset
+            || bytes > limit
+            || state.streams.get(&stream_id).is_some_and(|stream| {
+                !locked(&stream.inbound).fits(limit, bytes + locked(&stream.queue).bytes)
+            })
+            || existing.is_some_and(|queue| queue.items.len() >= MAX_STREAM_FRAMES)
+            || (existing.is_none()
+                && (queues.len() >= MAX_DISPATCH_STREAMS || !locked(&self.tasks).has_capacity()))
+        {
+            if let Some(queue) = queues.get_mut(&stream_id) {
+                queue.items.clear();
+                queue.bytes = 0;
+            }
+            state.pending.remove(&stream_id);
+            drop(queues);
+            drop(state);
+            self.close_stream(&stream_id, None);
+            if !reset {
+                self.reset(&stream_id);
+            }
             return;
         }
-        queues.insert(stream_id.clone(), VecDeque::from([frame]));
+        let start = existing.is_none();
+        let queue = queues.entry(stream_id.clone()).or_default();
+        queue.bytes += bytes;
+        queue.items.push_back(frame.body);
+        if !start {
+            return;
+        }
         drop(queues);
         let inner = self.clone();
         locked(&self.tasks).spawn(Worker::Queue, async move { inner.work(stream_id).await });
@@ -510,7 +656,7 @@ impl Inner {
         loop {
             let frame = {
                 let mut queues = locked(&self.queues);
-                match queues.get_mut(&stream_id).and_then(VecDeque::pop_front) {
+                match queues.get_mut(&stream_id).and_then(Frames::pop) {
                     Some(frame) => frame,
                     None => {
                         queues.remove(&stream_id);
@@ -519,21 +665,16 @@ impl Inner {
                 }
             };
             if !self.is_closed() {
-                self.process(frame).await;
+                self.process(&stream_id, frame).await;
             }
         }
     }
 
-    async fn process(self: &Arc<Self>, frame: Frame) {
-        let stream_id = frame.stream_id;
-        match frame.body {
-            Body::Handshake { payload } => self.handshake(&stream_id, payload).await,
-            Body::Data { seq, payload, .. } => self.data(&stream_id, seq, payload),
-            Body::Reset { .. } => {
-                self.state().pending.remove(&stream_id);
-                self.close_stream(&stream_id, None);
-            }
-            Body::Ack | Body::Resume { .. } | Body::Heartbeat => {}
+    async fn process(self: &Arc<Self>, stream_id: &str, body: Body) {
+        match body {
+            Body::Handshake { payload } => self.handshake(stream_id, payload).await,
+            Body::Data { seq, payload, .. } => self.data(stream_id, seq, payload),
+            Body::Reset { .. } | Body::Ack | Body::Resume { .. } | Body::Heartbeat => {}
         }
     }
 
@@ -543,6 +684,9 @@ impl Inner {
             Reject,
             Proceed(u64),
         }
+        let Ok(_validation) = self.validations.try_acquire(1) else {
+            return self.reset(stream_id);
+        };
         let wall = self.settings.clock.wall();
         let verdict = {
             let mut state = self.state();
@@ -562,9 +706,7 @@ impl Inner {
                 Verdict::Reset
             } else if state.pending.remove(stream_id).is_some() {
                 Verdict::Reject
-            } else if state.streams.len() >= MAX_ACTIVE_STREAMS
-                || state.pending.len() >= MAX_PENDING_VALIDATIONS
-            {
+            } else if state.streams.len() >= MAX_ACTIVE_STREAMS {
                 Verdict::Reset
             } else {
                 let token = state.next_attempt;
@@ -623,58 +765,44 @@ impl Inner {
                 return;
             }
         };
-        {
-            let state = self.state();
-            if state.pending.get(stream_id) != Some(&token) || state.closed {
-                return;
-            }
-        }
-        if !authorized.load(Ordering::SeqCst) {
-            self.state().pending.remove(stream_id);
-            self.reset(stream_id);
-            let mut state = self.state();
-            self.record_failed(&mut state);
+        let mut state = self.state();
+        if state.pending.get(stream_id) != Some(&token) || state.closed {
             return;
         }
-        self.state().pending.remove(stream_id);
+        state.pending.remove(stream_id);
+        if !authorized.load(Ordering::SeqCst) {
+            self.record_failed(&mut state);
+            drop(state);
+            return self.reset(stream_id);
+        }
+        if state.streams.len() >= MAX_ACTIVE_STREAMS || !locked(&self.tasks).has_capacity() {
+            drop(state);
+            return self.reset(stream_id);
+        }
         let reply = wire::encode(&Frame::new(
             stream_id,
             Body::Handshake { payload: response },
         ));
-        if (self.settings.output)(reply).is_err() {
-            self.reset(stream_id);
-            let mut state = self.state();
-            self.record_failed(&mut state);
-            return;
+        if (self.settings.output)(Delivery::Control, reply).now_or_never() != Some(Ok(())) {
+            drop(state);
+            return self.reset(stream_id);
         }
-        let (closed, _) = watch::channel(false);
-        let stream = {
-            let mut state = self.state();
-            if state.closed {
-                return;
-            }
-            let stream = Arc::new(Stream {
-                instance: state.next_instance,
-                cipher,
-                closed,
-                inbound: Mutex::new(Inbound::default()),
-                queue: Mutex::new(Queue::default()),
-                ready: WaitQueue::new(),
-                outbound_seq: maitake_sync::Mutex::new(0),
-            });
-            state.next_instance += 1;
-            state.streams.insert(stream_id.to_owned(), stream.clone());
-            stream
-        };
+        let stream = Arc::new(Stream {
+            instance: state.next_instance,
+            cipher,
+            closed: watch::channel(false).0,
+            inbound: Mutex::default(),
+            queue: Mutex::default(),
+            ready: WaitQueue::new(),
+            outbound_seq: maitake_sync::Mutex::new(0),
+        });
+        state.next_instance += 1;
+        state.streams.insert(stream_id.to_owned(), stream.clone());
         let channel = Channel {
             stream_id: stream_id.to_owned(),
             stream: stream.clone(),
             inner: self.clone(),
         };
-        let state = self.state();
-        if state.closed {
-            return;
-        }
         let inner = self.clone();
         let (stream_id, instance) = (stream_id.to_owned(), stream.instance);
         locked(&self.tasks).spawn(Worker::Channel, async move {
@@ -698,17 +826,26 @@ impl Inner {
             self.close_stream(stream_id, Some(stream.instance));
             self.reset(stream_id);
         };
-        if payload.len() > MAX_CIPHERTEXT_BYTES
-            || self.inbound_bytes() + payload.len() > self.settings.max_carrier_inbound_bytes
-        {
+        if payload.len() > MAX_CIPHERTEXT_BYTES {
             return fail();
         }
+        let limit = |state: &State| {
+            self.inbound_limit(state, &locked(&self.queues), stream_id)
+                .min(self.settings.max_stream_queued_bytes)
+        };
         let ready = {
+            let state = self.state();
+            let limit = limit(&state);
             let mut inbound = locked(&stream.inbound);
             if *stream.closed.borrow() {
                 return;
             }
-            inbound.ciphertexts.push(seq, payload)
+            let ready = inbound.ciphertexts.push(seq, payload);
+            if inbound.fits(limit, locked(&stream.queue).bytes) {
+                ready
+            } else {
+                Err(wire::Invalid)
+            }
         };
         let Ok(ready) = ready else {
             return fail();
@@ -726,35 +863,35 @@ impl Inner {
             let Ok(plaintext) = stream.cipher.decrypt(&ciphertext) else {
                 return fail();
             };
-            if !current() {
-                return;
-            }
-            let messages = {
+            let accepted = {
+                let state = self.state();
+                let limit = limit(&state);
                 let mut inbound = locked(&stream.inbound);
                 if *stream.closed.borrow() {
                     return;
                 }
-                inbound.decoder.push(&plaintext)
-            };
-            let Ok(messages) = messages else {
-                return fail();
-            };
-            for message in messages {
-                if !current() {
-                    return;
-                }
                 let mut queue = locked(&stream.queue);
-                if *stream.closed.borrow() {
-                    return;
-                }
-                if queue.bytes + message.len() > self.settings.max_stream_queued_bytes {
-                    drop(queue);
-                    return fail();
-                }
-                queue.bytes += message.len();
-                queue.messages.push_back(message);
-                drop(queue);
-                stream.ready.wake_all();
+                inbound.decoder.push(&plaintext).and_then(|messages| {
+                    if !inbound.fits(limit, queue.bytes) {
+                        return Err(wire::Invalid);
+                    }
+                    let delivered = !messages.is_empty();
+                    for message in messages {
+                        if !inbound.fits(limit, queue.bytes + message.capacity())
+                            || queue.messages.len() >= MAX_STREAM_MESSAGES
+                        {
+                            return Err(wire::Invalid);
+                        }
+                        queue.bytes += message.capacity();
+                        queue.messages.push_back(message);
+                    }
+                    Ok(delivered)
+                })
+            };
+            match accepted {
+                Ok(true) => stream.ready.wake_all(),
+                Ok(false) => {}
+                Err(_) => return fail(),
             }
         }
     }

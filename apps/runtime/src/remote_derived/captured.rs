@@ -15,13 +15,16 @@ use ycoding_core::{
     regexp::{Budget, RegExp},
     session::{orchestration, prompt_cache::sha256},
     ycoding_schema::{
-        JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, parse_json, session,
+        DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
+        parse_json, session,
         session_captured_changes::{File, Input, InputType, Tool},
         stringify_json,
     },
 };
 use ycoding_protocol::v5;
 
+const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CAPTURE_FLIGHTS: usize = 8;
 const MAX_CHARS: usize = 512_000;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -36,6 +39,7 @@ struct State {
     clock: u64,
     floor: u64,
     activity: BTreeMap<LosslessString, u64>,
+    changes: BTreeMap<u64, LosslessString>,
     entries: BTreeMap<session::Id, Arc<Captured>>,
     order: VecDeque<session::Id>,
     flights: BTreeMap<(session::Id, String), WeakShared<ReadFuture>>,
@@ -44,13 +48,16 @@ struct State {
 impl State {
     fn mark(&mut self, id: LosslessString) {
         self.clock += 1;
-        self.activity.insert(id, self.clock);
+        if id.heap_bytes() > 2048 {
+            self.floor = self.clock;
+            return;
+        }
+        if let Some(previous) = self.activity.insert(id.clone(), self.clock) {
+            self.changes.remove(&previous);
+        }
+        self.changes.insert(self.clock, id);
         if self.activity.len() > 4096
-            && let Some((id, at)) = self
-                .activity
-                .iter()
-                .min_by_key(|(_, at)| *at)
-                .map(|(id, at)| (id.clone(), *at))
+            && let Some((at, id)) = self.changes.pop_first()
         {
             self.activity.remove(&id);
             self.floor = self.floor.max(at);
@@ -60,7 +67,8 @@ impl State {
         self.activity
             .get(id.as_lossless())
             .copied()
-            .unwrap_or(self.floor)
+            .unwrap_or_default()
+            .max(self.floor)
             > read_at
     }
 }
@@ -69,7 +77,10 @@ impl Cache {
     pub(crate) fn attach(client: &ycoding_core::ycoding_store::Client) -> Arc<Self> {
         let cache = Arc::new(Self::default());
         let weak = Arc::downgrade(&cache);
-        client.observe_events(move |events| {
+        client.observe_projections(move |_, _, events, _| {
+            if events.is_empty() {
+                return true;
+            }
             let Some(cache) = weak.upgrade() else {
                 return false;
             };
@@ -88,6 +99,11 @@ impl Cache {
         if let Some(flight) = state.flights.get(&key).and_then(WeakShared::upgrade) {
             return flight;
         }
+        if state.flights.len() >= MAX_CAPTURE_FLIGHTS {
+            return async { Err(target::error(10, "Captured change read capacity reached")) }
+                .boxed()
+                .shared();
+        }
         let id = owner.id.clone();
         let read_at = state.clock;
         let cached = state.entries.get(&id).cloned();
@@ -101,23 +117,38 @@ impl Cache {
     }
     fn invalidate(&self, id: &session::Id) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        state.entries.remove(id);
+        let expired = state.entries.remove(id);
         state.order.retain(|entry| entry != id);
+        drop(state);
+        drop(expired);
     }
+}
+
+struct Inputs {
+    items: Vec<Input>,
+    bytes: usize,
+}
+
+fn charge(remaining: &mut usize, bytes: usize) -> Result<(), Failure> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| target::error(10, "Captured change read exceeds byte budget"))?;
+    Ok(())
 }
 
 struct Member {
     info: session::Info,
     position: Option<i64>,
-    inputs: Arc<Vec<Input>>,
+    inputs: Arc<Inputs>,
 }
 
 struct Captured {
+    bytes: usize,
     epoch: String,
     read_at: u64,
     owner: session::Info,
     parent_position: Option<i64>,
-    parent: Arc<Vec<Input>>,
+    parent: Arc<Inputs>,
     members: BTreeMap<session::Id, Member>,
     groups: Arc<Vec<v5::ConnectorCapturedGroup>>,
     digest: String,
@@ -210,13 +241,20 @@ async fn load(
     {
         return Err(target::error(15, "Captured ownership changed"));
     }
+    let mut remaining = MAX_CAPTURE_BYTES;
+    charge(
+        &mut remaining,
+        owner.encode().heap_bytes() + size_of::<Captured>() + epoch.capacity(),
+    )?;
     let parent = match &cached {
         Some(entry) if entry.parent_position == parent_position => entry.parent.clone(),
-        _ => Arc::new(read(core, &owner.id).await?),
+        _ => Arc::new(read(core, &owner.id, remaining).await?),
     };
+    charge(&mut remaining, parent.bytes)?;
     let mut members = BTreeMap::new();
     if owner.parent_id.is_none() {
         let ids = parent
+            .items
             .iter()
             .filter(|input| input.kind == InputType::Assistant)
             .flat_map(|input| {
@@ -263,10 +301,15 @@ async fn load(
             }) {
                 return Err(target::error(15, "Captured ownership changed"));
             }
+            charge(
+                &mut remaining,
+                child.encode().heap_bytes() + size_of::<Member>() + id.as_lossless().heap_bytes(),
+            )?;
             let inputs = match previous {
                 Some(member) if member.position == mark => member.inputs.clone(),
-                _ => Arc::new(read(core, &id).await?),
+                _ => Arc::new(read(core, &id, remaining).await?),
             };
+            charge(&mut remaining, inputs.bytes)?;
             members.insert(
                 id,
                 Member {
@@ -293,32 +336,47 @@ async fn load(
             tracing::debug!(session = %convert::readable(owner.id.as_lossless()), "captured summary built");
             let children = members
                 .iter()
-                .map(|(id, member)| (id.clone(), member.inputs.as_ref().clone()))
+                .map(|(id, member)| (id.clone(), member.inputs.clone()))
                 .collect();
-            let mut groups = summarize(&owner.id, &parent, &children)?;
-            for group in &mut groups {
-                if chars(&group_json(group)) > MAX_CHARS {
-                    group.additions = 0;
-                    group.deletions = 0;
-                    group.files.items = vec![v5::ConnectorCapturedFile {
-                        path: group.path.clone(),
-                        diff: convert::text(""),
-                        additions: 0,
-                        deletions: 0,
-                        status: group.status,
-                        unavailable: Some(true),
-                    }];
+            let owner_id = owner.id.clone();
+            let source = parent.clone();
+            ycoding_core::exec::spawn_blocking(move || {
+                let mut groups = summarize(&owner_id, &source.items, &children)?;
+                for group in &mut groups {
+                    if chars(&group_json(group)) > MAX_CHARS {
+                        group.additions = 0;
+                        group.deletions = 0;
+                        group.files.items = vec![v5::ConnectorCapturedFile {
+                            path: group.path.clone(),
+                            diff: convert::text(""),
+                            additions: 0,
+                            deletions: 0,
+                            status: group.status,
+                            unavailable: Some(true),
+                        }];
+                    }
                 }
-            }
-            let digest = sha256(&format!(
-                "{}{}",
-                convert::readable(owner.id.as_lossless()),
-                stringify_json(&JsonValue::Array(groups.iter().map(group_json).collect()))
-            ));
-            (Arc::new(groups), digest)
+                let digest = sha256(&format!(
+                    "{}{}",
+                    convert::readable(owner_id.as_lossless()),
+                    stringify_json(&JsonValue::Array(groups.iter().map(group_json).collect()))
+                ));
+                Ok::<_, Failure>((Arc::new(groups), digest))
+            })
+            .await
+            .map_err(|_| target::error(10, "Captured summary unavailable"))??
         }
     };
+    for group in groups.iter() {
+        charge(
+            &mut remaining,
+            size_of::<v5::ConnectorCapturedGroup>()
+                + prost::Message::encoded_len(group) * 2
+                + group.files.items.capacity() * size_of::<v5::ConnectorCapturedFile>(),
+        )?;
+    }
     let captured = Arc::new(Captured {
+        bytes: MAX_CAPTURE_BYTES - remaining,
         epoch,
         read_at,
         owner,
@@ -334,16 +392,29 @@ async fn load(
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    check_activity(&state, &captured)?;
+    let mut expired = Vec::new();
     state.order.retain(|id| id != &captured.owner.id);
     state.order.push_back(captured.owner.id.clone());
-    state
+    expired.extend(
+        state
+            .entries
+            .insert(captured.owner.id.clone(), captured.clone()),
+    );
+    let mut bytes = state
         .entries
-        .insert(captured.owner.id.clone(), captured.clone());
-    if state.entries.len() > 32
-        && let Some(oldest) = state.order.pop_front()
-    {
-        state.entries.remove(&oldest);
+        .values()
+        .map(|entry| entry.bytes)
+        .sum::<usize>();
+    while state.entries.len() > 32 || bytes > MAX_CAPTURE_BYTES {
+        let oldest = state.order.pop_front().expect("nonempty captured cache");
+        if let Some(old) = state.entries.remove(&oldest) {
+            bytes -= old.bytes;
+            expired.push(old);
+        }
     }
+    drop(state);
+    drop(expired);
     Ok(captured)
 }
 
@@ -369,6 +440,10 @@ async fn stable(core: &Core, captured: &Captured) -> Result<(), Failure> {
         .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    check_activity(&state, captured)
+}
+
+fn check_activity(state: &State, captured: &Captured) -> Result<(), Failure> {
     if state.changed(&captured.owner.id, captured.read_at)
         || captured
             .members
@@ -393,6 +468,15 @@ async fn position(core: &Core, id: &session::Id) -> Result<Option<i64>, Failure>
 mod cache_tests {
     use super::State;
     #[test]
+    fn oversized_activity_keys_invalidate_without_retention() {
+        let mut state = State::default();
+        let key = format!("ses_{}", "x".repeat(64 * 1024));
+        state.mark(key.into());
+        assert!(state.activity.is_empty());
+        assert_eq!(state.floor, state.clock);
+    }
+
+    #[test]
     fn activity_is_bounded_and_eviction_retains_an_invalidation_floor() {
         let mut state = State::default();
         state.mark("ses_changed".into());
@@ -414,24 +498,31 @@ mod cache_tests {
     }
 }
 
-async fn read(core: &Core, id: &session::Id) -> Result<Vec<Input>, Failure> {
+async fn read(core: &Core, id: &session::Id, limit: usize) -> Result<Inputs, Failure> {
+    let mut remaining = limit;
     let mut output = Vec::new();
     let mut after = None;
     loop {
         ycoding_core::exec::yield_now().await;
         let sessions = core.sessions.clone();
         let session_id = id.clone();
-        let page = ycoding_core::exec::spawn_read_blocking(move || {
+        let (page, bytes) = ycoding_core::exec::spawn_read_blocking(move || {
             tracing::debug!(session = %convert::readable(session_id.as_lossless()), "captured input page read");
-            sessions
+            let page = sessions
                 .captured_inputs(&session_id, after, 200)
-                .map_err(|_| target::error(10, "Captured change inputs unavailable"))
+                .map_err(|_| target::error(10, "Captured change inputs unavailable"))?;
+            let bytes = page.data.iter().map(|item| size_of::<Input>() * 2 + item.encode().heap_bytes()).sum::<usize>();
+            Ok::<_, Failure>((page,bytes))
         })
         .await
         .map_err(|_| target::error(10, "Captured change inputs unavailable"))??;
+        charge(&mut remaining, bytes)?;
         output.extend(page.data);
         let Some(next) = page.next else {
-            return Ok(output);
+            return Ok(Inputs {
+                items: output,
+                bytes: limit - remaining,
+            });
         };
         after = Some(next.get());
     }
@@ -479,7 +570,7 @@ fn dispatch(tool: &Tool) -> Option<Dispatch> {
 fn summarize(
     owner: &session::Id,
     parent: &[Input],
-    children: &BTreeMap<session::Id, Vec<Input>>,
+    children: &BTreeMap<session::Id, Arc<Inputs>>,
 ) -> Result<Vec<v5::ConnectorCapturedGroup>, Failure> {
     let mut units = Vec::<Vec<&Input>>::new();
     for input in parent {
@@ -501,28 +592,31 @@ fn summarize(
                 let Some(child) = children.get(&dispatch.child) else {
                     continue;
                 };
-                let index = child.iter().position(|message| match &dispatch.boundary {
-                    Boundary::Launch => message.kind == InputType::User,
-                    Boundary::Send(call) => {
-                        message.id
-                            == orchestration::send_message_id(
-                                &convert::readable(owner.as_lossless()),
-                                &convert::readable(input.id.as_lossless()),
-                                &convert::readable(call),
-                            )
-                    }
-                    Boundary::Answer(Some(question)) => {
-                        message.kind == InputType::Synthetic
-                            && message.metadata.as_ref().is_some_and(|metadata| {
-                                metadata
-                                    .kind
-                                    .as_ref()
-                                    .is_some_and(|kind| kind.as_str() == Some("answer"))
-                                    && metadata.question_id.as_ref() == Some(question)
-                            })
-                    }
-                    Boundary::Answer(None) => false,
-                });
+                let index = child
+                    .items
+                    .iter()
+                    .position(|message| match &dispatch.boundary {
+                        Boundary::Launch => message.kind == InputType::User,
+                        Boundary::Send(call) => {
+                            message.id
+                                == orchestration::send_message_id(
+                                    &convert::readable(owner.as_lossless()),
+                                    &convert::readable(input.id.as_lossless()),
+                                    &convert::readable(call),
+                                )
+                        }
+                        Boundary::Answer(Some(question)) => {
+                            message.kind == InputType::Synthetic
+                                && message.metadata.as_ref().is_some_and(|metadata| {
+                                    metadata
+                                        .kind
+                                        .as_ref()
+                                        .is_some_and(|kind| kind.as_str() == Some("answer"))
+                                        && metadata.question_id.as_ref() == Some(question)
+                                })
+                        }
+                        Boundary::Answer(None) => false,
+                    });
                 if let Some(index) = index
                     && !claims
                         .iter()
@@ -544,7 +638,7 @@ fn summarize(
         };
         let mut patches = patches(messages.iter().copied())?;
         for (_, id, index) in claims.iter().filter(|(claimed, _, _)| *claimed == unit) {
-            let child = &children[id];
+            let child = &children[id].items;
             let end = child
                 .iter()
                 .enumerate()

@@ -88,6 +88,7 @@ fn append_in_one_transaction(client: &Client, events: Vec<NewEvent>) {
         .unwrap()
         .wait()
         .unwrap();
+    assert!(client.drain_observers(Duration::from_secs(5)));
 }
 
 #[test]
@@ -124,7 +125,10 @@ fn event_source_retains_one_feed_and_location_and_rejects_reassignment() {
     source.bind(feed.clone(), Some(location.clone())).unwrap();
     assert!(
         source
-            .bind(Feed::attach(&store.client()), Some(location.clone()))
+            .bind(
+                Feed::attach_with(&store.client(), 16, 16),
+                Some(location.clone())
+            )
             .is_err()
     );
     assert!(source.bind(feed, None).is_err());
@@ -160,6 +164,7 @@ async fn committed_events_arrive_after_commit_in_commit_order_across_sessions() 
             .unwrap();
     }
 
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     let items = drain(&subscriber);
     assert_eq!(positions(&items), [1, 2, 3]);
     assert_eq!(
@@ -193,6 +198,7 @@ async fn an_event_is_visible_in_the_store_before_the_feed_announces_it() {
         .await
         .unwrap();
 
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     assert_eq!(drain(&watcher).len(), 1);
 }
@@ -212,6 +218,7 @@ fn one_transaction_publishes_its_events_contiguously_in_append_order() {
         ],
     );
 
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     let items = drain(&subscriber);
     assert_eq!(positions(&items), [1, 2, 3]);
     assert_eq!(
@@ -242,6 +249,7 @@ fn rolled_back_transactions_publish_nothing() {
         &store.client(),
         vec![pinned("ses_one", "evt_b", "session.pinned.1")],
     );
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     let items = drain(&subscriber);
     assert_eq!(positions(&items), [1]);
     assert_eq!(durable(&items[0]).1, 0);
@@ -288,6 +296,7 @@ fn durable_and_ephemeral_events_share_one_total_order() {
         vec![pinned("ses_one", "evt_b", "session.unpinned.1")],
     );
 
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     let items = drain(&subscriber);
     assert_eq!(positions(&items), [1, 2, 3]);
     assert!(matches!(items[0].payload, Payload::Durable(_)));
@@ -565,7 +574,7 @@ fn durable_resume_races_commits_and_keeps_the_session_boundary() {
 }
 
 #[test]
-fn durable_resume_deduplicates_a_commit_before_its_delayed_feed_publication() {
+fn durable_resume_merges_a_racing_commit_while_an_independent_observer_is_stalled() {
     let store = support::store();
     let client = store.client();
     let (entered, observed) = mpsc::channel();
@@ -591,18 +600,21 @@ fn durable_resume_deduplicates_a_commit_before_its_delayed_feed_publication() {
     let (subscriber, recovery) = feed
         .subscribe_durable_session(id("ses_delayed"), || {})
         .unwrap();
-    assert_eq!(recovery.position, 0);
     assert_eq!(recovery.sequence, 0);
-    assert_eq!(recovery.page(-1, 2).unwrap()[0].seq, 0);
+    let historical = recovery.page(-1, 2).unwrap();
+    assert_eq!(historical[0].seq, 0);
     release.send(()).unwrap();
     write.wait().unwrap();
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     let live = drain(&subscriber);
-    assert_eq!(live.len(), 1);
-    assert!(matches!(&live[0].payload, Payload::Durable(event) if event.seq <= recovery.sequence));
+    assert_eq!(recovery.position + live.len() as u64, 1);
+    assert!(live.iter().all(
+        |item| matches!(&item.payload, Payload::Durable(event) if event.seq == historical[0].seq)
+    ));
 }
 
 #[test]
-fn durable_recovery_releases_its_snapshot_when_dropped() {
+fn durable_recovery_releases_its_snapshot_before_delivery() {
     let mut options = ycoding_store::Options::core();
     options.max_snapshots = 1;
     let store = ycoding_store::Store::disposable(
@@ -615,12 +627,12 @@ fn durable_recovery_releases_its_snapshot_when_dropped() {
     let (subscriber, recovery) = feed
         .subscribe_durable_session(id("ses_snapshot"), || {})
         .unwrap();
-    assert!(matches!(
-        feed.subscribe_durable_session(id("ses_snapshot"), || {}),
-        Err(ycoding_core::event_feed::DurableResumeError::Store(
-            Error::SnapshotLimit
-        ))
-    ));
+    assert_eq!(store.active_snapshots(), 0);
+    let other = feed
+        .subscribe_durable_session(id("ses_snapshot"), || {})
+        .unwrap();
+    assert_eq!(other.1.sequence, recovery.sequence);
+    assert_eq!(store.active_snapshots(), 0);
     drop(recovery);
     assert!(
         feed.subscribe_durable_session(id("ses_snapshot"), || {})
@@ -874,10 +886,13 @@ fn the_wake_callback_fires_once_per_matching_event_and_on_overflow() {
         .unwrap();
 
     feed.publish(ephemeral("eph_other", Some("ses_two")));
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     feed.publish(ephemeral("eph_1", Some("ses_one")));
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     feed.publish(ephemeral("eph_2", Some("ses_one")));
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
     assert_eq!(subscriber.next().unwrap_err(), Overflow { capacity: 1 });
 }
@@ -899,7 +914,111 @@ async fn commits_keep_working_after_the_feed_is_dropped() {
         .await
         .unwrap();
 
+    assert!(feed.drain_notifications(Duration::from_secs(5)));
     let items = drain(&subscriber);
     assert_eq!(positions(&items), [1]);
     assert_eq!(durable(&items[0]).1, 1);
+}
+
+#[test]
+fn idle_replay_does_not_pin_redb_and_detects_intervening_pruning() {
+    let store = support::store();
+    let client = store.client();
+    let feed = Feed::attach(&client);
+    append_in_one_transaction(
+        &client,
+        (0..3)
+            .map(|index| pinned("ses_replay", &format!("evt_{index}"), "session.pinned.1"))
+            .collect(),
+    );
+    let (_sub, recovery) = feed
+        .subscribe_durable_session(id("ses_replay"), || {})
+        .unwrap();
+    assert_eq!(recovery.page(-1, 1).unwrap()[0].seq, 0);
+    assert_eq!(client.active_snapshots(), 0);
+    client
+        .submit(|tx| {
+            tx.delete::<tables::EventTable>(&ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(&"evt_1".into()),
+            ]))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        recovery.page(0, 2),
+        Err(ycoding_core::event_feed::DurableResumeError::Gap { expected: 1 })
+    ));
+}
+
+#[test]
+fn stalled_wake_does_not_block_another_sessions_delivery() {
+    let store = support::store();
+    let feed = Feed::attach(&store.client());
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (release, held) = mpsc::sync_channel(1);
+    let held = Mutex::new(held);
+    let _slow = feed
+        .subscribe(Scope::Session(id("ses_busy")), None, move || {
+            entered.send(()).unwrap();
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+    let (signal, notified) = mpsc::sync_channel(1);
+    let healthy = feed
+        .subscribe(Scope::Session(id("ses_ok")), None, move || {
+            signal.send(()).unwrap()
+        })
+        .unwrap();
+    store
+        .submit(|tx| {
+            tables::append(
+                tx,
+                &pinned("ses_busy", "evt_busy", "session.pinned.1"),
+                None,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    store
+        .submit(|tx| tables::append(tx, &pinned("ses_ok", "evt_ok", "session.pinned.1"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let progress = notified.recv_timeout(Duration::from_secs(1));
+    let _ = release.send(());
+    assert!(
+        progress.is_ok(),
+        "healthy session waited for a stalled wake"
+    );
+    assert_eq!(durable(&healthy.next().unwrap().unwrap()).0, "ses_ok");
+}
+
+#[test]
+fn default_feed_is_shared_by_store_not_across_stores() {
+    let store = support::store();
+    let other = support::store();
+    let diagnostics = Feed::attach(&store.client());
+    let production = Feed::attach(&store.client());
+    let watch = live(&diagnostics, Scope::Global);
+    production.publish(ephemeral("evt_shared", None));
+    assert_eq!(positions(&drain(&watch)), [1]);
+    assert_eq!(Feed::attach(&other.client()).watermark(), 0);
+}
+
+#[test]
+fn retired_feeds_release_their_observer_even_without_a_commit() {
+    let store = support::store();
+    for _ in 0..80 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let feed = Feed::attach_with(&store.client(), 1, 1);
+            feed.subscribe(Scope::Global, None, || {}).is_ok()
+        }));
+        assert!(
+            matches!(result, Ok(true)),
+            "an idle retired feed still consumed admission"
+        );
+    }
 }
