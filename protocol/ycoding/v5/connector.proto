@@ -452,6 +452,59 @@ message Connector_Workspace {
   optional LosslessString name = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
 }
 
+enum Connector_FsBrowseEntryType {
+  CONNECTOR_FSBROWSEENTRYTYPE_DIRECTORY = 1 [(ycoding.v5.domain_label) = "directory"];
+  CONNECTOR_FSBROWSEENTRYTYPE_FILE = 2 [(ycoding.v5.domain_label) = "file"];
+}
+
+message Connector_FsBrowseEntry {
+  required LosslessString name = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 255 }];
+  required LosslessString path = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required Connector_FsBrowseEntryType type = 3;
+  optional uint64 size = 4;
+}
+
+message fs_browse_Request_payload {
+  optional LosslessString directory = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional bool showHidden = 2;
+  optional bool includeFiles = 3;
+}
+
+message fs_browse_Request {
+  required fs_browse_Request_payload payload = 1;
+}
+
+message fs_browse_Result_data {
+  required LosslessString directory = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString parent = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required LosslessString home = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  repeated Connector_FsBrowseEntry entries = 4;
+  required bool truncated = 5;
+}
+
+message fs_browse_Result {
+  required fs_browse_Result_data data = 1;
+}
+
+message workspace_open_Request_payload {
+  optional LosslessString directory = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString parent = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString name = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 255 }];
+  optional bool create = 4;
+}
+
+message workspace_open_Request {
+  required workspace_open_Request_payload payload = 1;
+}
+
+message workspace_open_Result_data {
+  required Connector_Workspace workspace = 1;
+}
+
+message workspace_open_Result {
+  required workspace_open_Result_data data = 1;
+}
+
 message session_capturedChanges_list_Request_payload {
   optional LosslessString cursor = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/v5/connection/index.ts#validRequest" utf16_min: 1 utf16_max: 256 }];
 }
@@ -998,6 +1051,38 @@ service connector {
       roles: RELAY
       scope: MACHINE
       mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc fs_browse(fs_browse_Request) returns (fs_browse_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5058
+      diagnostic_name: "fs.browse"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc workspace_open(workspace_open_Request) returns (workspace_open_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5057
+      diagnostic_name: "workspace.open"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: MUTATION
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

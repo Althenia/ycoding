@@ -1260,7 +1260,7 @@ function createFixtureStore(): Fixture {
     if ([
       "session.prompt", "session.autonomy.set", "session.guardrail.reply", "session.permission.reply", "session.create", "keepAwake.set", "session.review.decide",
       "session.command", "session.skill", "session.switchModel", "session.switchAgent",
-      "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create",
+      "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create", "workspace.open",
     ].includes(operation)) {
       mutationRequests.push({
         operation,
@@ -1315,6 +1315,46 @@ function createFixtureStore(): Fixture {
     }
     if (operation === "session.command") return { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 44, timeCreated: Date.now() } } }
     if (operation === "session.skill" || operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
+    if (operation === "fs.browse") {
+      const requested = typeof input?.directory === "string" && input.directory.trim() ? input.directory.trim() : "/Users/me"
+      const showHidden = input?.showHidden === true
+      const includeFiles = input?.includeFiles !== false
+      const normalized = requested === "~" ? "/Users/me" : requested.startsWith("~/") ? `/Users/me/${requested.slice(2)}` : requested
+      const parent = normalized === "/" ? undefined : normalized.split("/").slice(0, -1).join("/") || "/"
+      const allEntries = normalized === "/Users/me"
+        ? [
+            { name: ".agents", path: "/Users/me/.agents", type: "directory" as const },
+            { name: "Archive", path: "/Users/me/Archive", type: "directory" as const },
+            { name: "Workspace", path: "/Users/me/Workspace", type: "directory" as const },
+            { name: "notes.md", path: "/Users/me/notes.md", type: "file" as const, size: 1240 },
+          ]
+        : [
+            { name: ".git", path: `${normalized}/.git`, type: "directory" as const },
+            { name: "apps", path: `${normalized}/apps`, type: "directory" as const },
+            { name: "docs", path: `${normalized}/docs`, type: "directory" as const },
+            { name: "README.md", path: `${normalized}/README.md`, type: "file" as const, size: 4096 },
+            { name: "Cargo.toml", path: `${normalized}/Cargo.toml`, type: "file" as const, size: 1820 },
+          ]
+      const entries = allEntries.filter((entry) => (showHidden || !entry.name.startsWith(".")) && (includeFiles || entry.type === "directory"))
+      return { status: "ok", value: { data: { directory: normalized, ...(parent ? { parent } : {}), home: "/Users/me", entries, truncated: false } } }
+    }
+    if (operation === "workspace.open") {
+      const parentDir = typeof input?.parent === "string" ? input.parent.trim() : undefined
+      const folderName = typeof input?.name === "string" ? input.name.trim() : undefined
+      const rawDir = typeof input?.directory === "string" ? input.directory.trim() : parentDir && folderName ? `${parentDir.replace(/\/+$/, "")}/${folderName}` : ""
+      if (!rawDir) return { status: "failed", error: { code: "invalid_message", message: "Choose a directory" } }
+      const normalized = rawDir === "~" ? "/Users/me" : rawDir.startsWith("~/") ? `/Users/me/${rawDir.slice(2)}` : rawDir
+      const existing = workspaces.find((ws) => ws.directory === normalized)
+      if (existing) return { status: "ok", value: { data: { workspace: existing } } }
+      const opened = {
+        id: `workspace_opened_${workspaces.length + 1}`,
+        projectID: `prj_opened_${workspaces.length + 1}`,
+        directory: normalized,
+        name: normalized.split("/").filter(Boolean).pop() ?? normalized,
+      }
+      workspaces.push(opened)
+      return { status: "ok", value: { data: { workspace: opened } } }
+    }
     if (operation === "workspace.list") {
       if (accountParams.get("workspaces") === "overflow") return { status: "ok", value: { data: [
         ...workspaces,

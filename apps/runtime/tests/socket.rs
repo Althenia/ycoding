@@ -839,6 +839,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "event.unsubscribe",
                 "form.request.list",
                 "frontendPackage.resolve",
+                "fs.browse",
                 "fs.find",
                 "fs.list",
                 "fs.read",
@@ -1053,6 +1054,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "vcs.diff",
                 "vcs.status",
                 "workspace.list",
+                "workspace.open",
             ]
         );
         let environment = Arc::new(ycoding_runtime::Environment {

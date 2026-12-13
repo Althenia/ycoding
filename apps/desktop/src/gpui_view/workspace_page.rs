@@ -262,8 +262,9 @@ fn detail(
             .border_color(rgb(palette.divider))
             .child(
                 div()
-                    .w(px(200.))
-                    .flex_none()
+                    .min_w(px(120.))
+                    .max_w(px(200.))
+                    .flex_shrink(1.)
                     .truncate()
                     .font_family(MONO)
                     .text_size(px(13.))

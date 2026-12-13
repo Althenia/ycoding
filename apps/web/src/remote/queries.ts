@@ -64,6 +64,8 @@ export const remoteKeys = {
   keepAwake: (scope: QueryScope) => [...remoteKeys.scope(scope), "keepAwake"] as const,
   dots: (scope: QueryScope) => [...remoteKeys.scope(scope), "dots"] as const,
   workspaces: (scope: QueryScope) => [...remoteKeys.scope(scope), "workspaces"] as const,
+  fsBrowse: (scope: QueryScope, directory: string, showHidden: boolean, includeFiles: boolean) =>
+    [...remoteKeys.scope(scope), "fs-browse", directory, showHidden ? "hidden" : "visible", includeFiles ? "all" : "dirs"] as const,
   coordination: (scope: QueryScope) => [...remoteKeys.scope(scope), "coordination"] as const,
   swarmBoard: (scope: QueryScope, masterSessionID: string, groupID: string) => [...remoteKeys.scope(scope), "swarm-board", masterSessionID, groupID] as const,
   projectCandidates: (scope: QueryScope, search: string) => [...remoteKeys.scope(scope), "project-candidates", search] as const,
@@ -75,6 +77,29 @@ export type CoordinationOverview = { readonly groups: readonly ProjectBundle[]; 
 export type CoordinationOperation = "coordination.create" | "coordination.update" | "coordination.delete" | "coordination.attach" | "coordination.detach"
 export type CoordinationFailure = { readonly reached: false; readonly message: string; readonly unconfirmed?: true }
 export type CoordinationChange = { readonly reached: true } | CoordinationFailure
+
+export type FsBrowseEntry = {
+  readonly name: string
+  readonly path: string
+  readonly type: "directory" | "file"
+  readonly size?: number
+}
+
+export type FsBrowseListing = {
+  readonly directory: string
+  readonly parent?: string
+  readonly home: string
+  readonly entries: readonly FsBrowseEntry[]
+  readonly truncated: boolean
+}
+
+export type WorkspaceOpenInput =
+  | { readonly directory: string; readonly create?: boolean }
+  | { readonly parent: string; readonly name: string }
+
+export type WorkspaceOpenOutcome =
+  | { readonly reached: true; readonly workspace: RemoteWorkspaceInfo }
+  | { readonly reached: false; readonly unconfirmed?: true; readonly unsupported?: true; readonly message: string }
 
 export type IncidentGuidanceQueryInput = RemoteIncidentGuidanceInput & { readonly sessionID?: string }
 
@@ -606,6 +631,48 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     })
   }
 
+  const browseDirectory = (
+    scope: QueryScope | undefined,
+    enabled: boolean,
+    options: { readonly directory?: string; readonly showHidden?: boolean; readonly includeFiles?: boolean },
+  ) => {
+    const current = scope ?? idleScope
+    const directory = options.directory?.trim() ?? ""
+    const showHidden = options.showHidden === true
+    const includeFiles = options.includeFiles !== false
+    return queryOptions({
+      queryKey: remoteKeys.fsBrowse(current, directory, showHidden, includeFiles),
+      enabled: scope !== undefined && enabled,
+      staleTime: 5_000,
+      retry: false,
+      queryFn: async (): Promise<FsBrowseListing> => {
+        const input: Record<string, unknown> = { showHidden, includeFiles }
+        if (directory.length > 0) input.directory = directory
+        const outcome = await link.request(current, "fs.browse", { input, timeoutMs: 10_000 })
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Folder browser"))
+        const listing = readFsBrowse(outcome.value)
+        if (listing === undefined) throw new Error("The device returned an unreadable directory listing.")
+        return listing
+      },
+    })
+  }
+
+  const openWorkspace = async (scope: QueryScope, input: WorkspaceOpenInput): Promise<WorkspaceOpenOutcome> => {
+    const outcome = await link.request(scope, "workspace.open", { input, timeoutMs: 15_000 })
+    if (outcome.status === "ok") {
+      const opened = readOpenedWorkspace(outcome.value)
+      if (!opened) return { reached: false, message: "The device returned an unreadable workspace." }
+      await client.invalidateQueries({ queryKey: remoteKeys.workspaces(scope) }).catch(() => undefined)
+      return { reached: true, workspace: opened }
+    }
+    if (outcome.status === "unknown") {
+      await client.invalidateQueries({ queryKey: remoteKeys.workspaces(scope) }).catch(() => undefined)
+      return { reached: false, unconfirmed: true, message: `${describeOutcome(outcome, "Open folder")}. Refresh workspaces before trying again.` }
+    }
+    const unsupported = outcome.status === "failed" && outcome.error.code === "unknown_operation"
+    return { reached: false, ...(unsupported ? { unsupported: true } : {}), message: describeOutcome(outcome, "Open folder") }
+  }
+
   const coordination = (scope: QueryScope | undefined, enabled: boolean) => {
     const current = scope ?? idleScope
     const unreadable = new Error("The device returned an unreadable project answer.")
@@ -677,7 +744,27 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     settleCoordination(scope, await link.request(scope, "session.remove", { sessionID }))
 
   const createProjectSession = async (scope: QueryScope, target: { readonly workspace: string } | { readonly directory: string }, id = `ses_${crypto.randomUUID().replaceAll("-", "")}`, title?: string): Promise<{ readonly reached: true; readonly sessionID: string } | CoordinationFailure> => {
-    const outcome = await link.request(scope, "session.create", { ...("workspace" in target ? { workspaceID: target.workspace } : {}), input: { id, ...("directory" in target ? { location: { directory: target.directory } } : {}), ...(title === undefined ? {} : { title }) } })
+    let workspaceID = "workspace" in target ? target.workspace : undefined
+    let directDirectory = "directory" in target ? target.directory : undefined
+    if (directDirectory !== undefined) {
+      const opened = await openWorkspace(scope, { directory: directDirectory, create: true })
+      if (opened.reached) {
+        workspaceID = opened.workspace.id
+        directDirectory = undefined
+      } else if (!opened.unsupported) {
+        return opened.unconfirmed
+          ? { reached: false, unconfirmed: true, message: opened.message }
+          : { reached: false, message: opened.message }
+      }
+    }
+    const outcome = await link.request(scope, "session.create", {
+      ...(workspaceID !== undefined ? { workspaceID } : {}),
+      input: {
+        id,
+        ...(directDirectory !== undefined ? { location: { directory: directDirectory } } : {}),
+        ...(title === undefined ? {} : { title }),
+      },
+    })
     if (outcome.status === "ok") {
       const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
       const echoed = typeof data === "object" && data !== null ? Reflect.get(data, "id") : undefined
@@ -743,7 +830,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     coordination, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
     usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, releaseUsageDashboard, loadUsageDashboard, refreshUsage, retryUsageReport,
     incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
-    monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces,
+    monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces, browseDirectory, openWorkspace,
   }
 }
 
@@ -1010,15 +1097,53 @@ export function readWorkspaces(payload: unknown): readonly RemoteWorkspaceInfo[]
   const data = Reflect.get(payload, "data")
   if (!Array.isArray(data)) return undefined
   const workspaces = data.flatMap((value: unknown) => {
-    if (typeof value !== "object" || value === null) return []
-    const id = Reflect.get(value, "id")
-    const projectID = Reflect.get(value, "projectID")
-    const directory = Reflect.get(value, "directory")
-    const name = Reflect.get(value, "name")
-    const workspaceID = Reflect.get(value, "workspaceID")
-    if (typeof id !== "string" || id.length === 0 || typeof projectID !== "string" || projectID.length === 0 || typeof directory !== "string" || directory.length === 0 || (name !== undefined && typeof name !== "string") || (workspaceID !== undefined && typeof workspaceID !== "string")) return []
-    return [{ id, projectID, directory, ...(workspaceID === undefined ? {} : { workspaceID }), ...(name === undefined ? {} : { name }) }]
+    const parsed = readWorkspaceItem(value)
+    return parsed ? [parsed] : []
   })
   if (workspaces.length !== data.length || new Set(workspaces.map((workspace) => workspace.id)).size !== workspaces.length) return undefined
   return workspaces
+}
+
+function readWorkspaceItem(value: unknown): RemoteWorkspaceInfo | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const id = Reflect.get(value, "id")
+  const projectID = Reflect.get(value, "projectID")
+  const directory = Reflect.get(value, "directory")
+  const name = Reflect.get(value, "name")
+  const workspaceID = Reflect.get(value, "workspaceID")
+  if (typeof id !== "string" || id.length === 0 || typeof projectID !== "string" || projectID.length === 0 || typeof directory !== "string" || directory.length === 0 || (name !== undefined && typeof name !== "string") || (workspaceID !== undefined && typeof workspaceID !== "string")) return undefined
+  return { id, projectID, directory, ...(workspaceID === undefined ? {} : { workspaceID }), ...(name === undefined ? {} : { name }) }
+}
+
+export function readOpenedWorkspace(payload: unknown): RemoteWorkspaceInfo | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined
+  const data = Reflect.get(payload, "data")
+  if (typeof data !== "object" || data === null) return undefined
+  return readWorkspaceItem(Reflect.get(data, "workspace"))
+}
+
+export function readFsBrowse(payload: unknown): FsBrowseListing | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined
+  const data = Reflect.get(payload, "data")
+  if (typeof data !== "object" || data === null) return undefined
+  const directory = Reflect.get(data, "directory")
+  const parent = Reflect.get(data, "parent")
+  const home = Reflect.get(data, "home")
+  const rawEntries = Reflect.get(data, "entries")
+  const truncated = Reflect.get(data, "truncated")
+  if (typeof directory !== "string" || directory.length === 0 || typeof home !== "string" || home.length === 0 || !Array.isArray(rawEntries) || typeof truncated !== "boolean") return undefined
+  if (parent !== undefined && typeof parent !== "string") return undefined
+  const entries: FsBrowseEntry[] = []
+  for (const item of rawEntries) {
+    if (typeof item !== "object" || item === null) return undefined
+    const entryName = Reflect.get(item, "name")
+    const entryPath = Reflect.get(item, "path")
+    const entryType = Reflect.get(item, "type")
+    const entrySize = Reflect.get(item, "size")
+    if (typeof entryName !== "string" || entryName.length === 0 || typeof entryPath !== "string" || entryPath.length === 0) return undefined
+    if (entryType !== "directory" && entryType !== "file") return undefined
+    if (entrySize !== undefined && (typeof entrySize !== "number" || !Number.isFinite(entrySize) || entrySize < 0)) return undefined
+    entries.push({ name: entryName, path: entryPath, type: entryType, ...(entrySize === undefined ? {} : { size: entrySize }) })
+  }
+  return { directory, ...(parent === undefined ? {} : { parent }), home, entries, truncated }
 }

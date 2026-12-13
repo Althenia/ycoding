@@ -16,7 +16,6 @@ import { BrandMark, ThemeToggle } from "../../ui/site"
 import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
 import { useRemote } from "../context"
 import { preloadKeepAwake, preloadWorkspaces } from "../preload"
-import { createRemoteQuery } from "../query"
 import { SIGN_IN_PROVIDERS } from "../http"
 import { createInviteHttp } from "../http"
 import { normalizeAccessKey } from "../invite"
@@ -63,6 +62,7 @@ import { ProviderConnect } from "./provider-connect"
 import { DotsConnection } from "./dots-connection"
 import type { CatalogTarget } from "../catalog"
 import { ProjectsPage, ProjectPanel, ProjectsDialogs, ProjectStatus, ProjectFreshness, createProjectsData } from "./projects"
+import { WorkspacesPage } from "./workspaces"
 import { liveCounts, projectOf } from "../coordination"
 import { UsagePage } from "./usage"
 import {
@@ -304,6 +304,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const showNewSession = () => newSessionOpen() && !firstInventoryLoading()
   createEffect(() => { if (newSessionOpen()) setNewSessionVisited(true) })
   const conversationHidden = () => view() !== "/remote/session" || !ownsSessionRoute() || routeError() !== undefined || (officeShown() && selected())
+  const openWorkspaceNewSession = (workspaceID: string) => {
+    if (!canCreateSession()) return
+    remote.store.selectWorkspace(workspaceID)
+    closeNav()
+    void navigate({ to: "/remote", search: { workspace_id: workspaceID, device_id: state().activeDeviceID } })
+  }
   const openNewSession = (source?: "sessions") => {
     if (!canCreateSession()) return
     const opener = navOpen() ? navTrigger : undefined
@@ -738,8 +744,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                       onSelectSession={openSession}
                     />
                   </RoutePanel>
-                  <RoutePanel active={view() === "/remote/projects"}><ProjectsPage data={projects} /></RoutePanel>
-                  <RoutePanel active={view() === "/remote/workspaces"}><WorkspacesPage /></RoutePanel>
+                  <RoutePanel active={view() === "/remote/projects"}><ProjectsPage data={projects} phoneLayout={phoneLayout()} /></RoutePanel>
+                  <RoutePanel active={view() === "/remote/workspaces"}><WorkspacesPage phoneLayout={phoneLayout()} onNewChat={openWorkspaceNewSession} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/usage" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
                   <RoutePanel active={usageActive()}><UsagePage active={usageActive()} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} /></RoutePanel>
@@ -1824,17 +1830,6 @@ function WorkspaceSelector(): JSX.Element {
       </div>
     </Show>
   )
-}
-
-function WorkspacesPage(): JSX.Element {
-  const remote = useRemote()
-  const connected = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
-  const query = createRemoteQuery(remote.store.queryClient, () => remote.queries.workspaces(remote.scope(), connected()))
-  const workspaces = () => query().data ?? []
-  const labels = () => workspaceLabels(workspaces())
-  const [selection, setSelection] = createSignal<{ readonly id: string; readonly trigger: HTMLButtonElement }>()
-  const selected = () => workspaces().find(workspace => workspace.id === selection()?.id)
-  return <section class="sessions-page workspaces-page" aria-label="Workspaces"><h1>Workspaces</h1><p>Repositories previously opened on the connected machine.</p><Show when={connected() || (remote.state().activeDeviceID !== undefined && workspaces().length > 0)} fallback={<p role="status">Connect to a machine to see its workspaces.</p>}><Show when={!query().isFetching || workspaces().length > 0} fallback={<p role="status">Loading workspaces…</p>}><Show when={!query().isError} fallback={<div role="alert"><p>{query().error?.message ?? "Workspaces could not be loaded."}</p><button type="button" class="button button--secondary" onClick={() => void query().refetch()}>Retry</button></div>}><Show when={workspaces().length > 0} fallback={<p>No previously opened workspaces are available.</p>}><ul class="workspace-nav__list"><For each={workspaces()}>{(workspace) => <li class="workspace-nav__item"><button type="button" class="workspace-nav__inspect" aria-label={`View workspace ${labels().get(workspace.id) ?? workspace.directory}`} onClick={(event) => setSelection({ id: workspace.id, trigger: event.currentTarget })}><Icon name="folder" size={16} /><span><strong>{labels().get(workspace.id) ?? workspace.directory}</strong><span class="project-meta"> {workspace.directory}</span></span><Icon name="chevron-right" size={16} /></button></li>}</For></ul></Show></Show></Show></Show><Show when={selected()}>{(workspace) => <Modal class="overlay--sheet overlay--workspace-details" label={labels().get(workspace().id) ?? workspace().directory} returnFocus={selection()!.trigger} onClose={() => setSelection(undefined)}><div class="pane"><dl class="defs"><div class="defs__row"><dt>Directory</dt><dd>{workspace().directory}</dd></div></dl><Link to="/remote/sessions" class="button button--primary" ariaLabel="Open workspace Sessions" onClick={() => { remote.store.selectWorkspace(workspace().id); setSelection(undefined) }}>Open Sessions<Icon name="chevron-right" /></Link></div></Modal>}</Show></section>
 }
 
 function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof useRemote>["store"], virtualRows: () => ReturnType<typeof createRowVirtualizer> | undefined) {

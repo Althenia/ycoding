@@ -516,8 +516,9 @@ fn detail(
                 .child(div().w(px(112.)).flex_none().child(role))
                 .child(
                     div()
-                        .flex_none()
+                        .min_w_0()
                         .max_w(px(280.))
+                        .flex_shrink(1.)
                         .truncate()
                         .text_size(px(14.))
                         .text_color(rgb(palette.ink))

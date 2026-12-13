@@ -7,7 +7,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  :root:not([data-animations="off"]) :is(.page-head, .usage-head, .project-pagehead, .workspaces-page > h1, .sign-in__panel, .landing .new-session-composer__header, .landing-starters, .office-entity-card) {
+  :root:not([data-animations="off"]) :is(.page-head, .usage-head, .project-pagehead, .workspaces-head, .workspaces-page > h1, .sign-in__panel, .landing .new-session-composer__header, .landing-starters, .office-entity-card) {
     animation:signal-arrive var(--yc-motion-effect-dur) var(--yc-ease-quint-out) backwards;
   }
   :root:not([data-animations="off"]) .landing-starters { animation-delay:var(--yc-dur-stagger); }

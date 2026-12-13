@@ -416,14 +416,24 @@ describe("Projects reads and changes", () => {
   })
 
   test("a new Project Session is created once in the chosen workspace and confirmed by its echoed id", async () => {
-    const created = answers({ "session.create": { status: "ok", value: { data: { id: "ses_new", title: "New", location: { directory: "/work/web" }, time: { created: 1, updated: 1 } } } } })
+    const created = answers({
+      "workspace.open": { status: "ok", value: { data: { workspace: { id: "wsp_new", projectID: "prj_new", directory: "/Users/me/new/app", name: "app" } } } },
+      "session.create": { status: "ok", value: { data: { id: "ses_new", title: "New", location: { directory: "/work/web" }, time: { created: 1, updated: 1 } } } },
+    })
     const { calls, queries } = incidents(created)
     expect(await queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new")).toEqual({ reached: true, sessionID: "ses_new" })
     expect(calls.filter((call) => call.operation === "session.create").map((call) => call.request)).toEqual([{ workspaceID: "wsp_web", input: { id: "ses_new" } }])
     expect(await queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new", "Release train")).toEqual({ reached: true, sessionID: "ses_new" })
     expect(calls.filter((call) => call.operation === "session.create").map((call) => call.request)).toEqual([{ workspaceID: "wsp_web", input: { id: "ses_new" } }, { workspaceID: "wsp_web", input: { id: "ses_new", title: "Release train" } }])
     expect(await queries.createProjectSession(scope, { directory: "~/new/app" }, "ses_new", "Typed")).toEqual({ reached: true, sessionID: "ses_new" })
-    expect(calls.filter((call) => call.operation === "session.create").at(-1)?.request).toEqual({ input: { id: "ses_new", location: { directory: "~/new/app" }, title: "Typed" } })
+    expect(calls.filter((call) => call.operation === "workspace.open").at(-1)?.request).toEqual({ input: { directory: "~/new/app", create: true }, timeoutMs: 15_000 })
+    expect(calls.filter((call) => call.operation === "session.create").at(-1)?.request).toEqual({ workspaceID: "wsp_new", input: { id: "ses_new", title: "Typed" } })
+    const legacy = incidents(answers({
+      "workspace.open": { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } },
+      "session.create": { status: "ok", value: { data: { id: "ses_new", title: "Typed", location: { directory: "~/new/app" }, time: { created: 1, updated: 1 } } } },
+    }))
+    expect(await legacy.queries.createProjectSession(scope, { directory: "~/new/app" }, "ses_new", "Typed")).toEqual({ reached: true, sessionID: "ses_new" })
+    expect(legacy.calls.filter((call) => call.operation === "session.create").at(-1)?.request).toEqual({ input: { id: "ses_new", location: { directory: "~/new/app" }, title: "Typed" } })
     const mismatch = incidents(answers({ "session.create": { status: "ok", value: { data: { id: "ses_other" } } } }))
     expect(await mismatch.queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new")).toEqual({ reached: false, message: "The device returned a different Session than the one requested. Check Sessions before trying again." })
     const unknown = incidents(answers({ "session.create": { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } } }))

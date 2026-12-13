@@ -200,6 +200,10 @@ export {
   usage_report_ResultSchema,
   workspace_list_RequestSchema,
   workspace_list_ResultSchema,
+  fs_browse_RequestSchema,
+  fs_browse_ResultSchema,
+  workspace_open_RequestSchema,
+  workspace_open_ResultSchema,
 } from "../protocol/v5/index"
 export type {
   dots_attach_Request, dots_attach_Result, dots_detach_Request, dots_detach_Result,
@@ -253,6 +257,10 @@ export type {
   event_unsubscribe_Result,
   fs_find_Request,
   fs_find_Result,
+  fs_browse_Request,
+  fs_browse_Result,
+  workspace_open_Request,
+  workspace_open_Result,
   incident_guidance_clear_Request,
   incident_guidance_clear_Result,
   incident_guidance_get_Request,

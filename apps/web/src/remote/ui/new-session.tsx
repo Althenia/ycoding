@@ -9,6 +9,7 @@ import { ComposerPicker } from "./composer-picker"
 import { Icon } from "../../ui/icon"
 import { Link } from "../../ui/link"
 import { LoadingPlaceholder } from "./loading"
+import { RemotePathPicker, type PathSelection } from "./path-picker"
 import type { PaletteModelBinding } from "./command-palette-model"
 
 const starterIcons = { Orient: "list", Fix: "code", Review: "shield", Test: "terminal" } as const
@@ -34,6 +35,8 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
   const helperId = `new-session-helper-${crypto.randomUUID()}`
   const [workspaceID, setWorkspaceID] = createSignal("")
   const [text, setText] = createSignal("")
+  const [folderPickerOpen, setFolderPickerOpen] = createSignal(false)
+  let folderPickerTrigger: HTMLButtonElement | undefined
   let mounted = true
   onCleanup(() => mounted = false)
   const state = () => remote.state()
@@ -136,8 +139,37 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
         <Show when={workspaceStatus() === "loading" && !workspace()} fallback={<ComposerPicker label="Repository" icon="folder" placeholder={display().repositoryPlaceholder} value={workspaceID()} options={workspaces().map((item) => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} disabled={!connected() || props.workspaceID !== undefined || workspaces().length === 0} required={repositoryRequired()} describedBy={helperId} badge={display().repositoryHighlight ? "Required" : undefined} onChange={setWorkspaceID} />}>
           <LoadingPlaceholder kind="repository" label="Loading previously opened repositories…" />
         </Show>
+        <Show when={props.workspaceID === undefined}>
+          <button
+            ref={folderPickerTrigger}
+            type="button"
+            class="new-session-composer__browse"
+            aria-label="Browse folder on connected machine"
+            data-tooltip="Open any folder…"
+            disabled={!connected() || !!creation()}
+            onClick={() => setFolderPickerOpen(true)}
+          >
+            <Icon name="folder" size={16} />
+          </button>
+        </Show>
         <button type="button" class="new-session-composer__refresh" classList={{ "new-session-composer__refresh--primary": display().refreshHighlight }} aria-label="Refresh repositories" data-tooltip="Refresh repositories" disabled={!connected() || workspaceStatus() === "loading"} onClick={() => void listed().refetch()}><Icon name="refresh" /></button>
       </div>
+      <RemotePathPicker
+        open={folderPickerOpen()}
+        mode="directory"
+        registerWorkspace
+        confirmLabel="Use folder"
+        returnFocus={folderPickerTrigger}
+        onClose={() => setFolderPickerOpen(false)}
+        onSelect={(selection: PathSelection) => {
+          setFolderPickerOpen(false)
+          if (selection.workspaceID) {
+            setWorkspaceID(selection.workspaceID)
+            remote.store.selectWorkspace(selection.workspaceID)
+          }
+          void listed().refetch()
+        }}
+      />
       <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} modelPreviewWorkspaceID={previewWorkspace()} target={workspace() ? { workspaceID: workspaceID() } : undefined} text={text()} onText={setText} disabled={!!creation()} sendDisabled={disabled()} sendDescription={display().sendBlockedReason} allowEmpty onSubmit={create} />
     </div>
     <p id={helperId} class="field__hint new-session-composer__helper" classList={{ "new-session-composer__helper--blocked": display().repositoryHighlight || display().refreshHighlight }} role={display().messageTone}>

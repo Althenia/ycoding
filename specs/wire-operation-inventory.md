@@ -124,6 +124,10 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 
 `session.file.open` resolves the Session on the selected runtime and starts its platform file opener for a regular HTML file, including files outside the Session directory. The caller explicitly selects the path; the request cannot select a Location and the result confirms only that the opener started, not that a viewer appeared. macOS and Linux are supported. HTML runs with the selected application's normal authority and companion files remain on the Session machine.
 
+`fs.browse` (ID 5058) is a private machine-scoped read that lists up to 500 directories and regular files under an absolute path (or `~` / machine home when omitted) of at most 4096 UTF-8 bytes, returning the normalized directory, parent, home, sorted entries, and truncation flag.
+
+`workspace.open` (ID 5057) is a private machine-scoped mutation that opens an existing absolute directory or creates a new single-segment subdirectory under an existing parent outside protected runtime state, registers it in the runtime inventory, and returns the runtime-issued `workspace` record.
+
 ## Complete Remote Operation Inventory
 
 | Complete source group            | Count | Proposed disposition                                  |
@@ -136,6 +140,8 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | `provider.auth.cancel`           | 1     | DERIVED: canonical `provider.auth.cancel`.            |
 | `provider.auth.refresh`          | 1     | DERIVED: canonical `provider.auth.refresh`.           |
 | `workspace.list`                 | 1     | DERIVED: canonical `workspace.list`.                  |
+| `fs.browse`                      | 1     | DERIVED: browse machine directories and files.        |
+| `workspace.open`                 | 1     | DERIVED: open or create and register a directory.     |
 | `session.list`                   | 1     | RPC: canonical `session.list`.                        |
 | `session.active`                 | 1     | RPC: canonical `session.active`.                      |
 | `session.get`                    | 1     | RPC: canonical `session.get`.                         |
@@ -263,6 +269,8 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | provider.auth.cancel           | provider.auth.cancel            | 5005 | C          | C     | MUTATION |
 | provider.auth.refresh          | provider.auth.refresh           | 5053 | C          | C     | MUTATION |
 | workspace.list                 | workspace.list                  | 5006 | C          | C     | READ     |
+| fs.browse                      | fs.browse                       | 5058 | C          | S     | READ     |
+| workspace.open                 | workspace.open                  | 5057 | C          | S     | MUTATION |
 | session.list                   | session.list                    | 4038 | B-reuse    | S     | READ     |
 | session.active                 | session.active                  | 4008 | B-reuse    | S     | READ     |
 | session.get                    | session.get                     | 4030 | A          | S     | READ     |

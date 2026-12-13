@@ -1,4 +1,5 @@
 mod auth;
+mod browse;
 pub(crate) mod captured;
 mod catalog;
 mod file;
@@ -10,6 +11,8 @@ use crate::dispatch::{Dispatcher, RegistrationError};
 pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     auth::register(dispatcher)?;
     dispatcher.handle("workspace.list", target::list)?;
+    dispatcher.handle("fs.browse", browse::browse)?;
+    dispatcher.handle("workspace.open", browse::open_workspace)?;
     dispatcher.handle("catalog.get", catalog::get)?;
     dispatcher.handle("session.status", session::status)?;
     dispatcher.handle("session.capturedChanges.list", captured::list)?;

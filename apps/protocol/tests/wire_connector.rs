@@ -216,6 +216,52 @@ fn artifact_range_read_is_a_private_session_read() {
 }
 
 #[test]
+fn fs_browse_and_workspace_open_are_machine_scoped_private_operations() {
+    for (name, id, request, result, mutation) in [
+        (
+            "fs.browse",
+            5058,
+            "ycoding.v5.fs_browse_Request",
+            "ycoding.v5.fs_browse_Result",
+            1,
+        ),
+        (
+            "workspace.open",
+            5057,
+            "ycoding.v5.workspace_open_Request",
+            "ycoding.v5.workspace_open_Result",
+            2,
+        ),
+    ] {
+        let operation = OPERATIONS
+            .iter()
+            .find(|operation| operation.diagnostic_name == name)
+            .unwrap_or_else(|| panic!("{name} descriptor"));
+        assert_eq!(operation.operation_id, id, "{name}");
+        assert_eq!(operation.roles, vec![1, 2, 3], "{name}");
+        assert_eq!(operation.request_type, request, "{name}");
+        assert_eq!(operation.result_type, result, "{name}");
+        assert_eq!(
+            operation.error_types,
+            vec!["ycoding.v5.Connector_Error"],
+            "{name}"
+        );
+        assert_eq!(
+            (
+                operation.scope,
+                operation.mutation,
+                operation.settlement,
+                operation.paging,
+                operation.streaming,
+                operation.sensitivity
+            ),
+            (1, mutation, 1, 1, 2, 2),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn generated_role_allowlists_are_closed_and_match_descriptors() {
     for (role, ids) in OPERATION_IDS_BY_ROLE {
         assert_eq!(
@@ -227,10 +273,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
                 .collect::<Vec<_>>()
         );
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 116),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 112),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 118),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 114),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 251),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 253),
         }
     }
     for operation in OPERATIONS
@@ -241,7 +287,8 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
             operation
                 .roles
                 .contains(&(v5::PeerRole::LocalClient as i32)),
-            [5008, 5013, 5018, 5023, 5054, 5055, 5056].contains(&operation.operation_id)
+            [5008, 5013, 5018, 5023, 5054, 5055, 5056, 5057, 5058]
+                .contains(&operation.operation_id)
         );
         assert!(!operation.roles.contains(&(v5::PeerRole::Agent as i32)));
         assert!(!operation.roles.contains(&(v5::PeerRole::Server as i32)));

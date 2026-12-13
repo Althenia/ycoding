@@ -86,7 +86,7 @@ test("Windows, UNC and backslash home paths reach the target exactly as typed, t
   expect(projectDirectoryTarget("C:\\Work\\ Repo ", "")).toEqual({ target: { directory: "C:\\Work\\ Repo" } })
 })
 
-test("Ledger: Project rows sit open on the desk, Master first, with one secondary open action", async () => {
+test("Ledger: Projects uses a two-pane Atelier master-detail workspace with open hairline rows and serif hierarchy", async () => {
   const read = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
   const [css, pages, tsx] = await Promise.all([read("projects.css"), read("management-pages.css"), read("projects.tsx")])
   const card = css.match(/\n\.project-card \{([^}]*)\}/)?.[1] ?? ""
@@ -94,9 +94,10 @@ test("Ledger: Project rows sit open on the desk, Master first, with one secondar
   expect(card).toContain("border-block-start:var(--yc-border-width) solid var(--yc-line-divider)")
   expect(card).not.toMatch(/box-shadow|border-radius:var\(--yc-radius-(?:sheet|card)\)/)
   expect(pages).not.toMatch(/\.project-card[^{]*\{[^}]*(?:background|box-shadow|border-radius)/)
-  expect(css).toMatch(/@media \(min-width:768px\) \{[^@]*\.project-card \{[^}]*grid-template-columns:minmax\(0,1fr\) minmax\(14rem,20rem\)/)
+  expect(css).toMatch(/@media \(min-width:768px\) \{[^@]*\.projects-shell \{[^}]*grid-template-columns:15\.5rem minmax\(0,1fr\)/)
+  expect(css).toMatch(/@media \(min-width:1024px\) \{[^@]*\.projects-shell \{[^}]*grid-template-columns:18\.75rem minmax\(0,1fr\)/)
   expect(css).toMatch(/\.project-card h2 \{[^}]*font-family:var\(--yc-font-serif\)/)
-  expect(tsx).toContain('<button class="button button--secondary project-open" aria-label={`Open project ${group().detail.name}`}')
+  expect(tsx).toContain('<button class="button button--secondary project-open" aria-label={`Open project ${project().name}`}')
   expect(tsx).not.toContain('<button class="button button--primary" aria-label={`Open project')
 })
 

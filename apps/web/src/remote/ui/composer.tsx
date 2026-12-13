@@ -22,6 +22,7 @@ import { ComposerToolbar } from "./composer-toolbar"
 import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
 import { SharedComposerSurface } from "./shared-workspace"
 import { PendingTray } from "./pending-tray"
+import { RemotePathPicker, type PathSelection } from "./path-picker"
 import type { PaletteModelBinding } from "./command-palette-model"
 import "./composer.css"
 import "./processing-glow.css"
@@ -99,11 +100,14 @@ export function MiniComposer(props: {
   const [contextLeaving, setContextLeaving] = createSignal(false)
   const [dockCollapsed, setDockCollapsed] = createSignal(readComposerDockCollapsed())
   const [promptGenerate, setPromptGenerate] = createSignal<{ readonly intent: string; readonly returnFocus: HTMLElement }>()
+  const [pathPickerOpen, setPathPickerOpen] = createSignal(false)
   let input: HTMLTextAreaElement | undefined
   let dockToggle: HTMLButtonElement | undefined
   let inputWrap: HTMLDivElement | undefined
   let autocomplete: HTMLDivElement | undefined
   let fileInput: HTMLInputElement | undefined
+  let folderInput: HTMLInputElement | undefined
+  let pathPickerTrigger: HTMLButtonElement | undefined
   let mobileTrigger: HTMLButtonElement | undefined
   let mobileSheet: HTMLElement | undefined
   let contextTrigger: HTMLButtonElement | undefined
@@ -490,6 +494,24 @@ export function MiniComposer(props: {
     setCursor(result.cursor)
     queueMicrotask(() => { input?.focus(); input?.setSelectionRange(result.cursor, result.cursor) })
   }
+  const insertSelectedPath = (selection: PathSelection) => {
+    const formatted = /\s/.test(selection.path) ? `"${selection.path}"` : selection.path
+    const pos = Math.min(Math.max(cursor(), 0), props.text.length)
+    const before = props.text.slice(0, pos)
+    const after = props.text.slice(pos)
+    const prefix = before.length > 0 && !/\s$/.test(before) ? " " : ""
+    const suffix = after.length > 0 && /^\s/.test(after) ? "" : " "
+    const nextText = `${before}${prefix}${formatted}${suffix}${after}`
+    const nextCursor = before.length + prefix.length + formatted.length + suffix.length
+    edit(nextText, nextCursor)
+    queueMicrotask(() => { input?.focus(); input?.setSelectionRange(nextCursor, nextCursor) })
+  }
+  onMount(() => {
+    if (folderInput) {
+      folderInput.setAttribute("webkitdirectory", "")
+      folderInput.setAttribute("directory", "")
+    }
+  })
   const addFiles = async (files: readonly File[]) => {
     if (props.disabled || !files.length) return
     const error = attachmentLimit([...attachments(), ...files])
@@ -653,6 +675,17 @@ export function MiniComposer(props: {
     }
   }
   return <>
+    <Show when={pathPickerOpen()}><Portal>
+      <RemotePathPicker
+        open={pathPickerOpen()}
+        mode="any"
+        confirmLabel="Insert path"
+        returnFocus={pathPickerTrigger}
+        onPickLocalFolder={() => folderInput?.click()}
+        onClose={() => setPathPickerOpen(false)}
+        onSelect={(selection) => { setPathPickerOpen(false); insertSelectedPath(selection) }}
+      />
+    </Portal></Show>
     <Show when={mobileOpen()}><Portal>
         <Modal class="overlay--sheet overlay--agent-model" label="Choose agent and model" returnFocus={mobileTrigger!} onClose={() => setMobileOpen(false)}>
         <section ref={mobileSheet} class="composer__selection-sheet">
@@ -676,6 +709,7 @@ export function MiniComposer(props: {
       fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={<>
         <Show when={glowWanted()}><span class="composer-glow" aria-hidden="true" /></Show>
         <input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} />
+        <input ref={folderInput} class="composer__file-input" type="file" multiple aria-label="Choose local folder" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} />
         <textarea ref={input} class="composer__input" rows={1} wrap="off" aria-label="Message your agent" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={suggesting()} aria-controls={suggesting() ? "composer-autocomplete" : undefined} aria-activedescendant={options().length ? `composer-option-${active()}` : undefined}
           placeholder={prediction()?.text ?? (props.allowEmpty ? "Describe a task, paste a stack trace, or reference @files…" : props.running ? "Steer or reply to the agent…" : "Ask YCoding…")} disabled={props.disabled} value={props.text}
           onInput={(event) => edit(event.currentTarget.value, event.currentTarget.selectionStart)}
@@ -695,6 +729,7 @@ export function MiniComposer(props: {
         </div></Show>
       </>} landing={props.allowEmpty} actions={
         <div class="composer__actions"><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
+          <button ref={pathPickerTrigger} type="button" class="composer__browse-path" aria-label="Browse machine files or folders" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => setPathPickerOpen(true)} data-tooltip="Browse files & folders"><Icon name="folder" size={16} /></button>
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
           <button type="button" class={interruptAction() ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={interruptAction() ? "Interrupt the running step" : props.allowEmpty ? "New chat" : "Send prompt"} aria-busy={interruptAction() ? props.interruptPending : undefined} aria-description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }}><Show when={interruptAction()} fallback={<>{props.allowEmpty && !props.text.trim() && attachments().length === 0 ? "New chat" : "Send"}<Icon name="arrow-up" size={14} /></>}><Icon name="stop" size={14} />Stop</Show></button>
         </div>

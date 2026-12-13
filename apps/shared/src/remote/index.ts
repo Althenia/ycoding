@@ -21,6 +21,8 @@ export { isSessionDirectoryPath } from "./session-directory.ts"
 export const remoteOperations = [
   ...providerAuthOperations,
   "workspace.list",
+  "fs.browse",
+  "workspace.open",
   "session.list",
   "session.active",
   "session.get",
@@ -313,6 +315,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "provider.auth.cancel": "mutation",
   "provider.auth.refresh": "mutation",
   "workspace.list": "read",
+  "fs.browse": "read",
+  "workspace.open": "mutation",
   "session.list": "read",
   "session.active": "read",
   "session.get": "read",
@@ -1134,6 +1138,19 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "usage.report") return validUsageReportInput(input)
   if (operation === "session.usageReport") return validUsageReportInput(input, true)
   if (operation === "workspace.list") return input === undefined || (isRecord(input) && input.sessionsOnly === true && Object.keys(input).length === 1)
+  if (operation === "fs.browse") return input === undefined || (isRecord(input) &&
+    Object.keys(input).every((key) => key === "directory" || key === "showHidden" || key === "includeFiles") &&
+    (input.directory === undefined || (typeof input.directory === "string" && input.directory.length > 0 && input.directory.length <= 4096)) &&
+    (input.showHidden === undefined || typeof input.showHidden === "boolean") &&
+    (input.includeFiles === undefined || typeof input.includeFiles === "boolean"))
+  if (operation === "workspace.open") return isRecord(input) &&
+    Object.keys(input).every((key) => key === "directory" || key === "parent" || key === "name" || key === "create") &&
+    (input.directory === undefined || (typeof input.directory === "string" && input.directory.length > 0 && input.directory.length <= 4096)) &&
+    (input.parent === undefined || (typeof input.parent === "string" && input.parent.length > 0 && input.parent.length <= 4096)) &&
+    (input.name === undefined || (typeof input.name === "string" && input.name.length > 0 && input.name.length <= 255)) &&
+    (input.create === undefined || typeof input.create === "boolean") &&
+    ((typeof input.directory === "string" && input.parent === undefined && input.name === undefined) ||
+      (input.directory === undefined && typeof input.parent === "string" && typeof input.name === "string"))
   if (operation === "session.subagent.list") return input === undefined || (isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1)
   if (operation === "session.pin" || operation === "session.unpin") return input === undefined
   if (operation === "session.subagent.cancel") return isRecord(input) && isSessionID(input.childID) && Object.keys(input).length === 1

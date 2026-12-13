@@ -2681,3 +2681,105 @@ async fn family_shell_list_resolves_independent_locations_concurrently() {
         "one Location held up resolution of its sibling"
     );
 }
+
+#[compio::test]
+async fn fs_browse_and_workspace_open_manage_arbitrary_directories() {
+    let fixture = Fixture::new().await;
+    let temp = std::env::temp_dir().join(format!("ycoding-browse-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("alpha")).unwrap();
+    std::fs::create_dir_all(temp.join(".secret")).unwrap();
+    std::fs::write(temp.join("readme.md"), "hello").unwrap();
+
+    let utf8 = |value: &v5::LosslessString| match value.encoding.as_ref() {
+        Some(v5::lossless_string::Encoding::Utf8(text)) => text.clone(),
+        other => panic!("expected utf8 lossless string, got {other:?}"),
+    };
+
+    let environment = fixture.environment(true);
+    let mut harness = Harness::new(environment).await;
+
+    let browse: v5::FsBrowseResult = harness
+        .ask(
+            "fs.browse",
+            machine(),
+            v5::FsBrowseRequest {
+                payload: v5::FsBrowseRequestPayload {
+                    directory: Some(text(temp.to_str().unwrap())),
+                    show_hidden: Some(false),
+                    include_files: Some(true),
+                },
+            },
+        )
+        .await;
+    let names: Vec<String> = browse
+        .data
+        .entries
+        .iter()
+        .map(|entry| utf8(&entry.name))
+        .collect();
+    assert_eq!(names, vec!["alpha".to_string(), "readme.md".to_string()]);
+
+    let hidden: v5::FsBrowseResult = harness
+        .ask(
+            "fs.browse",
+            machine(),
+            v5::FsBrowseRequest {
+                payload: v5::FsBrowseRequestPayload {
+                    directory: Some(text(temp.to_str().unwrap())),
+                    show_hidden: Some(true),
+                    include_files: Some(false),
+                },
+            },
+        )
+        .await;
+    let hidden_names: Vec<String> = hidden
+        .data
+        .entries
+        .iter()
+        .map(|entry| utf8(&entry.name))
+        .collect();
+    assert_eq!(
+        hidden_names,
+        vec![".secret".to_string(), "alpha".to_string()]
+    );
+
+    let created: v5::WorkspaceOpenResult = harness
+        .ask(
+            "workspace.open",
+            machine(),
+            v5::WorkspaceOpenRequest {
+                payload: v5::WorkspaceOpenRequestPayload {
+                    directory: None,
+                    parent: Some(text(temp.to_str().unwrap())),
+                    name: Some(text("beta")),
+                    create: None,
+                },
+            },
+        )
+        .await;
+    assert!(temp.join("beta").is_dir());
+    let opened_dir = utf8(&created.data.workspace.directory);
+    assert!(opened_dir.ends_with("beta"));
+
+    let bad = harness
+        .payload(
+            "workspace.open",
+            machine(),
+            v5::WorkspaceOpenRequest {
+                payload: v5::WorkspaceOpenRequestPayload {
+                    directory: None,
+                    parent: Some(text(temp.to_str().unwrap())),
+                    name: Some(text("../escape")),
+                    create: None,
+                },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    assert_eq!(bad.type_name, v5::ConnectorError::full_name());
+
+    harness.close().await;
+    fixture.close().await;
+    let _ = std::fs::remove_dir_all(&temp);
+}

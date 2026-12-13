@@ -1801,6 +1801,10 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "2": "subagent",
     "3": "all",
   },
+  "ycoding.v5.Connector_FsBrowseEntryType": {
+    "1": "directory",
+    "2": "file",
+  },
   "ycoding.v5.Coordination_RequestKind": {
     "1": "question",
     "2": "permission",

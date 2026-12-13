@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "214412ae1387651eb4088a6f9751b24189d4dbc12091fa7c38f1560067f6a5f7"
+export const CONTRACT_DIGEST = "2fa5f2c5dc6250a6176ef871f323612f98784c3c5e5a946d0b5c98ed31fd41f8"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -49344,6 +49344,255 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.Connector_FsBrowseEntry": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "name",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 255,
+        },
+      },
+      {
+        tag: 2,
+        name: "path",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 3,
+        name: "type",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Connector_FsBrowseEntryType",
+      },
+      {
+        tag: 4,
+        name: "size",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.fs_browse_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "directory",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 2,
+        name: "showHidden",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 3,
+        name: "includeFiles",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.fs_browse_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.fs_browse_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.fs_browse_Result_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "directory",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 2,
+        name: "parent",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 3,
+        name: "home",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 4,
+        name: "entries",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.Connector_FsBrowseEntry",
+      },
+      {
+        tag: 5,
+        name: "truncated",
+        type: 8,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.fs_browse_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.fs_browse_Result_data",
+      },
+    ],
+  },
+  "ycoding.v5.workspace_open_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "directory",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 2,
+        name: "parent",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 3,
+        name: "name",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 255,
+        },
+      },
+      {
+        tag: 4,
+        name: "create",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.workspace_open_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.workspace_open_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.workspace_open_Result_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "workspace",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Connector_Workspace",
+      },
+    ],
+  },
+  "ycoding.v5.workspace_open_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.workspace_open_Result_data",
+      },
+    ],
+  },
   "ycoding.v5.session_capturedChanges_list_Request_payload": {
     oneofs: 0,
     fields: [
@@ -87423,6 +87672,7 @@ export const enums = {
   "ycoding.v5.session_family_activity_Result_dataItem_activity_kind": [1, 2, 3],
   "ycoding.v5.session_family_activity_Result_dataItem_activity_room": [1, 2, 3, 4, 5],
   "ycoding.v5.Connector_Catalog_agentsItem_mode": [1, 2, 3],
+  "ycoding.v5.Connector_FsBrowseEntryType": [1, 2],
   "ycoding.v5.Coordination_RequestKind": [1, 2, 3],
   "ycoding.v5.CoordinationError__tag": [1],
   "ycoding.v5.Coordination_PausedReason": [1, 2],
