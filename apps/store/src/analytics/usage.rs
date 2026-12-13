@@ -192,13 +192,22 @@ impl UsageStageFence {
     pub fn versions(snapshot: &crate::Snapshot, tables: &[&'static str]) -> Option<Versions> {
         let mut versions = snapshot.versions(tables)?;
         versions.exclude::<super::DeliveryTable>();
+        versions.exclude::<super::facts::CursorTable>();
         Some(versions)
     }
 
     pub(super) fn source_current(&self, store: &Client) -> bool {
         !store.is_fenced()
             && store.snapshot().is_ok_and(|snapshot| {
-                self.source_versions.current(&snapshot) && self.privacy_current_in(&snapshot, store)
+                self.source_versions.current(&snapshot)
+                    && self.privacy_current_in(&snapshot, store)
+                    && (snapshot
+                        .table_version::<super::facts::CursorTable>()
+                        .is_none()
+                        || matches!(
+                            super::facts::behind_floor(&snapshot, crate::usage_cells::CONSUMER),
+                            Ok(false)
+                        ))
             })
     }
 

@@ -84,11 +84,9 @@ pub enum PresentationChange {
 }
 
 struct PresentationJob {
-    key: String,
     class: PresentationClass,
     queued: u64,
-    publication: usage::Publication,
-    producer: PresentationProducer,
+    producer: Option<PresentationProducer>,
 }
 
 struct PresentationEntry {
@@ -121,7 +119,7 @@ impl PresentationEntry {
 struct Presentations {
     publication: Option<usage::Publication>,
     ready: std::collections::BTreeMap<String, PresentationEntry>,
-    pending: std::collections::BTreeMap<String, Option<PresentationJob>>,
+    pending: std::collections::BTreeMap<String, PresentationJob>,
     standard_keys: std::collections::BTreeSet<String>,
     observers: Vec<PresentationObserver>,
     sequence: u64,
@@ -137,7 +135,6 @@ impl Presentations {
         let Some(current) = publication else {
             return false;
         };
-        let mut queued = false;
         if self.publication.as_ref().map(|value| &value.revision) != Some(&current.revision) {
             let previous = self.publication.as_ref();
             let all_standard_current_at_previous = previous.is_some_and(|previous| {
@@ -220,19 +217,21 @@ impl Presentations {
                 self.sequence = self.sequence.wrapping_add(1);
                 self.pending.insert(
                     key.clone(),
-                    Some(PresentationJob {
-                        key: key.clone(),
+                    PresentationJob {
                         class: entry.class,
                         queued: self.sequence,
-                        publication: current.clone(),
-                        producer: entry.producer.clone(),
-                    }),
+                        producer: Some(entry.producer.clone()),
+                    },
                 );
-                queued = true;
             }
         }
+        let wake = !self.pending.is_empty()
+            && self
+                .publication
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(&old.data, &current.data));
         self.publication = Some(current);
-        queued
+        wake
     }
 
     fn class_count(&self, class: PresentationClass, exclude_key: &str) -> usize {
@@ -286,7 +285,7 @@ impl Presentations {
     fn pending_count(&self, class: PresentationClass) -> usize {
         self.pending
             .values()
-            .filter(|job| job.as_ref().is_some_and(|job| job.class == class))
+            .filter(|job| job.class == class)
             .count()
     }
 
@@ -965,10 +964,9 @@ impl Handle {
         state.ready.retain(|key, entry| {
             entry.class != PresentationClass::Standard || active.contains(key)
         });
-        state.pending.retain(|key, job| {
-            job.as_ref()
-                .is_none_or(|job| job.class != PresentationClass::Standard || active.contains(key))
-        });
+        state
+            .pending
+            .retain(|key, job| job.class != PresentationClass::Standard || active.contains(key));
         Ok(())
     }
 
@@ -1284,14 +1282,12 @@ impl Handle {
             return Ok(None);
         }
         state.pending.insert(
-            key.clone(),
-            Some(PresentationJob {
-                key: key.clone(),
+            key,
+            PresentationJob {
                 class: effective_class,
                 queued: sequence,
-                publication,
-                producer: Arc::new(producer),
-            }),
+                producer: Some(Arc::new(producer)),
+            },
         );
         let observers = state.observers.clone();
         drop(state);
@@ -1308,7 +1304,11 @@ impl Handle {
                 .presentations
                 .lock()
                 .map_err(|_| Error::Unavailable)?;
-            state.pending.values().flatten().count()
+            state
+                .pending
+                .values()
+                .filter(|job| job.producer.is_some())
+                .count()
         };
         let work = AtomicUsize::new(0);
         let drain = || self.drain_presentations(&work);
@@ -1338,7 +1338,7 @@ impl Handle {
     fn drain_presentations(&self, work: &AtomicUsize) -> Result<(), Error> {
         let mut failure = None;
         while work.fetch_add(1, Ordering::Relaxed) < TOTAL_PRESENTATION_LIMIT {
-            let job = {
+            let (key, queued, producer, publication) = {
                 let mut state = self
                     .0
                     .presentations
@@ -1347,24 +1347,28 @@ impl Handle {
                 if state.closed {
                     return Err(Error::Closed);
                 }
-                state
+                let Some((key, job)) = state
                     .pending
-                    .values_mut()
-                    .filter_map(|entry| {
-                        let job = entry.as_ref()?;
-                        let priority = job.class != PresentationClass::Standard;
-                        Some(((priority, job.queued), entry))
-                    })
-                    .min_by_key(|(order, _)| *order)
-                    .and_then(|(_, entry)| entry.take())
+                    .iter_mut()
+                    .filter(|(_, job)| job.producer.is_some())
+                    .min_by_key(|(_, job)| (job.class != PresentationClass::Standard, job.queued))
+                else {
+                    break;
+                };
+                let key = key.clone();
+                let queued = job.queued;
+                let producer = job.producer.take().expect("selected queued presentation");
+                let publication = state
+                    .publication
+                    .clone()
+                    .expect("pending presentation has a publication");
+                (key, queued, producer, publication)
             };
-            let Some(job) = job else {
-                break;
-            };
-            let result = if job.publication.current(&self.0.store) {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.producer)())) {
+            let current = publication.current(&self.0.store);
+            let result = if current {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer())) {
                     Ok(Ok(value)) => {
-                        Some(value).filter(|value| value.revision == job.publication.revision)
+                        Some(value).filter(|value| value.revision == publication.revision)
                     }
                     Ok(Err(error)) => {
                         failure.get_or_insert(Error::Store(error));
@@ -1379,7 +1383,7 @@ impl Handle {
                 None
             };
             let bytes = result.as_ref().map_or(0, |value| {
-                usage::payload(&job.publication.data, value).len() + job.key.len()
+                usage::payload(&publication.data, value).len() + key.len()
             });
             let mut state = self
                 .0
@@ -1389,30 +1393,40 @@ impl Handle {
             if state.closed {
                 return Err(Error::Closed);
             }
-            if state
+            let replaced = state
                 .publication
                 .as_ref()
-                .is_none_or(|value| value.revision != job.publication.revision)
-            {
+                .is_none_or(|active| !Arc::ptr_eq(&active.data, &publication.data));
+            let Some(job) = state
+                .pending
+                .get_mut(&key)
+                .filter(|job| job.queued == queued)
+            else {
+                continue;
+            };
+            if replaced {
+                job.producer = Some(producer);
                 continue;
             }
-            state.pending.remove(&job.key);
-            if !job.publication.current(&self.0.store) {
-                continue;
+            if !current || !publication.current(&self.0.store) {
+                job.producer = Some(producer);
+                break;
             }
+            let class = job.class;
+            state.pending.remove(&key);
             let result = result.filter(|_| bytes <= REPORT_BYTES);
             if bytes > REPORT_BYTES {
                 failure.get_or_insert(Error::Limit);
             }
-            let effective_class = if state.standard_keys.contains(&job.key) {
+            let effective_class = if state.standard_keys.contains(&key) {
                 PresentationClass::Standard
             } else {
-                job.class
+                class
             };
             let bytes = if result.is_some() { bytes } else { 0 };
             let (existing_last_good, existing_last_good_bytes) = state
                 .ready
-                .get(&job.key)
+                .get(&key)
                 .map(|entry| (entry.last_good.clone(), entry.last_good_bytes))
                 .unwrap_or((None, 0));
             let incoming_bytes = match &result {
@@ -1428,7 +1442,7 @@ impl Handle {
                 }
                 None => existing_last_good_bytes,
             };
-            let (result, bytes) = if state.evict_for(effective_class, incoming_bytes, &job.key) {
+            let (result, bytes) = if state.evict_for(effective_class, incoming_bytes, &key) {
                 (result, bytes)
             } else {
                 failure.get_or_insert(Error::Limit);
@@ -1454,7 +1468,7 @@ impl Handle {
                 None => (None, existing_last_good, existing_last_good_bytes),
             };
             state.ready.insert(
-                job.key,
+                key,
                 PresentationEntry {
                     value,
                     last_good,
@@ -1463,7 +1477,7 @@ impl Handle {
                     bytes,
                     last_good_bytes,
                     retry_at,
-                    producer: job.producer,
+                    producer,
                 },
             );
             let observers = state.observers.clone();
@@ -1866,9 +1880,13 @@ mod presentation_tests {
         assert!(presentations.replace(Some(pub2)));
         let entry = &presentations.ready["summary"];
         assert!(entry.value.is_none());
-        let job = presentations.pending["summary"].as_ref().unwrap();
-        assert_eq!(job.publication.revision, "rev-2".into());
-        assert_eq!((job.producer)().unwrap().revision, "rev-1".into());
+        let job = &presentations.pending["summary"];
+        assert_eq!(
+            presentations.publication.as_ref().unwrap().revision,
+            "rev-2".into()
+        );
+        let producer = job.producer.as_ref().unwrap();
+        assert_eq!(producer().unwrap().revision, "rev-1".into());
         assert_eq!(
             entry.last_good.as_ref().map(|v| v.revision.clone()),
             Some("rev-1".into())
@@ -2032,7 +2050,7 @@ mod presentation_tests {
 
         assert!(presentations.replace(Some(make_pub("rev-2", 2.0))));
         assert!(!presentations.pending.contains_key("summary"));
-        assert!(presentations.pending["daily"].is_some());
+        assert!(presentations.pending["daily"].producer.is_some());
         assert_eq!(
             presentations.ready["summary"]
                 .value
@@ -2160,7 +2178,7 @@ mod presentation_tests {
         let pub_value = sample_publication(&client, "rev-1", "src-1");
         {
             let mut state = handle.0.presentations.lock().unwrap();
-            state.replace(Some(pub_value.clone()));
+            state.replace(Some(pub_value));
             let big = Arc::new(sample_presentation("rev-1"));
             state.standard_keys.insert("std-full".into());
             state.ready.insert(
@@ -2178,13 +2196,11 @@ mod presentation_tests {
             );
             state.pending.insert(
                 "custom-blocked".into(),
-                Some(PresentationJob {
-                    key: "custom-blocked".into(),
+                PresentationJob {
                     class: PresentationClass::Custom,
                     queued: 2,
-                    publication: pub_value,
-                    producer: Arc::new(|| Ok(sample_presentation("rev-1"))),
-                }),
+                    producer: Some(Arc::new(|| Ok(sample_presentation("rev-1")))),
+                },
             );
         }
         assert!(matches!(handle.prepare_presentations(), Err(Error::Limit)));
