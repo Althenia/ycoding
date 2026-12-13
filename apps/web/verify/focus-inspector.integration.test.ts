@@ -150,6 +150,42 @@ const reconnect = async (page: Page, name: Tab, target: string, capture: (name: 
   expect(await geometry()).toEqual(before)
 }
 
+test("Focus preserves a paused first row on every reconnect frame", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setReducedMotion(true)
+    await page.setCoarsePointer(true)
+    await page.navigate(`${origin}/verify/focus-inspector-fixture.html?width=320&scenario=ready`)
+    const port = get(".workspace__scroll")
+    await until(page, `${state}.live?.verified && ${state}.view?.review && ${state}.team?.status === 'ready' && ${port}.scrollTop > 80`)
+    await settle(page)
+    await page.wheel(540, 340, 0, -96)
+    await until(page, visible('button[aria-label="Jump to latest"]'))
+    await settle(page)
+    await page.evaluate(`(() => {
+      const port = ${port}, row = port.querySelector('[data-message-id="msg_prompt_0"]')
+      window.offsets = []
+      const sample = () => {
+        window.offsets.push(row.isConnected ? row.getBoundingClientRect().top - port.getBoundingClientRect().top : null)
+        window.sampling = requestAnimationFrame(sample)
+      }
+      sample()
+    })()`)
+    await page.evaluate(`${fixture}.start()`)
+    await until(page, `document.querySelector('.conversation-pane')?.innerText.includes('Proofreading the final captions')`)
+    await page.evaluate(`${fixture}.disconnect()`)
+    await until(page, `${state}.live.status === 'recovering'`)
+    await settle(page)
+    await page.evaluate(`${fixture}.reconnect()`)
+    await until(page, `${state}.live.verified && ${state}.live.status === 'live' && ${state}.connection.kind === 'connected'`)
+    await settle(page)
+    const offsets = await page.evaluate(`(cancelAnimationFrame(window.sampling), [...new Set(window.offsets)])`)
+    expect(offsets).toEqual([expect.any(Number)])
+    expect(await page.evaluate(visible('button[aria-label="Jump to latest"]'))).toBe(true)
+    expect(await page.evaluate(`${fixture}.unexpected`)).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
 for (const width of [320, 440]) {
   inspectorCase(width, "default, tab geometry, keyboard selection and close return", "ready", false, async (page, capture) => {
     await contains(page, "captured changes")

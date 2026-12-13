@@ -309,6 +309,15 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       if (following() && !jumping) pin()
       visibility.maybeExecute()
     })
+    const layout = new MutationObserver((changes) => {
+      if (changes.some(change => change.target === root)) virtual.measureLayout()
+      if (!following() || jumping || !list) return
+      if (changes.some(change => change.target === list)) {
+        const sizes = [...list.querySelectorAll<HTMLElement>(":scope > [data-index]")].map(row => ({ index: Number(row.dataset.index), height: row.offsetHeight }))
+        for (const row of sizes) virtual.virtualizer.resizeItem(row.index, row.height)
+      }
+      pin()
+    })
     let observing = false
     const onReserve = () => {
       if (following() && !jumping) pin()
@@ -365,6 +374,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       dragPointerY = undefined
       stopDragScroll()
       observer.disconnect()
+      layout.disconnect()
       root.removeEventListener("scroll", onScroll, { capture: true })
       root.removeEventListener("wheel", onUserScroll)
       root.removeEventListener("touchstart", onUserScroll)
@@ -384,6 +394,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const start = () => {
       if (!active() || observing) return
       observing = true
+      layout.observe(root, { childList: true })
+      if (list) layout.observe(list, { childList: true })
       observer.observe(content)
       observer.observe(root)
       observer.observe(container)

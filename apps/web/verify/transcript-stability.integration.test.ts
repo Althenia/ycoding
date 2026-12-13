@@ -180,9 +180,9 @@ test("streaming Markdown retains its tail node and code focus while latest-follo
     }
 }, 30_000)
 
-test("background snapshot, todos, captured changes, and status preserve an expanded file and the reader's anchor", async () => {
-  for (const width of [390, 1440])
-    for (const theme of ["light", "dark"]) {
+for (const width of [390, 1440]) {
+  for (const theme of ["light", "dark"]) {
+    test(`background snapshot, todos, captured changes, and status preserve an expanded file and the reader's anchor at ${width} ${theme}`, async () => {
       const page = await browser!.openPage()
       try {
         await page.setViewport(width, 900)
@@ -204,6 +204,11 @@ test("background snapshot, todos, captured changes, and status preserve an expan
         await page.evaluate(
           `Promise.allSettled(document.getAnimations().filter(animation=>animation.effect?.getComputedTiming().iterations!==Infinity).map(animation=>animation.finished))`,
         )
+        await wait(page, `(() => {
+          const rows = [...document.querySelectorAll('.transcript-navigation__item')]
+          const anchor = rows.findIndex(row => row.dataset.messageId === 'probe_reply_4')
+          return anchor > 0 && rows.slice(0, anchor).every((row, index) => row.offsetTop + row.offsetHeight === rows[index + 1].offsetTop)
+        })()`)
         await page.evaluate(
           `(() => { document.querySelector('.file-change-card__summary').click(); const button=document.querySelector('.file-change-card__file-toggle'); button.click(); const root=document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-200})); window.anchor=document.querySelector('[data-message-id="probe_reply_4"]'); root.scrollTop+=window.anchor.getBoundingClientRect().top-root.getBoundingClientRect().top-16; root.dispatchEvent(new Event('scroll')); button.focus({preventScroll:true}); window.fileButton=button; window.fileRow=button.closest('li'); window.todoRow=document.querySelector('.todo-panel__item'); window.anchorBefore={top:window.anchor.getBoundingClientRect().top,height:window.anchor.getBoundingClientRect().height,scroll:root.scrollTop,breadcrumb:document.querySelector('.top-bar__switcher').getBoundingClientRect().height}; })()`,
         )
@@ -225,8 +230,9 @@ test("background snapshot, todos, captured changes, and status preserve an expan
       } finally {
         await page.close()
       }
-    }
-})
+    })
+  }
+}
 
 test("a 300-message transcript mounts a bounded window and holds the reader through prepend, streaming, and follow", async () => {
   const page = await browser!.openPage()

@@ -193,7 +193,7 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
     const previous = untrack(margin)
     if (next === previous) return
     setMargin(next)
-    if (measuredMargin && root.scrollTop > previous && input.compensate?.() !== false) write(root, root.scrollTop + next - previous)
+    if (measuredMargin && (input.compensate?.() ?? root.scrollTop > previous)) write(root, root.scrollTop + next - previous)
     measuredMargin = true
   }
 
