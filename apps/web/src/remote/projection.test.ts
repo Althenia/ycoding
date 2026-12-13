@@ -731,7 +731,7 @@ test("recognizes a work completion receipt without a transcript row, status tran
 })
 
 test("classifies terminal synthetic statuses without inventing raw-text user messages", () => {
-  for (const [type, status] of [["completed", "completed"], ["failed", "failed"], ["waiting", "waiting"], ["unrecognized", "updated"]] as const) {
+  for (const [type, status] of [["completed", "completed"], ["failed", "failed"], ["waiting", "waiting"], ["question", "waiting"], ["unrecognized", "updated"]] as const) {
     expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "raw", metadata: { source: "subagent_notification", type, childID: "ses_1" }, created: 1 })).toEqual({ kind: "subagent", label: "ses_1", status })
   }
   expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "done", description: "Background finished", metadata: { source: "shell", state: "completed" }, created: 1 })).toEqual({ kind: "completion", label: "Shell", status: "finished", description: "Background finished" })

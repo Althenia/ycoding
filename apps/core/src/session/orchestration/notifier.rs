@@ -77,19 +77,36 @@ impl Service {
         let rows = self.undelivered(restart_parent)?;
         let mut delivered = 0;
         let mut blocked_tasks = BTreeSet::new();
+        let mut first_error = None;
         for row in &rows {
             if blocked_tasks.contains(&row.task_session_id) {
                 continue;
             }
-            match self.deliver(row, restart_parent.is_none()).await? {
-                Delivery::Retry => {
+            match self.deliver(row, restart_parent.is_none()).await {
+                Ok(Delivery::Retry) => {
                     blocked_tasks.insert(row.task_session_id.clone());
                 }
-                Delivery::Admitted | Delivery::Quarantined => {
-                    self.mark_delivered(&row.id).await?;
-                    delivered += 1;
+                Ok(Delivery::Admitted | Delivery::Quarantined) => {
+                    match self.mark_delivered(&row.id).await {
+                        Ok(()) => delivered += 1,
+                        Err(error) => {
+                            blocked_tasks.insert(row.task_session_id.clone());
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    blocked_tasks.insert(row.task_session_id.clone());
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(delivered)
     }
@@ -165,6 +182,7 @@ impl Service {
         let data = ObjectEncoder::new()
             .field("source", "subagent_notification")
             .field("childID", &row.task_session_id)
+            .field("agent", &task.agent)
             .field("type", notification_name(&kind))
             .field("revision", &(row.revision as f64))
             .optional("excerpt", &row.excerpt)
@@ -186,7 +204,7 @@ impl Service {
             Err(Error::Conflict(_)) => return Ok(Delivery::Quarantined),
             Err(error) => return Err(error),
         };
-        if wake && !held && kind != NotificationType::Handback {
+        if wake && !held {
             match self.resume_for_notice(&parent_id, &message_id).await {
                 Ok(()) => {}
                 Err(Error::Execution(
@@ -264,7 +282,31 @@ impl Service {
         {
             return Ok(());
         }
-        self.publish(parent_id, Change::Started, None).await?;
+        if let Err(error) = self.publish(parent_id, Change::Started, None).await {
+            if !matches!(
+                &error,
+                Error::Store(ycoding_store::Error::Rejected(
+                    "Invalid task transition" | "Task does not exist"
+                ))
+            ) {
+                return Err(error);
+            }
+            let parent = parent_id.as_lossless().clone();
+            let current = self
+                .sessions
+                .client
+                .submit(move |tx| {
+                    Ok(tx
+                        .get::<TaskTable>(&key(&parent))?
+                        .and_then(|row| row.state.to_utf8().ok()))
+                })?
+                .await?;
+            match current.as_deref() {
+                Some("running") => {}
+                Some("supervising" | "completed") => return Err(error),
+                _ => return Ok(()),
+            }
+        }
         self.execution.wake(parent_id).map_err(Error::Execution)?;
         Ok(())
     }

@@ -24,7 +24,7 @@ It does not own the `subagent`, `subagent_control` and `subagent_report` tool de
 ## Rules
 
 - Task states and notification types are defined in `apps/schema/src/session_orchestration.rs`; change them there first.
-- Each notification is recorded once per task revision and delivered with a deterministic message ID, so redelivery after a restart adds no duplicate. `handback` is admitted without a wake.
+- Each notification is recorded once per task revision and delivered with a deterministic message ID, so redelivery after a restart adds no duplicate. Every live notification type delivered by the outbox (including `handback` and `progress`) wakes the parent; only restart-loss notifications (`lost` after restart) are admitted without a wake.
 - Only the managed service recovers child tasks; other startups mark dead-owner tasks `lost`. A child with uncertain dispatched tools waits for a typed Continue or Stop on its `recovery` review item.
 - A child that owns Project members settles to `supervising`, not `completed`; ownership rules live in `../../coordination`.
 - Change `ceiling.rs` only with `child_permission_inheritance` passing.

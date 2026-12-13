@@ -4197,53 +4197,61 @@ async fn notifications(
     ];
     let mut retry_step = 0usize;
     let mut retry_deadline: Option<Instant> = None;
+    let mut initial_drain = true;
     loop {
-        enum Event {
-            Stop,
-            Autonomy(Option<session::Id>),
-            Wake,
-            Retry,
+        if *stopped.borrow() {
+            return;
         }
-        let event = {
-            let mut stop = std::pin::pin!(stopped.changed().fuse());
-            let mut changed = std::pin::pin!(autonomy.next().fuse());
-            let mut woke = std::pin::pin!(notify.wait().fuse());
-            let mut retry = std::pin::pin!(
-                async {
-                    match retry_deadline {
-                        Some(due) => ycoding_core::exec::sleep_until(due).await,
-                        None => std::future::pending().await,
+        let mut updated = if std::mem::take(&mut initial_drain) {
+            true
+        } else {
+            enum Event {
+                Stop,
+                Autonomy(Option<session::Id>),
+                Wake,
+                Retry,
+            }
+            let event = {
+                let mut stop = std::pin::pin!(stopped.changed().fuse());
+                let mut changed = std::pin::pin!(autonomy.next().fuse());
+                let mut woke = std::pin::pin!(notify.wait().fuse());
+                let mut retry = std::pin::pin!(
+                    async {
+                        match retry_deadline {
+                            Some(due) => ycoding_core::exec::sleep_until(due).await,
+                            None => std::future::pending().await,
+                        }
                     }
+                    .fuse()
+                );
+                futures_util::select! {
+                    _ = stop => Event::Stop,
+                    changed = changed => Event::Autonomy(changed),
+                    _ = woke => Event::Wake,
+                    _ = retry => Event::Retry,
                 }
-                .fuse()
-            );
-            futures_util::select! {
-                _ = stop => Event::Stop,
-                changed = changed => Event::Autonomy(changed),
-                _ = woke => Event::Wake,
-                _ = retry => Event::Retry,
-            }
-        };
-        let mut updated = match event {
-            Event::Stop => return,
-            Event::Autonomy(changed) => {
-                let Some(id) = changed else { return };
-                if matches!(
-                    futures_util::future::select(
-                        std::pin::pin!(stopped.changed()),
-                        std::pin::pin!(reconcile_autonomy(&consumers, &id)),
-                    )
-                    .await,
-                    futures_util::future::Either::Left(_)
-                ) {
-                    return;
+            };
+            match event {
+                Event::Stop => return,
+                Event::Autonomy(changed) => {
+                    let Some(id) = changed else { return };
+                    if matches!(
+                        futures_util::future::select(
+                            std::pin::pin!(stopped.changed()),
+                            std::pin::pin!(reconcile_autonomy(&consumers, &id)),
+                        )
+                        .await,
+                        futures_util::future::Either::Left(_)
+                    ) {
+                        return;
+                    }
+                    false
                 }
-                continue;
-            }
-            Event::Wake => false,
-            Event::Retry => {
-                retry_deadline = None;
-                true
+                Event::Wake => false,
+                Event::Retry => {
+                    retry_deadline = None;
+                    true
+                }
             }
         };
         loop {

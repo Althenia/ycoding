@@ -2762,11 +2762,15 @@ impl Runtime {
         if !resume {
             return Ok(());
         }
-        let snapshot = self.0.coordination.client().snapshot()?;
-        let row = snapshot.get::<TaskTable>(&key(receiver.as_lossless()))?;
-        if let Some(row) = &row
-            && !["running", "supervising", "completed"]
-                .contains(&row.state.as_str().unwrap_or_default())
+        let state = |snapshot: &Snapshot| -> Result<Option<String>, Error> {
+            Ok(snapshot
+                .get::<TaskTable>(&key(receiver.as_lossless()))?
+                .map(|row| row.state.as_str().unwrap_or_default().to_owned()))
+        };
+        let initial = state(&self.0.coordination.client().snapshot()?)?;
+        if initial
+            .as_deref()
+            .is_some_and(|current| !["running", "supervising", "completed"].contains(&current))
         {
             return Ok(());
         }
@@ -2779,34 +2783,57 @@ impl Runtime {
         {
             return Ok(());
         }
-        let settled = row.as_ref().is_some_and(|row| {
-            ["completed", "supervising"].contains(&row.state.as_str().unwrap_or_default())
-        });
-        if !settled {
+        let settled = |current: &Option<String>| {
+            current
+                .as_deref()
+                .is_some_and(|state| ["completed", "supervising"].contains(&state))
+        };
+        if !settled(&initial) {
             self.0.execution.wake(receiver)?;
-            if row.is_none() {
+            if initial.is_none() {
                 return Ok(());
             }
-            let current = self
-                .0
-                .coordination
-                .client()
-                .snapshot()?
-                .get::<TaskTable>(&key(receiver.as_lossless()))?;
-            if !current.is_some_and(|current| {
-                ["completed", "supervising"].contains(&current.state.as_str().unwrap_or_default())
-            }) || self.0.sessions.pending(id)?.is_none()
+            if !settled(&state(&self.0.coordination.client().snapshot()?)?)
+                || self.0.sessions.pending(id)?.is_none()
             {
                 return Ok(());
             }
         }
-        if review_fold::fold(&snapshot, &[receiver.as_lossless().clone()])?
-            .iter()
-            .any(|item| item.is_open())
+        if review_fold::fold(
+            &self.0.coordination.client().snapshot()?,
+            &[receiver.as_lossless().clone()],
+        )?
+        .iter()
+        .any(|item| item.is_open())
         {
             return Ok(());
         }
-        self.publish_change(receiver, Change::Started, None).await?;
+        if let Err(error) = self.publish_change(receiver, Change::Started, None).await {
+            if !matches!(
+                &error,
+                Error::Store(ycoding_store::Error::Rejected(
+                    "Invalid task transition" | "Task does not exist"
+                ))
+            ) {
+                return Err(error);
+            }
+            let receiver_id = receiver.as_lossless().clone();
+            let current = self
+                .0
+                .coordination
+                .client()
+                .submit(move |tx| {
+                    Ok(tx
+                        .get::<TaskTable>(&key(&receiver_id))?
+                        .and_then(|row| row.state.to_utf8().ok()))
+                })?
+                .await?;
+            match current.as_deref() {
+                Some("running") => {}
+                Some("supervising" | "completed") => return Err(error),
+                _ => return Ok(()),
+            }
+        }
         self.0.execution.wake(receiver)?;
         Ok(())
     }

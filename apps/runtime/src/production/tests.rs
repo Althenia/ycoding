@@ -9,7 +9,7 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::atomic::{AtomicI64, AtomicU64, Ordering},
+    sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
 };
 use ycoding_core::{
     process::guardrails::Input,
@@ -4439,4 +4439,364 @@ fn settled_history_deadlines_coalesce_by_owner_and_bound_the_fast_path() {
         );
     }
     assert!(deadlines.len() <= 4_096);
+}
+
+struct NotificationExecution {
+    fail_wakes: AtomicUsize,
+    wakes: async_channel::Sender<(session::Id, bool)>,
+}
+
+impl orchestration::Execution for NotificationExecution {
+    fn wake(&self, id: &session::Id) -> run_coordinator::Outcome {
+        let overloaded = self
+            .fail_wakes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok();
+        let _ = self.wakes.try_send((id.clone(), !overloaded));
+        if overloaded {
+            return Err(run_coordinator::Error::Overloaded);
+        }
+        Ok(())
+    }
+
+    fn resume(&self, _: &session::Id) -> run_coordinator::RunFuture {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn interrupt(&self, _: &session::Id) -> run_coordinator::RunFuture {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn seed_subagent_task(f: &Fixture, child_id: &str, state: &str, notification: Option<&str>) {
+    let directory = f.directory().to_str().unwrap().to_owned();
+    let child_id: LosslessString = child_id.into();
+    let state: LosslessString = state.into();
+    let notification: Option<LosslessString> = notification.map(Into::into);
+    let now = crate::ids::now_millis();
+    f.client()
+        .submit(move |tx| {
+            let mut child = catalog_fixture::record(child_id.as_str().unwrap());
+            child.parent_id = Some("ses_one".into());
+            child.directory = directory.into();
+            child.time_updated = now;
+            SessionTable::insert(tx, &child)?;
+            let invocation_id: LosslessString =
+                format!("inv_{}", child_id.as_str().unwrap()).into();
+            let source = ycoding_schema::tool_invocation::Source::External(
+                ycoding_schema::tool_invocation::ExternalSource {
+                    invocation_id: invocation_id.clone(),
+                },
+            );
+            let model = ycoding_schema::model::Ref {
+                id: "gpt-runtime".into(),
+                provider_id: ycoding_schema::provider::Id("openai".into()),
+                variant: None,
+                profile: None,
+            };
+            ycoding_core::ycoding_store::session::TaskTable::insert(
+                tx,
+                &ycoding_core::ycoding_store::session::Task {
+                    session_id: child_id.clone(),
+                    parent_id: "ses_one".into(),
+                    parent_assistant_message_id: None,
+                    tool_call_id: None,
+                    source: Some(Document::from_domain(&source)?),
+                    invocation_id: Some(invocation_id),
+                    input_id: format!("msg_input_{}", child_id.as_str().unwrap()).into(),
+                    description: "Subagent task".into(),
+                    agent: "explore".into(),
+                    model: Document::from_domain(&model)?,
+                    prompt_digest:
+                        "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                    background: 1,
+                    delivery: "steer".into(),
+                    state,
+                    progress: None,
+                    progress_time: None,
+                    question_id: None,
+                    question: None,
+                    question_data: None,
+                    question_time: None,
+                    attempt_started: 0,
+                    owner_pid: None,
+                    owner_started: None,
+                    revision: 1,
+                    time_created: now,
+                    time_updated: now,
+                    usage_anchor: None,
+                },
+            )?;
+            if let Some(id) = notification {
+                ycoding_core::ycoding_store::session::NotificationTable::insert(
+                    tx,
+                    &ycoding_core::ycoding_store::session::Notification {
+                        id,
+                        task_session_id: child_id,
+                        parent_id: "ses_one".into(),
+                        type_: "completed".into(),
+                        revision: 1,
+                        excerpt: Some("finished".into()),
+                        delivered: 0,
+                        time_created: now,
+                        time_delivered: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+async fn wait_notification_delivered(client: &Client, notification_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let id: LosslessString = notification_id.into();
+    loop {
+        let client = client.clone();
+        let id = id.clone();
+        let delivered = ycoding_core::exec::spawn_blocking(move || {
+            use ycoding_core::ycoding_store::{KeyPart, session::NotificationTable, tuple_key};
+            let snapshot = client.snapshot()?;
+            Ok::<_, ycoding_core::ycoding_store::Error>(
+                snapshot
+                    .get::<NotificationTable>(&tuple_key(&[KeyPart::String(&id)]))?
+                    .is_some_and(|row| row.delivered == 1),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        if delivered {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "notification {notification_id} was not marked delivered before deadline"
+        );
+        ycoding_core::exec::sleep_local(Duration::from_millis(10)).await;
+    }
+}
+
+#[compio::test]
+async fn notifications_drains_undelivered_rows_on_startup_without_waiting_for_events() {
+    let f = fixture("{}", "{}");
+    seed_subagent_task(
+        &f,
+        "ses_child_startup",
+        "completed",
+        Some("ntf_ses_child_startup_1_completed"),
+    )
+    .await;
+    let locations = f.locations();
+    let (wakes_tx, wakes_rx) = async_channel::unbounded();
+    let execution = Arc::new(NotificationExecution {
+        fail_wakes: AtomicUsize::new(0),
+        wakes: wakes_tx,
+    });
+    let orchestration = orchestration::Service::new(f.sessions(), execution);
+    let (reviews, _) = crate::session_review::service(f.sessions());
+    let autonomy_service = autonomy::Service::new(f.client());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
+    let notified = notify.clone();
+    let subscriber = f
+        .feed
+        .subscribe_recovery(&["session.task.updated.1"], move || notified.wake())
+        .unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let task = ycoding_core::exec::spawn_local(notifications(
+        stopped,
+        f.client(),
+        f.feed.clone(),
+        subscriber,
+        notify,
+        autonomy_service.changes(),
+        AutonomyConsumers {
+            locations: locations.clone(),
+            orchestration,
+            reviews,
+        },
+    ));
+    let (woken, ok) = ycoding_core::exec::timeout(Duration::from_secs(2), wakes_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken, session::Id::new("ses_one").unwrap());
+    assert!(ok);
+    wait_notification_delivered(
+        &f.client(),
+        "ntf_ses_child_startup_1_completed",
+        Duration::from_secs(2),
+    )
+    .await;
+    let _ = stop.send_replace(true);
+    ycoding_core::exec::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    locations.close().unwrap();
+}
+
+#[compio::test]
+async fn notifications_arms_retry_when_startup_drain_leaves_pending_row() {
+    let f = fixture("{}", "{}");
+    seed_subagent_task(
+        &f,
+        "ses_child_retry",
+        "completed",
+        Some("ntf_ses_child_retry_1_completed"),
+    )
+    .await;
+    let locations = f.locations();
+    let (wakes_tx, wakes_rx) = async_channel::unbounded();
+    let execution = Arc::new(NotificationExecution {
+        fail_wakes: AtomicUsize::new(1),
+        wakes: wakes_tx,
+    });
+    let orchestration = orchestration::Service::new(f.sessions(), execution);
+    let (reviews, _) = crate::session_review::service(f.sessions());
+    let autonomy_service = autonomy::Service::new(f.client());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
+    let notified = notify.clone();
+    let subscriber = f
+        .feed
+        .subscribe_recovery(&["session.task.updated.1"], move || notified.wake())
+        .unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let task = ycoding_core::exec::spawn_local(notifications(
+        stopped,
+        f.client(),
+        f.feed.clone(),
+        subscriber,
+        notify,
+        autonomy_service.changes(),
+        AutonomyConsumers {
+            locations: locations.clone(),
+            orchestration,
+            reviews,
+        },
+    ));
+    let parent_id = session::Id::new("ses_one").unwrap();
+    let (first_id, first_ok) = ycoding_core::exec::timeout(Duration::from_secs(2), wakes_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_id, parent_id);
+    assert!(!first_ok);
+    let (second_id, second_ok) =
+        ycoding_core::exec::timeout(Duration::from_secs(2), wakes_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(second_id, parent_id);
+    assert!(second_ok);
+    wait_notification_delivered(
+        &f.client(),
+        "ntf_ses_child_retry_1_completed",
+        Duration::from_secs(2),
+    )
+    .await;
+    let _ = stop.send_replace(true);
+    ycoding_core::exec::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    locations.close().unwrap();
+}
+
+#[compio::test]
+async fn notifications_drains_queued_task_update_after_autonomy_event() {
+    let f = fixture("{}", "{}");
+    seed_subagent_task(&f, "ses_child_autonomy", "running", None).await;
+    let locations = f.locations();
+    let (wakes_tx, wakes_rx) = async_channel::unbounded();
+    let execution = Arc::new(NotificationExecution {
+        fail_wakes: AtomicUsize::new(0),
+        wakes: wakes_tx,
+    });
+    let orchestration = orchestration::Service::new(f.sessions(), execution);
+    let (reviews, _) = crate::session_review::service(f.sessions());
+    let autonomy_service = autonomy::Service::new(f.client());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
+    let subscriber = f
+        .feed
+        .subscribe_recovery(&["session.task.updated.1"], || {})
+        .unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let task = ycoding_core::exec::spawn_local(notifications(
+        stopped,
+        f.client(),
+        f.feed.clone(),
+        subscriber,
+        notify,
+        autonomy_service.changes(),
+        AutonomyConsumers {
+            locations: locations.clone(),
+            orchestration,
+            reviews,
+        },
+    ));
+    let parent_id = session::Id::new("ses_one").unwrap();
+    autonomy_service
+        .set_execution(&parent_id, autonomy::ExecutionMode::FullAccess)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while locations.current_sets().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "warm-up autonomy event did not run"
+        );
+        ycoding_core::exec::sleep_local(Duration::from_millis(10)).await;
+    }
+    let child_id = session::Id::new("ses_child_autonomy").unwrap();
+    f.sessions()
+        .publish(ycoding_core::ycoding_store::session::NewEvent {
+            id: "evt_task_autonomy_complete_1".into(),
+            aggregate_id: child_id.as_lossless().clone(),
+            created: crate::ids::now_millis(),
+            type_: "session.task.updated.1".into(),
+            data: ycoding_schema::ObjectEncoder::new()
+                .field("sessionID", &child_id)
+                .field(
+                    "change",
+                    &ycoding_schema::session_orchestration::Change::Completed {
+                        excerpt: Some("finished after autonomy".into()),
+                    },
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
+    let client = f.client();
+    assert!(
+        ycoding_core::exec::spawn_blocking(move || client.drain_observers(Duration::from_secs(2)))
+            .await
+            .unwrap()
+    );
+    autonomy_service
+        .set_execution(&parent_id, autonomy::ExecutionMode::Sandboxed)
+        .await
+        .unwrap();
+    let (woken, ok) = ycoding_core::exec::timeout(Duration::from_secs(2), wakes_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken, parent_id);
+    assert!(ok);
+    wait_notification_delivered(
+        &f.client(),
+        "ntf_ses_child_autonomy_2_completed",
+        Duration::from_secs(2),
+    )
+    .await;
+    let _ = stop.send_replace(true);
+    ycoding_core::exec::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    locations.close().unwrap();
 }

@@ -3207,3 +3207,323 @@ async fn notification_outbox_blocks_later_notices_for_same_task_when_earlier_ret
         .collect();
     assert_eq!(revisions, vec![1, 2]);
 }
+
+#[compio::test]
+async fn notification_outbox_isolates_one_failing_parent_and_includes_agent_metadata() {
+    struct FailParentOne;
+    impl Execution for FailParentOne {
+        fn resume(&self, _: &session::Id) -> RunFuture {
+            panic!("unexpected explicit resumption")
+        }
+
+        fn wake(&self, parent: &session::Id) -> Outcome {
+            if parent.as_lossless().as_str() == Some("ses_one") {
+                Err(ycoding_core::session::run_coordinator::Error::Store(
+                    Arc::new(ycoding_store::Error::Rejected("parent one wake failed")),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn interrupt(&self, _: &session::Id) -> RunFuture {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let harness = harness();
+    let child_one = launched(&harness, "call_fail_parent_one").await;
+    let child_two = harness
+        .service
+        .launch(input(
+            &harness,
+            "ses_two",
+            "call_ok_parent_two",
+            "Check second parent",
+            1,
+            "[]",
+        ))
+        .await
+        .unwrap()
+        .session_id;
+    harness
+        .service
+        .settle(
+            &child_one,
+            Settlement::Completed {
+                excerpt: Some("First finished".into()),
+            },
+        )
+        .await
+        .unwrap();
+    harness
+        .service
+        .settle(
+            &child_two,
+            Settlement::Completed {
+                excerpt: Some("Second finished".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let child_one_id = child_one.as_lossless().clone();
+    let child_two_id = child_two.as_lossless().clone();
+    harness
+        .store
+        .submit(move |tx| {
+            for mut row in tx.scan::<NotificationTable>(Bound::Unbounded, Bound::Unbounded, 10)? {
+                if row.task_session_id == child_one_id {
+                    row.time_created = 1_000;
+                    NotificationTable::put(tx, &row)?;
+                } else if row.task_session_id == child_two_id {
+                    row.time_created = 2_000;
+                    NotificationTable::put(tx, &row)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let failing = Service::new(harness.sessions.clone(), Arc::new(FailParentOne));
+    let error = failing.dispatch_notifications().await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Execution(ycoding_core::session::run_coordinator::Error::Store(_))
+    ));
+
+    let parent_two_pending = harness.sessions.pending_list(&id("ses_two")).unwrap();
+    assert_eq!(
+        parent_two_pending.len(),
+        1,
+        "an unrelated parent's notification must still be delivered in the same pass"
+    );
+    let notice_json = ycoding_schema::stringify_json(&parent_two_pending[0].data);
+    assert!(
+        notice_json.contains(r#""agent":"explore""#),
+        "subagent notification metadata should include the child agent: {notice_json}"
+    );
+    let rows = notifications(&harness.store);
+    let delivered_two = rows
+        .iter()
+        .find(|row| row.task_session_id == *child_two.as_lossless())
+        .unwrap();
+    let undelivered_one = rows
+        .iter()
+        .find(|row| row.task_session_id == *child_one.as_lossless())
+        .unwrap();
+    assert_eq!(delivered_two.delivered, 1);
+    assert_eq!(undelivered_one.delivered, 0);
+
+    assert_eq!(harness.service.dispatch_notifications().await.unwrap(), 1);
+}
+
+#[compio::test]
+async fn coordination_notice_resume_tolerates_concurrent_revival_of_supervising_owner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ycoding_core::{
+        coordination::{
+            self, Service as CoordinationService,
+            runtime::{
+                DecisionEscalateInput, DecisionEscalateResult, DecisionResult, Decisions,
+                EvaluateInput, Future as DecisionFuture, Options as CoordinationOptions, Pending,
+                PendingInput, Runtime as CoordinationRuntime,
+            },
+        },
+        event_feed::Feed,
+        job,
+        session::{
+            execution::{Execution as SessionExecution, Locations, Runner},
+            run_coordinator::DrainRequest,
+        },
+    };
+    use ycoding_schema::{ObjectEncoder, coordination as c};
+    use ycoding_store::session::Notification as StoreNotification;
+
+    struct NoDecisions;
+    impl Decisions for NoDecisions {
+        fn settings(&self) -> DecisionFuture<'_, c::Settings> {
+            Box::pin(async { Err(coordination::Error::refused("outside this fixture")) })
+        }
+        fn pending(&self, _: PendingInput) -> DecisionFuture<'_, Vec<Pending>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn evaluate(&self, _: EvaluateInput) -> DecisionFuture<'_, DecisionResult> {
+            Box::pin(async { Err(coordination::Error::refused("outside this fixture")) })
+        }
+        fn escalate(&self, _: DecisionEscalateInput) -> DecisionFuture<'_, DecisionEscalateResult> {
+            Box::pin(async { Err(coordination::Error::refused("outside this fixture")) })
+        }
+    }
+
+    struct Park;
+    impl Runner for Park {
+        fn drain(&self, _: DrainRequest) -> RunFuture {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        }
+    }
+
+    struct Counted(Arc<AtomicUsize>);
+    impl Locations for Counted {
+        fn get(
+            &self,
+            _: &ycoding_schema::session::Info,
+        ) -> Result<Arc<dyn Runner>, ycoding_core::session::run_coordinator::Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(Park))
+        }
+    }
+
+    let harness = harness();
+    let master = id("ses_one");
+    let alpha = id("ses_two");
+    let owner = launched(&harness, "call_race_owner").await;
+    let grand = harness
+        .service
+        .launch(input(
+            &harness,
+            owner.as_lossless().as_str().unwrap(),
+            "call_race_grand",
+            "Grandchild",
+            2,
+            "[]",
+        ))
+        .await
+        .unwrap()
+        .session_id;
+    harness
+        .service
+        .settle(
+            &grand,
+            Settlement::Completed {
+                excerpt: Some("Grandchild finished".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let client = harness.store.client();
+    let coordination = CoordinationService::new(client.clone(), Feed::attach(&client));
+    let group = coordination
+        .create(c::CreateInput {
+            name: "Concurrent revival".into(),
+            master_session_id: master.clone(),
+            member_session_ids: vec![alpha.clone()],
+        })
+        .await
+        .unwrap();
+    coordination.activate(&group.id).unwrap();
+    let jobs = job::Jobs::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let execution = SessionExecution::install(
+        harness.sessions.clone(),
+        Arc::new(Counted(wakes.clone())),
+        jobs.clone(),
+        None,
+    )
+    .unwrap();
+    let runtime = CoordinationRuntime::new(CoordinationOptions {
+        coordination,
+        sessions: harness.sessions.clone(),
+        execution,
+        decisions: Arc::new(NoDecisions),
+        jobs,
+        validate_model: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        model_services: Arc::new(|_| {
+            Box::pin(async {
+                Err(coordination::Error::refused(
+                    "model switching is outside this fixture",
+                ))
+            })
+        }),
+        creator: None,
+    });
+    runtime
+        .assign(
+            &master,
+            coordination::runtime::AssignInput {
+                session_id: alpha.clone(),
+                owner_session_id: owner.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    harness
+        .service
+        .settle(&owner, Settlement::Completed { excerpt: None })
+        .await
+        .unwrap();
+    assert_eq!(task_state(&harness, &owner), State::Supervising);
+
+    let grand_id = grand.as_lossless().clone();
+    let owner_id = owner.as_lossless().clone();
+    client
+        .submit(move |tx| {
+            NotificationTable::insert(
+                tx,
+                &StoreNotification {
+                    id: "ntf_grand_race".into(),
+                    task_session_id: grand_id,
+                    parent_id: owner_id,
+                    type_: "completed".into(),
+                    revision: 99,
+                    excerpt: Some("Grandchild finished".into()),
+                    delivered: 0,
+                    time_created: 1,
+                    time_delivered: None,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let settled = harness
+        .sessions
+        .publish(NewEvent {
+            id: "evt_alpha_done".into(),
+            aggregate_id: alpha.as_lossless().clone(),
+            created: 10,
+            type_: "session.execution.succeeded.1".into(),
+            data: ObjectEncoder::new().field("sessionID", &alpha).finish(),
+        })
+        .await
+        .unwrap();
+
+    let payload = ycoding_core::event_feed::Payload::Durable(settled);
+    let (orchestration_result, runtime_result) = futures_util::join!(
+        harness.service.dispatch_notifications(),
+        runtime.handle(&payload),
+    );
+    assert!(
+        orchestration_result.is_ok(),
+        "orchestration dispatch failed under concurrent revival: {orchestration_result:?}"
+    );
+    assert!(
+        runtime_result.is_ok(),
+        "coordination notice_resume failed under concurrent revival: {runtime_result:?}"
+    );
+    assert_eq!(task_state(&harness, &owner), State::Running);
+    assert!(
+        harness.sessions.pending_list(&owner).unwrap().len() >= 2,
+        "both orchestration and coordination notifications should be admitted"
+    );
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
+        while wakes.load(Ordering::SeqCst) == 0 {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coordination runtime woke owner");
+    assert!(
+        harness
+            .recorder
+            .woken()
+            .contains(&owner.as_lossless().to_utf8().unwrap())
+    );
+}

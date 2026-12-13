@@ -1046,11 +1046,11 @@ async fn a_completed_coordinator_wakes_and_revives_for_its_subagent_notification
 }
 
 #[compio::test]
-async fn handback_text_reaches_the_parent_without_waking_it() {
+async fn handback_text_wakes_and_revives_the_parent() {
     let (store, service, wakes) = notifier("handback");
     assert_eq!(service.dispatch_notifications().await.unwrap(), 1);
-    assert_eq!(task_state(&store, "ses_child"), "completed");
-    assert!(wakes.0.lock().unwrap().is_empty());
+    assert_eq!(task_state(&store, "ses_child"), "running");
+    assert!(wakes.0.lock().unwrap().contains(&"ses_child".to_owned()));
     assert_eq!(
         SessionStore::new(store.client())
             .pending_list(&sid("ses_child"))
@@ -1058,4 +1058,62 @@ async fn handback_text_reaches_the_parent_without_waking_it() {
             .len(),
         1
     );
+}
+
+#[compio::test]
+async fn concurrent_revival_of_a_settled_parent_still_wakes_without_failing_delivery() {
+    let (store, _, wakes) = notifier("completed");
+    let client = store.client();
+    client
+        .submit(|tx| {
+            let mut row = tx
+                .get::<TaskTable>(&tuple_key(&[KeyPart::String(&"ses_child".into())]))?
+                .unwrap();
+            row.state = "supervising".into();
+            TaskTable::put(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    client
+        .submit(|tx| {
+            let mut row = support::record("ses_grand_2");
+            row.parent_id = Some("ses_child".into());
+            SessionTable::insert(tx, &row)?;
+            TaskTable::put(tx, &task("ses_grand_2", "ses_child", "completed"))?;
+            NotificationTable::insert(
+                tx,
+                &Notification {
+                    id: "ntf_grand_2".into(),
+                    task_session_id: "ses_grand_2".into(),
+                    parent_id: "ses_child".into(),
+                    type_: "completed".into(),
+                    revision: 1,
+                    excerpt: Some("Second grandchild".into()),
+                    delivered: 0,
+                    time_created: 2,
+                    time_delivered: None,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let first = Orchestration::new(SessionStore::new(client.clone()), wakes.clone());
+    let second = Orchestration::new(SessionStore::new(client.clone()), wakes.clone());
+    let (a, b) = futures_util::join!(
+        first.dispatch_notifications(),
+        second.dispatch_notifications(),
+    );
+    assert!(a.is_ok(), "first dispatch failed: {a:?}");
+    assert!(b.is_ok(), "second dispatch failed: {b:?}");
+    assert_eq!(task_state(&store, "ses_child"), "running");
+    assert_eq!(
+        SessionStore::new(client)
+            .pending_list(&sid("ses_child"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(wakes.0.lock().unwrap().contains(&"ses_child".to_owned()));
 }

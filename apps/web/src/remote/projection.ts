@@ -812,7 +812,7 @@ export function classifySyntheticNotice(message: RemoteMessageView):
   }
   if (metadata?.source === "subagent_notification") {
     const type = metadata.type
-    const status = type === "completed" || type === "failed" || type === "waiting" ? type : "updated"
+    const status = type === "completed" || type === "failed" || type === "waiting" ? type : type === "question" ? "waiting" : "updated"
     const label = typeof metadata.agent === "string" ? metadata.agent : typeof metadata.childID === "string" ? metadata.childID : "Subagent"
     return { kind: "subagent", label, status, ...(typeof metadata.excerpt === "string" && metadata.excerpt.trim() ? { excerpt: metadata.excerpt } : {}) }
   }

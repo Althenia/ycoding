@@ -5282,48 +5282,59 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 }
                 return frame.lines;
             }
+            let source = field(metadata, "source");
+            if source == Some("subagent_notification") {
+                frame.blank();
+                subagent_notification_row(&mut frame, context, metadata, width);
+                return frame.lines;
+            }
+            if matches!(source, Some("project_notification" | "project_escalation")) {
+                frame.blank();
+                project_notification_row(&mut frame, source.unwrap_or_default(), metadata, width);
+                return frame.lines;
+            }
             if kind == "synthetic" && text.trim().is_empty() {
                 return frame.lines;
             }
             frame.blank();
-            let source = field(metadata, "source");
             if matches!(source, Some("subagent" | "shell")) {
                 let state = field(metadata, "state");
                 let actor = if source == Some("shell") {
                     "Shell".to_owned()
                 } else {
-                    chrome::titlecase(field(metadata, "agent").unwrap_or("Subagent"))
+                    crate::terminal_text::safe(&chrome::titlecase(
+                        field(metadata, "agent").unwrap_or("Subagent"),
+                    ))
                 };
                 let status = match state {
                     Some("completed") | None => "finished",
                     Some("error") => "failed",
                     Some(other) => other,
                 };
-                let heading = format!(
-                    "{} {actor} {status}",
-                    if state == Some("completed") {
-                        "↳"
-                    } else {
-                        "!"
-                    }
-                );
+                let glyph = if state == Some("completed") {
+                    "↳"
+                } else {
+                    "!"
+                };
                 let color = match state {
                     Some("error") => ERROR,
                     Some("cancelled") => WARNING,
                     _ => INFO,
                 };
                 let description = if source == Some("shell") {
-                    text.split_whitespace().collect::<Vec<_>>().join(" ")
+                    collapse_safe(text)
                 } else {
-                    text.to_owned()
+                    crate::terminal_text::safe(text)
                 };
-                let suffix = terminal::trim_cells(
-                    &format!(" · {description}"),
-                    width.saturating_sub(3 + terminal::cell_width(&heading)),
+                compact_status_row(
+                    &mut frame,
+                    width,
+                    glyph,
+                    &actor,
+                    status,
+                    color,
+                    (!description.is_empty()).then_some(description.as_str()),
                 );
-                let mut row = glyphs(&heading, color, false);
-                row.extend(glyphs(&suffix, SUBDUED, false));
-                frame.row(2, &row);
                 return frame.lines;
             }
             frame.activity(("ok", SUCCESS), &glyphs("Notice", SUBDUED, false), &[]);
@@ -5516,6 +5527,149 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         _ => {}
     }
     frame.lines
+}
+
+fn collapse_safe(text: &str) -> String {
+    crate::terminal_text::safe(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn compact_status_row(
+    frame: &mut Frame,
+    width: usize,
+    glyph: &str,
+    actor: &str,
+    status: &str,
+    color: Color,
+    detail: Option<&str>,
+) {
+    let heading = format!("{glyph} {actor} {}", collapse_safe(status));
+    let mut row = glyphs(&heading, color, false);
+    if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+        let suffix = terminal::trim_cells(
+            &format!(" · {detail}"),
+            width.saturating_sub(3 + terminal::cell_width(&heading)),
+        );
+        row.extend(glyphs(&suffix, SUBDUED, false));
+    }
+    frame.row(2, &row);
+}
+
+fn subagent_notification_row(
+    frame: &mut Frame,
+    context: &Assistant,
+    metadata: &Value,
+    width: usize,
+) {
+    let child_id = field(metadata, "childID")
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let agent = field(metadata, "agent")
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty())
+        .or_else(|| {
+            let child_id = child_id?;
+            context
+                .app
+                .composer
+                .page
+                .as_ref()?
+                .tasks
+                .iter()
+                .find_map(|task| {
+                    (field(task, "sessionID") == Some(child_id))
+                        .then(|| {
+                            field(task, "agent")
+                                .map(str::trim)
+                                .filter(|agent| !agent.is_empty())
+                        })
+                        .flatten()
+                })
+        });
+    let actor = match agent {
+        Some(agent) => crate::terminal_text::safe(&chrome::titlecase(agent)),
+        None => child_id
+            .map(|id| crate::terminal_text::safe(&safe_detail(id)))
+            .unwrap_or_else(|| "Subagent".to_owned()),
+    };
+    let (glyph, status, color) = match field(metadata, "type")
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+    {
+        Some("completed") => ("↳", "completed", INFO),
+        Some("handback") => ("↳", "reported back", INFO),
+        Some("progress") => ("↳", "reported progress", INFO),
+        Some("resumed") => ("↳", "resumed", INFO),
+        Some("question") => ("?", "asked a question", WARNING),
+        Some("failed") => ("!", "failed", ERROR),
+        Some("cancelled") => ("!", "cancelled", WARNING),
+        Some("lost") => ("!", "lost", ERROR),
+        Some(other) => ("↳", other, INFO),
+        None => ("↳", "updated", INFO),
+    };
+    let excerpt = field(metadata, "excerpt")
+        .map(collapse_safe)
+        .filter(|excerpt| !excerpt.is_empty());
+    compact_status_row(
+        frame,
+        width,
+        glyph,
+        &actor,
+        status,
+        color,
+        excerpt.as_deref(),
+    );
+}
+
+fn project_notification_row(frame: &mut Frame, source: &str, metadata: &Value, width: usize) {
+    let actor = field(metadata, "title")
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| {
+            field(metadata, "memberSessionID")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .map(crate::terminal_text::safe)
+        .unwrap_or_else(|| "Member".to_owned());
+    let (glyph, status, color) = if source == "project_escalation" {
+        ("!", "escalated", WARNING)
+    } else {
+        match field(metadata, "event")
+            .map(str::trim)
+            .filter(|event| !event.is_empty())
+        {
+            Some("completed") => ("↳", "completed", INFO),
+            Some("failed") => ("!", "failed", ERROR),
+            Some("cancelled") => ("!", "cancelled", WARNING),
+            Some(event @ ("waiting" | "question" | "permission" | "guardrail" | "form")) => {
+                ("?", event, WARNING)
+            }
+            Some("escalated") => ("!", "escalated", WARNING),
+            Some(other) => ("↳", other, INFO),
+            None => ("↳", "updated", INFO),
+        }
+    };
+    let excerpt = field(metadata, "excerpt")
+        .map(collapse_safe)
+        .filter(|excerpt| !excerpt.is_empty())
+        .or_else(|| {
+            (source == "project_escalation")
+                .then(|| {
+                    field(metadata, "reason")
+                        .map(collapse_safe)
+                        .filter(|reason| !reason.is_empty())
+                })
+                .flatten()
+        });
+    compact_status_row(
+        frame,
+        width,
+        glyph,
+        &actor,
+        status,
+        color,
+        excerpt.as_deref(),
+    );
 }
 
 #[cfg(test)]
@@ -7953,5 +8107,145 @@ width boundary|t14
         ] {
             assert!(text.contains(expected), "missing {expected:?}:\n{text}");
         }
+    }
+
+    #[test]
+    fn subagent_and_project_notifications_render_compact_status_rows_instead_of_generic_notice() {
+        let messages = json!([
+            {"id": "msg_user_1", "type": "user", "text": "Track work", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_n1", "type": "synthetic", "text": "Subagent notification:\n{}", "description": "Subagent notification",
+                "metadata": {"source": "subagent_notification", "childID": "ses_task_1", "agent": "zeus", "type": "handback", "revision": 2, "excerpt": "Core Policy checks passed"},
+                "time": {"created": 10}},
+            {"id": "msg_n2", "type": "synthetic", "text": "Subagent notification:\n{}", "description": "Subagent notification",
+                "metadata": {"source": "subagent_notification", "childID": "ses_task_legacy", "type": "failed", "revision": 3, "excerpt": "GitLab token missing"},
+                "time": {"created": 11}},
+            {"id": "msg_n3", "type": "synthetic", "text": "Project notification:\n{}", "description": "Project notification",
+                "metadata": {"source": "project_notification", "groupID": "cgrp_1", "memberSessionID": "ses_claim", "title": "Claim", "event": "completed", "excerpt": "unit tests exited 0"},
+                "time": {"created": 12}},
+        ]);
+        let mut app = app(messages);
+        crate::composer::apply(
+            &mut app,
+            crate::composer::Outcome::Tasks(
+                "ses_palette_keyboard".into(),
+                true,
+                0,
+                Ok((
+                    json!({
+                        "data": [{
+                            "sessionID": "ses_task_legacy",
+                            "agent": "occam",
+                            "description": "Audit Claim"
+                        }],
+                        "summary": {"total": 1, "active": 0, "running": 0, "waiting": 0},
+                        "cursor": {},
+                    }),
+                    std::collections::BTreeMap::new(),
+                )),
+            ),
+        );
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Notice"),
+            "subagent and project notifications must not fall back to generic Notice:\n{text}"
+        );
+        assert!(
+            !text.contains("Subagent notification"),
+            "generic placeholder description must not appear:\n{text}"
+        );
+        assert!(
+            text.contains("Zeus reported back · Core Policy checks passed"),
+            "expected compact handback notice:\n{text}"
+        );
+        assert!(
+            text.contains("Occam failed · GitLab token missing"),
+            "expected legacy child agent lookup and failed status:\n{text}"
+        );
+        assert!(
+            text.contains("Claim completed · unit tests exited 0"),
+            "expected compact project notification:\n{text}"
+        );
+    }
+
+    #[test]
+    fn subagent_and_project_notification_variants_cover_colors_fallbacks_and_sanitization() {
+        let messages = json!([
+            {"id": "msg_user_1", "type": "user", "text": "Track work", "time": {"created": 1, "consumed": 2}},
+            {"id": "msg_sub_q", "type": "synthetic", "text": "",
+                "metadata": {"source": "subagent_notification", "childID": "ses_unknown", "type": "question", "excerpt": "Choose\n  one\toption\x1b[31m"},
+                "time": {"created": 10}},
+            {"id": "msg_sub_c", "type": "synthetic", "text": "",
+                "metadata": {"source": "subagent_notification", "type": "cancelled", "excerpt": "   "},
+                "time": {"created": 11}},
+            {"id": "msg_sub_l", "type": "synthetic", "text": "",
+                "metadata": {"source": "subagent_notification", "agent": "zeus", "type": "lost"},
+                "time": {"created": 12}},
+            {"id": "msg_sub_p", "type": "synthetic", "text": "",
+                "metadata": {"source": "subagent_notification", "agent": "zeus", "type": "progress", "excerpt": "step 2"},
+                "time": {"created": 13}},
+            {"id": "msg_proj_q", "type": "synthetic", "text": "",
+                "metadata": {"source": "project_notification", "memberSessionID": "ses_worker_1", "event": "question", "excerpt": "Needs production credentials."},
+                "time": {"created": 14}},
+            {"id": "msg_proj_e", "type": "synthetic", "text": "",
+                "metadata": {"source": "project_escalation", "memberSessionID": "ses_worker_2", "event": "permission", "reason": "Needs\ncoordinator\u{202e} input"},
+                "time": {"created": 15}},
+            {"id": "msg_proj_e2", "type": "synthetic", "text": "",
+                "metadata": {"source": "project_escalation", "title": "Deploy", "reason": "Ignored reason", "excerpt": "Blocked on gate"},
+                "time": {"created": 16}},
+        ]);
+        let app = app(messages);
+        let frame = view::session_frame(&app, (110, 50), "local", None, 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "? ses_unknown asked a question · Choose one option\\u{1b}[31m",
+            "! Subagent cancelled",
+            "! Zeus lost",
+            "↳ Zeus reported progress · step 2",
+            "? ses_worker_1 question · Needs production credentials.",
+            "! ses_worker_2 escalated · Needs coordinator\\u{202e} input",
+            "! Deploy escalated · Blocked on gate",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+        assert!(!text.contains("! Subagent cancelled ·"), "{text}");
+        assert!(!text.contains("! Zeus lost ·"), "{text}");
+        assert!(!text.contains("Ignored reason"), "{text}");
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(!text.contains('\u{202e}'), "{text}");
+
+        let color_of = |needle: &str, glyph: &str| {
+            let line = frame
+                .lines
+                .iter()
+                .find(|line| line.text.contains(needle))
+                .expect("notification row exists");
+            crate::terminal::cells(line, frame.width)
+                .into_iter()
+                .find(|(_, ch)| ch == glyph)
+                .and_then(|(style, _)| style.foreground_color)
+        };
+        assert_eq!(
+            color_of("ses_unknown asked a question", "?"),
+            Some(super::WARNING)
+        );
+        assert_eq!(color_of("Subagent cancelled", "!"), Some(super::WARNING));
+        assert_eq!(color_of("Zeus lost", "!"), Some(super::ERROR));
+        assert_eq!(color_of("Zeus reported progress", "↳"), Some(super::INFO));
+        assert_eq!(color_of("ses_worker_1 question", "?"), Some(super::WARNING));
+        assert_eq!(
+            color_of("ses_worker_2 escalated", "!"),
+            Some(super::WARNING)
+        );
     }
 }
