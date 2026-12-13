@@ -161,6 +161,8 @@ private final class Service {
     private var isolatedChannel = false
     private var isolatedPanel: ControlPanel?
     private var chooserUsed = false
+    private var choosing = false
+    private var attached = false
     private var profileUsed = false
 
     init(fence: InteractionFence, output: Output) {
@@ -170,7 +172,7 @@ private final class Service {
 
     func accept(_ command: Command) async {
         do {
-            if chooserUsed || profileUsed
+            if profileUsed || choosing
                 || isolatedChannel && command.operation != .confirmIsolated && command.operation != .bindIsolated {
                 throw Refusal.invalidRequest
             }
@@ -178,16 +180,22 @@ private final class Service {
             case .hello:
                 output.send(Response(id: command.id, generation: command.generation, state: "ok"))
             case .inventory:
+                guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
                 let labels = try await Task.detached { try WindowHost.inventory() }.value
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", targets: labels))
             case .choose:
+                guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
                 chooserUsed = true
+                choosing = true
+                defer { choosing = false }
                 let selected = await choose(command.choices)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", selected: selected))
             case .attach:
-                guard let target = command.target else { throw Refusal.invalidRequest }
+                guard !attached, binding == nil, let target = command.target else { throw Refusal.invalidRequest }
+                attached = true
                 try await attach(target, command: command)
             case .confirmIsolated:
+                guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
                 let consent = await confirmIsolated(command.isolated, generation: command.generation)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", consent: consent, candidateID: command.isolated?.candidateID))
             case .bindIsolated:
@@ -198,6 +206,7 @@ private final class Service {
                 }
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, candidateID: candidateID))
             case .confirmChromeProfile:
+                guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
                 profileUsed = true
                 let consent = await confirmProfile(command.profile)
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", consent: consent))
@@ -337,9 +346,7 @@ private final class Service {
 
     private func attach(_ target: InteractionTarget, command: Command) async throws {
         let description = try WindowHost.consentDescription(target)
-        guard AXIsProcessTrusted() || AXIsProcessTrustedWithOptions(
-            [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        ) else { throw Refusal.permissionMissing }
+        guard AXIsProcessTrusted() else { throw Refusal.permissionMissing }
         let lease = try fence.begin(target)
         let app = safeLabel(description.app)
         let title = safeLabel(description.title)

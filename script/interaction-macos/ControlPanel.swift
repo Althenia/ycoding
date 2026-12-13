@@ -6,6 +6,10 @@ private final class FirstMouseButton: NSButton {
 
 private final class BackgroundPanel: NSPanel {
     static let sharedSpaces: NSWindow.CollectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    static func activeScreen() -> NSScreen? {
+        let location = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { $0.frame.contains(location) }) ?? NSScreen.main ?? NSScreen.screens.first
+    }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
@@ -37,7 +41,7 @@ final class ControlPanel {
     private var visibilityWaiter: CheckedContinuation<Bool, Never>?
 
     init?(app: String, scope: String, stop: @escaping () -> Void, resume: @escaping () -> Void = {}) {
-        guard let screen = NSScreen.screens.first else { return nil }
+        guard let screen = BackgroundPanel.activeScreen() else { return nil }
         let visible = screen.visibleFrame.insetBy(dx: 16, dy: 16)
         guard visible.width >= 308, visible.height >= 52 else { return nil }
         let frame = NSRect(x: visible.maxX - 308, y: visible.maxY - 52, width: 308, height: 52)
@@ -48,6 +52,7 @@ final class ControlPanel {
         resumeButton = FirstMouseButton(title: "Resume", target: control, action: #selector(Control.resumed))
         panel = BackgroundPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .statusBar
+        panel.animationBehavior = .none
         panel.collectionBehavior = BackgroundPanel.sharedSpaces.union(.stationary)
         panel.hidesOnDeactivate = false
         panel.isMovable = false
@@ -157,7 +162,7 @@ final class WindowChooser: NSObject, NSWindowDelegate {
     private var expiry: Timer?
 
     init?(options: [(UUID, String)]) {
-        guard !options.isEmpty, let screen = NSScreen.screens.first else { return nil }
+        guard !options.isEmpty, let screen = BackgroundPanel.activeScreen() else { return nil }
         let area = screen.visibleFrame.insetBy(dx: 16, dy: 16)
         guard area.width >= 460, area.height >= 160 else { return nil }
         self.options = options
@@ -167,7 +172,8 @@ final class WindowChooser: NSObject, NSWindowDelegate {
         super.init()
 
         panel.title = "YCoding Window Control"
-        panel.level = .floating
+        panel.level = .statusBar
+        panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = BackgroundPanel.sharedSpaces
@@ -236,7 +242,7 @@ final class ChromeProfilePanel: NSObject, NSWindowDelegate {
     private var expiry: Timer?
 
     init?(_ request: ChromeProfileRequest) {
-        guard let screen = NSScreen.screens.first else { return nil }
+        guard let screen = BackgroundPanel.activeScreen() else { return nil }
         let area = screen.visibleFrame.insetBy(dx: 16, dy: 16)
         guard area.width >= 460, area.height >= 196 else { return nil }
         self.request = request
@@ -245,6 +251,7 @@ final class ChromeProfilePanel: NSObject, NSWindowDelegate {
         super.init()
         panel.title = "YCoding Chrome Profile"
         panel.level = .statusBar
+        panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = BackgroundPanel.sharedSpaces

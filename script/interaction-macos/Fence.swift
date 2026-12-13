@@ -305,6 +305,17 @@ enum WindowSafety {
         return CGPoint(x: frame.minX + 0.5 + (frame.width - 1) * CGFloat(positionPercent) / 100, y: frame.midY)
     }
 
+    static func sliderValue(min: Double, max: Double, percent: Int) throws -> Double? {
+        guard (0...100).contains(percent) else { throw Refusal.invalidRequest }
+        guard min.isFinite, max.isFinite, max > min else { return nil }
+        let span = max - min
+        guard span.isFinite else { return nil }
+        if percent == 0 { return min }
+        if percent == 100 { return max }
+        let value = min + span * Double(percent) / 100.0
+        return value.isFinite ? value : nil
+    }
+
     static func requireBackground(_ target: InteractionTarget, frontPID: Int32?) throws {
         guard let frontPID else { throw Refusal.unverified }
         guard frontPID != target.pid else { throw Refusal.userTakeover }
@@ -355,18 +366,27 @@ enum WindowSafety {
         throw after.utf8.elementsEqual(before.utf8) ? Refusal.foregroundRequired : Refusal.uncertain
     }
 
-    static func canPress(role: String, subrole: String, names: [String], enabled: Bool, actions: [String]) -> Bool {
-        guard enabled, actions.contains("AXPress"), !actions.contains("AXRaise"),
-              ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(role),
-              !["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].contains(subrole),
-              !names.isEmpty else { return false }
+    static func isWindowManagementControl(role: String, subrole: String, names: [String], actions: [String]) -> Bool {
+        if actions.contains("AXRaise") { return true }
+        if ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"].contains(subrole) { return true }
+        if role == "AXTextField" || role == "AXTextArea" { return false }
         let windowActions = ["bringtofront", "bringalltofront", "bringwindowtofront", "raisewindow", "activatewindow", "focuswindow",
                              "showwindow", "newwindow", "openwindow", "zoomwindow", "minimizewindow", "closewindow", "fullscreen",
                              "showinfinder", "revealinfinder", "openin", "switchdesktop", "movetospace", "movetodesktop"]
+        return names.contains { name in
+            let label = name.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
+            return ["activate", "raise", "focus"].contains(label) || windowActions.contains { label.contains($0) }
+        }
+    }
+
+    static func canPress(role: String, subrole: String, names: [String], enabled: Bool, actions: [String]) -> Bool {
+        guard enabled, actions.contains("AXPress"),
+              ["AXButton", "AXCheckBox", "AXRadioButton", "AXDisclosureTriangle"].contains(role),
+              !names.isEmpty,
+              !isWindowManagementControl(role: role, subrole: subrole, names: names, actions: actions) else { return false }
         return !names.contains { name in
             let label = name.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
-            return sensitive(role: role, description: name) || ["", "activate", "raise", "focus"].contains(label)
-                || windowActions.contains { label.contains($0) }
+            return sensitive(role: role, description: name) || label.isEmpty
         }
     }
 }

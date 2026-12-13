@@ -2,6 +2,42 @@ import AppKit
 import ApplicationServices
 
 enum BackgroundInput {
+    private final class EventSequence: @unchecked Sendable {
+        static let shared = EventSequence()
+        private let lock = NSLock()
+        private var counter: Int64 = 0
+
+        func next() -> Int64 {
+            lock.withLock {
+                counter = counter == Int64.max ? 1 : counter + 1
+                return counter
+            }
+        }
+    }
+
+    private enum CursorSuppression {
+        typealias MainConnection = @convention(c) () -> Int32
+        typealias SetCursorUpdates = @convention(c) (Int32, Bool) -> Int32
+
+        static let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        static let mainConnection: MainConnection? = library.flatMap { dlsym($0, "CGSMainConnectionID") }.map { unsafeBitCast($0, to: MainConnection.self) }
+        static let setCursorUpdates: SetCursorUpdates? = library.flatMap { dlsym($0, "CGSSetCursorUpdatesFromBackground") }.map { unsafeBitCast($0, to: SetCursorUpdates.self) }
+
+        static func suppress(for target: InteractionTarget, _ body: () throws -> Void) throws {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
+                try body()
+                return
+            }
+            let connection = mainConnection?() ?? 0
+            let applied = connection != 0 && setCursorUpdates != nil
+            if applied { _ = setCursorUpdates?(connection, false) }
+            defer {
+                if applied { _ = setCursorUpdates?(connection, true) }
+            }
+            try body()
+        }
+    }
+
     static func perform(_ action: String, target: InteractionTarget, window: AXUIElement, element: AXUIElement,
                         bounds: CGRect, frame: CGRect, destination: CGPoint?, key: String?,
                         admit: () throws -> Void, verify: () throws -> Void) throws {
@@ -18,7 +54,9 @@ enum BackgroundInput {
         let focus = Focus(target: target, app: app, window: window, element: element, bounds: bounds, frame: frame,
             frontPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
             bound: {
-                !running.isTerminated && !running.isActive && !running.isHidden && windowID(window) == target.windowID
+                !running.isTerminated && !running.isActive && !running.isHidden
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid
+                    && windowID(window) == target.windowID
                     && (try? axFrame(window)) == bounds && (try? axFrame(element)) == frame
             }, read: attribute, hit: { point in
                 var found: AXUIElement?
@@ -29,7 +67,9 @@ enum BackgroundInput {
                 return AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &flag) == .success && flag.boolValue
             }, select: { range in
                 AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, range) == .success
-            }, prepare: prepareBackgroundPost)
+            }, prepare: prepareBackgroundPost, suppressCursor: { body in
+                try CursorSuppression.suppress(for: target, body)
+            })
         try focus.perform(action, destination: destination, key: key, admit: admit, verify: verify)
     }
 
@@ -47,6 +87,7 @@ enum BackgroundInput {
         let writable: () -> Bool
         let select: (AXValue) -> Bool
         let prepare: (CGEvent, pid_t, CGWindowID, CGPoint) -> (() -> Void)?
+        let suppressCursor: (() throws -> Void) throws -> Void
 
         private func matches(_ node: AXUIElement, _ name: String, _ expected: AXUIElement) -> Bool {
             guard let value = read(node, name), CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
@@ -97,13 +138,14 @@ enum BackgroundInput {
             default: throw Refusal.foregroundRequired
             }
             guard let source = CGEventSource(stateID: .privateState) else { throw Refusal.foregroundRequired }
+            let eventNumber = EventSequence.shared.next()
             func pointer(_ type: CGEventType, at point: CGPoint) throws -> () -> Void {
                 let local = CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY)
                 guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else {
                     throw Refusal.foregroundRequired
                 }
                 event.flags = []
-                event.setIntegerValueField(.mouseEventNumber, value: 3)
+                event.setIntegerValueField(.mouseEventNumber, value: eventNumber)
                 event.setIntegerValueField(.mouseEventClickState, value: 1)
                 event.setIntegerValueField(.mouseEventSubtype, value: 3)
                 guard let post = prepare(event, target.pid, target.windowID, local) else { throw Refusal.foregroundRequired }
@@ -118,19 +160,21 @@ enum BackgroundInput {
             }
             guard frontPID() == front else { throw Refusal.foregroundRequired }
             try admit()
-            down()
-            do {
-                if let drag {
+            try suppressCursor {
+                down()
+                do {
+                    if let drag {
+                        try check()
+                        drag.move()
+                        release = drag.up
+                    }
                     try check()
-                    drag.move()
-                    release = drag.up
+                } catch {
+                    if error as? Refusal == .stopped, intact() { release() }
+                    throw Refusal.uncertain
                 }
-                try check()
-            } catch {
-                if error as? Refusal == .stopped, intact() { release() }
-                throw Refusal.uncertain
+                release()
             }
-            release()
             guard intact() else { throw Refusal.uncertain }
         }
 

@@ -259,25 +259,7 @@ async fn run(launch: Launch) -> Result<(), ExecutorError> {
                 .executable
                 .to_str()
                 .ok_or_else(|| error("Invalid Chrome executable path"))?,
-            [
-                "--headless=new".to_owned(),
-                format!("--user-data-dir={}", root.join("profile").display()),
-                "--remote-debugging-pipe".into(),
-                "--use-mock-keychain".into(),
-                "--no-first-run".into(),
-                "--no-default-browser-check".into(),
-                "--disable-background-networking".into(),
-                "--disable-component-update".into(),
-                "--disable-sync".into(),
-                "--disable-extensions".into(),
-                "--disable-breakpad".into(),
-                "--disable-external-intent-requests".into(),
-                "--disable-popup-blocking".into(),
-                "--deny-permission-prompts".into(),
-                "--renderer-process-limit=1".into(),
-                "--metrics-recording-only".into(),
-                "about:blank".into(),
-            ],
+            chrome::isolated_launch_args(&root.join("profile")),
         );
         command.stdin = process::Input::Ignore;
         command.stdout = process::Output::Ignore;
@@ -852,13 +834,28 @@ mod tests {
                 "--headless=new",
                 "--remote-debugging-pipe",
                 "--use-mock-keychain",
-                "--deny-permission-prompts",
+                "--password-store=basic",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-service-autorun",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
                 "--disable-extensions",
+                "--disable-breakpad",
                 "--disable-external-intent-requests",
                 "--disable-popup-blocking",
+                "--deny-permission-prompts",
+                "--disable-prompt-on-repost",
+                "--disable-hang-monitor",
+                "--disable-features=MediaRouter,DialMediaRouteProvider",
+                "--mute-audio",
+                "--window-position=-32000,-32000",
+                "--renderer-process-limit=1",
+                "--metrics-recording-only",
                 "about:blank",
             ] {
-                assert!(args.contains(&json!(flag)));
+                assert!(args.contains(&json!(flag)), "missing launch flag {flag}");
             }
             assert_eq!(
                 owner

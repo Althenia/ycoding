@@ -122,6 +122,105 @@ struct WindowSafetyTests {
         check(cleared == nil, "Kept stale pointer after takeover")
         fence.stop(lease)
         do { try fence.check(lease, target: target); check(false, "Ignored Stop") } catch Refusal.stopped {}
+
+        check(try WindowSafety.sliderValue(min: 0, max: 100, percent: 0) == 0.0, "Wrong 0% slider value")
+        check(try WindowSafety.sliderValue(min: 0, max: 100, percent: 50) == 50.0, "Wrong 50% slider value")
+        check(try WindowSafety.sliderValue(min: 0, max: 100, percent: 100) == 100.0, "Wrong 100% slider value")
+        check(try WindowSafety.sliderValue(min: -50, max: 50, percent: 25) == -25.0, "Wrong signed slider value")
+        check(try WindowSafety.sliderValue(min: 0, max: 1, percent: 33) == 0.33, "Wrong unit slider value")
+        for (low, high) in [(10.0, 10.0), (20.0, 10.0), (.nan, 10.0), (0.0, .nan), (-.infinity, 10.0), (0.0, .infinity),
+                            (-Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude)] {
+            check(try WindowSafety.sliderValue(min: low, max: high, percent: 50) == nil, "Accepted invalid slider range (\(low), \(high))")
+        }
+        for percent in [-1, 101] {
+            do { _ = try WindowSafety.sliderValue(min: 0, max: 100, percent: percent); check(false, "Accepted invalid slider percent \(percent)") }
+            catch Refusal.invalidRequest {}
+        }
+
+        func testSlider(min: Double = 0, max: Double = 100, percent: Int = 75, observed: Double? = 20,
+                        before: Double? = 20, after: Double?, expected: Refusal? = nil, writes: Int = 1) throws {
+            var sent: [Double] = []
+            var reads = 0
+            do {
+                try WindowHost.setSliderValue(min: min, max: max, percent: percent, observed: observed, read: {
+                    reads += 1
+                    return sent.isEmpty ? before : after
+                }, write: { value in
+                    sent.append(value)
+                })
+                check(expected == nil, "Reported slider success despite \(String(describing: expected))")
+            } catch let error as Refusal {
+                check(error == expected, "Unexpected slider error: \(error) (expected \(String(describing: expected)))")
+            }
+            check(sent.count == writes, "Wrong slider write count: \(sent.count) (expected \(writes))")
+            if writes == 1, let targetValue = try WindowSafety.sliderValue(min: min, max: max, percent: percent) {
+                check(abs(sent[0] - targetValue) <= 1e-12, "Wrong slider target written: \(sent[0]) vs \(targetValue)")
+            }
+        }
+        try testSlider(after: 75.0)
+        try testSlider(min: 0, max: 1, percent: 33, observed: 0.1, before: 0.1, after: Double(Float(0.33)))
+        try testSlider(percent: 50, observed: 50, before: 50, after: 50)
+        try testSlider(after: 20.0, expected: .foregroundRequired)
+        try testSlider(after: 45.0, expected: .uncertain)
+        try testSlider(after: nil, expected: .uncertain)
+        try testSlider(after: .nan, expected: .uncertain)
+        try testSlider(observed: 10, before: 20, after: 75, expected: .staleRevision, writes: 0)
+        try testSlider(observed: 20, before: nil, after: 75, expected: .staleRevision, writes: 0)
+
+        check(WindowSafety.isWindowManagementControl(role: "AXButton", subrole: "", names: ["Refresh"], actions: ["AXPress", "AXRaise"]),
+              "Allowed AXRaise control")
+        check(WindowSafety.isWindowManagementControl(role: "AXSlider", subrole: "", names: ["Volume"], actions: ["AXRaise"]),
+              "Allowed AXRaise slider")
+        check(WindowSafety.isWindowManagementControl(role: "AXButton", subrole: "AXCloseButton", names: ["Close"], actions: ["AXPress"]),
+              "Allowed window close button")
+        check(WindowSafety.isWindowManagementControl(role: "AXButton", subrole: "", names: ["Bring All to Front"], actions: ["AXPress"]),
+              "Allowed window-management label")
+        check(!WindowSafety.isWindowManagementControl(role: "AXSlider", subrole: "", names: ["Volume"], actions: ["AXIncrement"]),
+              "Rejected ordinary slider")
+        check(!WindowSafety.isWindowManagementControl(role: "AXTextField", subrole: "", names: ["Focus"], actions: []),
+              "Rejected ordinary text field")
+
+        var dispatchTrace: [String] = []
+        try WindowHost.dispatchAX(target, verifyTarget: { dispatchTrace.append("verifyTarget") }, controlSafe: {
+            dispatchTrace.append("controlSafe"); return true
+        }, frontPID: { 43 }, admit: { dispatchTrace.append("admit") }, verify: { dispatchTrace.append("verify") }, action: {
+            dispatchTrace.append("action"); return .success
+        })
+        check(dispatchTrace == ["verifyTarget", "controlSafe", "verify", "admit", "action", "verify"],
+              "Wrong dispatchAX order: \(dispatchTrace)")
+
+        var unsafeAdmitted = false
+        do {
+            try WindowHost.dispatchAX(target, verifyTarget: {}, controlSafe: { false }, frontPID: { 43 },
+                                      admit: { unsafeAdmitted = true }, verify: {}, action: { .success })
+            check(false, "Dispatched unsafe control")
+        } catch Refusal.unsupported {}
+        check(!unsafeAdmitted, "Admitted unsafe control")
+
+        var preVerifyAdmitted = false
+        do {
+            try WindowHost.dispatchAX(target, verifyTarget: {}, controlSafe: { true }, frontPID: { 43 },
+                                      admit: { preVerifyAdmitted = true }, verify: { throw Refusal.foregroundRequired }, action: { .success })
+            check(false, "Admitted despite failed pre-verify")
+        } catch Refusal.foregroundRequired {}
+        check(!preVerifyAdmitted, "Admitted after pre-verify failure")
+
+        var postVerifyCalls = 0
+        do {
+            try WindowHost.dispatchAX(target, verifyTarget: {}, controlSafe: { true }, frontPID: { 43 }, admit: {}, verify: {
+                postVerifyCalls += 1
+                if postVerifyCalls == 2 { throw Refusal.userTakeover }
+            }, action: { .success })
+            check(false, "Accepted failed post-verify")
+        } catch Refusal.uncertain {}
+        check(postVerifyCalls == 2, "Expected verify before and after action")
+
+        do {
+            try WindowHost.dispatchAX(target, verifyTarget: {}, controlSafe: { true }, frontPID: { 43 }, admit: {}, verify: {},
+                                      action: { .attributeUnsupported })
+            check(false, "Accepted unsupported attribute")
+        } catch Refusal.foregroundRequired {}
+
         if failures > 0 { exit(1) }
     }
 }

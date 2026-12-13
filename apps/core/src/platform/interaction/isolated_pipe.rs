@@ -32,18 +32,7 @@ impl Pipe {
         directory.create(&root).map_err(|_| Error("unavailable"))?;
         let mut command = process::Command::new(
             executable.to_string_lossy(),
-            [
-                "--headless=new".into(),
-                format!("--user-data-dir={}", root.display()),
-                "--remote-debugging-pipe".into(),
-                "--no-first-run".into(),
-                "--no-default-browser-check".into(),
-                "--disable-extensions".into(),
-                "--disable-background-networking".into(),
-                "--disable-component-update".into(),
-                "--disable-sync".into(),
-                "about:blank".into(),
-            ],
+            crate::platform::browser::chrome::isolated_launch_args(&root),
         );
         command.stdin = process::Input::Ignore;
         command.stdout = process::Output::Ignore;
@@ -192,6 +181,131 @@ impl Drop for Pipe {
         let _ = self.cancel.send_replace(true);
         if let Some(task) = self.task.get_mut().take() {
             task.detach();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Pipe, uuid, watch};
+    use serde_json::{Value, json};
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+
+    struct Fixture {
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-isolated-pipe-test-{}",
+                uuid().expect("uuid")
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let script = root.join("chrome");
+            std::fs::write(
+                &script,
+                concat!(
+                    "#!/usr/bin/env python3\n",
+                    "import json, os, pathlib, sys\n",
+                    "if '--fixture-ready' in sys.argv:\n",
+                    "    sys.exit(0)\n",
+                    "base = pathlib.Path(__file__).parent\n",
+                    "tmp = base / 'record.tmp'\n",
+                    "tmp.write_text(json.dumps({'args': sys.argv[1:]}))\n",
+                    "os.replace(tmp, base / 'record')\n",
+                    "with os.fdopen(3, 'rb', buffering=0) as reader:\n",
+                    "    reader.read()\n",
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let ready = (0..2000).any(|_| {
+                match std::process::Command::new(&script)
+                    .arg("--fixture-ready")
+                    .status()
+                {
+                    Err(failure) if failure.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        false
+                    }
+                    status => {
+                        assert!(status.unwrap().success());
+                        true
+                    }
+                }
+            });
+            assert!(ready, "fixture script stayed busy");
+            Self { root }
+        }
+
+        fn executable(&self) -> PathBuf {
+            self.root.join("chrome")
+        }
+
+        fn record(&self) -> Option<Value> {
+            let bytes = std::fs::read(self.root.join("record")).ok()?;
+            serde_json::from_slice(&bytes).ok()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[compio::test]
+    async fn launch_emits_every_non_disruption_flag_and_cleans_up_profile() {
+        let fixture = Fixture::new();
+        let (_cancel, outer) = watch::channel(false);
+        let pipe = Pipe::launch(&fixture.executable(), outer).await.unwrap();
+        let record = crate::exec::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = fixture.record() {
+                    return record;
+                }
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fixture did not record launch args");
+        pipe.close().await.unwrap();
+
+        let args = record["args"].as_array().unwrap();
+        let user_data_dir = args
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|arg| arg.strip_prefix("--user-data-dir="))
+            .expect("missing --user-data-dir flag");
+        assert!(!PathBuf::from(user_data_dir).exists());
+
+        for flag in [
+            "--headless=new",
+            "--remote-debugging-pipe",
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--no-service-autorun",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-breakpad",
+            "--disable-external-intent-requests",
+            "--disable-popup-blocking",
+            "--deny-permission-prompts",
+            "--disable-prompt-on-repost",
+            "--disable-hang-monitor",
+            "--disable-features=MediaRouter,DialMediaRouteProvider",
+            "--mute-audio",
+            "--window-position=-32000,-32000",
+            "--renderer-process-limit=1",
+            "--metrics-recording-only",
+            "about:blank",
+        ] {
+            assert!(args.contains(&json!(flag)), "missing launch flag {flag}");
         }
     }
 }

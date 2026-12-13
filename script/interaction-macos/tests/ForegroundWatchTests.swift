@@ -2,6 +2,17 @@ import AppKit
 
 @main
 struct ForegroundWatchTests {
+    private final class SyntheticApplication: NSRunningApplication, @unchecked Sendable {
+        private let syntheticPID: pid_t
+
+        init(_ pid: pid_t) {
+            self.syntheticPID = pid
+            super.init()
+        }
+
+        override var processIdentifier: pid_t { syntheticPID }
+    }
+
     static func main() async throws {
         let target = InteractionTarget(pid: 42, started: "100:21", bundleID: "local.synthetic.Editor", windowID: 7)
         let center = NotificationCenter()
@@ -67,5 +78,66 @@ struct ForegroundWatchTests {
         precondition(pixels.colorAt(x: 31, y: 75)!.alphaComponent > 0.9)
         precondition(pixels.colorAt(x: 31, y: 25)!.alphaComponent == 0)
         precondition(pixels.colorAt(x: 25, y: 75)!.alphaComponent == 0)
+
+        do {
+            try await perform { admit in
+                center.post(name: NSWorkspace.didUnhideApplicationNotification, object: nil,
+                            userInfo: [NSWorkspace.applicationUserInfoKey: SyntheticApplication(99)])
+                try admit()
+            }
+            fatalError("Admitted after another app unhid")
+        } catch Refusal.foregroundRequired {}
+        precondition(admissions == 4)
+
+        let unhideTarget = InteractionTarget(pid: 77, started: "200:1", bundleID: "local.synthetic.Hidden", windowID: 19)
+        let unhideCenter = NotificationCenter()
+        let unhideFront: Int32 = 78
+        let unhideWork = DesktopScene.Window(id: 21, pid: unhideFront, frame: frame)
+        let unhideBg = DesktopScene.Window(id: 19, pid: unhideTarget.pid, frame: frame)
+        var unhideAdmissions = 0
+        let unhideWatch = ForegroundWatch(unhideTarget, center: unhideCenter) { target, epoch in
+            try WindowSafety.requireBackground(target, frontPID: unhideFront)
+            return DesktopScene(target: target, front: unhideFront, epoch: epoch, windows: [unhideWork, unhideBg])
+        }
+        func performUnhide(_ input: @escaping (() throws -> Void) throws -> Void) async throws {
+            try await unhideWatch.perform(admit: { unhideAdmissions += 1 }, check: {}) { admit, _ in try input(admit) }
+        }
+        try await performUnhide { try $0() }
+        precondition(unhideAdmissions == 1)
+
+        let targetApp = SyntheticApplication(unhideTarget.pid)
+        unhideCenter.post(name: NSWorkspace.didUnhideApplicationNotification, object: nil,
+                          userInfo: [NSWorkspace.applicationUserInfoKey: targetApp])
+        precondition(unhideWatch.idlePause() == .userTakeover)
+        do { try await performUnhide { try $0() }; fatalError("Acted after target app unhid while idle") } catch Refusal.userTakeover {}
+        precondition(unhideAdmissions == 1)
+
+        unhideWatch.reset()
+        try await performUnhide { try $0() }
+        precondition(unhideAdmissions == 2)
+
+        do {
+            try await performUnhide { admit in
+                unhideCenter.post(name: NSWorkspace.didUnhideApplicationNotification, object: nil,
+                                  userInfo: [NSWorkspace.applicationUserInfoKey: targetApp])
+                try admit()
+            }
+            fatalError("Admitted after target app unhid mid-action")
+        } catch Refusal.userTakeover {}
+        precondition(unhideAdmissions == 2)
+        precondition(unhideWatch.idlePause() == .userTakeover)
+
+        unhideWatch.reset()
+        do {
+            try await performUnhide { admit in
+                try admit()
+                unhideCenter.post(name: NSWorkspace.didUnhideApplicationNotification, object: nil,
+                                  userInfo: [NSWorkspace.applicationUserInfoKey: targetApp])
+            }
+            fatalError("Missed target app unhiding after admission")
+        } catch Refusal.uncertain {}
+        precondition(unhideAdmissions == 3)
+        precondition(unhideWatch.idlePause() == .userTakeover)
+        do { try await performUnhide { try $0() }; fatalError("Continued after post-admit target unhide") } catch Refusal.userTakeover {}
     }
 }

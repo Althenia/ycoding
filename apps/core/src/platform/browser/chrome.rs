@@ -89,3 +89,73 @@ pub(super) async fn version(
         major.parse().ok()
     })
 }
+
+#[cfg(any(unix, test))]
+pub(crate) fn isolated_launch_args(user_data_dir: &Path) -> Vec<String> {
+    vec![
+        "--headless=new".into(),
+        format!("--user-data-dir={}", user_data_dir.display()),
+        "--remote-debugging-pipe".into(),
+        "--use-mock-keychain".into(),
+        "--password-store=basic".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--no-service-autorun".into(),
+        "--disable-background-networking".into(),
+        "--disable-component-update".into(),
+        "--disable-sync".into(),
+        "--disable-extensions".into(),
+        "--disable-breakpad".into(),
+        "--disable-external-intent-requests".into(),
+        "--disable-popup-blocking".into(),
+        "--deny-permission-prompts".into(),
+        "--disable-prompt-on-repost".into(),
+        "--disable-hang-monitor".into(),
+        "--disable-features=MediaRouter,DialMediaRouteProvider".into(),
+        "--mute-audio".into(),
+        "--window-position=-32000,-32000".into(),
+        "--renderer-process-limit=1".into(),
+        "--metrics-recording-only".into(),
+        "about:blank".into(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::isolated_launch_args;
+    use std::path::Path;
+
+    #[test]
+    fn isolated_launch_args_include_profile_and_every_non_disruption_flag() {
+        let args = isolated_launch_args(Path::new("/tmp/ycoding-profile"));
+        assert_eq!(
+            args,
+            [
+                "--headless=new",
+                "--user-data-dir=/tmp/ycoding-profile",
+                "--remote-debugging-pipe",
+                "--use-mock-keychain",
+                "--password-store=basic",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-service-autorun",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-extensions",
+                "--disable-breakpad",
+                "--disable-external-intent-requests",
+                "--disable-popup-blocking",
+                "--deny-permission-prompts",
+                "--disable-prompt-on-repost",
+                "--disable-hang-monitor",
+                "--disable-features=MediaRouter,DialMediaRouteProvider",
+                "--mute-audio",
+                "--window-position=-32000,-32000",
+                "--renderer-process-limit=1",
+                "--metrics-recording-only",
+                "about:blank",
+            ]
+        );
+    }
+}

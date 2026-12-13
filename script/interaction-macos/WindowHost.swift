@@ -99,6 +99,7 @@ enum WindowHost {
         let actions: [String: AXUIElement]
         let frames: [String: CGRect]
         let textValues: [String: String]
+        let sliderValues: [String: Double]
         let scrollbars: [AXUIElement]
         let bounds: CGRect
     }
@@ -117,6 +118,7 @@ enum WindowHost {
         var actions: [String: AXUIElement] = [:]
         var frames: [String: CGRect] = [:]
         var textValues: [String: String] = [:]
+        var sliderValues: [String: Double] = [:]
         var scrollbars: [AXUIElement] = []
         let fingerprint = JSONEncoder()
         fingerprint.outputFormatting = [.sortedKeys]
@@ -155,7 +157,8 @@ enum WindowHost {
                 textValues[id] = value
                 hash.update(data: try fingerprint.encode(value))
             }
-            let slider = role == kAXSliderRole && enabled && !name.isEmpty && !advertised.contains(kAXRaiseAction)
+            let slider = role == kAXSliderRole && enabled && !name.isEmpty
+                && !WindowSafety.isWindowManagementControl(role: role, subrole: subrole, names: names, actions: advertised)
                 && attribute(element, kAXOrientationAttribute) as? String == kAXHorizontalOrientationValue
             if (!allowed.isEmpty || slider), let frame = try? axFrame(element), details.1.contains(frame) {
                 frames[id] = frame
@@ -171,6 +174,7 @@ enum WindowHost {
                 }
                 if slider, let value = attribute(element, kAXValueAttribute) as? NSNumber, value.doubleValue.isFinite {
                     allowed.append("drag")
+                    sliderValues[id] = value.doubleValue
                     hash.update(data: try fingerprint.encode(value.doubleValue))
                 }
             }
@@ -200,7 +204,7 @@ enum WindowHost {
         try verifyTarget(target)
         let revision = hash.finalize().map { String(format: "%02x", $0) }.joined()
         return Snapshot(result: WindowRead(revision: revision, controls: controls), root: root, actions: actions, frames: frames, textValues: textValues,
-                        scrollbars: scrollbars, bounds: details.1)
+                        sliderValues: sliderValues, scrollbars: scrollbars, bounds: details.1)
     }
 
     static func observe(_ target: InteractionTarget) throws -> WindowRead {
@@ -217,6 +221,53 @@ enum WindowHost {
         return control.label
     }
 
+    static func setSliderValue(min: Double, max: Double, percent: Int, observed: Double? = nil,
+                               read: () -> Double?, write: (Double) throws -> Void) throws {
+        guard let target = try WindowSafety.sliderValue(min: min, max: max, percent: percent) else {
+            throw Refusal.foregroundRequired
+        }
+        let tolerance = Swift.max(1e-6, (max - min) * 1e-4)
+        guard let before = read(), before.isFinite else { throw Refusal.staleRevision }
+        if let observed, !observed.isFinite || abs(before - observed) > tolerance {
+            throw Refusal.staleRevision
+        }
+        try write(target)
+        guard let after = read(), after.isFinite else { throw Refusal.uncertain }
+        if abs(after - target) <= tolerance { return }
+        throw abs(after - before) <= tolerance ? Refusal.foregroundRequired : Refusal.uncertain
+    }
+
+    static func dispatchAX(_ target: InteractionTarget,
+                           verifyTarget: () throws -> Void,
+                           controlSafe: () -> Bool,
+                           frontPID: () -> pid_t?,
+                           admit: () throws -> Void,
+                           verify: () throws -> Void,
+                           action: () -> AXError) throws {
+        try verifyTarget()
+        guard controlSafe() else { throw Refusal.unsupported }
+        let front = frontPID()
+        try WindowSafety.requireBackground(target, frontPID: front)
+        try verify()
+        try admit()
+        let status = action()
+        guard frontPID() == front else { throw Refusal.uncertain }
+        do { try verify() } catch { throw Refusal.uncertain }
+        guard ![.actionUnsupported, .attributeUnsupported, .notImplemented].contains(status) else { throw Refusal.foregroundRequired }
+        guard status == .success else { throw Refusal.uncertain }
+    }
+
+    private static func controlIsSafe(_ element: AXUIElement) -> Bool {
+        let role = attribute(element, kAXRoleAttribute) as? String ?? ""
+        let subrole = attribute(element, kAXSubroleAttribute) as? String ?? ""
+        let names = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute, "AXPlaceholderValue"]
+            .compactMap { attribute(element, $0) as? String }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        var available: CFArray?
+        let actions = AXUIElementCopyActionNames(element, &available) == .success ? available as? [String] ?? [] : []
+        return !WindowSafety.isWindowManagementControl(role: role, subrole: subrole, names: names, actions: actions)
+    }
+
     static func perform(_ target: InteractionTarget, revision: String, controlID: String?, action: String, text: String?, deltaY: Int?,
                         positionPercent: Int?, key: String?, confirmed: Bool, admit: () throws -> Void, verify: () throws -> Void) throws -> CGPoint? {
         let state = try snapshot(target)
@@ -228,7 +279,9 @@ enum WindowHost {
                   let current = attribute(bar, kAXValueAttribute) as? NSNumber,
                   current.doubleValue.isFinite, (0...1).contains(current.doubleValue) else { throw Refusal.unsupported }
             let next = min(1, max(0, current.doubleValue + Double(deltaY) / 1_000))
-            try send(target, admit: admit) { AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next)) }
+            try send(target, element: bar, admit: admit, verify: verify) {
+                AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
+            }
             return nil
         }
         guard deltaY == nil, let controlID, let control = state.result.controls.first(where: { $0.id == controlID }),
@@ -239,17 +292,40 @@ enum WindowHost {
             guard let observed = state.textValues[controlID] else { throw Refusal.unverified }
             try WindowSafety.replaceText(role: control.role, label: control.label, observed: observed, value: value, confirmed: confirmed,
                 read: { attribute(element, kAXValueAttribute) as? String }) { replacement in
-                try send(target, admit: admit) { AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, replacement as CFString) }
+                try send(target, element: element, admit: admit, verify: verify) {
+                    AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, replacement as CFString)
+                }
             }
             return nil
         }
         guard text == nil, confirmed else { throw Refusal.confirmationRequired }
         if action == "press" {
-            try send(target, admit: admit) { AXUIElementPerformAction(element, kAXPressAction as CFString) }
+            try send(target, element: element, admit: admit, verify: verify) {
+                AXUIElementPerformAction(element, kAXPressAction as CFString)
+            }
             return nil
         }
         guard let frame = state.frames[controlID] else { throw Refusal.foregroundRequired }
         let destination = try WindowSafety.destination(in: frame, positionPercent: positionPercent)
+        if action == "drag", control.role == kAXSliderRole, let percent = positionPercent {
+            var writable = DarwinBoolean(false)
+            let settable = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &writable) == .success && writable.boolValue
+            if settable,
+               let minNumber = attribute(element, kAXMinValueAttribute) as? NSNumber,
+               let maxNumber = attribute(element, kAXMaxValueAttribute) as? NSNumber,
+               try WindowSafety.sliderValue(min: minNumber.doubleValue, max: maxNumber.doubleValue, percent: percent) != nil {
+                try setSliderValue(min: minNumber.doubleValue, max: maxNumber.doubleValue, percent: percent,
+                                   observed: state.sliderValues[controlID],
+                                   read: { (attribute(element, kAXValueAttribute) as? NSNumber)?.doubleValue }) { value in
+                    try send(target, element: element, admit: admit, verify: verify) {
+                        AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, NSNumber(value: value))
+                    }
+                }
+                let cursor = destination ?? CGPoint(x: frame.midX, y: frame.midY)
+                return CGPoint(x: (cursor.x - state.bounds.minX) / state.bounds.width, y: (cursor.y - state.bounds.minY) / state.bounds.height)
+            }
+        }
+        guard controlIsSafe(element) else { throw Refusal.unsupported }
         try BackgroundInput.perform(action, target: target, window: state.root, element: element, bounds: state.bounds,
                                     frame: frame, destination: destination, key: key, admit: admit, verify: verify)
         guard action != "key" else { return nil }
@@ -257,15 +333,15 @@ enum WindowHost {
         return CGPoint(x: (cursor.x - state.bounds.minX) / state.bounds.width, y: (cursor.y - state.bounds.minY) / state.bounds.height)
     }
 
-    private static func send(_ target: InteractionTarget, admit: () throws -> Void, action: () -> AXError) throws {
-        try verifyTarget(target)
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        try WindowSafety.requireBackground(target, frontPID: front)
-        try admit()
-        let status = action()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == front else { throw Refusal.uncertain }
-        guard ![.actionUnsupported, .attributeUnsupported, .notImplemented].contains(status) else { throw Refusal.foregroundRequired }
-        guard status == .success else { throw Refusal.uncertain }
+    private static func send(_ target: InteractionTarget, element: AXUIElement, admit: () throws -> Void,
+                             verify: () throws -> Void, action: () -> AXError) throws {
+        try dispatchAX(target,
+                       verifyTarget: { try verifyTarget(target) },
+                       controlSafe: { controlIsSafe(element) },
+                       frontPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+                       admit: admit,
+                       verify: verify,
+                       action: action)
     }
 
     static func previewSize(_ size: CGSize) -> CGSize? {

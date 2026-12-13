@@ -17,7 +17,11 @@ final class ForegroundWatch: @unchecked Sendable {
         self.target = target
         self.center = center
         self.read = read
-        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+        for name in [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+        ] {
             observers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] notification in
                 guard let self else { return }
                 let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication

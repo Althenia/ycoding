@@ -118,24 +118,35 @@ impl Launcher for LaunchServices {
                     "Native computer helper signature verification failed",
                 ));
             }
-            let mut open_args = vec![
-                OsString::from("-n"),
-                OsString::from("-g"),
-                OsString::from("-a"),
-                application.as_os_str().to_owned(),
-                OsString::from("--args"),
-                OsString::from("--computer-control"),
-                request.as_os_str().to_owned(),
-            ];
-            if let Some(response) = response {
-                open_args.push(response.as_os_str().to_owned());
-            }
+            let open_args = launch_open_args(application, request, response);
             if run_status_with_timeout("/usr/bin/open", open_args, Duration::from_secs(10)).await {
                 return Ok(());
             }
             Err(failure("Native computer helper launch failed"))
         })
     }
+}
+
+fn launch_open_args(
+    application: &Path,
+    request: &Path,
+    response: Option<&Path>,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut open_args = vec![
+        OsString::from("-n"),
+        OsString::from("-g"),
+        OsString::from("-j"),
+        OsString::from("-a"),
+        application.as_os_str().to_owned(),
+        OsString::from("--args"),
+        OsString::from("--computer-control"),
+        request.as_os_str().to_owned(),
+    ];
+    if let Some(response) = response {
+        open_args.push(response.as_os_str().to_owned());
+    }
+    open_args
 }
 
 enum ServiceCommand {
@@ -1006,4 +1017,46 @@ fn validate_windows(windows: &Value) -> Result<(), ()> {
         validate_frame(window.get("bounds").ok_or(())?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn launch_services_starts_computer_control_hidden_and_non_activating() {
+        let app = Path::new("/Applications/YCoding Interaction.app");
+        let request = Path::new("/tmp/service.json");
+        let response = Path::new("/tmp/response.json");
+
+        assert_eq!(
+            launch_open_args(app, request, None),
+            vec![
+                OsString::from("-n"),
+                OsString::from("-g"),
+                OsString::from("-j"),
+                OsString::from("-a"),
+                OsString::from("/Applications/YCoding Interaction.app"),
+                OsString::from("--args"),
+                OsString::from("--computer-control"),
+                OsString::from("/tmp/service.json"),
+            ]
+        );
+
+        assert_eq!(
+            launch_open_args(app, request, Some(response)),
+            vec![
+                OsString::from("-n"),
+                OsString::from("-g"),
+                OsString::from("-j"),
+                OsString::from("-a"),
+                OsString::from("/Applications/YCoding Interaction.app"),
+                OsString::from("--args"),
+                OsString::from("--computer-control"),
+                OsString::from("/tmp/service.json"),
+                OsString::from("/tmp/response.json"),
+            ]
+        );
+    }
 }

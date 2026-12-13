@@ -71,6 +71,14 @@ pub struct Adapter {
 struct Offer {
     request: Value,
     windows: HashMap<String, (Value, Value)>,
+    link: Option<Arc<Link>>,
+}
+impl Drop for Offer {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.take() {
+            link.close();
+        }
+    }
 }
 struct Claim {
     target: Value,
@@ -241,6 +249,8 @@ impl Adapter {
                                 return;
                             };
                             let choice = request.clone();
+                            let cleanup = adapter.clone();
+                            let candidate_id = id.clone();
                             native
                                 .consent(&request, scoped, move |targets, scoped| async move {
                                     let selected = adapter
@@ -254,6 +264,7 @@ impl Adapter {
                                     adapter.approve(&id, &selected, scoped).await
                                 })
                                 .await;
+                            cleanup.discard_offer(&candidate_id).await;
                         });
                         if let Some(adapter) = weak.upgrade() {
                             adapter
@@ -424,18 +435,44 @@ impl Adapter {
             })
         })
     }
+    async fn discard_offer(&self, candidate: &str) {
+        let link = self
+            .offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(candidate)
+            .and_then(|mut offer| offer.link.take());
+        if let Some(link) = link {
+            link.close();
+            let _ = link.join().await;
+        }
+    }
+    async fn take_or_start(
+        self: &Arc<Self>,
+        cached: Option<Arc<Link>>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Arc<Link>, Error> {
+        match cached {
+            Some(link) if !*link.cancel.borrow() => Ok(link),
+            Some(stale) => {
+                stale.close();
+                let _ = stale.join().await;
+                self.start(cancel).await
+            }
+            None => self.start(cancel).await,
+        }
+    }
     async fn choose(
         self: &Arc<Self>,
         request: &Value,
         targets: &[Value],
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<String>, Error> {
-        let windows = {
-            let offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
-            let offer = offers
-                .get(text(request, "candidateID"))
-                .ok_or(Error("stale"))?;
-            targets
+        let candidate = text(request, "candidateID");
+        let (windows, cached) = {
+            let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
+            let offer = offers.get_mut(candidate).ok_or(Error("stale"))?;
+            let windows = targets
                 .iter()
                 .map(|t| {
                     offer
@@ -444,9 +481,17 @@ impl Adapter {
                         .map(|(_, w)| json!({"id":t["id"],"target":w}))
                 })
                 .collect::<Option<Vec<_>>>()
-                .ok_or(Error("stale"))?
+                .ok_or(Error("stale"))?;
+            let cached =
+                if request["purpose"] == "confirm" || windows.is_empty() || windows.len() > 64 {
+                    None
+                } else {
+                    offer.link.take()
+                };
+            (windows, cached)
         };
         if windows.is_empty() || windows.len() > 64 {
+            self.discard_offer(candidate).await;
             return Ok(None);
         }
         if request["purpose"] == "confirm" {
@@ -455,16 +500,51 @@ impl Adapter {
                 .filter(|t| t["id"] == request["targetID"])
                 .map(|t| text(t, "id").into()));
         }
-        let link = self.start(cancel.clone()).await?;
-        let result=link.request("choose",json!({"choices":{"candidateID":request["candidateID"],"sessionID":request["sessionID"],"expiresAt":request["expiresAt"],"windows":windows}}),cancel).await;
-        link.close();
-        link.join().await?;
-        let reply = result?;
+        let link = self.take_or_start(cached, cancel.clone()).await?;
+        let result = link
+            .request(
+                "choose",
+                json!({"choices":{"candidateID":request["candidateID"],"sessionID":request["sessionID"],"expiresAt":request["expiresAt"],"windows":windows}}),
+                cancel.clone(),
+            )
+            .await;
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                link.close();
+                link.join().await?;
+                return Err(error.into());
+            }
+        };
         let selected = text(&reply, "selected").to_ascii_lowercase();
-        Ok(windows
+        let chosen = windows
             .iter()
             .any(|t| t["id"] == selected)
-            .then_some(selected))
+            .then_some(selected);
+        if chosen.is_some() && !*cancel.borrow() && !*self.cancel.borrow() && !*link.cancel.borrow()
+        {
+            let (stored, replaced) = {
+                let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(offer) = offers.get_mut(candidate) {
+                    (true, offer.link.replace(link.clone()))
+                } else {
+                    (false, None)
+                }
+            };
+            if let Some(prev) = replaced {
+                prev.close();
+                let _ = prev.join().await;
+            }
+            if !stored {
+                link.close();
+                link.join().await?;
+                return Err(Error("stale"));
+            }
+        } else {
+            link.close();
+            link.join().await?;
+        }
+        Ok(chosen)
     }
     pub async fn approve(
         self: &Arc<Self>,
@@ -481,12 +561,14 @@ impl Adapter {
             })
         };
         let Some((request, target, window)) = prepared else {
+            self.discard_offer(candidate).await;
             return Err(Error("stale").into());
         };
         if request["expiresAt"].as_u64().is_none_or(|v| v <= now())
             || *cancel.borrow()
             || *self.cancel.borrow()
         {
+            self.discard_offer(candidate).await;
             return Err(Error("stale").into());
         }
         let scope = super::Scope::new(
@@ -506,17 +588,22 @@ impl Adapter {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         else {
+            self.discard_offer(candidate).await;
             return Err(Error("stale").into());
         };
         if !native
             .pending()
             .iter()
             .any(|p| p["candidateID"] == candidate && p["sessionID"] == request["sessionID"])
-            || !self
-                .approving
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(candidate.into())
+        {
+            self.discard_offer(candidate).await;
+            return Err(Error("stale").into());
+        }
+        if !self
+            .approving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(candidate.into())
         {
             return Err(Error("stale").into());
         }
@@ -636,7 +723,13 @@ impl Adapter {
                     Err(Error("authority_declined").into())
                 };
             }
-            let link = self.start(cancel.clone()).await?;
+            let cached = self
+                .offers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(candidate)
+                .and_then(|o| o.link.take());
+            let link = self.take_or_start(cached, cancel.clone()).await?;
             let reply = match link
                 .request("attach", json!({"target":window}), cancel.clone())
                 .await
@@ -696,6 +789,7 @@ impl Adapter {
     ) -> Result<Value, Error> {
         if op == Operation::Inventory {
             let mut windows = HashMap::new();
+            let mut cached = None;
             if input["purpose"] == "confirm" {
                 if let Some(claim) = self
                     .claims
@@ -712,14 +806,19 @@ impl Adapter {
                 }
             } else if input["selection"]["platform"] == "macos" {
                 let link = self.start(cancel.clone()).await?;
-                let result = link.request("inventory", json!({}), cancel).await;
-                link.close();
-                link.join().await?;
-                let result = result?;
-                let targets = result["targets"]
-                    .as_array()
-                    .filter(|v| v.len() <= 64)
-                    .ok_or(Error("unavailable"))?;
+                let result = match link.request("inventory", json!({}), cancel.clone()).await {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        link.close();
+                        link.join().await?;
+                        return Err(error.into());
+                    }
+                };
+                let Some(targets) = result["targets"].as_array().filter(|v| v.len() <= 64) else {
+                    link.close();
+                    link.join().await?;
+                    return Err(Error("unavailable"));
+                };
                 for entry in targets {
                     let window = &entry["target"];
                     if !exact_window(window) || !entry["label"].is_string() {
@@ -730,27 +829,78 @@ impl Adapter {
                         let mut identities =
                             self.identities.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(id) = identities.get(&key) {
-                            id.clone()
+                            Ok(id.clone())
                         } else {
-                            let id = uuid()?;
-                            identities.insert(key, id.clone());
-                            id
+                            uuid().inspect(|id| {
+                                identities.insert(key, id.clone());
+                            })
+                        }
+                    };
+                    let id = match id {
+                        Ok(id) => id,
+                        Err(error) => {
+                            link.close();
+                            link.join().await?;
+                            return Err(error);
                         }
                     };
                     let target = json!({"kind":"macos-window","id":id,"bundleID":window["bundleID"],"label":label(&format!("{} · Window {}",text(entry,"label"),window["windowID"]))});
                     windows.insert(id, (target, window.clone()));
                 }
+                if windows.is_empty()
+                    || *cancel.borrow()
+                    || *self.cancel.borrow()
+                    || *link.cancel.borrow()
+                {
+                    link.close();
+                    link.join().await?;
+                } else {
+                    cached = Some(link);
+                }
             }
             let result = windows.values().map(|(t, _)| t.clone()).collect::<Vec<_>>();
-            let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
-            offers.retain(|_, o| o.request["expiresAt"].as_u64().is_some_and(|v| v > now()));
-            offers.insert(
-                text(&input, "candidateID").into(),
-                Offer {
-                    request: input,
-                    windows,
-                },
-            );
+            let mut stale = Vec::new();
+            let candidate = text(&input, "candidateID").to_owned();
+            let current = now();
+            let valid_expiry = input["expiresAt"].as_u64().is_some_and(|v| v > current);
+            {
+                let mut offers = self.offers.lock().unwrap_or_else(|e| e.into_inner());
+                offers.retain(|_, o| {
+                    let keep = o.request["expiresAt"].as_u64().is_some_and(|v| v > current);
+                    if !keep && let Some(link) = o.link.take() {
+                        stale.push(link);
+                    }
+                    keep
+                });
+                const MAX_OFFERS: usize = 16;
+                let link = if valid_expiry
+                    && (offers.contains_key(&candidate) || offers.len() < MAX_OFFERS)
+                {
+                    cached.take()
+                } else {
+                    if let Some(link) = cached.take() {
+                        stale.push(link);
+                    }
+                    None
+                };
+                if let Some(mut replaced) = offers.insert(
+                    candidate,
+                    Offer {
+                        request: input,
+                        windows,
+                        link,
+                    },
+                ) && let Some(link) = replaced.link.take()
+                {
+                    stale.push(link);
+                }
+            }
+            for link in &stale {
+                link.close();
+            }
+            for link in stale {
+                let _ = link.join().await;
+            }
             return Ok(json!(result));
         }
         if op == Operation::Attach {
@@ -967,6 +1117,19 @@ impl Adapter {
         for claim in claims {
             claim.link.join().await?;
         }
+        let offer_links = self
+            .offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .filter_map(|(_, mut offer)| offer.link.take())
+            .collect::<Vec<_>>();
+        for link in &offer_links {
+            link.close();
+        }
+        for link in offer_links {
+            link.join().await?;
+        }
         loop {
             let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|e| e.into_inner()));
             if tasks.is_empty() {
@@ -976,12 +1139,35 @@ impl Adapter {
                 task.await.map_err(|_| Error("unavailable"))?;
             }
         }
+        let offer_links = self
+            .offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .filter_map(|(_, mut offer)| offer.link.take())
+            .collect::<Vec<_>>();
+        for link in &offer_links {
+            link.close();
+        }
+        for link in offer_links {
+            link.join().await?;
+        }
         Ok(())
     }
 }
 impl Drop for Adapter {
     fn drop(&mut self) {
         let _ = self.cancel.send_replace(true);
+        for offer in self
+            .offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            if let Some(link) = offer.link.take() {
+                link.close();
+            }
+        }
         for claim in self
             .claims
             .lock()
@@ -1028,11 +1214,16 @@ impl Drop for Approval<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(self.candidate);
-        self.adapter
+        if let Some(mut offer) = self
+            .adapter
             .offers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(self.candidate);
+            .remove(self.candidate)
+            && let Some(link) = offer.link.take()
+        {
+            link.close();
+        }
     }
 }
 struct Link {
@@ -1997,5 +2188,186 @@ done"#,
             assert_eq!(approved, Err(ConsentError("stale".into())));
             assert_eq!(operations.iter().filter(|op| *op == "authorize").count(), 1);
         }
+    }
+    fn process_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[compio::test]
+    async fn reuses_single_helper_across_inventory_choose_attach_and_cleans_up_abandoned_offers() {
+        let log =
+            std::env::temp_dir().join(format!("ycoding-interaction-reuse-{}", uuid().unwrap()));
+        let executable = executable(&format!(
+            r#"printf 'pid:%s\n' "$$" >> '{log}'
+while IFS= read -r line; do
+id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
+operation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"operation":"\([^"]*\)".*/\1/p')
+printf 'op:%s\n' "$operation" >> '{log}'
+fields=''
+case "$operation" in
+inventory) fields=',"targets":[{{"target":{{"pid":4100,"started":"100:21","bundleID":"local.synthetic.Example","windowID":72}},"label":"Synthetic"}}]' ;;
+choose)
+  case "$line" in
+  *'"sessionID":"ses_reject"'*) ;;
+  *)
+    selected=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"windows":\[{{"id":"\([^"]*\)".*/\1/p')
+    fields=",\"selected\":\"$selected\""
+    ;;
+  esac ;;
+attach) fields=',"lease":"10000000-0000-4000-8000-000000000001"' ;;
+esac
+printf '{{"id":%s,"generation":"%s","state":"ok"%s}}\n' "$id" "$generation" "$fields"
+done"#,
+            log = log.display()
+        ));
+        let read_log = || {
+            let content = std::fs::read_to_string(&log).unwrap_or_default();
+            let mut pids = Vec::new();
+            let mut ops = Vec::new();
+            for line in content.lines() {
+                if let Some(pid) = line.strip_prefix("pid:") {
+                    pids.push(pid.parse::<i32>().unwrap());
+                } else if let Some(op) = line.strip_prefix("op:") {
+                    ops.push(op.to_owned());
+                }
+            }
+            (pids, ops)
+        };
+        let adapter = Adapter::new(Options {
+            application: PathBuf::from("/synthetic/YCoding Interaction.app"),
+            executable: executable.clone(),
+            verify: Arc::new(|_, _| Box::pin(async { true })),
+        });
+        let authority = Authority::new(super::super::Options::default());
+        let native = authority
+            .register("macos", Arc::new(MacDriver(Arc::downgrade(&adapter))))
+            .unwrap();
+        *adapter.native.lock().unwrap() = Some(native.clone());
+
+        let status = authority
+            .request("ses_reuse", json!({"platform":"macos"}))
+            .unwrap();
+        let generation = text(&status, "generation");
+        let request = native.pending()[0].clone();
+        let candidate = text(&request, "candidateID");
+        let targets = native.inventory(candidate).await;
+        assert_eq!(targets.len(), 1);
+        let selected = adapter
+            .choose(&request, &targets, super::super::signal())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, text(&targets[0], "id"));
+        adapter
+            .approve(candidate, &selected, super::super::signal())
+            .await
+            .unwrap();
+        assert_eq!(authority.status("ses_reuse")["state"], "active");
+        let (pids, ops) = read_log();
+        assert_eq!(pids.len(), 1);
+        assert_eq!(ops, vec!["hello", "inventory", "choose", "attach"]);
+        assert!(authority.stop("ses_reuse", generation));
+        authority.drain().await.unwrap();
+        assert!(!process_alive(pids[0]));
+
+        authority
+            .request("ses_reject", json!({"platform":"macos"}))
+            .unwrap();
+        let request = native
+            .pending()
+            .into_iter()
+            .find(|p| p["sessionID"] == "ses_reject")
+            .unwrap();
+        let candidate = text(&request, "candidateID");
+        let targets = native.inventory(candidate).await;
+        assert_eq!(targets.len(), 1);
+        let (pids, _) = read_log();
+        assert_eq!(pids.len(), 2);
+        let reject_pid = pids[1];
+        assert!(process_alive(reject_pid));
+        assert_eq!(
+            adapter
+                .choose(&request, &targets, super::super::signal())
+                .await
+                .unwrap(),
+            None
+        );
+        let (pids, _) = read_log();
+        assert_eq!(pids.len(), 2);
+        assert!(!process_alive(reject_pid));
+
+        authority
+            .request("ses_cancel", json!({"platform":"macos"}))
+            .unwrap();
+        let request = native
+            .pending()
+            .into_iter()
+            .find(|p| p["sessionID"] == "ses_cancel")
+            .unwrap();
+        let candidate = text(&request, "candidateID");
+        let targets = native.inventory(candidate).await;
+        assert_eq!(targets.len(), 1);
+        let selected = adapter
+            .choose(&request, &targets, super::super::signal())
+            .await
+            .unwrap()
+            .unwrap();
+        let (pids, _) = read_log();
+        assert_eq!(pids.len(), 3);
+        let cancel_pid = pids[2];
+        assert!(process_alive(cancel_pid));
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        drop(cancel_tx);
+        assert_eq!(
+            adapter.approve(candidate, &selected, cancel_rx).await,
+            Err(ConsentError("stale".into()))
+        );
+        assert!(!process_alive(cancel_pid));
+
+        authority
+            .request("ses_expire", json!({"platform":"macos"}))
+            .unwrap();
+        let request = native
+            .pending()
+            .into_iter()
+            .find(|p| p["sessionID"] == "ses_expire")
+            .unwrap();
+        let expire_candidate = text(&request, "candidateID").to_owned();
+        let targets = native.inventory(&expire_candidate).await;
+        assert_eq!(targets.len(), 1);
+        let (pids, _) = read_log();
+        assert_eq!(pids.len(), 4);
+        let expire_pid = pids[3];
+        assert!(process_alive(expire_pid));
+        adapter
+            .offers
+            .lock()
+            .unwrap()
+            .get_mut(&expire_candidate)
+            .unwrap()
+            .request["expiresAt"] = json!(0);
+
+        authority
+            .request("ses_shutdown", json!({"platform":"macos"}))
+            .unwrap();
+        let request = native
+            .pending()
+            .into_iter()
+            .find(|p| p["sessionID"] == "ses_shutdown")
+            .unwrap();
+        let shutdown_candidate = text(&request, "candidateID").to_owned();
+        let targets = native.inventory(&shutdown_candidate).await;
+        assert_eq!(targets.len(), 1);
+        let (pids, _) = read_log();
+        assert_eq!(pids.len(), 5);
+        let shutdown_pid = pids[4];
+        assert!(!process_alive(expire_pid));
+        assert!(process_alive(shutdown_pid));
+
+        adapter.shutdown().await.unwrap();
+        assert!(!process_alive(shutdown_pid));
+        authority.shutdown().await.unwrap();
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(executable).unwrap();
     }
 }
