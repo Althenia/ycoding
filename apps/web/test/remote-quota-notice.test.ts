@@ -87,6 +87,25 @@ describe("live quota notices in the remote store", () => {
     } finally { await systemOff.stop() }
   })
 
+  test("only current Usage index batches advance the dashboard publication revision", async () => {
+    const test = await quotaHarness()
+    try {
+      const old = test.sockets[0]!.handlers
+      const revision = () => test.store.state().inventoryRevision ?? 0
+      const before = revision()
+      old.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED" }])
+      expect(revision()).toBe(before)
+      old.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED" }, { kind: "INDEX_NOTICE_USAGE_UPDATED" }])
+      expect(revision()).toBe(before + 1)
+      test.store.connect("dev_2")
+      const switched = revision()
+      old.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED" }])
+      expect(revision()).toBe(switched)
+      test.sockets.at(-1)!.handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_QUOTA_PACE" }])
+      expect(revision()).toBe(switched + 1)
+    } finally { await test.stop() }
+  })
+
   test("a frame from a replaced connection is ignored", async () => {
     const test = await quotaHarness()
     try {

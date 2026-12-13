@@ -1997,6 +1997,78 @@ fn bootstrap_rejects_invalid_roots_and_unavailable_catalog_without_installing_ex
 }
 
 #[compio::test]
+async fn dashboard_publication_signals_when_a_custom_report_becomes_readable() {
+    let _engine = ANALYTICS_ENGINE.lock().await;
+    let f = fixture_with("{}", "{}", BTreeMap::new(), true);
+    let globals = &f.factory.globals;
+    let accounting = ycoding_core::exec::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(Some(value)) = globals.usage_views.read_prepared(&[]) {
+                break value;
+            }
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("accounting must publish");
+    let handle = f.store.analytics().unwrap();
+    let mut publications = globals.composition.usage_published().subscribe();
+    let key = "custom-held-usage";
+    handle
+        .presentation(key.into(), false, move || {
+            Ok(ycoding_core::ycoding_store::analytics::UsagePresentation {
+                summary: None,
+                reports: vec![],
+                revision: accounting.revision.clone(),
+                as_of: accounting.as_of,
+                price_refs: vec![],
+            })
+        })
+        .unwrap();
+    let delivered = ycoding_core::exec::timeout(Duration::from_secs(2), async {
+        loop {
+            publications.changed().await.unwrap();
+            publications.mark_unchanged();
+            if handle.read_presentation(key).unwrap().is_some() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(handle.read_presentation(key).unwrap().is_some());
+    let failed = "failed-custom-usage";
+    publications.mark_unchanged();
+    handle
+        .presentation(failed.into(), false, || {
+            Err(ycoding_core::ycoding_store::Error::Rejected(
+                "synthetic report failure",
+            ))
+        })
+        .unwrap();
+    let failure_notice = ycoding_core::exec::timeout(Duration::from_secs(2), async {
+        loop {
+            publications.changed().await.unwrap();
+            publications.mark_unchanged();
+            if matches!(
+                handle.read_presentation(failed),
+                Err(ycoding_core::ycoding_store::analytics::Error::Preparation)
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(matches!(
+        handle.read_presentation(failed),
+        Err(ycoding_core::ycoding_store::analytics::Error::Preparation)
+    ));
+    globals.close().await.unwrap();
+    globals.composition.close().unwrap();
+    delivered.expect("ready custom Usage report never signaled readers");
+    failure_notice.expect("failed custom Usage report never signaled readers");
+}
+
+#[compio::test]
 async fn requested_location_quota_publishes_while_a_usage_report_is_held() {
     let _engine = ANALYTICS_ENGINE.lock().await;
     use ycoding_core::ycoding_store::{Error as StoreError, analytics::Query};

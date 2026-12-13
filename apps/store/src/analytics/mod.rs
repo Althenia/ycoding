@@ -80,7 +80,7 @@ type PresentationObserver = Arc<dyn Fn(PresentationChange) + Send + Sync>;
 
 pub enum PresentationChange {
     Queued,
-    SummaryReady,
+    Settled { summary_ready: bool },
 }
 
 struct PresentationJob {
@@ -1428,25 +1428,12 @@ impl Handle {
                 }
                 None => existing_last_good_bytes,
             };
-            if !state.evict_for(effective_class, incoming_bytes, &job.key) {
+            let (result, bytes) = if state.evict_for(effective_class, incoming_bytes, &job.key) {
+                (result, bytes)
+            } else {
                 failure.get_or_insert(Error::Limit);
-                state.sequence = state.sequence.wrapping_add(1);
-                let touched = state.sequence;
-                state.ready.insert(
-                    job.key,
-                    PresentationEntry {
-                        value: None,
-                        last_good: existing_last_good,
-                        class: effective_class,
-                        touched,
-                        bytes: 0,
-                        last_good_bytes: existing_last_good_bytes,
-                        retry_at: Some(Instant::now() + Duration::from_secs(30)),
-                        producer: job.producer,
-                    },
-                );
-                continue;
-            }
+                (None, 0)
+            };
             state.sequence = state.sequence.wrapping_add(1);
             let touched = state.sequence;
             let retry_at = result
@@ -1479,12 +1466,10 @@ impl Handle {
                     producer: job.producer,
                 },
             );
-            if summary_ready {
-                let observers = state.observers.clone();
-                drop(state);
-                for observer in observers {
-                    observer(PresentationChange::SummaryReady);
-                }
+            let observers = state.observers.clone();
+            drop(state);
+            for observer in observers {
+                observer(PresentationChange::Settled { summary_ready });
             }
         }
         failure.map_or(Ok(()), Err)

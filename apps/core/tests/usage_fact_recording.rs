@@ -157,6 +157,45 @@ async fn publish(world: &World, session: &str, request: &str, number: i64, promp
         .unwrap();
 }
 
+#[compio::test]
+async fn standalone_provider_recording_notifies_only_its_usage_subscribers() {
+    use ycoding_core::event_feed::{Data, Feed, Payload, Scope};
+    let world = world();
+    let feed = Feed::attach(&world.client());
+    let subscribe = |id: &str| {
+        feed.subscribe_types(
+            Scope::Session(ycoding_schema::session::Id::new(id).unwrap()),
+            &["session.usage.updated"],
+            || {},
+        )
+        .unwrap()
+    };
+    let selected = subscribe("ses_task");
+    let unrelated = subscribe("ses_plain");
+    let mut event = recorded("ses_task", "evt_only", "prq_only", 1, "usage", 0.5, None);
+    event.type_ = "session.provider.request.recorded.2".into();
+    let JsonValue::Object(fields) = &mut event.data else {
+        unreachable!()
+    };
+    fields.insert("usageReported".into(), JsonValue::Bool(true));
+    world.service.publish(event).await.unwrap();
+    assert!(fact(&world, "prq_only").is_some());
+    let item = ycoding_core::exec::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(item) = selected.next().unwrap() {
+                break item;
+            }
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("committed provider request did not reach Usage");
+    assert!(
+        matches!(&item.payload, Payload::Ephemeral(event) if matches!(&event.data, Data::SessionUsageUpdated(data) if data.session_id.as_lossless().as_str() == Some("ses_task")))
+    );
+    assert!(unrelated.next().unwrap().is_none());
+}
+
 fn fact(store: &Store, id: &str) -> Option<resources::UsageAnalyticsRequest> {
     store
         .snapshot()

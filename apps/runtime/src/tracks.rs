@@ -1686,6 +1686,11 @@ pub(crate) async fn run_index_track(
     let scope = v5::Scope {
         target: Some(v5::scope::Target::Machine(v5::Empty {})),
     };
+    let mut publications = core
+        .usage_published
+        .as_ref()
+        .filter(|_| !remote)
+        .map(watch::Sender::subscribe);
     let wake = Arc::new(WaitQueue::new());
     let notify = wake.clone();
     let Ok(subscriber) = core
@@ -1748,10 +1753,48 @@ pub(crate) async fn run_index_track(
                 }
             }
         }
-        match delivery
-            .wait(&publisher, Some(&wake), delivery.deadline())
-            .await
-        {
+        let next = {
+            use futures_util::FutureExt as _;
+            let publication = async {
+                if let Some(changes) = &mut publications {
+                    changes.changed().await.ok()?;
+                    changes.mark_unchanged();
+                    return Some(());
+                }
+                std::future::pending().await
+            };
+            futures_util::select_biased! {
+                reason = delivery.wait(&publisher, Some(&wake), delivery.deadline()).fuse() => Some(reason),
+                changed = publication.fuse() => if changed.is_some() { None } else { return },
+            }
+        };
+        let Some(next) = next else {
+            let Ok(id) = crate::ids::event_id() else {
+                publisher.end(PublishDoneCode::InternalError, "usage notice unavailable");
+                return;
+            };
+            let record = encode_index_notice(
+                convert::readable(id.as_lossless()),
+                crate::ids::now_millis(),
+                v5::IndexNotice {
+                    kind: v5::IndexNoticeKind::IndexNoticeUsageUpdated as i32,
+                    ..Default::default()
+                },
+            );
+            let frame = event_batch_frame(
+                &connection_epoch,
+                sub_id,
+                scope.clone(),
+                &source_epoch,
+                record,
+            );
+            if let Err((code, reason)) = publish_event(&publisher, frame, &mut delivery).await {
+                end_event_delivery(publisher, code, reason).await;
+                return;
+            }
+            continue;
+        };
+        match next {
             Wait::Expired => {
                 publisher.end(PublishDoneCode::TooFarBehind, "track credit expired");
                 return;
@@ -2694,6 +2737,115 @@ mod tests {
         assert!(missing_notice.root_session_id.is_none());
 
         store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn dashboard_publication_reaches_an_idle_local_index_without_a_session_event() {
+        use axum::{Router, routing::get};
+        use compio::net::TcpListener;
+        use cyper_axum::ws::WebSocketUpgrade;
+        use std::time::Duration;
+        use ycoding_moq::TrackEvent;
+        use ycoding_moq::tungstenite::client::IntoClientRequest;
+
+        let (server_tx, server_rx) = async_channel::bounded(1);
+        let app = Router::new().route(
+            "/moq",
+            get(move |upgrade: WebSocketUpgrade| {
+                let tx = server_tx.clone();
+                async move {
+                    upgrade.protocols([ycoding_moq::SUBPROTOCOL]).on_upgrade(
+                        move |socket| async move {
+                            if let Ok(carrier) =
+                                ycoding_moq::accept_websocket(socket, limits::CLIENT_FRAME_BYTES)
+                                    .await
+                            {
+                                let _ = tx.send(carrier).await;
+                            }
+                        },
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut server_task = ycoding_core::exec::spawn_local(async move {
+            let _ = cyper_axum::serve(listener, app).await;
+        });
+
+        let request = format!("ws://{addr}/moq").into_client_request().unwrap();
+        let client_carrier = ycoding_moq::dial_websocket(request, limits::SERVER_FRAME_BYTES)
+            .await
+            .unwrap();
+        let mut server_carrier =
+            ycoding_core::exec::timeout(Duration::from_secs(5), server_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let track_requests = server_carrier.take_track_requests().unwrap();
+
+        let mut receiver = client_carrier.subscribe_track("index").unwrap();
+        let publisher = ycoding_core::exec::timeout(Duration::from_secs(5), track_requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .accept(1);
+        let (mut core, _store) = test_core();
+        let events = core.events.clone();
+        let previous = events.subscribers();
+        let publications = watch::Sender::new(());
+        core.usage_published = Some(publications.clone());
+        let (stop, stopped) = watch::channel(false);
+        let runner = ycoding_core::exec::spawn(run_index_track(
+            publisher,
+            core,
+            "conn-test".into(),
+            "source-test".into(),
+            false,
+            DynamicTracks::default().open_with_limits(
+                "index",
+                None,
+                (
+                    limits::EVENT_WINDOW_BYTES,
+                    limits::EVENT_WINDOW_BYTES,
+                    limits::DELIVERY_TIMEOUT_MS,
+                ),
+                stopped,
+            ),
+        ));
+        ycoding_core::exec::timeout(Duration::from_secs(2), async {
+            while events.subscribers() <= previous {
+                ycoding_core::exec::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            publications.send_modify(|_| {});
+            let frame = ycoding_core::exec::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("dashboard publication did not reach the local index")
+                .unwrap();
+            let TrackEvent::Frame { payload, .. } = frame else {
+                panic!("expected usage frame")
+            };
+            let Some(v5::frame::Body::EventBatch(batch)) =
+                v5::Frame::decode(&payload[..]).unwrap().body
+            else {
+                panic!("expected index batch")
+            };
+            let event = &batch.events[0];
+            let notice = v5::IndexNotice::decode(event.event.payload.as_slice()).unwrap();
+            assert_eq!(
+                notice.kind,
+                v5::IndexNoticeKind::IndexNoticeUsageUpdated as i32
+            );
+            assert!(notice.session_id.is_none() && event.durable.is_none());
+        }
+        stop.send_modify(|stopped| *stopped = true);
+        runner.await.unwrap();
+        drop((receiver, client_carrier, server_carrier));
+        server_task.abort();
     }
 
     #[compio::test]

@@ -789,7 +789,7 @@ async fn connect(
         .sessions
         .wake_on_view_progress(Arc::downgrade(&wake))
         .map_err(|_| Error::Transport)?;
-    let mut quota_published = core.quota_published.as_ref().map(watch::Sender::subscribe);
+    let mut usage_published = core.usage_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (read_completions, reads) =
         async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
@@ -823,7 +823,7 @@ async fn connect(
         }
         reap(&mut tasks.jobs).await?;
         if driver.established {
-            let quota_changed = quota_published.as_mut().is_some_and(|publication| {
+            let usage_changed = usage_published.as_mut().is_some_and(|publication| {
                 if publication.has_changed().unwrap_or(false) {
                     let _ = publication.borrow_and_update();
                     true
@@ -831,7 +831,7 @@ async fn connect(
                     false
                 }
             });
-            let woke = std::mem::take(&mut woken) || quota_changed;
+            let woke = std::mem::take(&mut woken) || usage_changed;
             let mut raised = false;
             while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
                 driver.notification_event(&item);
@@ -845,7 +845,7 @@ async fn connect(
             while coordination.next().map_err(|_| Error::Transport)?.is_some() {
                 raised = true;
             }
-            invalidation_pending |= raised || quota_changed;
+            invalidation_pending |= raised || usage_changed;
             let inventory_ready = invalidation_pending
                 && (raised || woke)
                 && core.sessions.views_current().unwrap_or(false);
@@ -1000,7 +1000,7 @@ async fn connect(
             Renewed(Result<super::Credential, Error>),
             Woken,
             Track(Result<TrackRequest, async_channel::RecvError>),
-            QuotaChanged(bool),
+            UsageChanged(bool),
             Timer,
             Notification(notifications::Finished),
             LegacyRead,
@@ -1034,9 +1034,9 @@ async fn connect(
                 .fuse()
             );
             let established = driver.established;
-            let mut quota_wait = std::pin::pin!(
+            let mut usage_wait = std::pin::pin!(
                 async {
-                    if established && let Some(publication) = &mut quota_published {
+                    if established && let Some(publication) = &mut usage_published {
                         if publication.changed().await.is_ok() {
                             let _ = publication.borrow_and_update();
                             true
@@ -1070,7 +1070,7 @@ async fn connect(
                 _ = wake_wait => Event::Woken,
                 _ = resumed => Event::Woken,
                 request = track_wait => Event::Track(request),
-                changed = quota_wait => Event::QuotaChanged(changed),
+                changed = usage_wait => Event::UsageChanged(changed),
                 _ = timer => Event::Timer,
                 result = completed_wait => Event::Completed(result),
                 result = notification => Event::Notification(result),
@@ -1143,12 +1143,12 @@ async fn connect(
                 Ok(request) => driver.handle_track_request(request, core),
                 Err(_) => track_requests = None,
             },
-            Event::QuotaChanged(changed) => {
+            Event::UsageChanged(changed) => {
                 if changed {
                     invalidation_pending = true;
                     woken = true;
                 } else {
-                    quota_published = None;
+                    usage_published = None;
                 }
             }
             Event::Timer | Event::LegacyRead => {}
@@ -1281,8 +1281,8 @@ async fn connect(
                                     &environment.services.identity.version,
                                     peer_contract,
                                 );
-                                if let Some(quota_published) = &mut quota_published {
-                                    let _ = quota_published.borrow_and_update();
+                                if let Some(usage_published) = &mut usage_published {
+                                    let _ = usage_published.borrow_and_update();
                                 }
                                 driver.established = true;
                                 control.publish(intent.generation, State::On, None);

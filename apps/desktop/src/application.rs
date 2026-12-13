@@ -997,6 +997,7 @@ async fn run(
                     }
                     Intent::Show(page) => {
                         view.cancel_refresh(&mut pending_reads);
+                        view.usage_force_refresh = page == ui::Page::Usage;
                         update(&snapshot, |state| {
                             state.page = page;
                             state.project_board = None;
@@ -1091,7 +1092,7 @@ async fn run(
                         });
                         if force || changed {
                             view.cancel_refresh(&mut pending_reads);
-                            view.usage_force_refresh |= force;
+                            view.usage_force_refresh = true;
                             pending_reads.page = true;
                         }
                     }
@@ -6009,51 +6010,31 @@ async fn refresh_with_overlay(
                     state.usage = ui::Read::Loading;
                 }
             });
-            let loop_started = Instant::now();
-            let mut explicit = usage_force_refresh;
-            loop {
-                let mut result = crate::usage::read(
-                    &workspace,
-                    request.revision,
-                    request.selected.as_deref(),
-                    &query,
-                    explicit,
-                )
-                .await;
-                explicit = false;
-                let preparing = result.as_ref().is_ok_and(|report| report.value.preparing);
-                let still_active = {
-                    let state = lock(&snapshot);
-                    state.page == ui::Page::Usage && state.usage_query == query
-                };
-                if !still_active {
-                    return;
-                }
-                publish(&workspace, &snapshot, request.revision, |state| {
-                    if state.page == ui::Page::Usage && state.usage_query == query {
-                        match (&mut state.usage, &mut result) {
-                            (ui::Read::Ready(prior), Err(_))
-                                if prior.revision == request.revision =>
-                            {
-                                prior.value.status =
-                                    Some("Refresh failed · showing stale data".into());
-                                prior.value.guidance_clear = None;
-                                state.usage_clear_confirm = None;
-                            }
-                            _ => {
-                                state.usage = match result {
-                                    Ok(report) => ui::Read::Ready(report),
-                                    Err(error) => ui::Read::Failed(error.to_string()),
-                                }
+            let mut result = crate::usage::read(
+                &workspace,
+                request.revision,
+                request.selected.as_deref(),
+                &query,
+                usage_force_refresh,
+            )
+            .await;
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if state.page == ui::Page::Usage && state.usage_query == query {
+                    match (&mut state.usage, &mut result) {
+                        (ui::Read::Ready(prior), Err(_)) if prior.revision == request.revision => {
+                            prior.value.status = Some("Refresh failed · showing stale data".into());
+                            prior.value.guidance_clear = None;
+                            state.usage_clear_confirm = None;
+                        }
+                        _ => {
+                            state.usage = match result {
+                                Ok(report) => ui::Read::Ready(report),
+                                Err(error) => ui::Read::Failed(error.to_string()),
                             }
                         }
                     }
-                });
-                if !preparing || loop_started.elapsed() >= Duration::from_secs(10) {
-                    break;
                 }
-                crate::runtime::sleep(Duration::from_millis(250)).await;
-            }
+            });
             return;
         }
         update(&snapshot, |state| {
@@ -10928,33 +10909,37 @@ mod workspace_page_tests {
         assert_eq!(client.calls().len(), 2);
     }
 
+    fn dashboard_response(request: &ycoding_protocol::v5::Request) -> Value {
+        let input = workspace_support::request_data(request);
+        let payload = workspace_support::get(&input, "payload");
+        let ycoding_protocol::domain_json::Domain::Object(fields) = payload else {
+            panic!("expected a dashboard payload");
+        };
+        let refresh: Vec<u16> = "refresh".encode_utf16().collect();
+        let refreshing = fields.iter().any(|(name, _)| name == &refresh);
+        if refreshing {
+            json!({"status":"preparing"})
+        } else {
+            json!({
+                "status":"ready","asOf":5,"revision":"test",
+                "summary": {"logical":2,"physical":2,"helpers":0,"continued":0,
+                    "fallback":0,"tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}},
+                "quota":{"status":"preparing"},
+                "live":{"asOf":5,"active":0,"streaming":0,"models":[],"history":[]},
+                "daily":{"group":"day","rows":[],"rowCount":0,"total":{"logical":2,"physical":2,
+                    "helpers":0,"continued":0,"fallback":0,
+                    "tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}
+            })
+        }
+    }
+
     #[compio::test]
     async fn usage_page_reads_composed_dashboard_with_refresh_once() {
-        use workspace_support::{operation, request_data, success};
+        use workspace_support::{operation, success};
         let client = workspace_support::Script::new(|request| {
             Box::pin(async move {
                 assert_eq!(operation(&request).diagnostic_name, "usage.dashboard");
-                let input = request_data(&request);
-                let payload = workspace_support::get(&input, "payload");
-                let ycoding_protocol::domain_json::Domain::Object(fields) = payload else {
-                    panic!("expected a dashboard payload");
-                };
-                let refresh: Vec<u16> = "refresh".encode_utf16().collect();
-                let refreshing = fields.iter().any(|(name, _)| name == &refresh);
-                let value = if refreshing {
-                    json!({"status":"preparing"})
-                } else {
-                    json!({
-                        "status":"ready","asOf":5,"revision":"test",
-                        "summary": {"logical":2,"physical":2,"helpers":0,"continued":0,
-                            "fallback":0,"tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}},
-                        "quota":{"status":"preparing"},
-                        "live":{"asOf":5,"active":0,"streaming":0,"models":[],"history":[]},
-                        "daily":{"group":"day","rows":[],"rowCount":0,"total":{"logical":2,"physical":2,
-                            "helpers":0,"continued":0,"fallback":0,
-                            "tokens":{"input":3,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}
-                    })
-                };
+                let value = dashboard_response(&request);
                 Ok(success(request, json!({"data":value})))
             })
         });
@@ -10972,7 +10957,7 @@ mod workspace_page_tests {
         update(&snapshot, |state| state.page = ui::Page::Usage);
 
         refresh_with_usage(
-            workspace,
+            workspace.clone(),
             snapshot.clone(),
             Refresh {
                 revision: 2,
@@ -10986,6 +10971,35 @@ mod workspace_page_tests {
                 page: ui::Page::Usage,
             },
             true,
+            None,
+        )
+        .await;
+        assert_eq!(
+            client.calls().len(),
+            1,
+            "preparation must wait for publication"
+        );
+        assert!(
+            matches!(&lock(&snapshot).usage, ui::Read::Ready(report) if report.value.preparing)
+        );
+        assert!(crate::usage::invalidated(Some(
+            &json!({"kind":"INDEX_NOTICE_USAGE_UPDATED"})
+        )));
+        refresh_with_usage(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Usage,
+            },
+            false,
             None,
         )
         .await;
@@ -16471,8 +16485,11 @@ mod workspace_page_tests {
 
         let list_calls = Arc::new(AtomicUsize::new(0));
         let list_counter = list_calls.clone();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let usage_counter = usage_calls.clone();
         let script = workspace_support::Script::new(move |request| {
             let list_counter = list_counter.clone();
+            let usage_counter = usage_counter.clone();
             Box::pin(async move {
                 let op = workspace_support::operation(&request);
                 let sid = match &request.scope.target {
@@ -16480,6 +16497,11 @@ mod workspace_page_tests {
                     _ => "ses_a".to_owned(),
                 };
                 match op.diagnostic_name.as_str() {
+                    "usage.dashboard" => {
+                        usage_counter.fetch_add(1, Ordering::SeqCst);
+                        let data = dashboard_response(&request);
+                        Ok(workspace_support::success(request, json!({"data":data})))
+                    }
                     "session.list" => {
                         list_counter.fetch_add(1, Ordering::SeqCst);
                         Ok(workspace_support::success(
@@ -16651,6 +16673,24 @@ mod workspace_page_tests {
         app.submit(Intent::NewChat).unwrap();
         wait_live(Vec::new()).await;
 
+        app.submit(Intent::Show(ui::Page::Usage)).unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !matches!(&app.snapshot().usage, ui::Read::Ready(report) if report.value.preparing) {
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
+        event_tx
+            .try_send(ClientEvent::Event(
+                json!({"kind":"INDEX_NOTICE_USAGE_UPDATED"}).to_string(),
+            ))
+            .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !matches!(&app.snapshot().usage, ui::Read::Ready(report) if report.value.ledger.as_ref().is_some_and(|ledger| ledger.steps == Some(2))) {
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 2);
         app.shutdown();
     }
 }

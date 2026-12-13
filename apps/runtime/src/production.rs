@@ -1135,7 +1135,7 @@ impl Core {
             ),
             keep_awake,
             provider_usage: Some(provider_usage),
-            quota_published: Some(factory.globals.composition.quota_published()),
+            usage_published: Some(factory.globals.composition.usage_published()),
             retention: factory.settings.current.clone(),
             state: factory.options.roots.state.clone(),
             sessions: sessions.clone(),
@@ -2242,7 +2242,7 @@ impl Factory {
                     let references = references.clone();
                     let skills = skills.clone();
                     let models = prepared.models.clone();
-                    let globals = self.globals.clone();
+                    let globals = Arc::downgrade(&self.globals);
                     let reference=reference.clone();
                     let disk = prepared.disk.clone();
                     let post = post.clone();
@@ -2302,7 +2302,7 @@ impl Factory {
                                     let source = next.catalog.event_source.clone();
                                     let catalog = configured_catalog(next.catalog, &disk, &activation.builtins().await)
                                         .map_err(|_| Error::ExecutionFailed)?;
-                                    globals.replace_models(&reference,&models, catalog).map_err(|_| Error::ExecutionFailed)?;
+                                    globals.upgrade().ok_or(Error::Stopped)?.replace_models(&reference,&models, catalog).map_err(|_| Error::ExecutionFailed)?;
                                     (source, Data::CatalogUpdated(Box::new(ycoding_core::ycoding_schema::catalog::Empty)))
                                 }
                                 _ => return Err(Error::Unauthorized),

@@ -267,6 +267,11 @@ function enumLabel(field: Field, number: number) {
     throw new Error("Expected enum")
   const known = enumLabels[field.enum.typeName]?.[number] ?? presentationEnums[field.enum.typeName]?.[number]
   if (known !== undefined) return known
+  if (["ycoding.v5.IndexNoticeKind", "ycoding.v5.IndexSessionState", "ycoding.v5.AttentionNeed"].includes(field.enum.typeName)) {
+    const entry = field.enum.values.find((entry) => entry.number === number)
+    if (!entry) throw new Error("Unknown v5 enum")
+    return entry.name
+  }
   if (
     !field.enum.typeName.startsWith("ycoding.v5.Connector_") &&
     !field.enum.typeName.startsWith("ycoding.v5.provider_auth_") &&

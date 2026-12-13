@@ -713,6 +713,8 @@ impl Feed {
                             "session.step.ended.1"
                                 | "session.step.failed.1"
                                 | "session.usage.recorded.1"
+                                | "session.provider.request.recorded.1"
+                                | "session.provider.request.recorded.2"
                         )
                     )
                 }) {

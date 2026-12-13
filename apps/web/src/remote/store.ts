@@ -4548,6 +4548,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           })
         },
         onNotices: (frame) => applyNotices(created, frame, deviceID),
+        onIndexNotices: (notices) => {
+          if (!isCurrentConnection(created)) return
+          if (!notices.some((notice) => {
+            if (typeof notice !== "object" || notice === null) return false
+            const kind = Reflect.get(notice, "kind")
+            return kind === "INDEX_NOTICE_USAGE_UPDATED" || kind === "INDEX_NOTICE_QUOTA_PACE"
+          })) return
+          setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
+          invalidateUsage()
+        },
         onSessions: () => {
           if (!isCurrentConnection(created)) return
           setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })

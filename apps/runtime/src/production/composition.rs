@@ -137,7 +137,6 @@ pub(super) struct Composition {
     wake: Wake,
     consumers: Mutex<Option<ViewConsumers>>,
     ready: Option<watch::Receiver<bool>>,
-    quota_published: watch::Sender<()>,
 }
 
 struct Reports {
@@ -149,6 +148,7 @@ struct Reports {
 
 #[derive(Clone)]
 pub(super) struct Wake {
+    usage_published: watch::Sender<()>,
     sender: std::sync::mpsc::SyncSender<()>,
     mirror: std::sync::mpsc::SyncSender<()>,
     presentations: std::sync::mpsc::SyncSender<()>,
@@ -226,7 +226,25 @@ fn is_usage_table(table: &str) -> bool {
         )
 }
 
-const QUOTA_SCHEDULE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+fn provider_interval<'a>(
+    settings: impl DoubleEndedIterator<Item = &'a ycoding_core::ycoding_schema::JsonValue>,
+) -> std::time::Duration {
+    use ycoding_core::ycoding_schema::JsonValue;
+    let seconds = settings
+        .filter_map(|value| {
+            let JsonValue::Object(config) = value else {
+                return None;
+            };
+            let JsonValue::Number(seconds) = config.get(&"refresh_interval_seconds".into())? else {
+                return None;
+            };
+            (seconds.fract() == 0.0 && (1.0..=86_400.0).contains(seconds))
+                .then_some(*seconds as u64)
+        })
+        .next_back()
+        .unwrap_or(300);
+    std::time::Duration::from_secs(seconds)
+}
 
 fn until_next_hour(now_ms: i64) -> std::time::Duration {
     let elapsed = now_ms.rem_euclid(3_600_000) as u64;
@@ -234,18 +252,21 @@ fn until_next_hour(now_ms: i64) -> std::time::Duration {
     std::time::Duration::from_millis(remaining)
 }
 
-fn next_usage_wait(now_ms: i64, needs_retry: bool, has_locations: bool) -> std::time::Duration {
+fn next_usage_wait(
+    now_ms: i64,
+    needs_retry: bool,
+    provider_due: Option<std::time::Duration>,
+) -> std::time::Duration {
+    let mut wait = until_next_hour(now_ms);
     if needs_retry {
-        std::time::Duration::from_secs(30)
-    } else if has_locations {
-        until_next_hour(now_ms).min(QUOTA_SCHEDULE_INTERVAL)
-    } else {
-        until_next_hour(now_ms)
+        wait = wait.min(std::time::Duration::from_secs(30));
     }
+    provider_due.map_or(wait, |due| wait.min(due))
 }
 
 #[derive(Clone)]
 struct Inputs {
+    provider_interval: std::time::Duration,
     views: ycoding_core::usage_view::Service,
     quota: ycoding_core::resources::model::quota::Service,
     locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
@@ -285,6 +306,7 @@ impl Composition {
         let (mirror, mirror_incoming) = std::sync::mpsc::sync_channel(1);
         let (presentations, presentation_incoming) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
+            usage_published: watch::Sender::new(()),
             sender,
             mirror,
             presentations,
@@ -361,7 +383,6 @@ impl Composition {
             wake,
             consumers: Mutex::new(None),
             ready: consumer_ready,
-            quota_published: watch::Sender::new(()),
         })
     }
 
@@ -371,8 +392,10 @@ impl Composition {
         views: ycoding_core::usage_view::Service,
         quota: ycoding_core::resources::model::quota::Service,
         locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
+        global: &ycoding_core::resources::config::Configuration,
     ) {
         *self.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(Inputs {
+            provider_interval: provider_interval(global.values("provider_usage")),
             views,
             quota: quota.clone(),
             locations: locations.clone(),
@@ -397,7 +420,7 @@ impl Composition {
         });
         let wake = self.wake.clone();
         quota.observe_changes(move || wake.notify_usage());
-        let quota_published = self.quota_published.clone();
+        let usage_published = self.wake.usage_published.clone();
         quota.observe_publications(move |location, generation| {
             if locations
                 .get()
@@ -413,14 +436,14 @@ impl Composition {
                     })
                 })
             {
-                quota_published.send_modify(|_| {});
+                usage_published.send_modify(|_| {});
             }
         });
         self.wake.notify();
     }
 
-    pub fn quota_published(&self) -> watch::Sender<()> {
-        self.quota_published.clone()
+    pub fn usage_published(&self) -> watch::Sender<()> {
+        self.wake.usage_published.clone()
     }
 
     pub fn wake(&self) -> Wake {
@@ -458,7 +481,7 @@ impl Composition {
         }
     }
 
-    fn stop_reports_now(&self) -> Result<(), Failure> {
+    fn stop_reports_now(&self, on_executor: bool) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
         if let Some(signal) = self.wake.analytics.get() {
             signal.stop();
@@ -472,6 +495,10 @@ impl Composition {
             consumers.stop();
         }
         self.retire_inputs();
+        if on_executor {
+            self.wake.shutdown.wake_all();
+            return Ok(());
+        }
         let owner = self
             .reports
             .lock()
@@ -506,16 +533,20 @@ impl Composition {
     }
 
     pub fn close(&self) -> Result<(), Failure> {
-        let reports = self.stop_reports_now();
         self.closed.store(true, Ordering::Release);
-        self.handle.jobs.close();
         let owner = self
             .owner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some((stop, task)) = owner {
-            let _ = stop.send(());
+        let Some((stop, task)) = owner else {
+            return Ok(());
+        };
+        let on_executor = task.thread().id() == std::thread::current().id();
+        let reports = self.stop_reports_now(on_executor);
+        self.handle.jobs.close();
+        let _ = stop.send(());
+        if !on_executor {
             task.join()
                 .map_err(|_| unavailable("composition runtime"))??;
         }
@@ -683,8 +714,11 @@ fn maintain(
     let signal = wake.clone();
     handle.observe_presentations(move |change| match change {
         PresentationChange::Queued => signal.notify_presentations(),
-        PresentationChange::SummaryReady => {
-            signal.notify_usage();
+        PresentationChange::Settled { summary_ready } => {
+            if summary_ready {
+                signal.notify_usage();
+            }
+            signal.usage_published.send_modify(|_| {});
         }
     });
     let waiting_for_usage_cells = AtomicBool::new(false);
@@ -834,6 +868,7 @@ fn maintain_usage(
     runtime: CompositionHandle,
     waiting_for_usage_cells: &AtomicBool,
 ) {
+    let mut provider_deadline = None;
     let mut capacity_blocked = false;
     let mut retry_at = None;
     loop {
@@ -886,6 +921,7 @@ fn maintain_usage(
             continue;
         }
         let mut needs_retry = false;
+        let scan_started = std::time::Instant::now();
         let mut has_locations = false;
         use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
         match contained("usage fact backfill", || facts::seed_batch(client)) {
@@ -1074,7 +1110,17 @@ fn maintain_usage(
                 }
             }
         }
-        let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, has_locations);
+        let now = std::time::Instant::now();
+        if !has_locations {
+            provider_deadline = None;
+        } else if provider_deadline.is_none_or(|deadline| deadline <= scan_started) {
+            provider_deadline = Some(now + source.provider_interval);
+        }
+        let wait_timeout = next_usage_wait(
+            crate::ids::now_millis(),
+            needs_retry,
+            provider_deadline.map(|deadline| deadline.saturating_duration_since(now)),
+        );
         if matches!(
             incoming.recv_timeout(wait_timeout),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
@@ -1133,6 +1179,35 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn releasing_the_last_composition_owner_on_its_executor_does_not_self_join() {
+        let composition = Composition::start().unwrap();
+        let handle = composition.handle.clone();
+        let result = handle.block_on(async move { drop(composition) });
+        assert!(result.is_ok(), "composition owner panicked during shutdown");
+        assert!(handle.jobs.is_closed());
+    }
+
+    #[test]
+    fn loaded_quota_wake_defaults_to_five_minutes_without_delaying_earlier_work() {
+        let settings = [
+            ycoding_core::ycoding_schema::parse_json(r#"{"refresh_interval_seconds":12}"#).unwrap(),
+            ycoding_core::ycoding_schema::parse_json("{}").unwrap(),
+        ];
+        assert_eq!(
+            next_usage_wait(1_800_000, true, Some(provider_interval(settings.iter()))),
+            std::time::Duration::from_secs(12)
+        );
+        assert_eq!(
+            next_usage_wait(
+                1_800_000,
+                false,
+                Some(provider_interval(std::iter::empty()))
+            ),
+            std::time::Duration::from_secs(300)
+        );
+    }
+
+    #[test]
     fn composition_admission_is_bounded() {
         let composition = Composition::start().unwrap();
         assert!(composition.handle.jobs.capacity().is_some());
@@ -1160,6 +1235,7 @@ mod tests {
         let (mirror, _) = std::sync::mpsc::sync_channel(1);
         let (presentations, _) = std::sync::mpsc::sync_channel(1);
         let wake = Wake {
+            usage_published: watch::Sender::new(()),
             sender: sender.clone(),
             mirror,
             presentations,
@@ -1253,19 +1329,27 @@ mod tests {
             std::time::Duration::from_millis(1_800_000)
         );
         assert_eq!(
-            next_usage_wait(1_800_000, false, false),
+            next_usage_wait(1_800_000, false, None),
             std::time::Duration::from_millis(1_800_000)
         );
         assert_eq!(
-            next_usage_wait(1_800_000, false, true),
-            std::time::Duration::from_secs(60)
+            next_usage_wait(
+                1_800_000,
+                false,
+                Some(provider_interval(std::iter::empty()))
+            ),
+            std::time::Duration::from_secs(300)
         );
         assert_eq!(
-            next_usage_wait(3_590_000, false, true),
+            next_usage_wait(
+                3_590_000,
+                false,
+                Some(provider_interval(std::iter::empty()))
+            ),
             std::time::Duration::from_millis(10_000)
         );
         assert_eq!(
-            next_usage_wait(1_800_000, true, true),
+            next_usage_wait(1_800_000, true, Some(provider_interval(std::iter::empty()))),
             std::time::Duration::from_secs(30)
         );
     }

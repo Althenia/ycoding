@@ -52,7 +52,7 @@ impl Reloader {
         for stage in STAGES {
             let (sender, receiver) = mpsc::bounded(REQUEST_CAPACITY);
             senders.push(sender);
-            tasks.push(crate::exec::spawn(worker(
+            tasks.push(crate::exec::spawn_on_pool(worker(
                 stage,
                 debounce,
                 stop.clone(),
