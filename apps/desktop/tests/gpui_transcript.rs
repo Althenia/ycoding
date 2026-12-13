@@ -787,6 +787,7 @@ struct FocusSheet {
     state: ui::State,
     session: Vec<ui::Message>,
     details: bool,
+    details_flipped: std::collections::HashSet<String>,
     saved: Rc<RefCell<Vec<Saved>>>,
     interaction: gpui_view::TranscriptUi,
 }
@@ -803,7 +804,8 @@ impl Render for FocusSheet {
                 &self.state,
                 &units,
                 self.details,
-                Rc::new(|| {}),
+                &self.details_flipped,
+                Rc::new(|_| {}),
                 None,
                 Some(gpui::div().child("Decision dock").into_any_element()),
                 Presentation::default(),
@@ -1061,4 +1063,181 @@ fn focus_shows_all_prompts_and_gates_without_a_pager(cx: &mut TestAppContext) {
     }
     assert!(cx.debug_bounds("focus-gate-card-req_build").is_some());
     assert!(cx.debug_bounds("focus-folio-map").is_none());
+}
+
+#[gpui::test]
+fn focus_compacted_output_first_shows_failed_and_outcome_tools_and_hides_stale_recalls(
+    cx: &mut TestAppContext,
+) {
+    let mut failed_glob = ui::Message {
+        id: "msg_glob".into(),
+        created: 2_000,
+        streaming: false,
+        author: "GSD".into(),
+        text: String::new(),
+        from_user: false,
+        delivery: ui::DeliveryStatus::Sent,
+        parts: vec![ui::MessagePart::Tool {
+            id: "call_glob".into(),
+            name: "glob".into(),
+            status: "failed".into(),
+            input: r#"{"pattern":"*"}"#.into(),
+            content: vec![],
+            executed: Some(true),
+            time: ui::ToolTime {
+                created: Some(2_000),
+                ran: Some(2_000),
+                completed: Some(2_002),
+            },
+            structured: None,
+            result: None,
+            error: Some(ui::ToolError {
+                kind: None,
+                message: "Search path escapes the active Location".into(),
+            }),
+        }],
+    };
+    let shell_step = ui::Message {
+        id: "msg_shell".into(),
+        created: 2_100,
+        streaming: false,
+        author: "GSD".into(),
+        text: String::new(),
+        from_user: false,
+        delivery: ui::DeliveryStatus::Sent,
+        parts: vec![
+            ui::MessagePart::Reasoning("Inspecting files".into()),
+            focus_tool("call_read", "read", "completed"),
+            focus_tool("call_shell", "shell", "completed"),
+        ],
+    };
+    failed_glob.streaming = false;
+    let compaction = ui::Message {
+        id: "msg_cmp".into(),
+        created: 1_900,
+        streaming: false,
+        author: String::new(),
+        text: String::new(),
+        from_user: false,
+        delivery: ui::DeliveryStatus::Sent,
+        parts: vec![ui::MessagePart::Compaction(ui::Compaction {
+            status: "completed".into(),
+            job_id: Some("cmp_8".into()),
+            failure_code: None,
+            trigger: Some("auto".into()),
+            metrics: Some(ui::CompactionMetrics {
+                excluded_messages: 176,
+                input_tokens: 806_000,
+                retained_tokens: 85_000,
+            }),
+        })],
+    };
+    let session = vec![compaction, failed_glob, shell_step];
+    let mut state = interactive_state(session.clone());
+    state.chat.selected_session = Some("ses_focus".into());
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_focus".into(),
+        title: "Compacted".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 2_200,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.chat.transcript_history = Some(ui::TranscriptHistory {
+        session_id: "ses_focus".into(),
+        revision: 4,
+        generation: 0,
+        notices: ui::Read::Ready(vec![
+            ui::TranscriptNotice::Recall(serde_json::json!({
+                "id": "recall_old",
+                "created": 100,
+                "data": {
+                    "key": "k_old",
+                    "outcome": "injected",
+                    "trigger": "prompt",
+                    "methods": ["exact"],
+                    "items": [{"id": "old/note", "kind": "memory", "stage": "injected", "method": "exact", "source": {"id": "old/note", "revision": "r1"}}],
+                    "elapsedMs": 10,
+                    "injectedTokens": 200
+                }
+            })),
+            ui::TranscriptNotice::Recall(serde_json::json!({
+                "id": "recall_new",
+                "created": 2_050,
+                "data": {
+                    "key": "k_new",
+                    "outcome": "injected",
+                    "trigger": "prompt",
+                    "methods": ["exact"],
+                    "items": [{"id": "new/note", "kind": "memory", "stage": "injected", "method": "exact", "source": {"id": "new/note", "revision": "r1"}}],
+                    "elapsedMs": 12,
+                    "injectedTokens": 120
+                }
+            })),
+        ]),
+    });
+    let (view, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        details: false,
+        ..Default::default()
+    });
+    assert!(
+        cx.debug_bounds("focus-compaction-msg_cmp").is_some(),
+        "compaction divider is visible when details is off"
+    );
+    assert!(
+        cx.debug_bounds("focus-tool-msg_glob-call_glob-chip")
+            .is_some(),
+        "failed exploration tools remain visible when details is off"
+    );
+    assert!(
+        cx.debug_bounds("focus-tool-msg_glob-call_glob-error")
+            .is_some(),
+        "failed tool error summary is visible inline when collapsed"
+    );
+    assert!(
+        cx.debug_bounds("focus-tool-msg_shell-call_shell-chip")
+            .is_some(),
+        "settled outcome tools remain visible when details is off"
+    );
+    assert!(
+        cx.debug_bounds("focus-tool-msg_shell-call_read-chip")
+            .is_none(),
+        "succeeded exploration tools stay hidden behind Details"
+    );
+    assert!(
+        cx.debug_bounds("recall-summary").is_none(),
+        "recall notices stay hidden when details is off"
+    );
+    assert!(
+        cx.debug_bounds("atelier-details-msg_glob").is_some(),
+        "promptless units still expose a Details toggle"
+    );
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.details_flipped.insert("msg_glob".into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("focus-tool-msg_shell-call_read-chip")
+            .is_some(),
+        "expanding the unit reveals hidden exploration tools"
+    );
+    assert!(
+        cx.debug_bounds("recall-summary").is_some(),
+        "expanding the unit reveals post-compaction recall notices"
+    );
+    assert!(
+        cx.debug_bounds("recall-title").is_some(),
+        "in-window recall notice renders cleanly"
+    );
 }

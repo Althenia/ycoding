@@ -1108,13 +1108,89 @@ impl Workspace {
                         model_usage.push((created, choice));
                     }
                     if parts.is_empty() {
-                        continue;
+                        if let Some(error) = message.get("error").and_then(|value| match value {
+                            Value::Object(map) => map
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(crate::view::safe_text)
+                                .filter(|msg| !msg.trim().is_empty()),
+                            Value::String(msg) if !msg.trim().is_empty() => {
+                                Some(crate::view::safe_text(msg))
+                            }
+                            _ => None,
+                        }) {
+                            let label = format!("Error: {error}");
+                            text_parts.push(label.clone());
+                            parts.push(MessagePart::Text(label));
+                        } else {
+                            continue;
+                        }
                     }
                     (
                         text(message, "agent")?.to_owned(),
                         text_parts.join("\n"),
                         false,
                         parts,
+                    )
+                }
+                "compaction" => {
+                    let Some(status) = message.get("status").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !matches!(status, "pending" | "running" | "completed" | "failed") {
+                        continue;
+                    }
+                    let job_id = message
+                        .get("jobID")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    let failure_code = (status == "failed")
+                        .then(|| {
+                            message
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .or_else(|| message["error"]["code"].as_str())
+                                .filter(|value| !value.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .flatten();
+                    let visible = status == "running"
+                        || status == "completed"
+                        || (status == "failed"
+                            && matches!(
+                                failure_code.as_deref(),
+                                Some("cancelled" | "superseded")
+                                    | Some("aborted") if job_id.is_none()
+                            ));
+                    if !visible {
+                        continue;
+                    }
+                    let trigger = message
+                        .get("trigger")
+                        .or_else(|| message.get("reason"))
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned);
+                    let metrics = message.get("metrics").and_then(|value| {
+                        Some(crate::ui::CompactionMetrics {
+                            excluded_messages: value.get("excludedMessages")?.as_u64()?,
+                            input_tokens: value.get("inputTokens")?.as_u64()?,
+                            retained_tokens: value.get("retainedTokens")?.as_u64()?,
+                        })
+                    });
+                    let compaction = crate::ui::Compaction {
+                        status: status.to_owned(),
+                        job_id,
+                        failure_code,
+                        trigger,
+                        metrics,
+                    };
+                    (
+                        String::new(),
+                        String::new(),
+                        false,
+                        vec![MessagePart::Compaction(compaction)],
                     )
                 }
                 "synthetic"
@@ -1138,25 +1214,66 @@ impl Workspace {
                 }
                 _ => continue,
             };
-            let time = field(message, "time")?;
-            let consumed = if from_user {
-                time.get("consumed")
-                    .filter(|v| !v.is_null())
-                    .map(|_| optional_integer(time, "consumed"))
-                    .transpose()?
-                    .flatten()
+            let (created, consumed, streaming) = if role == "compaction" {
+                let created = message
+                    .get("time")
+                    .and_then(|time| time.get("created"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let streaming = message.get("status").and_then(Value::as_str) == Some("running");
+                (created, None, streaming)
             } else {
-                None
+                let time = field(message, "time")?;
+                let consumed = if from_user {
+                    time.get("consumed")
+                        .filter(|v| !v.is_null())
+                        .map(|_| optional_integer(time, "consumed"))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    None
+                };
+                (
+                    integer(time, "created")?,
+                    consumed,
+                    role == "assistant" && time.get("completed").is_none_or(Value::is_null),
+                )
             };
             messages.push(Message {
                 id,
-                created: integer(time, "created")?,
+                created,
                 consumed,
-                streaming: role == "assistant" && time.get("completed").is_none_or(Value::is_null),
+                streaming,
                 author,
                 text,
                 from_user,
                 parts,
+            });
+        }
+        let latest_compaction = messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.parts.iter().any(|part| {
+                    matches!(part, MessagePart::Compaction(compaction) if compaction.status == "running")
+                })
+            })
+            .or_else(|| {
+                messages.iter().rev().find(|message| {
+                    message
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, MessagePart::Compaction(_)))
+                })
+            })
+            .map(|message| message.id.clone());
+        if let Some(latest_id) = latest_compaction {
+            messages.retain(|message| {
+                !message
+                    .parts
+                    .iter()
+                    .any(|part| matches!(part, MessagePart::Compaction(_)))
+                    || message.id == latest_id
             });
         }
         Ok(Transcript {

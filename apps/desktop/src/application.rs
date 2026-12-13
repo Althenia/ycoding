@@ -13434,6 +13434,63 @@ mod workspace_page_tests {
     }
 
     #[test]
+    fn project_transcript_keeps_latest_visible_compaction_without_creating_a_unit() {
+        let envelope = transcript_snapshot(
+            json!([
+                {
+                    "id": "msg_cmp_old",
+                    "type": "compaction",
+                    "status": "completed",
+                    "jobID": "cmp_7",
+                    "time": { "created": 100 },
+                    "metrics": { "excludedMessages": 10, "inputTokens": 20000, "retainedTokens": 5000 }
+                },
+                {
+                    "id": "msg_cmp_new",
+                    "type": "compaction",
+                    "status": "completed",
+                    "jobID": "cmp_8",
+                    "trigger": "auto",
+                    "time": { "created": 1900 },
+                    "metrics": { "excludedMessages": 176, "inputTokens": 806000, "retainedTokens": 85000 }
+                },
+                {
+                    "id": "msg_step",
+                    "type": "assistant",
+                    "agent": "GSD",
+                    "time": { "created": 2000, "completed": 2100 },
+                    "content": [{ "type": "tool", "id": "call_1", "name": "shell", "state": { "status": "completed", "input": { "command": "git status" } } }]
+                }
+            ]),
+            None,
+        );
+        let page =
+            workspace::transcript_paging::Page::parse(&envelope["data"], "ses_example").unwrap();
+        let messages: Vec<_> = Workspace::project_transcript(page)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(ui_transcript_message)
+            .collect();
+        assert_eq!(messages.len(), 2);
+        let compaction = messages[0].compaction().expect("latest compaction kept");
+        assert_eq!(messages[0].id, "msg_cmp_new");
+        assert_eq!(compaction.status, "completed");
+        assert_eq!(
+            compaction.metrics,
+            Some(ui::CompactionMetrics {
+                excluded_messages: 176,
+                input_tokens: 806_000,
+                retained_tokens: 85_000,
+            })
+        );
+        let units = crate::atelier::units(&messages, false);
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].id, "msg_step");
+        assert_eq!(units[0].steps, 1);
+    }
+
+    #[test]
     fn timeline_shells_from_a_snapshot_have_safe_distinct_activity_and_outcomes() {
         use crate::{atelier, timeline};
         let envelope = transcript_snapshot(

@@ -46,7 +46,15 @@ struct Tool {
 }
 
 enum Entry<'a> {
+    Compaction {
+        message: &'a ui::Message,
+        compaction: &'a ui::Compaction,
+    },
     Prompt(&'a ui::Message),
+    Details {
+        unit: &'a Unit,
+        expanded: bool,
+    },
     Thought {
         message: &'a ui::Message,
         index: usize,
@@ -70,6 +78,49 @@ enum Entry<'a> {
         request: &'a ui::PendingRequest,
         first: bool,
     },
+}
+
+fn is_exploration_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read"
+            | "glob"
+            | "grep"
+            | "list"
+            | "ls"
+            | "search"
+            | "codesearch"
+            | "websearch"
+            | "web_search"
+            | "webfetch"
+            | "lsp"
+            | "inspect"
+            | "inspect_read"
+            | "inspect_list"
+            | "inspect_search"
+            | "todowrite"
+            | "todoread"
+            | "skill"
+            | "decision"
+            | "memory"
+    )
+}
+
+fn is_process_tool(tool: &Tool, running_unit: bool) -> bool {
+    if tool.kind == ToolKind::Error {
+        return false;
+    }
+    if tool.family.eq_ignore_ascii_case("goal") {
+        return true;
+    }
+    if is_exploration_tool(&tool.family) {
+        return true;
+    }
+    running_unit
+        && matches!(
+            tool.item.status.to_ascii_lowercase().as_str(),
+            "running" | "pending" | "streaming"
+        )
 }
 
 fn input_field(input: &str) -> Option<String> {
@@ -143,10 +194,13 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
 
 fn entries<'a>(
     messages: &'a [ui::Message],
+    units: &'a [Unit],
     notices: &'a [ui::TranscriptNotice],
+    has_older_history: bool,
     presentation: Presentation,
     gates: &[&'a ui::PendingRequest],
-    details: bool,
+    details_all: bool,
+    details_flipped: &HashSet<String>,
 ) -> Vec<Entry<'a>> {
     #[cfg(test)]
     tests::PROJECTIONS.update(|count| count + 1);
@@ -154,39 +208,205 @@ fn entries<'a>(
         grouping: Grouping::Separate,
         ..presentation
     };
-    let mut placements = transcript_notice::placements(messages, notices).into_iter();
-    let mut out = Vec::new();
+    let floor = transcript_notice::window_floor(messages, has_older_history);
+    let slots = transcript_notice::placements_with_floor(messages, notices, floor);
+    let mut unit_of: std::collections::HashMap<&'a str, &'a Unit> =
+        std::collections::HashMap::new();
+    let mut final_text: std::collections::HashMap<&'a str, (&'a str, usize)> =
+        std::collections::HashMap::new();
+    let mut hidden_counts: std::collections::HashMap<&'a str, usize> =
+        std::collections::HashMap::new();
+    for unit in units {
+        for id in &unit.message_ids {
+            unit_of.insert(id.as_str(), unit);
+        }
+    }
     for message in messages {
-        out.extend(placements.next().into_iter().flatten().map(Entry::Notice));
+        if message.from_user || message.compaction().is_some() {
+            continue;
+        }
+        let Some(unit) = unit_of.get(message.id.as_str()).copied() else {
+            continue;
+        };
+        let blocks = crate::view::transcript_blocks(message, separate);
+        for block in &blocks {
+            if let TranscriptBlock::Text { index, text } = block
+                && !text.trim().is_empty()
+            {
+                final_text.insert(unit.id.as_str(), (message.id.as_str(), *index));
+            }
+        }
+    }
+    let mut slot_owner: Vec<Option<&'a Unit>> = vec![None; messages.len() + 1];
+    let mut current_unit: Option<&'a Unit> = None;
+    for (index, message) in messages.iter().enumerate() {
+        let next_unit = unit_of.get(message.id.as_str()).copied();
+        slot_owner[index] = current_unit.or(next_unit);
+        if next_unit.is_some() {
+            current_unit = next_unit;
+        }
+    }
+    slot_owner[messages.len()] = current_unit;
+    for (index, slot) in slots.iter().enumerate() {
+        if let Some(unit) = slot_owner[index] {
+            *hidden_counts.entry(unit.id.as_str()).or_default() += slot.len();
+        }
+    }
+    for message in messages {
+        if message.from_user || message.compaction().is_some() {
+            continue;
+        }
+        let Some(unit) = unit_of.get(message.id.as_str()).copied() else {
+            continue;
+        };
+        let running = unit.status == Status::Running;
+        let final_target = final_text.get(unit.id.as_str()).copied();
+        let blocks = crate::view::transcript_blocks(message, separate);
+        let entry = hidden_counts.entry(unit.id.as_str()).or_default();
+        for block in blocks {
+            match block {
+                TranscriptBlock::Reasoning { .. } => *entry += 1,
+                TranscriptBlock::Text { index, .. } => {
+                    if final_target != Some((message.id.as_str(), index)) {
+                        *entry += 1;
+                    }
+                }
+                TranscriptBlock::Tools { items, .. } => {
+                    for item in items {
+                        let built = tool(message, item);
+                        if is_process_tool(&built, running) {
+                            *entry += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let is_expanded = |unit: &Unit| details_all != details_flipped.contains(&unit.id);
+    let show_details_row = |unit: &Unit| {
+        hidden_counts.get(unit.id.as_str()).copied().unwrap_or(0) > 0
+            || unit.tools > 0
+            || unit.steps > 1
+            || !unit.attachments.is_empty()
+    };
+    let mut emitted_details: HashSet<&'a str> = HashSet::new();
+    let mut out = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if let Some(slot) = slots.get(index) {
+            let expanded = slot_owner[index].map_or(details_all, is_expanded);
+            if expanded {
+                out.extend(slot.iter().copied().map(Entry::Notice));
+            }
+        }
+        if let Some(compaction) = message.compaction() {
+            out.push(Entry::Compaction {
+                message,
+                compaction,
+            });
+            continue;
+        }
         if message.from_user {
             out.push(Entry::Prompt(message));
+            if let Some(unit) = unit_of.get(message.id.as_str()).copied()
+                && unit.id == message.id
+                && show_details_row(unit)
+                && emitted_details.insert(unit.id.as_str())
+            {
+                out.push(Entry::Details {
+                    unit,
+                    expanded: is_expanded(unit),
+                });
+            }
             continue;
         }
-        let blocks = if details {
-            crate::view::transcript_blocks(message, separate)
-        } else {
-            crate::view::reply_blocks(message)
-        };
-        if !details && blocks.is_empty() {
+        let unit = unit_of.get(message.id.as_str()).copied();
+        if let Some(unit) = unit
+            && unit.prompt.is_none()
+            && show_details_row(unit)
+            && emitted_details.insert(unit.id.as_str())
+        {
+            out.push(Entry::Details {
+                unit,
+                expanded: is_expanded(unit),
+            });
+        }
+        let expanded = unit.map_or(details_all, is_expanded);
+        let running = unit.is_some_and(|unit| unit.status == Status::Running);
+        let final_target = unit.and_then(|unit| final_text.get(unit.id.as_str()).copied());
+        let blocks = crate::view::transcript_blocks(message, separate);
+        enum KeptBlock {
+            Text {
+                index: usize,
+                text: String,
+            },
+            Reasoning {
+                index: usize,
+                text: String,
+                seconds: Option<u64>,
+            },
+            Tools(Vec<Tool>),
+        }
+        let mut kept = Vec::new();
+        for block in blocks {
+            match block {
+                TranscriptBlock::Text { index, text } => {
+                    if expanded
+                        || final_target.is_none_or(|target| target == (message.id.as_str(), index))
+                    {
+                        kept.push(KeptBlock::Text { index, text });
+                    }
+                }
+                TranscriptBlock::Reasoning {
+                    index,
+                    text,
+                    seconds,
+                } => {
+                    if expanded {
+                        kept.push(KeptBlock::Reasoning {
+                            index,
+                            text,
+                            seconds,
+                        });
+                    }
+                }
+                TranscriptBlock::Tools { items, .. } => {
+                    let tools: Vec<Tool> = items
+                        .into_iter()
+                        .map(|item| tool(message, item))
+                        .filter(|built| {
+                            if built.family.eq_ignore_ascii_case("goal")
+                                && built.kind != ToolKind::Error
+                            {
+                                return false;
+                            }
+                            expanded || !is_process_tool(built, running)
+                        })
+                        .collect();
+                    if !tools.is_empty() {
+                        kept.push(KeptBlock::Tools(tools));
+                    }
+                }
+            }
+        }
+        if kept.is_empty() {
+            if expanded {
+                out.push(Entry::Captured(message));
+            }
             continue;
         }
-        let lead_text = blocks
+        let lead = kept
             .iter()
-            .position(|block| matches!(block, TranscriptBlock::Text { .. }));
-        let lead_tool = blocks
-            .iter()
-            .position(|block| matches!(block, TranscriptBlock::Tools { .. }));
-        let lead = lead_text.or(lead_tool);
-        for (position, block) in blocks.into_iter().enumerate() {
+            .position(|block| matches!(block, KeptBlock::Text { .. } | KeptBlock::Tools(_)));
+        for (position, block) in kept.into_iter().enumerate() {
             let lead = lead == Some(position);
             match block {
-                TranscriptBlock::Text { index, text } => out.push(Entry::Reply {
+                KeptBlock::Text { index, text } => out.push(Entry::Reply {
                     message,
                     index,
                     text,
                     lead,
                 }),
-                TranscriptBlock::Reasoning {
+                KeptBlock::Reasoning {
                     index,
                     text,
                     seconds,
@@ -196,11 +416,11 @@ fn entries<'a>(
                     text,
                     seconds,
                 }),
-                TranscriptBlock::Tools { items, .. } => {
-                    for (offset, item) in items.into_iter().enumerate() {
+                KeptBlock::Tools(tools) => {
+                    for (offset, tool) in tools.into_iter().enumerate() {
                         out.push(Entry::Tool {
                             message,
-                            tool: Box::new(tool(message, item)),
+                            tool: Box::new(tool),
                             lead: lead && offset == 0,
                         });
                     }
@@ -209,7 +429,12 @@ fn entries<'a>(
         }
         out.push(Entry::Captured(message));
     }
-    out.extend(placements.next().into_iter().flatten().map(Entry::Notice));
+    if let Some(slot) = slots.get(messages.len()) {
+        let expanded = slot_owner[messages.len()].map_or(details_all, is_expanded);
+        if expanded {
+            out.extend(slot.iter().copied().map(Entry::Notice));
+        }
+    }
     out.extend(
         gates
             .iter()
@@ -227,7 +452,7 @@ pub fn running_tool(messages: &[ui::Message]) -> Option<String> {
     messages
         .iter()
         .rev()
-        .filter(|message| !message.from_user)
+        .filter(|message| !message.from_user && message.compaction().is_none())
         .flat_map(|message| message.parts.iter().rev())
         .find_map(|part| match part {
             ui::MessagePart::Tool {
@@ -243,6 +468,26 @@ pub fn running_tool(messages: &[ui::Message]) -> Option<String> {
             }
             _ => None,
         })
+}
+
+pub fn live_activity(messages: &[ui::Message]) -> Option<String> {
+    if let Some(tool) = running_tool(messages) {
+        return Some(format!("{tool}…"));
+    }
+    let last = messages
+        .iter()
+        .rev()
+        .find(|message| !message.from_user && message.compaction().is_none())?;
+    if !last.streaming {
+        return None;
+    }
+    match last.parts.last() {
+        Some(ui::MessagePart::Reasoning(part)) if part.completed.is_none() => {
+            Some("Thinking".into())
+        }
+        Some(ui::MessagePart::Text(_)) => Some("Writing".into()),
+        _ => Some("Thinking".into()),
+    }
 }
 
 pub(super) fn displayed_phase(state: &ui::State) -> bool {
@@ -793,6 +1038,25 @@ impl RenderOnce for InkChip {
                         })),
                 )
             });
+        let error_preview = (failed && !open)
+            .then(|| self.tool.item.error.as_ref())
+            .flatten()
+            .map(|error| {
+                let id = format!("{}-error", self.id);
+                let message = match &error.kind {
+                    Some(kind) => format!("{kind}: {}", error.message),
+                    None => error.message.clone(),
+                };
+                div()
+                    .debug_selector(move || id)
+                    .px_3()
+                    .truncate()
+                    .font_family(desk::MONO)
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(palette.danger_ink))
+                    .child(format!("↳ {}", crate::view::safe_text(&message)))
+            });
         let id = self.id.clone();
         let output = open.then(|| {
             let sections = div()
@@ -840,6 +1104,7 @@ impl RenderOnce for InkChip {
             .w_full()
             .min_w_0()
             .child(header)
+            .children(error_preview)
             .children(hairline)
             .children(output)
     }
@@ -886,12 +1151,88 @@ fn shimmer(palette: ShellPalette, beat: Beat) -> gpui::Canvas<()> {
     .h(px(18.))
 }
 
+pub(super) fn compaction_divider(
+    message: &ui::Message,
+    compaction: &ui::Compaction,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    let label = crate::view::compaction_summary(compaction);
+    let selector = format!("focus-compaction-{}", message.id);
+    let mut box_el = div()
+        .id(selector.clone())
+        .scene_probe("focus-compaction")
+        .debug_selector(move || selector)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .min_w_0()
+        .py_2()
+        .font_family(desk::MONO)
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().h(px(1.)).bg(rgb(palette.subtle)))
+                .child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label),
+                )
+                .child(div().flex_1().h(px(1.)).bg(rgb(palette.subtle))),
+        );
+    if compaction.status == "completed"
+        && let Some(metrics) = compaction.metrics
+    {
+        let saved = metrics.input_tokens.saturating_sub(metrics.retained_tokens);
+        let reduction = if metrics.input_tokens > 0 {
+            ((saved as f64 / metrics.input_tokens as f64) * 100.0).round() as u64
+        } else {
+            0
+        };
+        let share = (reduction as f32 / 100.0).clamp(0.0, 1.0);
+        box_el = box_el
+            .child(
+                div()
+                    .w_full()
+                    .h(px(14.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(palette.subtle))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(share))
+                            .bg(rgb(palette.secondary_ink)),
+                    ),
+            )
+            .child(div().text_color(rgb(palette.ink)).child(format!(
+                "~{} tokens removed, {reduction}% reduction",
+                crate::view::compact_token_count(saved),
+            )))
+            .child(div().text_color(rgb(palette.tertiary_ink)).child(format!(
+                "Items: {} messages compressed",
+                metrics.excluded_messages
+            )));
+    }
+    box_el
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn focus_sheet(
     state: &ui::State,
     units: &[Unit],
-    details: bool,
-    toggle_details: Rc<dyn Fn()>,
+    details_all: bool,
+    details_flipped: &HashSet<String>,
+    toggle_unit_details: Rc<dyn Fn(String)>,
     jump: Option<String>,
     dock: Option<AnyElement>,
     presentation: Presentation,
@@ -901,7 +1242,23 @@ pub fn focus_sheet(
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     interaction: &TranscriptUi,
 ) -> AnyElement {
-    if units.is_empty() && state.chat.pending_prompts(&[]).next().is_none() {
+    let messages = match &state.chat.transcript {
+        Read::Ready(messages)
+            if crate::view::displayable(&state.chat.transcript, &state.connection).is_some() =>
+        {
+            Some((
+                messages,
+                state
+                    .connection
+                    .revision()
+                    .filter(|revision| *revision == messages.revision),
+            ))
+        }
+        _ => None,
+    };
+    let has_compaction = messages
+        .is_some_and(|(messages, _)| messages.value.iter().any(|msg| msg.compaction().is_some()));
+    if units.is_empty() && !has_compaction && state.chat.pending_prompts(&[]).next().is_none() {
         return div()
             .flex()
             .flex_col()
@@ -929,20 +1286,6 @@ pub fn focus_sheet(
     );
     let bottom_inset = interaction.take_bottom_inset();
     let overlay = message_overlay(state, interaction, &submit, palette);
-    let messages = match &state.chat.transcript {
-        Read::Ready(messages)
-            if crate::view::displayable(&state.chat.transcript, &state.connection).is_some() =>
-        {
-            Some((
-                messages,
-                state
-                    .connection
-                    .revision()
-                    .filter(|revision| *revision == messages.revision),
-            ))
-        }
-        _ => None,
-    };
     let gates = crate::view::dockable_requests(state);
     let history = state.chat.transcript_history.as_ref().filter(|history| {
         displayed_phase(state)
@@ -963,7 +1306,21 @@ pub fn focus_sheet(
         .map_or((&[][..], 0, None), |(messages, actionable)| {
             (messages.value.as_slice(), messages.revision, actionable)
         });
-    let mut list = entries(values, records, presentation, &gates, details);
+    let has_older_history = state.chat.transcript_pages.as_ref().is_some_and(|history| {
+        displayed_phase(state)
+            && state.chat.selected_session.as_deref() == Some(&history.page.session)
+            && history.page.before.is_some()
+    });
+    let mut list = entries(
+        values,
+        units,
+        records,
+        has_older_history,
+        presentation,
+        &gates,
+        details_all,
+        details_flipped,
+    );
     let outgoing = state
         .chat
         .pending_prompts(values)
@@ -1046,12 +1403,19 @@ pub fn focus_sheet(
         .rposition(|entry| matches!(entry, Entry::Reply { message, .. } if message.streaming));
     for (position, entry) in list.iter().enumerate() {
         match entry {
+            Entry::Compaction {
+                message,
+                compaction,
+            } => {
+                rows.push(row(0.).child(compaction_divider(message, compaction, palette)));
+            }
             Entry::Prompt(message) => {
                 let scoper = Scoper::new(interaction, message.id.clone());
                 let texts = prompt_texts(message);
+                let unit_expanded = details_all != details_flipped.contains(&message.id);
                 let meta = prompts
                     .get(message.id.as_str())
-                    .filter(|_| details)
+                    .filter(|_| unit_expanded)
                     .map(|unit| meta(unit))
                     .unwrap_or_default();
                 let mut quote = div()
@@ -1188,53 +1552,56 @@ pub fn focus_sheet(
                             ),
                     ),
                 );
-                if let Some(unit) = prompts
-                    .get(message.id.as_str())
-                    .filter(|unit| unit.tools > 0 || unit.steps > 1 || !unit.attachments.is_empty())
-                {
-                    let count = plural(unit.steps, "step", "steps");
-                    let label = format!("{} Details · {count}", if details { "⌄" } else { "›" });
-                    let detail = action_button(
-                        format!("atelier-details-{}", message.id),
-                        label,
-                        "Toggle conversation details".into(),
-                        Some(details),
-                        toggle_details.clone(),
-                    )
-                    .scene_probe("atelier-details")
-                    .aria_expanded(details)
-                    .font_family(desk::MONO)
-                    .text_size(px(12.))
-                    .px_0()
-                    .text_color(rgb(palette.secondary_ink))
-                    .hover(move |style| style.text_color(rgb(palette.current_ink)));
-                    rows.push(
-                        row(0.)
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(detail)
-                            .child(div().flex_1().h(px(1.)).bg(rgb(palette.divider)))
-                            .when_some(
-                                unit.shells
-                                    .iter()
-                                    .rev()
-                                    .find(|shell| shell.title == "Run tests"),
-                                |line, check| {
-                                    line.child(mono_caps(
-                                        format!("{} · {}", check.title, check.status),
-                                        if check.status == "completed" {
-                                            palette.success_ink
-                                        } else if check.status == "failed" {
-                                            palette.danger_ink
-                                        } else {
-                                            palette.secondary_ink
-                                        },
-                                    ))
-                                },
-                            ),
-                    );
-                }
+            }
+            Entry::Details { unit, expanded } => {
+                let count = if unit.steps > 0 {
+                    format!(" · {}", plural(unit.steps, "step", "steps"))
+                } else {
+                    String::new()
+                };
+                let label = format!("{} Details{count}", if *expanded { "⌄" } else { "›" });
+                let unit_id = unit.id.clone();
+                let toggle = toggle_unit_details.clone();
+                let detail = action_button(
+                    format!("atelier-details-{}", unit.id),
+                    label,
+                    "Toggle conversation details".into(),
+                    Some(*expanded),
+                    Rc::new(move || toggle(unit_id.clone())),
+                )
+                .scene_probe("atelier-details")
+                .aria_expanded(*expanded)
+                .font_family(desk::MONO)
+                .text_size(px(12.))
+                .px_0()
+                .text_color(rgb(palette.secondary_ink))
+                .hover(move |style| style.text_color(rgb(palette.current_ink)));
+                rows.push(
+                    row(0.)
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(detail)
+                        .child(div().flex_1().h(px(1.)).bg(rgb(palette.divider)))
+                        .when_some(
+                            unit.shells
+                                .iter()
+                                .rev()
+                                .find(|shell| shell.title == "Run tests"),
+                            |line, check| {
+                                line.child(mono_caps(
+                                    format!("{} · {}", check.title, check.status),
+                                    if check.status == "completed" {
+                                        palette.success_ink
+                                    } else if check.status == "failed" {
+                                        palette.danger_ink
+                                    } else {
+                                        palette.secondary_ink
+                                    },
+                                ))
+                            },
+                        ),
+                );
             }
             Entry::Thought {
                 message,

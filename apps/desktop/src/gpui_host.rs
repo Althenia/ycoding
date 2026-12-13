@@ -120,6 +120,7 @@ enum Action {
     AtelierBack,
     AtelierGate(RequestKey),
     AtelierDetails,
+    AtelierUnitDetails(String),
     Reading(reading::Action),
     TimelineLatest,
     ToggleLatencyLog,
@@ -308,6 +309,7 @@ struct Desktop {
     glow: glow::Glow,
     switcher_return: Option<FocusHandle>,
     atelier_details: bool,
+    atelier_details_flipped: std::collections::HashSet<String>,
     reading: reading::Panels,
     reading_focus: FocusHandle,
     sessions_focus: FocusHandle,
@@ -653,6 +655,7 @@ impl Desktop {
             glow: glow::Glow::Off,
             switcher_return: None,
             atelier_details: false,
+            atelier_details_flipped: std::collections::HashSet::new(),
             reading: reading::Panels::default(),
             reading_focus: cx.focus_handle(),
             sessions_focus: cx.focus_handle(),
@@ -886,6 +889,7 @@ impl Desktop {
             self.reading.selection = None;
             self.reading.menu = false;
             self.atelier_details = false;
+            self.atelier_details_flipped.clear();
             self.atelier_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.atelier_board_newest = true;
             self.atelier_board_anchor.borrow_mut().take();
@@ -1693,6 +1697,7 @@ impl Desktop {
                 self.atelier_return = Some((self.atelier_view, sheet));
                 self.set_atelier_view(crate::atelier::View::Focus);
                 self.atelier_details = false;
+                self.atelier_details_flipped.clear();
                 self.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 window.focus(self.atelier_tab(), cx);
             }
@@ -1727,7 +1732,15 @@ impl Desktop {
             Action::ToggleMonitoring => self.monitoring_open = !self.monitoring_open,
             Action::ToggleLatencyLog => self.latency_log_open = !self.latency_log_open,
             Action::Reading(action) => self.reading_action(action, window, cx),
-            Action::AtelierDetails => self.atelier_details = !self.atelier_details,
+            Action::AtelierDetails => {
+                self.atelier_details = !self.atelier_details;
+                self.atelier_details_flipped.clear();
+            }
+            Action::AtelierUnitDetails(unit_id) => {
+                if !self.atelier_details_flipped.remove(&unit_id) {
+                    self.atelier_details_flipped.insert(unit_id);
+                }
+            }
             Action::TimelineLatest => self.atelier_timeline_scroll.scroll_to_bottom(),
             Action::AtelierCycle(forward) => {
                 let views = crate::atelier::View::ALL;

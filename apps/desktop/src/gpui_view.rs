@@ -16,7 +16,7 @@ mod usage_page;
 mod workspace_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
-pub use transcript_focus::{focus_sheet, gate_decision, running_tool};
+pub use transcript_focus::{focus_sheet, gate_decision, live_activity, running_tool};
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
     Scope, Scoper, TranscriptText, bubble_click, feedback_view, message_overlay, tracker,
@@ -1355,7 +1355,14 @@ fn transcript_rows(
         if messages.value.is_empty() && records.is_empty() && state.chat.outbox.is_empty() {
             panel = panel.child("No messages in this Session.");
         }
-        let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
+        let has_older = state.chat.transcript_pages.as_ref().is_some_and(|history| {
+            display_phase
+                && state.chat.selected_session.as_deref() == Some(&history.page.session)
+                && history.page.before.is_some()
+        });
+        let floor = transcript_notice::window_floor(&messages.value, has_older);
+        let mut placements =
+            transcript_notice::placements_with_floor(&messages.value, records, floor).into_iter();
         let scope = history.map(|history| history.session_id.as_str());
         let captured = crate::captured_origin::current(state);
         for message in &messages.value {
@@ -1368,6 +1375,12 @@ fn transcript_rows(
                         .into_iter()
                         .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
                 );
+            }
+            if let Some(compaction) = message.compaction() {
+                panel = panel.child(transcript_focus::compaction_divider(
+                    message, compaction, palette,
+                ));
+                continue;
             }
             let selector = format!("transcript-{}-{}", messages.revision, message.id);
             let mut row = div()

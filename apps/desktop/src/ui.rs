@@ -1404,6 +1404,31 @@ pub struct Message {
     pub parts: Vec<MessagePart>,
 }
 
+impl Message {
+    pub fn compaction(&self) -> Option<&Compaction> {
+        self.parts.iter().find_map(|part| match part {
+            MessagePart::Compaction(compaction) => Some(compaction),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionMetrics {
+    pub excluded_messages: u64,
+    pub input_tokens: u64,
+    pub retained_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compaction {
+    pub status: String,
+    pub job_id: Option<String>,
+    pub failure_code: Option<String>,
+    pub trigger: Option<String>,
+    pub metrics: Option<CompactionMetrics>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ToolTime {
     pub created: Option<u64>,
@@ -1439,6 +1464,7 @@ pub enum MessagePart {
         digest: String,
         bytes: u64,
     },
+    Compaction(Compaction),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

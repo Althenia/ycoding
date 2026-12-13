@@ -2,9 +2,42 @@ use super::*;
 use ui::TranscriptNotice;
 use ycoding_client::recall;
 
+pub(super) fn window_floor(messages: &[ui::Message], has_older_history: bool) -> Option<f64> {
+    if let Some((index, compaction)) = messages.iter().enumerate().rev().find(|(_, message)| {
+        message
+            .compaction()
+            .is_some_and(|item| item.status == "completed")
+    }) {
+        if compaction.created > 0 {
+            return Some(compaction.created as f64);
+        }
+        if let Some(first_after) = messages[index + 1..]
+            .iter()
+            .find(|message| message.compaction().is_none() && message.created > 0)
+        {
+            return Some(first_after.created as f64);
+        }
+    }
+    if has_older_history {
+        return messages
+            .iter()
+            .find(|message| message.compaction().is_none() && message.created > 0)
+            .map(|message| message.created as f64);
+    }
+    None
+}
+
 pub(super) fn placements<'a>(
     messages: &[ui::Message],
     records: &'a [TranscriptNotice],
+) -> Vec<Vec<&'a TranscriptNotice>> {
+    placements_with_floor(messages, records, None)
+}
+
+pub(super) fn placements_with_floor<'a>(
+    messages: &[ui::Message],
+    records: &'a [TranscriptNotice],
+    floor: Option<f64>,
 ) -> Vec<Vec<&'a TranscriptNotice>> {
     let mut rows = vec![Vec::new(); messages.len() + 1];
     let mut records = records
@@ -16,6 +49,9 @@ pub(super) fn placements<'a>(
                 }
                 TranscriptNotice::Lifecycle(step) => (step.created, step.id.as_str()),
             };
+            if floor.is_some_and(|min| created < min) {
+                return None;
+            }
             Some((created, id, record))
         })
         .collect::<Vec<_>>();
@@ -348,6 +384,56 @@ mod tests {
                 vec!["tail"],
             ]
         );
+    }
+
+    #[test]
+    fn pre_compaction_and_unpaged_notices_are_excluded_by_window_floor() {
+        let compaction = ui::Message {
+            id: "msg_cmp".into(),
+            created: 500,
+            streaming: false,
+            author: String::new(),
+            text: String::new(),
+            from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![ui::MessagePart::Compaction(ui::Compaction {
+                status: "completed".into(),
+                job_id: Some("cmp_8".into()),
+                failure_code: None,
+                trigger: Some("auto".into()),
+                metrics: None,
+            })],
+        };
+        let step = ui::Message {
+            id: "msg_step".into(),
+            created: 600,
+            streaming: false,
+            author: "GSD".into(),
+            text: String::new(),
+            from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![],
+        };
+        let rows = [
+            TranscriptNotice::Recall(json!({"id": "pre", "created": 100})),
+            TranscriptNotice::Recall(json!({"id": "post", "created": 550})),
+        ];
+        let messages = [compaction, step.clone()];
+        let floor = window_floor(&messages, false);
+        assert_eq!(floor, Some(500.0));
+        let groups: Vec<Vec<&str>> = placements_with_floor(&messages, &rows, floor)
+            .into_iter()
+            .map(|slot| {
+                slot.into_iter()
+                    .map(|notice| match notice {
+                        TranscriptNotice::Recall(record) => record["id"].as_str().unwrap(),
+                        _ => panic!("expected recall"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(groups, [vec![], vec!["post"], vec![]]);
+        assert_eq!(window_floor(&[step], true), Some(600.0));
     }
 
     #[gpui::test]

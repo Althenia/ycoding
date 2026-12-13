@@ -1080,6 +1080,7 @@ fn the_focus_top_bar_keeps_title_tabs_and_controls_apart_from_1000_to_1440() {
             "atelier-view-Board",
             "atelier-view-Focus",
             "atelier-view-Timeline",
+            "atelier-details-toggle",
             "atelier-bell",
         ]
         .iter()

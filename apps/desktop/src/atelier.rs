@@ -168,6 +168,9 @@ fn finish(mut unit: Unit, running: bool, latest: bool) -> Unit {
 pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::new();
     for message in messages {
+        if message.compaction().is_some() {
+            continue;
+        }
         if message.from_user {
             let attachments = message
                 .parts

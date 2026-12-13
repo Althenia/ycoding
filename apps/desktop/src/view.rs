@@ -1461,7 +1461,41 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
         MessagePart::Reasoning(_) => return None,
         MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
         MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
+        MessagePart::Compaction(compaction) => compaction_summary(compaction),
     })
+}
+
+pub(crate) fn compact_token_count(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else {
+        format!("{}k", (tokens + 500) / 1_000)
+    }
+}
+
+pub(crate) fn compaction_summary(compaction: &crate::ui::Compaction) -> String {
+    match compaction.status.as_str() {
+        "pending" => "~ compaction pending".into(),
+        "running" => match compaction.trigger.as_deref() {
+            Some(trigger) => format!("~ compacting · {}", safe_text(trigger)),
+            None => "~ compacting".into(),
+        },
+        "completed" => match compaction.metrics {
+            Some(metrics) => format!(
+                "~ compacted · {} items excluded · {} → {} tokens",
+                metrics.excluded_messages,
+                compact_token_count(metrics.input_tokens),
+                compact_token_count(metrics.retained_tokens),
+            ),
+            None => "~ compacted".into(),
+        },
+        "failed" => match compaction.failure_code.as_deref() {
+            Some("cancelled") => "~ compaction cancelled".into(),
+            Some("superseded") => "~ compaction superseded".into(),
+            _ => "~ compaction failed".into(),
+        },
+        _ => String::new(),
+    }
 }
 
 fn bounded_transcript_text(text: &str) -> String {
@@ -1505,36 +1539,14 @@ pub(crate) enum TranscriptBlock {
     },
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn reply_blocks(message: &crate::ui::Message) -> Vec<TranscriptBlock> {
-    use crate::ui::MessagePart;
-    let visible = message
-        .parts
-        .iter()
-        .filter(|part| matches!(part, MessagePart::Text(_) | MessagePart::Attachment { .. }));
-    let text = if visible.clone().next().is_some() {
-        visible
-            .filter_map(|part| transcript_part(part, false))
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    } else {
-        message.text.clone()
-    };
-    if text.is_empty() {
-        return Vec::new();
-    }
-    vec![TranscriptBlock::Text {
-        index: 0,
-        text: bounded_transcript_text(&text),
-    }]
-}
-
 pub(crate) fn transcript_blocks(
     message: &crate::ui::Message,
     presentation: crate::presentation::Presentation,
 ) -> Vec<TranscriptBlock> {
     use crate::ui::MessagePart;
+    if message.compaction().is_some() {
+        return Vec::new();
+    }
     if message.parts.is_empty() {
         return vec![TranscriptBlock::Text {
             index: 0,
@@ -1554,6 +1566,7 @@ pub(crate) fn transcript_blocks(
         .filter(|(_, part)| match part {
             MessagePart::Text(text) => !text.trim().is_empty(),
             MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
+            MessagePart::Compaction(_) => false,
             _ => true,
         })
         .collect::<Vec<_>>();

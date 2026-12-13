@@ -168,13 +168,7 @@ impl Desktop {
         let floating = measured.get();
         let live = (state.chat.session.as_ref().is_some_and(|row| row.running)
             && gate_keys.is_empty())
-        .then(|| {
-            self.live_row(
-                confirmed.map_or(&[], Vec::as_slice),
-                units.last().map(|unit| unit.started),
-                palette,
-            )
-        });
+        .then(|| self.live_row(confirmed.map_or(&[], Vec::as_slice), units.last(), palette));
         let floating_board = self.atelier_view == View::Canvas;
         let focus = self.atelier_view == View::Focus;
         let footer =
@@ -621,10 +615,11 @@ impl Desktop {
                             state,
                             &units,
                             self.atelier_details,
+                            &self.atelier_details_flipped,
                             {
                                 let tx = self.sender.clone();
-                                Rc::new(move || {
-                                    let _ = tx.try_send(Action::AtelierDetails);
+                                Rc::new(move |unit_id| {
+                                    let _ = tx.try_send(Action::AtelierUnitDetails(unit_id));
                                 })
                             },
                             self.focus_jump.take(),
@@ -646,16 +641,31 @@ impl Desktop {
     fn live_row(
         &self,
         messages: &[ui::Message],
-        started: Option<u64>,
+        unit: Option<&atelier::Unit>,
         palette: ShellPalette,
     ) -> AnyElement {
-        let elapsed = started.and_then(|started| {
+        let elapsed = unit.and_then(|unit| {
             let now = super::shell::now_ms();
-            (started > 1_000_000_000_000 && now >= started).then(|| {
-                let seconds = (now - started) / 1000;
+            (unit.started > 1_000_000_000_000 && now >= unit.started).then(|| {
+                let seconds = (now - unit.started) / 1000;
                 format!("{:02}:{:02}", seconds / 60, seconds % 60)
             })
         });
+        let steps = unit
+            .map(|unit| unit.steps)
+            .filter(|steps| *steps > 0)
+            .map(|steps| {
+                if steps == 1 {
+                    "1 step".to_owned()
+                } else {
+                    format!("{steps} steps")
+                }
+            });
+        let detail = [steps, gpui_view::live_activity(messages)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
         div()
             .id("atelier-live")
             .scene_probe("atelier-live")
@@ -682,7 +692,7 @@ impl Desktop {
                     .font_family("Menlo")
                     .text_size(px(12.))
                     .text_color(rgb(palette.secondary_ink))
-                    .children(gpui_view::running_tool(messages).map(|label| format!("{label}…"))),
+                    .when(!detail.is_empty(), |row| row.child(detail)),
             )
             .children(elapsed.map(|elapsed| {
                 div()
