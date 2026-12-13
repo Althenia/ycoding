@@ -22,6 +22,26 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.1.3",
+    date: "2026-12-13",
+    title: "Orchestration handback, Goal fallback and Interaction port recovery",
+    tags: ["Fixed"],
+    changes: [
+      {
+        tag: "Fixed",
+        text: "Subagent handbacks wake the parent Session reliably and harden child notification delivery.",
+      },
+      {
+        tag: "Fixed",
+        text: "Goal continuations inherit the running Step's fallback configuration.",
+      },
+      {
+        tag: "Fixed",
+        text: "Interaction keeps background focus guarded and rediscovers Chrome service ports when reconnecting.",
+      },
+    ],
+  },
+  {
     version: "0.1.2",
     date: "2026-12-13",
     title: "Adaptive Goal steering, automatic housekeeping and Desktop reliability",
