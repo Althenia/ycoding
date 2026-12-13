@@ -191,7 +191,7 @@ fn upgrade_open(
     if !current {
         backup::preserve(
             &read,
-            path,
+            source,
             &predecessor.backup_path(path, target.version),
             predecessor.catalog()?,
             &metadata,

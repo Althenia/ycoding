@@ -402,7 +402,7 @@ fn clone_recovery(source: &File, staged: &Path) -> io::Result<bool> {
 
 pub(crate) fn preserve(
     source: &ReadTransaction,
-    database: &Path,
+    source_path: &Path,
     target: &Path,
     catalog: Catalog,
     metadata: &Metadata,
@@ -412,13 +412,21 @@ pub(crate) fn preserve(
     if target.try_exists()? {
         return proven(source, target, catalog, metadata);
     }
-    let required = std::fs::metadata(database)?
-        .len()
-        .saturating_add(HEADROOM_BYTES);
+    let mut source_file = File::open(source_path)?;
+    let locked = FileBackend::new(source_file.try_clone()?);
+    if !locked
+        .try_lock_shared_range(Bound::Unbounded, Bound::Unbounded)
+        .map_err(DatabaseError::from)?
+    {
+        return Err(DatabaseError::DatabaseAlreadyOpen.into());
+    }
+    let bytes = source_file.metadata()?.len();
+    let required = bytes.saturating_add(HEADROOM_BYTES);
     let available = free_bytes(
-        database
+        target
             .parent()
-            .ok_or(Error::Rejected("database directory missing"))?,
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
     )?;
     if available < required {
         return Err(Error::Domain {
@@ -427,13 +435,26 @@ pub(crate) fn preserve(
         });
     }
     let temporary = temporary(target);
-    let file = private_file(&temporary)?;
     let result = (|| {
-        copy(source, &temporary, file, catalog, metadata, budget)?;
+        #[cfg(target_os = "macos")]
+        let cloned = budget.with_growth(bytes, || clone_recovery(&source_file, &temporary))?;
+        #[cfg(not(target_os = "macos"))]
+        let cloned = false;
+        if !cloned {
+            copy_reserved(&mut source_file, &temporary, bytes, budget)?;
+        }
+        let copied = open_copy(&temporary)?;
+        let read = copied.begin_read()?;
+        if inspect(&read, catalog)? != *metadata {
+            return Err(Error::Rejected("pre-upgrade copy identity mismatch"));
+        }
+        drop(read);
+        drop(copied);
         sync_staged_file(&temporary)?;
         publish_link(budget, &temporary, target)?;
         sync_parent(target)
     })();
+    drop(locked);
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

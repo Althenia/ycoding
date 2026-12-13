@@ -15,7 +15,7 @@ use crate::runtime::{self, TaskHandle};
 
 pub use crate::preferences::{Selection, SharedOrigin};
 
-const STARTUP: Duration = Duration::from_secs(30);
+const STARTUP: Duration = Duration::from_secs(300);
 const HEALTH: Duration = Duration::from_secs(5);
 const FIRST_EVENT: Duration = Duration::from_secs(2);
 const NATIVE_RETIREMENT: Duration = Duration::from_secs(10);

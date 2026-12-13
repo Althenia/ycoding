@@ -394,7 +394,10 @@ mod unix {
     };
     /// The runtime's managed shutdown deadline: a retiring owner may hold its leases this long.
     const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
-    const START_TIMEOUT: Duration = Duration::from_secs(SHUTDOWN_DEADLINE.as_secs() + 20);
+    const RETIRE_TIMEOUT: Duration = Duration::from_secs(SHUTDOWN_DEADLINE.as_secs() + 20);
+    const READY_TIMEOUT: Duration = Duration::from_secs(300);
+    const START_TIMEOUT: Duration =
+        Duration::from_secs(RETIRE_TIMEOUT.as_secs() + READY_TIMEOUT.as_secs());
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
     const MANAGED_STARTUP_FAILED: &str =
         "managed runtime startup failed; inspect the runtime log or use service stop";
@@ -594,7 +597,7 @@ mod unix {
                 .serve("--service")
                 .env("YCODING_SERVICE_STARTUP_ERROR_FILE", error_file.path())
                 .spawn()?;
-            timeout(START_TIMEOUT, async {
+            timeout(READY_TIMEOUT, async {
                 loop {
                     let status = child.try_wait()?;
                     let current = registration(&self.registration).await?;
@@ -686,7 +689,7 @@ mod unix {
 
         async fn wait_replaced(&self, current: &Identity) -> io::Result<Replaced> {
             let lease = lease_path(&self.registration);
-            timeout(START_TIMEOUT, async {
+            timeout(RETIRE_TIMEOUT, async {
                 loop {
                     match registration(&self.registration).await? {
                         None if !lease_held(&lease)? => return Ok(Replaced::Retired(None)),
@@ -740,7 +743,7 @@ mod unix {
                     }
                 }
             };
-            let client = timeout(START_TIMEOUT, ready)
+            let client = timeout(READY_TIMEOUT, ready)
                 .await
                 .map_err(managed_readiness_timeout)??;
             if !expected.matches(&client)
@@ -807,7 +810,7 @@ mod unix {
                     let pid = child.id();
                     let mut exit_check = compio::time::interval(Duration::from_millis(25));
                     let mut line = Vec::new();
-                    let url = timeout(START_TIMEOUT, async {
+                    let url = timeout(READY_TIMEOUT, async {
                         loop {
                             select_biased! {
                                 received = read_readiness_line(&stdout, &mut line).fuse() => {
