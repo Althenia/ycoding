@@ -929,7 +929,7 @@ fn presentation_inner(
                 }
             }
             analytics::PresentationRead::Missing { .. } => {
-                if isolate_reports && !refresh {
+                if isolate_reports {
                     reports.push(None);
                 } else {
                     any_missing = true;

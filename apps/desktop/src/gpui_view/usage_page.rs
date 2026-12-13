@@ -9,8 +9,8 @@ use crate::{
     gpui_input::{Input, InputCommand, InputEvent},
     ui::{Intent, Read, State},
     usage::{
-        ActivityDay, Control, FILTER_LABELS, IncidentDetail, Ledger, QuotaSeverity, QuotaWindow,
-        Spend, View, incident_bounds, utc_iso_timestamp,
+        ActivityDay, Control, FILTER_LABELS, Freshness, IncidentDetail, Ledger, QuotaSeverity,
+        QuotaWindow, Spend, View, incident_bounds, utc_iso_timestamp,
     },
     view::safe_text,
 };
@@ -629,7 +629,8 @@ fn stat_split(line: &str) -> Option<(&str, &str)> {
     if figure_first {
         return Some(match line.split_once(' ') {
             Some((value, label)) => (label, value),
-            None => ("Cost", line),
+            None if line.starts_with('$') => ("Cost", line),
+            None => ("Count", line),
         });
     }
     let (caption, figure) = line.rsplit_once(' ')?;
@@ -932,16 +933,19 @@ fn ledger_card(
                         .child(spend_text(&model.cost, colors)),
                 )
         }))
-        .when(ledger.is_some() && models.is_empty(), |table| {
-            table.child(
-                div()
-                    .pt_3()
-                    .font_family(MONO)
-                    .text_size(px(12.))
-                    .text_color(rgb(colors.secondary_ink))
-                    .child("No model usage recorded in the last 7 days."),
-            )
-        });
+        .when(
+            ledger.is_some_and(|ledger| ledger.steps == Some(0)) && models.is_empty(),
+            |table| {
+                table.child(
+                    div()
+                        .pt_3()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.secondary_ink))
+                        .child("No model usage recorded in the last 7 days."),
+                )
+            },
+        );
     let figures = div()
         .flex()
         .flex_wrap()
@@ -1640,10 +1644,22 @@ fn render(
     }
 
     let freshness = match &state.usage {
-        Read::Loading => ("Updating…", colors.warning_graphic),
-        Read::Failed(_) => ("Read failed", colors.danger_graphic),
-        Read::Ready(_) => ("Up to date", colors.secondary_ink),
-        Read::Unavailable => ("Unavailable", colors.secondary_ink),
+        Read::Loading => Freshness::Loading,
+        Read::Failed(_) | Read::Unavailable => Freshness::Unavailable,
+        Read::Ready(data) if state.connection.revision() != Some(data.revision) => Freshness::Stale,
+        Read::Ready(data) => data.value.freshness,
+    };
+    let freshness = match freshness {
+        Freshness::Loading => ("Loading…".to_owned(), colors.warning_graphic),
+        Freshness::Unavailable => ("Unavailable".to_owned(), colors.danger_graphic),
+        Freshness::Unknown => ("Freshness unknown".to_owned(), colors.secondary_ink),
+        Freshness::Empty => ("No records".to_owned(), colors.secondary_ink),
+        Freshness::Partial => ("Partial data".to_owned(), colors.warning_graphic),
+        Freshness::Stale => ("Stale data".to_owned(), colors.warning_graphic),
+        Freshness::Snapshot(at) => (
+            format!("As of {}", crate::usage::utc_timestamp(at)),
+            colors.secondary_ink,
+        ),
     };
     let head = div()
         .flex()
@@ -1734,6 +1750,12 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_stat_captions_distinguish_counts_from_cost() {
+        assert_eq!(stat_split("1"), Some(("Count", "1")));
+        assert_eq!(stat_split("$0.25"), Some(("Cost", "$0.25")));
+    }
 
     #[gpui::test]
     fn quota_cards_stack_on_narrow_tracks_and_share_columns_on_wide_tracks(

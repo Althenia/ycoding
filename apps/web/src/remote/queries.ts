@@ -23,7 +23,7 @@ import { readMonitoring, type Monitoring } from "./monitoring"
 import { readSnapshot } from "./projection"
 import { readTeamChildren } from "./team-read"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
-import { reportKey, reportNeedsNewerConnector, retainFailedQuotas, settleUsageSection, unsupportedReportMessage, usageReportSlots, usageStageReportKey, type UsageOverview, type UsageProvider, type UsageQuota, type UsageReport, type UsageReportInput, type UsageSection, type UsageSectionName, type UsageStage, type UsageSummary } from "./ui/usage-model"
+import { reportKey, reportNeedsNewerConnector, settleUsageSection, unsupportedReportMessage, usageReportSlots, usageStageReportKey, type UsageOverview, type UsageProvider, type UsageQuota, type UsageReport, type UsageReportInput, type UsageSection, type UsageSectionName, type UsageStage, type UsageSummary } from "./ui/usage-model"
 
 /** One device connection: a device switch, disconnect, or rejected credential starts a new generation. */
 export type QueryScope = { readonly deviceID: string; readonly generation: number }
@@ -215,7 +215,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     return previous !== undefined || waiting
   }
 
-  const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle", target?: UsageSectionName): Promise<void> => {
+  const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle" | "publication" | "stats" | "stats-publication", target?: UsageSectionName): Promise<void> => {
     const options = usageStage(scope)
     const owner = usageStageOwner(options)
     const active = () => client.getQueryCache().find({ queryKey: options.queryKey, exact: true }) === owner
@@ -225,10 +225,11 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const wants = (section: UsageSectionName, previous: UsageSection<unknown> | undefined) => {
       if (target !== undefined && section !== target || previous?.phase === "loading") return false
       if (reason === "settle") return previous?.phase === "preparing"
-      return reason !== "filter" || previous?.data === undefined
+      return reason !== "filter" || previous?.data === undefined || previous.revision !== current.overview?.revision
     }
-    const overview = reason !== "filter" && wants("overview", current.overview)
-    const quota = reason !== "filter" && wants("quota", current.quota)
+    const includeSummary = reason !== "filter" && reason !== "stats" && reason !== "stats-publication"
+    const overview = includeSummary && wants("overview", current.overview)
+    const quota = includeSummary && wants("quota", current.quota)
     const reports = usageReportSlots.flatMap((slot) => {
       const report = input[slot]
       if (report === undefined || report.limit !== undefined && (!Number.isInteger(report.limit) || report.limit < 1 || report.limit > 200)) return []
@@ -237,7 +238,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     })
     if (!overview && !quota && reports.length === 0) return
 
-    const refresh = reason === "entry" || reason === "refresh"
+    const refresh = reason === "entry" || reason === "refresh" || reason === "filter" || reason === "stats" || reason === "retry" && reports.length > 0
     const requestKey = JSON.stringify(reports.map(({ key }) => key))
     const pendingRead = refresh ? undefined : settlements.get(owner)?.pending.get(requestKey)
     if (pendingRead !== undefined) {
@@ -296,33 +297,49 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const raw = outcome.status === "ok" && usageRecord(outcome.value) ? outcome.value.data : undefined
     const failure = outcome.status === "ok" ? unreadable : ({ phase: "error", message: describeOutcome(outcome, "Usage") } as const)
     const unavailable = outcome.status === "failed" && outcome.error.code === "unknown_operation"
-    const data = usageRecord(raw) && raw.status === "ready" && count(raw.asOf) && typeof raw.revision === "string" ? { value: raw, asOf: raw.asOf } : undefined
+    const data = usageRecord(raw) && raw.status === "ready" && count(raw.asOf) && typeof raw.revision === "string" ? { value: raw, asOf: raw.asOf, revision: raw.revision } : undefined
     const common = unavailable ? { phase: "unsupported" } as const
       : usageRecord(raw) && raw.status === "preparing" ? { phase: "preparing" } as const
       : usageRecord(raw) && raw.status === "error" && typeof raw.message === "string" ? { phase: "error", message: raw.message } as const
       : failure
     const pending = owner.state.data ?? current
-    const live = overview && data !== undefined ? readDashboardLive(data.value.live) : undefined
+    const publication = reason === "settle" && data !== undefined
+    const live = (overview || publication) && data !== undefined ? readDashboardLive(data.value.live) : undefined
     const base = data === undefined ? common : live === undefined || !validUsageSummary(data.value.summary) ||
       data.value.backfilling !== undefined && typeof data.value.backfilling !== "boolean" ? unreadable
-      : { phase: "ready", asOf: data.asOf, data: { live, backfilling: data.value.backfilling } } as const satisfies UsageSection<UsageOverview>
-    const readQuota = quota && data !== undefined ? readDashboardQuota(data.value.quota) : undefined
+      : { phase: "ready", asOf: data.asOf, revision: data.revision, data: { live, backfilling: data.value.backfilling } } as const satisfies UsageSection<UsageOverview>
+    const readQuota = (quota || publication) && data !== undefined ? readDashboardQuota(data.value.quota) : undefined
     const nextQuota = data === undefined ? common : readQuota === undefined ? unreadable
       : readQuota.status === "preparing" ? { phase: "preparing" } as const
       : readQuota.status === "error" ? { phase: "error", message: readQuota.message } as const
-      : { phase: "ready", asOf: data.asOf, data: retainFailedQuotas(pending.quota?.data, readQuota) } as const
+      : { phase: "ready", asOf: data.asOf, data: readQuota } as const
+    const olderBatch = data !== undefined && pending.overview?.asOf !== undefined &&
+      data.asOf < pending.overview.asOf && data.revision !== pending.overview.revision
     const updates = reports.map(({ slot, key, report }) => {
+      if (olderBatch && pending.reports[key]?.data !== undefined)
+        return [key, settleUsageSection(pending.reports[key], { phase: "preparing" })] as const
       const value = data === undefined ? undefined : readUsageReport(data.value[slot], report.group)
       const result = outcome.status === "failed" && outcome.error.code === "invalid_message" && reportNeedsNewerConnector(report)
         ? { phase: "unsupported", message: unsupportedReportMessage(report) } as const
-        : data === undefined ? common : value === undefined ? unreadable : { phase: "ready", asOf: data.asOf, data: value } as const
+        : data === undefined ? common : data.value[slot] === undefined ? { phase: "preparing" } as const : value === undefined ? unreadable : { phase: "ready", asOf: data.asOf, revision: data.revision, data: value } as const
       return [key, settleUsageSection(pending.reports[key], result)] as const
     })
+    const nextOverview = overview || (publication && base.phase === "ready" && pending.overview?.phase !== "loading")
+      ? settleUsageSection(pending.overview, base) : pending.overview
+    const stale = publication && nextOverview?.revision !== pending.overview?.revision ? usageReportSlots.flatMap((slot) => {
+      const report = input[slot]
+      if (!report || reports.some((item) => item.slot === slot)) return []
+      const key = usageStageReportKey(slot, report)
+      const previous = pending.reports[key]
+      return previous?.phase === "ready" && previous.revision !== nextOverview?.revision ? [{ slot, key, report, previous }] : []
+    }) : []
     owner.setData({
-      overview: overview ? settleUsageSection(pending.overview, base) : pending.overview,
-      quota: quota ? settleUsageSection<UsageQuota>(pending.quota, nextQuota) : pending.quota,
-      reports: { ...pending.reports, ...Object.fromEntries(updates) },
+      overview: nextOverview,
+      quota: quota || (publication && readQuota !== undefined && pending.quota?.phase !== "loading")
+        ? settleUsageSection<UsageQuota>(pending.quota, nextQuota) : pending.quota,
+      reports: { ...pending.reports, ...Object.fromEntries(updates), ...Object.fromEntries(stale.map(({ key, previous }) => [key, { ...previous, phase: "preparing" as const }])) },
     })
+    if (stale.length > 0) await loadUsageDashboard(scope, Object.fromEntries(stale.map(({ slot, report }) => [slot, report])), "settle")
   }
 
   const unsupportedIncident = (outcome: RemoteRequestOutcome) => outcome.status === "failed" && outcome.error.code === "unknown_operation"

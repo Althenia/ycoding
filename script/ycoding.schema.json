@@ -2441,6 +2441,12 @@
     "Config.ProviderUsage": {
       "type": "object",
       "properties": {
+        "refresh_interval_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 300
+        },
         "codex_app_server": {
           "anyOf": [
             {

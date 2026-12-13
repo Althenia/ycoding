@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { commitUsageFilterDraft, customUsageRange, defaultUsageFilters, usageFilterCount, usageFilterDraft, usageFilterSummary } from "./usage-filter-model"
+import { commitUsageFilterDraft, customUsageRange, defaultUsageFilters, usageFilterCount, usageFilterDraft, usageFilterSummary, usageGroups } from "./usage-filter-model"
 
 test("custom usage bounds are inclusive/exclusive UTC dates and reject invalid or empty ranges", () => {
   expect(customUsageRange("2026-10-01", "2026-10-15")).toEqual({ from: Date.UTC(2026, 9, 1), to: Date.UTC(2026, 9, 15) })
@@ -29,4 +29,8 @@ test("applying a filter draft preserves selections, validates custom UTC dates a
   expect(commitUsageFilterDraft({ ...usageFilterDraft("model", defaultUsageFilters), model: " gpt-6-sol ", effort: " ", range: "all" })).toEqual({ group: "model", filters: { ...defaultUsageFilters, model: "gpt-6-sol", range: "all" } })
   expect(commitUsageFilterDraft({ ...usageFilterDraft("model", defaultUsageFilters), range: "custom", fromText: "2026-10-08", toText: "2026-10-01" })).toBeUndefined()
   expect(commitUsageFilterDraft({ ...usageFilterDraft("model", defaultUsageFilters), range: "custom" })).toBeUndefined()
+})
+
+test("UTC time groups are selectable in Usage", () => {
+  expect(usageGroups.map((option) => option.value)).toEqual(expect.arrayContaining(["day", "hour", "month"]))
 })

@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use ycoding_core::{
     generation_activity,
@@ -349,7 +349,6 @@ async fn identity_and_configuration_changes_do_not_alias_publications_or_late_co
 #[compio::test]
 async fn quota_ttl_refresh_and_pending_dedup_preserve_reported_zero_false_and_absence() {
     let mut fixture = Fixture::new().await;
-    let started = Instant::now();
     let first = fixture.load("cred_one", false, 0);
     let request = fixture.endpoint.next().await;
     let id = "cred_one".into();
@@ -366,11 +365,11 @@ async fn quota_ttl_refresh_and_pending_dedup_preserve_reported_zero_false_and_ab
     assert_eq!(initial.windows[0].remaining, None);
     assert_eq!(initial.windows[0].limit, None);
     assert_eq!(
-        fixture.load("cred_one", false, 59_999).await.unwrap(),
+        fixture.load("cred_one", false, 299_999).await.unwrap(),
         initial
     );
     assert_eq!(fixture.endpoint.calls.load(Ordering::SeqCst), 1);
-    let expired = 60_000 + started.elapsed().as_millis() as i64 + 1;
+    let expired = 300_000;
     let next = fixture.load("cred_one", false, expired);
     fixture
         .endpoint
@@ -419,7 +418,7 @@ async fn malformed_or_failed_quota_producers_return_only_the_generic_failure() {
     let mut fixture = Fixture::new().await;
     for (now, status, body) in [
         (0, 200, "[]"),
-        (1, 503, r#"{"token":"synthetic-internal-diagnostic"}"#),
+        (300_000, 503, r#"{"token":"synthetic-internal-diagnostic"}"#),
     ] {
         fixture.quota.request_refresh(&location(), 7).unwrap();
         let quota = fixture.quota.clone();
@@ -448,6 +447,20 @@ async fn malformed_or_failed_quota_producers_return_only_the_generic_failure() {
         assert!(snapshot.windows.is_empty());
         assert!(!format!("{:?}", snapshot.encode()).contains("synthetic-internal-diagnostic"));
         assert_eq!(fixture.endpoint.active.load(Ordering::SeqCst), 0);
+        fixture.quota.request_refresh(&location(), 7).unwrap();
+        let requests = fixture.endpoint.requests.clone();
+        let republish = fixture.publish(7, now + 1).fuse();
+        futures_util::pin_mut!(republish);
+        futures_util::select! {
+            _ = republish => {},
+            _ = requests.recv().fuse() => panic!("client refresh polled the provider early"),
+        }
+        let current = fixture
+            .quota
+            .read_prepared(&location(), 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&current.providers[0], snapshot);
     }
     fixture.close().await;
 }
@@ -509,4 +522,184 @@ async fn shutdown_cancels_and_joins_active_work_and_releases_all_connections() {
         domain::Info::Error { .. }
     ));
     fixture.endpoint.close().await;
+}
+
+#[compio::test]
+async fn scheduled_provider_fetches_follow_the_configured_clock_not_view_demand() {
+    use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
+    for seconds in [300, 120] {
+        let mut fixture = Fixture::new().await;
+        if seconds != 300 {
+            let root = std::env::temp_dir().join(format!("usage-interval-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let file = root.join("ycoding.jsonc");
+            std::fs::write(
+                &file,
+                r#"{"provider_usage":{"refresh_interval_seconds":120}}"#,
+            )
+            .unwrap();
+            let configuration = Configuration::load(LoadOptions {
+                roots: Roots::development(&root).unwrap(),
+                directory: root.clone(),
+                project: false,
+                file: Some(file),
+                content: None,
+                env: BTreeMap::new(),
+            })
+            .unwrap();
+            assert!(configuration.diagnostics.is_empty());
+            fixture.quota = fixture.quota.with_configuration(&configuration).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        let interval = seconds * 1_000;
+        let publications = Arc::new(AtomicUsize::new(0));
+        let observed = publications.clone();
+        fixture
+            .quota
+            .observe_publications(move |place, generation| {
+                assert_eq!(place, &location());
+                assert_eq!(generation, 7);
+                observed.fetch_add(1, Ordering::SeqCst);
+            });
+        let mut calls = 0;
+        for (now, expected, status) in [
+            (100, 1, 200),
+            (100 + interval - 1, 1, 200),
+            (100 + interval, 2, 200),
+            (101 + interval, 2, 200),
+            (100 + 2 * interval, 3, 503),
+            (101 + 2 * interval, 3, 503),
+            (100 + 3 * interval, 4, 200),
+        ] {
+            fixture.quota.ensure_loaded_demand(&location(), 7).unwrap();
+            let due = fixture.quota.needs_publish_at(&location(), 7, now).unwrap();
+            assert_eq!(
+                due,
+                calls < expected,
+                "scheduler at {now}, {seconds}s interval"
+            );
+            if due {
+                let requests = fixture.endpoint.requests.clone();
+                let result = fixture.publish(7, now).fuse();
+                futures_util::pin_mut!(result);
+                loop {
+                    futures_util::select! {
+                        _ = result => break,
+                        request = requests.recv().fuse() => {
+                            calls += 1;
+                            request.unwrap().respond.send((status, response(calls * 10))).unwrap();
+                        }
+                    }
+                }
+            }
+            assert_eq!(calls, expected, "fetch at {now} with {seconds}s interval");
+            assert_eq!(publications.load(Ordering::SeqCst), expected as usize);
+            if expected < 2 {
+                continue;
+            }
+            let published = fixture
+                .quota
+                .read_prepared(&location(), 7)
+                .unwrap()
+                .unwrap();
+            let snapshot = &published.providers[0];
+            assert_eq!(
+                snapshot.windows[0].used,
+                Some(if expected == 4 { 40.0 } else { 20.0 })
+            );
+            assert_eq!(
+                snapshot.status.as_str(),
+                Some(if expected == 3 { "stale" } else { "available" })
+            );
+            assert_eq!(
+                snapshot.updated_at.get(),
+                if expected == 4 { now } else { 100 + interval }
+            );
+            for payload in [
+                r#"{"refresh":true}"#,
+                r#"{"refresh":true,"breakdown":{"group":"model","limit":25}}"#,
+            ] {
+                let input = domain::Input::decode(&parse_json(payload).unwrap()).unwrap();
+                let quota = domain::Quota::Ready {
+                    providers: published.providers.clone(),
+                    forecast: published.backend.clone(),
+                };
+                let domain::Info::Ready(info) = fixture.dashboard.read(quota, &input) else {
+                    panic!("prepared dashboard expected")
+                };
+                let domain::Quota::Ready { providers, .. } = &info.quota else {
+                    panic!("missing quota")
+                };
+                assert_eq!(&providers[0], snapshot);
+            }
+            assert_eq!(
+                fixture.endpoint.calls.load(Ordering::SeqCst),
+                expected as usize
+            );
+        }
+        fixture.close().await;
+    }
+}
+#[compio::test]
+async fn failed_first_fetch_after_restart_keeps_only_the_same_account_snapshot() {
+    let mut fixture = Fixture::new().await;
+    let first = fixture.load("cred_one", false, 100);
+    fixture
+        .endpoint
+        .next()
+        .await
+        .respond
+        .send((200, response(41)))
+        .unwrap();
+    assert_eq!(first.await.unwrap().windows[0].used, Some(41.0));
+    fixture.publish(7, 100).await;
+    fixture.quota.shutdown().await.unwrap();
+    fixture.quota = quota::Service::new(
+        fixture.credentials.clone(),
+        quota::Endpoints(BTreeMap::from([
+            ("openai".into(), fixture.endpoint.url.clone()),
+            ("codex".into(), fixture.endpoint.url.clone()),
+        ])),
+    )
+    .unwrap()
+    .with_store(fixture.store.client());
+    fixture
+        .credentials
+        .create(
+            "cred_two".into(),
+            "openai".into(),
+            Some("Second".into()),
+            secret("synthetic-two"),
+            101,
+        )
+        .await
+        .unwrap();
+    let requests = fixture.endpoint.requests.clone();
+    let responses = async {
+        for _ in 0..2 {
+            requests
+                .recv()
+                .await
+                .unwrap()
+                .respond
+                .send((503, String::new()))
+                .unwrap();
+        }
+    };
+    futures_util::join!(fixture.publish(8, 400_000), responses);
+    let publication = fixture
+        .quota
+        .read_prepared(&location(), 8)
+        .unwrap()
+        .unwrap();
+    let first = &publication.providers[0];
+    assert_eq!(first.profile.as_ref().unwrap().as_str(), Some("First"));
+    assert_eq!(first.status.as_str(), Some("stale"));
+    assert_eq!(first.updated_at.get(), 100);
+    assert_eq!(first.windows[0].used, Some(41.0));
+    let second = &publication.providers[1];
+    assert_eq!(second.profile.as_ref().unwrap().as_str(), Some("Second"));
+    assert_eq!(second.status.as_str(), Some("error"));
+    assert!(second.windows.is_empty());
+    fixture.close().await;
 }

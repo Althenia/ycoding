@@ -166,13 +166,11 @@ async fn web_dashboard_local_and_utc_reports_prepare_from_synthetic_usage() {
             ycoding_core::ycoding_schema::usage_dashboard::Quota::Preparing,
             &request,
         );
-        assert!(
-            matches!(
-                first,
-                ycoding_core::ycoding_schema::usage_dashboard::Info::Preparing
-            ),
-            "{zone:?}: {first:?}"
-        );
+        let ycoding_core::ycoding_schema::usage_dashboard::Info::Ready(partial) = first else {
+            panic!("cold optional reports hid the seeded summary: {first:?}");
+        };
+        assert_eq!(partial.summary.logical.get(), 1);
+        assert!(partial.breakdown.is_none());
         store
             .analytics()
             .unwrap()

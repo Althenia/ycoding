@@ -224,7 +224,7 @@ const plans: Plan[] = params.has("hold-first") ? [{ hold: true }] : []
 const holds = new Map<number, () => void>()
 const log: { n: number; at: number; refresh: boolean; slots: string[]; input: DashboardRequest; settledAt?: number; plan: Plan; deviceID: string }[] = []
 const quotaPublications = new Map<string, "preparing" | "ready" | "error">()
-const quotaDemand: { request: number; kind: "forced" | "lookup" }[] = []
+const quotaDemand: { request: number; kind: "prepare" | "lookup" }[] = []
 const intervals = new Map<number, () => void>()
 const realNow = Date.now
 let clockAdvance = 0
@@ -238,8 +238,12 @@ if (staged) window.setInterval = ((callback: TimerHandler, delay?: number, ...re
 }) as typeof window.setInterval
 if (staged) window.clearInterval = (id) => { if (typeof id === "number" && id < 0) intervals.delete(id); else nativeClearInterval(id as number | undefined) }
 
+const incidentRequests: string[] = []
 const answer = async (deviceID: string, operation: string, request?: RemoteTransportRequest): Promise<RemoteRequestOutcome> => {
-  if (operation === "incident.report") return ok({ rows: [], groups: 0 })
+  if (operation === "incident.report") {
+    if (staged) incidentRequests.push(deviceID)
+    return ok({ rows: [], groups: 0 })
+  }
   if (!operation.startsWith("usage.")) return ok([])
   const input = request?.input as DashboardRequest | undefined
   if (operation !== "usage.dashboard") return failure("unknown_operation", "Unknown operation")
@@ -253,13 +257,14 @@ const answer = async (deviceID: string, operation: string, request?: RemoteTrans
     entry.settledAt = performance.now()
     if (plan.fail) return failure("internal_error", "Synthetic usage failure.")
     if (plan.dashboardPreparing) return ok({ status: "preparing" })
-    quotaDemand.push({ request: entry.n, kind: refresh ? "forced" : "lookup" })
+    quotaDemand.push({ request: entry.n, kind: refresh ? "prepare" : "lookup" })
     const quota = plan.quota ?? (plan.prepareQuota ? "preparing" : quotaPublications.get(deviceID))
     revision = entry.n
+    const previous = quotaSnapshots
     const snapshots = providerSnapshot(refresh).filter((provider) => provider.providerID !== "failed").map((provider) => {
       if (provider.providerID !== "openai" || provider.profile !== "Personal") return provider
       if (deviceID === "dev_other" || plan.label !== undefined) return { ...provider, label: plan.label ?? "Second machine provider" }
-      return quota === "provider-error" ? { ...provider, status: "error" as const, windows: [], message: "Synthetic provider failed." } : provider
+      return quota === "provider-error" ? { ...previous.find((item) => item.providerID === provider.providerID && item.profile === provider.profile)!, status: "stale" as const, message: "Synthetic provider failed." } : provider
     })
     const namedReport = (reportInput: UsageReportInput) => {
       const value = report(reportInput)
@@ -268,7 +273,7 @@ const answer = async (deviceID: string, operation: string, request?: RemoteTrans
       }
     }
     return ok({
-      status: "ready", asOf: Date.now(), revision: `staged-${entry.n}`, summary: { logical: 980, physical: 1084, helpers: 0, continued: 0, fallback: 0, tokens, cost: 104.32 },
+      status: "ready", asOf: Date.now(), revision: `staged-${deviceID}-${log.findLast((item) => item.deviceID === deviceID && item.refresh && item.slots.length === 3)?.n ?? 0}`, summary: { logical: 980, physical: 1084, helpers: 0, continued: 0, fallback: 0, tokens, cost: 104.32 },
       live: liveSnapshot(), quota: quota === "error" ? { status: "error", message: "Provider quotas are unavailable right now." }
         : quota === "preparing" ? { status: "preparing" } : { status: "ready", providers: snapshots, forecast: forecastSnapshot() },
       ...(input?.daily ? { daily: namedReport(input.daily) } : {}), ...(input?.monthly ? { monthly: namedReport(input.monthly) } : {}), ...(input?.breakdown ? { breakdown: namedReport(input.breakdown) } : {}),
@@ -379,6 +384,7 @@ let watching: MutationObserver | undefined
 if (staged) Object.assign(window, {
   stageSwitch: () => store.connect("dev_other"),
   stageRequests: () => log,
+  stageIncidentRequests: () => incidentRequests,
   stageQuotaDemand: () => quotaDemand,
   stageQuotaPublication: (deviceID = "dev_fixture") => quotaPublications.get(deviceID),
   stagePublishQuota: (status: "ready" | "error", deviceID = "dev_fixture") => {

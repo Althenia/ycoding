@@ -293,3 +293,9 @@ test("Ledger: management pages share serif section headings and frame neither Se
   expect(pages).not.toContain("st-ledger-settings")
   expect(pages).not.toMatch(/\.project-card[^{]*\{[^}]*(?:background|box-shadow|border-radius)/)
 })
+
+test("Usage has named view controls and a distinct Stats section", async () => {
+  const page = await Bun.file(new URL("./usage.tsx", import.meta.url)).text()
+  expect(page.includes('aria-label="Usage views"')).toBe(true)
+  expect(page.includes('id="usage-stats-title"')).toBe(true)
+})

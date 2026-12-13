@@ -56,6 +56,12 @@ describe("web build asset publisher", () => {
       expect(Object.keys(config.properties).sort()).toEqual([
         "$schema", "account_connectors", "agents", "analytics_retention", "attachments", "autonomy", "autoupdate", "capabilities", "commands", "compaction", "coordination", "default_agent", "dots", "efficiency", "enterprise", "experimental", "extensions", "formatter", "goal", "guardrails", "harness", "image_analyzer", "instruction_max_bytes", "instructions", "lsp", "mcp", "memory", "model", "model_context_window_tokens", "model_fallbacks", "permissions", "plugins", "prediction", "provider_usage", "providers", "references", "sandbox", "session_retention", "share", "shell", "shell_memory_limit_mb", "skills", "snapshots", "tool_output", "username", "watcher",
       ])
+      expect(schema.$defs["Config.ProviderUsage"].properties.refresh_interval_seconds).toMatchObject({
+        type: "integer",
+        minimum: 1,
+        maximum: 86400,
+        default: 300,
+      })
       const harness = schema.$defs["Config.Harness"]
       expect(harness.additionalProperties).toBe(false)
       expect(harness.properties.mode.enum).toEqual(["adaptive", "parallel", "sequential", "disabled"])

@@ -132,6 +132,7 @@ async fn configuration_composes_read_only_app_server_snapshot_into_available_pro
     );
     let mut usage = JsonObject::new();
     usage.insert("codex_app_server".into(), command.encode());
+    usage.insert("refresh_interval_seconds".into(), 120.0.encode());
     let mut document = JsonObject::new();
     document.insert("provider_usage".into(), usage.encode());
     let config = Configuration::load(LoadOptions {
@@ -161,6 +162,12 @@ async fn configuration_composes_read_only_app_server_snapshot_into_available_pro
     assert_eq!(snapshots.len(), 2);
     assert_eq!(snapshots[1].profile, Some("Codex app-server".into()));
     assert_eq!(snapshots[1].windows[0].used, Some(0.0));
+    for (now, expected) in [(120_099, 100), (120_100, 120_100)] {
+        let publication = service
+            .list(&[provider::Id("openai".into())], false, now)
+            .await;
+        assert_eq!(publication[1].updated_at.get(), expected);
+    }
     assert!(service.auxiliary_errors().unwrap().is_empty());
     assert!(credentials.all().unwrap().is_empty());
     service.shutdown().await.unwrap();

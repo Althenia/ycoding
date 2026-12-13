@@ -11,6 +11,6 @@
   "accounting":[
     {"input":{"cost":0.02,"costProvenance":"current_catalog","costCoverage":{"pricedRequests":3,"unpricedRequests":1}},"currency":"$0.02","partial":true,"source":"Current-catalog estimate"},
     {"input":{"cost":0.0025,"costProvenance":"recorded","costCoverage":{"pricedRequests":1,"unpricedRequests":0}},"currency":"$0.0025","partial":false,"source":"Recorded cost"},
-    {"input":{"costCoverage":{"pricedRequests":0,"unpricedRequests":1}},"currency":"","partial":true}
+    {"input":{"costCoverage":{"pricedRequests":0,"unpricedRequests":1}},"currency":"$0.00","partial":true}
   ]
 }

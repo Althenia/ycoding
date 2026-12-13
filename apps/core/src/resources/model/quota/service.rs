@@ -38,6 +38,7 @@ impl Endpoints {
 pub struct Service {
     credentials: crate::resources::credential::Service,
     cache: Cache,
+    refresh_interval_ms: i64,
     client: crate::exec::HttpClient,
     endpoints: Endpoints,
     observations: Arc<Mutex<Observations>>,
@@ -93,7 +94,7 @@ struct Demand {
 
 struct Polled {
     generation: u64,
-    at: Instant,
+    at: i64,
     providers: Vec<provider::Id>,
     credentials: ycoding_store::Versions,
     auxiliary: Vec<(Snapshot, Option<LosslessString>)>,
@@ -188,6 +189,19 @@ fn publication_key(location: &location::Ref) -> (LosslessString, Option<Lossless
             .map(|id| id.as_lossless().clone()),
     )
 }
+fn snapshot_account(location: &location::Ref, account: &LosslessString) -> LosslessString {
+    let identity = JsonValue::Array(vec![location.encode(), account.encode()]);
+    ring::digest::digest(
+        &ring::digest::SHA256,
+        ycoding_schema::stringify_json(&identity).as_bytes(),
+    )
+    .as_ref()
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect::<String>()
+    .into()
+}
+
 struct AlertJob {
     observation: super::pace_alerts::Observation,
     events: Option<crate::event_feed::Feed>,
@@ -269,6 +283,7 @@ impl Service {
         Ok(Self {
             credentials,
             cache: Cache::new(),
+            refresh_interval_ms: 300_000,
             client: crate::exec::HttpClient::new(|| {
                 crate::exec::http_client_builder()
                     .use_rustls_default()
@@ -410,9 +425,7 @@ impl Service {
                         .or_else(|| {
                             accepted
                                 .get(&(provider.clone(), identity.clone(), None))
-                                .filter(|snapshot| {
-                                    !matches!(snapshot.status.as_str(), Some("available" | "stale"))
-                                })
+                                .filter(|snapshot| snapshot.status != "available".into())
                                 .map(|snapshot| (snapshot.clone(), identity.clone()))
                         })
                 } else {
@@ -453,7 +466,12 @@ impl Service {
                             && cached.source == "provider_internal_api".into()
                             && matches!(cached.status.as_str(), Some("available" | "stale")) =>
                     {
-                        let (merged, windows) = merge_claude_observation(observed, &cached, now);
+                        let (merged, windows) = merge_claude_observation(
+                            observed,
+                            &cached,
+                            now,
+                            self.refresh_interval_ms,
+                        );
                         PreparedQuota::new(merged, account).with_observation(evidence, &windows)
                     }
                     (Some((mut observed, account, evidence)), Some((cached, _)))
@@ -668,7 +686,37 @@ impl Service {
         Ok(())
     }
 
+    fn poll_due(
+        &self,
+        state: &PublicationState,
+        key: &(LosslessString, Option<LosslessString>),
+        generation: u64,
+        now: i64,
+    ) -> bool {
+        state
+            .demands
+            .get(key)
+            .is_some_and(|owner| owner.generation == generation)
+            && state.polled.get(key).is_some_and(|last| {
+                last.generation == generation
+                    && now.saturating_sub(last.at) >= self.refresh_interval_ms
+            })
+    }
+
     pub fn needs_publish(&self, location: &location::Ref, generation: u64) -> Result<bool, Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Worker)?
+            .as_millis() as i64;
+        self.needs_publish_at(location, generation, now)
+    }
+
+    pub fn needs_publish_at(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+        now: i64,
+    ) -> Result<bool, Error> {
         let key = publication_key(location);
         let candidate = {
             let state = self.publication.lock().map_err(|_| Error::Worker)?;
@@ -681,6 +729,9 @@ impl Service {
                 .is_some_and(|owner| owner.generation > generation)
             {
                 return Ok(false);
+            }
+            if self.poll_due(&state, &key, generation, now) {
+                return Ok(true);
             }
             if state
                 .refresh
@@ -933,7 +984,7 @@ impl Service {
         self.hydrate_history(now.get()).await;
         let started = Instant::now();
         let credentials = self.credentials.versions().map_err(|_| Error::Storage);
-        let (refresh, requests, poll) = {
+        let (requests, poll) = {
             let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
@@ -946,20 +997,19 @@ impl Service {
             {
                 return Ok(false);
             }
-            let refresh = state
+            state
                 .refresh
                 .remove(&(key.0.clone(), key.1.clone(), generation));
-            let poll = refresh
+            let poll = self.poll_due(&state, &key, generation, now.get())
                 || state.polled.get(&key).is_none_or(|value| {
                     value.generation != generation
                         || value.providers.as_slice() != providers
-                        || value.at.elapsed() >= Duration::from_secs(30)
                         || !self.credentials.versions_current(&value.credentials)
                 });
-            (refresh, state.requests, poll)
+            (state.requests, poll)
         };
         if poll && let Ok(credentials) = &credentials {
-            let snapshots = self.bound_list(providers, refresh, now.get()).await;
+            let snapshots = self.bound_list(providers, false, now.get()).await;
             if !self.credentials.versions_current(credentials) {
                 return Ok(false);
             }
@@ -982,7 +1032,7 @@ impl Service {
                 publication_key(location),
                 Polled {
                     generation,
-                    at: Instant::now(),
+                    at: now.get(),
                     providers: providers.to_vec(),
                     credentials: credentials.clone(),
                     auxiliary,
@@ -993,7 +1043,7 @@ impl Service {
         let expected_epoch = *epoch.lock().map_err(|_| Error::Worker)?;
         let accounting = Accounting::capture(self.store.as_ref());
         let prepared = views.read_prepared(&[]).ok().flatten();
-        let (observation, snapshots) = {
+        let (observation, mut snapshots) = {
             let state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
@@ -1060,8 +1110,23 @@ impl Service {
         let expires = quota_reset.map_or(started + Duration::from_secs(60), |reset| {
             reset.min(started + Duration::from_secs(60))
         });
-        if let Ok(snapshots) = &snapshots {
-            self.persist_snapshots(snapshots).await;
+        if let Ok(snapshots) = &mut snapshots {
+            for quota in snapshots.iter_mut() {
+                if quota.snapshot.status == "error".into()
+                    && let Some(account) = &quota.account
+                    && let Some(mut previous) = self
+                        .last_success(
+                            &quota.snapshot.provider_id,
+                            &snapshot_account(location, account),
+                            now.get(),
+                        )
+                        .await
+                {
+                    previous.profile = quota.snapshot.profile.take();
+                    quota.snapshot = previous;
+                }
+            }
+            self.persist_snapshots(location, snapshots).await;
         }
         let value = (|| {
             let snapshots = snapshots?;
@@ -1166,7 +1231,7 @@ impl Service {
                 .map_or(true, |value| value.accounting_revision.is_some());
         let notify = terminal
             && state.demands.get_mut(&key).is_some_and(|owner| {
-                owner.generation == generation && std::mem::take(&mut owner.pending)
+                owner.generation == generation && (std::mem::take(&mut owner.pending) || poll)
             });
         if let Ok(publication) = &value {
             state.last_good.insert(
@@ -1311,7 +1376,51 @@ impl Service {
         }
         self.hydrated.store(true, Ordering::Release);
     }
-    async fn persist_snapshots(&self, snapshots: &[PreparedQuota]) {
+    async fn last_success(
+        &self,
+        provider: &provider::Id,
+        account: &LosslessString,
+        now: i64,
+    ) -> Option<Snapshot> {
+        use ycoding_store::{KeyPart, resources::ProviderQuotaSnapshotTable, tuple_key};
+        let store = self.store.clone()?;
+        let provider = provider.clone();
+        let account = account.clone();
+        crate::exec::spawn_blocking(move || {
+            let view = store.snapshot().ok()?;
+            let row = ["provider_api", "provider_internal_api"]
+                .into_iter()
+                .filter_map(|source| {
+                    let key = tuple_key(&[
+                        KeyPart::String(&provider.0),
+                        KeyPart::String(&account),
+                        KeyPart::String(&source.into()),
+                    ]);
+                    view.get::<ProviderQuotaSnapshotTable>(&key).ok().flatten()
+                })
+                .filter(|row| {
+                    row.updated_at <= now
+                        && matches!(row.status.as_str(), Some("available" | "stale"))
+                })
+                .max_by_key(|row| row.updated_at)?;
+            Some(Snapshot {
+                provider_id: provider,
+                label: row.label,
+                profile: None,
+                source: row.source,
+                stability: row.stability,
+                status: "stale".into(),
+                updated_at: NonNegativeInt::new(row.updated_at).ok()?,
+                message: Some("Provider usage refresh failed".into()),
+                windows: row.windows.domain().ok()?,
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn persist_snapshots(&self, location: &location::Ref, snapshots: &[PreparedQuota]) {
         use ycoding_store::{
             resources::{
                 ProviderQuotaSample, ProviderQuotaSampleTable, ProviderQuotaSnapshot,
@@ -1367,9 +1476,18 @@ impl Service {
                     continue;
                 }
                 let updated_at = snapshot.updated_at.get();
+                let snapshot_key = if account.is_some()
+                    && matches!(
+                        snapshot.source.as_str(),
+                        Some("provider_api" | "provider_internal_api")
+                    ) {
+                    snapshot_account(location, &account_key)
+                } else {
+                    account_key.clone()
+                };
                 let key = (
                     snapshot.provider_id.clone(),
-                    account_key.clone(),
+                    snapshot_key.clone(),
                     snapshot.source.clone(),
                 );
                 if persisted.get(&key).is_some_and(|recorded| {
@@ -1393,7 +1511,7 @@ impl Service {
                     .cloned();
                 snapshot_rows.push(ProviderQuotaSnapshot {
                     provider_id: snapshot.provider_id.0.clone(),
-                    account_key: account_key.clone(),
+                    account_key: snapshot_key,
                     source: snapshot.source.clone(),
                     profile,
                     label: snapshot.label.clone(),
@@ -1501,6 +1619,13 @@ impl Service {
         mut self,
         configuration: &crate::resources::config::Configuration,
     ) -> Result<Self, Error> {
+        if let Some(JsonValue::Number(seconds)) = configuration
+            .values("provider_usage")
+            .filter_map(|value| field(value, "refresh_interval_seconds"))
+            .next_back()
+        {
+            self.refresh_interval_ms = *seconds as i64 * 1_000;
+        }
         self.app_server = configuration
             .latest("provider_usage")
             .and_then(|value| field(value, "codex_app_server"))
@@ -1727,11 +1852,7 @@ impl Service {
                     key,
                     generation,
                     now,
-                    if provider.0 == "anthropic".into() {
-                        300_000
-                    } else {
-                        60_000
-                    },
+                    self.refresh_interval_ms,
                     refresh,
                     move || async move {
                         record_refresh(service.load(provider_copy, &label_copy, input, now).await)
@@ -1801,8 +1922,8 @@ impl Service {
                 None,
             );
         };
-        snapshot.profile = safe_profile(credential);
         let account = super::super::account_identity(credential);
+        snapshot.profile = safe_profile(credential);
         self.record(&snapshot, &account);
         let observed = if profile_source.is_some() || credential_id.is_none() && saved.len() <= 1 {
             self.observations.lock().ok().and_then(|observations| {
@@ -1825,7 +1946,8 @@ impl Service {
                     .iter()
                     .any(|window| exhausted_window(window, now))
             {
-                let (mut merged, _) = merge_claude_observation(observed, &snapshot, now);
+                let (mut merged, _) =
+                    merge_claude_observation(observed, &snapshot, now, self.refresh_interval_ms);
                 merged.profile = safe_profile(credential);
                 return (merged, profile_source.clone());
             }
@@ -1850,7 +1972,7 @@ impl Service {
                     && snapshot.source == "provider_internal_api".into()
                     && (snapshot.status == "available".into() || snapshot.status == "stale".into())
                 {
-                    merge_claude_observation(observed, &snapshot, now).0
+                    merge_claude_observation(observed, &snapshot, now, self.refresh_interval_ms).0
                 } else {
                     observed
                 };
@@ -1984,7 +2106,7 @@ impl Service {
                     "openai:codex-app-server".into(),
                     0,
                     now,
-                    60000,
+                    self.refresh_interval_ms,
                     refresh,
                     move || async move {
                         record_refresh(
@@ -2021,7 +2143,7 @@ impl Service {
                         "antigravity:cli-usage".into(),
                         0,
                         now,
-                        60000,
+                        self.refresh_interval_ms,
                         refresh,
                         move || async move {
                             record_refresh(super::load_antigravity(&source, now).await)
@@ -2803,6 +2925,7 @@ fn merge_claude_observation(
     mut observation: Snapshot,
     fetched: &Snapshot,
     now: i64,
+    refresh_interval_ms: i64,
 ) -> (Snapshot, Vec<provider_usage::Window>) {
     if observation.updated_at < fetched.updated_at {
         observation
@@ -2829,7 +2952,7 @@ fn merge_claude_observation(
     }
     let mut merged = fetched.clone();
     merged.windows = windows;
-    if fetched.status == "stale".into() || now - fetched.updated_at.get() >= 300_000 {
+    if fetched.status == "stale".into() || now - fetched.updated_at.get() >= refresh_interval_ms {
         merged.status = "stale".into();
     }
     (merged, observation.windows)

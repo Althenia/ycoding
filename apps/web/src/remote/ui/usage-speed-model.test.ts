@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import {
-  chartHeight, chartMax, chartWidth, dailyScopeLabel, fastestModels, generationFigures, latencyLabel, liveHistory, liveModels, liveRate, lineSegments, modelSpeedRows, rateLabel, speedCells, stackedBars, trendDays,
+  chartHeight, chartMax, chartWidth, dailyScopeLabel, errorRateFallback, fastestModels, generationFigures, latencyLabel, liveHistory, liveModels, liveRate, lineSegments, modelSpeedRows, rateLabel, speedCells, stackedBars, trendDays,
   type UsageLive,
 } from "./usage-speed-model"
 import type { UsageReport } from "./usage-model"
@@ -95,6 +95,9 @@ test("partial outcome coverage preserves reported counts without a complete fail
   const now = Date.UTC(2026, 9, 28, 12)
   const daily = { group: "day", rows: [{ key: "2026-10-28", label: "2026-10-28", ...metrics, logical: 3, outcomes }], total: metrics, rowCount: 1 } as unknown as UsageReport
   expect(trendDays(daily, now).at(-1)!.errorRate).toBeUndefined()
+  expect(errorRateFallback(trendDays(daily, now))).toBe("No outcome data in this period.")
+  const complete = { ...daily, rows: daily.rows.map((row) => ({ ...row, outcomes: { completed: 3, failed: 0, cancelled: 0 } })) }
+  expect(errorRateFallback(trendDays(complete, now))).toBe("0% failed on days with reported outcomes.")
 })
 
 test("the live figure shows the latest history rate while requests are active and no rate is measured yet", () => {

@@ -22,10 +22,9 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T05:14:15Z'
+  at: '2026-12-13T05:34:49Z'
 verified: []
 ---
-
 
 ## Operations
 
@@ -69,9 +68,9 @@ A newer response observation takes precedence over overlapping API windows, and 
 
 On the `acp` route the refresh worker reads Antigravity quota by running the signed-in official CLI as `agy usage --json`, and prepared reads never start it; the result is one unbound Antigravity snapshot with source `local_client_rpc`.[^spec-v2][^guardrail-ops]
 
-Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret.[^spec-v2]
+Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret. After restart, recovery on an API error requires the same Location, provider and account generation and retains the last success time.[^refresh-source][^spec-v2]
 
-Published quota snapshots (`provider_quota_snapshot`) and available window samples (`provider_quota_sample`, excluding `local_spend`, `unsupported`, and email-shaped profiles) are persisted in redb and staged into the DuckDB analytics mirror; startup hydrates the trailing one-hour forecast window (bounded to 2048 recent samples), scheduled background inquiries refresh active Locations every 60 seconds, and expired samples are pruned under `analytics_retention.usage_days`.[^spec-v2][^runtime-doc]
+Published quota snapshots (`provider_quota_snapshot`) and available window samples (`provider_quota_sample`, excluding `local_spend`, `unsupported`, and email-shaped profiles) are persisted in redb and staged into the DuckDB analytics mirror; startup hydrates the trailing one-hour forecast window (bounded to 2048 recent samples), the worker checks loaded Locations without requiring an open dashboard and uses `provider_usage.refresh_interval_seconds` (default 300) for provider inquiries, and expired samples are pruned under `analytics_retention.usage_days`.[^spec-v2][^runtime-doc]
 
 Credentials, credential IDs, account emails, key fragments, OAuth tokens, and raw provider response bodies are not returned through Protocol or rendered in the Usage screen.[^guardrail-ops]
 
@@ -99,7 +98,7 @@ Usage publication stages prompt and task costs per Session subtree and prompt an
 
 A published Usage revision stays current only while its source tables are unchanged, and admission receipts are among them because prompt attribution resolves through them and receipt backfill or re-admission after a revert can change the attribution of retained requests; event, message and credential writes do not invalidate it.[^runtime-doc]
 
-Usage reads never register, queue, or refresh a prepared presentation: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`. A normal dashboard read can return its ready summary with missing or failed optional report sections omitted.[^runtime-doc]
+Ordinary Usage lookups do not prepare reports: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`. A dashboard read, including explicit refresh, can return its ready summary with missing or failed optional report sections omitted. Refresh does not force a provider fetch. When a preparing section settles at a new accounting revision, the Web client also reads the selected ready reports omitted from that request at the older revision, without requesting preparation.[^runtime-doc]
 
 ## Related Concepts
 

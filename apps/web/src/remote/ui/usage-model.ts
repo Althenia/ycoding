@@ -19,6 +19,7 @@ export type UsageSection<T> = {
   readonly phase: "loading" | "preparing" | "ready" | "error" | "unsupported"
   readonly data?: T
   readonly asOf?: number
+  readonly revision?: string
   readonly message?: string
 }
 export type UsageOverview = Pick<UsageDashboardReady, "live" | "backfilling">
@@ -32,24 +33,13 @@ export type UsageStage = {
 export const usageStageReportKey = (slot: UsageReportSlot, input: UsageReportInput) => `${slot}:${reportKey(input)}`
 
 export function settleUsageSection<T>(previous: UsageSection<T> | undefined, result: UsageSection<T>): UsageSection<T> {
-  if (result.phase !== "ready") return { ...result, data: previous?.data, asOf: previous?.asOf }
+  if (result.phase !== "ready") return { ...result, data: previous?.data, asOf: previous?.asOf, revision: previous?.revision }
   if (result.asOf !== undefined && previous?.asOf !== undefined && result.asOf < previous.asOf)
-    return { phase: "ready", data: previous.data, asOf: previous.asOf }
+    return { ...previous, phase: "ready", message: undefined }
   return result
 }
 
-export const usageProviderKey = (provider: UsageProvider) => `${provider.providerID}\u0000${provider.profile ?? ""}`
-
-export function retainFailedQuotas(previous: UsageQuota | undefined, quota: UsageQuota): UsageQuota {
-  if (previous === undefined) return quota
-  return { ...quota, providers: quota.providers.map((provider) => {
-    if (provider.status !== "error" || provider.windows.length > 0) return provider
-    const key = usageProviderKey(provider)
-    const matches = previous.providers.filter((item) => usageProviderKey(item) === key)
-    const staged = matches.length === 1 && quota.providers.filter((item) => usageProviderKey(item) === key).length === 1 ? matches[0] : undefined
-    return staged === undefined ? provider : { ...provider, windows: staged.windows }
-  }) }
-}
+export const usageProviderKey = (provider: UsageProvider) => `${provider.providerID}\u0000${provider.profile ?? ""}\u0000${provider.source}`
 
 export function matchingQuotaForecast(provider: UsageProvider, window: UsageWindow, providers: readonly UsageProvider[], forecasts: RemoteUsageForecast["quotas"] | undefined) {
   if ((provider.status !== "available" && provider.status !== "stale") || provider.source === "local_session") return undefined
@@ -114,7 +104,8 @@ export function providerHeading(provider: Pick<UsageProvider, "label" | "profile
 }
 
 export function relativeFreshness(updatedAt: number, now: number) {
-  const elapsed = Math.max(0, now - updatedAt)
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0 || updatedAt > now) return "unknown"
+  const elapsed = now - updatedAt
   if (elapsed < 60_000) return "just now"
   if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m ago`
   if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h ago`
@@ -288,6 +279,22 @@ export const usageZoneKey = "ycoding.remote.usage.timeZone"
 export type UsageBreakdown = Pick<UsageReportInput, "offset" | "sort" | "order" | "providerID" | "profile" | "modelID" | "selectedEffort" | "from" | "to"> & { readonly group: UsageGroupPresentation; readonly range?: UsageFiltersPresentation["range"] }
 
 /** The day boundary, not the display clock, defines the report recipes. */
+export function usageStatsInputs(now: number, filters: Pick<UsageFiltersPresentation, "provider" | "profile" | "model" | "effort">) {
+  const day = 86_400_000
+  const today = Math.floor(now / day) * day
+  const range = {
+    from: today - (51 * 7 + new Date(today).getUTCDay()) * day, to: today + day,
+    ...(filters.provider ? { providerID: filters.provider } : {}), ...(filters.profile ? { profile: filters.profile } : {}),
+    ...(filters.model ? { modelID: filters.model } : {}), ...(filters.effort ? { selectedEffort: filters.effort } : {}),
+    offset: 0, limit: 1,
+  }
+  return {
+    daily: { ...range, group: "day", sort: "key", order: "asc" },
+    monthly: { ...range, group: "model", sort: "tokens", order: "desc" },
+    breakdown: { ...range, group: "session", sort: "key", order: "asc" },
+  } as const satisfies Record<UsageReportSlot, UsageReportInput>
+}
+
 export function usageReportInputs(now: number, timeZone: string | undefined, breakdown: UsageBreakdown = { group: "model", offset: 0, sort: "cost", order: "desc" }) {
   const bounds = usageBounds(now, timeZone)
   const zone = timeZone === undefined ? {} : { timeZone }
@@ -321,7 +328,7 @@ export function reportCost(value: Pick<UsageReportRow, "cost" | "costCoverage" |
 
 export function reportCostText(value: Pick<UsageReportRow, "cost" | "costCoverage" | "costProvenance" | "usageReportedRequests">) {
   const cost = value.costCoverage === undefined && value.cost !== undefined ? money(value.cost) : costText(reportCost(value))
-  return value.usageReportedRequests !== undefined && (value.costCoverage?.unpricedRequests ?? 0) > 0 ? `${cost || money(0)} · incomplete` : cost
+  return (value.costCoverage?.unpricedRequests ?? 0) > 0 ? `${cost || money(0)} · incomplete` : cost
 }
 
 
@@ -370,6 +377,5 @@ export function spendMetrics(days: readonly Spend[]): Spend {
 
 export function spendCostText(value: Spend) {
   if (value.requests === 0) return "No retained requests"
-  if (value.costReported === false) return ""
-  return reportCostText({ cost: value.cost, costCoverage: value.costCoverage })
+  return reportCostText({ cost: value.costReported === false ? undefined : value.cost, costCoverage: value.costCoverage })
 }

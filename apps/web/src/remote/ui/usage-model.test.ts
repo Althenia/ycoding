@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
+import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -67,10 +67,10 @@ test("provider token distributions preserve free, unpriced, partial and unpaged 
   const report = { group: "model" as const, rows, total, rowCount: 3 }
   const labels = new Map(providerDistribution(report, [], "tokens").segments.map((segment) => [segment.providerID, segment.costLabel]))
   expect(labels.get("free")).toBe("$0.00")
-  expect(labels.get("unknown")).toBe("")
-  expect(labels.get("partial")).toBe("$1.00")
+  expect(labels.get("unknown")).toBe("$0.00 · incomplete")
+  expect(labels.get("partial")).toBe("$1.00 · incomplete")
   const paged = providerDistribution({ ...report, rows: [rows[0], rows[2]], nextOffset: 2 }, [], "tokens")
-  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("")
+  expect(paged.segments.find((segment) => segment.providerID === "other")?.costLabel).toBe("$0.00 · incomplete")
   expect(paged.total).toBe(4080)
 })
 
@@ -213,6 +213,8 @@ test("quota headers separate a reported plan and show truthful relative freshnes
   expect(providerHeading({ label: "Claude" })).toEqual({ name: "Claude", plan: undefined })
   expect(providerHeading({ providerID: "antigravity", label: "Google · Pro" })).toEqual({ name: "Antigravity", plan: "Pro" })
   const now = Date.UTC(2026, 8, 27, 12)
+  expect(relativeFreshness(now + 1, now)).toBe("unknown")
+  expect(relativeFreshness(0, now)).toBe("unknown")
   expect(relativeFreshness(now - 35_000, now)).toBe("just now")
   expect(relativeFreshness(now - 2 * 60_000, now)).toBe("2m ago")
   expect(relativeFreshness(now - 3 * 3_600_000, now)).toBe("3h ago")
@@ -243,16 +245,16 @@ test("frozen report dimensions and filters preserve provider/profile identity an
   expect(reportKey({ group: "model", selectedEffort: "high" })).not.toBe(reportKey({ group: "model", selectedEffort: "low" }))
 })
 
-test("report, daily and summary costs show the known amount, keep an explicit zero, and are empty when nothing is priced", () => {
+test("report, daily and summary costs qualify unpriced requests independently of token reporting", () => {
   expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 0 } })).toBe("$0.00")
-  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$0.00")
-  expect(reportCostText({ cost: 2.5, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$2.50")
+  expect(reportCostText({ cost: 0, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$0.00 · incomplete")
+  expect(reportCostText({ cost: 2.5, costCoverage: { pricedRequests: 1, unpricedRequests: 1 } })).toBe("$2.50 · incomplete")
   expect(reportCostText({ cost: 2.5 })).toBe("$2.50")
-  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("")
+  expect(reportCostText({ costCoverage: { pricedRequests: 0, unpricedRequests: 1 } })).toBe("$0.00 · incomplete")
   expect(reportCostText({})).toBe("")
   const days = dailySpend({ group: "day", rows: [{ ...row("2026-10-15"), costCoverage: { pricedRequests: 0, unpricedRequests: 3 } }], rowCount: 1, total: row("total") }, Date.UTC(2026, 9, 15))
-  expect(spendCostText(days.at(-1)!)).toBe("")
-  expect(spendCostText(spendMetrics(days))).toBe("")
+  expect(spendCostText(days.at(-1)!)).toBe("$0.00 · incomplete")
+  expect(spendCostText(spendMetrics(days))).toBe("$0.00 · incomplete")
   expect(spendCostText(days.at(-2)!)).toBe("No retained requests")
 })
 
@@ -368,4 +370,12 @@ test("quota presentation removes local spend without losing provider windows or 
     expect(visibleProviders([unauthorized])).toEqual([])
     expect(visibleProviders([{ ...unauthorized, windows: [{ id: "week", label: "Week", unit: "percent", used: 25 }] }])).toHaveLength(1)
   }
+})
+
+test("Stats requests UTC week activity, top model by tokens and distinct Sessions with the same filter scope", () => {
+  const input = usageStatsInputs(Date.UTC(2026, 11, 1, 23), { provider: "test", profile: "Second", model: "fixture", effort: "high" })
+  for (const report of Object.values(input)) expect(report).toMatchObject({ from: Date.UTC(2025, 11, 7), to: Date.UTC(2026, 11, 2), providerID: "test", profile: "Second", modelID: "fixture", selectedEffort: "high" })
+  expect(input.daily).toMatchObject({ group: "day", sort: "key", order: "asc" })
+  expect(input.monthly).toMatchObject({ group: "model", sort: "tokens", order: "desc", limit: 1 })
+  expect(input.breakdown).toMatchObject({ group: "session", limit: 1 })
 })

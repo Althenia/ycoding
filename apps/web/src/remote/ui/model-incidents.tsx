@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createSignal, For, Show } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, For, Show, untrack } from "solid-js"
 import { Modal } from "../../ui/modal"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon } from "../../ui/icon"
@@ -39,7 +39,10 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
   const connected = createMemo(() => remote.state().transport.kind === "open")
 
   const reportInput = createMemo(() => incidentReportInput(group(), range(), anchor(), offset(), custom()))
-  const reportQuery = createRemoteQuery(remote.store.queryClient, () => remote.queries.incidentReport(remote.scope(), connected(), reportInput()))
+  const reportQuery = createRemoteQuery(remote.store.queryClient, () => ({
+    ...remote.queries.incidentReport(remote.scope(), connected(), reportInput()),
+    staleTime: 0,
+  }))
   const report = () => usageRead(reportQuery())
   const detailRow = () => selected()?.row
   const recentQuery = createRemoteQuery(remote.store.queryClient, () => remote.queries.incidentRecent(remote.scope(), connected() && selected() !== undefined,
@@ -57,6 +60,14 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
     const scope = remote.scope()
     if (scope !== undefined) void remote.queries.retryIncidentReport(scope, reportInput())
   }
+  const inventoryRevision = remote.select((state) => state.inventoryRevision ?? 0)
+  let seenRevision = inventoryRevision()
+  createEffect(() => {
+    const revision = inventoryRevision()
+    if (seenRevision === revision) return
+    seenRevision = revision
+    if (untrack(connected)) untrack(retryReport)
+  })
   const retryRecent = () => {
     const scope = remote.scope()
     const row = detailRow()
@@ -176,6 +187,7 @@ export function ModelIncidents(props: { readonly phone?: boolean }) {
       <Show when={!shown() && report().status === "unsupported"}><p class="usage-message" role="status">{unsupportedMessage}</p></Show>
       <Show when={!shown() && report().status === "error"}><p class="usage-message" role="alert">{report().message} <button class="button button--secondary" type="button" onClick={retryReport}>Retry</button></p></Show>
       <Show when={shown()}>{(page) => <>
+        <p class="incidents__feedback" role="status">{!connected() ? "Stale · offline" : report().status === "error" ? "Stale · read failed" : report().status === "loading" ? "Updating incidents…" : "Report freshness unknown"}</p>
         <Show when={report().status === "error"}><p class="incidents__feedback" role="alert">{report().message} <button class="button button--secondary" type="button" onClick={retryReport}>Retry</button></p></Show>
         <Show when={page().report.rows.length > 0} fallback={<p class="usage-message" role="status">No model incidents in this period.</p>}>
           <div class="incidents__table-wrap usage-table-wrap"><table class="incidents__table"><caption>{page().input.group === "agent" ? "Incidents by model and agent" : "Incidents by model"}</caption>

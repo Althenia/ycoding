@@ -1,7 +1,7 @@
 import { createMemo, createSignal, createUniqueId, For, Index, Show, type JSX } from "solid-js"
 import { Icon, type IconName } from "../../ui/icon"
 import {
-  chartHeight, chartMax, chartWidth, fastestModels, generationFigureIDs, generationFigures, latencyLabel, liveHistory, liveModels, lineSegments, modelSpeedRows, rateLabel, stackedBars, trendDays,
+  chartHeight, chartMax, chartWidth, errorRateFallback, fastestModels, generationFigureIDs, generationFigures, latencyLabel, liveHistory, liveModels, lineSegments, modelSpeedRows, rateLabel, stackedBars, trendDays,
   type UsageLive,
 } from "./usage-speed-model"
 import { joinParts } from "./usage-accounting"
@@ -113,7 +113,7 @@ export function UsageTrends(props: { readonly daily: UsageReport | undefined; re
       series={[{ id: "p50", label: "p50", values: days().map((day) => day.ttftP50), color: green }, { id: "p95", label: "p95", values: days().map((day) => day.ttftP95), color: yellow }]} />
     <SeriesChart id="latency" title="Request latency" icon="sessions" note={`${note()} · daily percentiles`} labels={labels()} mode="line" format={latencyLabel} empty="No latency samples in this period."
       series={[{ id: "p50", label: "p50", values: days().map((day) => day.totalP50), color: green }, { id: "p95", label: "p95", values: days().map((day) => day.totalP95), color: yellow }]} />
-    <SeriesChart id="errors" title="Error rate" icon="usage" note={`${note()} · failed share of finished requests`} labels={labels()} mode="stacked" format={(value) => `${oneDecimal.format(value)}%`} empty="No outcome data in this period."
+    <SeriesChart id="errors" title="Error rate" icon="usage" note={`${note()} · failed share of finished requests`} labels={labels()} mode="stacked" format={(value) => `${oneDecimal.format(value)}%`} empty={errorRateFallback(days())}
       series={[{ id: "errorRate", label: "Failed", values: days().map((day) => day.errorRate), color: danger }]} />
     <SeriesChart id="throughput" title="Output throughput" icon="zap" note={`${note()} · aggregate tok/s`} labels={labels()} mode="line" format={(value) => rateLabel(value)} empty="No measurable throughput in this period."
       series={[{ id: "rate", label: "Output tok/s", values: days().map((day) => day.rate), color: green }]} />

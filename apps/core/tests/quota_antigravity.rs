@@ -153,9 +153,12 @@ async fn cli_usage_runs_exact_argv_in_scoped_environment_and_normalizes_windows(
     for key in environment.lines() {
         assert!(allowed.contains(&key), "unscoped environment key {key}");
     }
-    let cached = service.list(&[antigravity()], false, 200).await;
+    let cached = service.list(&[antigravity()], false, 300_099).await;
     assert_eq!(cached[0].windows.len(), 2);
     assert_eq!(fixture.calls().len(), 1);
+    let next = service.list(&[antigravity()], false, 300_100).await;
+    assert_eq!(next[0].updated_at.get(), 300_100);
+    assert_eq!(fixture.calls().len(), 2);
     service.shutdown().await.unwrap();
 }
 

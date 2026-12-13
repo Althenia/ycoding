@@ -523,3 +523,122 @@ async fn anthropic_header_observation_keeps_cached_prepaid_balance() {
     store.shutdown().unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[compio::test]
+async fn scheduled_organization_usage_keeps_tokens_and_requests_separate_from_credits() {
+    use ycoding_core::{session::store, usage_view};
+    let tick = Arc::new(AtomicU64::new(0));
+    let phase = tick.clone();
+    let handler: Handler = Arc::new(move |request| {
+        let i = phase.load(Ordering::SeqCst);
+        let end = 1_800_000_000 + i * 300;
+        let query = format!("start_time=1798761600&end_time={end}&bucket_width=1d&limit=31");
+        assert!(request.starts_with("GET "));
+        let headers = request.to_ascii_lowercase();
+        assert!(headers.contains("authorization: bearer fixture-key\r\n"));
+        assert!(headers.contains("accept: application/json\r\n"));
+        let path = path(request);
+        if path == format!("/organization/usage/completions?{query}") {
+            if i == 2 {
+                return (503, "{}".into());
+            }
+            let body = format!(
+                r#"{{"data":[{{"start_time":1799971200,"end_time":{end},"results":[{{"num_model_requests":{},"input_tokens":{},"output_tokens":120}}]}}],"has_more":false}}"#,
+                17 + i,
+                4000 + i * 100
+            );
+            return (200, body);
+        }
+        if path == format!("/organization/costs?{query}") {
+            let body = format!(
+                r#"{{"data":[{{"start_time":1799971200,"end_time":{end},"results":[{{"amount":{{"value":0.25,"currency":"usd"}}}}]}}],"has_more":false}}"#
+            );
+            return (200, body);
+        }
+        assert_eq!(path, "/dashboard/billing/credit_grants");
+        if i == 2 {
+            return (503, "{}".into());
+        }
+        (200, r#"{"total_available":12.75}"#.into())
+    });
+    let (database, server, service) = openai_service(
+        31,
+        r#"{"type":"key","key":"fixture-key","metadata":{"usageAdmin":true}}"#,
+        handler,
+    )
+    .await;
+    let accounting = Store::disposable(
+        Options::core(),
+        ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
+        Metadata::new([32; 16], 1),
+    )
+    .unwrap();
+    let views = usage_view::Service::new(store::Service::new(accounting.client()), None);
+    let location = ycoding_schema::location::Ref::decode(
+        &parse_json(r#"{"directory":"/synthetic"}"#).unwrap(),
+    )
+    .unwrap();
+    let providers = [provider::Id("openai".into())];
+    for (i, calls, last_good) in [(0, 3, 0), (1, 6, 1), (2, 8, 1), (3, 11, 3)] {
+        tick.store(i, Ordering::SeqCst);
+        let now = 1_800_000_000_000 + i as i64 * 300_000;
+        service.ensure_loaded_demand(&location, 1).unwrap();
+        assert!(service.needs_publish_at(&location, 1, now).unwrap());
+        assert!(
+            service
+                .publish(
+                    &views,
+                    &location,
+                    1,
+                    &providers,
+                    NonNegativeInt::new(now).unwrap()
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), calls);
+        if i == 0 {
+            continue;
+        }
+        let published = service.read_prepared(&location, 1).unwrap().unwrap();
+        let snapshot = &published.providers[0];
+        assert_eq!(
+            snapshot.updated_at.get(),
+            1_800_000_000_000 + last_good * 300_000
+        );
+        assert_eq!(
+            snapshot.status.as_str(),
+            Some(if i == 2 { "stale" } else { "available" })
+        );
+        let window = |name: &str| {
+            snapshot
+                .windows
+                .iter()
+                .find(|w| w.id.as_str() == Some(name))
+                .unwrap()
+        };
+        assert_eq!(window("week-requests").used, Some(17. + last_good as f64));
+        assert_eq!(
+            window("month-tokens").used,
+            Some(4120. + last_good as f64 * 100.)
+        );
+        assert_eq!(window("month-cost").used, Some(0.25));
+        assert_eq!(window("api-credit-balance").remaining, Some(12.75));
+        service.request_refresh(&location, 1).unwrap();
+        assert!(
+            service
+                .publish(
+                    &views,
+                    &location,
+                    1,
+                    &providers,
+                    NonNegativeInt::new(now + 1).unwrap()
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), calls);
+    }
+    service.shutdown().await.unwrap();
+    database.shutdown().unwrap();
+}

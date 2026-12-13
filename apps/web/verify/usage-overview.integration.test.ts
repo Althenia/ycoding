@@ -47,7 +47,8 @@ test("overview leads with spend, separates account quotas and Backend rates, and
           columns: style.gridTemplateColumns.split(' ').length, content: root.clientWidth,
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           namedControls: buttons.every(node => (node.getAttribute('aria-label') || node.textContent).trim() && node.getBoundingClientRect().height >= 44),
-          icons: [...root.querySelectorAll('h1, #usage-allowances, .usage-chart h3, .usage-distribution h3, .usage-consumption h2, #usage-breakdown-title, #incidents-title')].every(node => !!node.querySelector('svg[aria-hidden="true"]')),
+          icons: ['h1', '#usage-allowances', '.usage-chart h3', '.usage-distribution h3', '.usage-consumption h2', '#usage-breakdown-title'].every(selector => root.querySelector(selector)?.querySelector('svg[aria-hidden="true"]')) &&
+            root.querySelector('#incidents-title')?.textContent === 'Model incidents' && !root.querySelector('#incidents-title svg'),
           values: [...root.querySelectorAll('.usage-tile')].map(node => node.textContent), requests: window.usageRequests().length };
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, order: (decodeArray(decodeString))(record["order"]), tops: (decodeArray(decodeNumber))(record["tops"]), quotaHeading: (decodeBoolean)(record["quotaHeading"]), flat: (decodeBoolean)(record["flat"]), dividers: (decodeBoolean)(record["dividers"]), surface: (decodeBoolean)(record["surface"]), equalCharts: (decodeBoolean)(record["equalCharts"]), columns: (decodeNumber)(record["columns"]), content: (decodeNumber)(record["content"]), overflow: (decodeBoolean)(record["overflow"]), namedControls: (decodeBoolean)(record["namedControls"]), icons: (decodeBoolean)(record["icons"]), values: (decodeArray(decodeString))(record["values"]), requests: (decodeNumber)(record["requests"]) } })
       expect(result.order).toEqual(["usage-head", "usage-spend", "usage-quotas", "usage-visuals", "usage-breakdown-section", "usage-breakdown-section", "incidents", "usage-cost-note"])
@@ -126,3 +127,17 @@ async function wait(page: Page, expression: string) {
   }
 }
 const ready = () => fetch(`http://127.0.0.1:${port}/verify/usage-fixture.html`).then(response => response.ok, () => false)
+
+test("the thirteen Usage destinations select their own sections and breakdown groups", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
+    await wait(page, "!!document.querySelector('.usage-tile')")
+    const views = ["Overview", "Usage", "Models", "Daily", "Hourly", "Monthly", "Sessions", "Projects", "Stats", "Agents", "Prompts", "Tasks", "Incidents"]
+    expect(await page.evaluate(`Array.from(document.querySelectorAll('[aria-label="Usage views"] button'), button => button.textContent)`)).toEqual(views)
+    for (const [name, group] of Object.entries({ Models: "model", Daily: "day", Hourly: "hour", Monthly: "month", Sessions: "session", Projects: "project", Agents: "agent", Prompts: "prompt", Tasks: "task" })) {
+      await page.evaluate(`Array.from(document.querySelectorAll('[aria-label="Usage views"] button')).find(button => button.textContent === '${name}').click()`)
+      await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.group === '${group}')`)
+    }
+  } finally { await page.close() }
+}, 30_000)

@@ -161,7 +161,7 @@ fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_s
         };
         assert!(matches!(
             service.read(domain::Quota::Preparing, &refresh),
-            domain::Info::Preparing
+            domain::Info::Ready(ready) if ready.breakdown.is_none() && ready.summary.logical.get() == 12
         ));
         client.analytics().unwrap().prepare_presentations().unwrap();
         let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &query) else {
@@ -313,7 +313,7 @@ async fn reads_never_wait_on_preparation_or_quota_and_reports_equal_the_accounti
     };
     assert!(matches!(
         service.read(domain::Quota::Preparing, &refresh),
-        domain::Info::Preparing
+        domain::Info::Ready(ready) if ready.daily.is_none() && ready.monthly.is_none()
     ));
     store
         .client()
@@ -387,8 +387,8 @@ async fn refresh_does_not_repair_failed_publication_or_retire_prepared_results()
     let read = service.read(domain::Quota::Preparing, &request);
     assert!(matches!(read, domain::Info::Ready(ready) if ready.daily.is_none()));
     assert_eq!(
-        status(&service.read(domain::Quota::Preparing, &refresh)),
-        "preparing"
+        service.read(domain::Quota::Preparing, &refresh).encode(),
+        service.read(domain::Quota::Preparing, &request).encode()
     );
     store
         .client()

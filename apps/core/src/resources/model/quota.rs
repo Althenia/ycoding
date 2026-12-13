@@ -197,7 +197,7 @@ impl Cache {
                                         generation,
                                         value: Some(snapshot.clone()),
                                         retry: None,
-                                        expires_at: completed.saturating_add(ttl),
+                                        expires_at: now.saturating_add(ttl),
                                         pending: None,
                                         touched: 0,
                                     },

@@ -525,7 +525,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, filtered, "settle")
     await queries.loadUsageDashboard(scope, filtered, "filter")
     expect(calls.map((call) => call.request?.input)).toEqual([
-      { ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: false }, { ...filtered, refresh: false },
+      { ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: true }, { ...filtered, refresh: false },
     ])
     held.resolve(answer(ready))
     await settling
@@ -533,6 +533,60 @@ describe("usage dashboard staging", () => {
     expect(snapshot()).toMatchObject({ quota: { phase: "ready" }, reports: { [filteredBreakdown]: { phase: "ready" }, [breakdown]: { phase: "preparing" } } })
     await queries.loadUsageDashboard(scope, filtered, "settle")
     expect(calls).toHaveLength(3)
+  })
+
+  test("a quota settlement that advances accounting rereads the selected reports without demanding preparation", async () => {
+    const changed = { ...ready, revision: "r2", summary: { ...metrics, logical: 2 } }
+    const { calls, queries, snapshot } = dashboard((n) => {
+      if (n === 1) return answer({ ...ready, quota: { status: "preparing" } })
+      if (n === 2) return answer({ ...changed, daily: undefined, monthly: undefined, breakdown: undefined })
+      return answer({ ...changed, breakdown: { ...ready.breakdown, total: changed.summary } })
+    })
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "settle")
+    expect(calls.map((call) => call.request?.input)).toEqual([
+      { ...input, refresh: true }, { refresh: false }, { ...input, refresh: false },
+    ])
+    expect(snapshot()?.reports[breakdown]?.data?.total.logical).toBe(2)
+    expect(snapshot()?.reports[daily]?.revision).toBe("r2")
+  })
+
+  test("an older complete batch does not settle reports behind the published summary", async () => {
+    const changed = { ...ready, revision: "r2", asOf: 6 }
+    const { calls, queries, snapshot } = dashboard((n) => {
+      if (n === 1) return answer({ ...ready, quota: { status: "preparing" } })
+      if (n === 2) return answer({ ...changed, daily: undefined, monthly: undefined, breakdown: undefined })
+      return answer(n === 3 ? ready : changed)
+    })
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "settle")
+    expect(snapshot()?.reports[breakdown]).toMatchObject({ phase: "preparing", data: ready.breakdown, revision: "r1" })
+    expect(snapshot()?.overview?.revision).toBe("r2")
+    expect(calls).toHaveLength(3)
+    await queries.loadUsageDashboard(scope, input, "settle")
+    expect(calls[3]?.request?.input).toEqual({ ...input, refresh: false })
+    expect(snapshot()?.reports[breakdown]).toMatchObject({ phase: "ready", revision: "r2" })
+  })
+
+  test("a cold report does not hide published quota and live updates at the same accounting revision", async () => {
+    const { calls, queries, snapshot } = dashboard((n) => n === 3
+      ? answer({ status: "error", message: "Report unavailable" })
+      : answer({ ...ready, daily: undefined, live: { ...live, active: n }, quota: { ...ready.quota, forecast: { ...ready.quota.forecast, asOf: n } } }))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "settle")
+    expect(snapshot()).toMatchObject({
+      quota: { phase: "ready", data: { forecast: { asOf: 2 } } },
+      overview: { phase: "ready", data: { live: { active: 2 } } },
+      reports: { [daily]: { phase: "preparing" } },
+    })
+    const published = snapshot()
+    await queries.loadUsageDashboard(scope, input, "settle")
+    expect(snapshot()?.quota).toEqual(published?.quota)
+    expect(snapshot()?.overview).toEqual(published?.overview)
+    expect(snapshot()?.reports[daily]?.phase).toBe("error")
+    expect(calls.map((call) => call.request?.input)).toEqual([
+      { ...input, refresh: true }, { daily: input.daily, refresh: false }, { daily: input.daily, refresh: false },
+    ])
   })
 
   test("superseded quota-only settlements hold the request key across repeated input changes", async () => {
@@ -555,11 +609,24 @@ describe("usage dashboard staging", () => {
     expect(snapshot()?.quota?.data).toEqual(currentQuota)
   })
 
+  test("publication preserves the provider's last success but does not restore windows by profile label after an account change", async () => {
+    const first = { providerID: "fixture", profile: "First", label: "Fixture", status: "available", source: "provider_api", stability: "stable", updatedAt: 3, windows: [{ id: "window", label: "Window", unit: "percent", used: 45 }] } as const
+    const stale = { ...first, status: "stale", message: "Provider usage refresh failed" } as const
+    const replaced = { ...first, status: "error", updatedAt: 9, windows: [] } as const
+    const { calls, queries, snapshot } = dashboard((n) => answer({ ...ready, quota: { ...ready.quota, providers: [[first, stale, replaced][n - 1]] } }))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "publication")
+    expect(snapshot()?.quota?.data?.providers).toEqual([stale])
+    await queries.loadUsageDashboard(scope, input, "publication")
+    expect(snapshot()?.quota?.data?.providers).toEqual([replaced])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { ...input, refresh: false }, { ...input, refresh: false }])
+  })
+
   test("malformed or preparing sections do not prevent valid sections from settling", async () => {
     const { queries, snapshot } = dashboard((n) => answer(n === 1 ? { ...ready, quota: { status: "preparing" }, daily: reportOf("month"), monthly: undefined }
       : { ...ready, quota: { status: "error" }, live: { ...live, active: -1 } }))
     await queries.loadUsageDashboard(scope, input, "entry")
-    expect(snapshot()).toMatchObject({ quota: { phase: "preparing" }, overview: { phase: "ready" }, reports: { [daily]: { phase: "error" }, [monthly]: { phase: "error" }, [breakdown]: { phase: "ready" } } })
+    expect(snapshot()).toMatchObject({ quota: { phase: "preparing" }, overview: { phase: "ready" }, reports: { [daily]: { phase: "error" }, [monthly]: { phase: "preparing" }, [breakdown]: { phase: "ready" } } })
     await queries.loadUsageDashboard(scope, input, "refresh")
     expect(snapshot()).toMatchObject({ quota: { phase: "error" }, overview: { phase: "error", data: { live } }, reports: { [daily]: { phase: "ready" }, [monthly]: { phase: "ready" } } })
   })
@@ -598,7 +665,20 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     expect(snapshot()).toMatchObject({ quota: { phase: "error", data: ready.quota }, reports: { [daily]: { phase: "error", data: ready.daily }, [breakdown]: { phase: "error", data: ready.breakdown } } })
     await queries.loadUsageDashboard(scope, input, "retry", "breakdown")
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { ...input, refresh: true }, { breakdown: input.breakdown, refresh: false }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { ...input, refresh: true }, { breakdown: input.breakdown, refresh: true }])
+  })
+
+  test("a publication invalidates an inactive filter even if the reporting clock did not advance", async () => {
+    const { calls, queries, snapshot } = dashboard((n) => answer(n <= 2 ? ready : { ...ready, revision: "r2", breakdown: { ...ready.breakdown, rowCount: 2 } }))
+    const filtered = { breakdown: { ...input.breakdown, profile: "synthetic" } }
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, filtered, "filter")
+    await queries.loadUsageDashboard(scope, input, "publication")
+    await queries.loadUsageDashboard(scope, filtered, "filter")
+    expect(calls.map((call) => call.request?.input)).toEqual([
+      { ...input, refresh: true }, { ...filtered, refresh: true }, { ...input, refresh: false }, { ...filtered, refresh: true },
+    ])
+    expect(snapshot()?.reports[usageStageReportKey("breakdown", filtered.breakdown)]?.data?.rowCount).toBe(2)
   })
 
   test("a new filter reads missing reports only, and older connectors flag the affected report", async () => {
@@ -607,7 +687,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     await queries.loadUsageDashboard(scope, filtered, "filter")
     await queries.loadUsageDashboard(scope, input, "filter")
-    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: false }])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: true }])
     expect(snapshot()).toMatchObject({ quota: { phase: "ready" }, reports: { [usageStageReportKey("breakdown", filtered.breakdown)]: { phase: "unsupported", message: expect.stringContaining("Update YCoding") } } })
   })
 

@@ -120,6 +120,10 @@ export function trendDays(report: UsageReport | undefined, now: number, timeZone
   })
 }
 
+export function errorRateFallback(days: readonly TrendDay[]) {
+  return days.some((day) => day.errorRate === 0) ? "0% failed on days with reported outcomes." : "No outcome data in this period."
+}
+
 export type ChartPoint = { readonly x: number; readonly y: number }
 
 export const chartWidth = 900

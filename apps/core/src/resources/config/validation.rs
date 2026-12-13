@@ -481,15 +481,18 @@ const ROOT: Shape = Shape::Object(&[
     optional("providers", Shape::Record(&PROVIDER)),
     optional(
         "provider_usage",
-        Shape::Object(&[optional(
-            "codex_app_server",
-            Shape::Object(&[
-                required("command", Shape::Nonempty),
-                optional("args", STRINGS),
-                optional("cwd", Shape::String),
-                optional("timeout_ms", Shape::Int(1.0, 30_000.0)),
-            ]),
-        )]),
+        Shape::Object(&[
+            optional("refresh_interval_seconds", Shape::Int(1.0, 86_400.0)),
+            optional(
+                "codex_app_server",
+                Shape::Object(&[
+                    required("command", Shape::Nonempty),
+                    optional("args", STRINGS),
+                    optional("cwd", Shape::String),
+                    optional("timeout_ms", Shape::Int(1.0, 30_000.0)),
+                ]),
+            ),
+        ]),
     ),
     optional(
         "efficiency",
