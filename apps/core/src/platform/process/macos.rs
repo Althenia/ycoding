@@ -40,7 +40,10 @@ fn read(pid: u32, memory: bool) -> io::Result<Option<libc::proc_taskallinfo>> {
     let count = unsafe { libc::proc_pidinfo(pid, flavor, 0, buffer, bytes as i32) };
     if count <= 0 {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ESRCH | libc::EPERM | libc::EACCES)
+        ) {
             return Ok(None);
         }
         return Err(error);
@@ -128,5 +131,15 @@ mod tests {
     fn native_start_matches_normalized_utc_lstart() {
         assert_eq!(super::started(0).unwrap(), "Thu Jan 1 00:00:00 1970");
         assert_eq!(super::started(864_000).unwrap(), "Sun Jan 11 00:00:00 1970");
+    }
+
+    #[test]
+    fn inaccessible_foreign_process_is_treated_as_absent() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert_eq!(super::member(1).unwrap(), None);
+        assert!(super::group(1).unwrap().is_empty());
+        assert!(!super::alive(1).unwrap());
     }
 }

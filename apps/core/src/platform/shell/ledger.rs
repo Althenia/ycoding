@@ -574,7 +574,11 @@ fn signal(row: &Shell, force: bool) -> io::Result<()> {
             ));
         }
         if unsafe { libc::kill(-pid, if force { libc::SIGKILL } else { libc::SIGTERM }) } != 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(error);
         }
         Ok(())
     }
