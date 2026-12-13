@@ -22,6 +22,30 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.1.2",
+    date: "2026-12-13",
+    title: "Adaptive Goal steering, automatic housekeeping and Desktop reliability",
+    tags: ["Added", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Goal mode adapts its steering to recent progress and clarifications, and holds stalled loops until new evidence arrives.",
+      },
+      {
+        tag: "Added",
+        text: "Automatic housekeeping removes expired task logs, shell captures, snapshots, and safely merged worktrees on startup and hourly passes.",
+      },
+      {
+        tag: "Fixed",
+        text: "YCoding Desktop reuses a compatible shared service across runtime updates and loads your macOS login-shell PATH more reliably.",
+      },
+      {
+        tag: "Fixed",
+        text: "Subagents started before a Session compacts remain visible on Board and Timeline.",
+      },
+    ],
+  },
+  {
     version: "0.1.1",
     date: "2026-12-13",
     title: "Smoother background control and Session updates",
