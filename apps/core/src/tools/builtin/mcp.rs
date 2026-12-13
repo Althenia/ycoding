@@ -122,6 +122,9 @@ async fn reconcile(
 ) -> Result<(), Error> {
     let mut groups = BTreeMap::<String, (Vec<(String, Arc<dyn Tool>)>, bool)>::new();
     for tool in service.tools().await.map_err(Error::Service)? {
+        if !mcp::model_visible(&tool.definition) {
+            continue;
+        }
         let Some(name) = tool.definition["name"].as_str() else {
             continue;
         };

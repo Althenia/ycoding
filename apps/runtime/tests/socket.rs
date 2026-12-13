@@ -875,6 +875,8 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "keepAwake.set",
                 "location.get",
                 "mcp.add",
+                "mcp.app.call",
+                "mcp.app.resource",
                 "mcp.app.view",
                 "mcp.configure",
                 "mcp.connect",

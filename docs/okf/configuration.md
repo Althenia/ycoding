@@ -76,6 +76,7 @@ Decision judgments use the `decision` tool with `provider: "agent"` and the hidd
 
 Repository resources load from `.ycoding` directories found while walking upward from the Location directory, and nearer definitions override or extend broader ones according to their domain rules.[^repo-resources]
 The project resource domains are runtime configuration, agents, commands, skills, built-in plugin selection and process extensions, custom guardrail rule files, and references and MCP servers declared in configuration, and YCoding has no generic `.ycoding/tool` loader.[^repo-resources]
+MCP servers declaring both the Resources capability and `io.modelcontextprotocol/ui` (SEP-1865 MCP Apps) can attach `ui://` views to tools, hide app-only tools from model registration via `_meta.ui.visibility`, and route interactive App `tools/call` and `resources/read` requests through `mcp.app.view`, `mcp.app.call`, and `mcp.app.resource`.[^config-doc]
 YCoding's canonical identity is the `YCoding` product name, the `ycoding` executable, the `@ycoding-ai/*` package scope, the `YCODING_*` environment prefix, the `.ycoding` directory and the `x-ycoding-directory` and `x-ycoding-workspace` location headers.[^migration]
 
 ## Related Concepts

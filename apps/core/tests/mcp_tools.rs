@@ -104,6 +104,13 @@ async fn native_mcp_app_view_uses_the_settled_tool_call() {
     assert_eq!(view.tool, "show");
     assert_eq!(view.input, json!({"query": "weekly"}));
     assert_eq!(
+        view.csp,
+        Some(ycoding_core::resources::mcp::AppCsp {
+            connect_domains: vec!["https://example.invalid".into()],
+            ..Default::default()
+        })
+    );
+    assert_eq!(
         view.output,
         json!({
             "content": [{"type": "text", "text": "ordinary result"}],
@@ -1074,6 +1081,154 @@ async fn hosted_error_results_fail_the_call_with_their_trimmed_text() {
     let settlement = world.invoke("jobs_fail_job", json!({})).await;
     assert_eq!(error_message(&settlement), "bad");
     assert_eq!(jobs.get("call_tool").unwrap().status, Status::Completed);
+    world.finish(tools).await;
+}
+
+#[compio::test]
+async fn native_mcp_app_supports_sep_1865_capabilities_visibility_metadata_and_proxy_calls() {
+    let (name, config, mut table) = app_server();
+    let mut legacy_tool = tool("legacy", "Legacy UI tool");
+    legacy_tool["_meta"] = json!({"ui/resourceUri": "ui://dashboard"});
+    let mut app_only = tool("refresh_data", "App-only refresh");
+    app_only["_meta"] = json!({"ui": {"visibility": ["app"]}});
+    let mut model_only = tool("model_only", "Model-only action");
+    model_only["_meta"] = json!({"ui": {"visibility": ["model"]}});
+    table["responses"]["tools/list"][""]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .extend([legacy_tool, app_only, model_only]);
+    table["calls"]["legacy"] = json!({"result": text("legacy ok")});
+    table["calls"]["refresh_data"] = json!({"result": {
+        "content": [{"type": "text", "text": "refreshed"}],
+        "structuredContent": {"count": 42}
+    }});
+    table["calls"]["model_only"] = json!({"result": text("model only")});
+    table["responses"]["resources/read"]["ui://dashboard"] = json!({"contents": [{
+        "uri": "ui://dashboard",
+        "mimeType": APP_MIME,
+        "text": "<main>Dashboard</main>",
+        "_meta": {
+            "ui": {
+                "csp": {
+                    "connectDomains": ["https://api.example.com", "https://evil.test; script-src 'unsafe-inline'", "javascript:alert(1)"],
+                    "resourceDomains": ["https://*.cdn.example.com"]
+                },
+                "permissions": {
+                    "clipboardWrite": {},
+                    "geolocation": {}
+                },
+                "prefersBorder": true
+            }
+        }
+    }]});
+    table["responses"]["resources/read"]["data://items/1"] = json!({"contents": [{
+        "uri": "data://items/1",
+        "mimeType": "application/json",
+        "text": "{\"ok\":true}"
+    }]});
+
+    let world = World::new(ToolFixture::new(), vec![(name, config, table)]);
+    let tools = world.start(None);
+    world.until(true, "demo_legacy").await;
+    world.until(true, "demo_model_only").await;
+
+    // 1. Client advertised io.modelcontextprotocol/ui extension capability
+    let init_requests = world.requests("demo", "initialize");
+    assert_eq!(
+        init_requests[0]["capabilities"]["extensions"]["io.modelcontextprotocol/ui"]["mimeTypes"],
+        json!([APP_MIME])
+    );
+
+    // 2. visibility: ["app"] is hidden from model tools; visibility: ["model"] is exposed
+    let names = world.definitions();
+    assert!(names.contains(&"demo_show".to_string()));
+    assert!(names.contains(&"demo_legacy".to_string()));
+    assert!(names.contains(&"demo_model_only".to_string()));
+    assert!(!names.contains(&"demo_refresh_data".to_string()));
+
+    // 3. Deprecated _meta["ui/resourceUri"] + host-only ui://dashboard + metadata sanitization
+    let context = world.fixture.context();
+    world.invoke("demo_legacy", json!({})).await;
+    let view = world.app(&context).await.expect("legacy app view");
+    assert_eq!(view.resource_uri, "ui://dashboard");
+    assert_eq!(view.html, "<main>Dashboard</main>");
+    assert_eq!(
+        view.csp,
+        Some(ycoding_core::resources::mcp::AppCsp {
+            connect_domains: vec!["https://api.example.com".into()],
+            resource_domains: vec!["https://*.cdn.example.com".into()],
+            frame_domains: Vec::new(),
+            base_uri_domains: Vec::new(),
+        })
+    );
+    assert_eq!(
+        view.permissions,
+        Some(ycoding_core::resources::mcp::AppPermissions {
+            camera: false,
+            microphone: false,
+            geolocation: true,
+            clipboard_write: true,
+        })
+    );
+    assert_eq!(view.prefers_border, Some(true));
+
+    // 4. app_call_tool allows visibility: ["app"] and rejects visibility: ["model"]
+    let source = context.assistant().unwrap();
+    let refreshed = world
+        .service
+        .app_call_tool(
+            &context.session_id,
+            &source.message_id,
+            &source.call_id,
+            "refresh_data",
+            &parse_json("{}").unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("app-only tool callable by app");
+    assert_eq!(refreshed["structuredContent"]["count"], json!(42));
+
+    let rejected = world
+        .service
+        .app_call_tool(
+            &context.session_id,
+            &source.message_id,
+            &source.call_id,
+            "model_only",
+            &parse_json("{}").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(rejected.is_none());
+
+    // 5. app_read_resource reads from owning server and stops after disconnect
+    let resource = world
+        .service
+        .app_read_resource(
+            &context.session_id,
+            &source.message_id,
+            &source.call_id,
+            "data://items/1",
+        )
+        .await
+        .unwrap()
+        .expect("app resource read");
+    assert_eq!(resource["contents"][0]["text"], json!("{\"ok\":true}"));
+
+    world.service.disconnect("demo").await.unwrap();
+    assert!(
+        world
+            .service
+            .app_read_resource(
+                &context.session_id,
+                &source.message_id,
+                &source.call_id,
+                "data://items/1",
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     world.finish(tools).await;
 }
 

@@ -15,8 +15,8 @@ pub mod skills;
 mod stdio;
 mod transport;
 mod validation;
-pub use app::AppView;
-pub(crate) use app::{AppCall, Ticket as AppTicket};
+pub(crate) use app::{AppCall, Ticket as AppTicket, model_visible};
+pub use app::{AppCsp, AppPermissions, AppView};
 pub use service::{Event, ServerInfo, Service, Tool};
 
 pub fn namespace(server: &LosslessString) -> LosslessString {

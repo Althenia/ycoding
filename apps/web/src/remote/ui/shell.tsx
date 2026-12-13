@@ -576,7 +576,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     </Show>
     <Show when={companionApp()?.scope === appScope() ? companionApp() : undefined}>{(app) => <section aria-label="MCP App in companion">
       <button type="button" class="companion__action" onClick={() => setCompanionApp(undefined)}>Close App</button>
-      <McpApp view={app().view} fallback={<pre class="output"><code>{app().text}</code></pre>} />
+      <McpApp view={app().view} handlers={app().handlers} fallback={<pre class="output"><code>{app().text}</code></pre>} />
     </section>}</Show>
     <Show when={interactionDocked() && teamOpen() && companionTab() === "activity" && state().interaction?.revealed ? state().interaction : undefined}>
       {(interaction) => <InteractionPreview view={interaction()} />}

@@ -46,6 +46,8 @@ export const remoteOperations = [
   "session.interaction.stop",
   "session.interaction.resume",
   "mcp.app.view",
+  "mcp.app.call",
+  "mcp.app.resource",
   "session.message.stream",
   "session.todo.list",
   "session.subagent.list",
@@ -152,6 +154,8 @@ export const remoteSessionOperations = [
   "session.interaction.stop",
   "session.interaction.resume",
   "mcp.app.view",
+  "mcp.app.call",
+  "mcp.app.resource",
   "session.message.stream",
   "session.todo.list",
   "session.subagent.list",
@@ -340,6 +344,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.interaction.stop": "mutation",
   "session.interaction.resume": "mutation",
   "mcp.app.view": "read",
+  "mcp.app.call": "mutation",
+  "mcp.app.resource": "read",
   "session.message.stream": "read",
   "session.todo.list": "read",
   "session.subagent.list": "read",
@@ -424,7 +430,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
 }
 
 export type RemoteLatencySample =
-  | { readonly kind: "request"; readonly at: string; readonly operation: Exclude<RemoteOperation, "machine.latency.append" | "machine.latency.list" | "machine.telemetry.consent.get" | "machine.telemetry.consent.set" | "mcp.app.view">; readonly outcome: "ok" | "failed" | "unknown" | "unavailable";
+  | { readonly kind: "request"; readonly at: string; readonly operation: Exclude<RemoteOperation, "machine.latency.append" | "machine.latency.list" | "machine.telemetry.consent.get" | "machine.telemetry.consent.set" | "mcp.app.view" | "mcp.app.call" | "mcp.app.resource">; readonly outcome: "ok" | "failed" | "unknown" | "unavailable";
     readonly reason?: "not-connected" | "in-flight-limit" | "request-limit" | "cancelled"; readonly queueMs: number; readonly settlementMs?: number; readonly totalMs: number }
   | { readonly kind: "long-task"; readonly at: string; readonly durationMs: number }
   | { readonly kind: "client"; readonly at: string; readonly surface: "web"; readonly metric: "prompt.admit" | "stream.delay" | "transcript.load"; readonly durationMs: number }
@@ -1033,6 +1039,15 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
   if (operation === "mcp.app.view") return isRecord(input) && Object.keys(input).length === 2 &&
     typeof input.messageID === "string" && input.messageID.length <= 128 && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) &&
     typeof input.callID === "string" && input.callID.length >= 1 && input.callID.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.callID)
+  if (operation === "mcp.app.call") return isRecord(input) && Object.keys(input).every((key) => ["messageID", "callID", "tool", "arguments"].includes(key)) &&
+    typeof input.messageID === "string" && input.messageID.length <= 128 && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) &&
+    typeof input.callID === "string" && input.callID.length >= 1 && input.callID.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.callID) &&
+    typeof input.tool === "string" && input.tool.length >= 1 && input.tool.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.tool) &&
+    (input.arguments === undefined || isRecord(input.arguments))
+  if (operation === "mcp.app.resource") return isRecord(input) && Object.keys(input).length === 3 &&
+    typeof input.messageID === "string" && input.messageID.length <= 128 && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) &&
+    typeof input.callID === "string" && input.callID.length >= 1 && input.callID.length <= 256 && !/[\u0000-\u001f\u007f]/.test(input.callID) &&
+    typeof input.uri === "string" && input.uri.length >= 1 && input.uri.length <= 2048 && !/[\u0000-\u001f\u007f]/.test(input.uri)
   if (operation === "session.interaction.status") return input === undefined
   if (operation === "session.interaction.preview" || operation === "session.interaction.stop" || operation === "session.interaction.resume")
     return isRecord(input) && Object.keys(input).length === 1 && isInteractionGeneration(input.generation)

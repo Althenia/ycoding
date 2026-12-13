@@ -379,6 +379,8 @@ export type RemoteStore = {
   readonly openSessionHtml: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }) => Promise<void>
   readonly loadAttachmentFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number }, signal: AbortSignal) => Promise<Blob>
   readonly loadMcpApp: (sessionID: string, messageID: string, callID: string) => Promise<AppView | undefined>
+  readonly callMcpAppTool: (sessionID: string, messageID: string, callID: string, tool: string, args?: Record<string, unknown>) => Promise<unknown>
+  readonly readMcpAppResource: (sessionID: string, messageID: string, callID: string, uri: string) => Promise<unknown>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
   readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
   readonly runCommand: (input: { readonly command: string; readonly arguments?: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
@@ -4983,6 +4985,27 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const value = outcome.value
       if (!value || typeof value !== "object" || !("data" in value)) return undefined
       return isAppView(value.data) ? value.data : undefined
+    },
+    callMcpAppTool: async (sessionID, messageID, callID, tool, args) => {
+      const owner = transport
+      const token = selectionToken
+      if (!owner || owner.status().kind !== "open" || container.state.activeSessionID !== sessionID) return undefined
+      const input = args ? { messageID, callID, tool, arguments: args } : { messageID, callID, tool }
+      const outcome = await owner.request("mcp.app.call", { sessionID, input, timeoutMs: 30_000 })
+      if (transport !== owner || owner.status().kind !== "open" || selectionToken !== token || container.state.activeSessionID !== sessionID || outcome.status !== "ok") return undefined
+      const value = outcome.value
+      if (!value || typeof value !== "object" || !("data" in value)) return undefined
+      return value.data
+    },
+    readMcpAppResource: async (sessionID, messageID, callID, uri) => {
+      const owner = transport
+      const token = selectionToken
+      if (!owner || owner.status().kind !== "open" || container.state.activeSessionID !== sessionID) return undefined
+      const outcome = await owner.request("mcp.app.resource", { sessionID, input: { messageID, callID, uri }, timeoutMs: 15_000 })
+      if (transport !== owner || owner.status().kind !== "open" || selectionToken !== token || container.state.activeSessionID !== sessionID || outcome.status !== "ok") return undefined
+      const value = outcome.value
+      if (!value || typeof value !== "object" || !("data" in value)) return undefined
+      return value.data
     },
     openSessionHtml: async (input) => {
       const owner = transport

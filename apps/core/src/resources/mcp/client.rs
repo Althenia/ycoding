@@ -346,7 +346,14 @@ impl Connection {
         let (mut notifications, notifications_rx) = broadcast::broadcast(256);
         notifications.set_overflow(true);
         let notifications_inactive = notifications_rx.deactivate();
-        let mut capabilities = json!({"roots":{}});
+        let mut capabilities = json!({
+            "roots": {},
+            "extensions": {
+                "io.modelcontextprotocol/ui": {
+                    "mimeTypes": ["text/html;profile=mcp-app"]
+                }
+            }
+        });
         if hooks.elicitation.is_some() {
             capabilities["elicitation"] = json!({"form":{"applyDefaults":true},"url":{}});
         }
@@ -1051,7 +1058,7 @@ impl Connection {
         }
         Ok(Some(result))
     }
-    pub(super) async fn read_app_resource(&self, uri: &str) -> Option<String> {
+    pub(super) async fn read_app_resource(&self, uri: &str) -> Option<super::app::AppResource> {
         let result = self
             .send_request(
                 "resources/read",
@@ -1063,7 +1070,7 @@ impl Connection {
             .await
             .ok()?;
         self.complete_app_response(&result)
-            .then(|| super::app::html(&result, uri))?
+            .then(|| super::app::resource(&result, uri))?
     }
 
     pub(super) fn complete_app_response(&self, result: &Value) -> bool {

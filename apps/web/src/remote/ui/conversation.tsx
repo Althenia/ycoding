@@ -294,6 +294,11 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
         <Show when={expanded() && props.part().status === "completed" && remote.state().activeDeviceID !== undefined && remote.state().activeSessionID !== undefined}>
           <McpAppResult scope={appScope()} text={output().content.flatMap((block) => block.kind === "text" ? [block.text] : []).join("\n")}
             load={() => remote.store.loadMcpApp(remote.state().activeSessionID!, props.messageID, props.part().callID)}
+            handlers={{
+              callTool: (tool, args) => remote.store.callMcpAppTool(remote.state().activeSessionID!, props.messageID, props.part().callID, tool, args),
+              readResource: (uri) => remote.store.readMcpAppResource(remote.state().activeSessionID!, props.messageID, props.part().callID, uri),
+              sendMessage: async (text) => { await remote.store.sendPrompt({ text, delivery: "queue" }) },
+            }}
             onOpen={(app) => window.dispatchEvent(new CustomEvent("ycoding:companion-app", { detail: app }))} />
         </Show>
         <Show when={inputDisplay() !== undefined}>

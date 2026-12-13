@@ -13,12 +13,53 @@ const MAX_DATA_BYTES: usize = 32 * 1024;
 const MAX_HTML_BYTES: usize = 256 * 1024;
 const MIME: &str = "text/html;profile=mcp-app";
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppCsp {
+    pub connect_domains: Vec<String>,
+    pub resource_domains: Vec<String>,
+    pub frame_domains: Vec<String>,
+    pub base_uri_domains: Vec<String>,
+}
+
+impl AppCsp {
+    pub fn is_empty(&self) -> bool {
+        self.connect_domains.is_empty()
+            && self.resource_domains.is_empty()
+            && self.frame_domains.is_empty()
+            && self.base_uri_domains.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppPermissions {
+    pub camera: bool,
+    pub microphone: bool,
+    pub geolocation: bool,
+    pub clipboard_write: bool,
+}
+
+impl AppPermissions {
+    pub fn is_empty(&self) -> bool {
+        !self.camera && !self.microphone && !self.geolocation && !self.clipboard_write
+    }
+}
+
 pub struct AppView {
     pub resource_uri: String,
     pub html: String,
     pub tool: String,
     pub input: Value,
     pub output: Value,
+    pub csp: Option<AppCsp>,
+    pub permissions: Option<AppPermissions>,
+    pub prefers_border: Option<bool>,
+}
+
+pub(super) struct AppResource {
+    pub html: String,
+    pub csp: Option<AppCsp>,
+    pub permissions: Option<AppPermissions>,
+    pub prefers_border: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -119,14 +160,15 @@ impl Registry {
 }
 
 pub(super) fn declared_uri(definition: &Value) -> Option<&str> {
-    let uri = definition["_meta"]["ui"]["resourceUri"].as_str()?;
+    let uri = definition["_meta"]["ui"]["resourceUri"]
+        .as_str()
+        .or_else(|| definition["_meta"]["ui/resourceUri"].as_str())?;
     if uri.len() > 1024 || !uri.starts_with("ui://") {
         return None;
     }
     let parsed = url::Url::parse(uri).ok()?;
     (parsed.as_str() == uri
         && parsed.has_host()
-        && !parsed.path().is_empty()
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.port().is_none()
@@ -135,7 +177,21 @@ pub(super) fn declared_uri(definition: &Value) -> Option<&str> {
     .then_some(uri)
 }
 
-pub(super) fn html(result: &Value, uri: &str) -> Option<String> {
+pub(crate) fn model_visible(definition: &Value) -> bool {
+    match definition["_meta"]["ui"].get("visibility") {
+        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some("model")),
+        _ => true,
+    }
+}
+
+pub(super) fn app_callable(definition: &Value) -> bool {
+    match definition["_meta"]["ui"].get("visibility") {
+        Some(Value::Array(items)) => items.iter().any(|item| item.as_str() == Some("app")),
+        _ => true,
+    }
+}
+
+pub(super) fn resource(result: &Value, uri: &str) -> Option<AppResource> {
     let [part] = result["contents"].as_array()?.as_slice() else {
         return None;
     };
@@ -153,7 +209,83 @@ pub(super) fn html(result: &Value, uri: &str) -> Option<String> {
         }
         _ => return None,
     };
-    (!html.trim().is_empty() && !html.contains('\0')).then_some(html)
+    if html.trim().is_empty() || html.contains('\0') {
+        return None;
+    }
+    let ui = &part["_meta"]["ui"];
+    let csp = parse_csp(&ui["csp"]);
+    let permissions = parse_permissions(&ui["permissions"]);
+    let prefers_border = ui.get("prefersBorder").and_then(Value::as_bool);
+    Some(AppResource {
+        html,
+        csp,
+        permissions,
+        prefers_border,
+    })
+}
+
+fn parse_csp(value: &Value) -> Option<AppCsp> {
+    let object = value.as_object()?;
+    let csp = AppCsp {
+        connect_domains: csp_domains(object.get("connectDomains")),
+        resource_domains: csp_domains(object.get("resourceDomains")),
+        frame_domains: csp_domains(object.get("frameDomains")),
+        base_uri_domains: csp_domains(object.get("baseUriDomains")),
+    };
+    (!csp.is_empty()).then_some(csp)
+}
+
+fn csp_domains(value: Option<&Value>) -> Vec<String> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|domain| valid_csp_domain(domain))
+        .take(32)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn valid_csp_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || domain.len() > 256
+        || domain.chars().any(|ch| {
+            ch.is_ascii_control()
+                || ch.is_whitespace()
+                || matches!(ch, ';' | '\'' | '"' | ',' | '\\')
+        })
+    {
+        return false;
+    }
+    if !(domain.starts_with("https://")
+        || domain.starts_with("http://")
+        || domain.starts_with("wss://")
+        || domain.starts_with("ws://"))
+    {
+        return false;
+    }
+    let probe = domain.replacen("://*.", "://wildcard.", 1);
+    let Ok(parsed) = url::Url::parse(&probe) else {
+        return false;
+    };
+    parsed.has_host()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
+fn parse_permissions(value: &Value) -> Option<AppPermissions> {
+    let object = value.as_object()?;
+    let permissions = AppPermissions {
+        camera: object.get("camera").is_some_and(Value::is_object),
+        microphone: object.get("microphone").is_some_and(Value::is_object),
+        geolocation: object.get("geolocation").is_some_and(Value::is_object),
+        clipboard_write: object.get("clipboardWrite").is_some_and(Value::is_object),
+    };
+    (!permissions.is_empty()).then_some(permissions)
 }
 
 pub(super) fn input(value: &Value) -> Option<Value> {
@@ -165,6 +297,13 @@ pub(super) fn output(value: &Value) -> Option<Value> {
     if !matches!(value.get("isError"), None | Some(Value::Bool(false))) {
         return None;
     }
+    output_for_app(value)
+}
+
+pub(super) fn output_for_app(value: &Value) -> Option<Value> {
+    if !matches!(value.get("isError"), None | Some(Value::Bool(_))) {
+        return None;
+    }
     let (mut bytes, mut nodes) = (MAX_DATA_BYTES, 512);
     let mut object = Map::new();
     for key in ["content", "structuredContent", "isError"] {
@@ -173,6 +312,38 @@ pub(super) fn output(value: &Value) -> Option<Value> {
         }
     }
     Some(Value::Object(object))
+}
+
+pub(super) fn resource_for_app(value: &Value) -> Option<Value> {
+    let contents = value["contents"].as_array()?;
+    if contents.len() > 16 {
+        return None;
+    }
+    let (mut bytes, mut nodes) = (MAX_HTML_BYTES, 512);
+    let mut projected = Vec::with_capacity(contents.len());
+    for part in contents {
+        let uri = part["uri"].as_str()?;
+        if uri.is_empty() || uri.len() > 2048 {
+            return None;
+        }
+        let mut item = Map::new();
+        item.insert(
+            "uri".into(),
+            project(&Value::String(uri.into()), 0, &mut bytes, &mut nodes)?,
+        );
+        for key in ["mimeType", "text", "blob"] {
+            if let Some(val) = part.get(key).filter(|v| !v.is_null()) {
+                if !val.is_string() {
+                    return None;
+                }
+                item.insert(key.into(), project(val, 0, &mut bytes, &mut nodes)?);
+            }
+        }
+        projected.push(Value::Object(item));
+    }
+    let mut root = Map::new();
+    root.insert("contents".into(), Value::Array(projected));
+    Some(Value::Object(root))
 }
 
 fn project(value: &Value, depth: usize, bytes: &mut usize, nodes: &mut usize) -> Option<Value> {

@@ -866,6 +866,18 @@ const DIRECT_ROWS: &[Row] = &[
         &[],
     ),
     (
+        "mcp_app_call",
+        Some("mcp.app.call"),
+        "Call an app-callable MCP tool on the owning server for a Session MCP app.",
+        &[],
+    ),
+    (
+        "mcp_app_resource",
+        Some("mcp.app.resource"),
+        "Read an MCP resource from the owning server for a Session MCP app.",
+        &[],
+    ),
+    (
         "project_current",
         Some("project.current"),
         "Read the current project record for an existing absolute directory.",

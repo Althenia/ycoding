@@ -607,6 +607,9 @@ impl Service {
             return None;
         }
         let source = context.assistant()?;
+        if context.invocation_id() != &source.call_id {
+            return None;
+        }
         let key = Key::new(&context.session_id, &source.message_id, &source.call_id)?;
         self.0.apps.lock().ok()?.begin(key)
     }
@@ -712,7 +715,7 @@ impl Service {
                 return Ok(None);
             }
         }
-        let Some(html) = connection.read_app_resource(&app.uri).await else {
+        let Some(resource) = connection.read_app_resource(&app.uri).await else {
             return Ok(None);
         };
         let state = slot.state.lock().await;
@@ -721,11 +724,127 @@ impl Service {
         }
         Ok(Some(AppView {
             resource_uri: app.uri.clone(),
-            html,
+            html: resource.html,
             tool: app.tool.clone(),
             input: app.input.clone(),
             output: app.output.clone(),
+            csp: resource.csp,
+            permissions: resource.permissions,
+            prefers_border: resource.prefers_border,
         }))
+    }
+    pub async fn app_call_tool(
+        &self,
+        session: &session::Id,
+        message: &session_message::Id,
+        call: &LosslessString,
+        tool: &str,
+        args: &ycoding_schema::JsonValue,
+    ) -> Result<Option<Value>, Error> {
+        if tool.is_empty() || tool.len() > 256 || tool.chars().any(char::is_control) {
+            return Ok(None);
+        }
+        let args: Value = match args {
+            ycoding_schema::JsonValue::Null => Value::Object(serde_json::Map::new()),
+            ycoding_schema::JsonValue::Object(_) => {
+                let text = ycoding_schema::stringify_json(args);
+                match serde_json::from_str(&text) {
+                    Ok(value @ Value::Object(_)) => value,
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let Some(key) = Key::new(session, message, call) else {
+            return Ok(None);
+        };
+        let Some(app) = self.0.apps.lock().map_err(|_| Error::Closed)?.get(&key) else {
+            return Ok(None);
+        };
+        let (Some(slot), Some(connection)) = (app.slot.upgrade(), app.connection.upgrade()) else {
+            return Ok(None);
+        };
+        let Ok(_permit) = self.0.app_reads.try_acquire(1) else {
+            return Ok(None);
+        };
+        let current = |state: &State| -> Result<bool, Error> {
+            Ok(self.0.active_app_origin(state, &connection)
+                && self
+                    .0
+                    .apps
+                    .lock()
+                    .map_err(|_| Error::Closed)?
+                    .get(&key)
+                    .is_some_and(|latest| Arc::ptr_eq(&app, &latest)))
+        };
+        {
+            let state = slot.state.lock().await;
+            if !current(&state)? {
+                return Ok(None);
+            }
+            let view = slot.view.borrow();
+            let mut matches = view
+                .tools
+                .iter()
+                .filter(|item| item.definition["name"].as_str() == Some(tool));
+            let Some(found) = matches.next().filter(|_| matches.next().is_none()) else {
+                return Ok(None);
+            };
+            if !app::app_callable(&found.definition) {
+                return Ok(None);
+            }
+        }
+        let raw = connection.call_tool_response(tool, args, None).await?;
+        let state = slot.state.lock().await;
+        if !current(&state)? {
+            return Ok(None);
+        }
+        Ok(app::output_for_app(&raw))
+    }
+    pub async fn app_read_resource(
+        &self,
+        session: &session::Id,
+        message: &session_message::Id,
+        call: &LosslessString,
+        uri: &str,
+    ) -> Result<Option<Value>, Error> {
+        if uri.is_empty() || uri.len() > 2048 || uri.chars().any(char::is_control) {
+            return Ok(None);
+        }
+        let Some(key) = Key::new(session, message, call) else {
+            return Ok(None);
+        };
+        let Some(app) = self.0.apps.lock().map_err(|_| Error::Closed)?.get(&key) else {
+            return Ok(None);
+        };
+        let (Some(slot), Some(connection)) = (app.slot.upgrade(), app.connection.upgrade()) else {
+            return Ok(None);
+        };
+        let Ok(_permit) = self.0.app_reads.try_acquire(1) else {
+            return Ok(None);
+        };
+        let current = |state: &State| -> Result<bool, Error> {
+            Ok(self.0.active_app_origin(state, &connection)
+                && self
+                    .0
+                    .apps
+                    .lock()
+                    .map_err(|_| Error::Closed)?
+                    .get(&key)
+                    .is_some_and(|latest| Arc::ptr_eq(&app, &latest)))
+        };
+        {
+            let state = slot.state.lock().await;
+            if !current(&state)? {
+                return Ok(None);
+            }
+        }
+        let raw = connection.read_resource(uri, None).await?;
+        let state = slot.state.lock().await;
+        if !current(&state)? {
+            return Ok(None);
+        }
+        Ok(raw.and_then(|value| app::resource_for_app(&value)))
     }
     pub async fn prompt(
         &self,

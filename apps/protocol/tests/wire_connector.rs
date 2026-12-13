@@ -273,10 +273,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
                 .collect::<Vec<_>>()
         );
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 118),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 114),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 120),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 116),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 253),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 255),
         }
     }
     for operation in OPERATIONS

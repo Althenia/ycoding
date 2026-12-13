@@ -6,6 +6,11 @@
   background: var(--yc-plane-canvas);
 }
 
+.mcp-app-frame--bordered {
+  border: 1px solid var(--yc-border);
+  border-radius: var(--yc-radius-sm, 0.375rem);
+}
+
 .mcp-app-frame[hidden] {
   display: none;
 }

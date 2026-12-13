@@ -19,19 +19,34 @@ const fixture = `
   fallback.textContent = "Canonical text result"
   const [open, setOpen] = createSignal(true)
   const [view, setView] = createSignal()
-  window.setApp = (html) => setView({
+  window.hostCalls = []
+  window.setApp = (html, extra = {}) => setView({
     resourceUri: "ui://sample/report",
     html,
     tool: { name: "private-tool-name", config: "private-config" },
     input: { region: "west" },
     output: { content: [{ type: "text", text: "12 entries" }], structuredContent: { count: 12 }, _meta: { ignored: "private-result-metadata" } },
+    ...extra,
   })
+  const handlers = {
+    callTool: async (name, args) => {
+      window.hostCalls.push({ kind: "tool", name, args })
+      return { content: [{ type: "text", text: "called:" + name }], structuredContent: { ok: true, name } }
+    },
+    readResource: async (uri) => {
+      window.hostCalls.push({ kind: "resource", uri })
+      return { contents: [{ uri, mimeType: "text/plain", text: "resource-body" }] }
+    },
+    sendMessage: async (text) => {
+      window.hostCalls.push({ kind: "message", text })
+    },
+  }
   window.closeSession = () => setOpen(false)
   window.setApp("<h1>Weekly report</h1><p>Summary of entries</p>")
   render(() => createComponent(Show, {
     get when() { return open() },
     get children() {
-      return McpApp ? createComponent(McpApp, { get view() { return view() }, fallback }) : fallback
+      return McpApp ? createComponent(McpApp, { get view() { return view() }, handlers, fallback }) : fallback
     },
   }), document.querySelector("main"))
   document.documentElement.dataset.fixture = "ready"
@@ -146,10 +161,13 @@ test("a shared Session renders its MCP App inline and in its companion", async (
     await page.evaluate(`[...document.querySelectorAll('.transcript-tool button')].find(button => button.textContent === 'Show App in companion').click()`)
     await waitFor(page, `!!document.querySelector('#session-companion-panel [aria-label="MCP App in companion"] iframe:not([hidden])')`, "The companion App did not initialize")
     expect(await page.evaluate(`window.requestLog.filter(entry => entry.operation === 'mcp.app.view').map(entry => entry.input)`)).toEqual([{ messageID: "msg_mcp_app", callID: "call_report" }])
-    const other = `document.querySelector('button[data-session-id="ses_running"]')`
+    const switcher = `document.querySelector('.top-bar__switcher')`
+    await waitFor(page, `!!${switcher}`, "The Session switcher did not appear")
+    await page.evaluate(`${switcher}.click()`)
+    const other = `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"]')`
     await waitFor(page, `!!${other}`, "The other shared Session did not appear")
     await page.evaluate(`${other}.click()`)
-    await waitFor(page, `(${other})?.getAttribute('aria-pressed') === 'true'`, "The other shared Session did not open")
+    await waitFor(page, `!document.querySelector('.overlay--sessions-sheet')`, "The Session switcher did not close after navigation")
     await waitFor(page, `!document.querySelector('[aria-label="MCP App in companion"], .transcript-tool .mcp-app-frame')`, "The old Session's preview remained after navigation")
   } finally { await page.close() }
 }, 15_000)
@@ -191,23 +209,62 @@ test("MCP Apps render in an opaque frame and exchange only the read-only bridge 
   }
 }, 12_000)
 
-test("MCP Apps retain the canonical fallback for unavailable or active resources", async () => {
+test("MCP Apps support interactive SEP-1865 apps with tools/call, resources/read, size-changed, and CSP", async () => {
   const page = await openFixture()
   try {
     const endpoint = `${origin}${path}/unexpected`
-    for (const html of [
-      null,
-      "",
-      "<p>not isolated</p><script>void 0</script>",
-      `<a href="${endpoint}">Open report</a>`,
-      `<meta http-equiv="refresh" content="0; url=${endpoint}"><p>Report</p>`,
-      `<img src="${endpoint}" alt="Report">`,
-      `<iframe src="${endpoint}"></iframe>`,
-    ]) {
+    const interactiveHtml = `<!doctype html><html><body><h1 id="out">boot</h1><img src="${endpoint}" alt="blocked"><script>
+      const send = (msg) => parent.postMessage({ jsonrpc: "2.0", ...msg }, "*");
+      addEventListener("message", (event) => {
+        if (event.source !== parent) return;
+        const msg = event.data;
+        if (!msg || msg.jsonrpc !== "2.0") return;
+        if (msg.id === 1 && msg.result) {
+          send({ method: "ui/notifications/initialized" });
+          send({ method: "ui/notifications/size-changed", params: { height: 340 } });
+          send({ id: 2, method: "tools/call", params: { name: "refresh", arguments: { n: 1 } } });
+          send({ id: 3, method: "resources/read", params: { uri: "data://item/1" } });
+        } else if (msg.id === 2 && msg.result) {
+          parent.postMessage({ interactiveTool: msg.result }, "*");
+        } else if (msg.id === 3 && msg.result) {
+          parent.postMessage({ interactiveResource: msg.result }, "*");
+        }
+      });
+      send({ id: 1, method: "ui/initialize", params: { appInfo: { name: "Interactive", version: "1.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" } });
+    </script></body></html>`
+    await page.evaluate(`window.setApp(${JSON.stringify(interactiveHtml)}, { prefersBorder: true })`)
+    await waitFor(page, `document.querySelector("main iframe.mcp-app-frame--bordered:not([hidden])") !== null`, "Interactive MCP App did not become ready with border")
+    await waitFor(page, `window.appEvents.some((e) => e.interactiveTool) && window.appEvents.some((e) => e.interactiveResource)`, "Interactive MCP App did not complete tools/call and resources/read")
+    const state = await page.evaluate(`({
+      height: document.querySelector("main iframe")?.style.blockSize,
+      calls: window.hostCalls,
+      tool: window.appEvents.find((e) => e.interactiveTool)?.interactiveTool,
+      resource: window.appEvents.find((e) => e.interactiveResource)?.interactiveResource,
+    })`, decodeRecord)
+    expect(state.height).toBe("340px")
+    expect(state.calls).toEqual([
+      { kind: "tool", name: "refresh", args: { n: 1 } },
+      { kind: "resource", uri: "data://item/1" },
+    ])
+    expect(state.tool).toEqual({ content: [{ type: "text", text: "called:refresh" }], structuredContent: { ok: true, name: "refresh" } })
+    expect(state.resource).toEqual({ contents: [{ uri: "data://item/1", mimeType: "text/plain", text: "resource-body" }] })
+    expect(unexpectedRequests).toEqual([])
+  } finally {
+    await page.close()
+  }
+}, 12_000)
+
+test("MCP Apps retain the canonical fallback for unavailable or non-initializing resources", async () => {
+  const page = await openFixture()
+  try {
+    const endpoint = `${origin}${path}/unexpected`
+    for (const html of [null, ""]) {
       await page.evaluate(`window.setApp(${JSON.stringify(html)})`)
       expect(await page.evaluate(`({ frames: document.querySelectorAll("main iframe").length, text: document.querySelector("main").textContent.trim() })`)).toEqual({ frames: 0, text: "Canonical text result" })
     }
-    await page.evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
+    await page.evaluate(`window.setApp(${JSON.stringify(`<img src="${endpoint}" alt="Report"><script>void 0</script>`)})`)
+    await waitFor(page, `document.querySelectorAll("main iframe").length === 0`, "Non-initializing app did not fall back")
+    expect(await page.evaluate(`document.querySelector("main").textContent.trim()`)).toBe("Canonical text result")
     expect(unexpectedRequests).toEqual([])
   } finally {
     await page.close()

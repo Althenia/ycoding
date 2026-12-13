@@ -19,18 +19,30 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("mcp.remove", remove)?;
     dispatcher.handle("mcp.resource.catalog", resource_catalog)?;
     dispatcher.handle("mcp.app.view", app_view)?;
+    dispatcher.handle("mcp.app.call", app_call)?;
+    dispatcher.handle("mcp.app.resource", app_resource)?;
     dispatcher.handle("native.mcp.list", native::list)?;
     dispatcher.handle("native.mcp.call", native::call)?;
     Ok(())
 }
 
-pub async fn app_view(
-    invocation: Invocation,
-    request: v5::McpAppViewRequest,
-) -> Result<v5::McpAppViewResult, Failure> {
-    let id = invocation.session(&request.params.session_id)?;
-    let message = convert::identifier::<session_message::Id>(&request.query.message_id)?;
-    let call = convert::domain(&request.query.call_id)?;
+async fn resolve_app_service(
+    invocation: &Invocation,
+    session_id: &v5::LosslessString,
+    message_id: &v5::LosslessString,
+    call_id: &v5::LosslessString,
+) -> Result<
+    Option<(
+        ycoding_core::ycoding_schema::session::Id,
+        session_message::Id,
+        LosslessString,
+        Arc<Service>,
+    )>,
+    Failure,
+> {
+    let id = invocation.session(session_id)?;
+    let message = convert::identifier::<session_message::Id>(message_id)?;
+    let call = convert::domain(call_id)?;
     if call
         .to_utf8()
         .is_ok_and(|text| text.chars().any(char::is_control))
@@ -45,7 +57,7 @@ pub async fn app_view(
         .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?
         .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
     if session.time.archived.is_some() {
-        return Ok(v5::McpAppViewResult { data: None });
+        return Ok(None);
     }
     let location = if invocation.remote {
         crate::remote_derived::target::verify_async(core, &id)
@@ -70,10 +82,10 @@ pub async fn app_view(
         .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session store is unavailable".into()))?;
     let Some((owner, session_message::Info::Assistant(assistant))) = stored else {
-        return Ok(v5::McpAppViewResult { data: None });
+        return Ok(None);
     };
     if owner != id {
-        return Ok(v5::McpAppViewResult { data: None });
+        return Ok(None);
     }
     let mut matches = assistant.content.iter().filter_map(|part| match part {
         session_message::AssistantContent::Tool(tool) if tool.id == call => Some(tool),
@@ -84,7 +96,7 @@ pub async fn app_view(
         .is_some_and(|tool| matches!(tool.state, session_message::ToolState::Completed(_)))
         || matches.next().is_some()
     {
-        return Ok(v5::McpAppViewResult { data: None });
+        return Ok(None);
     }
     let resolver = core
         .mcp
@@ -92,27 +104,142 @@ pub async fn app_view(
         .ok_or_else(|| Failure::Unavailable("Location MCP resolver is not composed".into()))?;
     let service = resolver(&location.info)
         .map_err(|_| Failure::Unavailable("Location MCP manager unavailable".into()))?;
+    Ok(Some((id, message, call, service)))
+}
+
+fn json_to_v5(value: impl std::fmt::Display) -> Result<v5::Value, Failure> {
+    parse_json(&value.to_string())
+        .map(|value| convert::json_to_value(&value))
+        .map_err(|_| Failure::Unavailable("Invalid MCP App data".into()))
+}
+
+pub async fn app_view(
+    invocation: Invocation,
+    request: v5::McpAppViewRequest,
+) -> Result<v5::McpAppViewResult, Failure> {
+    let Some((id, message, call, service)) = resolve_app_service(
+        &invocation,
+        &request.params.session_id,
+        &request.query.message_id,
+        &request.query.call_id,
+    )
+    .await?
+    else {
+        return Ok(v5::McpAppViewResult { data: None });
+    };
     let app = service
         .app_view(&id, &message, &call)
         .await
         .map_err(|_| Failure::Unavailable("MCP App is unavailable".into()))?;
-    let json_value = |value: String| {
-        parse_json(&value)
-            .map(|value| convert::json_to_value(&value))
-            .map_err(|_| Failure::Unavailable("Invalid MCP App data".into()))
-    };
     let data = if let Some(app) = app {
         Some(v5::McpAppView {
             resource_uri: convert::text(&app.resource_uri),
             html: convert::text(&app.html),
             tool: convert::text(&app.tool),
-            input: json_value(app.input.to_string())?,
-            output: json_value(app.output.to_string())?,
+            input: json_to_v5(&app.input)?,
+            output: json_to_v5(&app.output)?,
+            csp: app.csp.map(|csp| v5::McpAppCsp {
+                connect_domains: csp
+                    .connect_domains
+                    .iter()
+                    .map(|d| convert::text(d))
+                    .collect(),
+                resource_domains: csp
+                    .resource_domains
+                    .iter()
+                    .map(|d| convert::text(d))
+                    .collect(),
+                frame_domains: csp.frame_domains.iter().map(|d| convert::text(d)).collect(),
+                base_uri_domains: csp
+                    .base_uri_domains
+                    .iter()
+                    .map(|d| convert::text(d))
+                    .collect(),
+            }),
+            permissions: app.permissions.map(|permissions| v5::McpAppPermissions {
+                camera: permissions.camera.then_some(true),
+                microphone: permissions.microphone.then_some(true),
+                geolocation: permissions.geolocation.then_some(true),
+                clipboard_write: permissions.clipboard_write.then_some(true),
+            }),
+            prefers_border: app.prefers_border,
         })
     } else {
         None
     };
     Ok(v5::McpAppViewResult { data })
+}
+
+pub async fn app_call(
+    invocation: Invocation,
+    request: v5::McpAppCallRequest,
+) -> Result<v5::McpAppCallResult, Failure> {
+    let tool = convert::domain(&request.payload.tool)?
+        .to_utf8()
+        .map_err(|_| Failure::Invalid("Invalid MCP tool name".into()))?;
+    if tool.is_empty() || tool.len() > 256 || tool.chars().any(char::is_control) {
+        return Err(Failure::Invalid("Invalid MCP tool name".into()));
+    }
+    let arguments = match request.payload.arguments.as_ref() {
+        Some(value) => {
+            let domain = convert::value_to_json(value)?;
+            if !matches!(
+                domain,
+                ycoding_core::ycoding_schema::JsonValue::Object(_)
+                    | ycoding_core::ycoding_schema::JsonValue::Null
+            ) {
+                return Err(Failure::Invalid(
+                    "MCP tool arguments must be a JSON object".into(),
+                ));
+            }
+            domain
+        }
+        None => ycoding_core::ycoding_schema::JsonValue::Null,
+    };
+    let Some((id, message, call, service)) = resolve_app_service(
+        &invocation,
+        &request.params.session_id,
+        &request.payload.message_id,
+        &request.payload.call_id,
+    )
+    .await?
+    else {
+        return Ok(v5::McpAppCallResult { data: None });
+    };
+    let result = service
+        .app_call_tool(&id, &message, &call, &tool, &arguments)
+        .await
+        .map_err(|_| Failure::Unavailable("MCP App tool call failed".into()))?;
+    let data = result.as_ref().map(json_to_v5).transpose()?;
+    Ok(v5::McpAppCallResult { data })
+}
+
+pub async fn app_resource(
+    invocation: Invocation,
+    request: v5::McpAppResourceRequest,
+) -> Result<v5::McpAppResourceResult, Failure> {
+    let uri = convert::domain(&request.query.uri)?
+        .to_utf8()
+        .map_err(|_| Failure::Invalid("Invalid MCP resource URI".into()))?;
+    if uri.is_empty() || uri.len() > 2048 || uri.chars().any(char::is_control) {
+        return Err(Failure::Invalid("Invalid MCP resource URI".into()));
+    }
+    let Some((id, message, call, service)) = resolve_app_service(
+        &invocation,
+        &request.params.session_id,
+        &request.query.message_id,
+        &request.query.call_id,
+    )
+    .await?
+    else {
+        return Ok(v5::McpAppResourceResult { data: None });
+    };
+    let result = service
+        .app_read_resource(&id, &message, &call, &uri)
+        .await
+        .map_err(|_| Failure::Unavailable("MCP App resource read failed".into()))?;
+    let data = result.as_ref().map(json_to_v5).transpose()?;
+    Ok(v5::McpAppResourceResult { data })
 }
 
 async fn resolve(

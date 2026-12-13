@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "2fa5f2c5dc6250a6176ef871f323612f98784c3c5e5a946d0b5c98ed31fd41f8"
+export const CONTRACT_DIGEST = "a30ffb6b61f71597a6029b28d6e5069c904508a68da7f1484a5d872fa77d8047"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -81725,6 +81725,80 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.Mcp_AppCsp": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "connectDomains",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "resourceDomains",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "frameDomains",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 4,
+        name: "baseUriDomains",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.LosslessString",
+      },
+    ],
+  },
+  "ycoding.v5.Mcp_AppPermissions": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "camera",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 2,
+        name: "microphone",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 3,
+        name: "geolocation",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 4,
+        name: "clipboardWrite",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
   "ycoding.v5.Mcp_AppView": {
     oneofs: 0,
     fields: [
@@ -81774,6 +81848,226 @@ export const messages = {
         name: "output",
         type: 11,
         required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+      {
+        tag: 6,
+        name: "csp",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Mcp_AppCsp",
+      },
+      {
+        tag: 7,
+        name: "permissions",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Mcp_AppPermissions",
+      },
+      {
+        tag: 8,
+        name: "prefersBorder",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_call_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_call_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "callID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+      {
+        tag: 3,
+        name: "tool",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+      {
+        tag: 4,
+        name: "arguments",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_call_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.mcp_app_call_Request_params",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.mcp_app_call_Request_payload",
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_call_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_resource_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_resource_Request_query": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "callID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+      {
+        tag: 3,
+        name: "uri",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 2048,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_resource_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.mcp_app_resource_Request_params",
+      },
+      {
+        tag: 2,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.mcp_app_resource_Request_query",
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_resource_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: false,
         repeated: false,
         target: "ycoding.v5.Value",
       },
