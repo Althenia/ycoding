@@ -1,4 +1,6 @@
 import { createSignal, createUniqueId, onCleanup, onMount, type JSX } from "solid-js"
+import { Icon } from "../../ui/icon"
+import { fitFooter } from "./status-footer"
 
 /** The status footer row of the Session composer. Its secondary controls sit inline while the row fits and move into a named Controls panel when it does not, so they stay reachable at every width (root DESIGN.md R23). */
 export function ComposerToolbar(props: { readonly compact?: boolean; readonly children: JSX.Element; readonly secondary: JSX.Element }) {
@@ -17,33 +19,23 @@ export function ComposerToolbar(props: { readonly compact?: boolean; readonly ch
     if (restoreFocus) trigger.focus({ preventScroll: true })
   }
   onMount(() => {
-    let frame: number | undefined
-    const fit = () => {
-      frame = undefined
-      if (!bar.getBoundingClientRect().width) return
+    fitFooter(items, () => {
       bar.dataset.measuring = "true"
-      const next = items.scrollWidth > items.clientWidth + 0.5
+      const next = items.scrollWidth > items.clientWidth
       delete bar.dataset.measuring
       if (next === narrow()) return
       const was = compact()
+      const restore = next ? panel.contains(document.activeElement) : document.activeElement === trigger
       setNarrow(next)
       if (compact() === was) return
-      if (!next && panel.contains(document.activeElement)) queueMicrotask(() => trigger.focus({ preventScroll: true }))
       setOpen(false)
-    }
-    const schedule = () => { frame ??= requestAnimationFrame(fit) }
-    const observer = new ResizeObserver(schedule)
-    observer.observe(bar)
-    const mutations = new MutationObserver(schedule)
-    mutations.observe(items, { childList: true, subtree: true, characterData: true })
+      if (restore) queueMicrotask(() => (next ? trigger : panel.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus({ preventScroll: true }))
+    })
     const dismiss = (event: PointerEvent) => {
       if (open() && event.target instanceof Element && !bar.contains(event.target) && !panel.querySelector('[aria-expanded="true"]') && !event.target.closest('[role="dialog"], [role="menu"], [role="listbox"]')) close(false)
     }
     document.addEventListener("pointerdown", dismiss)
     onCleanup(() => {
-      observer.disconnect()
-      mutations.disconnect()
-      if (frame !== undefined) cancelAnimationFrame(frame)
       document.removeEventListener("pointerdown", dismiss)
     })
   })
@@ -72,7 +64,7 @@ export function ComposerToolbar(props: { readonly compact?: boolean; readonly ch
         if (open()) return close(true)
         setOpen(true)
         queueMicrotask(() => (controls()[0] ?? panel).focus({ preventScroll: true }))
-      }}>Controls</button>
+      }}><Icon name="more" size={16} /><span>Controls</span></button>
       <div ref={panel} id={id} class="composer-toolbar__secondary" role={compact() ? "dialog" : undefined} aria-label={compact() ? "Composer controls" : undefined} tabindex={compact() ? -1 : undefined} data-open={open() ? "true" : undefined} inert={compact() && !open()}>{props.secondary}</div>
     </div>
   </div>

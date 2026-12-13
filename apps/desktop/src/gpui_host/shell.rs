@@ -110,7 +110,6 @@ pub(super) fn soft(palette: ShellPalette) -> Vec<BoxShadow> {
 }
 
 pub(super) const GLASS_ALPHA: f32 = 0.88;
-pub(super) const SCRIM_REACH: f32 = 36.;
 
 pub(super) fn glass_fill(palette: ShellPalette) -> Hsla {
     alpha(palette.sheet, GLASS_ALPHA)
@@ -126,19 +125,6 @@ pub(super) fn glass(palette: ShellPalette) -> Vec<BoxShadow> {
         inset: true,
     });
     shadows
-}
-
-pub(super) fn scrim(palette: ShellPalette, working: bool) -> gpui::Background {
-    let (start, opacity, stop) = if working {
-        (0.18, 0.995, 0.34)
-    } else {
-        (0., 0.35, 1.)
-    };
-    gpui::linear_gradient(
-        180.,
-        gpui::linear_color_stop(alpha(palette.canvas, 0.), start),
-        gpui::linear_color_stop(alpha(palette.canvas, opacity), stop),
-    )
 }
 
 pub(crate) fn lifted(palette: ShellPalette) -> Vec<BoxShadow> {

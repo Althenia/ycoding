@@ -34,14 +34,6 @@
   min-inline-size:min(52%, 27rem);
   gap:var(--yc-space-1);
 }
-.transcript-navigation__item[data-spine="prompt"] .transcript-message__prompt {
-  position:absolute;
-  display:block;
-  inset-block-start:var(--yc-space-4);
-  inset-inline-end:var(--yc-space-6);
-  color:var(--yc-accent-ink);
-  font:var(--yc-weight-semibold) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
-}
 .transcript-navigation__item[data-spine="prompt"] .transcript-message__bubble {
   justify-self:stretch;
   justify-items:start;
@@ -63,11 +55,8 @@
   background:var(--yc-accent-graphic);
   pointer-events:none;
 }
-.transcript-message__prompt ~ .transcript-message__bubble-text,
-.transcript-message__prompt + .transcript-message__images { padding-inline-end:var(--yc-space-12); }
-.transcript-navigation__item[data-spine="prompt"] .transcript-message__bubble-text .transcript-md { color:inherit; font:var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-sans); }
 .transcript-navigation__item[data-spine="prompt"] .transcript-message__meta { justify-self:end; padding-inline-end:var(--yc-space-2); }
-.transcript-navigation:not([data-running], [data-waiting]) .transcript-navigation__item:not([data-spine="error"], [data-spine="tool"], [data-spine="subagent"]) { padding-inline-start:0; background-image:none; }
+.transcript-navigation:not([data-running], [data-waiting]) .transcript-navigation__item:not([data-spine="error"], [data-spine="tool"], [data-spine="subagent"]) { background-image:none; }
 .transcript-navigation:not([data-running], [data-waiting]) .spine-node:is([data-kind="prompt"], [data-kind="reply"]) { display:none; }
 .transcript-navigation .transcript-navigation__item:not([data-index="0"]) { --row-pad:var(--yc-space-5); }
 .transcript-navigation .transcript-navigation__item:has(> .unit-details) { --row-pad:var(--yc-space-1); }
@@ -78,14 +67,13 @@
 .transcript-navigation .transcript-message__mark { padding:0; inline-size:var(--yc-space-6); block-size:var(--yc-space-6); background:transparent; }
 .transcript-navigation .transcript-message__speaker { font-size:var(--yc-size-lg); line-height:var(--yc-leading-lg); }
 .transcript-navigation .transcript-message__role { font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
-.transcript-navigation .transcript-message__text .transcript-md { color:var(--yc-ink); font:var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-sans); }
+.transcript-navigation .transcript-message__text .transcript-md { color:var(--yc-ink); }
 .transcript-navigation .transcript-message__text .transcript-md > :is(p, ul, ol, blockquote) { max-inline-size:74ch; }
 .transcript-navigation .transcript-md__heading { color:var(--yc-ink); }
-.transcript-navigation :is(.transcript-md__heading--1, .transcript-md__heading--2) { font-size:var(--yc-size-2xl); line-height:var(--yc-leading-2xl); margin-block-end:var(--yc-space-4); }
 .transcript-navigation .transcript-md__table-head { background:transparent; }
 .transcript-navigation .transcript-md__table { margin-block:var(--yc-space-2); border-inline:0; border-radius:0; background:transparent; }
 .transcript-navigation .transcript-md tr + tr { box-shadow:inset 0 var(--yc-border-width) var(--yc-line-divider); }
-.transcript-navigation__item:is([data-spine="reply"], [data-spine="subagent"], [data-spine="tool"], [data-spine="error"]) .transcript-message__text { line-height:var(--yc-leading-md); }
+.transcript-navigation__item:is([data-spine="reply"], [data-spine="subagent"], [data-spine="tool"], [data-spine="error"]) .transcript-message__text { line-height:var(--yc-leading-sm); }
 .transcript-navigation__item[data-spine="error"] .transcript-tool--error { box-shadow:inset 2px 0 0 var(--yc-danger-graphic); }
 
 
@@ -108,8 +96,6 @@
   .transcript-navigation { --spine-x:7px; --spine-gutter:1.75rem; }
   .transcript-navigation__item[data-spine="prompt"] > .transcript-message--user { max-inline-size:93%; min-inline-size:82%; }
   .transcript-navigation__item[data-spine="prompt"] .transcript-message__bubble { padding:var(--yc-space-3) var(--yc-space-4); }
-  .transcript-navigation__item[data-spine="prompt"] .transcript-message__prompt { inset-block-start:var(--yc-space-3); inset-inline-end:var(--yc-space-4); }
-  .transcript-navigation :is(.transcript-md__heading--1, .transcript-md__heading--2) { font-size:var(--yc-size-xl); line-height:var(--yc-leading-xl); }
   .transcript-navigation .transcript-message__head { column-gap:var(--yc-space-1); }
 }
 @media (forced-colors: active) {

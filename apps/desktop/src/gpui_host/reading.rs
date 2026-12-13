@@ -33,7 +33,7 @@ pub(super) struct Layout {
     pub(super) left: f32,
     pub(super) center: f32,
     pub(super) right: f32,
-    overlay: bool,
+    focus: bool,
 }
 
 impl Panels {
@@ -43,15 +43,16 @@ impl Panels {
             0.
         } else if view == View::Timeline {
             506.
+        } else if width < 1200. {
+            320.
         } else {
-            412.
+            440.
         };
-        let overlay = width - left - right < 560.;
         Layout {
             left,
             right,
-            center: if overlay { width } else { width - left - right },
-            overlay,
+            center: width,
+            focus: view == View::Focus,
         }
     }
     pub(super) fn selected<'a>(&self, line: &'a Timeline) -> Option<&'a Row> {
@@ -74,6 +75,19 @@ impl Panels {
     }
 }
 
+fn panel_entry(panel: Div, id: &'static str) -> AnyElement {
+    if !gpui_view::frame_motion() {
+        return panel.into_any_element();
+    }
+    panel
+        .with_animation(
+            id,
+            gpui::Animation::new(motion::QUICK).with_easing(gpui::ease_out_quint()),
+            |panel, delta| panel.opacity(delta),
+        )
+        .into_any_element()
+}
+
 impl Layout {
     pub(super) fn render(
         &self,
@@ -82,17 +96,27 @@ impl Layout {
         right: Option<Div>,
     ) -> AnyElement {
         let panel = |body: Div, width: f32, start: bool| {
-            motion::enter(
+            let body = if !start && self.focus {
+                div()
+                    .scene_probe("reading-float")
+                    .rounded(px(8.))
+                    .bg(rgb(gpui_view::frame_palette().sheet))
+                    .py(px(8.))
+                    .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(body.size_full())
+            } else {
+                body
+            };
+            panel_entry(
                 body.flex_none()
-                    .h_full()
                     .w(px(width))
                     .occlude()
-                    .when(self.overlay, |panel| {
-                        panel
-                            .absolute()
-                            .top_0()
-                            .when(start, |p| p.left_0())
-                            .when(!start, |p| p.right_0())
+                    .absolute()
+                    .when(start, |p| p.top_0().left_0().h_full())
+                    .when(!start && !self.focus, |p| p.top_0().right_0().h_full())
+                    .when(!start && self.focus, |p| {
+                        p.top(px(8.)).bottom(px(8.)).right(px(8.))
                     }),
                 if start {
                     "reading-left-in"
@@ -114,10 +138,9 @@ impl Layout {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .when(!self.overlay, |body| body.ml(px(self.left)))
                     .child(center),
             )
-            .children(left.map(|body| panel(body.absolute().left_0().top_0(), self.left, true)))
+            .children(left.map(|body| panel(body, self.left, true)))
             .children(right.map(|body| panel(body, self.right, false)))
             .into_any_element()
     }
@@ -171,18 +194,40 @@ impl Desktop {
         let menu = self.reading.menu;
         self.reading.menu = false;
         match action {
-            Action::Menu => self.reading.menu = !menu,
-            Action::Left => self.reading.left = !self.reading.left,
-            Action::Right => self.reading.right = !self.reading.right,
+            Action::Menu => {
+                self.reading.menu = !menu;
+                window.focus(&self.panel_switches[if menu { 2 } else { 0 }], cx);
+            }
+            Action::Left => {
+                self.reading.left = !self.reading.left;
+                if self.reading.left {
+                    self.focus_field("sessions-search", window, cx);
+                } else {
+                    self.focus_panel_switch(0, window, cx);
+                }
+            }
+            Action::Right => {
+                self.reading.right = !self.reading.right;
+                if self.reading.right {
+                    window.focus(&self.reading_focus, cx);
+                } else {
+                    self.focus_panel_switch(1, window, cx);
+                }
+            }
             Action::Select(key) if self.reading.right && self.atelier_view == View::Timeline => {
                 self.reading.selection = Some(key);
-                return;
             }
-            Action::Select(_) => return,
+            Action::Select(_) => {}
         }
-        if !self.reading.menu {
-            window.focus(self.atelier_tab(), cx);
-        }
+    }
+
+    fn focus_panel_switch(&self, index: usize, window: &mut Window, cx: &mut App) {
+        let target = if f32::from(window.viewport_size().width) < 1200. {
+            2
+        } else {
+            index
+        };
+        window.focus(&self.panel_switches[target], cx);
     }
 
     fn panel_buttons(&self, palette: ShellPalette) -> Div {
@@ -208,6 +253,7 @@ impl Desktop {
                 Action::Right,
             ),
         ] {
+            let switch = usize::from(matches!(action, Action::Right));
             let ink = if open {
                 palette.current_ink
             } else {
@@ -230,6 +276,7 @@ impl Desktop {
                         let _ = tx.try_send(super::Action::Reading(action.clone()));
                     }),
                 )
+                .track_focus(&self.panel_switches[switch])
                 .aria_expanded(open)
                 .relative()
                 .flex()
@@ -253,7 +300,9 @@ impl Desktop {
                     )
                 })
                 .hover(move |style| style.bg(rgb(palette.hover)))
-                .focus_visible(move |style| style.shadow(shell::glow(palette))),
+                .focus_visible(move |style| {
+                    style.bg(rgb(palette.chrome)).shadow(shell::glow(palette))
+                }),
             );
         }
         buttons
@@ -275,6 +324,8 @@ impl Desktop {
                     ),
                     palette,
                 )
+                .bg(rgb(palette.chrome))
+                .track_focus(&self.panel_switches[2])
                 .scene_probe("reading-panels")
                 .aria_expanded(self.reading.menu),
             );
@@ -283,7 +334,7 @@ impl Desktop {
     }
     pub(super) fn panel_menu(&self, width: f32, palette: ShellPalette) -> Option<AnyElement> {
         (self.reading.menu && width < 1200. && self.atelier_workspace()).then(|| {
-            motion::enter(
+            panel_entry(
                 div()
                     .scene_probe("reading-panel-menu")
                     .absolute()
@@ -318,6 +369,7 @@ impl Desktop {
             gpui_view::disabled_button("reading-new".into(), "+", "New chat".into())
         };
         column()
+            .track_focus(&self.sessions_focus)
             .scene_probe("reading-sessions")
             .border_r_1()
             .border_color(rgb(palette.divider))

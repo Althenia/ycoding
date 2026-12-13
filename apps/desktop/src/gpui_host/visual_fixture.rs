@@ -1300,6 +1300,9 @@ pub fn capture_frames(
             }
         };
         cx.activate(true);
+        if animated {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(750))
@@ -1444,6 +1447,18 @@ pub fn capture_frames(
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
                     |(viewport, scale, docked, desktop_view, display, listing, image)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
+                        let gutter_dot = geometry.as_ref().and_then(|items| {
+                            if scene != Scene::AtelierProcessingBoard {
+                                return None;
+                            }
+                            let [left, top, _, height] = *items.get("composer-dock")?;
+                            let x = ((left - 60.) / 24.).floor() * 24. + 12.;
+                            let y = ((top + height / 2.) / 24.).floor() * 24. + 12.;
+                            let sample = |x: f32| image.get_pixel_checked((x * scale) as u32, (y * scale) as u32);
+                            let dot = sample(x)?;
+                            let canvas = sample(x + 3.)?;
+                            (0..3).map(|i| dot[i].abs_diff(canvas[i])).max()
+                        });
                         let halo_peak = geometry.as_ref().and_then(|items| {
                             if scene != Scene::AtelierProcessing || light {
                                 return None;
@@ -1451,7 +1466,7 @@ pub fn capture_frames(
                             let [left, top, width, height] = *items.get("processing-edge")?;
                             let start = ((left + 18.) * scale).ceil() as u32;
                             let end = ((left + width - 18.) * scale).floor() as u32;
-                            [top - 1., top + height + 0.5].into_iter().flat_map(|y| {
+                            [top - 6., top + height + 6.].into_iter().flat_map(|y| {
                                 let y = (y * scale).floor() as u32;
                                 (start..end).map(move |x| (x, y))
                             }).filter_map(|(x, y)| {
@@ -1502,6 +1517,7 @@ pub fn capture_frames(
                             "palette": listing.0,
                             "glow": listing.1,
                             "haloPeak": halo_peak,
+                            "gutterDot": gutter_dot,
                             "appearance": if light { "light" } else { "dark" },
                             "nativeComposerMirrored": true,
                             "animations": animated,

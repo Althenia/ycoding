@@ -338,7 +338,7 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`document.querySelector('.session-status__goal-popover button[type="submit"]')?.disabled`)).toBe(false)
       await page.evaluate(`document.querySelector('.session-status__goal-popover button[type="submit"]')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set' && typeof item.input.goal === 'string')`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.autonomy.set' && typeof item.input.goal === 'string')`)).toEqual({ operation: "session.autonomy.set", input: { goal: "Ship a reliable Session" } })
+      expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.autonomy.set' && typeof item.input.goal === 'string')`)).toEqual({ operation: "session.autonomy.set", input: { goal: "Ship a reliable Session", generation: 1 } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.session-status__goal-count')?.textContent === '0'`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`({ goal: document.querySelector('.session-status__goal-count')?.textContent ?? '', approval: document.querySelector('.session-status__autonomous-label')?.textContent ?? '' })`)).toEqual({ goal: "0", approval: "Auto" })
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
@@ -358,7 +358,18 @@ describe("remote shell layout", () => {
       try {
         const trigger = `.workspace__main .session-status__${kind}-trigger`
         await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
-        if (kind === "goal") expect(await page.evaluate(labelAsymmetry(trigger))).toBeLessThanOrEqual(1)
+        await page.evaluate(`document.querySelector('.workspace__main .composer-toolbar__more:not([hidden])')?.click()`)
+        await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`)
+        const asymmetry = await page.evaluate(labelAsymmetry(trigger))
+        const bounds = await page.evaluate(`(() => { const button = document.querySelector('${trigger}'), box = button.getBoundingClientRect(); return { box: box.toJSON(), visible: button.checkVisibility({ visibilityProperty:true }) && button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) } })()`, decodeRecord)
+        const output = process.env.YCODING_WEB_CAPTURE_DIR
+        if (output) {
+          await Bun.write(`${output}/resident-goal-${width}.json`, JSON.stringify({ bounds, asymmetry }))
+          await Bun.write(`${output}/resident-goal-${width}.png`, Buffer.from(await page.screenshot(), "base64"))
+        }
+        expect(bounds.visible).toBe(true)
+        expect(Number.isFinite(asymmetry)).toBe(true)
+        expect(asymmetry).toBeLessThanOrEqual(1)
         await page.evaluate(`(() => { const trigger = document.querySelector('${trigger}'); trigger.focus({ preventScroll: true }); trigger.click() })()`)
         if (width < 768) {
           for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog[aria-label="Goal"]')?.open === true`); attempt += 1) await Bun.sleep(50)

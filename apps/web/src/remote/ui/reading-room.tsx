@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
+import { browserStorage, readStored, writeStored } from "../../lib/storage"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
@@ -35,8 +36,24 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     if (side === "changes") setChanges(true)
     if (!phone()) queueMicrotask(() => document.querySelector<HTMLElement>(`#reader-${side} ${side === "sessions" ? "input[type=search]" : ".reader-panel__collapse"}`)?.focus({ preventScroll: true }))
   }
-  createEffect(on([enabled, phone], () => { setChanges(false); setSessions(false) }))
-  createEffect(on([timeline, () => state().activeSessionID], () => { setChanges(false); select(undefined) }))
+  const storage = browserStorage("sessionStorage")
+  const key = "ycoding.reading-panels"
+  const scope = createMemo(() => enabled() && state().activeSessionID
+    ? JSON.stringify([state().activeDeviceID, state().activeSessionID, atelier.view(), phone()])
+    : undefined)
+  createEffect(on(scope, (current, previous) => {
+    const saved = current && !previous && !phone() ? readStored(storage, key, value => value) : undefined
+    setSessions(saved === `${current}:left` || saved === `${current}:both`)
+    setChanges(saved === `${current}:right` || saved === `${current}:both`)
+    select(undefined)
+    if (previous) writeStored(storage, key, "")
+  }))
+  createEffect(() => {
+    const current = scope()
+    if (!current || phone()) return
+    const intent = sessions() && changes() ? "both" : sessions() ? "left" : changes() ? "right" : "closed"
+    writeStored(storage, key, `${current}:${intent}`)
+  })
   const decisions = createMemo(() => active() ? actionableDecisions({ view: state().view, team: state().team, activeSessionID: state().activeSessionID }) : [])
   const graph = createMemo(() => {
     if (!enabled() || !timeline() && !changes()) return undefined

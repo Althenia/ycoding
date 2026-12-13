@@ -126,7 +126,7 @@ for (const width of [320, 390, 1440]) test(`${width}px composer rail clears the 
       const body = document.querySelector('.composer-resident .composer__body')
       const rail = getComputedStyle(body, '::before')
       const right = body.getBoundingClientRect().left + body.clientLeft + parseFloat(rail.left) + parseFloat(rail.width)
-      return ['.composer__input', '.composer__attachment', '.composer__attachment img', '.composer__upload span'].filter(selector => body.querySelector(selector).getBoundingClientRect().left <= right)
+      return ['.composer__input', '.composer__attachment', '.composer__attachment img', '.composer__upload span'].filter(selector => body.closest('.composer__row').querySelector(selector).getBoundingClientRect().left <= right)
     })()`, decodeArray(decodeString))
     expect(overlaps).toEqual([])
   } finally { await page.close() }

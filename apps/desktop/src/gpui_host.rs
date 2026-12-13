@@ -306,11 +306,12 @@ struct Desktop {
     picker_open: bool,
     tab_slide: (usize, usize, usize),
     glow: glow::Glow,
-    glow_ease: Option<(u64, std::time::Instant)>,
-    glow_generation: u64,
     switcher_return: Option<FocusHandle>,
     atelier_details: bool,
     reading: reading::Panels,
+    reading_focus: FocusHandle,
+    sessions_focus: FocusHandle,
+    panel_switches: [FocusHandle; 3],
     atelier_zoom: u8,
     atelier_floating: Rc<std::cell::Cell<f32>>,
     atelier_scroll: ScrollHandle,
@@ -629,11 +630,12 @@ impl Desktop {
             picker_open: false,
             tab_slide: (0, 0, 0),
             glow: glow::Glow::Off,
-            glow_ease: None,
-            glow_generation: 0,
             switcher_return: None,
             atelier_details: false,
             reading: reading::Panels::default(),
+            reading_focus: cx.focus_handle(),
+            sessions_focus: cx.focus_handle(),
+            panel_switches: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             atelier_zoom: 100,
             atelier_floating: Rc::new(std::cell::Cell::new(168.)),
             atelier_scroll: ScrollHandle::new(),
@@ -1596,6 +1598,7 @@ impl Desktop {
                     self.connection.endpoint.clone(),
                     Some(Action::Connect),
                 ),
+                "sessions-search" => ("Search sessions", String::new(), Some(Action::Search)),
                 "find" => ("Find in conversation", String::new(), None),
                 "palette" => ("Search commands", String::new(), None),
                 "model-search" => ("Search models", String::new(), None),
@@ -3468,13 +3471,6 @@ impl Desktop {
                 || !view::dockable_requests(&state).is_empty(),
             animate,
         );
-        if glow == glow::Glow::Off && self.glow != glow::Glow::Off && animate {
-            self.glow_generation += 1;
-            self.glow_ease = Some((self.glow_generation, std::time::Instant::now()));
-        }
-        if !animate || glow != glow::Glow::Off || self.glow_ease().is_none() {
-            self.glow_ease = None;
-        }
         self.glow = glow;
         let tx = self.sender.clone();
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
@@ -3484,7 +3480,9 @@ impl Desktop {
             && self.companion.state.open
             && self.chrome_proposal.is_none()
             && self.system.is_none();
-        let bar_width = if show_companion && self.companion.docked {
+        let docked =
+            self.companion.docked && !(atelier && self.atelier_view == crate::atelier::View::Focus);
+        let bar_width = if show_companion && docked {
             width - 320.
         } else {
             width
@@ -3617,7 +3615,7 @@ impl Desktop {
             companion::layout(
                 content,
                 self.companion_panel(palette, available, window, cx),
-                self.companion.docked,
+                docked,
                 full,
             )
             .into_any_element()
@@ -3640,14 +3638,16 @@ impl Desktop {
             Some(Action::CloseFind)
         } else if self.system.is_some() {
             Some(Action::CloseSystem)
-        } else if show_companion
-            && (self.companion.focus.contains_focused(window, cx) || !self.companion.docked)
-        {
+        } else if show_companion && (self.companion.focus.contains_focused(window, cx) || !docked) {
             Some(Action::Companion(companion::Action::Close))
         } else if state.page == Page::Chat && self.pane == Pane::Models {
             Some(Action::CloseModels)
         } else if state.page == Page::Chat && self.picker_open {
             Some(Action::Picker)
+        } else if atelier && self.reading.right && self.reading_focus.contains_focused(window, cx) {
+            Some(Action::Reading(reading::Action::Right))
+        } else if atelier && self.reading.left && self.sessions_focus.contains_focused(window, cx) {
+            Some(Action::Reading(reading::Action::Left))
         } else if atelier
             && self.atelier_return.is_some()
             && !self.composer.focus_handle(cx).contains_focused(window, cx)
@@ -4241,7 +4241,7 @@ impl Desktop {
             }
             body = body.child(gpui_view::conversation_inset().child(cards));
         }
-        let input = if self.appearance_dialog.is_some() {
+        let input = if self.mirror_inputs() {
             div()
                 .truncate()
                 .child(view::safe_text(self.draft.text()))
@@ -4254,12 +4254,11 @@ impl Desktop {
         let composer = column()
             .scene_probe("composer-dock")
             .flex_none()
-            .bg(rgb(palette.sheet))
             .border_t_1()
             .border_color(rgb(palette.divider))
             .pt_2()
             .pb_2()
-            .child(composer_frame(input, palette.field_edge))
+            .child(composer_frame(input, palette.field_edge).bg(rgb(palette.sheet)))
             .child(
                 div()
                     .flex()
@@ -4292,10 +4291,9 @@ impl Desktop {
         focused: bool,
         anchor: &CompletionAnchor,
     ) -> AnyElement {
-        let glowing = self.glow != glow::Glow::Off;
         let tx = self.sender.clone();
         let card = self
-            .composer_in(palette, focused && !glowing)
+            .composer_in(palette, focused)
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
                 style
                     .border_color(rgb(palette.focus))
@@ -4310,13 +4308,7 @@ impl Desktop {
         if !self.thumbnails.is_empty() {
             dock = dock.child(self.image_tray(palette));
         }
-        dock = dock.child(glow::around(
-            card,
-            12.,
-            self.glow,
-            self.glow_ease(),
-            palette,
-        ));
+        dock = dock.child(glow::around(card, self.glow, palette));
         let anchor = anchor.clone();
         dock.child(
             gpui::canvas(
@@ -4404,17 +4396,11 @@ impl Desktop {
         )
     }
 
-    fn glow_ease(&self) -> Option<u64> {
-        self.glow_ease
-            .filter(|(_, at)| at.elapsed() < glow::EASE)
-            .map(|(generation, _)| generation)
-    }
-
     fn composer_in(&self, palette: presentation::ShellPalette, focused: bool) -> Div {
         let state = &self.state;
         let revision = state.connection.revision();
         let radius = 12.;
-        let edge = self.glow == glow::Glow::Off && self.glow_ease().is_none();
+        let edge = self.glow == glow::Glow::Off;
         let mut composer = column()
             .scene_probe("composer-dock")
             .relative()
@@ -4539,7 +4525,11 @@ impl Desktop {
                 } else {
                     palette.on_accent
                 }))
-                .when(!stop, |button| button.bg(rgb(palette.accent_solid)))
+                .bg(rgb(if stop {
+                    palette.sheet
+                } else {
+                    palette.accent_solid
+                }))
                 .hover(move |style| style.shadow(shell::glow(palette)))
         } else {
             gpui_view::disabled_button("compose".into(), hint, label.into())
@@ -4789,6 +4779,7 @@ impl Desktop {
         .size(px(26.))
         .p_0()
         .rounded(px(6.))
+        .bg(rgb(palette.sheet))
         .hover(move |style| style.bg(rgb(palette.hover)))
         .focus_visible(move |style| style.shadow(shell::glow(palette)))
     }
@@ -4811,7 +4802,7 @@ fn composer_on_page(state: &State) -> bool {
     state.page == Page::Chat || state.page == Page::Team && state.chat.session.is_some()
 }
 
-fn composer_frame(input: impl IntoElement, edge: u32) -> impl IntoElement {
+fn composer_frame(input: impl IntoElement, edge: u32) -> Div {
     div()
         .scene_probe("composer-input")
         .debug_selector(|| "composer input".into())

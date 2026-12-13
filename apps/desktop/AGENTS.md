@@ -56,6 +56,8 @@
 
 ## Changing it
 
+Use Daedalus for frontend reviews. Follow the [repository review checks](../../AGENTS.md#design-rules) for R27 and D99 and the palette, strict lint and `gpui_atelier` checks below.
+
 1. Read [`DESIGN.md`](./DESIGN.md) and its `extends` chain before a visual change. Change the rule first, then the view, tests and `DESIGN.md` together.
 2. Put controller behavior in the controller modules and test it without a window: `tests/workspace_controller.rs` and `tests/pending_controller.rs` drive `DesktopApplication` through the fake client in `tests/workspace_support/mod.rs`. Add the failing case there first.
 3. Put presentation behavior in view state (`ui.rs`, `view.rs`) and prove it with the `src/*_tests.rs` modules, then with a `tests/gpui_*.rs` case that renders through `gpui::TestAppContext`.

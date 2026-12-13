@@ -43,6 +43,7 @@
 @media (min-width: 768px) {
   .app .overlay--sessions-sheet .overlay__surface { inset-block:12vh auto; inset-inline:0; margin-inline:auto; inline-size:min(52rem, calc(100vw - 2 * var(--yc-gutter))); block-size:min(36rem, 76vh); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-lifted); overflow:hidden; }
   .sessions-drawer__rail { grid-area:1 / 1; border-inline-end:var(--yc-border-width) solid var(--yc-line-divider); }
+  .sessions-drawer__list .session-panel { padding-inline:var(--yc-space-2); }
   .sessions-drawer__list { grid-area:1 / 2; padding:var(--yc-space-2); }
   .overlay--sessions-sheet .destinations { border-block-start:0; }
 }

@@ -355,10 +355,10 @@ test("expanded disclosures render Markdown cards and every disclosure control us
 
 test("user turns render Markdown and do not add empty text to attachment-only bubbles", () => {
   const markdown = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Use **bold** and `code`" }))
-  expect(markdown).toMatch(/<div class="transcript-message__bubble"><span class="transcript-message__prompt"[^>]*>YOU<\/span><div class="transcript-message__bubble-text"><div class="transcript-md"><p>Use <strong>bold<\/strong> and <code>code<\/code>/)
+  expect(markdown).toMatch(/<div class="transcript-message__bubble"><div class="transcript-message__bubble-text"><div class="transcript-md"><p>Use <strong>bold<\/strong> and <code>code<\/code>/)
   expect(markdown).not.toContain('<p class="transcript-message__bubble">')
   const attachment = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", bubbleAttachments: "Attached diagram" }))
-  expect(attachment).toMatch(/<div class="transcript-message__bubble"><span class="transcript-message__prompt"[^>]*>YOU<\/span>Attached diagram<\/div>/)
+  expect(attachment).toMatch(/<div class="transcript-message__bubble">Attached diagram<\/div>/)
   expect(attachment).not.toContain("transcript-md")
 })
 
@@ -889,9 +889,11 @@ test("Signal puts controls beside draft actions only on the landing and keeps th
   expect(render(false)).not.toContain("composer__draft-toolbar")
 })
 
-test("Reading Room keeps YOU in the prompt and the actual receipt outside it without relabeling a steer", () => {
+test("Reading Room keeps accessible user attribution and the actual receipt outside it without relabeling a steer", () => {
   const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "My draft", receipt: "Delivered" }))
-  expect(user).toMatch(/class="transcript-message__bubble">.*class="transcript-message__prompt".*YOU.*My draft.*<\/div><div class="transcript-message__meta".*class="transcript-message__receipt".*Delivered/)
+  expect(user).toContain('aria-label="You"')
+  expect(user).not.toContain("YOU")
+  expect(user).toMatch(/class="transcript-message__bubble">.*My draft.*<\/div><div class="transcript-message__meta".*class="transcript-message__receipt".*Delivered/)
   const steer = renderToString(() => createComponent(SharedMessageTurn, { kind: "synthetic", bubble: true, origin: "chatgpt", steer: true, markdownText: "Steer" }))
   expect(steer).not.toContain("YOU")
   expect(steer).toContain("ChatGPT")

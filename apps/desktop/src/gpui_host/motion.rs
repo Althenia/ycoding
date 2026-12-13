@@ -64,24 +64,6 @@ pub(crate) fn phase(period: Duration) -> f32 {
     })
 }
 
-pub(crate) fn fade(
-    initial: gpui::Canvas<()>,
-    id: ElementId,
-    duration: Duration,
-    frame: impl Fn(f32) -> gpui::Canvas<()> + 'static,
-) -> AnyElement {
-    count();
-    initial
-        .with_animation(
-            id,
-            Animation::new(duration)
-                .with_max_fps(30.)
-                .with_easing(ease_out_quint()),
-            move |_, delta| frame(delta),
-        )
-        .into_any_element()
-}
-
 pub(crate) fn count() {
     RUNNING.set(RUNNING.get() + 1);
 }

@@ -61,6 +61,7 @@ test("captured summaries stay at each completed prompt's final reply across tool
     raw.push({ id: "response_prompt_1", type: "user", text: "Make the first change", time: { created: 1, completed: 2 } })
     for (const step of [reply("response_tool_1", [patch("src/first.ts")]), reply("response_text_1", [{ type: "text", text: "An intermediate reply" }]), reply("response_tool_2", [patch("src/first.ts")])]) {
       raw.push(step)
+      await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
       await update(true)
       expect(await page.evaluate(`document.querySelectorAll('.file-change-card').length`)).toBe(0)
     }
@@ -308,3 +309,99 @@ test("a 150-Session window mounts bounded rows and keeps the reader anchored whi
     expect(Math.max(...backward.samples.map((top) => Math.abs(top - backward.base)))).toBeLessThanOrEqual(1)
   } finally { await page.close() }
 }, 60_000)
+
+const denseReport = [
+  "# Session report", "", "Summary with [documentation](https://example.org/guide), `status` and ภาษาไทย.", "",
+  "The selected result keeps its original order.", "", "## Checks", "", "- First result", "- Second result", "  - Nested detail", "", "### Evidence", "",
+  "1. Verify `render()`", "2. Read output", "", "```ts", "const total = 125", "return total", "```", "",
+  "| Stage | Result |", "| --- | ---: |", "| Layout | 125 |", "| Focus | 17 |",
+].join("\n")
+
+for (const width of [1440, 390]) for (const theme of ["light", "dark"]) for (const scale of [1, 1.5]) {
+  test(`dense Focus report and author attribution at ${width} ${theme} scale ${scale}`, async () => {
+    const page = await browser!.openPage()
+    try {
+      if (width === 390) await page.setMobileViewport(width, 1550)
+      if (width === 1440) await page.setViewport(width, 1300)
+      await page.setReducedMotion(theme === "dark")
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&team=two&responseProbe=1&theme=${theme}`)
+      await wait(page, `window.remoteOperationReport?.().operations['session.snapshot'] >= 1 && document.querySelector('.conversation-pane')`)
+      const messages = [
+        { id: "sent", type: "user", text: "Review the report", time: { created: 1, consumed: 2 } },
+        { id: "report", type: "assistant", agent: "analyst", content: [{ type: "text", text: denseReport }], time: { created: 3, completed: 4 } },
+        { id: "notice", type: "system", text: "Report saved", time: { created: 5 } },
+        { id: "steer", type: "user", text: "Check the totals", metadata: { inputOrigin: "direct", dotsInput: { origin: "dots-native", delivery: "steer" } }, time: { created: 6 } },
+      ]
+      await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'; document.documentElement.style.zoom='${scale}'; window.responseSnapshot(${JSON.stringify(messages)}, [], false)`)
+      await wait(page, `document.querySelector('[data-message-id="report"] table td') && document.querySelector('[data-message-id="sent"] .transcript-message__bubble')`)
+      await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`)
+      const metrics = await page.evaluate(`(() => {
+        const md = document.querySelector('[data-message-id="report"] .transcript-md'), user = document.querySelector('[data-message-id="sent"] article'), bubble = user.querySelector('.transcript-message__bubble')
+        const style = s => getComputedStyle(md.querySelector(s)), size = s => parseFloat(style(s).fontSize)
+        return { dpr: devicePixelRatio, zoom: getComputedStyle(document.documentElement).zoom, visual: visualViewport.scale, theme: document.documentElement.dataset.theme,
+          h1: size('[aria-level="1"]'), h2: size('[aria-level="2"]'), h3: size('[aria-level="3"]'), body: size('p'), link: size('a'), inline: size('p code'), block: size('pre code'), cell: size('td'),
+          line: parseFloat(style('p').lineHeight), paragraph: parseFloat(style('p').marginBottom), item: parseFloat(style('li').marginTop), height: md.offsetHeight,
+          badge: bubble.innerText.includes('YOU'), attribution: user.ariaLabel, padding: getComputedStyle(bubble.querySelector('.transcript-message__bubble-text')).paddingRight,
+          receipt: !!user.querySelector('.transcript-message__receipt'), copy: !!user.querySelector('.transcript-message__copy'),
+          steer: document.querySelector('[data-message-id="steer"] .transcript-message__steer')?.textContent, system: document.querySelector('[data-message-id="notice"]')?.textContent,
+          agent: document.querySelector('[data-message-id="report"] .transcript-message__agent')?.textContent, overflow: md.scrollWidth > md.clientWidth + 1 }
+      })()`, decodeRecord)
+      const output = process.env.YCODING_WEB_CAPTURE_DIR
+      if (output) {
+        const stem = `${output}/report-${width}-${theme}-${scale}`
+        const fonts = await page.platformFonts('[data-message-id="report"] .transcript-md p')
+        await Bun.write(`${stem}.json`, JSON.stringify({ ...metrics, fonts }, null, 2))
+        await Bun.write(`${stem}.png`, Buffer.from(await page.screenshot(), "base64"))
+      }
+      expect(metrics).toMatchObject({ h1: 20, h2: 18, h3: 16, body: 14, line: 22, link: 14, inline: 13, block: 13, cell: 14, badge: false, attribution: "You", padding: "0px", receipt: true, copy: true, steer: "Steer", overflow: false })
+      expect(metrics.system).toContain("Report saved")
+      expect(metrics.agent).toContain("Analyst")
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+for (const width of [1440, 390]) for (const theme of ["light", "dark"]) for (const reduced of [false, true]) {
+  test(`processing halo stays outside the stationary composer at ${width} ${theme} reduced ${reduced}`, async () => {
+    const page = await browser!.openPage()
+    try {
+      if (width === 390) await page.setMobileViewport(width, 844)
+      if (width === 1440) await page.setViewport(width, 1000)
+      await page.setReducedMotion(reduced)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&sessionView=focus&team=two&responseProbe=1&theme=${theme}`)
+      await wait(page, `window.remoteOperationReport?.().operations['session.snapshot'] >= 1 && document.querySelector('.conversation-pane')`)
+      const messages = [{ id: "prompt", type: "user", text: "Review the layout", time: { created: 1, consumed: 2 } }]
+      const update = (running: boolean) => page.evaluate(`window.responseSnapshot(${JSON.stringify(messages)}, [], ${running})`)
+      await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
+      await update(true)
+      await wait(page, `document.querySelector('.composer-glow') && document.querySelector('.mini-composer__interrupt:enabled')`)
+      await page.evaluate(`document.fonts.ready.then(() => document.querySelector('.composer__input').focus({preventScroll:true}))`)
+      const output = process.env.YCODING_WEB_CAPTURE_DIR
+      const stem = `${output}/halo-${width}-${theme}-${reduced ? "static" : "motion"}`
+      await page.evaluate(`Promise.allSettled(document.querySelector('.composer').getAnimations({subtree:true}).filter(a => a.effect.getTiming().iterations === 1).map(a => a.finished))`)
+      const frames = []
+      for (const ms of [0, 1000, 2000, 3000, 4000]) {
+        const result = await page.evaluate(`(async () => {
+          const glow = document.querySelector('.composer-glow'), stop = document.querySelector('.mini-composer__interrupt')
+          for (const animation of glow.getAnimations({subtree:true})) { animation.pause(); animation.currentTime = animation.effect.getTiming().iterations === Infinity ? ${ms} : 1000 }
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const bounds = stop.getBoundingClientRect(), x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2
+          const card = document.querySelector('.composer__body').getBoundingClientRect()
+          return { card: [card.x,card.y,card.width,card.height], x,y, hit: stop.contains(document.elementFromPoint(x,y)), focus: document.activeElement.matches('.composer__input'), radius: getComputedStyle(glow).getPropertyValue('--yc-glow-radius').trim(), travel: !!glow.querySelector('.composer-glow__ring'), motion: glow.getAnimations({subtree:true}).length }
+        })()`, decodeRecord)
+        frames.push(result)
+        if (output) await Bun.write(`${stem}-${ms}.png`, Buffer.from(await page.screenshot(), "base64"))
+      }
+      if (output) await Bun.write(`${stem}.json`, JSON.stringify(frames))
+      const initial = frames[0]!
+      await page.mouse("mousePressed", decodeNumber(initial.x), decodeNumber(initial.y))
+      await page.mouse("mouseReleased", decodeNumber(initial.x), decodeNumber(initial.y))
+      await wait(page, `window.remoteOperationReport().operations['session.interrupt'] === 1`)
+      await update(false)
+      await wait(page, `!document.querySelector('.composer-glow, .mini-composer__interrupt')`)
+      if (output) await Bun.write(`${stem}-idle.png`, Buffer.from(await page.screenshot(), "base64"))
+      for (const frame of frames) expect(frame).toMatchObject({ card: initial.card, hit: true, focus: true, travel: false })
+      expect(frames.map(frame => frame.radius)).toEqual(reduced ? Array(5).fill("20px") : ["16px", "20px", "24px", "20px", "16px"])
+      if (reduced) expect(initial.motion).toBe(0)
+    } finally { await page.close() }
+  }, 30_000)
+}

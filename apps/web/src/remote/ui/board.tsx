@@ -502,16 +502,28 @@ export function CanvasView(props: {
     reach.schedule()
   })
   const laneCount = createMemo(() => new Set(board.value.groups.flatMap((group) => group.lanes.map((lane) => lane.id))).size)
-  const scale = () => MINIMAP_WIDTH / Math.max(1, size().width)
-  const mapHeight = () => Math.min(MINIMAP_HEIGHT, size().height * scale())
-  /** The minimap shows a window of the desk that keeps the viewport in sight. */
-  const mapOffset = () => Math.max(0, Math.min(size().height * scale() - mapHeight(), (view().top + view().height / 2) * scale() - mapHeight() / 2))
   const groupBoxes = createMemo(() => board.value.groups.flatMap((group) => {
     const boxes = group.lanes.flatMap((lane) => lane.sheets.flatMap((sheet) => rects().get(sheet.id) ?? []))
     if (boxes.length === 0) return []
     const top = Math.min(...boxes.map((box) => box.y))
     return [{ group, x: 0, y: top, width: size().width, height: Math.max(...boxes.map((box) => box.y + box.height)) - top }]
   }))
+  const [mapFocus, setMapFocus] = createSignal<string>()
+  const [targetHeight, setTargetHeight] = createSignal(24)
+  onMount(() => {
+    const coarse = matchMedia("(pointer: coarse)")
+    const update = () => setTargetHeight(coarse.matches ? 44 : 24)
+    update()
+    coarse.addEventListener("change", update)
+    onCleanup(() => coarse.removeEventListener("change", update))
+  })
+  const scale = createMemo(() => groupBoxes().reduce((ratio, entry) => Math.max(ratio, targetHeight() / Math.max(1, entry.height)), MINIMAP_WIDTH / Math.max(1, size().width)))
+  const mapHeight = () => Math.min(MINIMAP_HEIGHT, size().height * scale())
+  const mapOffset = createMemo(() => {
+    const selected = groupBoxes().find(entry => entry.group.id === mapFocus())
+    const center = selected ? selected.y + selected.height / 2 : view().top + view().height / 2
+    return Math.max(0, Math.min(size().height * scale() - mapHeight(), center * scale() - mapHeight() / 2))
+  })
   const jumpMap = (event: MouseEvent & { readonly currentTarget: HTMLElement }) => {
     if (event.target !== event.currentTarget) return
     const target = scroller()
@@ -560,14 +572,18 @@ export function CanvasView(props: {
         <div class="canvas__map">
           <div class="minimap__caption"><span>Minimap</span><span>{laneCount() === 1 ? "1 lane" : `${laneCount()} lanes`}</span></div>
           <nav class="minimap" data-cursor="action" aria-label="Board minimap" style={{ "inline-size": `${MINIMAP_WIDTH}px`, "block-size": `${mapHeight()}px` }} onClick={jumpMap}>
-          <svg class="minimap__plan" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
+          <svg class="minimap__plan" preserveAspectRatio="none" width={MINIMAP_WIDTH} height={mapHeight()} viewBox={`0 ${mapOffset() / scale()} ${Math.max(1, size().width)} ${Math.max(1, mapHeight() / scale())}`} aria-hidden="true">
             <Index each={[...rects()]}>{(entry) => <rect class="minimap__sheet" data-kind={entry()[0].slice(0, entry()[0].indexOf(":"))} x={entry()[1].x} y={entry()[1].y} width={entry()[1].width} height={entry()[1].height} rx="12" />}</Index>
             <rect class="minimap__view" x="0" y={view().top} width={Math.max(1, size().width)} height={view().height} rx="16" />
           </svg>
           <ol class="minimap__targets">
-            <For each={groupBoxes()}>{(entry) => <li><button type="button" class="minimap__target" aria-label={`Go to ${groupLabel(entry.group)}`}
-              style={{ "inset-block-start": `${entry.y * scale() - mapOffset()}px`, "block-size": `${entry.height * scale()}px` }}
-              onClick={() => { revealGroup(entry.group.id); track(); locate(`prompt:${entry.group.id}`)?.focus({ preventScroll: true }) }} /></li>}</For>
+            <For each={groupBoxes().map(entry => entry.group.id)}>{(id, index) => {
+              const entry = () => groupBoxes()[index()]!
+              return <li><button type="button" class="minimap__target" aria-label={`Go to ${groupLabel(entry().group)}`}
+                style={{ "inset-block-start": `${entry().y * scale() - mapOffset()}px`, "block-size": `${entry().height * scale()}px` }}
+                onFocus={(event) => { if (event.currentTarget.matches(":focus-visible")) setMapFocus(id) }} onBlur={() => setMapFocus(undefined)}
+                onClick={() => { revealGroup(id); track(); locate(`prompt:${id}`)?.focus({ preventScroll: true }) }} /></li>
+            }}</For>
           </ol>
           </nav>
         </div>

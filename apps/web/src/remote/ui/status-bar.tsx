@@ -161,13 +161,22 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
       <button type="button" onClick={() => void remote.store.stopGoal()}>Cancel goal request</button>
     </Show>
   </>
-  return <div class="session-status" role="group" aria-label="Session status and autonomy">
+  return <div class="session-status" role="group" aria-label="Session status and autonomy" data-tooltip-group>
     <Show when={view()}>
     <button type="button" class="session-status__autonomous-trigger" aria-label={details()} aria-description={switchTo()} data-tooltip={`${details()} · ${switchTo()}`} disabled={!autonomy() || !reachable()} onClick={() => props.onCycleApproval()}><span class="session-status__autonomous-icon"><Icon name="shield" size={16} /></span><span class="session-status__autonomous-label">{approval()}</span></button>
     </Show>
     <Show when={autonomy()}>
     <button type="button" class="session-status__execution-trigger" classList={{ "session-status__execution-trigger--full": execution() === "full_access" }} aria-label={`Execution: ${executionLabel()}`} aria-description={executionSwitchTo()} data-tooltip={`Execution: ${executionLabel()} · ${executionSwitchTo()}`} disabled={!reachable()} onClick={() => void remote.store.setExecution(nextExecutionMode(execution()))}><span class="session-status__execution-label">{executionLabel()}</span></button>
-    <button ref={goalTrigger} type="button" class="session-status__goal-trigger" classList={{ "session-status__goal-trigger--active": goalActive() || goalSetting() }} aria-label={requestLabel() ?? (goalActive() ? "Goal active" : "Goal off")} aria-busy={goalSetting() || generating() ? "true" : undefined} aria-haspopup="dialog" aria-expanded={goalControlExpanded({ popover: open() === "goal", leaving: leaving(), sheet: goalSheet() })} onClick={toggle}><span class="session-status__goal-label">Goal</span>{" "}<Show when={goalActive()} fallback="off"><span class="session-status__goal-count" aria-hidden="true">{goal()?.iteration}</span></Show><Show when={requestLabel()}><span class="session-status__goal-progress" aria-hidden="true"><span>{goalSetting() || generating() ? "Goal…" : "Failed"}</span><Show when={generating() || goalSetting()}><DotTrail /></Show></span></Show></button>
+    <button ref={goalTrigger} type="button" class="session-status__goal-trigger" classList={{ "session-status__goal-trigger--active": goalActive() || goalSetting() }} aria-label={requestLabel() ?? (goalActive() ? "Goal active" : "Goal off")} aria-busy={goalSetting() || generating() ? "true" : undefined} aria-haspopup="dialog" aria-expanded={goalControlExpanded({ popover: open() === "goal", leaving: leaving(), sheet: goalSheet() })} onClick={toggle}>
+      <span class="session-status__goal-label">Goal</span>{" "}
+      <Show when={goalActive()} fallback={<span>off</span>}><span class="session-status__goal-count" aria-hidden="true">{goal()?.iteration}</span></Show>
+      <Show when={requestLabel()}>
+        <span class="session-status__goal-progress" aria-hidden="true">
+          <span>{goalSetting() || generating() ? "Goal…" : "Failed"}</span>
+          <Show when={generating() || goalSetting()}><DotTrail /></Show>
+        </span>
+      </Show>
+    </button>
     <Show when={open()}><Portal><div ref={popover} class="session-status__popover" classList={{ "session-status__goal-popover": open() === "goal", "session-status__popover--leaving": leaving() }} role="dialog" aria-label="Goal details" aria-hidden={leaving() ? "true" : undefined} inert={leaving()} style={{ left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px` }} onAnimationEnd={finish} onAnimationCancel={finish} onKeyDown={(event) => { if (event.key === "Escape" && !leaving()) { event.preventDefault(); close(true) } }}>
       <Show when={open() === "goal"}>{goalPanel()}</Show>
     </div></Portal></Show>

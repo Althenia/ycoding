@@ -7,9 +7,9 @@ export type StorageLike = {
  * Returns browser storage when the page may use it. Reading the `localStorage`
  * property itself throws in some privacy modes, so the access is guarded.
  */
-export function browserStorage(): StorageLike | undefined {
+export function browserStorage(kind: "localStorage" | "sessionStorage" = "localStorage"): StorageLike | undefined {
   try {
-    return globalThis.localStorage ?? undefined
+    return globalThis[kind] ?? undefined
   } catch {
     return undefined
   }

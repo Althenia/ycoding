@@ -1048,6 +1048,8 @@ pub fn focus_sheet(
                     .unwrap_or_default();
                 let mut quote = div()
                     .id(format!("bubble-{}", message.id))
+                    .role(Role::Group)
+                    .aria_label("You")
                     .scene_probe("focus-prompt-text")
                     .scene_probe(&format!("focus-prompt-{}", message.id))
                     .debug_selector({
@@ -1101,7 +1103,6 @@ pub fn focus_sheet(
                     .min_w_0()
                     .flex()
                     .items_start()
-                    .gap_4()
                     .scene_probe(&format!("user-bubble-{}", message.id))
                     .rounded(px(10.))
                     .border_1()
@@ -1123,13 +1124,7 @@ pub fn focus_sheet(
                         |column| {
                             column.child(div().flex().flex_wrap().gap_2().children(attachments))
                         },
-                    ))
-                    .child(
-                        mono_caps("YOU", palette.current_ink)
-                            .flex_none()
-                            .scene_probe("focus-author")
-                            .scene_probe(&format!("reading-you-{}", message.id)),
-                    );
+                    ));
                 let compact = message.text.chars().count() < 55
                     && message
                         .parts
@@ -1351,8 +1346,8 @@ pub fn focus_sheet(
                                     .min_w_0()
                                     .w_full()
                                     .scene_probe("focus-reply-text")
-                                    .text_size(px(16.))
-                                    .line_height(px(26.))
+                                    .text_size(px(14.))
+                                    .line_height(px(22.))
                                     .text_color(rgb(palette.ink))
                                     .child(scoped_markdown(
                                         &id,
@@ -1507,6 +1502,7 @@ pub fn focus_sheet(
                 .overflow_y_scroll()
                 .child(
                     conversation_inset()
+                        .px(px(super::FOCUS_INSET))
                         .child(manuscript)
                         .child(div().flex_none().h(px(bottom_inset + 24.)))
                         .child(tracker(interaction)),

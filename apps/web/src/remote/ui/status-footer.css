@@ -1,6 +1,6 @@
 /* The status footer (root DESIGN.md R23): one mono row of plain-text items at the bottom of the
    workspace. No item is a chip; tone is text color and weight only. Items drop from the left-hand
-   tail first when the row is narrow, and the gaps never shrink. The Team trigger never drops: it is
+   tail first when the row is narrow, and gaps tighten only after the counts drop. The Team trigger never drops: it is
    the only footer route to the companion. */
 
 .status-footer,
@@ -81,6 +81,26 @@
 @media (pointer: coarse) {
   .status-footer__action { justify-content: center; min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
 }
+
+.status-footer__team-label:not(:last-child), .composer .composer-toolbar__more > svg { display:none; }
+:is(.status-footer, .composer-toolbar__items)[data-fit] :is(.composer__speed, [data-key="subagents"], [data-key="shells"]) { display:none; }
+:is(.status-footer, .composer-toolbar__items)[data-fit] .status-footer__team-label { display:inline; }
+:is(.status-footer, .composer-toolbar__items)[data-fit~="meters"] { gap:var(--yc-space-2); }
+:is(.status-footer, .composer-toolbar__items)[data-fit~="meters"] :is([data-key="cache"], [data-key="defer"], [data-key="approval"], [data-key="execution"], [data-key="goal"]) { display:none; }
+:is(.status-footer, .composer-toolbar__items)[data-fit~="compact"] { gap:var(--yc-space-1); }
+.status-footer[data-fit~="compact"] :is([data-key="agent"], [data-key="model"]) { display:block; flex:0 1 auto; min-inline-size:0; overflow:hidden; text-overflow:ellipsis; }
+@media (max-width: 767px) {
+  .composer-toolbar__items[data-fit~="compact"] { gap:0; }
+  .composer-toolbar__items[data-fit~="compact"] [data-key="commands"] { margin-inline-start:var(--yc-space-1); }
+  .composer-toolbar__items[data-fit~="compact"] .status-footer__spacer { display:none; }
+}
+.composer-toolbar__items[data-fit~="compact"] .composer-toolbar__more > span { display:none; }
+.composer-toolbar__items[data-fit~="compact"] .composer-toolbar__more > svg { display:block; }
+.composer-toolbar__items[data-fit~="compact"] .composer-toolbar__more { justify-content:center; min-inline-size:var(--yc-hit-min); }
+
+:is(.status-footer, .composer-toolbar__items)[data-fit~="icons"] .status-footer__action { min-inline-size:var(--yc-hit-min); justify-content:center; }
+:is(.status-footer, .composer-toolbar__items)[data-fit~="icons"] .status-footer__icon { display:block; }
+:is(.status-footer, .composer-toolbar__items)[data-fit~="icons"] :is(.status-footer__action, .composer__context-trigger) > span { display:none; }
 
 @media (forced-colors: active) {
   .status-footer { border-block-start-color: CanvasText; }

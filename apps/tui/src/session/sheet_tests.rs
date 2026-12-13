@@ -3598,8 +3598,8 @@ fn focus_sets_each_prompt_as_an_inset_bubble() {
         .iter()
         .position(|row| row.contains("Clear the stale benchmark"))
         .expect("the prompt");
-    assert!(wide[prompt].trim_end().ends_with('│') && !wide[prompt].contains('▌'));
-    assert!(wide[prompt - 1].contains("YOU") && wide[prompt - 1].contains('●'));
+    assert!(wide[prompt].trim_end().ends_with('┐') && !wide[prompt].contains('▌'));
+    assert!(!wide[prompt].contains("YOU") && wide[prompt].contains('●'));
     assert!(
         !wide
             .iter()
@@ -4748,8 +4748,9 @@ fn signal_structure_focus_and_timeline() {
         .iter()
         .position(|row| row.contains("Fix the overflow bug"))
         .unwrap();
-    assert!(rows[at - 1].contains("YOU"));
-    assert_eq!(grid.row(at)[123].bg, grid.row(at - 1)[123].bg);
+    assert!(!rows.iter().any(|line| line.contains("YOU")));
+    assert!(rows[at].trim_end().ends_with('┐'));
+    assert_eq!(grid.row(at)[123].bg, grid.row(at + 1)[123].bg);
     assert_ne!(grid.row(at)[123].bg, grid.row(at)[0].bg);
     app.sheets.view = View::Timeline;
     let size = (144, 46);
@@ -4944,7 +4945,8 @@ fn reading_room_receipts() {
             .iter()
             .position(|line| line.contains("Fix the overflow bug"))
             .unwrap();
-        assert!(rows[at - 1].contains("YOU"));
+        assert!(!rows.iter().any(|line| line.contains("YOU")));
+        assert!(rows[at].trim_end().ends_with('┐'));
         assert!(!rows[at].contains('✓'));
         assert!(rows[at + 1].contains('┘'));
         assert_eq!(rows[at + 2].trim(), "✓✓");

@@ -164,6 +164,9 @@ Test rules:
 
 ## Design rules
 
+- Use the canonical **Daedalus** skill for every Desktop or Web frontend review, including fixes. Apply R27 and the nearest surface rules below. Trace shared controls to their consumers, compare settled light and dark renders at narrow and wide sizes and enlarged text, and exercise streaming, recovery, keyboard focus, reduced motion and overlay dismissal. Report measured movement, clipping, focus and scroll changes and any unverified states. Screenshots alone cannot prove continuity.
+- Run the owning package’s design drift checks and strict design lint. For the real Web transition check, use the provisioned Chrome from `apps/web/AGENTS.md`: `YCODING_WEB_CHROME="$browser" bun test --cwd apps/web verify/reading-room.integration.test.ts -t 'Daedalus continuity'`. For native geometry use the `visual_scene` build and named `gpui_atelier` cases in `apps/desktop/AGENTS.md`. Keep browser and AppKit renders local.
+
 - Before any visual change to the web app, the TUI, the Chrome extension, the Meeting live page or brand assets, read the nearest `DESIGN.md` and its `extends` chain: root [`DESIGN.md`](./DESIGN.md), then [`apps/tui/DESIGN.md`](./apps/tui/DESIGN.md), [`apps/web/DESIGN.md`](./apps/web/DESIGN.md), [`apps/desktop/DESIGN.md`](./apps/desktop/DESIGN.md), [`extensions/chrome/DESIGN.md`](./extensions/chrome/DESIGN.md) or [`extensions/meeting/view/DESIGN.md`](./extensions/meeting/view/DESIGN.md). Their approved rules bind every agent and model. Code that disagrees is a defect or a recorded exception, never a new rule.
 - Map every visible element to a documented token or component. Change the rule first, then code, tests and the owning `DESIGN.md` in the same change. Never leave a user-agent or library default unowned; forced-colors system rendering is the standing accessibility exception.
 

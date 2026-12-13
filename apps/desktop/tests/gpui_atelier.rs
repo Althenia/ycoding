@@ -19,6 +19,7 @@ struct Capture {
     animating: u64,
     glow: String,
     halo_peak: Option<u64>,
+    gutter_dot: Option<u64>,
     wires: BTreeMap<String, Vec<[f32; 2]>>,
     paint_order: Vec<String>,
     palette: serde_json::Value,
@@ -144,6 +145,7 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
         animating: manifest["animating"].as_u64().expect("animating"),
         glow: manifest["glow"].as_str().expect("glow").to_owned(),
         halo_peak: manifest["haloPeak"].as_u64(),
+        gutter_dot: manifest["gutterDot"].as_u64(),
         palette: manifest["palette"].clone(),
         paint_order: manifest["paintOrder"]
             .as_array()
@@ -469,7 +471,7 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
     assert!(timeline.has("timeline-gate-actions"));
     assert!(timeline.has("timeline-latest"));
     assert!(focus.has("reading-mark"));
-    assert!(focus.has("focus-author"));
+    assert!(!focus.has("focus-author"));
     assert!(
         focus.has("focus-patch"),
         "incomplete captured hunks still have an inline excerpt"
@@ -811,6 +813,20 @@ fn pending_wires_paint_before_every_sheet_so_cards_cover_them() {
             "wires must paint before sheet {name}: {:?}",
             scene.paint_order
         );
+    }
+}
+
+#[test]
+fn processing_board_keeps_the_dotted_desk_visible_beside_the_composer() {
+    for name in [
+        "atelier-processing-board",
+        "atelier-processing-board-daylight",
+    ] {
+        let scene = capture(name, (1440, 900));
+        let contrast = scene
+            .gutter_dot
+            .expect("sample the dot and adjacent canvas");
+        assert!(contrast > 2, "{name} lost the desk dot: {contrast}");
     }
 }
 
@@ -1270,10 +1286,15 @@ fn signal_settings_stacks_anchored_sections_and_collapses_the_rail_at_the_width_
 }
 
 #[test]
-fn processing_edge_stays_thin_on_a_short_window() {
+fn processing_halo_preserves_the_card_on_a_short_window() {
     let scene = capture("atelier-processing-motion", (1000, 600));
     assert_eq!(scene.glow, "flowing");
-    let peak = scene.halo_peak.expect("rendered halo outside the 2pt ring");
+    let [x, y, w, h] = scene.rect("composer-dock");
+    assert_eq!(
+        scene.rect("processing-edge"),
+        [x - 1., y - 1., w + 2., h + 2.]
+    );
+    let peak = scene.halo_peak.expect("rendered halo outside the composer");
     assert!(peak <= 140, "solid highlight extends into the halo: {peak}");
     assert!(bottom(scene.rect("atelier-live")) < top(scene.rect("composer-dock")));
 }
@@ -1297,7 +1318,7 @@ fn the_composer_glows_only_while_the_session_runs_ungated_and_holds_still_withou
     assert_eq!(flowing.glow, "flowing");
     assert!(
         flowing.animating >= 2,
-        "the ring and the Working shimmer request frames while running: {}",
+        "the halo and the Working shimmer request frames while running: {}",
         flowing.animating
     );
 
@@ -1680,6 +1701,23 @@ fn reading_room_activity_and_checks_share_structured_shell_failures() {
 }
 
 #[test]
+fn animated_reading_panels_stay_out_of_flow() {
+    for width in [1000, 1440] {
+        let closed = capture("reading-focus", (width, 600));
+        let both = capture("reading-both-motion", (width, 600));
+        assert_eq!(both.glow, "off");
+        for id in ["composer-dock", "focus-manuscript"] {
+            let a = closed.rect(id);
+            let b = both.rect(id);
+            assert_eq!((left(a), right(a)), (left(b), right(b)), "{id}");
+        }
+        let panel = both.rect("reading-float");
+        assert_eq!(top(panel), 56.);
+        assert_eq!(panel[2], if width == 1000 { 320. } else { 440. });
+    }
+}
+
+#[test]
 fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
     for (name, left_open, right_open) in [
         ("reading-focus", false, false),
@@ -1690,28 +1728,33 @@ fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
         let scene = capture(name, (1600, 1000));
         assert_eq!(scene.has("reading-sessions"), left_open);
         assert_eq!(scene.has("reading-changes"), right_open);
+        if right_open {
+            let panel = scene.rect("reading-float");
+            assert_eq!(panel[2], 440.);
+            assert_inside(scene.rect("reading-changes"), panel, "Changes");
+            assert_eq!(scene.viewport.0 - right(panel), 8.);
+            assert_eq!(top(panel), 56.);
+            assert_eq!(scene.viewport.1 - bottom(panel), 44.);
+        }
         assert_eq!(scene.has("reading-checks"), right_open);
         assert_eq!(scene.has("reading-activity"), right_open);
         assert_eq!(scene.has("reading-patch"), right_open);
         assert!(scene.has("reading-table"));
         assert_eq!(scene.view.as_deref(), Some("Focus"));
         let middle = scene.rect("composer-dock");
-        let start = if left_open {
-            right(scene.rect("reading-sessions"))
-        } else {
-            0.
-        };
-        let end = if right_open {
-            left(scene.rect("reading-changes"))
-        } else {
-            scene.viewport.0
-        };
+        let track = scene.rect("focus-manuscript");
         assert!(
-            left(middle) >= start
-                && right(middle) <= end
-                && (left(middle) + right(middle) - start - end).abs() <= 3.,
-            "{name}: {middle:?}, {start} to {end}"
+            track[2] > 900. && middle[2] > 900.,
+            "{name}: {track:?}, {middle:?}"
         );
+        for rect in [track, middle] {
+            assert!(
+                (left(rect) + right(rect) - scene.viewport.0).abs() <= 7.,
+                "{name}: {rect:?}"
+            );
+        }
+        assert!((left(track) - left(middle)).abs() <= 3.);
+        assert!((right(track) - right(middle)).abs() <= 3.);
     }
     let menu = capture("reading-menu", (1000, 600));
     let popup = menu.rect("reading-panel-menu");
@@ -1747,7 +1790,7 @@ fn reading_room_focus_insets_prompts_and_keeps_receipts_outside() {
         for id in ["msg_atelier_prompt_1", "msg_atelier_prompt_2"] {
             let bubble = scene.rect(&format!("user-bubble-{id}"));
             let receipt = scene.rect(&format!("delivery-status-{id}"));
-            assert_inside(scene.rect(&format!("reading-you-{id}")), bubble, "YOU");
+            assert!(!scene.has(&format!("reading-you-{id}")));
             assert!(
                 top(receipt) >= bottom(bubble) && (right(receipt) - right(bubble)).abs() <= 14.,
                 "{receipt:?} below {bubble:?}"
@@ -1788,8 +1831,7 @@ fn focus_is_one_continuous_chat_without_prompt_pages() {
             "{name}: tool rows run to the manuscript's edge, nothing is reserved for the map: {chip:?} {manuscript:?}"
         );
         assert!(
-            page[2] <= 896.
-                && page[2] >= 880.
+            page[2] == scene.viewport.0.min(1094.)
                 && (left(page) + right(page) - scene.viewport.0).abs() <= 1.
                 && right(manuscript) >= right(page) - 64.,
             "{name}: the manuscript spans the centered Signal track: {manuscript:?} {page:?}"

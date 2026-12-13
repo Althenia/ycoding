@@ -366,21 +366,30 @@ describe("message bubble overlay", () => {
     } finally { await page.close() }
   }, 60_000)
 
-  test("Edit withdraws the queued message and puts its text ahead of the unsent composer draft", async () => {
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"]) test(`Edit withdraws the queued message and puts its text ahead of the unsent composer draft at ${width} ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
-      await open(page)
+      await open(page, width, width === 390 ? 844 : 900)
+      await page.evaluate(`document.documentElement.dataset.theme = '${theme}'`)
       await inject(page, rows, `document.querySelector('[data-message-id="msg_sent"]') !== null`)
       await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
       await wait(page, `document.querySelector('[data-message-id="msg_queued"]') !== null && document.querySelector('.composer-resident .composer__input') !== null`)
+      await frames(page)
+      const output = process.env.YCODING_WEB_CAPTURE_DIR
+      const stem = `${output}/delivery-${width}-${theme}`
+      if (output) await Bun.write(`${stem}-queued.png`, Buffer.from(await page.screenshot(), "base64"))
+      expect(await page.evaluate(`Array.from(document.querySelectorAll('.transcript-message--user'), row => [row.ariaLabel, row.innerText.includes('YOU'), !!row.querySelector('.transcript-message__copy')])`)).toEqual([["You",false,true],["You",false,true]])
       await click(page, `.composer-resident .composer__input`)
       for (const character of "draft") await page.pressKey(character, "Key", character.charCodeAt(0), character)
       await click(page, bubble("msg_queued"))
       await wait(page, `document.querySelector('${overlay}') !== null`)
+      if (output) await Bun.write(`${stem}-actions.png`, Buffer.from(await page.screenshot(), "base64"))
       await click(page, `${overlay} [role="menuitem"]:nth-child(2)`)
       await wait(page, `document.querySelector('${overlay}') === null`)
       expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
       await wait(page, `document.querySelector('.composer-resident .composer__input').value === ${JSON.stringify(`${queuedText}\n\ndraft`)}`)
+      await frames(page)
+      if (output) await Bun.write(`${stem}-edited.png`, Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }, 60_000)
 })

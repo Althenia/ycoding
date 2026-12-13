@@ -976,7 +976,10 @@ fn focus_long_prompts_are_inset_and_replies_span_the_page(cx: &mut TestAppContex
     for width in [1760., 1000.] {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
         let prompt = cx.debug_bounds("transcript-4-question-0").unwrap();
-        let reply = cx.debug_bounds("transcript-4-answer-0-0").unwrap();
+        let reply = cx.debug_bounds("focus-reply-answer").unwrap();
+        let paragraph = cx.debug_bounds("transcript-4-answer-0-0").unwrap();
+        assert_eq!(paragraph.left(), reply.left());
+        assert_eq!(paragraph.size.width, gpui::px(640.));
         assert!(
             prompt.size.height <= gpui::px(if width > 1000. { 150. } else { 240. }),
             "long prompt is not a display headline: {prompt:?}"

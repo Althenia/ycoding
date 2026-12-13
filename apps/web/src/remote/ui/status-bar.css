@@ -19,8 +19,8 @@
 .session-status__mode--attention { color:var(--yc-warning-ink); font-weight:var(--yc-weight-semibold); }
 .session-status__mode--neutral { color:var(--yc-ink-secondary); }
 .session-status__active-goal { flex:1 1 0; min-inline-size:0; max-inline-size:24ch; overflow:hidden; color:var(--yc-ink); text-overflow:ellipsis; white-space:nowrap; }
-.session-status__goal-progress { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; overflow:hidden; font-size:var(--yc-size-2xs); line-height:var(--yc-leading-2xs); white-space:nowrap; }
-.session-status__goal-trigger[aria-busy="true"] > :not(.session-status__goal-progress) { visibility:hidden; }
+.session-status__goal-progress { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; gap:var(--yc-space-1); font-size:var(--yc-size-2xs); line-height:var(--yc-leading-2xs); white-space:nowrap; }
+.session-status__goal-trigger:has(.session-status__goal-progress) > :not(.session-status__goal-progress) { visibility:hidden; }
 @media (prefers-reduced-motion:no-preference) { .session-status__goal-progress { animation:session-status-goal-progress-in var(--yc-dur-base) var(--yc-ease-entrance) both; } }
 @keyframes session-status-goal-progress-in { from { opacity:0; } to { opacity:1; } }
 .session-status__popover { position:fixed; z-index:calc(var(--yc-z-overlay) + 2); max-block-size:min(420px,75dvh); overflow:auto; overscroll-behavior:contain; padding:var(--yc-space-4); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-sheet); background:var(--yc-plane-sheet); box-shadow:var(--yc-elevation-float); color:var(--yc-ink); font:var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); }

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { launchBrowser, type Page } from "./cdp"
+import { decodeNumber, decodeRecord, launchBrowser, type Page } from "./cdp"
 
 const port = 4828
 const chrome = process.env.YCODING_WEB_CHROME
@@ -37,26 +37,26 @@ const centered = async (page: Page) => {
   await settle(page)
   expect(await page.evaluate(`(() => {
     const box = s => document.querySelector(s)?.getBoundingClientRect()
-    const left = box('#reader-sessions')?.right ?? 0, right = box('#reader-changes')?.left ?? innerWidth
+    const left = 0, right = innerWidth
     const lane = box('.conversation-pane'), composer = box('.composer--footer .composer__body')
-    return [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right && b.width <= 840)
+    return [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right && b.width <= 1024 && (innerWidth < 1200 || !document.querySelector('.conversation-pane[data-session-view="focus"]') || b.width > 900))
   })()`)).toBe(true)
 }
 
-test("Reading Room recenters between independent closed panels and keeps the real receipt below the prompt", async () => {
+test("Reading Room stays centered beneath independent panels and keeps the real receipt below the prompt", async () => {
   const page = await open(1600)
   try {
     expect(await page.evaluate(`document.querySelectorAll('.reader-switch button[aria-expanded="false"]').length`)).toBe(2)
     await centered(page)
     expect(await page.evaluate(`document.querySelector('.composer__input').placeholder === 'Ask YCoding…' && !document.querySelector('.transcript-activity__live')`)).toBe(true)
-    const visible = `document.querySelector('.transcript-message__prompt')?.getBoundingClientRect().top > document.querySelector('.top-bar').getBoundingClientRect().bottom`
+    const visible = `document.querySelector('.transcript-message__bubble')?.getBoundingClientRect().top > document.querySelector('.top-bar').getBoundingClientRect().bottom`
     const jump = '.transcript-navigation__controls [aria-label="Jump to top"]'
     await until(page, `${visible} || !!document.querySelector('${jump}')`, "visible prompt or Jump to top control")
     if (!await page.evaluate(visible)) await click(page, jump)
-    await until(page, visible, "visible YOU label")
+    await until(page, visible, "visible user bubble")
     expect(await page.evaluate(`(() => {
       const row = document.querySelector('.transcript-message--user'), bubble = row.querySelector('.transcript-message__bubble'), receipt = row.querySelector('.transcript-message__receipt')
-      return bubble.querySelector('.transcript-message__prompt')?.textContent === 'YOU' && !!receipt.querySelector('svg') && receipt.getBoundingClientRect().top >= bubble.getBoundingClientRect().bottom && Math.abs(receipt.getBoundingClientRect().right - bubble.getBoundingClientRect().right) < 16 && bubble.getBoundingClientRect().left > row.parentElement.getBoundingClientRect().left + 40
+      return row.ariaLabel === 'You' && !bubble.querySelector('.transcript-message__prompt') && !!receipt.querySelector('svg') && receipt.getBoundingClientRect().top >= bubble.getBoundingClientRect().bottom && Math.abs(receipt.getBoundingClientRect().right - bubble.getBoundingClientRect().right) < 16 && bubble.getBoundingClientRect().left > row.parentElement.getBoundingClientRect().left + 40
     })()`)).toBe(true)
     await click(page, '[aria-controls="reader-sessions"]')
     await until(page, `!!document.querySelector('#reader-sessions .session-row')`, "Session results")
@@ -84,7 +84,7 @@ const checkHeader = async (page: Page) => {
 }
 
 for (const width of [768, 1100, 1200, 1600]) {
-  test(`Reading Room keeps separated actions and reflows in both-panel mode at ${width}px`, async () => {
+  test(`Reading Room keeps separated actions above a stationary canvas at ${width}px`, async () => {
     const page = await open(width)
     try {
       await checkHeader(page)
@@ -138,4 +138,331 @@ for (const width of [320, 390]) {
       }
     } finally { await page.close() }
   }, 30_000)
+}
+
+for (const width of [1440, 390]) for (const mode of ["focus", "timeline"]) for (const choice of ["open", "closed"]) {
+  for (const side of mode === "focus" ? ["sessions", "changes"] : ["sessions"]) test(`${mode} keeps explicit ${side} ${choice} intent and keyboard focus across live updates at ${width}px`, async () => {
+    const page = await browser.openPage()
+    try {
+      const phone = width < 768
+      if (phone) await page.setMobileViewport(width, 844)
+      if (!phone) await page.setViewport(width, 900)
+      await page.setReducedMotion(phone)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&transcriptProbe=1&sessionView=${mode}&theme=${phone ? "light" : "dark"}`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="${mode}"] :is(.transcript-message, .swimlanes__card)')`, mode)
+      const toggle = `[aria-controls="reader-${side}"]`
+      const opener = phone ? ".reader-switch__menu" : toggle
+      const search = side === "sessions" ? '#reader-sessions input[type="search"]' : phone ? '.reader-sheet .overlay__close' : '#reader-changes .reader-panel__collapse'
+      await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
+      if (mode === "focus") await until(page, `!!document.querySelector('[data-message-id="probe_tail"] .transcript-md__code')`, "live assistant")
+      await settle(page)
+      if (mode === "focus" && side === "changes") {
+        await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-300})); root.scrollTop=440 })()`)
+        await page.evaluate(`new Promise(resolve => {
+          const root = document.querySelector('.workspace__scroll')
+          let last, since = performance.now()
+          const tick = now => {
+            const state = [root.scrollTop,root.scrollHeight,root.querySelector('[data-message-id]')?.getBoundingClientRect().top].join(':')
+            if (state !== last) { last=state; since=now }
+            if (now - since >= 250) resolve(true)
+            else requestAnimationFrame(tick)
+          }
+          requestAnimationFrame(tick)
+        })`)
+        await settle(page)
+      }
+      if (phone) await click(page, opener)
+      await click(page, toggle)
+      await until(page, `!!document.querySelector('${search}')`, "panel control")
+      await settle(page)
+      await page.evaluate(`document.querySelector('${search}').focus()`)
+      if (choice === "closed") {
+        await page.pressEscape()
+        await until(page, `!document.querySelector('#reader-${side}') && document.activeElement === document.querySelector('${opener}')`, "focus return")
+      }
+      await page.evaluate(`window.intentFocus = document.activeElement; window.intentRoot = document.querySelector('.conversation-pane')`)
+      const sample = async (stage: string) => {
+        await settle(page)
+        const output = process.env.YCODING_WEB_CAPTURE_DIR
+        const result = await page.evaluate(`(() => {
+          const panel = document.querySelector('#reader-${side}')
+          const box = selector => { const b = document.querySelector(selector).getBoundingClientRect(); return [b.x, b.width] }
+          const scroll = document.querySelector('.workspace__scroll')
+          const row = scroll.querySelector('[data-message-id="probe_prompt_2"]')
+          const anchor = '${mode}' === 'focus' && '${side}' === 'changes' ? [row?.dataset.messageId, Math.round(row?.getBoundingClientRect().top - scroll.getBoundingClientRect().top)] : undefined
+          return { width: panel?.getBoundingClientRect().width ?? 0, sameRoot: window.intentRoot === document.querySelector('.conversation-pane'), focused: document.activeElement === window.intentFocus && document.activeElement !== document.body, path: location.pathname, viewport: innerWidth, transcript: box('.conversation-pane'), composer: box('.composer__body'), anchor }
+        })()`)
+        if (output) {
+          const stem = `${output}/${mode}-${width}-${choice}-${side}-${stage}`
+          await Bun.write(`${stem}.png`, Buffer.from(await page.screenshot(), "base64"))
+          const scrollTop = await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop`)
+          await Bun.write(`${stem}.json`, JSON.stringify({ result, scrollTop }))
+        }
+        return result
+      }
+      const before = await sample("initial")
+      expect(await page.evaluate(`document.activeElement === document.querySelector('${choice === "open" ? search : opener}')`)).toBe(true)
+      await page.evaluate(`for (let i = 0; i < 32; i++) window.transcriptDelta('token' + i + ' ')`)
+      if (mode === "focus" && side === "sessions") await until(page, `document.querySelector('[data-message-id="probe_tail"]')?.textContent.includes('token31')`, "streamed text")
+      expect(await sample("tokens")).toEqual(before)
+      await page.evaluate(`window.remoteReadingTail('progress')`)
+      expect(await sample("progress")).toEqual(before)
+      await page.evaluate(`window.remoteReadingTail('settle')`)
+      expect(await sample("terminal")).toEqual(before)
+      await page.evaluate(`window.headCount = remoteOperationReport().operations['session.snapshot']; remoteDisconnect()`)
+      expect(await sample("away")).toEqual(before)
+      await until(page, `remoteOperationReport().operations['session.snapshot'] > window.headCount`, "reconnect head")
+      expect(await sample("reconnected")).toEqual(before)
+      if (mode === "focus" && side === "changes") {
+        await page.evaluate(`window.remoteReadingTail('idle')`)
+        await until(page, `!document.querySelector('.composer-glow')`, "execution settled")
+        expect(await sample("idle")).toEqual(before)
+      }
+    } finally { await page.close() }
+  }, 45_000)
+}
+
+test("Sessions resets only on navigation and real phone layout transitions", async () => {
+  const page = await open(1200)
+  try {
+    const toggle = '[aria-controls="reader-sessions"]'
+    const panel = `document.querySelector('#reader-sessions')`
+    await click(page, toggle)
+    await settle(page)
+    await page.evaluate(`window.searchField = document.querySelector('#reader-sessions input[type="search"]')`)
+    for (const width of [1199, 768]) {
+      await page.setViewport(width, 900)
+      await checkHeader(page)
+      expect(await page.evaluate(`${panel}?.offsetWidth > 0 && window.searchField === document.activeElement`)).toBe(true)
+    }
+    await page.setViewport(767, 900)
+    await until(page, `!!document.querySelector('.reader-switch__menu') && !${panel}`, "closed phone layout")
+    await click(page, ".reader-switch__menu")
+    await click(page, toggle)
+    await until(page, `!!document.querySelector('dialog[open] #reader-sessions')`, "phone sheet")
+    await page.setViewport(768, 900)
+    await until(page, `!document.querySelector('.reader-switch__menu') && !${panel}`, "closed desktop layout")
+    await click(page, toggle)
+    await click(page, toggle)
+    expect(await page.evaluate(`!${panel} && document.activeElement === document.querySelector('${toggle}')`)).toBe(true)
+    await click(page, toggle)
+    await click(page, "#atelier-tab-board")
+    await until(page, `!${panel} && !!document.querySelector('.conversation-pane[data-session-view="board"]')`, "Board")
+    await click(page, "#atelier-tab-focus")
+    await until(page, `!!document.querySelector('${toggle}')`, "Focus")
+    expect(await page.evaluate(`!${panel}`)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
+for (const control of [".session-filters__option", ".session-row"]) {
+  test(`Sessions retains focus on ${control} without allowing offline actions`, async () => {
+    const page = await open(1440)
+    try {
+      await click(page, '[aria-controls="reader-sessions"]')
+      await until(page, `!!document.querySelector('#reader-sessions ${control}')`, "panel control")
+      await settle(page)
+      await page.evaluate(`window.targetControl = document.querySelectorAll('#reader-sessions ${control}')[1]; targetControl.focus(); window.headCount = remoteOperationReport().operations['session.snapshot']; remoteDisconnect()`)
+      expect(await page.evaluate(`document.activeElement === targetControl && targetControl.matches(':disabled, [aria-disabled="true"]')`)).toBe(true)
+      expect(await page.evaluate(`(() => { const path = location.href; targetControl.click(); return location.href === path && targetControl.ariaPressed !== 'true' })()`)).toBe(true)
+      await until(page, `remoteOperationReport().operations['session.snapshot'] > window.headCount`, "reconnect")
+      await settle(page)
+      expect(await page.evaluate(`document.activeElement === targetControl && !targetControl.matches(':disabled, [aria-disabled="true"]')`)).toBe(true)
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+for (const width of [1440, 1000, 390]) {
+  test(`both overlays keep the Focus canvas stationary and restore intent at ${width}`, async () => {
+    const page = await open(width)
+    try {
+      const phone = width < 768
+      const observe = async (stage: string) => {
+        await settle(page)
+        const result = await page.evaluate(`(() => {
+          const box = s => { const b = document.querySelector(s).getBoundingClientRect(); return [b.x,b.width].map(Math.round) }
+          const scroller = document.querySelector('.workspace__scroll')
+          return { transcript: box('.conversation-pane'), composer: box('.composer--footer .composer__body'), scroll: Math.round(scroller.scrollTop) }
+        })()`)
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) {
+          await Bun.write(`${dir}/canvas-${width}-${stage}.png`, Buffer.from(await page.screenshot(), "base64"))
+          await Bun.write(`${dir}/canvas-${width}-${stage}.json`, JSON.stringify(result))
+        }
+        return result
+      }
+      const initial = await observe("initial")
+      const samples = []
+      for (const side of ["sessions", "changes"]) {
+        if (phone) await click(page, ".reader-switch__menu")
+        await click(page, `[aria-controls="reader-${side}"]`)
+        await until(page, `!!document.querySelector('#reader-${side}')`, side)
+        samples.push(await observe(side))
+        if (side === "changes") {
+          const bounds = await page.evaluate(`(() => {
+            const node = document.querySelector('.reader-sheet .overlay__surface, #reader-changes.reader-panel')
+            const panel = node.getBoundingClientRect(), main = document.querySelector('.workspace__main').getBoundingClientRect()
+            const footer = document.querySelector('.composer__controls')?.getBoundingClientRect()
+            return { width:panel.width, right:main.right-panel.right, top:panel.top-main.top, bottom:(footer?.top ?? main.bottom)-panel.bottom, rounded:parseFloat(getComputedStyle(node).borderRadius)>0 }
+          })()`)
+          expect(bounds).toEqual({ width:width < 1200 ? 320 : 440, right:8, top:8, bottom:8, rounded:true })
+        }
+        await page.pressEscape()
+        await until(page, `!document.querySelector('#reader-${side}')`, "panel dismissed")
+        samples.push(await observe(`${side}-closed`))
+      }
+      for (const sample of samples) expect(sample).toEqual(initial)
+      if (phone) return
+      await click(page, '[aria-controls="reader-sessions"]')
+      await click(page, '[aria-controls="reader-changes"]')
+      expect(await observe("both")).toEqual(initial)
+      const saved = await page.evaluate(`sessionStorage.getItem('ycoding.reading-panels')`)
+      expect(saved).toContain(":both")
+      await page.evaluate(`History.prototype.replaceState.call(history, history.state, '', '/verify/remote.html' + location.search)`)
+      expect(await page.evaluate(`sessionStorage.getItem('ycoding.reading-panels')`)).toBe(saved)
+      await page.evaluate(`location.reload()`)
+      await until(page, `performance.getEntriesByType('navigation')[0].type === 'reload' && !!document.querySelector('.conversation-pane')`, "reloaded remote fixture")
+      expect(await page.evaluate(`sessionStorage.getItem('ycoding.reading-panels')`)).toBe(saved)
+      await until(page, `!!document.querySelector('#reader-sessions') && !!document.querySelector('#reader-changes')`, "restored panels")
+      expect(await observe("restored")).toEqual(initial)
+      await click(page, '[aria-label="Collapse Sessions"]')
+      await click(page, '[aria-label="Collapse Changes"]')
+    } finally { await page.close() }
+  }, 35_000)
+}
+
+for (const width of [390, 768, 1440]) {
+  test(`Daedalus continuity: keep the reader, draft and actions in place at ${width}px`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.setReducedMotion(width === 390)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&transcriptProbe=1&sessionView=focus&theme=${width === 1440 ? "dark" : "light"}`)
+      await until(page, `!!document.querySelector('[data-message-id="probe_tail"] .transcript-md__code')`, "streaming reply")
+      await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
+      await settle(page)
+      await page.wheel(width / 2, 300, 0, -300)
+      await until(page, `document.querySelector('.workspace__scroll').scrollTop + 100 < document.querySelector('.workspace__scroll').scrollHeight - document.querySelector('.workspace__scroll').clientHeight`, "paused reader")
+      await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = 440`)
+      await until(page, `!!document.querySelector('[data-message-id="probe_prompt_2"]')`, "anchor mounted")
+      await settle(page)
+      await page.evaluate(`window.draft = document.querySelector('.composer-resident textarea'); draft.focus({preventScroll:true})`)
+      const measure = async (stage: string) => {
+        await settle(page)
+        const result = await page.evaluate(`(() => {
+          const box = selector => document.querySelector(selector).getBoundingClientRect()
+          const track = selector => { const b = box(selector); return [b.x, b.width].map(Math.round) }
+          const row = box('[data-message-id="probe_prompt_2"]'), card = box('.composer--footer .composer__body')
+          const action = box('.composer__actions > :is(.mini-composer__send, .mini-composer__interrupt)')
+          const overflow = ['html', '.workspace__main', '.workspace__scroll', '.composer__body'].filter(selector => {
+            const node = document.querySelector(selector)
+            return node.scrollWidth > node.clientWidth + 1
+          })
+          const header = ['.top-bar__switcher', '.top-bar__middle', '.session-details-toggle', '.top-bar__mode', '.reader-switch'].map(track)
+          return { header, dock: track('.composer--footer .composer__body'), transcript: track('.conversation-pane'),
+            action: [action.x, action.y, action.width, action.height].map(Math.round), anchor: Math.round(row.top - box('.workspace__scroll').top),
+            visible: row.top >= box('.workspace__scroll').top && row.bottom <= card.top,
+            focused: document.activeElement === window.draft, overflow }
+        })()`)
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) {
+          await Bun.write(`${dir}/continuity-${width}-${stage}.json`, JSON.stringify(result))
+          await Bun.write(`${dir}/continuity-${width}-${stage}.png`, Buffer.from(await page.screenshot(), "base64"))
+        }
+        return result
+      }
+      const initial = await measure("running")
+      await page.evaluate(`transcriptDelta('x'.repeat(256)); remoteReadingTail('progress')`)
+      const progress = await measure("progress")
+      await page.evaluate(`remoteReadingTail('settle').then(() => remoteReadingTail('idle'))`)
+      await until(page, `!!document.querySelector('.composer__actions .mini-composer__send')`, "Send replaces Stop")
+      const idle = await measure("idle")
+      expect(initial).toMatchObject({ visible: true, focused: true, overflow: [] })
+      expect(progress).toEqual(initial)
+      expect(idle).toEqual(initial)
+      expect(await page.evaluate(`document.querySelector('.composer__actions .mini-composer__send').getBoundingClientRect().height >= ${width < 768 ? 44 : 24}`)).toBe(true)
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+for (const width of [320, 390, 768, 1200, 1440]) {
+  test(`Daedalus continuity: enlarged reader controls stay reachable at ${width}px`, async () => {
+    const page = await open(width)
+    try {
+      await page.evaluate(`(() => {
+        const root = document.documentElement
+        for (const name of ['--yc-size-2xs', '--yc-size-xs', '--yc-size-sm', '--yc-size-md']) {
+          root.style.setProperty(name, parseFloat(getComputedStyle(root).getPropertyValue(name)) * 2 + 'px')
+        }
+      })()`)
+      await settle(page)
+      expect(await page.evaluate(`(() => {
+        const header = document.querySelector('.top-bar')
+        const controls = [...header.querySelectorAll('a,button')].filter(e => e.offsetWidth > 0)
+        return header.scrollWidth <= header.clientWidth && controls.includes(header.querySelector('.top-bar__switcher')) &&
+          controls.some(e => e.closest('.reader-switch')) && controls.every(control => {
+            control.focus({preventScroll:true})
+            control.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'})
+            const b = control.getBoundingClientRect()
+            return document.activeElement === control && b.width >= 24 && b.height >= 24 &&
+              control.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2))
+          })
+      })()`)).toBe(true)
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+for (const route of ["focus", "context", "office", "settings"]) for (const width of [320, 390, 768, 1440]) {
+  if (route === "office" && width < 768) continue
+  test(`Daedalus footer: Commands and neighbors fit before focus in ${route} at ${width}px`, async () => {
+    const page = await browser.openPage()
+    const host = route === "focus" || route === "context" ? ".composer-toolbar__items" : ".status-footer--standalone"
+    const view = route === "settings" ? "view=settings" : route === "office" ? "view=chat&presentation=office" : `view=chat&sessionView=focus${route === "context" ? "&footerContext=1" : ""}`
+    try {
+      await page.setViewport(width, width < 768 ? 844 : 900)
+      await page.setCoarsePointer(width <= 820)
+      for (const theme of ["light", "dark"]) for (const scale of [1, 1.5, 2]) {
+        await page.setReducedMotion(theme === "light")
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${view}&team=two&transcriptProbe=1&theme=${theme}`)
+        await until(page, `!!document.querySelector('${host} [data-key="commands"]')`, "footer")
+        if (route === "context") await until(page, `document.querySelector('${host} .composer__context-trigger')?.textContent === "ctx 29%"`, "reported context")
+        await page.evaluate(`(() => {
+          document.querySelector('.fixture__banner')?.remove()
+          document.querySelector('.fixture__controls')?.remove()
+          document.querySelector('.fixture').style.height = '100dvh'
+          const root = document.documentElement
+          for (const name of ['--yc-size-2xs', '--yc-size-xs', '--yc-size-sm', '--yc-size-md']) {
+            root.style.setProperty(name, parseFloat(getComputedStyle(root).getPropertyValue(name)) * ${scale} + 'px')
+          }
+        })()`)
+        await settle(page)
+        const geometry = await page.evaluate(`(() => {
+          const bar = document.querySelector('${host}')
+          const cmd = bar.querySelector('[data-key="commands"]')
+          const box = cmd.getBoundingClientRect()
+          const controls = [...bar.querySelectorAll('button')].filter(b => b.checkVisibility({visibilityProperty:true}))
+          const missed = controls.filter(b => {
+            const r = b.getBoundingClientRect(), bounds = bar.getBoundingClientRect()
+            return r.left < bounds.left - .5 || r.right > bounds.right + .5 ||
+              !b.contains(document.elementFromPoint(r.left + r.width/2, r.top + r.height/2))
+          }).map(b => b.ariaLabel ?? b.innerText)
+          return { missed, scroll: bar.scrollLeft, commands: controls.includes(cmd), x: box.left + box.width/2, y: box.top + box.height/2 }
+        })()`, (value) => {
+          const record = decodeRecord(value)
+          return { ...record, x: decodeNumber(record.x), y: decodeNumber(record.y) }
+        })
+        const output = process.env.YCODING_WEB_CAPTURE_DIR
+        if (output) {
+          const stem = `${output}/footer-${route}-${width}-${theme}-${scale}`
+          await Bun.write(`${stem}.json`, JSON.stringify(geometry))
+          await Bun.write(`${stem}.png`, Buffer.from(await page.screenshot(), "base64"))
+        }
+        expect(geometry, `${theme} ×${scale}`).toMatchObject({ missed: [], scroll: 0, commands: true })
+        await page.mouse("mousePressed", geometry.x, geometry.y)
+        await page.mouse("mouseReleased", geometry.x, geometry.y)
+        await until(page, `document.activeElement.id === 'command-palette-input'`, "palette input")
+        await page.pressEscape()
+        await until(page, `document.activeElement === document.querySelector('${host} [data-key="commands"]')`, "Commands focus return")
+      }
+    } finally { await page.close() }
+  }, 60_000)
 }

@@ -36,7 +36,9 @@ export function Tooltips(): JSX.Element {
       const anchor = owner.getBoundingClientRect()
       const bounds = bubble.getBoundingClientRect()
       const inset = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--yc-space-2"))
-      setPosition({ left: Math.max(inset, Math.min(anchor.left, innerWidth - bounds.width - inset)), top: anchor.bottom + bounds.height + inset <= innerHeight ? anchor.bottom : Math.max(inset, anchor.top - bounds.height) })
+      const group = owner.closest('[data-tooltip-group]')?.getBoundingClientRect()
+      const edge = group?.height ? group : anchor
+      setPosition({ left: Math.max(inset, Math.min(anchor.left, innerWidth - bounds.width - inset)), top: edge.bottom + bounds.height + inset <= innerHeight ? edge.bottom : Math.max(inset, edge.top - bounds.height) })
     })
   }
   const leave = () => {

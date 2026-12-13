@@ -7,9 +7,7 @@ panel 0 0 110 50
 ~19:-/181b23 5:4d8eff/181b23 86:-/181b23
 |  Session: Palette keyboard   palette-keyboard/main ▾                                                 110×50
 ~2:-/0b0e15 8:8c909f/0b0e15 1:-/0b0e15 7:e0e2ed/0b0e15b 1:-/0b0e15 8:e0e2ed/0b0e15b 3:-/0b0e15 21:adc6ff/0b0e15 1:-/0b0e15 1:adc6ff/0b0e15 49:-/0b0e15 6:8c909f/0b0e15 2:-/0b0e15
-|                                                                                                      YOU   ┐
-~63:-/10131b 39:-/17243b 3:adc6ff/17243bb 3:-/17243b 1:adc6ff/17243b 1:-/10131b
-|                                                                 Run the provider audit                     │
+|                                                                 Run the provider audit                     ┐
 ~63:-/10131b 2:-/17243b 3:e0e2ed/17243bb 1:-/17243b 3:e0e2ed/17243bb 1:-/17243b 8:e0e2ed/17243bb 1:-/17243b 5:e0e2ed/17243bb 21:-/17243b 1:adc6ff/17243b 1:-/10131b
 |                                                                                                            ┘
 ~63:-/10131b 45:-/17243b 1:adc6ff/17243b 1:-/10131b
@@ -25,6 +23,8 @@ panel 0 0 110 50
 ~110:-/10131b
 |     test/Test Model · 1s
 ~5:-/10131b 9:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 2:c2c6d6/10131b 85:-/10131b
+|
+~110:-/10131b
 |
 ~110:-/10131b
 |

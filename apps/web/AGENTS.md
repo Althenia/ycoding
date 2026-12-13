@@ -2,6 +2,8 @@
 
 ## Design rules
 
+Use Daedalus for frontend reviews. Follow the [repository review checks](../../AGENTS.md#design-rules) for R27 and W158, including the local `Daedalus continuity` cases. Run `bun test --cwd apps/web ./src/styles/design-md.test.ts` and `python3 ~/.agents/skills/daedalus/scripts/design_md.py lint apps/web/DESIGN.md --strict` from the repository root.
+
 Read [`../../DESIGN.md`](../../DESIGN.md) and [`DESIGN.md`](./DESIGN.md) before changing web UI; their approved rules bind. `src/styles/design-md.test.ts` fails when `DESIGN.md` token values drift from `src/styles/tokens.css`, and `src/styles/contrast.test.ts` holds color pairs, including every scrollbar thumb state, to their ratios.
 
 ## Browser integration verification

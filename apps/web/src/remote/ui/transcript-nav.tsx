@@ -104,7 +104,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const bottom = bounds.top + controls.offsetTop + controls.offsetHeight + clearance()
     const left = bounds.left + controls.offsetLeft
     const gap = Number.parseFloat(getComputedStyle(controls).bottom)
-    setClearance(pillClearance({ left, width: controls.offsetWidth, bottom, height: controls.offsetHeight, gap }, [...scrollRoot.querySelectorAll<HTMLElement>(".request__actions, .transcript-message__prompt, .transcript-message__receipt")].map((row) => row.getBoundingClientRect())))
+    setClearance(pillClearance({ left, width: controls.offsetWidth, bottom, height: controls.offsetHeight, gap }, [...scrollRoot.querySelectorAll<HTMLElement>(".request__actions, .transcript-message__receipt")].map((row) => row.getBoundingClientRect())))
   }
   const visibility = createThrottler(showPromptsInView, { wait: 100 })
   const settle = createDebouncer(() => {

@@ -60,7 +60,15 @@ test("opening the companion overlays the workspace without changing composer geo
     await wait(page, `document.querySelector('#companion-context:not([hidden])') && document.querySelector('#session-companion-panel:not(.team-control--entering)')?.getAnimations().length === 0`)
     expect(await geometry()).toEqual(before)
     expect(before).toMatchObject({ sendVisible: true, overflow: false })
-    expect(await page.evaluate(`(() => { const panel=document.querySelector('#session-companion-panel').getBoundingClientRect(), header=document.querySelector('.app > .app__head').getBoundingClientRect(); return Math.abs(panel.top-header.bottom)<=1 && panel.right<=innerWidth+1 })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => {
+      const panel = document.querySelector('#session-companion-panel').getBoundingClientRect()
+      const header = document.querySelector('.app > .app__head').getBoundingClientRect()
+      const footer = document.querySelector('.composer__controls').getBoundingClientRect()
+      const tokens = getComputedStyle(document.documentElement)
+      return Math.abs(panel.top - header.bottom - parseFloat(tokens.getPropertyValue('--yc-space-6'))) <= 1 &&
+        Math.abs(header.right - panel.right - parseFloat(tokens.getPropertyValue('--yc-gutter'))) <= 1 &&
+        panel.bottom < footer.top && panel.right <= innerWidth + 1
+    })()`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
 }, 60_000)
 
@@ -1521,7 +1529,22 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       }
       await toggleControls(true)
       const indicatorBounds = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), composer = document.querySelector('${mount} ${width === 390 ? '[aria-label="Composer controls"]' : ".composer"}'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['.composer__attach', '.composer__delivery-toggle', ':is(.mini-composer__send, .mini-composer__interrupt)', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
+      await page.evaluate(`Promise.allSettled(document.querySelector('${chipSelector}').getAnimations().map(a => a.finished))`)
+      await Bun.write(join(captures, `goal-visible-${width}-${reduced}.png`), Buffer.from(await page.screenshot(), "base64"))
       expect(indicatorBounds).toEqual({ insideComposer: true, insideGoalTrigger: true, overlaps: [] })
+      expect(await page.evaluate(`(() => {
+        const progress = document.querySelector('${chipSelector}'), button = progress.parentElement
+        const range = document.createRange(), walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT), labels = []
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue
+          range.selectNodeContents(node)
+          if (range.getBoundingClientRect().width) labels.push(node.textContent.trim())
+        }
+        const box = button.getBoundingClientRect(), label = progress.firstElementChild.getBoundingClientRect(), dots = progress.lastElementChild.getBoundingClientRect()
+        return { labels, contained: label.left >= box.left && dots.right <= box.right && dots.bottom <= box.bottom,
+          aligned: Math.abs(label.top + label.height / 2 - dots.top - dots.height / 2) < 1 && label.right < dots.left,
+          actionable: button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)) }
+      })()`)).toEqual({ labels: ["Goal…"], contained: true, aligned: true, actionable: true })
 
       const pending = await page.evaluate(`(() => { const chip = document.querySelector('${chipSelector}'), trigger = document.querySelector('${mount} .session-status__goal-trigger'), field = document.querySelector('${mount} textarea'); return { enabled: !field.disabled, draft: field.value, busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), chip: chip.innerText.trim(), chipHidden: chip.getAttribute('aria-hidden'), dots: chip.querySelectorAll('.transcript-dot-trail').length, announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? '', dotAnimation: chip.querySelector('.transcript-dot-trail span') ? getComputedStyle(chip.querySelector('.transcript-dot-trail span')).animationName : 'missing', chipAnimation: getComputedStyle(chip).animationName } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, enabled: (decodeBoolean)(record["enabled"]), draft: (decodeString)(record["draft"]), busy: (decodeNullable(decodeString))(record["busy"]), name: (decodeNullable(decodeString))(record["name"]), chip: (decodeString)(record["chip"]), chipHidden: (decodeNullable(decodeString))(record["chipHidden"]), dots: (decodeNumber)(record["dots"]), announced: (decodeString)(record["announced"]), dotAnimation: (decodeString)(record["dotAnimation"]), chipAnimation: (decodeString)(record["chipAnimation"]) } })
       expect(pending).toMatchObject({ enabled: true, draft: "", busy: "true", name: "Setting goal", chip: "Goal…", chipHidden: "true", dots: 1, announced: "Setting goal…" })
@@ -1555,7 +1578,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
 
       await page.evaluate(`window.remoteReleaseGoal('ok')`)
       await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') === null`)
-      await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+      await page.evaluate(`document.querySelector('${mount} [aria-label="Open Team"]').click()`)
       await wait(page, `document.querySelector('#session-companion-panel .session-status__active-goal') !== null`)
       const settled = await page.evaluate(`(() => { const trigger = document.querySelector('${mount} .session-status__goal-trigger'); return { busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? 'missing', goal: document.querySelector('#session-companion-panel .session-status__active-goal')?.textContent?.trim() ?? '' } })()`)
       expect(settled).toEqual({ busy: null, name: "Goal active", announced: "", goal: "Goal active · ship it safely" })
@@ -1954,4 +1977,41 @@ function contrast(foreground: string, background: string) {
   }
   const values = [luminance(foreground), luminance(background)].sort((a, b) => b - a)
   return (values[0]! + 0.05) / (values[1]! + 0.05)
+}
+
+for (const width of [1440, 390]) {
+  test(`composer controls retain usable targets and a single Goal status at ${width}`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.setCoarsePointer(width === 390)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&goal=none&theme=dark`)
+      const trigger = ".session-status__goal-trigger"
+      await wait(page, `document.querySelector('${trigger}')`)
+      if (width === 390) await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
+      await wait(page, `document.querySelector('${trigger}').checkVisibility({ visibilityProperty: true })`)
+      await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`)
+      const targets = await page.evaluate(`(() => {
+        const floor = matchMedia('(pointer: coarse)').matches ? 44 : 24
+        return [...document.querySelectorAll('.composer__actions button,.composer-toolbar button')].filter(button => button.checkVisibility({ visibilityProperty: true })).filter(button => {
+          const box = button.getBoundingClientRect()
+          return box.width < floor || box.height < floor || !button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+        }).map(button => button.ariaLabel)
+      })()`)
+      await Bun.write(join(captures, `targets-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
+      expect(targets).toEqual([])
+      const states = ["accepted", "generating", "failed", "active"]
+      for (const [index, status] of states.entries()) {
+        const text = "Verify the selected Session and its long objective. ".repeat(10)
+        const state = { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual",
+          goalRequest: { generation: 1, text, status, maxNoProgress: 3, ...(status === "failed" ? { failure: "calculation_failed" } : {}) },
+          ...(status === "active" ? { goal: { text, status, iteration: 12345, noProgress: 0, maxNoProgress: 3 } } : {}) }
+        await page.evaluate(`window.remoteEmit(${JSON.stringify({ type: "session.autonomy.updated", data: { sessionID: "ses_fixture", revision: 100 + index, state } })})`)
+        await wait(page, `document.querySelector('${trigger}').ariaLabel.startsWith('Goal ${status}')`)
+        await Bun.write(join(captures, `goal-${status}-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
+        if (status === "failed") expect(await page.evaluate(`document.querySelector('${trigger}').innerText.trim()`)).toBe("Failed")
+        if (status === "active") expect(await page.evaluate(`document.querySelector('${trigger}').innerText`)).toContain("12345")
+      }
+    } finally { await page.close() }
+  }, 30_000)
 }

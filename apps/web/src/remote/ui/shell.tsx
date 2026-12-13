@@ -1065,8 +1065,8 @@ function SessionPanel(props: {
   onCleanup(() => detachFeed())
   const cached = () => cachedSessionsView(state().connection, state().sessions.length)
   const counts = () => sessionFilterCounts(state().sessions, state().view, state().sessionFilter)
-  const railReadOnly = () => state().sessionRowsStale === true || cached() !== undefined || state().connection.kind === "error" || state().connection.kind === "offline"
-  const controlsDisabled = () => state().transport.kind !== "open" || cached() !== undefined || state().connection.kind === "error" || state().connection.kind === "offline"
+  const railReadOnly = () => state().sessionRowsStale === true || controlsDisabled()
+  const controlsDisabled = () => state().transport.kind !== "open" || cached() !== undefined || state().connection.kind !== "connected"
   return (
     <div class="pane session-panel" ref={feed}>
       <Show
@@ -1089,14 +1089,15 @@ function SessionPanel(props: {
               aria-label="Search sessions"
               placeholder="Search sessions"
               value={state().sessionQuery}
-              disabled={controlsDisabled()}
-              onInput={(event) => remote.store.searchSessions(event.currentTarget.value)}
+              readOnly={controlsDisabled()}
+              aria-disabled={controlsDisabled()}
+              onInput={(event) => { if (!controlsDisabled()) remote.store.searchSessions(event.currentTarget.value) }}
             />
           </label>
           <div class="session-filters" role="group" aria-label="Session status">
             <For each={sessionFilters}>{(value) => {
               const label = `${value[0]?.toUpperCase()}${value.slice(1)}`
-              return <button type="button" class={`session-filters__option${state().sessionFilter === value ? " session-filters__option--active" : ""}`} aria-label={counts()[value] === undefined ? undefined : `${label} ${counts()[value]}`} aria-pressed={state().sessionFilter === value} disabled={controlsDisabled()} onClick={() => remote.store.searchSessions(state().sessionQuery, value)}>{label}<Show when={counts()[value] !== undefined}><span class="session-filters__count">{counts()[value]}</span></Show></button>
+              return <button type="button" class={`session-filters__option${state().sessionFilter === value ? " session-filters__option--active" : ""}`} aria-label={counts()[value] === undefined ? undefined : `${label} ${counts()[value]}`} aria-pressed={state().sessionFilter === value} aria-disabled={controlsDisabled()} onClick={() => { if (!controlsDisabled()) remote.store.searchSessions(state().sessionQuery, value) }}>{label}<Show when={counts()[value] !== undefined}><span class="session-filters__count">{counts()[value]}</span></Show></button>
             }}</For>
           </div>
           <Show when={cached()}>{(view) => <p class="panel__note">{view().note}</p>}</Show>
@@ -1162,7 +1163,7 @@ function SessionRailList(props: {
           return (
             <Show when={!id.startsWith("section:")} fallback={<div class="session-list__row session-list__group" role="presentation" data-count={headings().get(id)?.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>{headings().get(id)?.label}</div>}>
               <div class="session-list__row" role="listitem" aria-posinset={keys().slice(0, row.index() + 1).filter((key) => !key.startsWith("section:")).length} aria-setsize={props.sessions.length} data-index={row.index()} style={{ "inset-block-start": `${row.top()}px` }} ref={row.measure}>
-                <SessionRow session={byID().get(id)!} readOnly={props.readOnly} onSelectSession={props.onSelectSession} onNavigate={props.onNavigate} />
+                <SessionRow session={byID().get(id)!} busy={props.busy} readOnly={props.readOnly} onSelectSession={props.onSelectSession} onNavigate={props.onNavigate} />
               </div>
             </Show>
           )
@@ -1225,6 +1226,7 @@ function SessionPin(props: { readonly session: SessionInfoView; readonly disable
 
 function SessionRow(props: {
   readonly session: SessionInfoView
+  readonly busy?: boolean
   readonly readOnly?: boolean
   readonly onSelectSession: (sessionID: string) => void
   readonly onNavigate?: () => void
@@ -1239,8 +1241,10 @@ function SessionRow(props: {
       class={`session-row${active() ? " session-row--active" : ""}`}
       data-session-id={props.session.id}
       aria-pressed={active()}
-      disabled={props.readOnly}
+      disabled={props.busy}
+      aria-disabled={props.readOnly}
       onClick={() => {
+        if (props.readOnly) return
         props.onSelectSession(props.session.id)
         props.onNavigate?.()
       }}

@@ -33,7 +33,10 @@ impl Desktop {
         composer: AnyElement,
     ) -> AnyElement {
         let width = f32::from(window.viewport_size().width)
-            - if self.companion.docked && self.companion.state.open {
+            - if self.atelier_view != View::Focus
+                && self.companion.docked
+                && self.companion.state.open
+            {
                 320.
             } else {
                 0.
@@ -173,6 +176,7 @@ impl Desktop {
             )
         });
         let floating_board = self.atelier_view == View::Canvas;
+        let focus = self.atelier_view == View::Focus;
         let footer =
             move |composer: AnyElement, spool: AnyElement, live: Option<AnyElement>, limit: f32| {
                 let measured = measured.clone();
@@ -181,40 +185,33 @@ impl Desktop {
                     .relative()
                     .w_full()
                     .when(floating_board, |footer| {
-                        footer
+                        footer.absolute().left_0().right_0().bottom_0().child(
+                            drawing(
+                                move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                                |_, (), _, _| {},
+                            )
                             .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(-super::shell::SCRIM_REACH))
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .bg(super::shell::scrim(palette, live.is_some())),
-                            )
-                            .child(
-                                drawing(
-                                    move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
-                                    |_, (), _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
+                            .inset_0(),
+                        )
                     })
                     .child(
-                        column().relative().w_full().px_3().pt_2().pb_4().child(
-                            column()
-                                .w_full()
-                                .max_w(px(limit))
-                                .mx_auto()
-                                .gap_2()
-                                .child(spool)
-                                .children(live)
-                                .child(composer),
-                        ),
+                        column()
+                            .relative()
+                            .w_full()
+                            .px_3()
+                            .when(focus, |column| column.px(px(gpui_view::FOCUS_INSET)))
+                            .pt_2()
+                            .pb_4()
+                            .child(
+                                column()
+                                    .w_full()
+                                    .max_w(px(limit))
+                                    .mx_auto()
+                                    .gap_2()
+                                    .child(spool)
+                                    .children(live)
+                                    .child(composer),
+                            ),
                     )
             };
         let spool = gpui_view::pending_inputs(state, palette, submit.clone(), &self.transcript_ui)
@@ -267,6 +264,7 @@ impl Desktop {
         let selected = line.as_ref().and_then(|line| self.reading.selected(line));
         let changes =
             (layout.right > 0.).then(|| self.reading_changes(state, palette, &units, selected));
+        let changes = changes.map(|panel| panel.track_focus(&self.reading_focus));
         let wrap = |desk: AnyElement| layout.render(sessions, desk, changes);
         let use_canvas = self.atelier_view == View::Canvas && has_history;
         let mut desk = column().relative().flex_1().min_h_0().min_w_0().gap_2();
@@ -624,7 +622,7 @@ impl Desktop {
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .max_w(px(896.))
+                    .max_w(px(gpui_view::FOCUS_WIDTH + 2. * gpui_view::FOCUS_INSET))
                     .mx_auto()
                     .pt_2()
                     .child({
@@ -650,7 +648,7 @@ impl Desktop {
                         )
                     }),
             ))
-            .child(footer(composer, spool, live, 836.))
+            .child(footer(composer, spool, live, gpui_view::FOCUS_WIDTH))
             .into_any_element(),
         )
     }

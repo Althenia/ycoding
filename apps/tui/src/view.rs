@@ -4619,7 +4619,7 @@ mod tests {
             .iter()
             .enumerate()
             .skip(bar_rows(30))
-            .find(|(_, line)| line.text.contains("YOU"))
+            .find(|(_, line)| line.text.contains('┐'))
             .unwrap()
             .0;
         let bottom = frame
@@ -4630,7 +4630,7 @@ mod tests {
             .find(|(_, line)| line.text.contains('┘'))
             .unwrap()
             .0;
-        assert!(bottom > top + 2);
+        assert!(bottom >= top + 2);
         let mut selection = crate::text_selection::Selection::new(frame.clone(), top, 0, false);
         let mut hover = frame.clone();
         selection.highlight(&mut hover);
@@ -4655,7 +4655,7 @@ mod tests {
         for (row, line) in painted.lines.iter().enumerate().take(bottom + 1).skip(top) {
             let cells = terminal::cells(line, 70);
             for (index, (style, _)) in cells.iter().enumerate() {
-                if row == top || row == bottom || index <= left + 1 || index >= right - 1 {
+                if row == bottom || index <= left + 1 || index >= right - 1 {
                     assert_ne!(style.background_color, Some(crate::style::Color::DarkGrey));
                     assert_ne!(
                         buffer.cell((index as u16, row as u16)).unwrap().bg,

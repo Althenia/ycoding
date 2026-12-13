@@ -390,3 +390,20 @@ for (const width of [1440, 1280]) test(`at ${width}px pending wires fan straight
     expect(report).toBe(JSON.stringify({ startsAtRaiser: true, endsAtGate: true, bounded: true, sharedOrigin: true, orderedEnds: true, behind: true, fits: true }))
   } finally { await page.close() }
 }, 60_000)
+
+test("Board minimap keeps short prompts independently reachable during streaming", async () => {
+  const page = await open("view=chat&team=two&transcriptProbe=1&sessionView=board&theme=light")
+  try {
+    await until(page, `document.querySelectorAll('.minimap__target').length >= 12`, "measured prompt groups")
+    await page.evaluate(`document.fonts.ready`)
+    const sizes = await page.evaluate(`Array.from(document.querySelectorAll('.minimap__target'), button => button.getBoundingClientRect().height)`, decodeArray(decodeNumber))
+    expect(Math.min(...sizes)).toBeGreaterThanOrEqual(24)
+    await page.evaluate(`document.querySelector('.minimap__target').focus()`)
+    await page.evaluate(`transcriptDelta('continued')`)
+    await until(page, `document.querySelector('.minimap__target') === document.activeElement`, "keyboard focus on the first prompt")
+    expect(await page.evaluate(`(() => {
+      const b = document.activeElement.getBoundingClientRect()
+      return document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === document.activeElement
+    })()`)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)

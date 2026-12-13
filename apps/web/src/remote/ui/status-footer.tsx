@@ -1,4 +1,4 @@
-import { For, Show, createMemo, type JSX } from "solid-js"
+import { For, Show, createMemo, onCleanup, onMount, type JSX } from "solid-js"
 import { catalogKey } from "../catalog"
 import { effortLabel, footerModelName, modelSpeeds } from "./composer-logic"
 import { useRemote } from "../context"
@@ -24,6 +24,29 @@ function Item(props: { readonly item: FooterItem }): JSX.Element {
   return <span class="status-footer__item" data-key={props.item.key} data-tone={props.item.tone}>{props.item.text}</span>
 }
 
+export function fitFooter(row: HTMLElement, fitControls?: () => void) {
+  const fit = () => {
+    if (!row.clientWidth) return
+    delete row.dataset.fit
+    fitControls?.()
+    for (const tier of ["counts", "meters", "compact", "icons"]) {
+      if (row.scrollWidth <= row.clientWidth) break
+      row.dataset.fit = row.dataset.fit ? `${row.dataset.fit} ${tier}` : tier
+    }
+  }
+  const resize = new ResizeObserver(fit)
+  resize.observe(row)
+  const commands = row.querySelector('[data-key="commands"]')
+  if (commands) resize.observe(commands)
+  const changes = new MutationObserver(fit)
+  changes.observe(row, { childList: true, subtree: true, characterData: true })
+  onCleanup(() => {
+    resize.disconnect()
+    changes.disconnect()
+  })
+  fit()
+}
+
 /**
  * The shared tail of the status footer: defer and running work at the left, then the meters,
  * Usage and Commands at the right. `context` is false where the composer owns the ctx trigger.
@@ -39,13 +62,13 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
         aria-description={remote.state().team === undefined ? "Activity unreported" : teamActivityLabel(remote.state().team!)}
         aria-controls="session-companion-panel" aria-expanded={props.teamExpanded === true} onClick={() => open()()}>
         <Icon name="team" size={16} class="status-footer__icon" />
-        <Show when={running().length > 0} fallback="Team"><For each={running()}>{(item) => <span data-key={item.key}>{item.text}</span>}</For></Show>
+        <span class="status-footer__team-label">Team</span><Show when={running().length > 0}><For each={running()}>{(item) => <span data-key={item.key}>{item.text}</span>}</For></Show>
       </button>}</Show>
     <span class="status-footer__spacer" aria-hidden="true" />
     <For each={status().meters.filter((item) => props.context || item.key !== "context")}>{(item) => <Item item={item} />}</For>
-    <button type="button" class="status-footer__item status-footer__action" data-key="usage" onClick={() => props.onUsage()}><Icon name="usage" size={16} class="status-footer__icon" />Usage</button>
+    <button type="button" class="status-footer__item status-footer__action" data-key="usage" aria-label="Usage" onClick={() => props.onUsage()}><Icon name="usage" size={16} class="status-footer__icon" /><span>Usage</span></button>
     <button type="button" class="status-footer__item status-footer__action app-header__palette" data-key="commands" aria-label="Open command palette"
-      aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" />Commands</button>
+      aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" /><span>Commands</span></button>
   </>
 }
 
@@ -67,7 +90,9 @@ export function StatusFooter(props: StatusFooterActions & { readonly session: bo
     agent: remote.state().view?.agent ?? remote.state().selectedSessionInfo?.agent,
     model: modelLabel(),
   }) : []
-  return <footer class="status-footer status-footer--standalone" aria-label="Session status">
+  let footer!: HTMLElement
+  onMount(() => fitFooter(footer))
+  return <footer ref={footer} class="status-footer status-footer--standalone" aria-label="Session status">
     <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label"><span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
     <StatusFooterTail context session={props.session} onUsage={props.onUsage} onTeam={props.session ? props.onTeam : undefined} teamExpanded={props.teamExpanded} />
   </footer>

@@ -89,7 +89,7 @@ test("the phone Goal control keeps one width whether or not it shows an iteratio
 test("the status group carries no transient status slot and an in-flight goal shows its progress inside the Goal control", () => {
   expect(source).not.toMatch(/session-status__slot|goal-setting/)
   expect(sheet.rules.some((rule) => /session-status__slot|goal-setting/.test(rule.header))).toBe(false)
-  expect(baseRule('.session-status__goal-trigger[aria-busy="true"] > :not(.session-status__goal-progress)')).toMatchObject({ visibility: "hidden" })
+  expect(baseRule('.session-status__goal-trigger:has(.session-status__goal-progress) > :not(.session-status__goal-progress)')).toMatchObject({ visibility: "hidden" })
   expect(baseRule(".session-status__goal-progress")).toMatchObject({ position: "absolute", inset: "0" })
 })
 
@@ -113,6 +113,6 @@ test("the Autonomous control reads as secondary text, an active or setting Goal 
   expect(baseRule(".session-status__goal-trigger--active")).toEqual({ color: "var(--yc-warning-ink)" })
   expect(source).toContain('<span class="session-status__autonomous-label">{approval()}</span>')
   expect(declarationsWhere(composerSheet, (rule) => rule.header === ".composer .composer-toolbar__items .session-status__autonomous-label::before" && rule.conditions.length === 0).content).toBe('"Approval: "')
-  expect(source).toContain('<Show when={goalActive()} fallback="off">')
+  expect(source).toContain('<Show when={goalActive()} fallback={<span>off</span>}>')
   expect(baseRule(":is(.session-status__goal-popover,.session-status__goal-sheet) button")).toBeDefined()
 })

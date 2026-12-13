@@ -203,6 +203,7 @@ describe("Atelier top bar priority, sheet labels and Canvas insets (W31, W32)", 
     expect(board.some((rule) => rule.header.includes(':has(> .composer-resident:not(.route-panel--idle)) > .workspace__scroll'))).toBe(false)
     const composer = (await ui("composer.css")).rules
     const glass = composer.filter((rule) => rule.header.startsWith(":is(.canvas__dock .minimap, .canvas__dock .board-zoom"))
+    expect(glass.every((rule) => !rule.header.includes("composer"))).toBe(true)
     expect(glass.find((rule) => rule.conditions.length === 0)?.declarations).toMatchObject({ background: "color-mix(in srgb, var(--yc-plane-sheet) 90%, transparent)", "box-shadow": "var(--yc-elevation-glass)" })
     expect(glass.find((rule) => rule.conditions.some((condition) => condition.startsWith("@supports")))?.declarations).toMatchObject({ background: "color-mix(in srgb, var(--yc-plane-sheet) 72%, transparent)", "backdrop-filter": "blur(18px) saturate(1.2)" })
     expect(glass.find((rule) => rule.conditions.includes("@media (forced-colors: active)"))?.declarations).toMatchObject({ background: "Canvas", "backdrop-filter": "none" })

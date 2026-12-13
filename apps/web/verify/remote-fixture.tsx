@@ -759,7 +759,7 @@ type Fixture = {
   readonly operationReport: () => { readonly transports: number; readonly operations: Readonly<Record<string, number>> }
   readonly transcriptDelta: (delta: string) => void
   readonly transcriptRefresh: () => Promise<void>
-  readonly readingTail: (kind: "progress" | "decisions" | "settle" | "epoch") => Promise<void>
+  readonly readingTail: (kind: "progress" | "decisions" | "settle" | "epoch" | "idle") => Promise<void>
   readonly responseSnapshot: (messages: readonly unknown[], captured: RemoteCapturedChangesPage["data"], running: boolean) => Promise<void>
   readonly assessQuestion: (assessment: FormAssessment) => void
 }
@@ -1918,6 +1918,7 @@ function createFixtureStore(): Fixture {
         emitEvent(sessionID, { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", agent: "god", model } })
         emitEvent(sessionID, { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", ordinal: 0 } })
         emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta: probeText } })
+        if (accountParams.has("footerContext")) emitEvent(sessionID, { type: "session.diagnostics.updated", data: { sessionID, diagnostics: { model, context: { total: 74_000, limit: 258_000 } } } })
         messages = [...messages, { id: "probe_tail", type: "assistant", agent: "god", model, content: [{ type: "text", text: probeText }], time: { created: 30 } }]
         snapshotWatermark = nextSeq - 1
       }
@@ -1952,6 +1953,11 @@ function createFixtureStore(): Fixture {
         messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "probe_tail" ? { ...message, content: [{ type: "text", text: probeText }, { type: "tool", id: "call_reading", name: "shell", state: { status: "completed", input: { command: "bun test scoped" }, structured: {}, content: [{ type: "text", text: "Focused checks passed" }] } }], time: { created: 30, completed: Date.now() + probeClock } } : message)
       }
       snapshotWatermark = nextSeq - 1
+      if (kind === "idle") {
+        emitEvent(sessionID, { type: "session.execution.succeeded", data: { sessionID } })
+        status([], [])
+        handlers?.onSessions?.()
+      }
       if (kind === "epoch") { sourceEpoch = "epoch_reading"; await store.reloadMessages() }
     },
     responseSnapshot: async (projected, captured, running) => {

@@ -25,21 +25,26 @@ describe("processing glow tokens (root DESIGN.md glow set, R24)", () => {
 })
 
 describe("processing glow motion", () => {
-  test("a conic sweep through all six hues rotates by an animated custom angle on the composer card, with a blurred halo behind it", () => {
-    expect(source).toMatch(/@property --yc-glow-angle \{\s*syntax: "<angle>";\s*initial-value: 0deg;\s*inherits: true;\s*\}/)
+  test("only the external radius breathes; all six anchors stay fixed", () => {
     const card = rule(".composer-glow")
-    expect(card.animation).toBe("yc-glow-sweep 4.5s linear infinite")
-    for (const hue of hues) expect(card["--yc-glow-sweep"]).toContain(`var(--yc-glow-${hue})`)
-    expect(card["--yc-glow-sweep"]).toStartWith("conic-gradient(from var(--yc-glow-angle)")
+    const paint = rule(".composer-glow::before")
+    expect(card.animation).toBe("yc-glow-breathe var(--yc-dur-halo) ease-in-out infinite alternate")
+    for (const hue of hues) expect(paint.background).toContain(`var(--yc-glow-${hue})`)
+    expect(paint.background?.match(/radial-gradient/g)).toHaveLength(6)
     expect(card["pointer-events"]).toBe("none")
-    expect(rule(".composer-glow__ring").padding).toBe("1.5px")
-    expect(rule(".composer-glow__halo")).toMatchObject({ "z-index": "-1", filter: "blur(16px)", opacity: "var(--yc-glow-halo)" })
+    expect(paint.mask).toContain("exclude")
+    expect(card.filter).toContain("var(--yc-glow-radius)")
+    expect(card["clip-path"]).toBe("inset(-8px)")
+    expect(card.inset).toBe("0")
+    expect(card.background).toBeUndefined()
+    expect(card["background-color"]).toBeUndefined()
+    expect(source).not.toMatch(/conic-gradient|glow-angle|__ring/)
   })
 
   test("keyframes change only registered custom properties and opacity, never layout or paint properties", () => {
     const frames = glow.rules.filter((entry) => entry.conditions.some((condition) => condition.startsWith("@keyframes")))
     expect(frames.length).toBe(3)
-    for (const frame of frames) expect(Object.keys(frame.declarations).every((property) => ["--yc-glow-angle", "--yc-shimmer-shift", "opacity"].includes(property))).toBe(true)
+    for (const frame of frames) expect(Object.keys(frame.declarations).every((property) => ["--yc-glow-radius", "--yc-shimmer-shift"].includes(property))).toBe(true)
     expect(source).toMatch(/@property --yc-shimmer-shift \{\s*syntax: "<percentage>";\s*initial-value: 0%;\s*inherits: false;\s*\}/)
     expect(rule(".working-shimmer").background).toContain("var(--yc-shimmer-shift) center / 200% auto")
   })
@@ -50,20 +55,17 @@ describe("processing glow motion", () => {
     expect(light).toBeLessThan(dark)
   })
 
-  test("reduced motion and Animations off hold a static gradient at a fixed angle, and forced colors hide the glow", () => {
-    for (const declarations of [rule(".composer-glow, .composer-glow > *", "@media (prefers-reduced-motion: reduce)"), rule(':root[data-animations="off"] :is(.composer-glow, .composer-glow > *)')]) {
-      expect(declarations).toMatchObject({ "--yc-glow-angle": "45deg", animation: "none", transition: "none" })
+  test("reduced motion and Animations off hold a static halo, and forced colors hide the glow", () => {
+    for (const declarations of [rule(".composer-glow", "@media (prefers-reduced-motion: reduce)"), rule(':root[data-animations="off"] .composer-glow')]) {
+      expect(declarations).toMatchObject({ animation: "none" })
     }
     expect(rule(".working-shimmer", "@media (prefers-reduced-motion: reduce)").animation).toBe("none")
     expect(rule(':root[data-animations="off"] .working-shimmer').animation).toBe("none")
     expect(rule(".composer-glow", "@media (forced-colors: active)").display).toBe("none")
   })
 
-  test("the composer mounts the glow only while its Session runs with no pending request, eases it out, and drops it at once when motion is off", () => {
-    expect(composer).toContain("const glowWanted = () => props.glow === true && !collapsed() && processingGlowActive(activeView())")
-    expect(composer).toContain('if (document.documentElement.dataset.motion !== "on" || document.documentElement.dataset.animations === "off") { setGlow(undefined); return }')
-    expect(composer).toContain('setGlow("leaving")')
-    expect(composer).toContain('<span class="composer-glow" data-phase={phase()} aria-hidden="true">')
-    expect(rule('.composer-glow[data-phase="leaving"] > *').opacity).toBe("0")
+  test("running ungated sessions alone mount the processing halo", () => {
+    expect(composer).toContain("props.glow === true && !collapsed() && processingGlowActive(activeView())")
+    expect(composer).toContain('<Show when={glowWanted()}><span class="composer-glow" aria-hidden="true" /></Show>')
   })
 })

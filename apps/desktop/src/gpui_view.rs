@@ -268,6 +268,9 @@ pub fn connection_banner(
 pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
 const CONVERSATION_INLINE_GUTTER: f32 = 48.;
 const CONVERSATION_SCROLL_CLEARANCE: f32 = 6.;
+pub(crate) const FOCUS_WIDTH: f32 = 1024.;
+pub(crate) const FOCUS_INSET: f32 =
+    CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET + CONVERSATION_SCROLL_CLEARANCE / 2.;
 
 pub(crate) fn conversation_inset() -> Div {
     let inset = CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET;
@@ -1984,7 +1987,7 @@ fn scoped_markdown(
 ) -> Div {
     use crate::reasoning_markdown::{Block, canonical_source};
 
-    let mut body = div().flex().flex_col().min_w_0().gap_2();
+    let mut body = div().flex().flex_col().min_w_0().gap_1();
     for (index, block) in crate::reasoning_markdown::parse(source)
         .into_iter()
         .enumerate()
@@ -2012,11 +2015,12 @@ fn scoped_markdown(
                     quote_depth,
                     div()
                         .min_w_0()
+                        .max_w(px(640.))
                         .when_some(heading_level, |heading, level| {
                             let size = match level {
-                                1 => 24.,
-                                2 => 21.,
-                                _ => 18.,
+                                1 => 20.,
+                                2 => 18.,
+                                _ => 16.,
                             };
                             heading
                                 .text_size(px(size))
