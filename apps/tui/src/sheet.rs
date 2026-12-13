@@ -600,15 +600,45 @@ fn event(message: &str, created: Option<u64>, part: &Value, children: &[Child]) 
     }
 }
 
+fn task_active(state: &str) -> bool {
+    matches!(
+        state,
+        "running"
+            | "waiting"
+            | "starting"
+            | "queued"
+            | "pending"
+            | "active"
+            | "streaming"
+            | "busy"
+            | "supervising"
+            | "cancelling"
+    )
+}
+
 pub(crate) fn units(input: &Input) -> Vec<Unit> {
     let messages = input.messages.iter().collect::<Vec<_>>();
     let spans = spans(&messages);
     let count = spans.len();
+    let named_anywhere = spans
+        .iter()
+        .flat_map(|span| &messages[span.start..span.end])
+        .filter(|message| message["type"] == "assistant")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|part| {
+            part["type"] == "tool" && display(field(part, "name").unwrap_or_default()) == "subagent"
+        })
+        .filter_map(|part| field(&part["state"]["structured"], "sessionID"))
+        .collect::<BTreeSet<_>>();
     spans
         .iter()
         .enumerate()
         .map(|(position, span)| {
             let range = &messages[span.start..span.end];
+            let started = range[0]["time"]["created"].as_u64();
+            let until = spans
+                .get(position + 1)
+                .and_then(|next| messages[next.start]["time"]["created"].as_u64());
             let assistants = range
                 .iter()
                 .filter(|message| message["type"] == "assistant")
@@ -641,7 +671,7 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 .filter_map(|message| field(message, "id"))
                 .collect::<BTreeSet<_>>();
             let prompt = span.prompt.then(|| range[0]);
-            let children: Vec<Child> = tools
+            let mut children: Vec<Child> = tools
                 .iter()
                 .filter(|(_, part)| display(field(part, "name").unwrap_or_default()) == "subagent")
                 .filter_map(|(message, part)| {
@@ -683,6 +713,46 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                     })
                 })
                 .collect();
+            let tool_children_len = children.len();
+            for task in input.tasks {
+                let Some(session) = field(task, "sessionID") else {
+                    continue;
+                };
+                if named_anywhere.contains(session)
+                    || children.iter().any(|child| child.session == session)
+                {
+                    continue;
+                }
+                let state = field(task, "state").unwrap_or("running");
+                let created = task["time"]["created"].as_u64();
+                let updated = task["time"]["updated"].as_u64();
+                let belongs = match started {
+                    Some(unit_start) => created.is_some_and(|created| {
+                        (created >= unit_start && until.is_none_or(|until| created < until))
+                            || (position == 0
+                                && created < unit_start
+                                && (task_active(state)
+                                    || updated.is_some_and(|updated| updated >= unit_start)))
+                    }),
+                    None => position == 0 && task_active(state),
+                };
+                if !belongs {
+                    continue;
+                }
+                children.push(Child {
+                    message: span.id.clone(),
+                    started: created,
+                    ended: (!task_active(state)).then_some(updated).flatten(),
+                    session: session.into(),
+                    agent: field(task, "agent").map_or_else(|| "subagent".into(), terminal::safe),
+                    description: field(task, "description")
+                        .map(terminal::safe)
+                        .unwrap_or_default(),
+                    model: model_label(&task["model"]),
+                    state: state.into(),
+                    result: None,
+                });
+            }
             let changes = input
                 .changes
                 .iter()
@@ -731,19 +801,34 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                     })
                 })
                 .collect();
-            let events = assistants
+            let mut events: Vec<Event> = children
                 .iter()
-                .flat_map(|message| {
-                    let id = field(message, "id").unwrap_or_default();
-                    let created = message["time"]["created"].as_u64();
-                    message["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|part| event(id, created, part, &children))
-                        .collect::<Vec<_>>()
+                .enumerate()
+                .skip(tool_children_len)
+                .map(|(child_index, child)| Event {
+                    message: span.id.clone(),
+                    kind: EventKind::Subagent,
+                    label: if child.description.is_empty() {
+                        child.agent.clone()
+                    } else {
+                        format!("{} · {}", child.agent, child.description)
+                    },
+                    status: child.state.clone(),
+                    start: child.started.or(started),
+                    end: child.ended,
+                    child: Some(child_index),
                 })
                 .collect();
+            events.extend(assistants.iter().flat_map(|message| {
+                let id = field(message, "id").unwrap_or_default();
+                let created = message["time"]["created"].as_u64();
+                message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| event(id, created, part, &children))
+                    .collect::<Vec<_>>()
+            }));
             let current = active
                 .then(|| {
                     last.and_then(|message| message["content"].as_array())
@@ -1458,6 +1543,63 @@ mod tests {
         assert!(folios[0].compacted);
         assert_eq!((folios[1].first, folios[1].last), (4, 5));
         assert_eq!(folios[1].files, 1);
+    }
+
+    #[test]
+    fn active_subagents_survive_compaction_when_launch_tool_is_outside_the_resident_window() {
+        let messages = vec![
+            json!({"id": "cmp1", "type": "compaction", "status": "completed", "time": {"created": 2_000, "completed": 2_010}}),
+            json!({
+                "id": "a_post",
+                "type": "assistant",
+                "agent": "architect",
+                "model": {"id": "gpt-6.3-astra"},
+                "time": {"created": 2_100},
+                "content": [tool("t1", "shell", "completed", json!({"command": "cargo test"}))],
+                "error": Value::Null,
+            }),
+        ];
+        let tasks = [
+            json!({"sessionID": "ses_r1", "agent": "zeus", "model": {"id": "neon"}, "state": "running", "description": "First worker", "time": {"created": 500, "updated": 600}}),
+            json!({"sessionID": "ses_r2", "agent": "zeus", "model": {"id": "neon"}, "state": "running", "description": "Second worker", "time": {"created": 510, "updated": 610}}),
+            json!({"sessionID": "ses_r3", "agent": "occam", "model": {"id": "hydrogen"}, "state": "waiting", "description": "Third worker", "time": {"created": 520, "updated": 620}}),
+            json!({"sessionID": "ses_r4", "agent": "occam", "model": {"id": "hydrogen"}, "state": "starting", "description": "Fourth worker", "time": {"created": 530, "updated": 630}}),
+            json!({"sessionID": "ses_done_after", "agent": "zeus", "model": {"id": "neon"}, "state": "completed", "description": "Finished post-compaction", "time": {"created": 540, "updated": 2_200}}),
+            json!({"sessionID": "ses_old", "agent": "zeus", "model": {"id": "neon"}, "state": "completed", "description": "Finished before compaction", "time": {"created": 100, "updated": 200}}),
+        ];
+        let mut source = input(&messages, &[], true);
+        source.tasks = &tasks;
+        source.gates = vec![GateInput {
+            id: "gate_1".into(),
+            session: "ses_r3".into(),
+            kind: "question".into(),
+            title: "Subagent question".into(),
+            detail: Vec::new(),
+            actions: vec!["Reply".into()],
+        }];
+        let board = board(source);
+        assert_eq!(board.units.len(), 1);
+        let child_ids = board.units[0]
+            .children
+            .iter()
+            .map(|child| child.session.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            child_ids,
+            ["ses_r1", "ses_r2", "ses_r3", "ses_r4", "ses_done_after"]
+        );
+        let agents_lane = &board.lanes(0)[1];
+        assert_eq!(agents_lane.len(), 6);
+        assert_eq!(
+            board.gates[0].raised_by,
+            Key::Child("cmp1".into(), "ses_r3".into())
+        );
+        let subagent_events = board.units[0]
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Subagent)
+            .count();
+        assert_eq!(subagent_events, 5);
     }
 
     #[test]

@@ -4785,6 +4785,64 @@ fn signal_structure_focus_and_timeline() {
 }
 
 #[test]
+fn board_renders_running_subagents_after_compaction_when_launch_tools_were_trimmed() {
+    let mut app = App::new(
+        Location {
+            directory: "/sample/compacted".into(),
+            workspace_id: None,
+        },
+        Selection::Exact("ses_compacted".into()),
+    );
+    app.online = true;
+    app.fresh = true;
+    app.id = Some("ses_compacted".into());
+    app.sheets.view = View::Board;
+    app.sheets.chosen = true;
+    app.transcript.info = json!({"id": "ses_compacted", "title": "Post-compaction board"});
+    app.transcript.running = true;
+    app.transcript.messages = vec![
+        json!({"id": "cmp1", "type": "compaction", "status": "completed", "time": {"created": 2_000, "completed": 2_010}}),
+        json!({
+            "id": "a_post",
+            "type": "assistant",
+            "agent": "architect",
+            "model": {"id": "gpt-6.3-astra"},
+            "time": {"created": 2_100},
+            "content": [{"type": "tool", "callID": "t1", "name": "shell", "state": {"status": "completed", "input": {"command": "cargo test"}}}],
+            "error": Value::Null,
+        }),
+    ];
+    app.subagents = 4;
+    crate::composer::apply(
+        &mut app,
+        crate::composer::Outcome::Tasks(
+            "ses_compacted".into(),
+            true,
+            0,
+            Ok((
+                json!({
+                    "data": [
+                        {"sessionID": "ses_r1", "agent": "zeus", "model": {"id": "neon"}, "state": "running", "description": "Audit API", "time": {"created": 500, "updated": 600}},
+                        {"sessionID": "ses_r2", "agent": "zeus", "model": {"id": "neon"}, "state": "running", "description": "Fix forms", "time": {"created": 510, "updated": 610}},
+                        {"sessionID": "ses_r3", "agent": "occam", "model": {"id": "hydrogen"}, "state": "waiting", "description": "Check CSS", "time": {"created": 520, "updated": 620}},
+                        {"sessionID": "ses_r4", "agent": "occam", "model": {"id": "hydrogen"}, "state": "running", "description": "Run e2e", "time": {"created": 530, "updated": 630}},
+                    ],
+                    "summary": {"total": 4, "active": 4, "running": 3, "waiting": 1},
+                    "cursor": {},
+                }),
+                std::collections::BTreeMap::new(),
+            )),
+        ),
+    );
+    let rendered = the_timeline_text(&app, (160, 52)).join("\n");
+    assert!(rendered.contains("Earlier prompt"), "{rendered}");
+    assert!(rendered.contains("subagents 4"), "{rendered}");
+    assert!(rendered.contains("5 agents"), "{rendered}");
+    assert!(rendered.contains("Audit API"), "{rendered}");
+    assert!(rendered.contains("Fix forms"), "{rendered}");
+}
+
+#[test]
 fn signal_companion_pickers() {
     let mut app = home();
     let size = (144, 50);

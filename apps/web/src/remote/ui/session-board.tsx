@@ -42,6 +42,8 @@ export function SessionBoard(props: {
     ...(task.agent === undefined ? {} : { agent: task.agent }),
     ...(task.modelLabel === undefined ? {} : { modelLabel: task.modelLabel }),
     ...(task.tokens === undefined ? {} : { tokens: task.tokens }),
+    ...(task.startedAt === undefined ? {} : { startedAt: task.startedAt }),
+    updatedAt: task.updatedAt,
   })))
   const changes = createMemo(() => (state().view?.capturedChanges ?? []).map((change) => ({ placementMessageID: change.placementMessageID, files: change.files.length > 0 ? change.files : [change] })))
   const olderHistory = () => state().history?.before !== undefined

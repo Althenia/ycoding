@@ -114,6 +114,19 @@ describe("continuous Timeline", () => {
     expect(result.lanes[0]).toMatchObject({ from: 0, to: result.nodes.length - 1 })
   })
 
+  test("forks lanes for active pre-compaction subagents whose launch tool is outside the resident window", () => {
+    const compacted: readonly RemoteMessageView[] = [
+      { kind: "assistant", id: "a_post", created: t0 + 2_000, parts: [tool("t1", "shell", "completed", t0 + 2_100, { completed: t0 + 2_200 })] },
+    ]
+    const tasks = [
+      { sessionID: "ses_r1", agent: "zeus", description: "Worker 1", state: "running", startedAt: t0 + 400, updatedAt: t0 + 500 },
+      { sessionID: "ses_old", agent: "zeus", description: "Old", state: "completed", startedAt: t0 + 100, updatedAt: t0 + 200 },
+    ]
+    const result = swimlanes({ units: promptUnits(compacted, "running"), messages: compacted, tasks, changes: [], gates: [] })
+    expect(result.nodes.filter((node) => node.kind === "fork").map((node) => node.sessionID)).toEqual(["ses_r1"])
+    expect(result.lanes.map((lane) => lane.id)).toEqual(["root", "fork:ses_r1"])
+  })
+
   test("loops run only while visible and something runs or waits", () => {
     expect(timelineLive({ visible: true, running: true, waiting: false })).toBe(true)
     expect(timelineLive({ visible: true, running: false, waiting: true })).toBe(true)

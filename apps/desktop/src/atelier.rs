@@ -499,8 +499,25 @@ fn diff_sheet(unit: &Unit, origins: Option<&CapturedOrigins>) -> Option<Placed> 
     })
 }
 
+fn child_active(status: &str) -> bool {
+    matches!(
+        status,
+        "running"
+            | "waiting"
+            | "starting"
+            | "streaming"
+            | "active"
+            | "busy"
+            | "pending"
+            | "queued"
+            | "supervising"
+            | "cancelling"
+    )
+}
+
 /// The Team children that belong to a unit: those its Subagent tool calls name, plus those
-/// created inside its reported time window that no other unit names.
+/// created inside its reported time window that no other unit names, plus pre-window children
+/// still active or settled at or after the first resident unit started.
 fn unit_children<'a>(input: &Input<'a>, index: usize) -> Vec<&'a TeamChild> {
     let unit = &input.units[index];
     let named_elsewhere =
@@ -519,9 +536,15 @@ fn unit_children<'a>(input: &Input<'a>, index: usize) -> Vec<&'a TeamChild> {
         .filter(|child| {
             unit.tool_children.contains(&child.session_id)
                 || (!named_elsewhere(child)
-                    && child
-                        .created
-                        .is_some_and(|created| created >= unit.started && created < until))
+                    && child.created.is_some_and(|created| {
+                        (created >= unit.started && created < until)
+                            || (index == 0
+                                && created < unit.started
+                                && (child_active(&child.status)
+                                    || child
+                                        .updated
+                                        .is_some_and(|updated| updated >= unit.started)))
+                    }))
         })
         .collect()
 }
@@ -1295,6 +1318,32 @@ mod tests {
         );
         assert_eq!(neighbor(&canvas, "prompt:u2", Direction::Left), None);
         assert_eq!(neighbor(&canvas, "prompt:u2", Direction::Up), None);
+    }
+
+    #[test]
+    fn pre_compaction_active_and_settled_subagents_remain_in_agents_lane() {
+        let units = units(&[message("a_post", false, "Continuing", 2_000)], true);
+        let mut done_after = child("done_after", Some(500), "completed");
+        done_after.updated = Some(2_200);
+        let mut old_done = child("old_done", Some(100), "completed");
+        old_done.updated = Some(200);
+        let children = [
+            child("r1", Some(400), "running"),
+            child("r2", Some(410), "waiting"),
+            done_after,
+            old_done,
+        ];
+        let canvas = canvas(&input(&units, &children));
+        let ids = canvas
+            .lanes
+            .iter()
+            .flat_map(|(_, sheets)| sheets.iter())
+            .filter_map(|sheet| match &sheet.sheet {
+                Sheet::Subagent(child) => Some(child.session_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["r1", "r2", "done_after"]);
     }
 
     #[test]

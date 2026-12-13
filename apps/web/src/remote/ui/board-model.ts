@@ -11,6 +11,8 @@ export type BoardTask = {
   readonly modelLabel?: string
   readonly tokens?: number
   readonly cost?: number
+  readonly startedAt?: number
+  readonly updatedAt?: number
 }
 
 export type BoardChanges = { readonly placementMessageID: string; readonly files: readonly { readonly path: string; readonly additions: number; readonly deletions: number; readonly diff?: string; readonly unavailable?: boolean }[] }
@@ -50,15 +52,55 @@ export type LinkTone = "structure" | "working" | "pending" | "settled" | "chrono
 /** A relationship between two sheets of the displayed unit; geometry comes from where the sheets render. */
 export type CanvasLink = { readonly id: string; readonly from: string; readonly to: string; readonly tone: LinkTone }
 
+const ACTIVE_TASK_STATES = new Set([
+  "running",
+  "waiting",
+  "starting",
+  "queued",
+  "pending",
+  "active",
+  "streaming",
+  "busy",
+  "supervising",
+  "cancelling",
+])
+const activeTask = (state: string | undefined) => state !== undefined && ACTIVE_TASK_STATES.has(state)
 const settledTask = (state: string | undefined) => state === "completed"
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0)
+
+export function attachedUnitTasks(
+  units: readonly PromptUnit[],
+  tasks: readonly BoardTask[],
+  index: number,
+): readonly BoardTask[] {
+  const unit = units[index]
+  if (unit === undefined) return []
+  const named = new Set(units.flatMap((entry) => entry.children.map((child) => child.sessionID)))
+  const unitStart = unit.started
+  const until = units[index + 1]?.started
+  const seen = new Set<string>()
+  return tasks.filter((task) => {
+    if (named.has(task.sessionID) || seen.has(task.sessionID)) return false
+    const belongs =
+      unitStart !== undefined
+        ? task.startedAt !== undefined &&
+          ((task.startedAt >= unitStart && (until === undefined || task.startedAt < until)) ||
+            (index === 0 &&
+              task.startedAt < unitStart &&
+              (activeTask(task.state) || (task.updatedAt !== undefined && task.updatedAt >= unitStart))))
+        : index === 0 && activeTask(task.state)
+    if (!belongs) return false
+    seen.add(task.sessionID)
+    return true
+  })
+}
 
 function unitFiles(unit: PromptUnit, changes: readonly BoardChanges[]) {
   const ids = new Set(unit.messageIDs)
   return changes.filter((change) => ids.has(change.placementMessageID)).flatMap((change) => change.files)
 }
 
-type UnitLayout = { readonly lanes: readonly CanvasLane[]; readonly links: readonly CanvasLink[] }
+type UnitLayout = { readonly lanes: readonly CanvasLane[]; readonly links: readonly CanvasLink[]; readonly attached: readonly BoardTask[] }
 
 /**
  * Deterministic composition of one prompt unit as role lanes: the prompt, then the root agent
@@ -77,7 +119,11 @@ function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<strin
   const settled = unit.status === "done"
   const agents: CanvasSheet[] = agent === undefined ? [] : [agent]
   if (agent !== undefined) links.push({ id: `link:${prompt.id}->${agent.id}`, from: prompt.id, to: agent.id, tone: agent.working ? "working" : settled ? "settled" : "structure" })
-  const children = unit.children.map((child) => ({ ...child, ...tasks.get(child.sessionID), sessionID: child.sessionID }))
+  const attached = attachedUnitTasks(input.units, input.tasks, index)
+  const children = [
+    ...unit.children.map((child) => ({ ...child, ...tasks.get(child.sessionID), sessionID: child.sessionID })),
+    ...attached,
+  ]
   const shown = children.slice(0, CANVAS.subagents)
   for (const task of shown) {
     const sheet: CanvasSheet = { id: placed.has(task.sessionID) ? `subagent:${unit.id}:${task.sessionID}` : `subagent:${task.sessionID}`, lane: "agents", kind: "subagent", unitID: unit.id, task, working: task.state === "running" && !waiting.has(task.sessionID) }
@@ -99,7 +145,7 @@ function unitLayout(input: CanvasInput, index: number, placed: ReadonlySet<strin
   const lanes = ([["prompt", [prompt]], ["agents", agents], ["artifacts", artifacts], ["gate", gates]] as const)
     .filter(([, sheets]) => sheets.length > 0)
     .map(([id, sheets]): CanvasLane => ({ id, sheets }))
-  return { lanes, links }
+  return { lanes, links, attached }
 }
 
 /** One prompt unit's role lanes on the continuous Board, keyed by its first resident message. */
@@ -122,6 +168,7 @@ export function boardLayout(input: CanvasInput): Board {
   const groups = input.units.map((unit, index): BoardGroup & { readonly links: readonly CanvasLink[] } => {
     const layout = unitLayout(input, index, placed)
     for (const child of unit.children) placed.add(child.sessionID)
+    for (const child of layout.attached) placed.add(child.sessionID)
     return { id: unit.id, unit, latest: index === input.units.length - 1, lanes: layout.lanes, links: layout.links }
   })
   const chronology = input.units.slice(1).map((unit, index): CanvasLink => ({ id: `chronology:${input.units[index]!.id}->${unit.id}`, from: `prompt:${input.units[index]!.id}`, to: `prompt:${unit.id}`, tone: "chronology" }))

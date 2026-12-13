@@ -1,6 +1,6 @@
 import { formatPartDuration, toolElapsed, toolTone, type AssistantPart, type RemoteMessageView } from "../projection"
 import { toolDisplayName } from "../presentation/tool-display"
-import type { BoardChanges, BoardGate, BoardTask } from "./board-model"
+import { attachedUnitTasks, type BoardChanges, type BoardGate, type BoardTask } from "./board-model"
 import { isProcessPart, type PromptUnit } from "./prompt-units"
 
 export type LaneState = "interrupted" | "running" | "done" | "failed" | "waiting"
@@ -133,10 +133,40 @@ function rawEvents(input: SwimlaneInput, messages: readonly RemoteMessageView[])
 export function swimlanes(input: SwimlaneInput): Swimlanes {
   const byID = new Map(input.messages.map((message) => [message.id, message] as const))
   const newest = input.units.at(-1)
-  const events = input.units.flatMap((unit) => {
+  const events = input.units.flatMap((unit, index) => {
     const messages = unit.messageIDs.flatMap((id) => byID.get(id) ?? [])
+    const attached = attachedUnitTasks(input.units, input.tasks, index).flatMap((task): readonly Raw[] => {
+      const state = taskState(task.state, "running")
+      const agent = task.agent ?? "subagent"
+      const fork: Raw = {
+        id: `fork:${task.sessionID}`,
+        kind: "fork",
+        label: `Delegated to ${agent}`,
+        ...(task.description === undefined ? {} : { summary: task.description }),
+        state,
+        sessionID: task.sessionID,
+        child: task.sessionID,
+        ...(task.startedAt === undefined ? {} : { time: task.startedAt }),
+      }
+      const settled = state === "done" || state === "failed"
+      return settled
+        ? [
+            fork,
+            {
+              id: `merge:${task.sessionID}`,
+              kind: "merge",
+              label: state === "failed" ? `${agent} failed` : `${agent} returned`,
+              ...(task.description === undefined ? {} : { summary: task.description }),
+              state,
+              sessionID: task.sessionID,
+              child: task.sessionID,
+              ...(task.updatedAt === undefined ? {} : { time: task.updatedAt }),
+            },
+          ]
+        : [fork]
+    })
     let time = 0
-    const ordered = rawEvents(input, messages).map((event) => {
+    const ordered = [...attached, ...rawEvents(input, messages)].map((event) => {
       time = event.time ?? time
       return { event, time }
     }).toSorted((left, right) => left.time - right.time)

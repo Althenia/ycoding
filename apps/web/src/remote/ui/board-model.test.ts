@@ -195,6 +195,22 @@ describe("continuous board", () => {
     expect(canvasWires(board, new Map([["prompt:u1", clear.get("prompt:u1")!]])).some((wire) => wire.tone === "chronology")).toBe(false)
   })
 
+  test("retains active and newly settled pre-compaction subagents when the launch tool is outside the resident window", () => {
+    const compacted = unit(1, { promptID: undefined, prompt: undefined, status: "running", started: 2_000 })
+    const tasks = [
+      { sessionID: "ses_r1", agent: "zeus", description: "Worker 1", state: "running", startedAt: 400, updatedAt: 500 },
+      { sessionID: "ses_r2", agent: "occam", description: "Worker 2", state: "waiting", startedAt: 410, updatedAt: 510 },
+      { sessionID: "ses_done_after", agent: "zeus", description: "Settled after", state: "completed", startedAt: 420, updatedAt: 2_200 },
+      { sessionID: "ses_old", agent: "zeus", description: "Old", state: "completed", startedAt: 100, updatedAt: 200 },
+    ]
+    const gates = [{ key: "q1", kind: "question", title: "Subagent question", sessionID: "ses_r2" }]
+    const board = boardLayout(input([compacted], { tasks, gates }))
+    const agents = board.groups[0]!.lanes.find((lane) => lane.id === "agents")!.sheets
+    const subagents = agents.flatMap((sheet) => sheet.kind === "subagent" ? [sheet.task.sessionID] : [])
+    expect(subagents).toEqual(["ses_r1", "ses_r2", "ses_done_after"])
+    expect(board.links).toContainEqual({ id: "link:gate:q1->subagent:ses_r2", from: "gate:q1", to: "subagent:ses_r2", tone: "pending" })
+  })
+
   test("arrow travel continues from one unit's lane into the neighbouring unit", () => {
     const board = boardLayout(input([unit(1, { children: [{ sessionID: "a" }] }), unit(2)]))
     expect(boardNeighbor(board, "subagent:a", "down")).toBe("agent:u2")
