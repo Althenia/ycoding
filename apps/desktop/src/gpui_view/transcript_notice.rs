@@ -27,13 +27,6 @@ pub(super) fn window_floor(messages: &[ui::Message], has_older_history: bool) ->
     None
 }
 
-pub(super) fn placements<'a>(
-    messages: &[ui::Message],
-    records: &'a [TranscriptNotice],
-) -> Vec<Vec<&'a TranscriptNotice>> {
-    placements_with_floor(messages, records, None)
-}
-
 pub(super) fn placements_with_floor<'a>(
     messages: &[ui::Message],
     records: &'a [TranscriptNotice],
@@ -361,7 +354,7 @@ mod tests {
             json!({"id":"before-last-message","created":35}),
         ];
         let rows = rows.map(TranscriptNotice::Recall);
-        let groups = placements(&messages, &rows)
+        let groups = placements_with_floor(&messages, &rows, None)
             .into_iter()
             .map(|records| {
                 records

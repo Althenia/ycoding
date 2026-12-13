@@ -195,8 +195,7 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
 fn entries<'a>(
     messages: &'a [ui::Message],
     units: &'a [Unit],
-    notices: &'a [ui::TranscriptNotice],
-    has_older_history: bool,
+    slots: &[Vec<&'a ui::TranscriptNotice>],
     presentation: Presentation,
     gates: &[&'a ui::PendingRequest],
     details_all: bool,
@@ -208,8 +207,6 @@ fn entries<'a>(
         grouping: Grouping::Separate,
         ..presentation
     };
-    let floor = transcript_notice::window_floor(messages, has_older_history);
-    let slots = transcript_notice::placements_with_floor(messages, notices, floor);
     let mut unit_of: std::collections::HashMap<&'a str, &'a Unit> =
         std::collections::HashMap::new();
     let mut final_text: std::collections::HashMap<&'a str, (&'a str, usize)> =
@@ -1039,7 +1036,7 @@ impl RenderOnce for InkChip {
                 )
             });
         let error_preview = (failed && !open)
-            .then(|| self.tool.item.error.as_ref())
+            .then_some(self.tool.item.error.as_ref())
             .flatten()
             .map(|error| {
                 let id = format!("{}-error", self.id);
@@ -1311,11 +1308,12 @@ pub fn focus_sheet(
             && state.chat.selected_session.as_deref() == Some(&history.page.session)
             && history.page.before.is_some()
     });
+    let floor = transcript_notice::window_floor(values, has_older_history);
+    let slots = transcript_notice::placements_with_floor(values, records, floor);
     let mut list = entries(
         values,
         units,
-        records,
-        has_older_history,
+        &slots,
         presentation,
         &gates,
         details_all,

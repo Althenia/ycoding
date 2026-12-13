@@ -158,7 +158,7 @@
 .project-sheet .overlay__close { margin-inline-start:0; }
 .project-sheet .overlay__body { padding:0; display:grid; min-block-size:0; overflow:hidden; }
 .project-sheet .project-panel { max-block-size:75dvh; border-inline-start:0; background:var(--yc-plane-sheet); }
-.project-sheet__handle { inline-size:2.25rem; block-size:0.25rem; margin:var(--yc-space-2) auto 0; border-radius:var(--yc-radius-pill); background:var(--yc-line-subtle); }
+.project-sheet__handle { inline-size:2.25rem; block-size:0.25rem; margin:var(--yc-space-2) auto 0; border-radius:var(--yc-radius-detail); background:var(--yc-line-subtle); }
 .project-event { display:grid; grid-template-columns:auto minmax(0,1fr) auto; grid-template-areas:"glyph heading open" "excerpt excerpt excerpt"; align-items:start; column-gap:var(--yc-space-2); row-gap:var(--yc-space-1); min-inline-size:0; padding:var(--yc-space-2) var(--yc-space-3); background:var(--yc-plane-recess); border:0; border-radius:var(--yc-radius-control); font-size:var(--yc-size-xs); line-height:var(--yc-leading-xs); }
 .project-event__glyph { grid-area:glyph; display:inline-flex; color:var(--yc-note-ink); }
 .project-event[data-event="completed"] .project-event__glyph { color:var(--yc-accent-ink); }

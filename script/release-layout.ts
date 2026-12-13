@@ -10,7 +10,7 @@ export const interactionExtensionFiles = [
 export const interactionChromeHostExecutable = "ycoding-chrome-host"
 export const interactionChromeHostIdentifier = "app.ycoding.chrome-host"
 export const interactionChromeHostManifest = "com.ycoding.extension"
-export const interactionChromeHostManifestDescription = "Reports the local YCoding service address to the YCoding Interaction extension"
+export const interactionChromeHostManifestDescription = "Discovers YCoding and pairs a Chrome profile on Connect"
 export const interactionChromeHostOrigins = ["chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/"]
 export const interactionApplication = {
   name: "YCoding Interaction.app",

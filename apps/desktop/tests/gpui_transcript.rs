@@ -928,7 +928,7 @@ fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
         session,
         interaction: ui,
         saved: output,
-        details: false,
+        ..Default::default()
     });
     cx.run_until_parked();
     for (_, bytes) in images {
