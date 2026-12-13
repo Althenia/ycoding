@@ -171,17 +171,13 @@ struct Platforms {
     macos: Option<Arc<macos::Adapter>>,
     macos_probe: Option<MacosProbe>,
     profiles: std::path::PathBuf,
-    confirm_chrome: Option<chrome::Confirm>,
     chrome: Option<Arc<chrome::Transport>>,
 }
 impl Platforms {
-    fn sync_probe_result(&mut self) {
-        if self.confirm_chrome.is_none()
-            && let Some(probe) = &self.macos_probe
-            && *probe.ready.borrow() == Some(true)
-        {
-            self.confirm_chrome = self.macos.as_ref().map(|m| m.profile_confirmation());
-        }
+    fn chrome_ready(&self) -> bool {
+        self.macos_probe
+            .as_ref()
+            .is_some_and(|probe| *probe.ready.borrow() == Some(true))
     }
 }
 struct Cleanup {
@@ -259,7 +255,6 @@ impl Authority {
             macos,
             macos_probe,
             profiles,
-            confirm_chrome: None,
             chrome: None,
         });
         Ok(())
@@ -279,11 +274,10 @@ impl Authority {
                 Err(Error("origin_changed"))
             };
         }
-        platforms.sync_probe_result();
-        let Some(confirm) = platforms.confirm_chrome.clone() else {
+        if !platforms.chrome_ready() {
             return Ok(None);
-        };
-        let chrome = chrome::Transport::new(self, origin, platforms.profiles.clone(), confirm)?;
+        }
+        let chrome = chrome::Transport::new(self, origin, platforms.profiles.clone())?;
         platforms.chrome = Some(chrome.clone());
         Ok(Some(chrome))
     }
@@ -303,10 +297,8 @@ impl Authority {
                     Err(Error("origin_changed"))
                 };
             }
-            platforms.sync_probe_result();
-            if let Some(confirm) = platforms.confirm_chrome.clone() {
-                let chrome =
-                    chrome::Transport::new(self, origin, platforms.profiles.clone(), confirm)?;
+            if platforms.chrome_ready() {
+                let chrome = chrome::Transport::new(self, origin, platforms.profiles.clone())?;
                 platforms.chrome = Some(chrome.clone());
                 return Ok(Some(chrome));
             }

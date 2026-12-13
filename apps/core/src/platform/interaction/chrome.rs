@@ -10,7 +10,7 @@ use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::pin,
     sync::{
         Arc, Mutex, Weak,
@@ -23,7 +23,6 @@ use url::Url;
 const HANDSHAKE_VERSION: u8 = 2;
 pub const CONNECT_PATH: &str = "/api/interaction/chrome/connect";
 pub const EXTENSION_ID: &str = "gdhiogddidamidlaagllklagfnghpjmn";
-pub type Confirm = Arc<dyn Fn(Value, watch::Receiver<bool>) -> Future<'static, bool> + Send + Sync>;
 pub struct Peer {
     pub url: String,
     pub origin: String,
@@ -35,7 +34,6 @@ pub struct Transport {
     authority: Weak<Authority>,
     origin: String,
     profiles: Profiles,
-    confirm: Confirm,
     current: Mutex<Option<Weak<Connection>>>,
     peers: Mutex<Vec<Weak<Connection>>>,
     enrolling: AtomicBool,
@@ -81,7 +79,6 @@ impl Transport {
         authority: &Arc<Authority>,
         origin: &str,
         profiles: PathBuf,
-        confirm: Confirm,
     ) -> Result<Arc<Self>, Error> {
         let url = Url::parse(origin).map_err(|_| Error("not_loopback"))?;
         if url.scheme() != "http"
@@ -102,7 +99,6 @@ impl Transport {
                 path: profiles,
                 serial: maitake_sync::Mutex::new(()),
             },
-            confirm,
             current: Mutex::new(None),
             peers: Mutex::new(vec![]),
             enrolling: AtomicBool::new(false),
@@ -183,11 +179,71 @@ impl Drop for Transport {
         self.close();
     }
 }
+const PAIRING_FILE: &str = "interaction-chrome-pairing.json";
+
+pub fn issue_pairing(state: &Path, origin: &str, pid: u32) -> Result<String, Error> {
+    use std::io::Write;
+    let id = secret_value()?;
+    let staged = state.join(format!("interaction-pairing-{}.tmp", uuid()?));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged).map_err(|_| Error("pairing"))?;
+    let record = json!({"digest":hash(&id),"origin":origin,"pid":pid,"expires":now()+30_000});
+    if file
+        .write_all(record.to_string().as_bytes())
+        .and_then(|_| std::fs::rename(&staged, state.join(PAIRING_FILE)))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(staged);
+        return Err(Error("pairing"));
+    }
+    Ok(id)
+}
+
 struct Profiles {
     path: PathBuf,
     serial: maitake_sync::Mutex<()>,
 }
 impl Profiles {
+    async fn consume_pairing(&self, id: &str, origin: &str) -> bool {
+        let Some(state) = self.path.parent() else {
+            return false;
+        };
+        let path = state.join(PAIRING_FILE);
+        let Ok(bytes) = crate::exec::fs::read(&path).await else {
+            return false;
+        };
+        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        let valid = |record: &Value| {
+            let time = now();
+            record["pid"] == std::process::id()
+                && record["origin"] == origin
+                && record["expires"]
+                    .as_u64()
+                    .is_some_and(|end| end > time && end - time <= 30_000)
+                && constant_equal(text(record, "digest").as_bytes(), hash(id).as_bytes())
+        };
+        if !valid(&record) {
+            return false;
+        }
+        let Ok(token) = uuid() else { return false };
+        let claimed = state.join(format!("interaction-pairing-{token}.claimed"));
+        if crate::exec::fs::rename(&path, &claimed).await.is_err() {
+            return false;
+        }
+        let matches = crate::exec::fs::read(&claimed)
+            .await
+            .is_ok_and(|content| content == bytes);
+        crate::exec::fs::remove_file(claimed).await.is_ok() && matches && valid(&record)
+    }
+
     async fn read(&self) -> Result<Vec<Value>, Error> {
         match crate::exec::fs::read(&self.path).await {
             Ok(bytes) => {
@@ -380,15 +436,10 @@ impl Connection {
                     return Ok(());
                 }
                 let _enrolling = Enrolling(&transport.enrolling);
-                let allowed = crate::exec::timeout(
-                    Duration::from_secs(75),
-                    (transport.confirm)(
-                        json!({"profileLabel":label,"matchCode":match_code(id)}),
-                        self.cancel.subscribe(),
-                    ),
-                )
-                .await
-                .unwrap_or(false);
+                let allowed = transport
+                    .profiles
+                    .consume_pairing(id, &transport.origin)
+                    .await;
                 if !allowed || self.ended.load(Ordering::Acquire) {
                     self.disconnect(4401);
                     return Ok(());
@@ -952,21 +1003,6 @@ fn constant_equal(a: &[u8], b: &[u8]) -> bool {
             .fold(0u8, |difference, (a, b)| difference | (a ^ b))
             == 0
 }
-pub fn match_code(profile_id: &str) -> String {
-    let hash = digest(
-        &SHA256,
-        format!("ycoding-chrome-profile:{profile_id}").as_bytes(),
-    );
-    let bits = hash.as_ref()[..5]
-        .iter()
-        .fold(0u64, |v, b| (v << 8) | u64::from(*b));
-    let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let code = (0..8)
-        .map(|i| alphabet[((bits >> (35 - i * 5)) & 31) as usize] as char)
-        .collect::<String>();
-    format!("{}-{}", &code[..4], &code[4..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::valid_profile_label;

@@ -56,7 +56,7 @@ fn synthetic_helper(directory: &Path, ready: bool) -> Arc<macos::Adapter> {
         r#"#!/bin/sh
 while IFS= read -r line; do
     case "$line" in *'"operation":"hello"'*) ;; *) exit 1;; esac
-    case "$line" in *'"version":2'*) ;; *) exit 1;; esac
+    case "$line" in *'"version":3'*) ;; *) exit 1;; esac
     id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     generation=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"generation":"\([^"]*\)".*/\1/p')
     : > "${0%/*}/hello-received" || exit 1
@@ -252,4 +252,90 @@ async fn absent_native_helper_never_grants_isolated_consent() {
     assert!(status.get("generation").is_none());
     assert!(changed.is_empty());
     authority.shutdown().await.unwrap();
+}
+#[cfg(unix)]
+#[compio::test]
+async fn chrome_socket_pairs_once_through_the_native_host_without_a_second_prompt() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    use ycoding_core::{platform::interaction::from_domain, ycoding_schema::parse_json};
+    let directory = std::env::temp_dir().join(format!(
+        "interaction-pair-{}",
+        ycoding_core::meeting::store::uuid().unwrap()
+    ));
+    let helper = synthetic_helper(&directory, true);
+    let state = directory.join("ycoding");
+    std::fs::create_dir(&state).unwrap();
+    let authority = Authority::new(Options::default());
+    authority
+        .mount_platforms(Some(helper), state.join("interaction-chrome-profiles.json"))
+        .await
+        .unwrap();
+    let mut services = support::services(LocalAuth::disabled(), true);
+    services.core.as_mut().unwrap().interaction = Some(authority.clone());
+    let server = support::start(services, standard().unwrap()).await;
+    let address = server.address();
+    let temp = directory.clone();
+    let profile = ycoding_core::exec::spawn_blocking(move || {
+        std::fs::write(
+            state.join(ycoding_runtime::launch::CHROME_DISCOVERY_FILENAME),
+            format!(
+                r#"{{"address":"http://{address}","channel":"latest","pid":{}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let mut host = Command::new(env!("CARGO_BIN_EXE_ycoding-chrome-host"))
+            .arg(format!("chrome-extension://{}/", chrome::EXTENSION_ID))
+            .env("XDG_STATE_HOME", temp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = br#"{"method":"profile.connect"}"#;
+        let mut input = host.stdin.take().unwrap();
+        input
+            .write_all(&(request.len() as u32).to_le_bytes())
+            .unwrap();
+        input.write_all(request).unwrap();
+        drop(input);
+        let output = host.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let bytes = output.stdout;
+        assert_eq!(
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
+            bytes.len() - 4
+        );
+        let reply =
+            from_domain(&parse_json(std::str::from_utf8(&bytes[4..]).unwrap()).unwrap()).unwrap();
+        assert_eq!(reply["address"], format!("http://{address}"));
+        reply["profileID"].as_str().unwrap().to_owned()
+    })
+    .await
+    .unwrap();
+    let mut request = format!("ws://{address}{}", chrome::CONNECT_PATH)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "origin",
+        format!("chrome-extension://{}", chrome::EXTENSION_ID)
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    socket.send(Message::Text(format!(r#"{{"type":"enroll","version":2,"profileID":"{profile}","profileLabel":"Synthetic Chrome"}}"#).into())).await.unwrap();
+    let message = ycoding_core::exec::timeout(support::WAIT, socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reply = from_domain(&parse_json(message.to_text().unwrap()).unwrap()).unwrap();
+    assert_eq!(reply["type"], "authenticated");
+    assert_eq!(reply["credential"].as_str().unwrap().len(), 43);
+    drop(socket);
+    server.shutdown().await.unwrap();
+    authority.shutdown().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
 }

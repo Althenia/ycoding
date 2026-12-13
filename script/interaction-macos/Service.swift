@@ -5,7 +5,7 @@ import LocalAuthentication
 private let frameLimit = 1_048_576
 
 private enum Operation: String, Decodable, Sendable {
-    case hello, inventory, choose, attach, authorize, confirmIsolated, bindIsolated, confirmChromeProfile
+    case hello, inventory, choose, attach, authorize, confirmIsolated, bindIsolated
     case observe, perform, preview, resume, detach
 }
 
@@ -29,7 +29,6 @@ private struct Command: Decodable, Sendable {
     let isolated: IsolatedConsentRequest?
     let candidateID: UUID?
     let choices: WindowChoiceRequest?
-    let profile: ChromeProfileRequest?
 }
 
 private enum Consent: String, Encodable {
@@ -163,7 +162,6 @@ private final class Service {
     private var chooserUsed = false
     private var choosing = false
     private var attached = false
-    private var profileUsed = false
 
     init(fence: InteractionFence, output: Output) {
         self.fence = fence
@@ -172,7 +170,7 @@ private final class Service {
 
     func accept(_ command: Command) async {
         do {
-            if profileUsed || choosing
+            if choosing
                 || isolatedChannel && command.operation != .confirmIsolated && command.operation != .bindIsolated {
                 throw Refusal.invalidRequest
             }
@@ -205,11 +203,6 @@ private final class Service {
                     throw Refusal.notAuthorized
                 }
                 output.send(Response(id: command.id, generation: command.generation, state: "ok", lease: lease, candidateID: candidateID))
-            case .confirmChromeProfile:
-                guard !chooserUsed, !attached, binding == nil else { throw Refusal.invalidRequest }
-                profileUsed = true
-                let consent = await confirmProfile(command.profile)
-                output.send(Response(id: command.id, generation: command.generation, state: "ok", consent: consent))
             case .resume:
                 guard let lease = command.lease, let active = binding, active.lease == lease, active.generation == command.generation,
                       active.panel.visible else { throw Refusal.stopped }
@@ -277,13 +270,6 @@ private final class Service {
         active.watch.reset()
         active.panel.resume()
         output.send(Response(generation: active.generation, state: "resumed", lease: lease))
-    }
-
-    private func confirmProfile(_ request: ChromeProfileRequest?) async -> Consent {
-        guard let request, binding == nil, context == nil, WindowHost.awake(),
-              request.valid(now: Int64(Date.now.timeIntervalSince1970 * 1000)),
-              let panel = ChromeProfilePanel(request), await panel.decide(), WindowHost.awake() else { return .denied }
-        return .approved
     }
 
     private func choose(_ request: WindowChoiceRequest?) async -> UUID? {

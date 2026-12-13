@@ -42,7 +42,7 @@ A pause that occurs before dispatch leaves the window untouched. A `foreground_r
 
 ### Chrome profile consent
 
-First-time authorization of a Chrome profile uses the profile confirmation (`profile_confirmation`, `apps/core/src/platform/interaction/macos.rs`), which sends the helper request `confirmChromeProfile` with the profile label and match code. It opens a one-shot helper connection that shows a non-activating **YCoding Chrome Profile** panel on every Space with the profile label and the match code the extension popup shows. The profile label must be 1–128 characters with no control or format characters and no surrounding spaces; the match code must be 4–32 ASCII letters, digits, or hyphens. Invalid values return `false` without starting the helper. Allow has no keyboard shortcut and counts only while the panel is visible on screen. Deny, closing the panel, the 60-second deadline, an aborted signal, helper exit, and any malformed reply all return `false`.
+[Chrome profile pairing](./browser-extension.md#connect-chrome) uses the extension popup and the native messaging host. The window helper does not ask for a second profile approval.
 
 ## Supported capabilities
 

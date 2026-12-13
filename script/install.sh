@@ -316,7 +316,7 @@ register_chrome_host_profile() {
   fi
   if ! printf '%s\n' "{
   \"name\": \"com.ycoding.extension\",
-  \"description\": \"Reports the local YCoding service address to the YCoding Interaction extension\",
+  \"description\": \"Discovers YCoding and pairs a Chrome profile on Connect\",
   \"path\": \"$2\",
   \"type\": \"stdio\",
   \"allowed_origins\": [\"chrome-extension://gdhiogddidamidlaagllklagfnghpjmn/\"]

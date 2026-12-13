@@ -4,19 +4,19 @@
 
 ## Owns
 
-- Profile pairing from the browser side: random profile ID, match code, stored credential, reconnect and `4401`/`4409` close handling ([Connect Chrome](../../docs/browser-extension.md#connect-chrome), [`specs/interaction.md`](../../specs/interaction.md)).
+- Profile pairing from the browser side: native-issued profile ID, stored credential, reconnect and `4401`/`4409` close handling ([Connect Chrome](../../docs/browser-extension.md#connect-chrome), [`specs/interaction.md`](../../specs/interaction.md)).
 - Tab inventory, attach, observe, perform, preview, run, resume and detach for one granted tab, plus the favicon, badge and `YCoding control` group markers.
 - The popup, the 340px mini panel and their visual rules in [`DESIGN.md`](./DESIGN.md).
 
-It does not own consent, grants, permissions or enrollment authority (the signed macOS helper and `apps/core/src/platform/interaction`), the stored profile digests (`apps/runtime`), or the older `browser.*` bridge ([`../chrome`](../chrome/AGENTS.md)).
+It does not own consent, grants, permissions or enrollment authority (the Chrome native host, signed macOS helper and `apps/core/src/platform/interaction`), the stored profile digests (`apps/runtime`), or the older `browser.*` bridge ([`../chrome`](../chrome/AGENTS.md)).
 
 ## Layout
 
 | Path | Responsibility |
 | --- | --- |
 | `manifest.json` | Permissions (`alarms`, `debugger`, `nativeMessaging`, `storage`, `tabs`, `tabGroups`), `http://127.0.0.1/*` only, `incognito: not_allowed`, CSP with `connect-src ws://127.0.0.1:*`. |
-| `service-worker.js` | Socket to `/api/interaction/chrome/connect` on the loopback service, pairing and match code, reconnect alarm and backoff, Chrome event listeners, request routing, the `safeCodes` error vocabulary. |
-| `discovery.js` | Short-lived, coalesced `service.address` lookups to the `com.ycoding.extension` native host; anything else discovers nothing. |
+| `service-worker.js` | Socket to `/api/interaction/chrome/connect` on the loopback service, one-click pairing, reconnect alarm and backoff, Chrome event listeners, request routing, the `safeCodes` error vocabulary. |
+| `discovery.js` | Coalesced `service.address` lookups and explicit `profile.connect` calls to the `com.ycoding.extension` native host. |
 | `controller.js` | Grant lifecycle: approval, leases, pause, resume, stop, revocation; `ChromeFault` codes; `storedLink` validation. |
 | `kernel.js` | Every debugger command and tab-group mutation; the `scriptMethods` allowlist; marker and group commands. |
 | `page.js` | Functions injected into the page: marker `MARK`, accessibility tree projection, preview frames. |
@@ -34,10 +34,10 @@ It does not own consent, grants, permissions or enrollment authority (the signed
 - Stop revokes action admission before it waits for Chrome cleanup. Cleanup is confirmed (favicon, badge, group) or reported as not confirmed; never report success on an unconfirmed detach.
 - Never move a tab out of a user-owned group, activate a tab, focus a window or raise Chrome. Check the exact inactive tab at dispatch, including after asynchronous setup. A selected tab pauses with `user_takeover`; keep Resume and Stop available after the user switches away. A JavaScript dialog pauses control and is answered only by the person.
 - Error codes sent to the service come from `safeCodes` in `service-worker.js`; any other failure becomes `unavailable`. Send no page text, URL queries or credentials in an error.
-- The popup shows the match code and local address before Connect; secondary help stays keyboard reachable. Visual values live in `DESIGN.md` first, then in CSS, and `test/design-md.test.js` enforces both directions.
+- Only a trusted Connect click in the popup starts pairing. Do not ask for or display an address or match code. Visual values live in `DESIGN.md` first, then in CSS, and `test/design-md.test.js` enforces both directions.
 - `service-worker.js` is bundled by `script/chrome-extension.ts` from its imports. A new static file (HTML, CSS, icon) must be added to `interactionExtensionFiles` in `script/release-layout.ts`, which `script/install.test.ts` asserts against the installed folder.
 - The wire to the service is defined in `specs/interaction.md` and `apps/core/src/platform/interaction`; change both sides in one change.
-- Discovery refreshes automatic links on reconnect, preserves manual pins and bound channels, and never pairs. The native host name, its single method and the reply shape are shared with `apps/runtime/src/bin/ycoding-chrome-host.rs` and the manifest `script/install.sh` registers; change all three in one change.
+- Discovery refreshes automatic links on reconnect, preserves bound channels, and never pairs. The native host name, its methods and the reply shape are shared with `apps/runtime/src/bin/ycoding-chrome-host.rs` and the manifest `script/install.sh` registers; change all three in one change.
 
 ## Changing it
 

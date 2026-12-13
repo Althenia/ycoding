@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU16, Ordering},
     },
     time::Duration,
@@ -30,20 +30,8 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
     ));
     let profiles = directory.join("profiles.json");
     let authority = Authority::new(Options::default());
-    let confirmations = Arc::new(Mutex::new(Vec::new()));
-    let transport = Transport::new(
-        &authority,
-        "http://127.0.0.1:32123",
-        profiles.clone(),
-        Arc::new({
-            let confirmations = confirmations.clone();
-            move |profile, _| {
-                confirmations.lock().unwrap().push(profile);
-                Box::pin(async { true })
-            }
-        }),
-    )
-    .unwrap();
+    let origin = "http://127.0.0.1:32123";
+    let transport = Transport::new(&authority, origin, profiles.clone()).unwrap();
     assert!(!transport.admit(
         CONNECT_PATH,
         &format!("chrome-extension://{EXTENSION_ID}"),
@@ -72,21 +60,28 @@ async fn enrolled_extension_is_confined_to_the_consented_lease_and_pauses_on_foc
     let (old, _old_receive, rejected) = connect();
     old.receive(&json!({"type":"enroll","version":1,"profileID":"P".repeat(43),"profileLabel":"Chrome 152"}).to_string()).await;
     assert_eq!(rejected.load(Ordering::SeqCst), 1008);
-    assert!(confirmations.lock().unwrap().is_empty());
     old.shutdown().await.unwrap();
+    let (unpaired, _, refused) = connect();
+    unpaired.receive(&json!({"type":"enroll","version":2,"profileID":"X".repeat(43),"profileLabel":"Chrome 152"}).to_string()).await;
+    assert_eq!(refused.load(Ordering::SeqCst), 4401);
+    unpaired.shutdown().await.unwrap();
+    std::fs::create_dir_all(&directory).unwrap();
+    let id = ycoding_core::platform::interaction::chrome::issue_pairing(
+        &directory,
+        origin,
+        std::process::id(),
+    )
+    .unwrap();
+    let frame =
+        json!({"type":"enroll","version":2,"profileID":id,"profileLabel":"Chrome 152"}).to_string();
     let (channel, receive, closed) = connect();
-    channel
-        .receive(
-            &json!({"type":"enroll","version":2,"profileID":"P".repeat(43),"profileLabel":"Chrome 152"})
-                .to_string(),
-        )
-        .await;
+    channel.receive(&frame).await;
     let authenticated = next(&receive, "authenticated").await;
-    assert_eq!(
-        *confirmations.lock().unwrap(),
-        [json!({"profileLabel":"Chrome 152","matchCode":"MPTP-QR4T"})]
-    );
     assert_eq!(authenticated["version"], 2);
+    let (replay, _, refused) = connect();
+    replay.receive(&frame).await;
+    assert_eq!(refused.load(Ordering::SeqCst), 4401);
+    replay.shutdown().await.unwrap();
     let stored = ycoding_core::exec::fs::read_to_string(&profiles)
         .await
         .unwrap();

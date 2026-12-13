@@ -1560,6 +1560,14 @@ mod tests {
         app.press(Key::PageDown, size);
         assert!(matches!(app.modal, Modal::Chrome(scroll) if scroll > 0));
         let last = text(&app);
+        let instructions = first
+            .iter()
+            .chain(&last)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(instructions.contains("automatically"));
+        assert!(!instructions.contains("Advanced") && !instructions.contains("match code"));
         assert!(last.iter().any(|line| line.contains("127.0.0.1")));
         assert!(
             last.iter()

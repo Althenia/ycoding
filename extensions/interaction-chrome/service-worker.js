@@ -1,11 +1,10 @@
-import { ChromeFault, createChromeController, storedLink, validAddress } from "./controller.js"
-import { createDiscovery } from "./discovery.js"
+import { ChromeFault, createChromeController, storedLink } from "./controller.js"
+import { createDiscovery, pair } from "./discovery.js"
 import { createChromeKernel } from "./kernel.js"
 
 const handshakeVersion = 2
 const maxFrame = 262_144
 const requestLimit = 2048
-const defaultAddress = "http://127.0.0.1:42188"
 const storageKey = "connection"
 const reconnectAlarm = "ycoding-reconnect"
 const retryDelays = [1000, 2000, 5000, 10_000, 20_000, 30_000]
@@ -27,7 +26,7 @@ let channel
 let status = "idle"
 let attempt = 0
 let retryTimer
-let matchCode
+let pairing = false
 let linkRevision = 0
 
 function code(error) {
@@ -42,19 +41,6 @@ async function load() {
 
 function save(value) {
   return api.storage.local.set({ [storageKey]: value })
-}
-
-function randomSecret() {
-  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
-    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")
-}
-
-async function profileMatchCode(profileID) {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`ycoding-chrome-profile:${profileID}`)))
-  const bits = digest.subarray(0, 5).reduce((value, byte) => value * 256n + BigInt(byte), 0n)
-  const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-  const text = Array.from({ length: 8 }, (_, index) => alphabet[Number((bits >> BigInt(35 - index * 5)) & 31n)]).join("")
-  return `${text.slice(0, 4)}-${text.slice(4)}`
 }
 
 function profileLabel() {
@@ -87,7 +73,7 @@ function open(service, first) {
   const current = { socket, first, service: { address, serviceChannel: service.serviceChannel }, ready: false, opened: false, seen: new Set() }
   channel = current
   status = first.type === "enroll" ? "enrolling" : first.type === "forget" ? "forgetting" : attempt ? "reconnecting" : "connecting"
-  current.timer = setTimeout(() => socket.close(), first.type === "enroll" ? 80_000 : 10_000)
+  current.timer = setTimeout(() => socket.close(), 10_000)
   socket.addEventListener("open", () => {
     current.opened = true
     send(current, { ...first, version: handshakeVersion })
@@ -115,8 +101,7 @@ async function closed(current, closeCode) {
     return retry()
   }
   if (current.first.type === "enroll" && !current.ready) {
-    matchCode = undefined
-    status = closeCode === closeBusy ? "busy" : current.opened ? "denied" : "offline"
+    status = closeCode === closeBusy ? "busy" : current.opened ? "denied" : "unavailable"
     return
   }
   if (closeCode === closeRejected) {
@@ -135,13 +120,6 @@ function retry() {
   attempt++
 }
 
-async function endpoint(saved, refresh) {
-  if (saved.serviceChannel === "manual") return saved
-  const service = await discover(refresh)
-  if (saved.serviceChannel && saved.serviceChannel !== service?.serviceChannel) return undefined
-  return service ?? saved
-}
-
 async function resume() {
   if (channel) return
   const revision = linkRevision
@@ -149,9 +127,9 @@ async function resume() {
   if (channel) return
   if (!saved.forget && (!saved.credential || !saved.profileID)) return
   if (!await api.alarms.get(reconnectAlarm)) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
-  const service = await endpoint(saved, true)
+  const service = await discover()
   if (channel || revision !== linkRevision) return
-  if (!validAddress(service?.address)) {
+  if (!service || saved.serviceChannel && saved.serviceChannel !== "manual" && saved.serviceChannel !== service.serviceChannel) {
     status = saved.forget ? "forgetting" : "offline"
     return retry()
   }
@@ -210,7 +188,6 @@ async function authenticated(current, frame) {
   }
   if (enrolling || current.first.type === "authenticate") {
     await save({ ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential })
-    matchCode = undefined
   }
   if (channel !== current) return
   current.ready = true
@@ -222,21 +199,27 @@ async function authenticated(current, frame) {
   if (enrolling) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
 }
 
-async function connect(address, manual) {
-  if (!validAddress(address)) throw new ChromeFault("invalid")
-  if (channel) return
-  const saved = await load()
-  if (saved.forget) throw new ChromeFault("busy")
-  if (saved.credential && saved.profileID) return resume()
-  const service = manual ? { address, serviceChannel: "manual" } : await discover(true) ?? { address }
-  if (channel) return
-  clearTimeout(retryTimer)
-  attempt = 0
-  const profileID = saved.address === service.address && saved.profileID ? saved.profileID : randomSecret()
-  await save({ ...service, profileID })
-  matchCode = await profileMatchCode(profileID)
-  if (channel) return
-  open(service, { type: "enroll", profileID, profileLabel: profileLabel() })
+async function connect() {
+  if (channel || pairing) return
+  pairing = true
+  const revision = linkRevision
+  try {
+    const saved = await load()
+    if (saved.forget) throw new ChromeFault("busy")
+    if (saved.credential) return await resume()
+    status = "enrolling"
+    const service = await pair(api)
+    if (channel || revision !== linkRevision) return
+    if (!service) {
+      status = "unavailable"
+      return
+    }
+    clearTimeout(retryTimer)
+    attempt = 0
+    open(service, { type: "enroll", profileID: service.profileID, profileLabel: profileLabel() })
+  } finally {
+    pairing = false
+  }
 }
 
 async function forget() {
@@ -244,7 +227,6 @@ async function forget() {
   const saved = await load()
   clearTimeout(retryTimer)
   attempt = 0
-  matchCode = undefined
   const current = channel
   channel = undefined
   clearTimeout(current?.timer)
@@ -272,7 +254,8 @@ async function openPanel(leaseID) {
 async function onLocal(message, page) {
   const current = channel
   if (message?.type === "connect") {
-    await connect(message.address, message.manual === true)
+    if (page !== "/popup.html") throw new ChromeFault("invalid")
+    await connect()
     return { status }
   }
   if (message?.type === "forget") {
@@ -305,8 +288,7 @@ async function onLocal(message, page) {
   const state = controller.localState(selection)
   if (message?.type === "status") {
     const saved = await load()
-    const service = channel?.service ?? await endpoint(saved, false)
-    return { status, matchCode, address: service?.address ?? saved.address ?? defaultAddress, authorized: !!saved.credential, ...state }
+    return { status, authorized: !!saved.credential, ...state }
   }
   if (!current?.ready) throw new ChromeFault("unavailable")
   if (message?.type === "approve") {

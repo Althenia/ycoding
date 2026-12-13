@@ -18,7 +18,7 @@
     <main id="deck-body" class="deck-body">
       <section id="connection" class="status-panel" aria-label="Connection status">
         <p id="status" class="status-value" role="status" aria-live="polite" data-state="waiting">Checking…</p>
-        <div id="match-code" class="match-code" hidden></div>
+        <p class="pair-note">YCoding finds the local service automatically. Tab control needs separate approval.</p>
         <button id="connect" type="button" class="btn btn--primary" hidden>Connect</button>
       </section>
       <section id="requests" class="deck-list" aria-label="Pending decisions" hidden></section>
@@ -26,16 +26,7 @@
       <p id="feedback" class="feedback" role="alert" hidden></p>
     </main>
     <footer class="deck-foot">
-      <details id="advanced">
-        <summary>Advanced</summary>
-        <div class="advanced-body">
-          <label class="field-label">
-            <span>Local service address</span>
-            <input name="address" type="url" value="http://127.0.0.1:42188" placeholder="http://127.0.0.1:42188" autocomplete="off" spellcheck="false">
-          </label>
-          <button id="forget" type="button" class="btn btn--secondary" hidden>Forget this profile</button>
-        </div>
-      </details>
+      <button id="forget" type="button" class="btn btn--ghost" hidden>Forget this profile</button>
       <button id="open-panel" type="button" class="btn btn--ghost" hidden>Mini panel</button>
     </footer>
     <script type="module" src="popup.js"></script>

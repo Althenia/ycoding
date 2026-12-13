@@ -1026,8 +1026,8 @@ pub(crate) fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Li
 
 const CHROME_CONNECTION: [&str; 4] = [
     "In chrome://extensions, turn on Developer mode and use Load unpacked to select ycoding-chrome-extension beside ycoding. Reload the extension after an update if it still shows the old popup.",
-    "Open the YCoding Interaction popup and choose Connect. When your Mac asks about this Chrome profile, check that it shows the same match code as the popup, then choose Allow. If YCoding listens on another local address, set it under Advanced first.",
-    "Chrome reconnects on its own after that. Use Forget this profile under Advanced in the popup to disconnect it.",
+    "Open the YCoding Interaction popup and choose Connect once. The extension finds YCoding automatically and pairs this Chrome profile.",
+    "Chrome reconnects on its own after that. Use Forget this profile in the popup to disconnect it.",
     "Connecting needs the signed macOS package with YCoding listening on 127.0.0.1. Session control and site access require separate approval.",
 ];
 

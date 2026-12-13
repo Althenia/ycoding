@@ -413,28 +413,6 @@ impl Adapter {
             false
         }
     }
-    pub fn profile_confirmation(self: &Arc<Self>) -> super::chrome::Confirm {
-        let weak = Arc::downgrade(self);
-        Arc::new(move |profile, cancel| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let Some(adapter) = weak.upgrade() else {
-                    return false;
-                };
-                let Ok(link) = adapter.start(cancel.clone()).await else {
-                    return false;
-                };
-                let mut profile = profile;
-                profile["expiresAt"] = json!(now() + 60000);
-                let result = link
-                    .request("confirmChromeProfile", json!({"profile":profile}), cancel)
-                    .await
-                    .is_ok_and(|r| r["consent"] == "approved");
-                link.close();
-                result && link.join().await.is_ok()
-            })
-        })
-    }
     async fn discard_offer(&self, candidate: &str) {
         let link = self
             .offers
@@ -1596,10 +1574,7 @@ impl Link {
             let mut life_fut = pin!(lifetime.wait_for(|v| *v).fuse());
             let mut timeout_fut = pin!(
                 crate::exec::sleep(Duration::from_secs(
-                    if matches!(
-                        operation,
-                        "choose" | "authorize" | "confirmChromeProfile" | "confirmIsolated"
-                    ) {
+                    if matches!(operation, "choose" | "authorize" | "confirmIsolated") {
                         60
                     } else {
                         10

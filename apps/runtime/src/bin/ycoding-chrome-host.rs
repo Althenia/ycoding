@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use ycoding_core::platform::interaction::chrome::{EXTENSION_ID, issue_pairing};
 use ycoding_core::resources::config::Roots;
 use ycoding_core::ycoding_schema::{
     JsonObject, JsonValue, LosslessString, parse_json, stringify_json,
@@ -17,6 +18,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> std::io::Result<()> {
+    if std::env::args().nth(1).as_deref() != Some(&format!("chrome-extension://{EXTENSION_ID}/")) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     while let Some(request) = read_message(&mut input)? {
@@ -33,13 +37,15 @@ fn answer(request: &[u8], resolve: impl Fn() -> Option<PathBuf>) -> String {
     let Ok(JsonValue::Object(object)) = parse_json(text) else {
         return unavailable();
     };
-    if string_value(&object, "method").as_deref() != Some(METHOD) {
-        return unavailable();
-    }
+    let connect = match string_value(&object, "method").as_deref() {
+        Some(METHOD) => false,
+        Some("profile.connect") => true,
+        _ => return unavailable(),
+    };
     let Some(file) = resolve() else {
         return unavailable();
     };
-    let Ok(text) = std::fs::read_to_string(file) else {
+    let Ok(text) = std::fs::read_to_string(&file) else {
         return unavailable();
     };
     let Ok(JsonValue::Object(record)) = parse_json(&text) else {
@@ -49,6 +55,24 @@ fn answer(request: &[u8], resolve: impl Fn() -> Option<PathBuf>) -> String {
         return unavailable();
     };
     let mut reply = JsonObject::new();
+    if connect {
+        let Some(JsonValue::Number(pid)) = record.get(&LosslessString::from("pid")) else {
+            return unavailable();
+        };
+        let Some(state) = file.parent() else {
+            return unavailable();
+        };
+        if *pid < 1.0 || *pid > u32::MAX as f64 || pid.fract() != 0.0 {
+            return unavailable();
+        }
+        let Ok(id) = issue_pairing(state, address.trim_end_matches('/'), *pid as u32) else {
+            return unavailable();
+        };
+        reply.insert(
+            LosslessString::from("profileID"),
+            JsonValue::String(LosslessString::from(id)),
+        );
+    }
     reply.insert(
         LosslessString::from("address"),
         JsonValue::String(LosslessString::from(address)),
@@ -191,11 +215,31 @@ mod tests {
                     LosslessString::from("channel"),
                     JsonValue::String(LosslessString::from(channel)),
                 );
+                object.insert(
+                    LosslessString::from("pid"),
+                    JsonValue::Number(std::process::id() as f64),
+                );
                 JsonValue::Object(object)
             }),
         )
         .unwrap();
         Box::new(move || Some(file.clone()))
+    }
+
+    #[test]
+    fn only_connect_issues_a_profile_id() {
+        let resolve = published("http://127.0.0.1:43094", "latest");
+        let discover = answer(request(METHOD).as_bytes(), &resolve);
+        assert!(!discover.contains("profileID"));
+        let connect = answer(request("profile.connect").as_bytes(), &resolve);
+        let JsonValue::Object(reply) = parse_json(&connect).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            string_value(&reply, "profileID").map(|id| id.len()),
+            Some(43)
+        );
+        std::fs::remove_dir_all(resolve().unwrap().parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -73,9 +73,7 @@ async function mountPopup(initial, next) {
     "#header-status",
     "#connection",
     "#status",
-    "#match-code",
     "#connect",
-    "input[name=address]",
     "#forget",
     "#open-panel",
     "#feedback",
@@ -84,8 +82,6 @@ async function mountPopup(initial, next) {
   ]
   for (const selector of selectors) nodes.set(selector, element())
   nodes.get("#header-status").hidden = true
-  nodes.get("input[name=address]").value = "http://127.0.0.1:42188"
-  nodes.get("#match-code").hidden = true
   nodes.get("#connect").hidden = true
   nodes.get("#forget").hidden = true
   nodes.get("#open-panel").hidden = true
@@ -153,11 +149,10 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#deck-body").hidden).toBe(true)
   })
 
-  test("real connected idle shows Connected pill in header, hides #deck-body, and removes dividers between header and Advanced", async () => {
+  test("real connected idle shows Connected pill in header, hides #deck-body, and removes dividers above profile controls", async () => {
     const { nodes } = await mountPopup({
       ok: true,
       status: "connected",
-      address: "http://127.0.0.1:42188",
       authorized: true,
       groupingUnavailable: false,
       pending: [],
@@ -171,7 +166,6 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#connection").hidden).toBe(true)
     expect(nodes.get("#deck-body").hidden).toBe(true)
     expect(nodes.get("#connect").hidden).toBe(true)
-    expect(nodes.get("#match-code").hidden).toBe(true)
     expect(nodes.get("#requests").hidden).toBe(true)
     expect(nodes.get("#active").hidden).toBe(true)
     expect(nodes.get("#feedback").hidden).toBe(true)
@@ -194,7 +188,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "connected",
-          address: "http://127.0.0.1:42188",
           authorized: true,
           groupingUnavailable: true,
           pending: [],
@@ -203,7 +196,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "connected",
-          address: "http://127.0.0.1:42188",
           authorized: true,
           groupingUnavailable: false,
           pending: [],
@@ -239,7 +231,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "idle",
-          address: "http://127.0.0.1:42188",
           authorized: false,
           groupingUnavailable: false,
           pending: [],
@@ -248,8 +239,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "enrolling",
-          matchCode: "JC4E-V103",
-          address: "http://127.0.0.1:42188",
           authorized: false,
           groupingUnavailable: false,
           pending: [],
@@ -268,14 +257,10 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(calls.filter((call) => call.type === "connect")).toHaveLength(0)
 
     await click("#connect", true)
-    expect(calls.filter((call) => call.type === "connect")).toEqual([
-      { type: "connect", address: "http://127.0.0.1:42188", windowId: 7 },
-    ])
+    expect(calls.filter((call) => call.type === "connect")).toEqual([{ type: "connect", windowId: 7 }])
     expect(nodes.get("#header-status").hidden).toBe(true)
-    expect(nodes.get("#status").textContent).toBe("Confirm on your Mac")
+    expect(nodes.get("#status").textContent).toBe("Connecting…")
     expect(nodes.get("#status").dataset.state).toBe("waiting")
-    expect(nodes.get("#match-code").hidden).toBe(false)
-    expect(nodes.get("#match-code").textContent).toBe("JC4E-V103")
     expect(nodes.get("#connect").hidden).toBe(true)
   })
 
@@ -287,7 +272,6 @@ describe("interaction-chrome popup states and contracts", () => {
     const { nodes } = await mountPopup({
       ok: true,
       status: state,
-      address: "http://127.0.0.1:42188",
       authorized: true,
       groupingUnavailable: false,
       pending: [],
@@ -297,22 +281,20 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#status").textContent).toBe(expected)
     expect(nodes.get("#status").dataset.state).toBe("waiting")
     expect(nodes.get("#connect").hidden).toBe(true)
-    expect(nodes.get("#match-code").hidden).toBe(true)
     expect(nodes.get("#requests").hidden).toBe(true)
     expect(nodes.get("#active").hidden).toBe(true)
     expect(nodes.get("#feedback").hidden).toBe(true)
   })
 
   test.each([
-    { state: "denied", expected: "This Mac did not allow the connection" },
-    { state: "rejected", expected: "This Chrome profile is no longer allowed. Connect to ask again." },
+    { state: "denied", expected: "Could not pair. Update YCoding and try again." },
+    { state: "rejected", expected: "Profile disconnected. Connect again to pair." },
     { state: "busy", expected: "Another Chrome profile is connected" },
     { state: "offline", expected: "YCoding is not reachable. Retrying…" },
   ])("error state $state sets error state, preserves full text, and offers Connect", async ({ state, expected }) => {
     const { nodes } = await mountPopup({
       ok: true,
       status: state,
-      address: "http://127.0.0.1:42188",
       authorized: state === "offline",
       groupingUnavailable: false,
       pending: [],
@@ -330,7 +312,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "connected",
-          address: "http://127.0.0.1:42188",
           authorized: true,
           groupingUnavailable: false,
           pending: [
@@ -350,7 +331,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "connected",
-          address: "http://127.0.0.1:42188",
           authorized: true,
           groupingUnavailable: false,
           pending: [],
@@ -367,7 +347,6 @@ describe("interaction-chrome popup states and contracts", () => {
         {
           ok: true,
           status: "connected",
-          address: "http://127.0.0.1:42188",
           authorized: true,
           groupingUnavailable: false,
           pending: [],
@@ -438,7 +417,7 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(nodes.get("#feedback").textContent).toBe("Control stopped. Chrome cleanup was not confirmed.")
   })
 
-  test("markup, CSS, and manifest keep full unwrapped status, collapsed Advanced, logical order, and embedded fonts", async () => {
+  test("markup, CSS, and manifest keep full unwrapped status, one-click pairing, logical order, and embedded fonts", async () => {
     const html = await Bun.file(new URL("../popup.html", import.meta.url)).text()
     const css = await Bun.file(new URL("../popup.css", import.meta.url)).text()
     const manifest = await Bun.file(new URL("../manifest.json", import.meta.url)).json()
@@ -450,15 +429,13 @@ describe("interaction-chrome popup states and contracts", () => {
     expect(html).toContain('role="status"')
     expect(html).toContain('id="feedback"')
     expect(html).toContain('role="alert"')
-    expect(html).toContain('<details id="advanced">')
-    expect(html).not.toMatch(/<details id="advanced"[^>]*\bopen\b/)
     expect(html.indexOf('id="status"')).toBeGreaterThan(html.indexOf('id="deck-body"'))
-    expect(html.indexOf('id="connect"')).toBeLessThan(html.indexOf('id="advanced"'))
+    expect(html).not.toMatch(/<input|match-code|Advanced|127\.0\.0\.1/)
+    expect(html).toContain("Tab control needs separate approval.")
 
     const styleRules = css.split("/* generated:fonts begin")[0]
     expect(styleRules).not.toMatch(/\.status-(?:pill|value)\s*\{[^}]*text-overflow:\s*ellipsis/)
     expect(styleRules).not.toMatch(/\.status-(?:pill|value)\s*\{[^}]*max-width:\s*150px/)
-    expect(styleRules).not.toMatch(/details#advanced\[open\]\s*\{[^}]*order:\s*2/)
     expect(styleRules).toContain(":focus-visible")
     expect(styleRules).toContain("prefers-color-scheme: dark")
     expect(styleRules).toContain("prefers-reduced-motion: reduce")
@@ -476,15 +453,4 @@ describe("interaction-chrome popup states and contracts", () => {
       "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src data:; connect-src ws://127.0.0.1:*; object-src 'none'",
     )
   })
-})
-
-
-test("follows the discovered port until the user edits the address", async () => {
-  const popup = await mountPopup([42188, 43094, 43095].map((port) => ({ ok: true, status: "idle", address: `http://127.0.0.1:${port}` })))
-  const address = popup.nodes.get("input[name=address]")
-  await popup.tick()
-  expect(address.value).toBe("http://127.0.0.1:43094")
-  address.value = "http://127.0.0.1:45678"
-  await popup.tick()
-  expect(address.value).toBe("http://127.0.0.1:45678")
 })

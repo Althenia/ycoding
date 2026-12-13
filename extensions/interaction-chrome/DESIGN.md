@@ -1,7 +1,7 @@
 ---
 version: alpha
 name: YCoding Chrome interaction
-description: Local approval, match-code pairing, target marking, mini panel, and Stop/Resume controls for Chrome interaction.
+description: Local approval, one-click pairing, target marking, mini panel, and Stop/Resume controls for Chrome interaction.
 surface: native
 extends: ../../DESIGN.md
 colors:
@@ -70,7 +70,7 @@ themes:
 
 ## Overview
 
-Use the extension popup to connect to the local YCoding service, verify first-time pairing with a match code, approve or reject tab control, pause/resume or stop active control, and open the compact mini panel. Keep pairing separate from target approval. Show every state (not connected, waiting for approval, connected idle, pending approval, active, paused with reason, and error) as explicit text.
+Use the extension popup to connect to the local YCoding service, pair the current Chrome profile with one click, approve or reject tab control, pause/resume or stop active control, and open the compact mini panel. Keep pairing separate from target approval. Show every state (not connected, waiting for approval, connected idle, pending approval, active, paused with reason, and error) as explicit text.
 
 ## Principles
 
@@ -84,9 +84,9 @@ Keep control local to the exact approved target. Make the control state visible 
 | I2 | approved | Stop MUST revoke action admission before waiting for Chrome cleanup. | `test/interaction-chrome-controller.test.js` |
 | I3 | approved | Each controlled tab MUST be in an expanded adapter-owned YCoding control group. The popup MUST name any move before approval; the adapter MUST NEVER move a tab out of a user-owned group. | `test/interaction-chrome-controller.test.js`; native Chrome acceptance |
 | I4 | approved | Extension toolbar and page icons MUST derive from `assets/brand/ycoding-icon.svg`. Idle icons (`icons/idle-16.png`, `32`, `48`, `128`) show the canonical rounded tile; active icons (`icons/active-16.png`, `32`) MUST add a geometric border and corner bullseye badge so active control is legible at 16px without relying on color alone. | review-only (Chrome for Testing render inspection) |
-| I5 | approved | First-time pairing MUST show `#match-code` in Geist Mono alongside `button#connect`, keeping `input[name=address]` (default `http://127.0.0.1:42188`) and `button#forget` inside collapsed `details#advanced`. | `test/popup.test.js`; Chrome for Testing render inspection |
+| I5 | approved | One `button#connect` click MUST pair the profile. Show no address, code or second confirmation. Keep `button#forget` directly accessible for paired profiles. | `test/popup.test.js`; Chrome for Testing render inspection |
 | I6 | approved | Paused control rows and the mini panel MUST state the pause reason in plain words, tell the user to switch tabs before resuming after takeover, and place `Resume` (`data-kind="resume"` / `#resume`) beside `Stop` (`data-kind="stop"` / `#stop`). | `test/popup.test.js`; Chrome for Testing render inspection |
-| I7 | approved | When connected without active control, the popup header MUST show `Connected` as a compact pill beside the title (`#header-status`) instead of a body banner; on real connected idle (connected with no pending requests, active controls, tab-group warnings, or feedback), `#deck-body` and both enclosing header/footer dividers MUST collapse with no filler or reserved height so `Advanced` directly follows the header. All other states MUST present full unwrapped status and the next available action in the primary body plane, and `popup.css` MUST match documented tokens. | `test/popup.test.js`, `test/design-md.test.js`; Chrome for Testing render inspection |
+| I7 | approved | When connected without active control, the popup header MUST show `Connected` as a compact pill beside the title (`#header-status`) instead of a body banner; on real connected idle (connected with no pending requests, active controls, tab-group warnings, or feedback), `#deck-body` and both enclosing header/footer dividers MUST collapse with no filler or reserved height so profile controls directly follow the header. All other states MUST present full unwrapped status and the next available action in the primary body plane, and `popup.css` MUST match documented tokens. | `test/popup.test.js`, `test/design-md.test.js`; Chrome for Testing render inspection |
 
 ## Colors
 
@@ -94,11 +94,11 @@ Use `chrome` for the header and footer deck bands, `canvas` for the main body, `
 
 ## Typography
 
-Use embedded Geist for interface text and embedded Geist Mono for the match code, local service address, and status badges. Keep Chrome-owned group labels and toolbar badge text in native typography.
+Use embedded Geist for interface text and embedded Geist Mono for compact status labels. Keep Chrome-owned group labels and toolbar badge text in native typography.
 
 ## Layout
 
-- **Signal Deck popup (`320px`)**: A `chrome` header band carries the 20px canonical YCoding icon, full title, and `#header-status` (`role="status"`, `aria-live="polite"`, `.status-pill` with a solid geometric dot) whenever connected without active control. The `canvas` primary body (`#deck-body`) stacks the `#connection` status surface (`#status` with `role="status"`, geometric non-color state indicator, full unwrapped copy, `#match-code`, and `button#connect`), conditional `#requests` (pending approvals and tab-group notices) and `#active` lists, and `#feedback` (`role="alert"`). Connected status stays in the header pill and does not repeat in `#deck-body` when pending requests, warnings, or feedback appear. Empty sections stay `hidden`; on connected idle (connected with no pending requests, active controls, tab-group warnings, or feedback), `#deck-body` is hidden and both enclosing header/footer dividers collapse with zero reserved height so `Advanced` directly follows the header. A `chrome` footer band houses collapsed `details#advanced` and `button#open-panel` in DOM order.
+- **Signal Deck popup (`320px`)**: The `chrome` band pairs the 20px brand mark and title with a compact connected pill. On connected idle collapse `#deck-body` and both dividers. In the footer, show Forget this profile and Mini panel only when available. Hide the empty footer.
 - **Mini panel (`340px`)**: A `chrome` header band carries `#session` and `#status`. The `canvas` body frames `img#frame` in a `field` viewport above an action row of `button#capture`, `button#resume` (hidden unless paused), and `button#stop`, followed by `#feedback`.
 - Wrap all status, target, reason, and error text within the container width. Keep all controls keyboard accessible with a 2px `primary` `:focus-visible` outline (`2px` offset), `44px` coarse-pointer targets, and `@media (forced-colors: active)` system colors.
 
@@ -110,7 +110,7 @@ Use `80ms` (`instant`) for button press feedback and `140ms` (`quick`) with `cub
 
 - **Icons (`icons/`)**: `idle-16/32/48/128.png` and `active-16/32.png` derived from `assets/brand/ycoding-icon.svg`; both `popup.html` and `panel.html` link `icons/idle-32.png` as favicon.
 - **Header connected pill (`#header-status`)**: Compact `.status-pill` (`data-state="connected"`) beside the title pairs a solid geometric dot with `Connected` on `active-bg`/`primary` whenever the profile is connected without active control. Hidden in disconnected, loading, pairing, error, active, and paused states.
-- **Primary status & connect (`#connection`)**: Full-width `#status` (`data-state="disconnected|waiting|active|paused|error"`) pairs a distinct geometric indicator (hollow ring, dashed pulse ring, solid dot, pause bars, or rotated error diamond) with unwrapped text. `button#connect` initiates pairing or reconnect. While waiting for Mac approval, `#match-code` displays the verification code in tracked Geist Mono inside a `field` card. `details#advanced` stays collapsed by default and reveals `input[name=address]` and `button#forget`.
+- **Primary status & connect (`#connection`)**: Center the disconnected status in 17px semibold Geist above a short `muted` explanation of automatic discovery and separate tab approval. Use a full-width `primary` Connect button with a 40px minimum height. Waiting, active, paused and error messages retain their geometric indicators and wrap without clipping.
 - **Pending approval rows (`#requests`)**: Each row names the target and proposed grouping (`Approve and group` / `Approve` with `data-kind="approve"`, and `Reject` with `data-kind="reject"`).
 - **Active & paused rows (`#active`)**: Active rows show the target label and `Stop control` (`data-kind="stop"`) beside `Take over`. Paused rows show the plain-word pause reason and `Resume` (`data-kind="resume"`) beside `Stop control`.
 - **Mini panel (`panel.html`)**: Shows `#session`, `#status`, live `img#frame`, `button#capture`, `button#resume` (when paused), `button#stop`, and `#feedback`.

@@ -2,9 +2,7 @@ const deckBody = document.querySelector("#deck-body")
 const headerStatus = document.querySelector("#header-status")
 const connection = document.querySelector("#connection")
 const status = document.querySelector("#status")
-const matchCode = document.querySelector("#match-code")
 const connect = document.querySelector("#connect")
-const address = document.querySelector("input[name=address]")
 const forget = document.querySelector("#forget")
 const openPanel = document.querySelector("#open-panel")
 const feedback = document.querySelector("#feedback")
@@ -22,10 +20,11 @@ const statusInfo = {
   idle: { text: "Not connected", state: "disconnected" },
   connecting: { text: "Connecting…", state: "waiting" },
   reconnecting: { text: "Reconnecting…", state: "waiting" },
-  enrolling: { text: "Confirm on your Mac", state: "waiting" },
+  enrolling: { text: "Connecting…", state: "waiting" },
+  unavailable: { text: "Start YCoding on this Mac, then connect again.", state: "error" },
   offline: { text: "YCoding is not reachable. Retrying…", state: "error" },
-  denied: { text: "This Mac did not allow the connection", state: "error" },
-  rejected: { text: "This Chrome profile is no longer allowed. Connect to ask again.", state: "error" },
+  denied: { text: "Could not pair. Update YCoding and try again.", state: "error" },
+  rejected: { text: "Profile disconnected. Connect again to pair.", state: "error" },
   busy: { text: "Another Chrome profile is connected", state: "error" },
   forgetting: { text: "Forgetting this profile…", state: "waiting" },
 }
@@ -34,7 +33,6 @@ let version = 0
 let reading
 let busy = false
 let rendered = ""
-let addressShown = address.value
 let firstActive
 
 function button(label, kind, input) {
@@ -71,7 +69,7 @@ function syncVisibility() {
   feedback.hidden = !feedback.textContent.trim()
   requests.hidden = requests.children.length === 0
   active.hidden = active.children.length === 0
-  connection.hidden = status.hidden && matchCode.hidden && connect.hidden
+  connection.hidden = status.hidden && connect.hidden
   deckBody.hidden = connection.hidden && requests.hidden && active.hidden && feedback.hidden
 }
 
@@ -96,13 +94,7 @@ async function statusRead() {
     status.textContent = info.text
     status.dataset.state = info.state
   }
-  if (address.value === addressShown && result?.address) {
-    address.value = result.address
-    addressShown = result.address
-  }
-  matchCode.hidden = result?.status !== "enrolling" || !result.matchCode
-  matchCode.textContent = result?.matchCode ?? ""
-  connect.hidden = !["idle", "denied", "rejected", "busy", "offline"].includes(result?.status ?? "idle")
+  connect.hidden = !["idle", "denied", "rejected", "busy", "offline", "unavailable"].includes(result?.status ?? "idle")
   forget.hidden = !result?.authorized
   firstActive = result?.active?.[0]
   openPanel.hidden = !firstActive
@@ -134,7 +126,6 @@ async function statusRead() {
 
 function failure(result) {
   if (result?.code === "cleanup") return "Control stopped. Chrome cleanup was not confirmed."
-  if (result?.code === "invalid") return "Enter a local address such as http://127.0.0.1:42188."
   if (result?.code === "busy") return "Wait for the current step to finish, then try again."
   return "This request did not complete. Check the current tab or connection."
 }
@@ -161,7 +152,7 @@ async function send(message, control) {
 }
 
 connect.addEventListener("click", (event) => {
-  if (event.isTrusted) void send({ type: "connect", address: address.value.trim(), ...(address.value === addressShown ? {} : { manual: true }) }, connect)
+  if (event.isTrusted) void send({ type: "connect" }, connect)
 })
 forget.addEventListener("click", (event) => {
   if (event.isTrusted) void send({ type: "forget" }, forget)

@@ -100,20 +100,6 @@ struct IsolatedConsentFence {
     }
 }
 
-struct ChromeProfileRequest: Decodable, Sendable {
-    let profileLabel: String
-    let matchCode: String
-    let expiresAt: Int64
-
-    func valid(now: Int64) -> Bool {
-        let label = profileLabel.trimmingCharacters(in: .whitespaces)
-        guard expiresAt > now, expiresAt - now <= 120_000, !label.isEmpty, label == profileLabel, profileLabel.count <= 128,
-              profileLabel.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format }),
-              (4...32).contains(matchCode.utf8.count) else { return false }
-        return matchCode.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }
-    }
-}
-
 enum Refusal: String, Error, Codable {
     case invalidRequest, notAuthorized, targetChanged, staleRevision, stopped, unsupported, permissionMissing
     case sensitive, captcha, unverified, busy, unavailable, uncertain, confirmationRequired
