@@ -17,6 +17,32 @@ compile_error!("local-bundle is only available in debug builds");
 const EXECUTABLE: &str = "backend/ycoding-runtime";
 const MANIFEST: &str = "backend-manifest.json";
 const MANIFEST_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "macos")]
+const ENV_START_MARKER: &[u8] = b"\0__YCODING_ENV_START__\0";
+#[cfg(target_os = "macos")]
+const ENV_END_MARKER: &[u8] = b"\0__YCODING_ENV_END__\0";
+#[cfg(target_os = "macos")]
+const SHELL_ENV_SCRIPT: &str = r"/usr/bin/printf '\0__YCODING_ENV_START__\0'; /usr/bin/env -0; /usr/bin/printf '\0__YCODING_ENV_END__\0'";
+#[cfg(target_os = "macos")]
+const INTERACTIVE_ENV_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+const LOGIN_ENV_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
+const SHELL_ENV_LIMIT: usize = 1024 * 1024;
+
+pub const DEFAULT_CHANNEL: &str = match option_env!("YCODING_CHANNEL") {
+    Some(channel) if !channel.is_empty() => channel,
+    _ => {
+        #[cfg(feature = "local-bundle")]
+        {
+            "local"
+        }
+        #[cfg(not(feature = "local-bundle"))]
+        {
+            "latest"
+        }
+    }
+};
 
 #[derive(Clone)]
 pub struct Bundle {
@@ -71,11 +97,10 @@ impl VerifiedRuntime {
         let Ok(shell) = crate::runtime::spawn_blocking(login_shell).await else {
             return self;
         };
-        let mut command = compio::process::Command::new(shell);
-        if let Some(home) = std::env::home_dir() {
-            command.current_dir(home);
-        }
-        self.environment = shell_environment(command).await;
+        let home = std::env::home_dir();
+        let inherited_path = std::env::var("PATH").ok();
+        self.environment =
+            resolve_login_environment(&shell, home.as_deref(), inherited_path.as_deref()).await;
         self
     }
 
@@ -86,6 +111,7 @@ impl VerifiedRuntime {
             .env("YCODING_CHANNEL", self.channel())
             .env_remove("YCODING_PASSWORD")
             .env_remove("YCODING_SERVER_PASSWORD")
+            .env_remove("YCODING_SERVICE_STARTUP_ERROR_FILE")
             .env_remove("YCODING_VERSION")
             .stdin(Stdio::null())
             .unwrap()
@@ -101,6 +127,7 @@ impl VerifiedRuntime {
             .env("YCODING_CHANNEL", self.channel())
             .env_remove("YCODING_PASSWORD")
             .env_remove("YCODING_SERVER_PASSWORD")
+            .env_remove("YCODING_SERVICE_STARTUP_ERROR_FILE")
             .env_remove("YCODING_VERSION")
             .stdin(Stdio::null())
             .stderr(Stdio::null());
@@ -129,7 +156,7 @@ impl Bundle {
         Self {
             app: app.into(),
             version: build_version.into(),
-            channel: option_env!("YCODING_CHANNEL").unwrap_or("local").into(),
+            channel: DEFAULT_CHANNEL.into(),
         }
     }
 
@@ -380,19 +407,141 @@ fn login_shell() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-async fn shell_environment(mut command: compio::process::Command) -> BTreeMap<String, String> {
+async fn resolve_login_environment(
+    shell: &Path,
+    home: Option<&Path>,
+    inherited_path: Option<&str>,
+) -> BTreeMap<String, String> {
+    let make = |program: &Path| {
+        let mut command = compio::process::Command::new(program);
+        if let Some(home) = home {
+            command.current_dir(home);
+        }
+        command
+    };
+    let mut env = shell_environment_with_args(make(shell), "-ilc", INTERACTIVE_ENV_TIMEOUT).await;
+    if env.is_empty() {
+        env = shell_environment_with_args(make(shell), "-lc", LOGIN_ENV_TIMEOUT).await;
+    }
+    if env.is_empty() && shell != Path::new("/bin/zsh") {
+        let fallback = Path::new("/bin/zsh");
+        let is_file = crate::runtime::spawn_blocking(move || fallback.is_file())
+            .await
+            .unwrap_or(false);
+        if is_file {
+            env = shell_environment_with_args(make(fallback), "-lc", LOGIN_ENV_TIMEOUT).await;
+        }
+    }
+    let base_path = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| inherited_path.map(ToOwned::to_owned));
+    let home_owned = home.map(Path::to_path_buf);
+    if let Ok(Some(path)) = crate::runtime::spawn_blocking(move || {
+        let candidates = standard_tool_dirs(home_owned.as_deref());
+        augment_path_with(base_path.as_deref(), &candidates)
+    })
+    .await
+    {
+        env.insert("PATH".into(), path);
+    }
+    env
+}
+
+#[cfg(target_os = "macos")]
+fn standard_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(home.join(".ycoding/bin"));
+        dirs.push(home.join(".local/share/mise/shims"));
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    for system in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ] {
+        dirs.push(PathBuf::from(system));
+    }
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn augment_path_with(base: Option<&str>, candidates: &[PathBuf]) -> Option<String> {
+    let mut entries: Vec<String> = base
+        .unwrap_or_default()
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut seen: BTreeSet<String> = entries
+        .iter()
+        .map(|entry| entry.trim_end_matches('/').to_owned())
+        .collect();
+    let mut additions = Vec::new();
+    for candidate in candidates {
+        if !candidate.is_dir() {
+            continue;
+        }
+        let Some(text) = candidate.to_str() else {
+            continue;
+        };
+        let normalized = text.trim_end_matches('/').to_owned();
+        if seen.insert(normalized) {
+            additions.push(text.to_owned());
+        }
+    }
+    if additions.is_empty() {
+        return base
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    let insert_at = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                entry.trim_end_matches('/'),
+                "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin"
+            )
+        })
+        .unwrap_or(entries.len());
+    entries.splice(insert_at..insert_at, additions);
+    Some(entries.join(":"))
+}
+
+#[cfg(target_os = "macos")]
+async fn shell_environment_with_args(
+    mut command: compio::process::Command,
+    flag: &str,
+    timeout: Duration,
+) -> BTreeMap<String, String> {
     let shell = command.get_program().to_owned();
     command
         .env("SHELL", shell)
         .env_remove("YCODING_PASSWORD")
         .env_remove("YCODING_SERVER_PASSWORD")
-        .args(["-ilc", r"/usr/bin/printf '\0'; exec /usr/bin/env -0"]);
-    let Some(output) = bounded_output(command, 1024 * 1024).await else {
+        .env_remove("YCODING_SERVICE_STARTUP_ERROR_FILE")
+        .args([flag, SHELL_ENV_SCRIPT]);
+    let Some(output) =
+        bounded_marker_output(command, SHELL_ENV_LIMIT, timeout, ENV_END_MARKER).await
+    else {
         return BTreeMap::new();
     };
-    output
+    parse_marked_environment(&output)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_marked_environment(output: &[u8]) -> BTreeMap<String, String> {
+    let Some(end) = find_subslice(output, ENV_END_MARKER) else {
+        return BTreeMap::new();
+    };
+    let Some(start) = rfind_subslice(&output[..end], ENV_START_MARKER) else {
+        return BTreeMap::new();
+    };
+    output[start + ENV_START_MARKER.len()..end]
         .split(|&b| b == 0)
-        .skip(1)
         .filter_map(|entry| {
             let (key, value) = std::str::from_utf8(entry).ok()?.split_once('=')?;
             (!matches!(
@@ -403,10 +552,91 @@ async fn shell_environment(mut command: compio::process::Command) -> BTreeMap<St
                     | "OLDPWD"
                     | "YCODING_PASSWORD"
                     | "YCODING_SERVER_PASSWORD"
+                    | "YCODING_SERVICE_STARTUP_ERROR_FILE"
             ))
             .then(|| (key.to_owned(), value.to_owned()))
         })
         .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(target_os = "macos")]
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+async fn shell_environment(command: compio::process::Command) -> BTreeMap<String, String> {
+    shell_environment_with_args(command, "-ilc", INTERACTIVE_ENV_TIMEOUT).await
+}
+
+#[cfg(target_os = "macos")]
+async fn bounded_marker_output(
+    mut command: compio::process::Command,
+    limit: usize,
+    timeout: Duration,
+    end_marker: &'static [u8],
+) -> Option<Vec<u8>> {
+    use compio::{buf::BufResult, io::AsyncRead as _};
+
+    crate::runtime::timeout(
+        timeout,
+        compio::runtime::spawn(async move {
+            let mut child = command
+                .stdin(Stdio::null())
+                .unwrap()
+                .stdout(Stdio::piped())
+                .unwrap()
+                .stderr(Stdio::null())
+                .unwrap()
+                .spawn()?;
+            let mut guard = crate::runtime::KillOnDrop::new(child.id());
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("missing probe output"))?;
+            let mut output = Vec::new();
+            let mut buf = Vec::with_capacity(8192);
+            let mut saw_end = false;
+            loop {
+                buf.clear();
+                let BufResult(res, returned) = stdout.read(buf).await;
+                buf = returned;
+                let read = res?;
+                if read == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..read]);
+                if output.len() > limit {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let scan_from = output.len().saturating_sub(read + end_marker.len());
+                if find_subslice(&output[scan_from..], end_marker).is_some() {
+                    saw_end = true;
+                    break;
+                }
+            }
+            drop(stdout);
+            if !saw_end {
+                return Ok(None);
+            }
+            let status = child.wait().await?;
+            guard.disarm();
+            Ok(status.success().then_some(output))
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .ok()?
 }
 
 #[cfg(target_os = "macos")]
@@ -647,6 +877,126 @@ export MCP_SHELL="$SHELL"
         assert_eq!(probe().await["MCP_SHELL"], "/bin/bash");
         fs::write(&profile, "echo ignored; exit 1").unwrap();
         assert!(probe().await.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn login_probe_ignores_nul_banners_and_leaked_background_stdout() {
+        let fixture = Fixture::new();
+        let home = &fixture.0;
+        fs::write(
+            home.join(".zshrc"),
+            r#"/usr/bin/printf 'banner\0with\0nuls\n'
+(/bin/sleep 3) &
+export PROBE_OK=yes
+"#,
+        )
+        .unwrap();
+        let mut command = compio::process::Command::new("/bin/zsh");
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("ZDOTDIR", home)
+            .env("PATH", "/usr/bin:/bin");
+        let started = std::time::Instant::now();
+        let env = shell_environment(command).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe waited on background child stdout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(env.get("PROBE_OK").map(String::as_str), Some("yes"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[compio::test]
+    async fn login_probe_falls_back_to_non_interactive_login_and_augments_tool_paths() {
+        let fixture = Fixture::new();
+        let home = &fixture.0;
+        let mise = home.join(".local/share/mise/shims");
+        let brew = home.join("homebrew/bin");
+        let local_bin = home.join(".local/bin");
+        fs::create_dir_all(&mise).unwrap();
+        fs::create_dir_all(&brew).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::write(
+            home.join(".zprofile"),
+            format!(
+                "export FROM_ZPROFILE=present\nexport PATH=\"{}:$PATH\"\n",
+                brew.display()
+            ),
+        )
+        .unwrap();
+        fs::write(home.join(".zshrc"), "exit 1\n").unwrap();
+
+        let make = |program: &Path| {
+            let mut command = compio::process::Command::new(program);
+            command
+                .env_clear()
+                .env("HOME", home)
+                .env("ZDOTDIR", home)
+                .env("PATH", "/usr/bin:/bin");
+            command
+        };
+        assert!(
+            shell_environment_with_args(
+                make(Path::new("/bin/zsh")),
+                "-ilc",
+                INTERACTIVE_ENV_TIMEOUT
+            )
+            .await
+            .is_empty()
+        );
+        let mut fallback =
+            shell_environment_with_args(make(Path::new("/bin/zsh")), "-lc", LOGIN_ENV_TIMEOUT)
+                .await;
+        assert_eq!(
+            fallback.get("FROM_ZPROFILE").map(String::as_str),
+            Some("present")
+        );
+        let candidates = vec![mise.clone(), local_bin.clone(), brew.clone()];
+        let augmented = augment_path_with(fallback.get("PATH").map(String::as_str), &candidates)
+            .expect("augmented PATH");
+        fallback.insert("PATH".into(), augmented);
+        let parts: Vec<&str> = fallback["PATH"].split(':').collect();
+        let brew_pos = parts
+            .iter()
+            .position(|p| *p == brew.to_str().unwrap())
+            .expect("brew in PATH");
+        let mise_pos = parts
+            .iter()
+            .position(|p| *p == mise.to_str().unwrap())
+            .expect("mise shims in PATH");
+        let usr_bin_pos = parts
+            .iter()
+            .position(|p| *p == "/usr/bin")
+            .expect("/usr/bin in PATH");
+        assert!(brew_pos < mise_pos);
+        assert!(mise_pos < usr_bin_pos);
+
+        let minimal = augment_path_with(Some("/usr/bin:/bin"), &candidates).unwrap();
+        let minimal_parts: Vec<&str> = minimal.split(':').collect();
+        assert_eq!(
+            minimal_parts,
+            vec![
+                mise.to_str().unwrap(),
+                local_bin.to_str().unwrap(),
+                brew.to_str().unwrap(),
+                "/usr/bin",
+                "/bin"
+            ]
+        );
+
+        let already_complete = format!(
+            "{}:{}:{}:/usr/bin:/bin",
+            brew.display(),
+            mise.display(),
+            local_bin.display()
+        );
+        assert_eq!(
+            augment_path_with(Some(&already_complete), &candidates).as_deref(),
+            Some(already_complete.as_str())
+        );
     }
 
     #[cfg(target_os = "macos")]

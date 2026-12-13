@@ -83,7 +83,6 @@ pub enum Endpoint {
     },
     Managed {
         registration: PathBuf,
-        version: String,
     },
 }
 
@@ -247,14 +246,10 @@ impl ClientFactory for NativeClientFactory {
                     version,
                 } => SharedEndpoint::private(origin.as_str(), password.clone(), *pid, version)
                     .map_err(|_| ClientError::Protocol)?,
-                Endpoint::Managed {
-                    registration,
-                    version,
-                } => {
+                Endpoint::Managed { registration } => {
                     let registration = registration.clone();
-                    let version = version.clone();
                     crate::runtime::spawn_blocking(move || {
-                        SharedEndpoint::managed(&registration, &version)
+                        SharedEndpoint::registered(&registration)
                     })
                     .await
                     .map_err(|_| ClientError::Unavailable)?
@@ -393,6 +388,11 @@ impl ClientFactory for NativeClientFactory {
                 return Err(ClientError::Cancelled);
             }
             let mut command = runtime.std_command();
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                command.process_group(0);
+            }
             let mut child = command
                 .args(["serve", "--service"])
                 .stdout(Stdio::null())
@@ -1749,14 +1749,40 @@ mod tests {
             fs::remove_file(&marker).unwrap();
             fs::remove_file(&registration).unwrap();
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let live = serde_json::json!({"id":"live-fixture", "version":"0.9.0", "pid":101, "url":url, "password":"synthetic"}).to_string();
-        fs::write(&registration, &live).unwrap();
         let endpoint = Endpoint::Managed {
             registration: registration.clone(),
-            version: "1.0.0".into(),
         };
+
+        use compio::{
+            buf::BufResult,
+            io::{AsyncRead as _, AsyncWriteExt as _},
+        };
+        let mismatched = compio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mismatched_addr = mismatched.local_addr().unwrap();
+        let mismatched_reply = compio::runtime::spawn(async move {
+            let (mut stream, _) = mismatched.accept().await.unwrap();
+            let BufResult(res, _) = stream.read(Vec::with_capacity(1024)).await;
+            assert!(res.unwrap() > 0);
+            let body = r#"{"healthy":true,"version":"0.9.0","pid":999,"sourceEpoch":"live-fixture","moq":{"port":4433,"certificateSha256":["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let BufResult(res, _) = stream.write_all(response.into_bytes()).await;
+            res.unwrap();
+            let _ = mismatched.accept().await;
+        });
+        let live = serde_json::json!({
+            "id": "live-fixture",
+            "version": "0.9.0",
+            "pid": 101,
+            "url": format!("http://{mismatched_addr}"),
+            "password": "synthetic"
+        })
+        .to_string();
+        fs::write(&registration, &live).unwrap();
         assert!(matches!(
             factory.acquire(&endpoint, Cancellation::default()).await,
             Err(ClientError::Incompatible)
@@ -1767,13 +1793,10 @@ mod tests {
                 .await,
             Ok(())
         );
+        mismatched_reply.await.unwrap();
         assert_eq!(fs::read_to_string(&registration).unwrap(), live);
         assert!(!marker.exists());
 
-        use compio::{
-            buf::BufResult,
-            io::{AsyncRead as _, AsyncWriteExt as _},
-        };
         let failed = compio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1787,7 +1810,7 @@ mod tests {
                 .await;
             res.unwrap();
         });
-        fs::write(&registration, serde_json::json!({"id":"failed-fixture", "version":"1.0.0", "pid":101, "url":format!("http://{address}"), "password":"synthetic"}).to_string()).unwrap();
+        fs::write(&registration, serde_json::json!({"id":"failed-fixture", "version":"0.9.0", "pid":101, "url":format!("http://{address}"), "password":"synthetic"}).to_string()).unwrap();
         let result = factory.acquire(&endpoint, Cancellation::default()).await;
         assert!(matches!(result, Err(ClientError::ManagedStartup)));
         reply.await.unwrap();

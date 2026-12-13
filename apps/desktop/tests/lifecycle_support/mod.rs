@@ -235,14 +235,8 @@ impl ClientFactory for FakeFactory {
                         (!expected_auth.is_empty()).then_some(expected_auth)
                     );
                 }
-                Endpoint::Managed {
-                    registration,
-                    version,
-                } => {
-                    assert_eq!(
-                        (expected_auth, version.as_str()),
-                        ("synthetic-registered", VERSION)
-                    );
+                Endpoint::Managed { registration } => {
+                    assert_eq!(expected_auth, "synthetic-registered");
                     assert_eq!(registration.parent(), Some(Path::new("/synthetic")));
                 }
             }
@@ -803,7 +797,7 @@ async fn lifecycle_live_child_reconnects_in_place_and_explicit_restart_after_exi
 }
 
 #[compio::test]
-async fn lifecycle_incompatible_managed_service_is_left_running() {
+async fn lifecycle_different_version_managed_service_is_reused() {
     let backend = Arc::new(FakeBackend::default());
     let factory = Arc::new(FakeFactory::default());
     factory.discovery.lock().unwrap().push_back(Some(49000));
@@ -814,12 +808,48 @@ async fn lifecycle_incompatible_managed_service_is_left_running() {
         },
         "synthetic-registered",
     ));
-    let (client, _events) = FakeClient::new(None);
+    let (client, events) = FakeClient::new(None);
+    send_event(&events, Some(first("older")));
     factory
         .acquisitions
         .lock()
         .unwrap()
         .push_back((client.clone(), None));
+    let (lifecycle, observe) = fixture(backend.clone(), factory.clone());
+    assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
+    let (connected, _) = ready(&observe).await;
+    assert_eq!(
+        connected,
+        Ready {
+            revision: 1,
+            mode: Mode::Shared,
+            version: "0.13.2".into(),
+            pid: 90,
+        }
+    );
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+    assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+}
+
+#[compio::test]
+async fn lifecycle_incompatible_managed_service_is_left_running() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49000));
+    for _ in 0..2 {
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(90, "mismatched"), "synthetic-registered"));
+        factory
+            .acquire_errors
+            .lock()
+            .unwrap()
+            .push_back(ClientError::Incompatible);
+    }
     let (lifecycle, observe) = fixture(backend.clone(), factory.clone());
     assert_eq!(
         lifecycle.connect(Selection::default()).await,
@@ -833,9 +863,8 @@ async fn lifecycle_incompatible_managed_service_is_left_running() {
         },
     )
     .await;
-    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 1);
     assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 1);
-    assert_eq!(client.closes.load(Ordering::SeqCst), 1);
     assert_eq!(lifecycle.shutdown().await, Ok(()));
 }
 

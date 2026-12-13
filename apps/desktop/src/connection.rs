@@ -619,7 +619,6 @@ where
                 )
                 .await?
                 .map_err(|_| LifecycleError::Timeout)??;
-                let version = runtime.version().to_owned();
                 if discovered.present {
                     recovery = Some(runtime);
                 } else {
@@ -642,7 +641,6 @@ where
                 }
                 Arc::new(Endpoint::Managed {
                     registration: discovered.path,
-                    version,
                 })
             }
         };
@@ -722,10 +720,6 @@ where
             if health.version != self.backend.version() {
                 return Err(LifecycleError::Version.into());
             }
-        } else if matches!(selection, Selection::Shared(None))
-            && health.version != self.backend.version()
-        {
-            return Err(ClientError::Incompatible.into());
         }
         let first = during(
             &self.commands,
