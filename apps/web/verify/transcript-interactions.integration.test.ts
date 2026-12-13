@@ -456,6 +456,46 @@ describe("transcript links and tool display", () => {
     } finally { await page.close() }
   }, 60_000)
 
+  test("an interactive artifact resolves report resources in isolation and restores the link without host launch", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      const link = '[data-message-id="probe_report"] [data-file-ref]'
+      await inject(page, [assistantRow("probe_report", [textPart("[Report](results/index.html)")], 3)], `document.querySelector('${link}') !== null`)
+      await page.evaluate(`window.reports = []; window.addEventListener('message', e => { if (e.data?.report) window.reports.push(e.data) }); document.querySelector('${link}').focus()`)
+      const top = await page.evaluate(`document.querySelector('${link}').getBoundingClientRect().top`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await frames(page)
+      expect(await page.evaluate(`!!document.querySelector('.artifact-preview')`)).toBe(true)
+      await wait(page, `window.reports.length === 1`)
+      expect(await page.evaluate(`window.reports[0]`)).toEqual({ report: true, isolated: true, blocked: true, color: "rgb(18, 52, 86)" })
+      expect(await page.evaluate(`document.querySelector('.artifact-preview iframe').getAttribute('sandbox')`)).toBe("allow-scripts")
+      expect(await page.evaluate(`document.querySelector('${link}').getBoundingClientRect().top`)).toBe(top)
+      await click(page, '.artifact-preview [aria-label="Refresh preview"]')
+      await wait(page, `window.reports.length === 2`)
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.file.open' || r.input?.resource?.includes('private'))`)).toBe(false)
+      await page.pressKey("Escape", "Escape", 27)
+      await wait(page, `!document.querySelector('.artifact-preview')`)
+      expect(await page.evaluate(`document.activeElement === document.querySelector('${link}')`)).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a large audio artifact supports seeking without a whole-file read", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page, 390, 844)
+      const link = '[data-message-id="probe_sound"] [data-file-ref]'
+      await inject(page, [assistantRow("probe_sound", [textPart("[Audio](results/sound.wav)")], 3)], `document.querySelector('${link}') !== null`)
+      await click(page, link)
+      await wait(page, `document.querySelector('.artifact-preview audio')?.duration > 130`)
+      await page.evaluate(`document.querySelector('.artifact-preview audio').currentTime = 130`)
+      await wait(page, `document.querySelector('.artifact-preview audio').currentTime >= 130 && !document.querySelector('.artifact-preview audio').seeking`)
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.artifact.read' && r.input.offset > 4194304)`)).toBe(true)
+      expect(await page.evaluate(`window.requestLog.some(r => r.operation === 'session.file.read' || r.input?.length > 1048576)`)).toBe(false)
+      expect(await page.evaluate(`document.querySelector('.artifact-preview').scrollWidth <= innerWidth`)).toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
   test("an HTML link asks before opening it on the Session machine", async () => {
     const page = await browser!.openPage()
     try {

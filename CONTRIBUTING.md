@@ -105,7 +105,7 @@ bun run typecheck
 bun run check:cloudflare
 ```
 
-Replace the test file with the ones you changed. `bun run check:cloudflare` applies when you touch `infra/cloudflare`. Browser-driven suites under `apps/web/verify` need the pinned Chrome for Testing build; [`apps/web/AGENTS.md`](./apps/web/AGENTS.md) has the commands.
+Replace the test file with the ones you changed. `bun run check:cloudflare` applies when you touch `infra/cloudflare`. Browser-driven suites under `apps/web/verify` need Chrome or Chromium 152 or newer; [`apps/web/AGENTS.md`](./apps/web/AGENTS.md) has the commands.
 
 Repository-wide:
 

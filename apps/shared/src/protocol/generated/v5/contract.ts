@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "6917fab72c0eadcfa7a2382cff2b36a8958366cbcb403dec5f02ee0c3ae8893e"
+export const CONTRACT_DIGEST = "214412ae1387651eb4088a6f9751b24189d4dbc12091fa7c38f1560067f6a5f7"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -47719,6 +47719,108 @@ export const messages = {
         target: "",
         constraints: {
           countMax: 4194304,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_artifact_read_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "path",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 3,
+        name: "resource",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 4096,
+        },
+      },
+      {
+        tag: 4,
+        name: "offset",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 5,
+        name: "length",
+        type: 13,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "1048576",
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_artifact_read_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_artifact_read_Request_params",
+      },
+    ],
+  },
+  "ycoding.v5.session_artifact_read_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 12,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          countMax: 1048576,
+        },
+      },
+      {
+        tag: 2,
+        name: "size",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
         },
       },
     ],

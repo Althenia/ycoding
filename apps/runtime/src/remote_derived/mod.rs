@@ -13,6 +13,7 @@ pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationEr
     dispatcher.handle("catalog.get", catalog::get)?;
     dispatcher.handle("session.status", session::status)?;
     dispatcher.handle("session.capturedChanges.list", captured::list)?;
+    dispatcher.handle("session.artifact.read", file::artifact)?;
     dispatcher.handle("session.file.read", file::read)?;
     dispatcher.handle("session.file.open", file::open)?;
     dispatcher.handle("session.family.activity", session::activity)?;

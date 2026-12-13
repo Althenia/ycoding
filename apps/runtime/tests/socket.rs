@@ -929,6 +929,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "server.get",
                 "session.active",
                 "session.archive",
+                "session.artifact.read",
                 "session.attachment.read",
                 "session.attachment.upload",
                 "session.autonomy.get",

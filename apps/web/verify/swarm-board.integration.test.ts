@@ -41,7 +41,7 @@ test("board distinguishes empty collections and unknown dependencies", () => {
 
 test("board keeps review target, keyboard controls and narrow layout in the browser", async () => {
   const executable = process.env.YCODING_WEB_CHROME
-  if (!executable) throw new Error("YCODING_WEB_CHROME must name the daemon-selected pinned Chrome")
+  if (!executable) throw new Error("YCODING_WEB_CHROME must name Chrome or Chromium 152 or newer")
   const fixture = `import { render } from 'solid-js/web'; import { createComponent } from 'solid-js'; import { SwarmBoard } from '/src/remote/ui/swarm-board.tsx'; import '/src/styles/tokens.css'; import '/src/styles/base.css'; const view = ${JSON.stringify(view)}; render(() => createComponent(SwarmBoard, { view: () => view, onOpenSession: (id) => { document.body.dataset.opened = id } }), document.getElementById('app'));`
   const server = await createServer({ root: new URL("..", import.meta.url).pathname, configFile: false, server: { host: "127.0.0.1", port: 0 }, plugins: [{ name: "swarm-fixture", resolveId: (id) => id === "/swarm-fixture.js" ? "\0swarm-fixture.js" : undefined, load: (id) => id === "\0swarm-fixture.js" ? fixture : undefined, configureServer(server) { server.middlewares.use((req, res, next) => { if (req.url !== "/swarm-fixture") return next(); res.setHeader("Content-Type", "text/html"); res.end('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main id="app"></main><script type="module" src="/swarm-fixture.js"></script></body></html>') }) } }, (await import("vite-plugin-solid")).default()] })
   await server.listen()

@@ -56,4 +56,4 @@ bun run lint
 python3 ~/.agents/skills/daedalus/scripts/design_md.py lint extensions/interaction-chrome/DESIGN.md --strict
 ```
 
-CI runs only `interaction-chrome-controller.test.js` ([`test.yml`](../../.github/workflows/test.yml)). The integration test needs the pinned Chrome for Testing build and starts local servers; run it locally. Native tab-strip pixels and Chrome's debugger infobar stay manual checks.
+CI runs only `interaction-chrome-controller.test.js` ([`test.yml`](../../.github/workflows/test.yml)). The integration test needs a Chrome for Testing build (major 152 or newer) and starts local servers; run it locally. Native tab-strip pixels and Chrome's debugger infobar stay manual checks.

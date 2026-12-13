@@ -4,7 +4,7 @@ import { startRelayDouble } from "../test/relay-double"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
 
 const executable = process.env.YCODING_WEB_CHROME
-if (!executable) throw new Error("Set YCODING_WEB_CHROME to the pinned Chrome executable.")
+if (!executable) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
 
 test("built App opens provider authentication from the palette and resolves a failed status read", async () => {
   const fixture = createProviderAuthFixture()

@@ -6,7 +6,7 @@ import type { ViteDevServer } from "vite"
 import { decodeNumber, decodeString, launchBrowser, type Page } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
-if (!chrome) throw new Error("Set YCODING_WEB_CHROME to the provisioned Chrome for Testing executable")
+if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer")
 const directory = process.env.YCODING_FOCUS_CAPTURE_DIR
 if (directory && !isAbsolute(directory)) throw new Error("Specify an absolute private capture directory")
 const viewport = { width: 1600, height: 1440 }

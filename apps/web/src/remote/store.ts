@@ -374,6 +374,7 @@ export type RemoteStore = {
   readonly loadOlderMessages: () => Promise<void>
   readonly loadOversizedMessage: (messageID: string) => Promise<void>
   readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
+  readonly readArtifact: (input: { deviceID: string; sessionID: string; path: string; resource?: string; offset: number; length: number }, signal: AbortSignal) => Promise<{ data: Uint8Array; size: number }>
   readonly loadSessionFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }, signal: AbortSignal) => Promise<Uint8Array>
   readonly openSessionHtml: (input: { readonly deviceID: string; readonly sessionID: string; readonly path: string }) => Promise<void>
   readonly loadAttachmentFile: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string; readonly bytes: number }, signal: AbortSignal) => Promise<Blob>
@@ -4994,6 +4995,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
       if (typeof outcome.value !== "object" || outcome.value === null || !("started" in outcome.value) || outcome.value.started !== true)
         throw new Error("The Session machine did not confirm that its opener started")
+    },
+    readArtifact: async (input, signal) => {
+      const owner = transport
+      const token = selectionToken
+      const owns = () => owner !== undefined && isCurrentConnection(owner) && owner.status().kind === "open" && !signal.aborted &&
+        token === selectionToken && input.deviceID === container.state.activeDeviceID && input.sessionID === container.state.activeSessionID
+      if (!owner || !owns()) throw new Error("Session unavailable")
+      const outcome = await owner.request("session.artifact.read", { sessionID: input.sessionID, signal, timeoutMs: 120_000,
+        input: { path: input.path, offset: input.offset, length: input.length, ...(input.resource ? { resource: input.resource } : {}) } })
+      if (!owns()) throw new Error("Session changed during preview")
+      if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? outcome.reason : outcome.error.message)
+      const value = outcome.value
+      if (!value || typeof value !== "object" || !("data" in value) || !(value.data instanceof Uint8Array) ||
+        !("size" in value) || typeof value.size !== "number" || !Number.isSafeInteger(value.size) || value.size < 0 ||
+        value.data.length !== Math.min(input.length, Math.max(0, value.size - input.offset))) throw new Error("Invalid artifact range")
+      return { data: value.data, size: value.size }
     },
     loadSessionFile: async (input, signal) => {
       const owner = transport

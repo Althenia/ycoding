@@ -21,6 +21,23 @@ message session_file_read_Result {
   required bytes data = 1 [(ycoding.v5.constraints) = { count_max: 4194304 }];
 }
 
+message session_artifact_read_Request_params {
+  required LosslessString sessionID = 1;
+  required LosslessString path = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional LosslessString resource = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required uint64 offset = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint32 length = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "1048576" }];
+}
+
+message session_artifact_read_Request {
+  required session_artifact_read_Request_params params = 1;
+}
+
+message session_artifact_read_Result {
+  required bytes data = 1 [(ycoding.v5.constraints) = { count_max: 1048576 }];
+  required uint64 size = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
 message session_file_open_Request_params {
   required LosslessString sessionID = 1;
   required LosslessString path = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
@@ -819,6 +836,22 @@ message Connector_McpResponse {
 
 
 service connector {
+  rpc session_artifact_read(session_artifact_read_Request) returns (session_artifact_read_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 5056
+      diagnostic_name: "session.artifact.read"
+      error_types: "ycoding.v5.Connector_Error"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
   rpc session_file_open(session_file_open_Request) returns (session_file_open_Result) {
     option (ycoding.v5.operation) = {
       operation_id: 5055

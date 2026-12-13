@@ -87,12 +87,18 @@ function serviceWorkerPlugin(): Plugin {
   let outDir = ""
   return {
     name: "ycoding-service-worker",
-    apply: "build",
+    configureServer(server) {
+      server.middlewares.use("/sw.js", (_request, response) => {
+        response.setHeader("Content-Type", "text/javascript")
+        response.end('import "/src/service-worker.ts"')
+      })
+    },
     configResolved(config) {
       root = config.root
-      outDir = resolve(config.root, config.build.outDir)
+      if (config.command === "build") outDir = resolve(config.root, config.build.outDir)
     },
     async closeBundle() {
+      if (!outDir) return
       const identity = await buildIdentity(await readFile(resolve(outDir, "index.html"), "utf8"))
       await build({
         configFile: false,

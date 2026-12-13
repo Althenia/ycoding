@@ -221,7 +221,7 @@ jobs:
         if: matrix.suite == 'web'
         run: |
           cd /tmp && bun test "$GITHUB_WORKSPACE/script/install.test.ts" "$GITHUB_WORKSPACE/script/build-web-assets.test.ts" "$GITHUB_WORKSPACE/script/release-archive.test.ts"
-          bun test "$GITHUB_WORKSPACE/script/chrome-for-testing.test.ts" -t "pins one exact version whose root metadata document is the default source"
+          bun test "$GITHUB_WORKSPACE/script/chrome-for-testing.test.ts" -t "uses Stable Chrome for Testing with a minimum supported major"
 
       - name: Upload verified web build
         if: matrix.suite == 'web'

@@ -3,7 +3,7 @@ import { launchBrowser, decodeArray, decodeNumber, decodeRecord, decodeString } 
 
 const port = 4617
 const executable = process.env.YCODING_WEB_CHROME
-if (!executable) throw new Error("Set YCODING_WEB_CHROME to the pinned Chrome for Testing executable.")
+if (!executable) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>

@@ -5,6 +5,7 @@ import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
 import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, visibleTranscriptMessages, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
+import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
 import { MessageRow } from "./conversation"
 import { GuardrailDecisionRows } from "./decision-grades"
 import { transcriptHistory, transcriptRows, type TranscriptRow } from "./transcript-rows"
@@ -32,6 +33,14 @@ export type TranscriptPosition = { readonly top: number; readonly key?: string; 
 
 export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
   const remote = useRemote()
+  const [preview, setPreview] = createSignal<PreviewTarget>()
+  createEffect(() => {
+    const target = preview()
+    if (!target) return
+    const state = remote.state()
+    if (props.active === false || state.activeDeviceID !== target.deviceID || state.activeSessionID !== target.sessionID ||
+      state.generation !== target.generation || state.transport.kind !== "open" || state.connection.kind === "offline") setPreview(undefined)
+  })
   const [intent, setIntent] = createSignal<"following" | "leaving" | "reading">("following")
   const following = () => intent() === "following"
   const setFollowing = (value: boolean) => setIntent(value ? "following" : "reading")
@@ -496,9 +505,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
               pendingFocus = undefined
               element.focus({ preventScroll: true })
             })
-          }}><Show when={spine()}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={details()}>{(value) => <UnitDetailsToggle details={value()} onToggle={() => { setFollowing(false); outputFirst.toggle(value().unit.id) }} />}</Show><Show when={message()}><MessageRow message={() => message()!} continued={continued()} head={first()} /></Show></li>
+          }}><Show when={spine()}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={details()}>{(value) => <UnitDetailsToggle details={value()} onToggle={() => { setFollowing(false); outputFirst.toggle(value().unit.id) }} />}</Show><Show when={message()}><MessageRow preview={setPreview} message={() => message()!} continued={continued()} head={first()} /></Show></li>
       }}</For>
     </ol>
+    <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
     <TranscriptActivityRow />
     <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
   </div>

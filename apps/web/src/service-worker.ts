@@ -1,3 +1,4 @@
+import { identifyPreviewClient, streamRequest, type PreviewClient } from "./pwa/artifact-stream"
 import { isAlertTitle, quotaKey } from "@ycoding-ai/remote"
 import { CACHE_NAME, CACHE_PREFIX, OFFLINE_FALLBACK_URL, PRECACHE_URLS, isRemotePath, shouldCacheStaticAsset, shouldHandleNavigation } from "./pwa/offline"
 import { alertCopy, alertTag, isAlertDeviceID, overflowCopy, quotaCopy, readQuota, sessionURL, usageURL } from "./remote/alert"
@@ -20,14 +21,14 @@ const scope = globalThis as unknown as {
   addEventListener: {
     (type: "install" | "activate", listener: (event: { waitUntil: (promise: Promise<unknown>) => void }) => void): void
     (type: "fetch", listener: (event: FetchEvent) => void): void
-    (type: "message", listener: (event: { data: unknown; waitUntil: (promise: Promise<unknown>) => void; source: { postMessage: (message: unknown) => void } | null }) => void): void
+    (type: "message", listener: (event: { data: unknown; waitUntil: (promise: Promise<unknown>) => void; ports: readonly MessagePort[]; source: { id?: string; postMessage: (message: unknown) => void } | null }) => void): void
     (type: "push", listener: (event: { data?: { json: () => unknown }; waitUntil: (promise: Promise<unknown>) => void }) => void): void
     (type: "notificationclick", listener: (event: { notification: { data?: unknown; close: () => void }; waitUntil: (promise: Promise<unknown>) => void }) => void): void
     (type: "pushsubscriptionchange", listener: (event: { newSubscription?: { endpoint: string; getKey: (name: "p256dh" | "auth") => ArrayBuffer | null };
       oldSubscription?: { endpoint: string }; waitUntil: (promise: Promise<unknown>) => void }) => void): void
   }
   skipWaiting: () => Promise<void>
-  clients: { claim: () => void; matchAll: (options: { type: "window"; includeUncontrolled: true }) => Promise<readonly {
+  clients: { get: (id: string) => Promise<PreviewClient | undefined>; claim: () => void; matchAll: (options: { type: "window"; includeUncontrolled: true }) => Promise<readonly {
     url: string; visibilityState: string; focused: boolean; focus: () => Promise<unknown>; postMessage: (message: unknown) => void }[]>;
     openWindow: (url: string) => Promise<unknown> }
   registration: { showNotification: (title: string, options: Record<string, unknown>) => Promise<void>;
@@ -39,10 +40,11 @@ const scope = globalThis as unknown as {
 scope.addEventListener("install", (
   event: { waitUntil: (promise: Promise<unknown>) => void },
 ) => {
-  event.waitUntil(precacheShell())
+  if (!import.meta.env?.DEV) event.waitUntil(precacheShell())
 })
 
 scope.addEventListener("message", (event) => {
+  identifyPreviewClient(event)
   if (isRecord(event.data) && event.data.type === ACTIVATE_UPDATE) event.waitUntil(scope.skipWaiting())
   if (isRecord(event.data) && event.data.type === "ycoding:build") event.source?.postMessage({ type: "ycoding:build", build: __YCODING_BUILD__ })
 })
@@ -58,6 +60,9 @@ scope.addEventListener("activate", (event: { waitUntil: (promise: Promise<unknow
 
 scope.addEventListener("fetch", (event: FetchEvent) => {
   const request = event.request
+  const artifact = streamRequest(request, scope.location.origin, scope.clients)
+  if (artifact) return event.respondWith(artifact)
+  if (import.meta.env?.DEV) return
   if (shouldHandleNavigation({ url: request.url, method: request.method, mode: request.mode }, scope.location.origin)) {
     event.respondWith(navigationResponse(request))
     return

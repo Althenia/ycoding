@@ -54,7 +54,7 @@ function splitPathAndPosition(raw: string): { readonly path: string; readonly li
   return { path: raw }
 }
 
-export function parseFileReference(raw: string): FileReference | undefined {
+export function parseFileReference(raw: string, explicit = false): FileReference | undefined {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return undefined
   if (trimmed.startsWith("file://")) {
@@ -65,6 +65,7 @@ export function parseFileReference(raw: string): FileReference | undefined {
     if (parsed.path.length === 0) return undefined
     return { raw: trimmed, path: parsed.path, ...(parsed.line === undefined ? {} : { line: parsed.line }), ...(parsed.column === undefined ? {} : { column: parsed.column }) }
   }
+  if (trimmed.startsWith("//")) return undefined
   if (schemePattern.test(trimmed) && !windowsAbsPattern.test(trimmed)) return undefined
   const parsed = splitPathAndPosition(trimmed)
   const candidate = parsed.path
@@ -73,12 +74,12 @@ export function parseFileReference(raw: string): FileReference | undefined {
   const looksRelativeWithSlash = (candidate.startsWith("./") || candidate.startsWith("../") || candidate.includes("/"))
     && !candidate.startsWith("//")
     && !candidate.endsWith("/")
-  const looksFileWithLine = parsed.line !== undefined && fileExtensionPattern.test(candidate)
+  const looksFilename = (parsed.line !== undefined || explicit) && fileExtensionPattern.test(candidate)
   const hasValidSegments = looksAbsolute
     ? (candidate.split(/[\\/]/).filter((segment) => segment.length > 0 && segment !== "~").length > 1 || fileExtensionPattern.test(candidate) || parsed.line !== undefined)
     : looksRelativeWithSlash
       ? fileExtensionPattern.test(candidate) || parsed.line !== undefined || candidate.startsWith("./") || candidate.startsWith("../")
-      : looksFileWithLine
+      : looksFilename
   if (!hasValidSegments) return undefined
   return {
     raw: trimmed,

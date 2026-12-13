@@ -148,6 +148,19 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
         .unwrap();
     support::insert_session("ses_real_connector", scratch.to_str().unwrap(), None).await;
     support::insert_session("ses_real_other", scratch.to_str().unwrap(), None).await;
+    if cfg!(unix) {
+        let report = scratch.join("report");
+        std::fs::create_dir(&report).unwrap();
+        std::fs::write(
+            report.join("index.html"),
+            b"<!doctype html><title>Report</title>",
+        )
+        .unwrap();
+        let mut media = vec![0x5a; 1_048_578];
+        media[0] = 0x12;
+        media[1_048_577] = 0x34;
+        std::fs::write(report.join("recording.mp4"), media).unwrap();
+    }
     let projects = ycoding_core::coordination::Service::new(
         world().store.clone(),
         world().core.events.clone(),
@@ -205,8 +218,9 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
     .unwrap()
     .unwrap();
     harness.send(&format!(
-        "{{\"deviceID\":\"{}\",\"sourceEpoch\":\"source-epoch-test\"}}",
-        device.device_id
+        "{{\"deviceID\":\"{}\",\"sourceEpoch\":\"source-epoch-test\",\"artifactRanges\":{}}}",
+        device.device_id,
+        cfg!(unix)
     ));
     harness.phase("subscribed");
     assert_eq!(control.status().state, State::On);

@@ -58,6 +58,8 @@ import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailWaiting } from "../guardrail-wait"
 import { LinkifiedText, Markdown, MarkdownClipboard, MarkdownLinkContext } from "./markdown"
+import { previewable } from "../artifact"
+import type { PreviewTarget } from "./artifact-preview"
 import { matchesCapturedFile, previewImageMime, type ResolvedFileReference } from "./transcript-links"
 import { copyText as copyToClipboard } from "./clipboard"
 import { DotTrail } from "./dot-trail"
@@ -558,7 +560,7 @@ function MessageActionOverlay(props: {
   )
 }
 
-export function MessageRow(props: { readonly message: () => RemoteMessageView; readonly continued?: boolean; readonly head?: boolean }): JSX.Element {
+export function MessageRow(props: { readonly preview?: (target: PreviewTarget) => void; readonly message: () => RemoteMessageView; readonly continued?: boolean; readonly head?: boolean }): JSX.Element {
   const kind = () => props.message().kind
   const remote = useRemote()
   const nativeCopy = useContext(MarkdownClipboard)
@@ -619,14 +621,27 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   }
 
   const handleOpenFile = (reference: ResolvedFileReference) => {
+    const changed = selectedView()?.capturedChanges?.some((file) =>
+      matchesCapturedFile(reference, file.path, sessionDirectory())) ?? false
+    const directory = sessionDirectory()?.replace(/\/+$/, "")
+    const state = remote.state()
+    if (props.preview && previewable(reference.path, reference.line) && state.activeDeviceID && state.activeSessionID &&
+      directory !== undefined && reference.resolvedPath.startsWith(`${directory}/`)) {
+      clearFilePreview()
+      setLinkNotice(undefined)
+      props.preview({ reference, deviceID: state.activeDeviceID, sessionID: state.activeSessionID,
+        generation: state.generation, opener: document.activeElement, changed, chooseLocal: () => {
+          setLocalFileRequest(reference)
+          filePicker?.click()
+        } })
+      return
+    }
     if (/\.html?$/i.test(reference.path)) {
       clearFilePreview()
       setLinkNotice(undefined)
       setHtmlOpenRequest(reference)
       return
     }
-    const changed = selectedView()?.capturedChanges?.some((file) =>
-      matchesCapturedFile(reference, file.path, sessionDirectory()))
     if (changed) {
       window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))
       showLinkNotice(`Opened ${reference.display} in Changes`)

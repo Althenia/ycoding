@@ -36,6 +36,7 @@ export const remoteOperations = [
   "session.pending.steer",
   "session.message.delete",
   "session.attachment.read",
+  "session.artifact.read",
   "session.file.read",
   "session.file.open",
   "session.interaction.status",
@@ -141,6 +142,7 @@ export const remoteSessionOperations = [
   "session.pending.steer",
   "session.message.delete",
   "session.attachment.read",
+  "session.artifact.read",
   "session.file.read",
   "session.file.open",
   "session.interaction.status",
@@ -326,6 +328,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.pending.steer": "mutation",
   "session.message.delete": "mutation",
   "session.attachment.read": "read",
+  "session.artifact.read": "read",
   "session.file.read": "read",
   "session.file.open": "mutation",
   "session.interaction.status": "read",
@@ -1077,6 +1080,12 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.transcript === undefined || validTranscriptClaims(input.transcript)) &&
     Object.keys(input).every((key) => ["limit", "before", "knownHead", "transcript"].includes(key)))
   if (operation === "session.file.read" || operation === "session.file.open") return isRecord(input) && typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096 && Object.keys(input).length === 1
+  if (operation === "session.artifact.read") return isRecord(input) &&
+    Object.keys(input).every((key) => ["path", "resource", "offset", "length"].includes(key)) &&
+    typeof input.path === "string" && input.path.length > 0 && input.path.length <= 4096 &&
+    (input.resource === undefined || typeof input.resource === "string" && input.resource.length > 0 && input.resource.length <= 4096) &&
+    typeof input.offset === "number" && Number.isSafeInteger(input.offset) && input.offset >= 0 &&
+    typeof input.length === "number" && Number.isSafeInteger(input.length) && input.length >= 0 && input.length <= 1_048_576
   if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
     /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1
   if (operation === "session.pending.remove" || operation === "session.pending.steer" || operation === "session.message.delete") return isRecord(input) && typeof input.messageID === "string" &&

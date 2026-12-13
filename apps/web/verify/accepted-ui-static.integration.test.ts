@@ -6,7 +6,7 @@ import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 
 const executable = process.env.YCODING_WEB_CHROME
-if (!executable) throw new Error("Set YCODING_WEB_CHROME to the pinned Chrome executable.")
+if (!executable) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
 
 const dist = process.env.YCODING_WEB_VERIFY_DIST ?? new URL("../dist", import.meta.url).pathname
 if (!dist.startsWith("/")) throw new Error("YCODING_WEB_VERIFY_DIST must be an absolute build directory.")

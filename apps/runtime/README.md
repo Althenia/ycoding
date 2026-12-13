@@ -45,7 +45,9 @@ Session movement resolves the destination's filesystem Project identity and reco
 
 ## Session file reads
 
-`session.file.read` resolves the Session's recorded Location and reads up to 4 MiB from a regular file under its directory. On Unix it opens each path component relative to the directory with no symlink following; non-Unix hosts return an unavailable-file error. The request cannot name a Location. Web renders text as text and previews only recognized raster formats.
+`session.file.read` resolves the Session's recorded Location and reads up to 4 MiB from a regular file under its directory. On Unix it opens each path component relative to the directory with no symlink following; non-Unix hosts return an unavailable-file error. The request cannot name a Location. See [Web transcript file previews](../../docs/runtime.md#transcript-history) for how the browser uses this fallback.
+
+`session.artifact.read` uses the same Session placement and no-follow policy for [artifact ranges and static report companions](../../specs/wire-operation-inventory.md#additive-frontend-boundary-operations). Companion reads validate the HTML entry and open the resource relative to the same opened report directory.
 
 `session.file.open` resolves the Session's recorded Location and starts the macOS or Linux platform file opener for an explicitly requested regular HTML file, including outside the Session directory. The selected default application opens the original path with its companion files and normal authority. The result reports process start, not successful display; the request cannot select a Location.
 

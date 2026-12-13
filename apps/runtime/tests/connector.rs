@@ -699,6 +699,129 @@ async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_delet
     assert_eq!(missing.type_name, v5::SessionNotFoundError::full_name());
 }
 
+#[cfg(unix)]
+#[compio::test]
+async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_session() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let fixture =
+        std::env::temp_dir().join(format!("ycoding-artifact-read-{}", std::process::id()));
+    let directory = fixture.join("session");
+    let report = directory.join("report");
+    fs::create_dir_all(report.join("assets")).unwrap();
+    let html = b"<!doctype html><title>Report</title>";
+    for path in ["index.html", "report/index.HTML", "report/.hidden.html"] {
+        fs::write(directory.join(path), html).unwrap();
+    }
+    let media = fs::File::create(report.join("assets/movie.mp4")).unwrap();
+    use std::os::unix::fs::FileExt;
+    let size = 5 * 1024 * 1024 + 4;
+    media.set_len(size).unwrap();
+    media.write_all_at(&[1, 2, 3, 4], size - 4).unwrap();
+    fs::write(report.join("assets/data.json"), b"[]").unwrap();
+    fs::write(report.join("assets/.secret.json"), b"[]").unwrap();
+    fs::write(report.join("assets/script.sh"), b"data").unwrap();
+    fs::write(fixture.join("outside.json"), b"[]").unwrap();
+    fs::create_dir(report.join("assets/directory.js")).unwrap();
+    symlink(
+        fixture.join("outside.json"),
+        report.join("assets/link.json"),
+    )
+    .unwrap();
+    symlink(&fixture, report.join("assets/link")).unwrap();
+    symlink(report.join("index.HTML"), report.join("link.html")).unwrap();
+    support::insert_project("prj_artifact_range", directory.to_str().unwrap()).await;
+    let session = "ses_artifact_range";
+    support::insert_session_of(
+        "prj_artifact_range",
+        session,
+        directory.to_str().unwrap(),
+        None,
+    )
+    .await;
+
+    let dispatcher = standard().unwrap();
+    let peer = peer();
+    let call = |scoped, session, path: &str, resource: Option<&str>, offset, length| {
+        let request = request(
+            "session.artifact.read",
+            session_scope(scoped),
+            v5::SessionArtifactReadRequest {
+                params: v5::SessionArtifactReadRequestParams {
+                    session_id: text(session),
+                    path: text(path),
+                    resource: resource.map(text),
+                    offset,
+                    length,
+                },
+            }
+            .encode_to_vec(),
+        );
+        dispatcher.invoke_remote(environment(None), "remote-artifact".into(), &peer, request)
+    };
+    assert!(
+        dispatcher.wired().contains(&"session.artifact.read"),
+        "the range handler is registered"
+    );
+    let read =
+        |path, resource, offset, length| call(session, session, path, resource, offset, length);
+    let entry_path = report.join("index.HTML");
+    let entry: v5::SessionArtifactReadResult =
+        result(read(entry_path.to_str().unwrap(), None, 0, 1024).await);
+    assert_eq!(
+        (entry.data.as_slice(), entry.size),
+        (html.as_slice(), html.len() as u64)
+    );
+    let tail: v5::SessionArtifactReadResult =
+        result(read("report/index.HTML", Some("assets/movie.mp4"), size - 3, 32).await);
+    assert_eq!((tail.data, tail.size), (vec![2, 3, 4], size));
+    for (offset, length) in [(0, 0), (size, 1), (9_007_199_254_740_991, 1)] {
+        let empty: v5::SessionArtifactReadResult =
+            result(read("report/assets/movie.mp4", None, offset, length).await);
+        assert!(empty.data.is_empty());
+        assert_eq!(empty.size, size);
+    }
+    let outside_path = fixture.join("outside.json");
+    for (path, resource) in [
+        ("index.html", Some("report/assets/data.json")),
+        ("report/missing.html", Some("assets/data.json")),
+        ("report/.hidden.html", Some("assets/data.json")),
+        ("report/link.html", Some("assets/data.json")),
+        ("report/assets/movie.mp4", Some("data.json")),
+        ("report/index.HTML", Some("../index.html")),
+        ("report/index.HTML", Some("assets/./data.json")),
+        ("report/index.HTML", Some("assets/.secret.json")),
+        ("report/index.HTML", Some("assets/script.sh")),
+        ("report/index.HTML", Some("assets/directory.js")),
+        ("report/index.HTML", Some("assets/link.json")),
+        ("report/index.HTML", Some("assets/link/outside.json")),
+        ("report/index.HTML", Some("/assets/data.json")),
+        ("../outside.json", None),
+        (outside_path.to_str().unwrap(), None),
+        ("report/assets/link.json", None),
+    ] {
+        assert_eq!(
+            failure(read(path, resource, 0, 10).await).type_name,
+            v5::ConnectorError::full_name(),
+            "{path}: {resource:?}"
+        );
+    }
+    failure(read("report/index.HTML", None, 9_007_199_254_740_992, 1).await);
+    failure(read("report/index.HTML", None, 0, 1_048_577).await);
+    failure(
+        call(
+            session,
+            "ses_other_artifact",
+            "report/index.HTML",
+            None,
+            0,
+            1,
+        )
+        .await,
+    );
+    fs::remove_dir_all(fixture).unwrap();
+}
+
 #[compio::test]
 async fn local_remote_controls_validate_boolean_and_persist_last_intent() {
     let saved = Arc::new(AtomicBool::new(false));

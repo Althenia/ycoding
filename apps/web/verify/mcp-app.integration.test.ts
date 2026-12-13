@@ -3,7 +3,7 @@ import { createServer, type ViteDevServer } from "vite"
 import { decodeBoolean, decodeRecord, launchBrowser, type Page } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
-if (!chrome) throw new Error("Set YCODING_WEB_CHROME to the pinned Chrome for Testing executable.")
+if (!chrome) throw new Error("Set YCODING_WEB_CHROME to Chrome or Chromium 152 or newer.")
 
 const path = "/verify/mcp-app-render"
 const fixture = `

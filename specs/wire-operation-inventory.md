@@ -120,6 +120,8 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 
 `session.file.read` resolves the Session on the selected runtime and returns at most 4 MiB of file bytes. It accepts paths only inside that Session's directory, rejects symlink components and non-regular files, and does not accept a caller-selected Location. The read is unavailable on non-Unix hosts.
 
+`session.artifact.read` (ID 5056) is a private Session-scoped read of a byte range using the same recorded directory and no-follow rules. The client sends `{path, resource?, offset, length}` and receives `{data: Uint8Array, size: number}`, where `size` is the full size of the selected file. Offsets and sizes are nonnegative JavaScript safe integers. Length is 0–1,048,576 bytes; zero probes size, and a read reaching EOF returns only available bytes. With no `resource`, the read selects `path`. A companion `resource` selects a static file below the parent of an existing regular `.html` or `.htm` entry. That parent must be a subdirectory of the Session directory, not its root. Companion paths are relative, slash-separated and contain no hidden, empty or traversal components. The operation creates no HTTP endpoint and does not open or execute the file.
+
 `session.file.open` resolves the Session on the selected runtime and starts its platform file opener for a regular HTML file, including files outside the Session directory. The caller explicitly selects the path; the request cannot select a Location and the result confirms only that the opener started, not that a viewer appeared. macOS and Linux are supported. HTML runs with the selected application's normal authority and companion files remain on the Session machine.
 
 ## Complete Remote Operation Inventory
@@ -139,6 +141,7 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | `session.get`                    | 1     | RPC: canonical `session.get`.                         |
 | `session.messages`               | 1     | RPC: canonical `session.messages`.                    |
 | `session.capturedChanges.list`   | 1     | DERIVED: canonical `session.capturedChanges.list`.    |
+| `session.artifact.read`          | 1     | DERIVED: bounded Session artifact ranges and report companions. |
 | `session.file.read`              | 1     | DERIVED: Session-scoped bounded file bytes. |
 | `session.file.open`              | 1     | DERIVED: explicit native HTML file handoff. |
 | `session.compaction.list`        | 1     | RPC: canonical `session.compaction.list`.             |
@@ -270,6 +273,7 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | session.snapshot               | session.snapshot                | 4063 | B-reuse    | S     | READ     |
 | session.pending.list           | session.pending.list            | 4044 | B-reuse    | S     | READ     |
 | session.attachment.read        | session.attachment.read         | 4010 | B-reuse    | S     | READ     |
+| session.artifact.read          | session.artifact.read           | 5056 | C          | S     | READ     |
 | session.file.read              | session.file.read               | 5054 | C          | S     | READ     |
 | session.file.open              | session.file.open               | 5055 | C          | S     | MUTATION |
 | mcp.app.view                   | mcp.app.view                    | 2084 | A          | S     | READ     |

@@ -1,3 +1,4 @@
+import { browserVersion } from "../../../script/chrome-for-testing"
 import { spawn } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -118,9 +119,14 @@ export const cdpResponses = {
 }
 
 export async function launchBrowser(executable: string, width: number, height: number, options: { readonly scrollbars?: boolean } = {}) {
+  browserVersion(executable)
   const profile = mkdtempSync(join(tmpdir(), "ycoding-web-verify-"))
   const child = spawn(executable, ["--headless", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", "--enable-unsafe-swiftshader", ...(options.scrollbars ? [] : ["--hide-scrollbars"]), "about:blank"], { stdio: ["ignore", "pipe", "pipe"] })
-  const endpoint = await devtoolsEndpoint(child)
+  const endpoint = await devtoolsEndpoint(child).catch((error: unknown) => {
+    child.kill("SIGKILL")
+    rmSync(profile, { recursive: true, force: true })
+    throw error
+  })
   const socket = new WebSocket(endpoint)
   await new Promise<void>((resolve, reject) => {
     socket.addEventListener("open", () => resolve(), { once: true })
@@ -319,6 +325,10 @@ function devtoolsEndpoint(child: ReturnType<typeof spawn>): Promise<string> {
     let stderr = ""
     child.stderr!.on("data", (chunk: Buffer) => {
       stderr += chunk.toString()
+      if (stderr.includes("sandbox initialization failed") || stderr.includes("Failed to initialize sandbox")) {
+        reject(new Error("Chrome could not initialize its sandbox. Run the browser check in a shell that supports Chrome subprocesses."))
+        return
+      }
       const match = stderr.match(/DevTools listening on (ws:\/\/\S+)/)
       if (match) resolve(match[1]!)
     })

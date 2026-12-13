@@ -186,6 +186,36 @@ fn typescript_notice_pages_reuse_foundation_vocabulary_and_empty_settlement() {
 }
 
 #[test]
+fn artifact_range_read_is_a_private_session_read() {
+    let operation = OPERATIONS
+        .iter()
+        .find(|operation| operation.diagnostic_name == "session.artifact.read")
+        .expect("artifact range read descriptor");
+    assert_eq!(operation.operation_id, 5056);
+    assert_eq!(operation.roles, vec![1, 2, 3]);
+    assert_eq!(
+        operation.request_type,
+        "ycoding.v5.session_artifact_read_Request"
+    );
+    assert_eq!(
+        operation.result_type,
+        "ycoding.v5.session_artifact_read_Result"
+    );
+    assert_eq!(operation.error_types, vec!["ycoding.v5.Connector_Error"]);
+    assert_eq!(
+        (
+            operation.scope,
+            operation.mutation,
+            operation.settlement,
+            operation.paging,
+            operation.streaming,
+            operation.sensitivity
+        ),
+        (3, 1, 1, 1, 2, 2)
+    );
+}
+
+#[test]
 fn generated_role_allowlists_are_closed_and_match_descriptors() {
     for (role, ids) in OPERATION_IDS_BY_ROLE {
         assert_eq!(
@@ -197,10 +227,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
                 .collect::<Vec<_>>()
         );
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 115),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 111),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 116),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 112),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 250),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 251),
         }
     }
     for operation in OPERATIONS
@@ -211,7 +241,7 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
             operation
                 .roles
                 .contains(&(v5::PeerRole::LocalClient as i32)),
-            [5008, 5013, 5018, 5023, 5054, 5055].contains(&operation.operation_id)
+            [5008, 5013, 5018, 5023, 5054, 5055, 5056].contains(&operation.operation_id)
         );
         assert!(!operation.roles.contains(&(v5::PeerRole::Agent as i32)));
         assert!(!operation.roles.contains(&(v5::PeerRole::Server as i32)));

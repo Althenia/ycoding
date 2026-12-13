@@ -103,13 +103,17 @@ function Inline(props: { readonly tokens: readonly Token[]; readonly plain?: boo
     if (token.type === "br") return <br />
     if (token.type === "link" || token.type === "image") {
       const href = () => { const value = current(); return (value.type === "link" || value.type === "image") ? safeHref(value.href) : undefined }
-      const fileRef = () => { const value = current(); return value.type === "link" ? parseFileReference(value.href) : undefined }
+      const fileRef = () => {
+        const value = current()
+        if (value.type !== "link" && value.type !== "image") return undefined
+        return parseFileReference(value.href, true)
+      }
       return (
         <Show
           when={href()}
           fallback={
             <Show when={fileRef()} fallback={<span>{token.type === "image" ? text() : current().raw}</span>}>
-              {(ref) => <FileReferenceLink reference={ref()}><Inline tokens={tokens()} plain /></FileReferenceLink>}
+              {(ref) => <FileReferenceLink reference={ref()}>{token.type === "image" ? text() || ref().path : <Inline tokens={tokens()} plain />}</FileReferenceLink>}
             </Show>
           }
         >

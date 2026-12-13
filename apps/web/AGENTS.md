@@ -10,14 +10,14 @@ Read [`../../DESIGN.md`](../../DESIGN.md) and [`DESIGN.md`](./DESIGN.md) before 
 
 `bun test` loads `test/solid-preload.ts` through `bunfig.toml` to compile JSX with the installed `vite-plugin-solid` compiler in SSR mode. Keep DOM rendering checks in the real-browser integration suites; the Bun source suites have no browser DOM.
 
-Browser-driven checks are local-only integration tests and must not run from `src` unit suites or CI. From the repository root, provision the pinned Chrome for Testing build, then run selected product-state, responsive-layout, design-contract, or public-route files:
+Browser-driven checks are local-only integration tests and must not run from `src` unit suites or CI. From the repository root, provision a Chrome for Testing build (major 152 or newer), then run selected product-state, responsive-layout, design-contract, or public-route files:
 
 ```sh
 browser="$(bun script/chrome-for-testing.ts .cache/chrome-for-testing)"
 YCODING_WEB_CHROME="$browser" bun test --cwd apps/web verify/public-fidelity.integration.test.ts
 ```
 
-`YCODING_WEB_CHROME` is required. `script/chrome-for-testing.ts` owns the exact test-browser version and verifies the downloaded executable; local web/extension checks use that provisioner, not whichever Chrome is installed. Native paired-browser acceptance retains its installed Chrome host. Integration tests start local Vite servers and use Chrome DevTools Protocol without adding a package dependency. Remote fixture states use product scenario names; viewport dimensions and all other fixture query parameters remain explicit.
+`YCODING_WEB_CHROME` is required. `script/chrome-for-testing.ts` downloads Stable Chrome for Testing, checks the minimum major and verifies the archive against its metadata. Web checks also accept an installed Chrome or Chromium executable at version 152 or newer. Extension checks use Chrome for Testing. Native paired-browser acceptance retains its installed Chrome host. Integration tests start local Vite servers and use Chrome DevTools Protocol without adding a package dependency. Remote fixture states use product scenario names; viewport dimensions and all other fixture query parameters remain explicit.
 
 Run `bun test --cwd apps/web verify/focus-inspector.integration.test.ts` with `YCODING_WEB_CHROME` set to check the Focus route and the mounted inspector at 320px and 440px. Set `YCODING_FOCUS_CAPTURE_DIR` to a fresh absolute private directory for original synthetic PNGs. Mounted tests isolate inspector behavior; only route tests cover shell integration.
 
@@ -28,6 +28,8 @@ Use native wheel, touch, keyboard, or jump controls to leave latest-follow befor
 ## Transcript selection, copy, overlay and links
 
 `verify/transcript-interactions.integration.test.ts` drives native mouse drag, wheel, copy command, Escape and clicks against the remote fixture. Run it after changing `src/remote/ui/{virtual-rows,transcript-nav,transcript-copy,markdown,transcript-links,conversation}` or `verify/cdp.ts` (`bun test --cwd apps/web verify/transcript-interactions.integration.test.ts` with `YCODING_WEB_CHROME` set).
+
+`src/remote/ui/artifact-preview.tsx` owns Session previews above virtual rows. Keep report code in the opaque `artifact-report.tsx` frame, never in the application document. `src/pwa/artifact-stream.ts` passes private ranges between the active page and service worker without storing bytes. Run `bun test src/remote/artifact.test.ts src/pwa/offline.test.ts src/service-worker.push.test.ts` and the transcript browser check above for this path.
 
 ## Managed image reuse
 

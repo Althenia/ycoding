@@ -147,3 +147,15 @@ test("detects https URLs, file URLs, and relative/absolute path:line:col referen
   expect(render("Open `src/index.ts:12:4`")).not.toContain("data-file-ref")
   expect(render("Visit https://ycoding.ai/docs and [label](https://ycoding.ai/a) now").match(/<a\b/g)?.length).toBe(2)
 })
+
+test("artifact links include bare filenames in explicit Markdown links and image destinations", () => {
+  const html = renderToString(() => createComponent(MarkdownLinkContext.Provider, {
+    value: { onOpenFile: () => undefined, baseDirectory: () => "/workspace" },
+    get children() { return createComponent(Markdown, { text: "[Report](index.html) ![Result](evidence/screen.png) [Remote](https://example.com) [Ignore](javascript:alert)" }) },
+  }))
+  expect(html).toContain('data-file-ref="/workspace/index.html"')
+  expect(html).toContain('data-file-ref="/workspace/evidence/screen.png"')
+  expect(html).toContain('href="https://example.com/"')
+  expect(html).not.toMatch(/(?:href|data-file-ref)="[^"]*javascript:/)
+  expect(detectTranscriptLinks("See example.com or v1.2").some((part) => part.kind === "file")).toBe(false)
+})

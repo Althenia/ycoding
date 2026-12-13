@@ -35,6 +35,7 @@ import type { Frame } from "../../../apps/shared/src/protocol/v5"
 import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../apps/shared/src/protocol/v5/moq"
 import { MoqPeer } from "../../../infra/cloudflare/test/integration/moq-peer"
 import {
+  decodeRemoteResult,
   deviceSignaturePayload,
   httpBulkQuery,
   readHttpBulk,
@@ -42,6 +43,7 @@ import {
   WireLimit,
   remotePayloadCodecs,
 } from "../../../apps/shared/src/remote/index"
+import { prepareRemoteRequest, readWireMessage } from "../../../apps/shared/src/remote/wire"
 import { sha256Hex, randomToken, base64UrlEncode } from "../../../infra/cloudflare/src/auth/crypto"
 import { generateVapidKeys } from "../../../infra/cloudflare/script/vapid-keys"
 import { deriveWebPushKeys } from "../../../infra/cloudflare/src/push/crypto"
@@ -128,7 +130,7 @@ const deadline = setTimeout(() => {
 function expect(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message)
 }
-async function command<T = { deviceID: string; sourceEpoch: string }>() {
+async function command<T = { deviceID: string; sourceEpoch: string; artifactRanges: boolean }>() {
   const next = await input.next()
   if (next.done) throw new Error("Rust connector owner closed stdin")
   return next.value as T
@@ -550,6 +552,29 @@ try {
       }),
     ),
   )
+  if (owner.artifactRanges) {
+    const operation = "session.artifact.read"
+    const range = prepareRemoteRequest(operation, {
+      sessionID: "ses_real_connector",
+      input: { path: "report/index.html", resource: "recording.mp4", offset: 1, length: 1_048_576 },
+    })
+    const client = peers[0]!
+    const requestID = peerRequest(client, operation, range.scope, range.payload)
+    const result = await peerSettled(client, requestID)
+    expect(result.status === "success" && result.payload, "Artifact range was rejected by the real relay")
+    const bulkIndex = client.queue.findIndex(({ decision }) => decision.type === "bulkComplete" && decision.start.requestId === requestID)
+    expect(bulkIndex >= 0, "The maximum artifact range was not delivered as typed bulk")
+    const bulk = client.queue.splice(bulkIndex, 1)[0]!.decision
+    if (bulk.type !== "bulkComplete") throw new Error("Expected artifact bulk completion")
+    client.connection.releaseBulk(bulk.transferID)
+    const value = readWireMessage(range.codec.result.schema, decodeRemoteResult(operation, result.payload))
+    expect(
+      typeof value === "object" && value !== null && "size" in value && value.size === 1_048_578 &&
+        "data" in value && value.data instanceof Uint8Array && value.data.length === 1_048_576 &&
+        value.data.every((byte) => byte === 0x5a),
+      "The real relay changed the selected artifact bytes or full file size",
+    )
+  }
   const accepted = await subscribe(peers[0]!, owner.sourceEpoch)
   expect(
     (await subscribe(peers[1]!, owner.sourceEpoch)) === accepted,
@@ -776,7 +801,9 @@ try {
     ),
   )
   peers[0]!.connection.expectHttpBulk(httpRequest)
-  const declaration = await peers[0]!.next("httpBulkStart")
+  const declaration = await peers[0]!.next("httpBulkStart").catch((cause: unknown) => {
+    throw new Error("Missing typed HTTP message bulk declaration after snapshot recovery", { cause })
+  })
   const response = await fetch(
     `${origin}/api/remote/devices/${owner.deviceID}/sessions/ses_real_connector/messages/msg_real_oversized?${httpBulkQuery(peers[0]!.connection, declaration).toString()}`,
     { headers: { cookie: `yc_session=${cookie}`, origin }, signal: AbortSignal.timeout(30_000) },
@@ -873,8 +900,18 @@ try {
   )
   const isSettled = (peer: MoqPeer, requestID: string) =>
     peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID)
+  const waitForAgentDeparture = async (peer: MoqPeer, subscriptionID: string) => {
+    const ended = () => peer.queue.findIndex(({ decision }) =>
+      decision.type === "streamEnded" && decision.subscriptionID === subscriptionID,
+    )
+    await peer.wait(() => ended() >= 0).catch((cause: unknown) => {
+      throw new Error("The relay did not end the browser subscription after agent departure", { cause })
+    })
+    peer.queue.splice(ended(), 1)
+  }
   console.log(JSON.stringify({ phase: "restart-ready" }))
   await command()
+  await waitForAgentDeparture(peers[1]!, healthy)
   const burst = peers.flatMap((peer) =>
     Array.from({ length: 8 }, () => ({ peer, id: peerRequest(peer, "session.todo.list", session, todo) })),
   )
@@ -890,8 +927,10 @@ try {
     `A held request did not complete on the replacement agent: ${burstResults.map((result) => result.status).join(",")}`,
   )
   expect(stable(), `An agent restart closed a browser connection: ${unstable()}`)
+  const outageSubscription = await subscribe(peers[1]!, owner.sourceEpoch, otherScope)
   console.log(JSON.stringify({ phase: "restart-recovered", burst: burst.length, burstMs }))
   await command()
+  await waitForAgentDeparture(peers[1]!, outageSubscription)
   const outageStarted = performance.now()
   const stranded = peerRequest(peers[0]!, "session.todo.list", session, todo)
   const outage = await peerSettled(peers[0]!, stranded, 75_000)

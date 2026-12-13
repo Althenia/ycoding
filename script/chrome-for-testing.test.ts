@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { metadataURL, minimumMajor, pinnedVersion, provision } from "./chrome-for-testing"
+import { metadataURL, minimumMajor, provision } from "./chrome-for-testing"
 
 const temporary: string[] = []
 const servers: Array<{ stop: (force: boolean) => unknown }> = []
@@ -31,7 +31,8 @@ async function archive(reported: string, options: { executable?: boolean } = {})
   return Bun.file(zip).bytes()
 }
 
-const otherBuild = `${pinnedVersion.split(".")[0]}.0.9.9`
+const supported = `${minimumMajor + 2}.0.9.9`
+const otherBuild = `${minimumMajor + 1}.0.2.3`
 
 function serve(options: { version?: unknown; archive?: Uint8Array; downloads?: unknown; metadata?: string; status?: number; redirect?: boolean }) {
   const requests: string[] = []
@@ -47,15 +48,14 @@ function serve(options: { version?: unknown; archive?: Uint8Array; downloads?: u
         return new Response(
           options.metadata ??
             JSON.stringify({
-              version: options.version ?? pinnedVersion,
-              revision: "1",
-              downloads: {
-                chrome: options.downloads ?? [
+              channels: { Stable: {
+                version: options.version ?? supported,
+                downloads: { chrome: options.downloads ?? [
                   { platform: "linux64", url: `http://127.0.0.1:${server.port}/linux.zip` },
                   { platform: "mac-x64", url: `http://127.0.0.1:${server.port}/mac-x64.zip` },
                   { platform: "mac-arm64", url: `http://127.0.0.1:${server.port}/chrome.zip` },
-                ],
-              },
+                ] },
+              } },
             }),
         )
       }
@@ -68,20 +68,19 @@ function serve(options: { version?: unknown; archive?: Uint8Array; downloads?: u
 }
 
 describe("Chrome for Testing provisioning", () => {
-  test("pins one exact version whose root metadata document is the default source", () => {
-    expect(pinnedVersion).toBe("155.0.8059.39")
-    expect(metadataURL).toBe("https://googlechromelabs.github.io/chrome-for-testing/155.0.8059.39.json")
+  test("uses Stable Chrome for Testing with a minimum supported major", () => {
+    expect(metadataURL).toBe("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json")
     expect(minimumMajor).toBe(152)
   })
 
-  test("downloads the pinned mac-arm64 archive and returns its verified executable", async () => {
+  test.each([`${minimumMajor}.0.0.0`, `${minimumMajor}.0.9999.1`, supported, `${minimumMajor + 8}.1.2.3`])("accepts a supported Stable release %s", async (version) => {
     const destination = path.join(await directory(), "chrome")
     await mkdir(destination, { recursive: true })
     await writeFile(path.join(destination, "stale"), "old\n")
-    const server = serve({ archive: await archive(pinnedVersion) })
+    const server = serve({ version, archive: await archive(version) })
     const binary = await provision({ destination, metadataURL: server.url })
     expect(binary).toBe(path.join(destination, executablePath))
-    expect(Bun.spawnSync([binary, "--version"]).stdout.toString()).toContain(pinnedVersion)
+    expect(Bun.spawnSync([binary, "--version"]).stdout.toString()).toContain(version)
     expect(await Bun.file(path.join(destination, "stale")).exists()).toBe(false)
     expect(await Bun.file(path.join(destination, "chrome.zip")).exists()).toBe(false)
     expect(server.requests).toEqual(["/metadata.json", "/chrome.zip"])
@@ -89,32 +88,24 @@ describe("Chrome for Testing provisioning", () => {
 
   test.each([
     ["an older build below the required major", `${minimumMajor - 1}.0.1.2`],
-    ["an older build at the required major", `${minimumMajor}.0.1.2`],
-    ["an older build of the pinned major", `${pinnedVersion.split(".")[0]}.0.0.1`],
-    ["a newer build of the pinned major", `${pinnedVersion.split(".")[0]}.0.9999.1`],
-    ["a newer major", `${Number(pinnedVersion.split(".")[0]) + 1}.0.1.2`],
+    ["a malformed version", "152.invalid"],
     ["a non-build version", "stable"],
     ["a non-string version", 155],
   ] as const)("rejects metadata reporting %s before the archive is requested or the destination is replaced", async (_name, version) => {
     const destination = path.join(await directory(), "chrome")
     await mkdir(destination, { recursive: true })
     await writeFile(path.join(destination, "keep"), "existing\n")
-    const server = serve({ version, archive: await archive(pinnedVersion) })
+    const server = serve({ version, archive: await archive(supported) })
     const error = await provision({ destination, metadataURL: server.url }).then(() => "", (cause) => String(cause))
-    expect(error).toContain(`instead of the pinned ${pinnedVersion}`)
+    expect(error).toContain(`Chrome for Testing >= ${minimumMajor}`)
     expect(server.requests).toEqual(["/metadata.json"])
     expect(await Bun.file(path.join(destination, "keep")).text()).toBe("existing\n")
   })
 
-  test("reads only the pinned root document and ignores a Stable channel entry", async () => {
-    const server = serve({
-      archive: await archive(pinnedVersion),
-      metadata: JSON.stringify({
-        channels: { Stable: { version: pinnedVersion, downloads: { chrome: [{ platform: "mac-arm64", url: "http://127.0.0.1:1/x.zip" }] } } },
-      }),
-    })
+  test("does not substitute a different channel when Stable is missing", async () => {
+    const server = serve({ metadata: JSON.stringify({ channels: { Beta: { version: supported } } }) })
     const error = await provision({ destination: path.join(await directory(), "chrome"), metadataURL: server.url }).then(() => "", (cause) => String(cause))
-    expect(error).toContain("instead of the pinned")
+    expect(error).toContain("unexpected shape")
     expect(server.requests).toEqual(["/metadata.json"])
   })
 
@@ -135,12 +126,12 @@ describe("Chrome for Testing provisioning", () => {
     const corrupt = serve({ archive: new TextEncoder().encode("not a zip archive") })
     expect(await provision({ destination: path.join(await directory(), "chrome"), metadataURL: corrupt.url }).then(() => "", (cause) => String(cause)))
       .toContain("Failed to extract")
-    const empty = serve({ archive: await archive(pinnedVersion, { executable: false }) })
+    const empty = serve({ archive: await archive(supported, { executable: false }) })
     expect(await provision({ destination: path.join(await directory(), "chrome"), metadataURL: empty.url }).then(() => "", (cause) => String(cause)))
       .toContain("did not contain an executable browser")
     const mismatch = serve({ archive: await archive(otherBuild) })
     expect(await provision({ destination: path.join(await directory(), "chrome"), metadataURL: mismatch.url }).then(() => "", (cause) => String(cause)))
-      .toContain(`reported ${otherBuild} instead of ${pinnedVersion}`)
+      .toContain(`reported ${otherBuild} instead of ${supported}`)
   })
 
   test("refuses to fetch metadata or archives over a non-HTTPS address", async () => {

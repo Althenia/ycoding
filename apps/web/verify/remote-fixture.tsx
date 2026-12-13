@@ -1201,6 +1201,38 @@ function createFixtureStore(): Fixture {
       return { placementMessageID: "msg_ledger_assistant", ...file, status: "modified", files: [{ ...file, status: "modified", diff }] }
     }) } }
     if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] }] } }
+    if (transcriptProbe && operation === "session.artifact.read") {
+      const inputPath = input?.path
+      const offset = input?.offset
+      const length = input?.length
+      const denied = { status: "failed", error: { code: "invalid_message", message: "Artifact unavailable" } } as const
+      if (targetSessionID !== sessionID || typeof offset !== "number" || typeof length !== "number" || length < 0 || length > 1048576) return denied
+      const files = new Map([
+        ["index.html", `<link rel="stylesheet" href="style.css"><h1>Report</h1><button id="result">Results</button><script src="app.js"></script>`],
+        ["style.css", "h1 { color: rgb(18, 52, 86) }"],
+        ["app.js", `document.querySelector('#result').onclick = async () => {
+          const result = await fetch('data/summary.json').then(r => r.json());
+          const blocked = await fetch('../private.json').then(() => false, () => true);
+          parent.postMessage({ report: result.passed, isolated: self.origin === 'null', blocked, color: getComputedStyle(document.querySelector('h1')).color }, '*')
+        }; document.querySelector('#result').click()`],
+        ["data/summary.json", '{"passed":true}'],
+      ])
+      const source = inputPath === "/workspace/ycoding/results/index.html" ? files.get(typeof input?.resource === "string" ? input.resource : "index.html") : undefined
+      if (inputPath === "/workspace/ycoding/results/sound.wav" && !input?.resource) {
+        const size = 6 * 1024 * 1024
+        const data = new Uint8Array(Math.max(0, Math.min(length, size - offset))).fill(128)
+        if (offset === 0 && data.length >= 44) {
+          const view = new DataView(data.buffer)
+          data.set(new TextEncoder().encode("RIFF    WAVEfmt                 data"), 0)
+          data.set(new TextEncoder().encode("data"), 36)
+          for (const [at, value] of [[4, size - 8], [16, 16], [20, 65537], [24, 44100], [28, 44100], [32, 524289], [40, size - 44]] as const) view.setUint32(at, value, true)
+        }
+        return { status: "ok", value: { size, data } }
+      }
+      if (source === undefined) return denied
+      const data = new TextEncoder().encode(source)
+      return { status: "ok", value: { size: data.length, data: data.slice(offset, offset + length) } }
+    }
     if (transcriptProbe && operation === "session.file.read") return input?.path === "/workspace/ycoding/docs/missing.md"
       ? { status: "ok", value: { data: new TextEncoder().encode("Synthetic file content") } }
       : { status: "failed", error: { code: "invalid_message", message: "File unavailable" } }

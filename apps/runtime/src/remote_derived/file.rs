@@ -4,12 +4,14 @@ use crate::{
     dispatch::{Failure, Invocation},
 };
 use std::{
-    io::{self, Read},
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
     path::{Component, Path},
 };
 use ycoding_protocol::v5;
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SAFE_SIZE: u64 = 9_007_199_254_740_991;
 
 pub async fn open(
     invocation: Invocation,
@@ -52,21 +54,21 @@ fn html_path(directory: &Path, path: &Path) -> io::Result<std::path::PathBuf> {
     } else {
         directory.join(path)
     };
-    if !path.is_absolute()
-        || !std::fs::metadata(&path)?.is_file()
-        || !path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| {
-                value.eq_ignore_ascii_case("html") || value.eq_ignore_ascii_case("htm")
-            })
-    {
+    if !path.is_absolute() || !std::fs::metadata(&path)?.is_file() || !is_html(&path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Not an HTML file",
         ));
     }
     Ok(path)
+}
+
+fn is_html(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| {
+            value.eq_ignore_ascii_case("html") || value.eq_ignore_ascii_case("htm")
+        })
 }
 
 fn open_html(directory: &Path, path: &Path) -> io::Result<()> {
@@ -131,7 +133,115 @@ pub async fn read(
     Ok(v5::SessionFileReadResult { data })
 }
 
-fn read_file(directory: &Path, path: &Path) -> io::Result<Vec<u8>> {
+pub async fn artifact(
+    invocation: Invocation,
+    request: v5::SessionArtifactReadRequest,
+) -> Result<v5::SessionArtifactReadResult, Failure> {
+    let params = request.params;
+    invocation.session(&params.session_id)?;
+    let info = target::session_recorded_async(&invocation).await?;
+    let path_text = |value: &v5::LosslessString| {
+        convert::domain(value)?
+            .to_utf8()
+            .map_err(|_| target::error(1, "Invalid artifact path"))
+    };
+    let path = path_text(&params.path)?;
+    let resource = params.resource.as_ref().map(path_text).transpose()?;
+    let directory = info
+        .location
+        .directory
+        .as_lossless()
+        .to_utf8()
+        .map_err(|_| target::error(1, "Invalid Session directory"))?;
+    ycoding_core::exec::spawn_read_blocking(move || {
+        let file = open_artifact(Path::new(&directory), Path::new(&path), resource.as_deref())?;
+        read_range(file, params.offset, params.length)
+    })
+    .await
+    .map_err(|_| target::error(10, "Artifact read worker failed"))?
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => target::error(7, "Artifact not found"),
+        io::ErrorKind::PermissionDenied => target::error(12, "Artifact path is not allowed"),
+        io::ErrorKind::InvalidData => target::error(2, "Artifact size exceeds the supported range"),
+        io::ErrorKind::Unsupported => target::error(
+            10,
+            "Session artifact reads are unavailable on this platform",
+        ),
+        _ => target::error(1, "Artifact could not be read"),
+    })
+}
+
+fn open_artifact(directory: &Path, path: &Path, resource: Option<&str>) -> io::Result<File> {
+    let relative = relative_file(directory, path)?;
+    let Some(resource) = resource else {
+        return open_file(directory, relative);
+    };
+    let invalid = || io::Error::new(io::ErrorKind::PermissionDenied, "Invalid report companion");
+    let parent = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(invalid)?;
+    let static_path = |path: &str| {
+        !path.contains(['\\', '\0'])
+            && path
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.'))
+    };
+    let entry = Path::new(relative.file_name().ok_or_else(invalid)?);
+    let companion = Path::new(resource);
+    if !relative.to_str().is_some_and(static_path)
+        || !is_html(entry)
+        || !static_path(resource)
+        || !is_static_resource(companion)
+    {
+        return Err(invalid());
+    }
+    let parent = open_file(directory, parent)?;
+    if !open_relative(&parent, entry)?.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    open_relative(&parent, companion)
+}
+
+fn is_static_resource(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    [
+        "html", "htm", "js", "mjs", "css", "json", "avif", "bmp", "gif", "ico", "jpeg", "jpg",
+        "png", "svg", "webp", "otf", "ttf", "woff", "woff2", "aac", "flac", "m4a", "mp3", "oga",
+        "ogg", "opus", "wav", "m4v", "mov", "mp4", "ogv", "webm", "vtt", "zip",
+    ]
+    .iter()
+    .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+}
+
+fn read_range(
+    mut file: File,
+    offset: u64,
+    length: u32,
+) -> io::Result<v5::SessionArtifactReadResult> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("Not a regular file"));
+    }
+    let size = metadata.len();
+    if size > MAX_SAFE_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Artifact size exceeds safe integer range",
+        ));
+    }
+    let length = u64::from(length).min(size.saturating_sub(offset));
+    let mut data = Vec::with_capacity(length as usize);
+    if length != 0 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.take(length).read_to_end(&mut data)?;
+    }
+    Ok(v5::SessionArtifactReadResult { data, size })
+}
+
+fn relative_file<'a>(directory: &Path, path: &'a Path) -> io::Result<&'a Path> {
     let relative = if path.is_absolute() {
         path.strip_prefix(directory).map_err(|_| {
             io::Error::new(io::ErrorKind::PermissionDenied, "Outside Session directory")
@@ -149,7 +259,11 @@ fn read_file(directory: &Path, path: &Path) -> io::Result<Vec<u8>> {
             "Invalid file path",
         ));
     }
-    let file = open_file(directory, relative)?;
+    Ok(relative)
+}
+
+fn read_file(directory: &Path, path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_file(directory, relative_file(directory, path)?)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Not a regular file"));
     }
@@ -165,7 +279,12 @@ fn read_file(directory: &Path, path: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
-fn open_file(directory: &Path, relative: &Path) -> io::Result<std::fs::File> {
+fn open_file(directory: &Path, relative: &Path) -> io::Result<File> {
+    open_relative(&File::open(directory)?, relative)
+}
+
+#[cfg(unix)]
+fn open_relative(directory: &File, relative: &Path) -> io::Result<File> {
     use std::{
         ffi::CString,
         os::{
@@ -173,7 +292,7 @@ fn open_file(directory: &Path, relative: &Path) -> io::Result<std::fs::File> {
             unix::ffi::OsStrExt,
         },
     };
-    let mut current = std::fs::File::open(directory)?;
+    let mut current = None;
     let mut parts = relative.components().peekable();
     while let Some(Component::Normal(name)) = parts.next() {
         let name =
@@ -187,22 +306,37 @@ fn open_file(directory: &Path, relative: &Path) -> io::Result<std::fs::File> {
             } else {
                 0
             };
-        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        let fd = unsafe {
+            libc::openat(
+                current.as_ref().unwrap_or(directory).as_raw_fd(),
+                name.as_ptr(),
+                flags,
+            )
+        };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        current = unsafe { std::fs::File::from_raw_fd(fd) };
+        current = Some(unsafe { File::from_raw_fd(fd) });
     }
-    Ok(current)
+    current.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Empty file path"))
 }
 
 #[cfg(not(unix))]
-fn open_file(directory: &Path, relative: &Path) -> io::Result<std::fs::File> {
-    let _ = (directory, relative);
-    Err(io::Error::new(
+fn open_file(_: &Path, _: &Path) -> io::Result<File> {
+    Err(file_reads_unavailable())
+}
+
+#[cfg(not(unix))]
+fn open_relative(_: &File, _: &Path) -> io::Result<File> {
+    Err(file_reads_unavailable())
+}
+
+#[cfg(not(unix))]
+fn file_reads_unavailable() -> io::Error {
+    io::Error::new(
         io::ErrorKind::Unsupported,
         "Session file reads are unavailable on this platform",
-    ))
+    )
 }
 
 #[cfg(test)]

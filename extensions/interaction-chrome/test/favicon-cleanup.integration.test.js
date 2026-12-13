@@ -35,7 +35,7 @@ const fallback = Bun.serve({
 const state = {}
 
 beforeAll(async () => {
-  if (!chrome || !(await Bun.file(chrome).exists())) throw new Error("Set YCODING_TEST_ISOLATED_BROWSER_CHROME to the pinned Chrome for Testing executable")
+  if (!chrome || !(await Bun.file(chrome).exists())) throw new Error("Set YCODING_TEST_ISOLATED_BROWSER_CHROME to a Chrome for Testing executable (152 or newer)")
   state.profile = await mkdtemp(join(tmpdir(), "ycoding-favicon-cleanup-"))
   state.browser = Bun.spawn([chrome, "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${state.profile}`, "--no-first-run",
     "--no-default-browser-check", `--disable-extensions-except=${extension}`, `--load-extension=${extension}`, "about:blank"],

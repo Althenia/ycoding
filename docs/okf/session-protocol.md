@@ -31,9 +31,11 @@ sources:
   resource: repo:///docs/runtime.md#rendering-guarantees
 - id: desktop-chat
   resource: repo:///specs/desktop.md#chat-workspace
+- id: artifact-ranges
+  resource: repo:///docs/runtime.md#transcript-history
 generated:
   by: agent:ycoding
-  at: '2026-12-12T13:41:34Z'
+  at: '2026-12-13T14:03:18Z'
 verified: []
 ---
 
@@ -45,6 +47,8 @@ A YCoding client sends `session.prompt` with text, attachments and a delivery of
 `session.get` reads the prepared Session index without a Location boot. Unavailable service is distinct from Session absence or invalid input, and availability reads have a handler deadline independent of worker liveness.[^spec-session]
 
 The connector’s status control and `session.status` use the same bounded root sets from one published Session index revision. Live request kinds and open reviews determine attention without loading Locations or enumerating idle Sessions.[^arch-doc]
+
+`session.artifact.read` reads bounded byte ranges under a YCoding Session’s recorded directory without following symlinks. Static companion reads stay inside the non-root parent of a regular HTML entry; the runtime reads bytes without executing them.[^artifact-ranges]
 
 ## Admission, Promotion and Consumption
 
@@ -103,6 +107,7 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
+[^artifact-ranges]: repo:///docs/runtime.md#transcript-history
 [^harness-doc]: repo:///docs/harness.md
 [^runtime-doc]: repo:///docs/runtime.md#rendering-guarantees
 [^desktop-chat]: repo:///specs/desktop.md#chat-workspace

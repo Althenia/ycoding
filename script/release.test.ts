@@ -733,7 +733,7 @@ test("active verification selects unit and mock boundaries without browser, list
   }
 })
 
-test("Chrome pin selector names an existing source case", async () => {
+test("Chrome minimum-version selector names an existing source case", async () => {
   const verify = workflowJob(workflow, "verify-source")
   const selected = /bun test "\$GITHUB_WORKSPACE\/script\/chrome-for-testing\.test\.ts" -t "([^"]+)"/.exec(verify)?.[1]
   expect(selected).toBeDefined()
@@ -780,7 +780,7 @@ test("source verification legs start in parallel with the native builds", () => 
   expect(verify).not.toContain("YCODING_WEB_CHROME")
   expect(verify).not.toContain("puppeteer")
   expect(verify).toContain('"$GITHUB_WORKSPACE/script/chrome-for-testing.test.ts"')
-  expect(verify).toContain('-t "pins one exact version whose root metadata document is the default source"')
+  expect(verify).toContain('-t "uses Stable Chrome for Testing with a minimum supported major"')
   expect(build).not.toMatch(/smoke:|service-smoke|isolated-browser-smoke|test:integration:/)
 })
 
