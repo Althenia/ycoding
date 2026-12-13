@@ -23,9 +23,10 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T16:32:30Z'
+  at: '2026-12-13T13:19:21Z'
 verified: []
 ---
+
 
 ## Durable Admission
 
@@ -51,7 +52,7 @@ A silent, truncated or safely recoverable malformed provider response can start 
 
 YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
 
-`/goal` sets a durable YCoding Goal with states `active`, `completed`, `stopped` and `exhausted` and records `accepted` when durably stored; three reports of no progress exhaust it by default, and completion requires verified acceptance criteria (no open rework and a passing `shell` run after the latest edit, write or patch in the family).[^arch-doc] Adaptive Goal steering evaluates live progress evidence (recent tool outcomes, user clarifications, and prior intervention state), returns a structured intervention (`continue`, `verify`, `challenge_assumption`, `change_strategy`, `realign`, `correct`, `reconcile`, or `wait`) labeled as `Goal · <intervention>` in the transcript, and suppresses repeated interventions on unchanged evidence without advancing iteration or no-progress counts until new input, tool outcomes, or state changes arrive.[^runtime-doc]
+`/goal` sets a durable YCoding Goal with states `active`, `completed`, `stopped` and `exhausted` and records `accepted` when durably stored; three reports of no progress exhaust it by default, and completion requires verified acceptance criteria (no open rework and a passing `shell` run after the latest edit, write or patch in the family).[^arch-doc] When the Goal helper inherits a YCoding Session model, it follows the running Step’s fallback without changing the saved model.[^runtime-doc] Adaptive Goal steering evaluates live progress evidence (recent tool outcomes, user clarifications, and prior intervention state), returns a structured intervention (`continue`, `verify`, `challenge_assumption`, `change_strategy`, `realign`, `correct`, `reconcile`, or `wait`) labeled as `Goal · <intervention>` in the transcript, and suppresses repeated interventions on unchanged evidence without advancing iteration or no-progress counts until new input, tool outcomes, or state changes arrive.[^runtime-doc]
 
 The TUI resolves a lost autonomy reply by checking the requested stored settings in a fresh read from the same source and Session, or in a machine-defaults read for a default change. It never replays the uncertain mutation.[^runtime-doc]
 

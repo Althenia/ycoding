@@ -86,6 +86,7 @@ struct Setup {
 }
 
 struct Fixture {
+    runner: Arc<Local>,
     store: Store,
     service: Service,
     requests: async_channel::Receiver<JsonValue>,
@@ -983,6 +984,67 @@ async fn a_chain_with_no_resolvable_model_settles_one_started_step() {
 }
 
 #[compio::test]
+async fn goal_synthesis_uses_the_running_route_when_the_saved_model_is_unavailable() {
+    use ycoding_core::{
+        resources::domain_state::DomainState, session::goal, tools::code_mode::Cancellation,
+    };
+    let (slept, backoff) = async_channel::unbounded();
+    let fixture = fixture(Setup {
+        fallbacks: r#"{"fake/missing":["fake/backup"]}"#,
+        selected: Some("missing"),
+        replies: vec![
+            Reply::Status(429, "", RATE_LIMITED),
+            Reply::Stream(TEXT),
+            Reply::Stream(TEXT),
+        ],
+        clock: Some(Arc::new(Stalled(slept))),
+        ..Setup::default()
+    })
+    .await;
+    admit(&fixture.service, "input", "Run on the backup").await;
+    let running = fixture.coordinator.clone();
+    let mut task = ycoding_core::exec::spawn(async move { running.run(&id()).await });
+    futures_util::select! {
+        delay = backoff.recv().fuse() => assert_eq!(delay, Ok(2000)),
+        settled = (&mut task).fuse() => panic!("unexpected settlement: {settled:?}"),
+    }
+    let runner = fixture.runner.clone();
+    let goals = goal::Service::new(
+        fixture.service.clone(),
+        Arc::new(move |location| {
+            Some(goal::Environment {
+                location: location.clone(),
+                agents: DomainState::new(agent::Service::new(vec![goal::agent()])),
+                generate: runner.clone(),
+            })
+        }),
+    );
+    let session = fixture.service.get(&id()).unwrap().unwrap();
+    let cancellation = Cancellation::default();
+    let synthesize = || goals.synthesize(&session, "Finish the work", &cancellation);
+    let objective = synthesize().await.unwrap();
+    assert_eq!(objective, "Answer");
+    let candidate = ycoding_core::session::autonomy::Goal::new(&objective, None, None);
+    goals
+        .start(&session, &candidate, &cancellation)
+        .await
+        .unwrap();
+    fixture
+        .coordinator
+        .interrupt(&id(), InterruptReason::User)
+        .await
+        .unwrap();
+    assert!(matches!(task.await.unwrap(), Err(Error::Interrupted(_))));
+    assert_eq!(synthesize().await, Err(goal::Error::ModelUnavailable));
+    assert_eq!(requested(&fixture.requests), ["backup", "backup", "backup"]);
+    assert_eq!(
+        fixture.service.get(&id()).unwrap().unwrap().model,
+        Some(reference("missing"))
+    );
+    finish(fixture).await;
+}
+
+#[compio::test]
 async fn interrupting_a_fallback_retry_backoff_closes_the_step_once() {
     let (slept, backoff) = async_channel::unbounded();
     let fixture = fixture(Setup {
@@ -1473,9 +1535,11 @@ async fn fixture(setup: Setup) -> Fixture {
         extensions: Vec::new(),
         session_tools: None,
     };
+    let runner = Arc::new(Local::new(services));
     Fixture {
         service: Service::new(store.client()),
-        coordinator: Coordinator::new(Arc::new(Local::new(services))),
+        coordinator: Coordinator::new(runner.clone()),
+        runner,
         store,
         requests,
         streaming,

@@ -320,13 +320,23 @@ impl Local {
     )> {
         let services = &self.0.services;
         let saved = services.credentials.all().ok()?;
+        let fallback = if role == crate::tools::policy::helper::Role::Goal {
+            self.0
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&session.id)
+                .and_then(|work| work.fallback_model.clone())
+        } else {
+            None
+        };
         let selected = services
             .helpers
             .select(
                 role,
                 CompactionScope::Main,
                 agent.model.as_ref(),
-                session.model.as_ref(),
+                fallback.as_ref().or(session.model.as_ref()),
             )
             .cloned()
             .or_else(|| services.models.catalog().default_selection(&saved))?;

@@ -109,6 +109,7 @@ pub struct Services {
 }
 
 struct Work {
+    fallback_model: Option<ycoding_schema::model::Ref>,
     attribution: Attribution,
     async_shells: Option<react::AsyncShells>,
     assistant: session_message::Id,
@@ -147,6 +148,7 @@ impl Work {
         start_snapshot: Option<ycoding_schema::snapshot::Id>,
     ) -> Self {
         Self {
+            fallback_model: None,
             attribution,
             async_shells: None,
             assistant,
@@ -3676,6 +3678,7 @@ impl Local {
                 },
             );
             work.async_shells = async_shells;
+            work.fallback_model = route.current.clone();
             work.prior_route_usage = prior_route_usage;
             work.model_fallback = Mutex::new(route.fallback_metric.map(|metric| (metric, false)));
             work.abandoned_usage = Mutex::new(
