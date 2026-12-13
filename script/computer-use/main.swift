@@ -192,6 +192,7 @@ private struct Response: Encodable {
 }
 
 private struct ApplicationTarget {
+    let pid: pid_t
     let descriptor: NSAppleEventDescriptor
 }
 
@@ -247,9 +248,9 @@ private enum HelperError: Error {
         case .screenRecordingDenied:
             return failure("screen_recording_denied", "Allow YCoding Computer Use in System Settings > Privacy & Security > Screen Recording, then retry")
         case .backgroundUnavailable:
-            return failure("background_unavailable", "Target-only background input is unavailable; use an Accessibility element route")
+            return failure("background_unavailable", "Background control is unavailable for this target or action")
         case .foregroundChanged:
-            return failure("focus_restore_failed", "The target came to the foreground during input; inspect before any further mutation", outcome: "unknown")
+            return failure("focus_restore_failed", "Background execution could not be confirmed; inspect before any further mutation", outcome: "unknown")
         case .agentDisplayUnavailable:
             return failure("background_unavailable", "The private agent display is unavailable")
         case .windowNotMovable:
@@ -478,16 +479,15 @@ private func requireRunning(_ bundleID: String) throws -> ApplicationTarget {
     guard let application = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else {
         throw HelperError.appNotRunning
     }
-    return ApplicationTarget(descriptor: NSAppleEventDescriptor(processIdentifier: application.processIdentifier))
+    return ApplicationTarget(pid: application.processIdentifier, descriptor: NSAppleEventDescriptor(processIdentifier: application.processIdentifier))
 }
 
 private func requireAutomation(_ target: ApplicationTarget, eventClass: UInt32, eventID: UInt32) throws {
-    // Asking lets macOS list this app under Automation and show its own allow prompt; the call waits for that answer.
     let status = AEDeterminePermissionToAutomateTarget(
         target.descriptor.aeDesc,
         AEEventClass(eventClass),
         AEEventID(eventID),
-        true
+        false
     )
     guard status == noErr else { throw HelperError.automationDenied }
 }
@@ -660,11 +660,12 @@ private func browserMutation(_ request: Request, target: BrowserTarget) throws -
           let expected = request.expectedRevision else { throw HelperError.invalidRequest }
     let (app, safari, windows) = try browserSnapshot(target.bundleID)
     guard let before = windows.first(where: { $0.window_id == target.windowID }), before.revision == expected else { throw HelperError.staleRevision }
-    if request.action == "webbrowser.new_tab", before.tabs.count >= 100 { throw HelperError.invalidRequest }
+    guard before.tabs.contains(where: { $0.index == tabIndex && !$0.active }) else { throw HelperError.backgroundUnavailable }
+    let baseline = try FocusBaseline(pid: app.pid)
     let window = try browserWindow(target.windowID, safari: safari)
     let tab = try browserTab(window, index: tabIndex, safari: safari)
     let core = UInt32(kAECoreSuite)
-    if request.action == "webbrowser.new_tab", let url = request.url, !isWebURL(url) { throw HelperError.invalidRequest }
+    guard baseline.intact else { throw HelperError.backgroundUnavailable }
     do {
         switch request.action {
         case "webbrowser.navigate":
@@ -679,13 +680,6 @@ private func browserMutation(_ request: Request, target: BrowserTarget) throws -
                 let eventID = request.action == "webbrowser.back" ? fourCC("CrSuBack") : request.action == "webbrowser.forward" ? fourCC("CrSuFwd ") : fourCC("CrSuRlod")
                 _ = try send(app, eventClass: fourCC("CrSu"), eventID: eventID, directObject: tab)
             }
-        case "webbrowser.new_tab":
-            let properties = NSAppleEventDescriptor.record()
-            if let url = request.url {
-                guard isWebURL(url) else { throw HelperError.invalidRequest }
-                properties.setDescriptor(NSAppleEventDescriptor(string: url), forKeyword: AEKeyword(safari ? fourCC("pURL") : fourCC("URL ")))
-            }
-            _ = try send(app, eventClass: core, eventID: UInt32(kAECreateElement), directObject: NSAppleEventDescriptor.null(), parameters: [(fourCC("kocl"), NSAppleEventDescriptor(typeCode: fourCC(safari ? "bTab" : "CrTb"))), (fourCC("insh"), window), (fourCC("prdt"), properties)])
         case "webbrowser.close_tab":
             _ = try send(app, eventClass: core, eventID: fourCC("coreclos"), directObject: tab)
         case "webbrowser.eval":
@@ -694,7 +688,9 @@ private func browserMutation(_ request: Request, target: BrowserTarget) throws -
             let valueDescriptor = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
             let raw = valueDescriptor?.stringValue ?? valueDescriptor?.description ?? ""
             let value = boundedUTF8(raw, maximum: 16_384)
-            return success(request.action, settledBrowserWindow(target)?.revision ?? before.revision, value: value, truncated: raw.utf8.count > 16_384)
+            let revision = settledBrowserWindow(target)?.revision ?? before.revision
+            guard baseline.intact else { throw HelperError.foregroundChanged }
+            return success(request.action, revision, value: value, truncated: raw.utf8.count > 16_384)
         default: throw HelperError.invalidRequest
         }
     } catch let error as HelperError {
@@ -707,7 +703,8 @@ private func browserMutation(_ request: Request, target: BrowserTarget) throws -
     }
     catch { throw HelperError.unknownOutcome }
     guard let settled = settledBrowserWindow(target) else { throw HelperError.unknownOutcome }
-    return success(request.action, settled.revision, tabIndex: request.action == "webbrowser.new_tab" ? settled.tabs.count : nil)
+    guard baseline.intact else { throw HelperError.foregroundChanged }
+    return success(request.action, settled.revision)
 }
 
 private func settledBrowserWindow(_ target: BrowserTarget) -> BrowserWindow? {
@@ -1082,14 +1079,9 @@ private func stageDesktop(_ request: Request, target: DesktopTarget) throws -> R
     // user and unstage has to undo it. A window that does not fit stays put.
     guard original.width <= displayBounds.width - margin * 2,
           original.height <= displayBounds.height - margin * 2 else { throw HelperError.agentDisplayUnavailable }
-    let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    let spacesBefore = SpaceMap().current
-    let disrupted = {
-        (frontBefore != target.pid && NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid)
-            || SpaceMap().current != spacesBefore
-    }
+    let baseline = try FocusBaseline(pid: target.pid)
     try moveWindow(element, to: CGRect(origin: CGPoint(x: displayBounds.minX + margin, y: displayBounds.minY + margin), size: original.size))
-    if disrupted() {
+    if !baseline.intact {
         do { try moveWindow(element, to: original) }
         catch { throw HelperError.unknownOutcome }
         throw HelperError.foregroundChanged
@@ -1099,7 +1091,7 @@ private func stageDesktop(_ request: Request, target: DesktopTarget) throws -> R
         catch { throw HelperError.unknownOutcome }
         throw HelperError.stageNotVisible
     }
-    if disrupted() {
+    if !baseline.intact {
         do { try moveWindow(element, to: original) }
         catch { throw HelperError.unknownOutcome }
         throw HelperError.foregroundChanged
@@ -1107,7 +1099,7 @@ private func stageDesktop(_ request: Request, target: DesktopTarget) throws -> R
     let settled: String
     do { settled = try settledRevision { try desktopSnapshot(target).1 } }
     catch { throw HelperError.unknownOutcome }
-    if disrupted() {
+    if !baseline.intact {
         do { try moveWindow(element, to: original) }
         catch { throw HelperError.unknownOutcome }
         throw HelperError.foregroundChanged
@@ -1123,10 +1115,12 @@ private func unstageDesktop(_ request: Request, target: DesktopTarget) throws ->
     guard let element = window.element else { throw HelperError.targetNotFound }
     try requireSettable(element, kAXPositionAttribute)
     try requireSettable(element, kAXSizeAttribute)
+    let baseline = try FocusBaseline(pid: target.pid)
     try moveWindow(element, to: CGRect(x: original.x, y: original.y, width: original.width, height: original.height))
     let settled: String
     do { settled = try settledRevision { try desktopSnapshot(target).1 } }
     catch { throw HelperError.unknownOutcome }
+    guard baseline.intact else { throw HelperError.foregroundChanged }
     return success(request.action, settled)
 }
 
@@ -1137,8 +1131,8 @@ private enum BackgroundCursorSuppression {
     static let mainConnection: MainConnection? = BackgroundPost.library.flatMap { dlsym($0, "CGSMainConnectionID") }.map { unsafeBitCast($0, to: MainConnection.self) }
     static let setCursorUpdates: SetCursorUpdates? = BackgroundPost.library.flatMap { dlsym($0, "CGSSetCursorUpdatesFromBackground") }.map { unsafeBitCast($0, to: SetCursorUpdates.self) }
 
-    static func suppress<T>(for target: DesktopTarget, _ body: () throws -> T) rethrows -> T {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid { return try body() }
+    static func suppress<T>(for target: DesktopTarget, _ body: () throws -> T) throws -> T {
+        _ = try FocusBaseline(pid: target.pid)
         let connection = mainConnection?() ?? 0
         let applied = connection != 0 && setCursorUpdates != nil
         if applied { _ = setCursorUpdates?(connection, false) }
@@ -1192,27 +1186,23 @@ private func windowLocalPoint(_ screenPoint: CGPoint, in bounds: CGRect) -> CGPo
     CGPoint(x: screenPoint.x - bounds.minX, y: screenPoint.y - bounds.minY)
 }
 
-private struct FocusBaseline {
-    let frontBefore: pid_t?
+struct FocusBaseline {
+    let frontBefore: pid_t
     let activeSpacesBefore: Set<UInt64>
-    let wasFrontmost: Bool
 
-    init(target: DesktopTarget) {
-        frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        activeSpacesBefore = SpaceMap().current
-        wasFrontmost = frontBefore == target.pid
+    init(pid: pid_t?, front: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+         spaces: Set<UInt64> = SpaceMap().current) throws {
+        guard let front, front > 0, front != pid else { throw HelperError.backgroundUnavailable }
+        frontBefore = front
+        activeSpacesBefore = spaces
+    }
+
+    func matches(front: pid_t?, spaces: Set<UInt64>) -> Bool {
+        front == frontBefore && spaces == activeSpacesBefore
     }
 
     var intact: Bool {
-        if wasFrontmost { return true }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == frontBefore
-            && SpaceMap().current == activeSpacesBefore
-    }
-
-    func foregroundOrSpaceChanged(for target: DesktopTarget) -> Bool {
-        if wasFrontmost { return false }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
-            || SpaceMap().current != activeSpacesBefore
+        matches(front: NSWorkspace.shared.frontmostApplication?.processIdentifier, spaces: SpaceMap().current)
     }
 }
 
@@ -1623,13 +1613,14 @@ private func handle(_ request: Request) async throws -> Response {
     guard !request.owner.sessionID.isEmpty, !request.owner.callID.isEmpty else { throw HelperError.invalidRequest }
     if request.action.hasPrefix("desktop."), screenIsLocked() { throw HelperError.screenLocked }
     switch (request.action, request.target) {
+    case ("webbrowser.new_tab", .webbrowser):
+        throw HelperError.backgroundUnavailable
     case ("webbrowser.tabs", nil):
         return try browserTabs(request)
     case ("webbrowser.navigate", .webbrowser(let target)),
          ("webbrowser.back", .webbrowser(let target)),
          ("webbrowser.forward", .webbrowser(let target)),
          ("webbrowser.reload", .webbrowser(let target)),
-         ("webbrowser.new_tab", .webbrowser(let target)),
          ("webbrowser.close_tab", .webbrowser(let target)),
          ("webbrowser.eval", .webbrowser(let target)):
         return try browserMutation(request, target: target)
@@ -1637,44 +1628,35 @@ private func handle(_ request: Request) async throws -> Response {
         return success(request.action, "", apps: runningApps())
     case ("desktop.launch", nil):
         guard let bundleID = request.bundleID, !bundleID.isEmpty else { throw HelperError.invalidRequest }
-        if request.remoteDebugging == true {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
-                  FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework/Electron Framework").path) else {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { !$0.isTerminated }
+        let baseline = try FocusBaseline(pid: running?.processIdentifier)
+        let debug = request.remoteDebugging == true
+        if let running, !debug {
+            return success(request.action, "", pid: running.processIdentifier, windows: windowInfos()[running.processIdentifier] ?? [])
+        }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { throw HelperError.targetNotFound }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        configuration.hides = true
+        configuration.promptsUserIfNeeded = false
+        if debug {
+            guard FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework/Electron Framework").path) else {
                 throw HelperError.backgroundUnavailable
             }
-            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
-               !running.isTerminated, !((try? gracefulQuit(bundleID: bundleID, pid: running.processIdentifier)) ?? false) {
+            if let running, !((try? gracefulQuit(bundleID: bundleID, pid: running.processIdentifier)) ?? false) {
                 throw HelperError.quitPending
             }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            configuration.addsToRecentItems = false
-            configuration.hides = true
             configuration.arguments = ["--remote-debugging-port=0"]
-            do {
-                let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-                guard launched.bundleIdentifier == bundleID else { throw HelperError.unknownOutcome }
-                if !launched.isHidden { _ = launched.hide() }
-                return success(request.action, "", pid: launched.processIdentifier, windows: windowInfos()[launched.processIdentifier] ?? [])
-            } catch { throw HelperError.unknownOutcome }
         }
+        guard baseline.intact else { throw HelperError.foregroundChanged }
         let app: NSRunningApplication
-        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first { app = running }
-        else {
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { throw HelperError.targetNotFound }
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            configuration.addsToRecentItems = false
-            configuration.hides = true
-            do {
-                let launched = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-                guard launched.bundleIdentifier == bundleID else { throw HelperError.unknownOutcome }
-                if !launched.isHidden { _ = launched.hide() }
-                app = launched
-            } catch { throw HelperError.unknownOutcome }
-        }
-        guard app.bundleIdentifier == bundleID else { throw HelperError.unknownOutcome }
-        return success(request.action, "", pid: app.processIdentifier, windows: windowInfos()[app.processIdentifier] ?? [])
+        do { app = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration) }
+        catch { throw HelperError.unknownOutcome }
+        guard app.bundleIdentifier == bundleID, !app.isTerminated else { throw HelperError.unknownOutcome }
+        let windows = windowInfos()[app.processIdentifier] ?? []
+        guard baseline.intact, !app.isActive, app.isHidden else { throw HelperError.foregroundChanged }
+        return success(request.action, "", pid: app.processIdentifier, windows: windows)
     case ("desktop.quit", nil):
         guard let bundleID = request.bundleID, !bundleID.isEmpty, let pid = request.pid else { throw HelperError.invalidRequest }
         return success(request.action, "", exited: try gracefulQuit(bundleID: bundleID, pid: pid))
@@ -1716,8 +1698,9 @@ private func handle(_ request: Request) async throws -> Response {
         guard let expected = request.expectedRevision else { throw HelperError.invalidRequest }
         let (window, revision, _) = try desktopSnapshot(target)
         guard revision == expected else { throw HelperError.staleRevision }
-        let baseline = FocusBaseline(target: target)
+        let baseline = try FocusBaseline(pid: target.pid)
         let imageBefore = await windowFingerprint(target)
+        guard baseline.intact else { throw HelperError.backgroundUnavailable }
         let isCoordinate = request.element == nil && ["desktop.click", "desktop.drag", "desktop.scroll"].contains(request.action)
         if isCoordinate, window.placement == "other_space", !window.onScreen, isChromiumClassApp(target) {
             throw HelperError.windowOffSpace
@@ -1726,13 +1709,14 @@ private func handle(_ request: Request) async throws -> Response {
             let settled: String
             do { settled = try settledRevision { try desktopSnapshot(target).1 } }
             catch { throw HelperError.unknownOutcome }
-            if baseline.foregroundOrSpaceChanged(for: target) {
+            if !baseline.intact {
                 throw HelperError.foregroundChanged
             }
             if window.element != nil && settled != revision { return (settled, "changed") }
             // The bounded AX snapshot can miss changes (for example deep web content), so an unchanged tree is
             // confirmed against a small window image before reporting no effect.
             let imageAfter = await windowFingerprint(target)
+            guard baseline.intact else { throw HelperError.foregroundChanged }
             let effect = imageBefore == nil || imageAfter == nil
                 ? (window.element == nil ? "unverified" : "unchanged")
                 : imageBefore == imageAfter ? "unchanged" : "changed"

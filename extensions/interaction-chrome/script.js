@@ -629,6 +629,10 @@ function hardenWorld() {
   for (const name of ["serviceWorker", "locks", "storage"]) define(Navigator.prototype, name, { get: deny, configurable: false, enumerable: true })
   for (const name of ["Worker", "SharedWorker", "BroadcastChannel"])
     define(globalThis, name, { value: function Blocked() { deny() }, writable: false, configurable: false, enumerable: false })
+  for (const name of ["focus", "blur"]) {
+    define(globalThis, name, { value: denied, writable: false, configurable: false, enumerable: true })
+    replace(prototypeOf("Window"), name, denied)
+  }
   define(globalThis, "open", { value: function open() { return null }, writable: false, configurable: false, enumerable: true })
   const openDocument = property(Document.prototype, "open")
   define(Document.prototype, "open", {

@@ -1174,6 +1174,26 @@ test("no extension action path activates a tab, focuses a window, or raises Chro
     expect(source).not.toMatch(/(?:create|update)\([^)]*active:\s*true/)
   }
   const worker = await Bun.file(new URL("../service-worker.js", import.meta.url)).text()
-  expect(worker.match(/focused:\s*true/g)).toHaveLength(1)
-  expect(worker).toMatch(/async function openPanel[\s\S]*focused: true/)
+  expect(worker).not.toMatch(/focused:\s*true/)
+  expect(worker).toMatch(/async function openPanel[\s\S]*focused: false/)
+})
+
+test("selecting the running tab interrupts its script without waiting for the next action", async () => {
+  const started = Promise.withResolvers()
+  const f = fixture({ run: (_, request) => new Promise((resolve) => {
+    request.signal.addEventListener("abort", () => resolve({ result: { outcome: "stopped" }, verified: true }))
+    started.resolve(request.signal)
+  }) })
+  const attached = await lease(f)
+  try {
+    const run = f.controller.run({ ...attached, ...script, revision: 1, runID: crypto.randomUUID() })
+    const signal = await started.promise
+    f.controller.activated(2)
+    expect(signal.aborted).toBe(false)
+    f.controller.activated(1)
+    expect(signal.aborted).toBe(true)
+    expect(await run).toEqual({ outcome: "paused", reason: "user_takeover" })
+  } finally {
+    await f.controller.detach(attached)
+  }
 })

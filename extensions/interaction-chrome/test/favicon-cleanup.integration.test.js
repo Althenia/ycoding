@@ -66,12 +66,16 @@ test.each([
   { name: "a page with its own icon link", url: () => `http://127.0.0.1:${bare.port}/icon`, before: () => `http://127.0.0.1:${bare.port}/own.svg`,
     links: [["icon", "/own.svg"]] },
 ])("Stop cleanup gives the tab back the favicon it showed before control on $name", async (page) => {
+  const selected = () => evaluate(state.worker, "chrome.tabs.query({active:true}).then(tabs => tabs.map(tab => tab.id))")
+  const before = await selected()
   const opened = await open(page.url(), page.before?.())
+  expect(await selected()).toEqual(before)
   expect(await operate(opened, "mark")).toEqual({ marked: true })
   await waitFor(() => tabFavicon(opened.url), (value) => value === icon, "the control favicon")
   expect(await operate(opened, "clear")).toEqual({ cleared: true })
   expect(await settledFavicon(opened.url)).toBe(page.before?.())
   expect(await links(opened)).toEqual(page.links)
+  expect(await selected()).toEqual(before)
   await state.cdp.send("Target.closeTarget", { targetId: opened.targetId })
 }, 30_000)
 
@@ -150,7 +154,15 @@ async function connect(address) {
   return {
     send: (method, params = {}, sessionId) => new Promise((resolve, reject) => {
       const id = ++next
-      pending.set(id, (message) => message.error ? reject(new Error(`${method}: ${message.error.message}`)) : resolve(message.result))
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`Chrome did not answer ${method}`))
+      }, 5000)
+      pending.set(id, (message) => {
+        clearTimeout(timer)
+        if (message.error) return reject(new Error(`${method}: ${message.error.message}`))
+        resolve(message.result)
+      })
       socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
     }),
     close: () => socket.close(),

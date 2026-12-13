@@ -34,7 +34,7 @@ let version = 0
 let reading
 let busy = false
 let rendered = ""
-let addressShown = false
+let addressShown = address.value
 let firstActive
 
 function button(label, kind, input) {
@@ -96,9 +96,9 @@ async function statusRead() {
     status.textContent = info.text
     status.dataset.state = info.state
   }
-  if (!addressShown && result?.address) {
+  if (address.value === addressShown && result?.address) {
     address.value = result.address
-    addressShown = true
+    addressShown = result.address
   }
   matchCode.hidden = result?.status !== "enrolling" || !result.matchCode
   matchCode.textContent = result?.matchCode ?? ""
@@ -161,7 +161,7 @@ async function send(message, control) {
 }
 
 connect.addEventListener("click", (event) => {
-  if (event.isTrusted) void send({ type: "connect", address: address.value.trim() }, connect)
+  if (event.isTrusted) void send({ type: "connect", address: address.value.trim(), ...(address.value === addressShown ? {} : { manual: true }) }, connect)
 })
 forget.addEventListener("click", (event) => {
   if (event.isTrusted) void send({ type: "forget" }, forget)

@@ -28,6 +28,7 @@ let status = "idle"
 let attempt = 0
 let retryTimer
 let matchCode
+let linkRevision = 0
 
 function code(error) {
   return error instanceof ChromeFault && safeCodes.has(error.code) ? error.code : "unavailable"
@@ -77,12 +78,13 @@ function send(current, frame) {
   }
 }
 
-function open(address, first) {
+function open(service, first) {
+  const { address } = service
   const url = new URL(address)
   url.protocol = "ws:"
   url.pathname = "/api/interaction/chrome/connect"
   const socket = new WebSocket(url)
-  const current = { socket, first, ready: false, opened: false, seen: new Set() }
+  const current = { socket, first, service: { address, serviceChannel: service.serviceChannel }, ready: false, opened: false, seen: new Set() }
   channel = current
   status = first.type === "enroll" ? "enrolling" : first.type === "forget" ? "forgetting" : attempt ? "reconnecting" : "connecting"
   current.timer = setTimeout(() => socket.close(), first.type === "enroll" ? 80_000 : 10_000)
@@ -96,11 +98,12 @@ function open(address, first) {
 
 async function closed(current, closeCode) {
   if (channel !== current) return
+  linkRevision++
   channel = undefined
   clearTimeout(current.timer)
   clearInterval(current.ping)
   void controller.reset("disconnected")
-  const saved = await load()
+  const saved = current.service
   if (current.first.type === "forget") {
     if (closeCode === closeRejected) {
       await save({ address: saved.address })
@@ -132,14 +135,28 @@ function retry() {
   attempt++
 }
 
+async function endpoint(saved, refresh) {
+  if (saved.serviceChannel === "manual") return saved
+  const service = await discover(refresh)
+  if (saved.serviceChannel && saved.serviceChannel !== service?.serviceChannel) return undefined
+  return service ?? saved
+}
+
 async function resume() {
   if (channel) return
+  const revision = linkRevision
   const saved = await load()
   if (channel) return
-  if (saved.forget && validAddress(saved.address))
-    return open(saved.address, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
-  if (!saved.credential || !saved.profileID || !validAddress(saved.address)) return
-  open(saved.address, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
+  if (!saved.forget && (!saved.credential || !saved.profileID)) return
+  if (!await api.alarms.get(reconnectAlarm)) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
+  const service = await endpoint(saved, true)
+  if (channel || revision !== linkRevision) return
+  if (!validAddress(service?.address)) {
+    status = saved.forget ? "forgetting" : "offline"
+    return retry()
+  }
+  if (saved.forget) return open(service, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
+  open(service, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
 }
 
 async function receive(current, raw) {
@@ -191,9 +208,8 @@ async function authenticated(current, frame) {
     current.socket.close()
     return
   }
-  if (enrolling) {
-    const saved = await load()
-    await save({ address: saved.address, profileID: current.first.profileID, credential: frame.credential })
+  if (enrolling || current.first.type === "authenticate") {
+    await save({ ...current.service, profileID: current.first.profileID, credential: enrolling ? frame.credential : current.first.credential })
     matchCode = undefined
   }
   if (channel !== current) return
@@ -203,32 +219,36 @@ async function authenticated(current, frame) {
   attempt = 0
   status = "connected"
   current.ping = setInterval(() => send(current, { type: "ping" }), 20_000)
-  await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
+  if (enrolling) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
 }
 
-async function connect(address) {
+async function connect(address, manual) {
   if (!validAddress(address)) throw new ChromeFault("invalid")
   if (channel) return
   const saved = await load()
+  if (saved.forget) throw new ChromeFault("busy")
+  if (saved.credential && saved.profileID) return resume()
+  const service = manual ? { address, serviceChannel: "manual" } : await discover(true) ?? { address }
+  if (channel) return
   clearTimeout(retryTimer)
   attempt = 0
-  if (saved.forget) throw new ChromeFault("busy")
-  if (saved.credential && saved.profileID && saved.address === address)
-    return open(address, { type: "authenticate", extensionID: api.runtime.id, profileID: saved.profileID, credential: saved.credential })
-  const profileID = saved.address === address && saved.profileID && !saved.credential ? saved.profileID : randomSecret()
-  await save({ address, profileID })
+  const profileID = saved.address === service.address && saved.profileID ? saved.profileID : randomSecret()
+  await save({ ...service, profileID })
   matchCode = await profileMatchCode(profileID)
   if (channel) return
-  open(address, { type: "enroll", profileID, profileLabel: profileLabel() })
+  open(service, { type: "enroll", profileID, profileLabel: profileLabel() })
 }
 
 async function forget() {
+  linkRevision++
   const saved = await load()
   clearTimeout(retryTimer)
   attempt = 0
   matchCode = undefined
   const current = channel
   channel = undefined
+  clearTimeout(current?.timer)
+  clearInterval(current?.ping)
   current?.socket.close()
   await controller.reset("stopped")
   if (!saved.credential || !saved.profileID) {
@@ -237,7 +257,7 @@ async function forget() {
     status = "idle"
     return
   }
-  await save({ address: saved.address, forget: { profileID: saved.profileID, credential: saved.credential } })
+  await save({ address: saved.address, serviceChannel: saved.serviceChannel, forget: { profileID: saved.profileID, credential: saved.credential } })
   await resume()
 }
 
@@ -246,13 +266,13 @@ async function openPanel(leaseID) {
   const base = api.runtime.getURL("panel.html")
   const windows = await api.windows.getAll({ populate: true, windowTypes: ["popup"] })
   await Promise.all(windows.filter((item) => item.tabs?.some((tab) => tab.url?.startsWith(base))).map((item) => api.windows.remove(item.id)))
-  await api.windows.create({ url: `${base}?lease=${encodeURIComponent(leaseID)}`, type: "popup", width: 360, height: 480, focused: true })
+  await api.windows.create({ url: `${base}?lease=${encodeURIComponent(leaseID)}`, type: "popup", width: 360, height: 480, focused: false })
 }
 
 async function onLocal(message, page) {
   const current = channel
   if (message?.type === "connect") {
-    await connect(message.address)
+    await connect(message.address, message.manual === true)
     return { status }
   }
   if (message?.type === "forget") {
@@ -285,7 +305,8 @@ async function onLocal(message, page) {
   const state = controller.localState(selection)
   if (message?.type === "status") {
     const saved = await load()
-    return { status, matchCode, address: saved.address ?? await discover() ?? defaultAddress, authorized: !!saved.credential, ...state }
+    const service = channel?.service ?? await endpoint(saved, false)
+    return { status, matchCode, address: service?.address ?? saved.address ?? defaultAddress, authorized: !!saved.credential, ...state }
   }
   if (!current?.ready) throw new ChromeFault("unavailable")
   if (message?.type === "approve") {
@@ -318,6 +339,7 @@ function groupChanged(group, removed = false) {
   for (const id of members) if (!kernel.groupingChange(id)) lost(id)
 }
 
+api.tabs.onActivated.addListener(({ tabId }) => controller.activated(tabId))
 api.tabs.onUpdated.addListener((id, change) => {
   if (change.pinned !== undefined || change.discarded !== undefined) lost(id)
   if ((change.url !== undefined || change.status === "loading") && !kernel.ownedChange(id)) lost(id)

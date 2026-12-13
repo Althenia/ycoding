@@ -575,6 +575,8 @@ const outcomes = async (cases) => {
 test("every capability that reaches another tab fails closed in the world", async () => {
   const blocked = {
     "window.opener": "return opener",
+    "window.focus": "window.focus()",
+    "window.blur": "window.blur()",
     "postMessage to another window": "Reflect.apply(postMessage, otherWindow, ['x', '*'])",
     "MessageEvent.source of another window": "return new MessageEvent('message', { source: otherWindow }).source",
     "URL.createObjectURL": "return URL.createObjectURL({})",

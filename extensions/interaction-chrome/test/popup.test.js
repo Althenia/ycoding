@@ -477,3 +477,14 @@ describe("interaction-chrome popup states and contracts", () => {
     )
   })
 })
+
+
+test("follows the discovered port until the user edits the address", async () => {
+  const popup = await mountPopup([42188, 43094, 43095].map((port) => ({ ok: true, status: "idle", address: `http://127.0.0.1:${port}` })))
+  const address = popup.nodes.get("input[name=address]")
+  await popup.tick()
+  expect(address.value).toBe("http://127.0.0.1:43094")
+  address.value = "http://127.0.0.1:45678"
+  await popup.tick()
+  expect(address.value).toBe("http://127.0.0.1:45678")
+})

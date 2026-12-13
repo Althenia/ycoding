@@ -9,6 +9,14 @@ struct WindowSafetyTests {
             if !condition { failures += 1; print(message) }
         }
 
+        for front: pid_t? in [nil, 0, 42] {
+            check((try? FocusBaseline(pid: 42, front: front, spaces: [1])) == nil, "Allowed foreground or unknown target")
+        }
+        let baseline = try FocusBaseline(pid: 42, front: 7, spaces: [1])
+        check(baseline.matches(front: 7, spaces: [1]), "Rejected unchanged foreground")
+        check(!baseline.matches(front: 42, spaces: [1]), "Target took focus")
+        check(!baseline.matches(front: 8, spaces: [1]), "Unrelated foreground change")
+        check(!baseline.matches(front: 7, spaces: [2]), "Space switched")
         for id in ["com.google.Chrome.beta", "org.chromium.Chromium", "com.apple.Safari", "com.apple.SafariTechnologyPreview",
                    "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "com.microsoft.edgemac.Dev", "com.brave.Browser",
                    "com.operasoftware.OperaGX", "com.vivaldi.Vivaldi", "company.thebrowser.Browser", "company.thebrowser.dia",

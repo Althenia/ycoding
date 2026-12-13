@@ -28,8 +28,7 @@ export function pageURL(raw) {
 }
 
 export function validAddress(address) {
-  return typeof address === "string" && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/?$/.test(address) &&
-    Number(new URL(address).port) <= 65_535
+  return typeof address === "string" && /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/?$/.test(address) && URL.canParse(address)
 }
 
 export function storedLink(raw) {
@@ -38,7 +37,8 @@ export function storedLink(raw) {
   const credential = profileID && secret.test(saved.credential ?? "") ? saved.credential : undefined
   const forget = secret.test(saved.forget?.profileID ?? "") && secret.test(saved.forget?.credential ?? "") ?
     { profileID: saved.forget.profileID, credential: saved.forget.credential } : undefined
-  const link = Object.fromEntries(Object.entries({ address: validAddress(saved.address) ? saved.address : undefined, profileID, credential, forget })
+  const serviceChannel = typeof saved.serviceChannel === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(saved.serviceChannel) ? saved.serviceChannel : undefined
+  const link = Object.fromEntries(Object.entries({ serviceChannel, address: validAddress(saved.address) ? saved.address : undefined, profileID, credential, forget })
     .filter(([, value]) => value !== undefined))
   const discarded = (raw !== undefined && saved !== raw) || Object.entries(saved).some(([key, value]) => value !== undefined && !(key in link))
   return { link, discarded }
@@ -105,6 +105,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     if (leases.get(lease.id) !== lease || lease.paused === reason) return
     lease.paused = reason
     lease.target.held = reason
+    if (reason === "user_takeover") for (const run of lease.runs.values()) run.abort()
     lease.refs.clear()
     lease.awaitingObservation = true
     paused({ leaseID: lease.id, epoch: lease.epoch, reason })
@@ -410,6 +411,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
         lease.runs.set(input.runID, cancel)
         try {
           const ran = await platform.run(lease.target, { ...script, leaseID: lease.id, signal: cancel.signal }, fence)
+          if (lease.paused === "user_takeover") return { outcome: "paused", reason: lease.paused }
           if (ran.outcome === "paused") {
             pause(lease, ran.reason)
             return ran
@@ -481,6 +483,11 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
       return close(requireLease(input), "stopped")
     },
 
+    activated(tabId) {
+      for (const lease of leases.values()) {
+        if (lease.target.tabId === tabId && !lease.paused && lease.runs.size) pause(lease, "user_takeover")
+      }
+    },
     invalidate,
     reset,
   }
