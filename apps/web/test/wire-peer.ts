@@ -785,9 +785,9 @@ export class BinarySocket extends EventTarget {
     )
     // A log the fixture already closes with its own synchronized marker ends there.
     const closed = records.length > 0 && marker(records.at(-1)!)
-    for (const event of closed
-      ? records
-      : [...records, { type: "log.synced", aggregateID: sessionID, sourceEpoch: this.backendEpoch, seq: watermark }]) {
+    const entries = closed ? records : [...records, { type: "log.synced", aggregateID: sessionID, sourceEpoch: this.backendEpoch, seq: watermark }]
+    for (const [index, event] of entries.entries()) {
+      if (index && index % WireLimit.EVENT_BATCH_COUNT === 0) this.flush()
       const durable = Reflect.get(event, "durable")
       const seq = marker(event) ? (Reflect.get(event, "seq") ?? watermark) : (durable?.seq ?? watermark)
       this.connection.enqueueEvent(
@@ -894,6 +894,8 @@ export function transportFixture(
   options: Partial<RemoteTransportOptions> & {
     readonly open?: boolean
     readonly quiet?: boolean
+    readonly peerConnection?: () => Connection
+    readonly productionTimers?: boolean
     readonly handler?: BinarySocket["handler"]
     readonly mode?: MoqMode
     readonly trackSubscribe?: BinarySocketOptions["trackSubscribe"]
@@ -935,9 +937,8 @@ export function transportFixture(
     window,
     now: () => clock.now,
     schedule,
-    resetDelayMs: 2,
+    ...(options.productionTimers ? {} : { resetDelayMs: 2, pingIntervalMs: 600_000 }),
     random: () => 0,
-    pingIntervalMs: 600_000,
     revision: () => 0,
     admit: () => false,
     ...options,
@@ -947,7 +948,7 @@ export function transportFixture(
       ...options.handlers,
     },
     createSocket: () => {
-      const socket = new BinarySocket(() => clock.now, options.handler, undefined, undefined, {
+      const socket = new BinarySocket(() => clock.now, options.handler, undefined, options.peerConnection?.(), {
         mode: options.mode,
         trackSubscribe: options.trackSubscribe,
       })

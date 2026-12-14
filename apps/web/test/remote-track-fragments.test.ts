@@ -13,6 +13,46 @@ import {
 import { writeWireMessage } from "../src/remote/wire"
 import { fixtureSnapshot, fixtureSourceEpoch, transportFixture } from "./wire-peer"
 
+test.each(["tracks", "legacy"] as const)("%s rejects a foreign durable position without affecting a sibling or replacement", async (mode) => {
+  const lost: string[] = []
+  const f = transportFixture({
+    mode,
+    handlers: { onSubscriptionLost: (_, id) => lost.push(id) },
+    handler(request, dispatch, peer) {
+      if (request.operation === "event.subscribe") peer.result(dispatch, { subscription_id: `live-${dispatch.requestID}` })
+      if (request.operation === "event.unsubscribe") peer.result(dispatch, { data: {} })
+      if (request.operation === "session.snapshot") peer.result(dispatch, fixtureSnapshot(request.sessionID!))
+    },
+  })
+  const socket = f.sockets[0]!
+  const attach = async (sessionID: string) => {
+    const result = await f.transport.request("event.subscribe", { sessionID })
+    expect(result.status).toBe("ok")
+    expect((await f.transport.request("session.snapshot", { sessionID })).status).toBe("ok")
+    if (result.status !== "ok" || !result.value || typeof result.value !== "object" ||
+      !("subscription_id" in result.value) || typeof result.value.subscription_id !== "string") throw new Error("Subscription refused")
+    return result.value.subscription_id
+  }
+  const renamed = (sessionID: string, aggregateID = sessionID) => ({
+    type: "session.renamed", id: `evt_${sessionID}`, created: 1, sourceEpoch: fixtureSourceEpoch,
+    durable: { aggregateID, seq: 4, version: 1 }, data: { sessionID, title: "updated" },
+  })
+  try {
+    const previous = await attach("ses_a")
+    await attach("ses_b")
+    socket.events("ses_a", [renamed("ses_a", "ses_b")])
+    f.advance(100)
+    expect(f.batches).toEqual([])
+    expect(lost).toEqual([previous])
+    expect(await attach("ses_a")).not.toBe(previous)
+    for (const id of ["ses_b", "ses_a"]) socket.events(id, [renamed(id)])
+    f.advance(100)
+    expect(f.batches.map((batch) => batch.sessionID)).toEqual(["ses_b", "ses_a"])
+    expect(socket.closes).toEqual([])
+    expect(f.sockets).toHaveLength(1)
+  } finally { f.transport.close() }
+})
+
 test("a delayed snapshot for a cancelled blocked tail cannot hydrate its replacement", async () => {
   const fixture = transportFixture({ mode: "tracks", maxInFlight: 64 })
   const socket = fixture.sockets[0]!

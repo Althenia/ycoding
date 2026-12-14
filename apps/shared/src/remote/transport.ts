@@ -228,10 +228,10 @@ type Pending = {
   sent: boolean
   transmit: () => void
 }
-type QueuedWithdrawal = {
+type QueuedRequest = {
   readonly subscriptionID?: string
-  readonly sessionID?: string
-  readonly supervised: boolean
+  readonly bytes: number
+  readonly stream: boolean
   settled: boolean
   cancelTimer?: () => void
   cleanupAbort: () => void
@@ -242,6 +242,7 @@ type SupervisedCleanup = {
   readonly subscriptionID: string
   readonly sessionID: string
   readonly deadline: number
+  waitingBytes?: number
   cancelTimer?: () => void
 }
 type EventSubscription = {
@@ -290,9 +291,13 @@ type Owner = {
   readonly connection: Connection
   readonly pending: Map<string, Pending>
   readonly resendFences: Set<() => void>
-  readonly queuedWithdrawals: Set<QueuedWithdrawal>
+  readonly queuedWithdrawals: Set<QueuedRequest>
+  readonly queuedOrdinary: Set<QueuedRequest>
+  readonly waitingBytes: ReservationBudget
+  ordinaryNext: boolean
   readonly supervisedCleanups: Map<string, SupervisedCleanup>
-  readonly logs: Map<string, { readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
+  readonly logs: Map<string, { readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; executionBytes: number; bytes: number; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
+  readonly logBytes: ReservationBudget
   // Multiple live IDs can share a Session. Its latest admission owns snapshot hydration.
   readonly liveByID: Map<string, EventSubscription>
   readonly subscriptions: Map<string, EventSubscription>
@@ -316,7 +321,7 @@ type Owner = {
   lastWakeProbeAt?: number
   tick?: { readonly at: number; readonly cancel: () => void }
   cancelProbe?: () => void
-  ping?: { readonly id: bigint; readonly at: number; restored?: boolean }
+  ping?: { readonly id: bigint; readonly at: number; windowAt: number; restored?: boolean }
   rtt?: number
   remove?: () => void
 }
@@ -403,9 +408,14 @@ function unsentOutcome(): RemoteRequestOutcome {
 
 const wireField = (value: unknown, key: string): unknown => typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined
 
+function matchesSession(sessionID: string, record: { durable?: { aggregateId: string } }, event: unknown) {
+  const aggregate = wireField(wireField(event, "durable"), "aggregateID")
+  return (!record.durable || record.durable.aggregateId === sessionID) && (aggregate === undefined || aggregate === sessionID)
+}
+
 export function createRemoteTransport(options: RemoteTransportOptions): RemoteTransport {
   const handlers = options.handlers ?? {}
-  const maxInFlight = options.maxInFlight ?? 32
+  const maxInFlight = Math.min(options.maxInFlight ?? WireLimit.PENDING_REQUESTS, WireLimit.PENDING_REQUESTS)
   const now = options.now ?? (() => performance.now())
   const schedule =
     options.schedule ??
@@ -419,9 +429,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   const browser = network && "navigator" in network ? network.navigator : undefined
   const connection = browser && typeof browser === "object" && "connection" in browser ? browser.connection : undefined
   const networkChanges = connection instanceof EventTarget ? connection : undefined
+  const offline = () => browser && typeof browser === "object" && "onLine" in browser && browser.onLine === false
+  const pingInterval = () => options.pingIntervalMs ?? (visibility?.hidden ? 20_000 : 1_000)
+  const pongTimeout = options.pongTimeoutMs ?? 1_000
   let current: RemoteTransportStatus = { kind: "idle" }
   let owner: Owner | undefined
   let attempt = 0
+  let conflictUntil = -Infinity
   let closedByUs = false
   let connectedOnce = false
   let cancelReconnect: (() => void) | undefined
@@ -500,23 +514,25 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   const stopListening = () => {
     visibility?.removeEventListener("visibilitychange", followVisibility)
     network?.removeEventListener("online", resume)
+    network?.removeEventListener("offline", suspend)
     network?.removeEventListener("pageshow", resume)
     networkChanges?.removeEventListener("change", resume)
   }
-  const disconnected = (code: number, reason: string, timeout = false) => {
+  const disconnected = (code: number, reason: string, timeout = false, established = false) => {
     const retryable = !closedByUs && (timeout || !terminalCodes.has(code))
     if (!retryable) stopListening()
     const closed: RemoteTransportStatus = { kind: "closed", code, reason, retryable }
     publish(closed)
     if (!retryable || !currentStatus(closed)) return
-    const delayMs = Math.round(
-      Math.min(options.maxDelayMs ?? 15_000, (options.resetDelayMs ?? 500) * 2 ** attempt) * (0.5 + random() / 2),
-    )
-    attempt += 1
+    if (code === RemoteCloseCode.agentConflict) conflictUntil = now() + 60_000
+    const base = options.resetDelayMs ?? 500
+    const retry = Math.min(options.maxDelayMs ?? 2_000, established && options.resetDelayMs === undefined ? base : base * 2 ** attempt)
+    const delayMs = Math.max(Math.ceil(conflictUntil - now()), Math.round(retry * (0.5 + random() / 2)))
+    attempt = Math.min(attempt + 1, 30)
     reportConnection({ phase: "reconnecting", attempt, delayMs })
     if (!currentStatus(closed)) return
     const reconnecting: RemoteTransportStatus = { kind: "reconnecting", attempt, delayMs }
-    cancelReconnect = schedule(() => {
+    if (!offline()) cancelReconnect = schedule(() => {
       if (currentStatus(reconnecting) && !closedByUs) connect()
     }, delayMs)
     publish(reconnecting)
@@ -542,7 +558,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         established: value.establishedAt !== undefined,
         ...(value.establishedAt === undefined ? {} : { uptimeMs: Math.max(0, Math.round(now() - value.establishedAt)) }),
       })
-    for (const entry of value.pending.values()) {
+    for (const entry of [...value.pending.values(), ...Array.from(value.logs.values(), (log) => log.entry)]) {
       entry.resolve(
         entry.deadline !== undefined && now() >= entry.deadline
           ? entry.timeoutOutcome()
@@ -566,7 +582,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     for (const cleanup of value.supervisedCleanups.values()) cleanup.cancelTimer?.()
     value.supervisedCleanups.clear()
-    for (const withdrawal of value.queuedWithdrawals) withdrawal.finish({ status: "unavailable", reason: "connection-changed" })
+    for (const queued of [...value.queuedWithdrawals, ...value.queuedOrdinary])
+      queued.finish({ status: "unavailable", reason: "connection-changed" })
     value.pending.clear()
     value.pendingTrackSubs.clear()
     value.trackSubsByRequest.clear()
@@ -579,7 +596,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (owner !== value) return
     owner = undefined
     if (value.establishedAt !== undefined && now() - value.establishedAt >= 60_000) attempt = 0
-    disconnected(code, reason, timeout)
+    disconnected(code, reason, timeout, value.establishedAt !== undefined)
   }
   const process = (value: Owner, decisions: readonly Decision[]) => {
     if (!currentOwner(value)) return
@@ -639,6 +656,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           continue
         }
         if (decision.batch.scope?.target.case !== "session") throw new Error("Invalid Session event scope")
+        const sessionID = decision.batch.scope.target.value
         const events = decision.batch.events.map((event) => {
           const decoded = decodeRemoteEvent(event.event!)
           return readWireMessage(
@@ -648,19 +666,52 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         })
         const log = value.logs.get(decision.batch.subscriptionId)
         if (log && log.entry.cleanupDeadline === undefined) {
-          for (const event of events) {
+          for (const [index, event] of events.entries()) {
             if (typeof event !== "object" || event === null) continue
             const type = Reflect.get(event, "type")
+            const record = decision.batch.events[index]!
+            if (!matchesSession(sessionID, record, event) || (type === "log.synced" &&
+              (log.synced || Reflect.get(event, "aggregateID") !== sessionID || Reflect.get(event, "sourceEpoch") !== decision.batch.sourceEpoch))) {
+              log.entry.cleanupDeadline = now() + supervisedCleanupCapMs
+              log.entry.resolve({ status: "failed", error: { code: "invalid_message", message: "The log has an invalid replay position" } })
+              scheduleSupervisedCleanup(value, sessionID, decision.batch.subscriptionId)
+              break
+            }
             if (type === "log.synced") {
               log.synced = true
               const seq = Reflect.get(event, "seq")
               if (typeof seq === "number") log.watermark = seq
-            } else if (typeof type === "string" && type.startsWith("session.execution.")) log.execution = event
-            else if (type === "session.cue.detected" || type === "session.recall.recorded") log.recall.push(event)
-            else if (lifecycleEventType(type)) log.lifecycle.push(event)
+              continue
+            }
+            const execution = typeof type === "string" && type.startsWith("session.execution.")
+            const recall = type === "session.cue.detected" || type === "session.recall.recorded"
+            if (!execution && !recall && !lifecycleEventType(type)) continue
+            const bytes = record.event!.payload.byteLength
+            const previous = execution ? log.executionBytes : 0
+            if ((!execution && log.recall.length + log.lifecycle.length >= value.connection.budgets.eventQueueCount) ||
+              !value.logBytes.reserve(Math.max(0, bytes - previous))) {
+              log.entry.cleanupDeadline = now() + supervisedCleanupCapMs
+              log.entry.resolve({ status: "failed", error: { code: "message_too_large", message: "The log exceeds the browser replay budget" } })
+              scheduleSupervisedCleanup(value, decision.batch.scope.target.value, decision.batch.subscriptionId)
+              break
+            }
+            if (bytes < previous) value.logBytes.release(previous - bytes)
+            log.bytes += bytes - previous
+            if (execution) {
+              log.execution = event
+              log.executionBytes = bytes
+            } else if (recall) log.recall.push(event)
+            else log.lifecycle.push(event)
           }
-        } else if (!log && !value.liveByID.get(decision.batch.subscriptionId)?.retired && decision.batch.events[0]?.event?.typeName === PublicEventSchema.typeName)
-          handlers.onEvents?.(decision.batch.scope.target.value, events)
+        } else if (!log && decision.batch.events[0]?.event?.typeName === PublicEventSchema.typeName) {
+          const live = value.liveByID.get(decision.batch.subscriptionId)
+          if (live && !live.retired && events.some((event, index) => !matchesSession(sessionID, decision.batch.events[index]!, event))) {
+            const notify = !live.withdrawals
+            live.retired = true
+            scheduleSupervisedCleanup(value, sessionID, live.id)
+            if (notify && currentOwner(value)) handlers.onSubscriptionLost?.(sessionID, live.id, { reason: "malformed_track_event" })
+          } else if (live && !live.retired) handlers.onEvents?.(sessionID, events)
+        }
         if (decision.ordinal !== undefined) {
           const trackID =
             value.moqMode === "tracks"
@@ -686,11 +737,14 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           value.liveByID.delete(id)
           if (value.subscriptions.get(sessionID) === subscription) value.subscriptions.delete(sessionID)
           subscription.ended = true
+          if (value.supervisedCleanups.has(id) || [...value.queuedWithdrawals].some((item) => item.subscriptionID === id))
+            subscription.retired = true
           finishCleanup(value, id)
           if (!subscription.withdrawals && !subscription.retired) handlers.onSubscriptionLost?.(sessionID, id)
           continue
         }
         value.logs.delete(decision.subscriptionID)
+        value.logBytes.release(log.bytes)
         finishCleanup(value, decision.subscriptionID)
         log.entry.resolve(log.synced
           ? { status: "ok", value: { ...(log.watermark === undefined ? {} : { watermark: log.watermark }), ...(log.execution === undefined ? {} : { execution: log.execution }), ...(log.recall.length === 0 ? {} : { recall: log.recall }), ...(log.lifecycle.length === 0 ? {} : { lifecycle: log.lifecycle }) } }
@@ -845,7 +899,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           const abandoned = entry.cleanupDeadline !== undefined || (entry.deadline !== undefined && now() >= entry.deadline)
           if (isLog) {
             entry.logID = subscriptionID
-            value.logs.set(subscriptionID, { entry, synced: false, recall: [], lifecycle: [] })
+            value.pending.delete(decision.requestID)
+            value.logs.set(subscriptionID, { entry, synced: false, executionBytes: 0, bytes: 0, recall: [], lifecycle: [] })
             if (!abandoned) continue
           } else {
             const subscription: EventSubscription = {
@@ -940,23 +995,49 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (options?.notify && currentOwner(value) && !trackSub.subscription.withdrawals && !trackSub.subscription.retired)
       handlers.onSubscriptionLost?.(trackSub.sessionID, trackSub.id, options.detail)
   }
-  const drain = (value: Owner) => {
-    if (value.socket.readyState !== 1 || !value.carrier || !value.started) return undefined
+  const pendingWithdrawal = (value: Owner, id: string) => {
+    for (const entry of value.pending.values()) if (entry.withdrawalID === id) return entry
+    return undefined
+  }
+  const drainAdmissions = (value: Owner) => {
     while (
-      value.queuedWithdrawals.size > 0 &&
-      value.pending.size + value.pendingTrackSubs.size < maxInFlight &&
+      (value.queuedWithdrawals.size || value.queuedOrdinary.size || value.supervisedCleanups.size) &&
       value.connection.requestSlots > 0 &&
       currentOwner(value) &&
       value.socket.readyState === 1
     ) {
-      const withdrawal = value.queuedWithdrawals.values().next().value
+      const available = value.connection.normalQueueAvailable
+      const ordinary = value.queuedOrdinary.values().next().value
+      const withdrawals = Array.from(value.queuedWithdrawals)
+      const withdrawal = withdrawals.find((item) => item.bytes <= available &&
+        (!item.subscriptionID || !pendingWithdrawal(value, item.subscriptionID)))
+      const cleanup = Array.from(value.supervisedCleanups.values()).find((item) =>
+        item.waitingBytes !== undefined && item.waitingBytes <= available && !pendingWithdrawal(value, item.subscriptionID) &&
+        !withdrawals.some((caller) => caller.subscriptionID === item.subscriptionID))
+      if (ordinary && ordinary.bytes <= available && (value.ordinaryNext || (!cleanup && !withdrawal))) {
+        value.ordinaryNext = false
+        ordinary.start()
+        continue
+      }
+      if (cleanup) {
+        cleanup.waitingBytes = undefined
+        const input = { sessionID: cleanup.sessionID, input: { subscription_id: cleanup.subscriptionID } }
+        value.ordinaryNext = true
+        void admitRequest(value, "event.unsubscribe", "event.unsubscribe", input, cleanup.deadline, true, now(),
+          prepareRemoteRequest("event.unsubscribe", input), true)
+        continue
+      }
       if (!withdrawal) break
-      value.queuedWithdrawals.delete(withdrawal)
+      value.ordinaryNext = true
       withdrawal.start()
     }
-    if (!currentOwner(value)) return undefined
+  }
+  const drain = (value: Owner) => {
+    if (value.socket.readyState !== 1 || !value.carrier || !value.started) return undefined
     const carrier = value.carrier
     for (;;) {
+      drainAdmissions(value)
+      if (!currentOwner(value)) return undefined
       const prepared = value.connection.prepareHandoff(now())
       process(value, value.connection.takeDecisions())
       if (!prepared || !currentOwner(value)) return undefined
@@ -994,7 +1075,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           value.sentAt.push(now())
         if (prepared.frame.body.case === "request") value.pending.get(prepared.frame.body.value.requestId)?.transmit()
         if (prepared.frame.body.case === "control" && prepared.frame.body.value.kind.case === "ping") {
-          value.ping = { id: prepared.frame.body.value.kind.value.id, at: now() }
+          const at = now()
+          value.ping = { id: prepared.frame.body.value.kind.value.id, at, windowAt: at }
           startProbe(value)
         }
         write(value, carrier.send(bytes))
@@ -1079,19 +1161,22 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     priority = mode
     if (owner && current.kind === "open") enqueuePriority(owner)
   }
-  const startProbe = (value: Owner) => {
+  const startProbe = (value: Owner, restored = false) => {
     if (!currentOwner(value)) return
     value.cancelProbe?.()
     value.cancelProbe = undefined
     if (!value.ping || visibility?.hidden) return
+    if (restored) value.ping.windowAt = now()
+    const deadline = value.ping.windowAt + pongTimeout + Math.min(500, pongTimeout)
     const cancel = schedule(() => {
       if (!currentOwner(value) || visibility?.hidden || value.cancelProbe !== cancel) return
       end(value, 4000, "Relay heartbeat timed out", { initiator: "client", reason: "HEARTBEAT" })
-    }, options.pongTimeoutMs ?? 10_000)
+    }, Math.max(0, Math.min(pongTimeout, deadline - now())))
     value.cancelProbe = cancel
   }
   const followVisibility = () => {
     const value = owner
+    if (value && currentOwner(value)) value.connection.setIdlePingInterval(pingInterval())
     if (value && currentOwner(value) && visibility?.hidden) {
       value.cancelProbe?.()
       value.cancelProbe = undefined
@@ -1099,9 +1184,19 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (!visibility?.hidden) resume()
     setPriority(visibility?.hidden ? "background" : "interactive")
   }
+  const suspend = () => {
+    if (!offline() || closedByUs) return
+    cancelReconnect?.()
+    cancelReconnect = undefined
+    if (owner) end(owner, noCloseCode, "Network offline", { initiator: "transport", reason: "OFFLINE" })
+  }
   const resume = (event?: Event) => {
-    if (closedByUs) return
+    if (closedByUs || offline()) return
     if (owner === undefined && current.kind === "reconnecting") {
+      if (now() < conflictUntil) {
+        if (!cancelReconnect) cancelReconnect = schedule(connect, Math.ceil(conflictUntil - now()))
+        return
+      }
       connect()
       return
     }
@@ -1110,7 +1205,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       advance(value)
       if (!currentOwner(value)) return
       if (!value.ping) {
-        const wakeThresholdMs = Math.min(1_000, Math.floor((options.pingIntervalMs ?? 20_000) / 4))
+        const wakeThresholdMs = Math.min(1_000, Math.floor(pingInterval() / 4))
         const at = now()
         if (
           at - value.lastInboundAt >= wakeThresholdMs &&
@@ -1127,18 +1222,23 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       }
       if (value.cancelProbe && (!event || value.ping.restored)) return
       if (event) value.ping.restored = true
-      startProbe(value)
+      startProbe(value, true)
     }
   }
   const connect = () => {
-    if (owner || current.kind === "connecting") return
+    if (owner || current.kind === "connecting" || now() < conflictUntil) return
     closedByUs = false
     cancelReconnect?.()
     cancelReconnect = undefined
     visibility?.addEventListener("visibilitychange", followVisibility)
     network?.addEventListener("online", resume)
+    network?.addEventListener("offline", suspend)
     network?.addEventListener("pageshow", resume)
     networkChanges?.addEventListener("change", resume)
+    if (offline()) {
+      publish({ kind: "reconnecting", attempt, delayMs: 0 })
+      return
+    }
     const connecting: RemoteTransportStatus = { kind: "connecting", attempt }
     publish(connecting)
     if (!currentStatus(connecting)) return
@@ -1163,14 +1263,18 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         operations: remoteDescriptors,
         eventTypes: [...remoteEventTypes, IndexNoticeSchema.typeName],
         now: now(),
-        budgets: { pendingRequests: maxInFlight, pingIntervalMs: options.pingIntervalMs ?? 20_000 },
+        budgets: { pendingRequests: maxInFlight, pingIntervalMs: pingInterval() },
         transferAbort: true,
       }),
       pending: new Map(),
       resendFences: new Set(),
       queuedWithdrawals: new Set(),
+      queuedOrdinary: new Set(),
+      waitingBytes: new ReservationBudget(WireLimit.NORMAL_QUEUE_BYTES),
+      ordinaryNext: false,
       supervisedCleanups: new Map(),
       logs: new Map(),
+      logBytes: new ReservationBudget(WireLimit.EVENT_QUEUE_BYTES),
       subscriptions: new Map(),
       liveByID: new Map(),
       pendingTrackSubs: new Map(),
@@ -1357,10 +1461,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           try {
             events = batch.events.map((record) => {
               const item = decodeRemoteEvent(record.event!)
-              return readWireMessage(
+              const event = readWireMessage(
                 item.$typeName === PublicEventSchema.typeName ? PublicEventSchema : SessionLogItemSchema,
                 item,
               )
+              if (!matchesSession(trackSub.sessionID, record, event)) throw new Error("Invalid event aggregate")
+              return event
             })
           } catch {
             if (!reliable) return
@@ -1504,54 +1610,64 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       entry.resolve(done)
     }
   }
-  const enqueueWithdrawal = (
+  const enqueueRequest = (
     value: Owner,
     requestedOperation: string,
     operation: string,
     input: RemoteTransportRequest,
     deadline: number | undefined,
-    supervised: boolean,
     started: number,
+    prepared: ReturnType<typeof prepareRemoteRequest>,
   ): Promise<RemoteRequestOutcome> => {
-    const subscriptionID = typeof input.input?.subscription_id === "string" ? input.input.subscription_id : undefined
+    const withdrawing = operation === "event.unsubscribe"
+    const subscriptionID = withdrawing && typeof input.input?.subscription_id === "string" ? input.input.subscription_id : undefined
+    const queue = withdrawing ? value.queuedWithdrawals : value.queuedOrdinary
+    const bytes = prepared.payload.byteLength + 512
+    const countLimit = withdrawing ? value.connection.budgets.subscriptions * 2 : maxInFlight
+    if (queue.size >= countLimit || !value.waitingBytes.reserve(bytes))
+      return Promise.resolve({ status: "unavailable", reason: "in-flight-limit" })
     return new Promise((resolve) => {
-      const finish = (outcome: RemoteRequestOutcome) => {
-        if (withdrawal.settled) return
-        withdrawal.settled = true
-        withdrawal.cancelTimer?.()
-        withdrawal.cleanupAbort()
-        value.queuedWithdrawals.delete(withdrawal)
-        if (!supervised) {
-          const totalMs = Math.max(0, Math.round(now() - started))
-          reportTiming({
-            operation: requestedOperation,
-            outcome: outcome.status,
-            ...(outcome.status === "unavailable" ? { reason: outcome.reason } : {}),
-            queueMs: totalMs,
-            totalMs,
-            connection: value.connection.connectionEpoch,
-          })
-        }
+      const remove = () => {
+        queued.settled = true
+        queued.cancelTimer?.()
+        queued.cleanupAbort()
+        queue.delete(queued)
+        value.waitingBytes.release(bytes)
+      }
+      const finish = (result: RemoteRequestOutcome) => {
+        if (queued.settled) return
+        remove()
+        const outcome = deadline !== undefined && now() >= deadline ? readTimedOut : result
+        const totalMs = Math.max(0, Math.round(now() - started))
+        reportTiming({
+          operation: requestedOperation,
+          outcome: outcome.status,
+          ...(outcome.status === "unavailable" ? { reason: outcome.reason } : {}),
+          queueMs: totalMs,
+          totalMs,
+          connection: value.connection.connectionEpoch,
+        })
         resolve(outcome)
       }
       const onAbort = () => {
-        if (withdrawal.settled) return
+        if (queued.settled) return
         finish({ status: "unavailable", reason: "cancelled" })
-        if (!supervised) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID)
+        if (subscriptionID) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false,
+          Math.min(now(), deadline ?? Infinity) + supervisedCleanupCapMs)
       }
       const onTimeout = () => {
-        if (withdrawal.settled) return
+        if (queued.settled) return
         finish(readTimedOut)
-        if (!supervised) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false, (deadline ?? now()) + supervisedCleanupCapMs)
+        if (subscriptionID) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false, (deadline ?? now()) + supervisedCleanupCapMs)
       }
-      const withdrawal: QueuedWithdrawal = {
+      const queued: QueuedRequest = {
         subscriptionID,
-        sessionID: input.sessionID,
-        supervised,
+        bytes,
+        stream: prepared.codec.operation.streaming === Streaming.EVENTS,
         settled: false,
         cleanupAbort: () => input.signal?.removeEventListener("abort", onAbort),
         start: () => {
-          if (withdrawal.settled) return
+          if (queued.settled) return
           if (input.signal?.aborted) {
             onAbort()
             return
@@ -1564,15 +1680,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             finish({ status: "unavailable", reason: "connection-changed" })
             return
           }
-          withdrawal.settled = true
-          withdrawal.cancelTimer?.()
-          withdrawal.cleanupAbort()
-          void admitRequest(value, requestedOperation, operation, input, deadline, supervised, started, true).then(resolve)
+          remove()
+          void admitRequest(value, requestedOperation, operation, input, deadline, false, started, prepared, true).then(resolve)
         },
         finish,
       }
-      value.queuedWithdrawals.add(withdrawal)
-      if (!supervised && deadline !== undefined) withdrawal.cancelTimer = schedule(onTimeout, Math.max(0, deadline - now()))
+      queue.add(queued)
+      if (deadline !== undefined) queued.cancelTimer = schedule(onTimeout, Math.max(0, deadline - now()))
       input.signal?.addEventListener("abort", onAbort, { once: true })
     })
   }
@@ -1592,11 +1706,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       value.supervisedCleanups.has(subscriptionID)
     )
       return
-    const maxQueuedWithdrawals = Math.max(maxInFlight, value.connection.budgets.subscriptions * 2)
-    if (value.queuedWithdrawals.size >= maxQueuedWithdrawals) {
-      end(value, 4000, "CLEANUP_TIMEOUT", { initiator: "client", reason: "CLEANUP_TIMEOUT" }, true)
-      return
-    }
     const record: SupervisedCleanup = {
       subscriptionID,
       sessionID,
@@ -1608,13 +1717,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       end(value, 4000, "CLEANUP_TIMEOUT", { initiator: "client", reason: "CLEANUP_TIMEOUT" }, true)
     }, Math.max(0, supervisorDeadline - now()))
     value.supervisedCleanups.set(subscriptionID, record)
-    if (transmitted) return
+    const pending = pendingWithdrawal(value, subscriptionID)
+    if (transmitted || pending?.sent) return
     const input: RemoteTransportRequest = { sessionID, input: { subscription_id: subscriptionID } }
-    if (value.pending.size + value.pendingTrackSubs.size >= maxInFlight || value.connection.requestSlots === 0) {
-      void enqueueWithdrawal(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now())
+    const prepared = prepareRemoteRequest("event.unsubscribe", input)
+    if (prepared.payload.byteLength + 512 > value.connection.normalFrameLimit) return
+    if (pending || !value.connection.requestSlots || value.queuedWithdrawals.size || value.queuedOrdinary.size ||
+      prepared.payload.byteLength + 512 > value.connection.normalQueueAvailable) {
+      record.waitingBytes = prepared.payload.byteLength + 512
       return
     }
-    void admitRequest(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now())
+    void admitRequest(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now(), prepared)
   }
   const admitRequest = (
     value: Owner,
@@ -1624,10 +1737,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     deadline: number | undefined,
     supervised: boolean,
     started: number,
+    prepared: ReturnType<typeof prepareRemoteRequest>,
     deferPump = false,
   ): Promise<RemoteRequestOutcome> => {
     const subscriptionID = input.input?.subscription_id
-    const prepared = prepareRemoteRequest(operation, input)
     if (input.signal?.aborted) {
       if (!supervised) {
         const totalMs = Math.max(0, Math.round(now() - started))
@@ -1797,7 +1910,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           })
       }
       const stop = (outcome: RemoteRequestOutcome, repump = true) => {
-        if (value.pending.get(id) !== entry || callerSettled) return
+        if (callerSettled || (entry.logID ? value.logs.get(entry.logID)?.entry !== entry : value.pending.get(id) !== entry)) return
         const ownsTarget = targetID && target && subscriptionOwner(value, targetID) === target
         const cleanupDeadline = Math.min(now(), deadline ?? Infinity) + supervisedCleanupCapMs
         if (entry.sent && !entry.logID && (stream || ownsTarget)) {
@@ -1821,7 +1934,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         }
         if (repump) pump(value)
       }
-      const abort = () => stop(entry.sent
+      const abort = () => stop(deadline !== undefined && now() >= deadline ? timeoutOutcome() : entry.sent
         ? { status: "unknown", error: { code: "outcome_unknown", message: "The transmitted request was cancelled before settlement" } }
         : { status: "unavailable", reason: "cancelled" })
       const expire = (repump = true) => stop(timeoutOutcome(), repump)
@@ -1843,6 +1956,15 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           settled = true
           entry.cancel()
           value.pending.delete(id)
+          const log = entry.logID && value.logs.get(entry.logID)
+          if (log && log.entry === entry) {
+            value.logBytes.release(log.bytes)
+            log.bytes = 0
+            log.execution = undefined
+            log.executionBytes = 0
+            log.recall.length = 0
+            log.lifecycle.length = 0
+          }
           bulk?.controller.abort()
           const expired = deadline !== undefined && now() >= deadline
           // The peer can already have handed off events or StreamEnd before it reads our unsubscribe.
@@ -1851,15 +1973,16 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             if (outcome.status === "ok" || (outcome.status === "failed" && outcome.error.code === "not_found")) {
               process(value, value.connection.releaseSubscription(targetID, now()))
               value.liveByID.delete(targetID)
+              if ("entry" in target) value.logBytes.release(target.bytes)
               value.logs.delete(targetID)
               if (withdrawal && value.subscriptions.get(withdrawal.sessionID) === withdrawal) value.subscriptions.delete(withdrawal.sessionID)
               finishCleanup(value, targetID)
               if ("entry" in target) target.entry.resolve({ status: "unknown", error: { code: "outcome_unknown", message: "The log was withdrawn" } })
-            } else if (expired && !supervised && entry.sent) scheduleSupervisedCleanup(value, sessionID, targetID, true)
+            } else if (expired && !supervised && entry.sent) scheduleSupervisedCleanup(value, sessionID, targetID, true, deadline + supervisedCleanupCapMs)
           }
           if (withdrawal) {
             withdrawal.withdrawals--
-            if (outcome.status === "ok" || outcome.status === "unknown") withdrawal.retired = true
+            if (outcome.status === "ok" || outcome.status === "unknown" || (outcome.status === "failed" && outcome.error.code === "not_found")) withdrawal.retired = true
             if (!supervised && withdrawal.ended && !withdrawal.withdrawals && !withdrawal.retired && !value.liveByID.has(withdrawal.id) && currentOwner(value))
               handlers.onSubscriptionLost?.(withdrawal.sessionID, withdrawal.id)
           }
@@ -1882,6 +2005,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         },
         transmit: () => {
           entry.sent = true
+          const cleanup = targetID && value.supervisedCleanups.get(targetID)
+          if (cleanup) cleanup.waitingBytes = undefined
           transmitted = now()
         },
       }
@@ -1936,7 +2061,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (operation === "event.subscribe" || operation === "session.log") {
       let subscriptions = value.liveByID.size + value.pendingTrackSubs.size + value.logs.size
       for (const pending of value.pending.values())
-        if (pending.operation === "event.subscribe" || (pending.operation === "session.log" && !pending.logID)) subscriptions++
+        if (pending.operation === "event.subscribe" || pending.operation === "session.log") subscriptions++
+      for (const queued of value.queuedOrdinary) if (queued.stream) subscriptions++
       if (subscriptions >= value.connection.budgets.subscriptions) return unavailable("request-limit")
     }
     const trackWithdrawal = value.moqMode === "tracks" && operation === "event.unsubscribe" && typeof subscriptionID === "string" && subscriptionID.startsWith("track:")
@@ -1950,15 +2076,27 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         completeHydration(value, live, live.admission.sourceEpoch ?? value.sourceEpoch)
       }
     }
-    const saturated = value.pending.size + value.pendingTrackSubs.size >= maxInFlight
-    const maxQueuedWithdrawals = Math.max(maxInFlight, value.connection.budgets.subscriptions * 2)
-    if (!trackWithdrawal && (saturated || (operation === "event.unsubscribe" && value.connection.requestSlots === 0))) {
-      if (operation !== "event.unsubscribe" || value.queuedWithdrawals.size >= maxQueuedWithdrawals)
+    const track = trackWithdrawal || (value.moqMode === "tracks" && operation === "event.subscribe")
+    const started = now()
+    const prepared = prepareRemoteRequest(operation, input)
+    const bytes = prepared.payload.byteLength + 512
+    if (!track && bytes > value.connection.normalFrameLimit) return unavailable("request-limit")
+    const withdrawing = operation === "event.unsubscribe" && typeof subscriptionID === "string" && pendingWithdrawal(value, subscriptionID)
+    if (!track && (withdrawing || !value.connection.requestSlots || value.queuedWithdrawals.size || value.queuedOrdinary.size ||
+      bytes > value.connection.normalQueueAvailable)) {
+      if (operation !== "event.unsubscribe" && !value.queuedWithdrawals.size && !value.queuedOrdinary.size &&
+        ![...value.pending.values()].some((entry) => entry.withdrawalID))
         return unavailable("in-flight-limit")
-      prepareRemoteRequest(operation, input)
-      return enqueueWithdrawal(value, requestedOperation, operation, input, deadline, false, now())
+      const queued = enqueueRequest(value, requestedOperation, operation, {
+        sessionID: input.sessionID, signal: input.signal, hydrateLive: input.hydrateLive,
+        httpBulk: input.httpBulk, moqAttachment: input.moqAttachment,
+        input: { subscription_id: subscriptionID, before: input.input?.before === undefined ? undefined : true,
+          messageID: input.input?.messageID, digest: input.input?.digest },
+      }, deadline, started, prepared)
+      pump(value)
+      return queued
     }
-    return admitRequest(value, requestedOperation, operation, input, deadline, false, now(), false)
+    return admitRequest(value, requestedOperation, operation, input, deadline, false, started, prepared)
   }
   const request: RemoteTransport["request"] = async (operation, input = {}) => {
     const timeout = input.timeoutMs ?? options.requestTimeoutMs ?? 30_000

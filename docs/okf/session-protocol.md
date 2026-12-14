@@ -35,9 +35,10 @@ sources:
   resource: repo:///docs/runtime.md#transcript-history
 generated:
   by: agent:ycoding
-  at: '2026-12-14T12:04:08Z'
+  at: '2026-12-14T17:06:03Z'
 verified: []
 ---
+
 
 ## Operations
 
@@ -69,7 +70,7 @@ A YCoding `session.snapshot` defaults to up to 100 projected messages and caps a
 
 ## Gaps and Reconnect
 
-The browser counts each log once and supervises withdrawal independently of the caller, retaining correlation for late replies. The browser binds hydration and cancellation to the current connection and subscription, scheduling the next protocol or pacing deadline rather than polling. Desktop rejects switches while a timed-out native close still owns the connection. A successful late join permits a fresh request but never replays one it rejected.[^arch-doc]
+An accepted browser log keeps one subscription slot but releases its RPC slot. The browser supervises withdrawal independently of the caller and retains correlation for late replies. A queued StreamEnd or transmitted acknowledgement at or beyond the absolute withdrawal deadline retires the owner but cannot turn the timeout into success. The browser binds hydration and cancellation to the current connection and subscription, scheduling the next protocol or pacing deadline rather than polling. Desktop rejects switches while a timed-out native close still owns the connection. A successful late join permits a fresh request but never replays one it rejected.[^arch-doc]
 
 A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, or a lost connection. After a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items; a sequence skip alone does not prove loss.[^arch-doc]
 A YCoding client applies a snapshot and then only the durable events whose sequence is above its watermark, and sequence numbers can skip legitimately after a fork or retention pruning.[^arch-doc]

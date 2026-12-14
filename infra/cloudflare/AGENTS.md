@@ -49,6 +49,12 @@ It does not own the wire types or parsers (`apps/shared/src/remote`, `apps/share
 3. A binding, route, var or Durable Object change edits `cloudflare.config.ts` (and `preview/cloudflare.config.ts` when the preview Worker is affected), then regenerates types and updates `test/config.test.ts`.
 4. Update `docs/remote-deployment.md` for deployment inputs, secrets, stored metadata or procedures, and `docs/architecture.md#remote-transport` for routing changes.
 
+## Browser recovery
+
+From the repository root, run `YCODING_WEB_CHROME="$browser" bun infra/cloudflare/test/integration/browser-recovery.ts 100` with an absolute Chrome or Chromium 152+ executable and a private temporary directory in `TMPDIR`. The driver creates a fresh profile, requires `--use-mock-keychain` and `--password-store=basic`, and keeps the renderer sandbox enabled. If Chrome cannot initialize its sandbox, stop that check. Never use a personal profile. Keep this local-only integration out of CI.
+
+The driver uses local D1, the Worker, a synthetic MoQ agent and a loopback WebSocket fault proxy. It interrupts an unanswered mutation, checks that the browser does not replay it and verifies a fresh read, snapshot watermark and two ordered live events after each reconnection. It prints one JSON sample per cycle. Read and first-live times start when the proxy admits new connections again; detection, time to the successful dial, handshake and Ping RTT are separate. `bun infra/cloudflare/test/integration/browser-recovery.ts 3 --bun` checks the three fault modes without launching Chrome. It does not count as browser or native-runtime evidence.
+
 ## Checks
 
 ```sh

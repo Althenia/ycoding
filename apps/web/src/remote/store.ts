@@ -4189,11 +4189,20 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     offlineEpisode = undefined
   }
 
-  const wakeOfflineMachine = () => {
-    const episode = offlineEpisode
-    if (episode === undefined || transport !== undefined) return
+  const parkOfflineProbe = () => {
     cancelOfflineProbe?.()
     cancelOfflineProbe = undefined
+  }
+
+  const offlineProbePaused = () => {
+    const navigator = browser && "navigator" in browser ? browser.navigator : undefined
+    return pageDocument()?.hidden || (navigator && typeof navigator === "object" && "onLine" in navigator && navigator.onLine === false)
+  }
+
+  const wakeOfflineMachine = () => {
+    const episode = offlineEpisode
+    if (episode === undefined || transport !== undefined || offlineProbePaused()) return
+    parkOfflineProbe()
     episode.attempts += 1
     batch(() => {
       api.connect(episode.deviceID)
@@ -4201,25 +4210,35 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const scheduleOfflineProbe = () => {
-    cancelOfflineProbe?.()
-    cancelOfflineProbe = undefined
+    parkOfflineProbe()
     const episode = offlineEpisode
-    if (episode === undefined) return
-    cancelOfflineProbe = schedule(() => {
+    if (episode === undefined || offlineProbePaused()) return
+    const cancel = schedule(() => {
+      if (cancelOfflineProbe !== cancel || offlineEpisode !== episode) return
       cancelOfflineProbe = undefined
       wakeOfflineMachine()
     }, Math.min(offlineProbeMs * 2 ** episode.attempts, offlineProbeCapMs))
+    cancelOfflineProbe = cancel
   }
 
   const watchOfflineWakeups = () => {
     if (stopOfflineWakeups !== undefined) return
     const page = pageDocument()
-    const visible = () => { if (!page?.hidden) wakeOfflineMachine() }
+    const navigator = browser && "navigator" in browser ? browser.navigator : undefined
+    const connection = navigator && typeof navigator === "object" && "connection" in navigator ? navigator.connection : undefined
+    const route = connection instanceof EventTarget ? connection : undefined
+    const visible = () => offlineProbePaused() ? parkOfflineProbe() : wakeOfflineMachine()
     page?.addEventListener("visibilitychange", visible)
+    browser?.addEventListener("offline", parkOfflineProbe)
     browser?.addEventListener("online", wakeOfflineMachine)
+    browser?.addEventListener("pageshow", wakeOfflineMachine)
+    route?.addEventListener("change", visible)
     stopOfflineWakeups = () => {
       page?.removeEventListener("visibilitychange", visible)
+      browser?.removeEventListener("offline", parkOfflineProbe)
       browser?.removeEventListener("online", wakeOfflineMachine)
+      browser?.removeEventListener("pageshow", wakeOfflineMachine)
+      route?.removeEventListener("change", visible)
     }
   }
 

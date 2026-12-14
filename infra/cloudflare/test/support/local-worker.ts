@@ -21,11 +21,12 @@ export type LocalWorker = {
 type Binding = Record<string, unknown>
 
 export function isolatedCloudflareEnvironment(home: string) {
-  return { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), CI: "1", CF_QUIET: "1", CF_NO_OSC_PROGRESS: "1" }
+  return { PATH: process.env.PATH ?? "", HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), CI: "1", CF_QUIET: "1", CF_NO_OSC_PROGRESS: "1" }
 }
 
 export async function createLocalWorker(input: {
   name: string
+  scratchRoot?: string
   entrypoint?: string
   entrypointSource?: string
   define?: Record<string, string | number>
@@ -36,15 +37,14 @@ export async function createLocalWorker(input: {
   exports?: Record<string, unknown>
 }): Promise<LocalWorker> {
   const withAssets = input.env === undefined
-  await mkdir(scratchRoot, { recursive: true })
-  const root = await mkdtemp(join(scratchRoot, `${input.name}-`))
+  const directory = input.scratchRoot ?? scratchRoot
+  await mkdir(directory, { recursive: true })
+  const root = await mkdtemp(join(directory, `${input.name}-`))
   const persist = join(root, "state")
   const databaseID = input.databaseID ?? randomUUID()
-  const defaults = relay.worker.env as Record<string, Binding>
-  const bindings: Record<string, Binding> = Object.fromEntries(
-    Object.entries(input.env ?? defaults)
-      .map(([binding, value]) => [binding, value.type === "durable-object" ? { ...value, worker: input.name } : value]),
-  )
+  const bindings: Record<string, Binding> = {}
+  for (const [name, value] of Object.entries(input.env ?? relay.worker.env))
+    bindings[name] = value.type === "durable-object" ? { ...value, worker: input.name } : { ...value }
   if (!input.env) {
     bindings.DB = { type: "d1", name: input.name, id: databaseID }
     bindings.PREVIEW_ORIGINS = { type: "text", value: "" }
@@ -105,16 +105,19 @@ export async function startLocalWorker(worker: LocalWorker, port: number, stderr
   const process = spawn([cfBin, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: worker.root, env: worker.environment, stdout: "ignore", stderr })
   const origin = `http://127.0.0.1:${port}`
   for (let attempt = 0; attempt < 300; attempt += 1) {
-    if (await fetch(`${origin}/health`).then((response) => response.status > 0, () => false)) return process
+    if (process.exitCode !== null) throw new Error(`Local Worker exited during startup (${process.exitCode})`)
+    if (await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1_000) }).then((response) => response.ok, () => false)) return process
     await Bun.sleep(100)
   }
   process.kill()
+  await process.exited
   throw new Error("The local Cloudflare dev server did not become ready")
 }
 
 export async function reservePort(): Promise<number> {
   const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 404 }) })
   const port = reservation.port
-  reservation.stop(true)
+  await reservation.stop(true)
+  if (port === undefined) throw new Error("Loopback port unavailable")
   return port
 }

@@ -2,15 +2,94 @@ import { expect, test } from "bun:test"
 import { remotePayloadCodecs, WireLimit } from "@ycoding-ai/remote"
 import { writeWireMessage } from "../src/remote/wire"
 import { fixtureSnapshot, fixtureSourceEpoch, transportFixture } from "./wire-peer"
+import type { RemoteTransportHandlers } from "../src/remote/transport"
 
-function legacyFixture(maxInFlight = 32) {
+function legacyFixture(maxInFlight?: number, handlers?: RemoteTransportHandlers) {
   return transportFixture({
-    mode: "legacy", maxInFlight,
+    mode: "legacy", maxInFlight, handlers,
     handler(request, dispatch, socket) {
       if (request.operation === "event.subscribe") socket.result(dispatch, { subscription_id: `live-${dispatch.requestID}` })
     },
   })
 }
+
+for (const completion of ["queued StreamEnd", "transmitted acknowledgement"]) {
+  for (const ordering of ["timer first", "peer first"]) {
+    test.each([99, 100, 101])(`${completion}, ${ordering} at %i ms settles once and retires without resubscription`, async (elapsed) => {
+      const lost: string[] = []
+      const outcomes: string[] = []
+      const f = legacyFixture(1, {
+        onSubscriptionLost: (_, id) => lost.push(id),
+        onRequestTiming: (sample) => {
+          if (sample.operation === "event.unsubscribe") outcomes.push(sample.outcome)
+        },
+      })
+      const socket = f.sockets[0]!
+      try {
+        const target = await openStream(f)
+        const blocker = completion === "queued StreamEnd" ? f.transport.request("session.list") : undefined
+        const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 100 })
+        if (ordering === "timer first") f.advance(elapsed)
+        if (ordering === "peer first") f.clock.now += elapsed
+        if (blocker) socket.endEvents(target.sessionID)
+        if (!blocker) socket.result(socket.dispatches[1]!, { data: {} })
+        expect(await pending).toMatchObject(elapsed < 100 ? { status: "ok" } : { status: "failed", error: { code: "timeout" } })
+        if (blocker) {
+          socket.result(socket.dispatches[1]!, { data: { data: [], cursor: {} } })
+          expect((await blocker).status).toBe("ok")
+        }
+        f.advance(15_101)
+        expect(outcomes).toEqual([elapsed < 100 ? "ok" : "failed"])
+        expect(lost).toEqual([])
+        expect(socket.dispatches).toHaveLength(2)
+        expect(socket.failures).toEqual([])
+        expect(socket.closes).toEqual([])
+        expect(f.sockets).toHaveLength(1)
+      } finally { f.transport.close() }
+      expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(0)
+    })
+  }
+}
+
+test("1000 queued deadline and cancellation cycles retire every owner on the same generation", async () => {
+  const lost: string[] = []
+  const timings: string[] = []
+  const f = legacyFixture(1, {
+    onSubscriptionLost: (_, id) => lost.push(id),
+    onRequestTiming: (sample) => {
+      if (sample.operation === "event.unsubscribe") timings.push(sample.outcome)
+    },
+  })
+  const socket = f.sockets[0]!
+  try {
+    for (let i = 0; i < 1000; i++) {
+      const target = await openStream(f)
+      const blocker = f.transport.request("session.list")
+      const read = socket.dispatches.at(-1)!
+      const controller = new AbortController()
+      const withdrawal = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 100, signal: controller.signal })
+      if (i % 2 === 0) controller.abort()
+      if (i % 2 !== 0) f.clock.now += 100
+      socket.endEvents(target.sessionID)
+      expect(await withdrawal).toMatchObject(i % 2 === 0
+        ? { status: "unavailable", reason: "cancelled" }
+        : { status: "failed", error: { code: "timeout" } })
+      socket.result(read, { data: { data: [], cursor: {} } })
+      expect((await blocker).status).toBe("ok")
+      f.advance(Math.ceil(3 * WireLimit.RATE_WINDOW_MS / WireLimit.CLIENT_RATE))
+    }
+    f.advance(15_001)
+    expect(timings).toHaveLength(1000)
+    expect(lost).toEqual([])
+    expect(socket.dispatches).toHaveLength(2000)
+    for (let i = WireLimit.SUBSCRIPTIONS - 1; i >= 0; i--) await openStream(f, `ses_reuse_${i}`)
+    expect(await f.transport.request("event.subscribe", { sessionID: "ses_extra" })).toEqual({ status: "unavailable", reason: "request-limit" })
+    expect(f.sockets).toHaveLength(1)
+    expect(socket.failures).toEqual([])
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(0)
+}, 60_000)
 
 async function openStream(f: ReturnType<typeof legacyFixture>, sessionID = "ses_late") {
   const result = await f.transport.request("event.subscribe", { sessionID })

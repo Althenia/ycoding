@@ -5,6 +5,7 @@ export type MoqMode = "legacy" | "tracks" | "auto"
 export type MoqActiveMode = "legacy" | "tracks"
 
 type Bytes = Uint8Array<ArrayBuffer>
+const dataTurns = [1, 2, 1, 3, 1, 2, 1]
 
 type OutSubgroupTuple = readonly [number, number, number, number, number, number]
 type OutTrackTuple = readonly [number, string, number, number, number, readonly OutSubgroupTuple[]]
@@ -308,6 +309,7 @@ export class MoqCarrier {
   readonly #pendingDynamic = new Map<number, { track: string; receipts: boolean }>()
   #nextHandle: number
   readonly #lastServed = new Map<number, number>()
+  #dataTurn = 0
   readonly #pendingPeerSubscribes = new Map<number, string>()
   readonly #outTracks: Map<number, OutTrack>
   readonly #outUniById: Map<number, OutSubgroupStream>
@@ -1912,52 +1914,40 @@ export class MoqCarrier {
     this.#replies.splice(0, this.#replies.length, ...this.#replies.filter((reply) => reply.offset < reply.data.length))
     if (state.accepted && (state.groupSent > 0 || state.peerUni > 0))
       state.groupSent += this.#drain(this.#groupOut, this.#groupId(), state.groupSent, state.groupLimit)
-    const priorities = [
-      ...new Set(
-        [...this.#outUniById.values()]
-          .filter((stream) => !stream.closed && (stream.out.length > 0 || stream.fin))
-          .map((stream) => stream.priority),
-      ),
-    ].sort((a, b) => a - b)
-    for (const priority of priorities) {
-      for (;;) {
-        const last = this.#lastServed.get(priority) ?? -1
-        const band = [...this.#outUniById.values()]
-          .filter((stream) => !stream.closed && stream.priority === priority && (stream.out.length > 0 || stream.fin))
-          .sort((a, b) => Number(a.id <= last) - Number(b.id <= last) || a.id - b.id)
-        if (!band.length) break
-        let progressed = false
-        for (const stream of band) {
-          if (stream.closed) continue
-          const index = Math.floor(stream.id / 4)
-          if (stream.sent === 0 && index >= state.peerUni) {
-            if (this.#blockedUniLimit !== state.peerUni) {
-              this.#blockedUniLimit = state.peerUni
-              this.#emit(join(varint(0x17), varint(state.peerUni)))
-            }
-            continue
+    for (;;) {
+      const preferred = dataTurns[this.#dataTurn]
+      let stream: OutSubgroupStream | undefined
+      let rank = Infinity
+      for (const candidate of this.#outUniById.values()) {
+        if (candidate.closed || (!candidate.out.length && !candidate.fin)) continue
+        if (!candidate.sent && Math.floor(candidate.id / 4) >= state.peerUni) {
+          if (this.#blockedUniLimit !== state.peerUni) {
+            this.#blockedUniLimit = state.peerUni
+            this.#emit(join(varint(0x17), varint(state.peerUni)))
           }
-          const hadBytes = stream.out.length > 0
-          if (hadBytes) {
-            const sent = this.#drain(stream.out, stream.id, stream.sent, stream.limit, stream.fin, MOQ_RECORD_BYTES)
-            if (sent > 0) {
-              this.#lastServed.set(stream.priority, stream.id)
-              stream.sent += sent
-              stream.queuedBytes -= sent
-              progressed = true
-            }
-          }
-          if (!hadBytes && stream.fin) {
-            this.#emit(join(varint(0x0f), varint(stream.id), varint(stream.sent), varint(0)))
-            progressed = true
-          }
-          if (stream.fin && stream.out.length === 0) {
-            stream.closed = true
-            this.#outUniById.delete(stream.id)
-            this.#outTracks.get(stream.requestID)?.subgroups.delete(stream.subgroup)
-          }
+          continue
         }
-        if (!progressed) break
+        if (candidate.out.length && (candidate.sent >= candidate.limit || state.sentData >= state.peerData)) continue
+        const priority = candidate.priority === preferred ? 0.5 : candidate.priority
+        if (priority > rank) continue
+        const last = this.#lastServed.get(candidate.priority) ?? -1
+        if (stream && priority === rank && (Number(candidate.id <= last) - Number(stream.id <= last) || candidate.id - stream.id) >= 0) continue
+        stream = candidate
+        rank = priority
+      }
+      if (!stream) break
+      if (stream.out.length) {
+        const sent = this.#drain(stream.out, stream.id, stream.sent, stream.limit, stream.fin, MOQ_RECORD_BYTES)
+        if (!sent) break
+        stream.sent += sent
+        stream.queuedBytes -= sent
+      } else this.#emit(join(varint(0x0f), varint(stream.id), varint(stream.sent), varint(0)))
+      this.#lastServed.set(stream.priority, stream.id)
+      if (stream.priority !== 0) this.#dataTurn = (this.#dataTurn + 1) % dataTurns.length
+      if (stream.fin && stream.out.length === 0) {
+        stream.closed = true
+        this.#outUniById.delete(stream.id)
+        this.#outTracks.get(stream.requestID)?.subgroups.delete(stream.subgroup)
       }
     }
     for (const track of this.#outTracks.values()) {
@@ -1977,7 +1967,7 @@ export class MoqCarrier {
       const head = queue[0]
       if (!head) return undefined
       const room = MOQ_RECORD_BYTES - 1 - varint(id).length - varint(at).length - 2
-      const count = Math.min(head.length, limit - at, state.peerData - state.sentData, room)
+      const count = Math.min(head.length, limit - at, state.peerData - state.sentData, room, maxBytes - (at - offset))
       if (count <= 0) return undefined
       const last = count === head.length && queue.length === 1
       this.#emit(

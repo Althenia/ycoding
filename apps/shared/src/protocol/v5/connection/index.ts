@@ -253,6 +253,7 @@ export class Connection {
   private lastCreditTrack?: string
   private eventRun = 0
   private lastPing = -Infinity
+  private idlePingInterval?: number
   private pingID = 0n
   private outstandingPing?: bigint
   private peerPing = 0n
@@ -385,6 +386,16 @@ export class Connection {
   }
   get requestSlots() {
     return Math.max(0, this.budgets.pendingRequests - this.pending.size - this.awaitingSubscription.size - this.pendingCancels)
+  }
+  get normalQueueAvailable() {
+    return this.budgets.normalQueueBytes - this.ledger(LedgerClass.NORMAL).queuedBytes
+  }
+  get normalFrameLimit() {
+    return Math.min(this.budgets.normalQueueBytes, this.sendWindows.get(LedgerClass.NORMAL)!, this.frameCap(this.options.role))
+  }
+  setIdlePingInterval(ms: number) {
+    if (!Number.isSafeInteger(ms) || ms < 1) throw new Error("ping interval")
+    this.idlePingInterval = ms
   }
   get connectionEpoch() {
     return this.epoch
@@ -2790,7 +2801,7 @@ export class Connection {
         (tiny.sent.length >= 2 && tiny.handedBytes >= this.budgets.tinyBytes / 2))
     )
       return this.now
-    return this.options.role === PeerRole.RELAY ? undefined : this.lastPing + this.budgets.pingIntervalMs
+    return this.options.role === PeerRole.RELAY ? undefined : this.lastPing + (this.idlePingInterval ?? this.budgets.pingIntervalMs)
   }
 
   private deferCancel(target: { case: "requestId"; value: string } | { case: "transferId"; value: string }, now: number) {

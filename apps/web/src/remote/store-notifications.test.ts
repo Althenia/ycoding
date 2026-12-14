@@ -313,6 +313,32 @@ function holdTitleReads() {
   return { ...h, reads, add, fail }
 }
 
+test("offline notices park machine probes while hidden or disconnected and wake once on route restoration", async () => {
+  const h = createStoreHarness()
+  const navigator = { onLine: true, connection: new EventTarget() }
+  Object.assign(h.win, { navigator })
+  try {
+    const conn = await h.openDevice()
+    conn.emitNotice({ type: "notice.offline", at: h.clock.now })
+    expect(h.deadlines()).toEqual([3_000])
+    h.page.setHidden(true)
+    expect(await h.advance(60_000, 10)).toBe(0)
+    navigator.onLine = false
+    h.win.dispatchEvent(new Event("offline"))
+    h.page.setHidden(false)
+    expect(h.connections).toHaveLength(1)
+    expect(h.deadlines()).toEqual([])
+    navigator.onLine = true
+    navigator.connection.dispatchEvent(new Event("change"))
+    expect(h.connections).toHaveLength(2)
+    h.win.dispatchEvent(new Event("online"))
+    expect(h.connections).toHaveLength(2)
+  } finally { h.store.dispose() }
+  navigator.connection.dispatchEvent(new Event("change"))
+  expect(h.connections).toHaveLength(2)
+  expect(h.deadlines()).toEqual([])
+})
+
 describe("notification title scheduler", () => {
   test("parks a due retry behind eight occupied slots and serves it before later arrivals", async () => {
     const h = holdTitleReads()

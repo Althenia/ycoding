@@ -3,7 +3,7 @@ import { FrameSchema, LedgerClass, PeerRole, ResultSchema, TypedPayloadSchema, W
 import type { Frame } from "../../../../apps/shared/src/protocol/v5"
 import { Connection } from "../../../../apps/shared/src/protocol/v5/connection"
 import type { Decision, Options } from "../../../../apps/shared/src/protocol/v5/connection"
-import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../apps/shared/src/protocol/v5/moq"
+import { MOQ_SUBPROTOCOL, MoqCarrier, type MoqTrackEvent } from "../../../../apps/shared/src/protocol/v5/moq"
 import { createRemoteConnection, frameReservation, handoffBinary, receiveBinary, remoteEventTypes } from "../../../../apps/shared/src/remote/index"
 
 const NativeSocket = WebSocket as typeof WebSocket & { new (url: string, options: WebSocketOptions): WebSocket }
@@ -21,6 +21,7 @@ export class MoqPeer {
   readonly ready: Promise<void>
   readonly closed: Promise<{ code: number; reason: string }>
   readonly failures: Error[] = []
+  onTrack?: (event: MoqTrackEvent) => void
   readonly moqCloses: { code?: number; reason: string }[] = []
   private readonly watchers = new Set<() => void>()
   private readonly timer: ReturnType<typeof setInterval>
@@ -84,6 +85,7 @@ export class MoqPeer {
         this.transmit(received.send)
         if (received.ready && !this.started) this.start()
         for (const bytes of received.frames) this.receive(bytes)
+        for (const track of received.events) this.onTrack?.(track)
         if (received.failure) this.failures.push(new Error(`MoQ carrier ${received.failure} failure`))
         if (received.close) this.moqCloses.push(received.close)
         this.flush()
@@ -201,7 +203,7 @@ export class MoqPeer {
       this.collect(this.connection.consume(LedgerClass.NORMAL, incoming.frame.deliveryOrdinal, performance.now()))
   }
 
-  private transmit(messages: readonly Uint8Array[]) {
+  private transmit(messages: readonly Uint8Array<ArrayBuffer>[]) {
     if (this.socket.readyState !== 1) return
     for (const message of messages) this.socket.send(message)
   }

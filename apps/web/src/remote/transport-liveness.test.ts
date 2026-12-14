@@ -6,6 +6,121 @@ const probe = { pingIntervalMs: 50, pongTimeoutMs: 10 }
 const pings = (socket: BinarySocket) =>
   socket.sent.filter((frame) => frame.body.case === "control" && frame.body.value.kind.case === "ping").length
 
+test("production timers detect a silent link, bound jitter at maximum backoff and recover without network signals", async () => {
+  const f = transportFixture({ productionTimers: true, random: () => 1 })
+  const first = f.sockets[0]!
+  try {
+    const initial = pings(first)
+    first.holdMessages = true
+    const mutation = f.transport.request("session.interrupt", { sessionID: "ses_1" })
+    f.advance(1_000)
+    expect(pings(first)).toBe(initial + 1)
+    f.advance(1_000)
+    expect(f.transport.status().kind).toBe("reconnecting")
+    expect((await mutation).status).toBe("unknown")
+    for (const delay of [500, 1000, 2000, 2000, 2000]) {
+      expect(f.transport.status()).toMatchObject({ kind: "reconnecting", delayMs: delay })
+      f.advance(delay)
+      const socket = f.sockets.at(-1)!
+      expect(socket.readyState).toBe(0)
+      socket.drop()
+    }
+    const restored = f.clock.now
+    f.advance(2_000)
+    const next = f.sockets.at(-1)!
+    next.open()
+    const read = f.transport.request("session.list")
+    next.result(next.dispatches[0]!, { data: { data: [], cursor: {} } })
+    expect((await read).status).toBe("ok")
+    expect(f.clock.now - restored).toBeLessThanOrEqual(2_000)
+    expect(f.sockets.flatMap((socket) => socket.requests().map((r) => r.operation))).toEqual(["session.interrupt", "session.list"])
+    expect(f.sockets.filter((socket) => socket.readyState !== 3)).toEqual([next])
+  } finally { f.transport.close() }
+  expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(0)
+})
+
+test("production timers park offline, coalesce route changes and retain a quiet hidden cadence", () => {
+  const window = Object.assign(new EventTarget(), { navigator: { onLine: true, connection: new EventTarget() } })
+  const f = transportFixture({ productionTimers: true, window })
+  try {
+    const first = f.sockets[0]!
+    const initial = pings(first)
+    f.document.change(true)
+    f.advance(19_999)
+    expect(pings(first)).toBe(initial)
+    f.advance(1)
+    expect(pings(first)).toBe(initial + 1)
+    window.navigator.onLine = false
+    window.dispatchEvent(new Event("offline"))
+    f.advance(60_000)
+    expect(first.readyState).toBe(3)
+    expect(f.sockets).toHaveLength(1)
+    expect(f.tasks.filter((task) => !task.cancelled)).toEqual([])
+    f.document.change(false)
+    expect(f.sockets).toHaveLength(1)
+    window.navigator.onLine = true
+    window.navigator.connection.dispatchEvent(new Event("change"))
+    window.dispatchEvent(new Event("online"))
+    window.dispatchEvent(new Event("pageshow"))
+    expect(f.sockets).toHaveLength(2)
+    const replacement = f.sockets[1]!
+    replacement.open()
+    f.advance(25)
+    expect(replacement.connection.advance(f.clock.now)).toEqual([])
+    replacement.flush()
+    const confirmed = pings(replacement)
+    f.clock.now += 60_000
+    window.dispatchEvent(new Event("pageshow"))
+    expect(pings(replacement)).toBe(confirmed + 1)
+    expect(f.transport.status().kind).toBe("open")
+  } finally { f.transport.close() }
+  expect(f.tasks.filter((task) => !task.cancelled)).toEqual([])
+})
+
+test("a suspended browser with uncredited traffic retires the stale owner and restores exactly once", () => {
+  const f = transportFixture({ productionTimers: true, random: () => 1 })
+  try {
+    const first = f.sockets[0]!
+    f.clock.now += 60_000
+    f.window.dispatchEvent(new Event("pageshow"))
+    expect(first.readyState).toBe(3)
+    expect(f.transport.status()).toMatchObject({ kind: "reconnecting", delayMs: 500 })
+    f.advance(500)
+    f.sockets[1]!.open()
+    expect(f.transport.status().kind).toBe("open")
+    expect(f.sockets).toHaveLength(2)
+    expect(first.listeners.size).toBe(0)
+  } finally { f.transport.close() }
+})
+
+test("production heartbeat cannot be postponed indefinitely by unrelated normal traffic", () => {
+  const f = transportFixture({ productionTimers: true })
+  try {
+    const socket = f.sockets[0]!
+    socket.holdMessages = true
+    f.advance(1_000)
+    socket.holdMessages = false
+    for (let i = 0; i < 4 && socket.readyState === 1; i++) {
+      f.advance(450)
+      if (socket.readyState === 1) socket.control({ case: "inventoryInvalidated", value: {} })
+    }
+    expect(socket.closes).toEqual([{ code: 4000, reason: "Relay heartbeat timed out" }])
+  } finally { f.transport.close() }
+})
+
+test("production conflict backoff cannot be bypassed by a network wake or normal retry cap", () => {
+  const f = transportFixture({ productionTimers: true })
+  try {
+    f.sockets[0]!.drop(4409, "conflict")
+    f.window.dispatchEvent(new Event("online"))
+    f.document.change(false)
+    f.advance(59_999)
+    expect(f.sockets).toHaveLength(1)
+    f.advance(1)
+    expect(f.sockets).toHaveLength(2)
+  } finally { f.transport.close() }
+})
+
 test("a mismatched Ready revision reports both versions and does not open the browser connection", () => {
   const f = transportFixture({ open: false })
   try {

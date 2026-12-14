@@ -39,6 +39,8 @@ Run `bun test test/remote-image.test.ts src/remote/image-cache.test.ts` and the 
 
 ## Prompt delivery and reconnect stability
 
+Use `productionTimers: true` with `transportFixture` to exercise the Web factory's actual cadence and backoff. Run `bun test --cwd apps/web ./src/remote/transport-lifecycle.test.ts ./src/remote/transport-liveness.test.ts ./test/remote-unsubscribe.test.ts ./test/remote-track-fragments.test.ts ./src/remote/store-notifications.test.ts` from the root. For real sockets use the [local recovery driver](../../infra/cloudflare/AGENTS.md#browser-recovery). Its Chrome launch guard is tested separately with `bun test --cwd apps/web ./verify/recovery-chrome.test.ts`.
+
 Prompt, command and skill submissions stay accepted while offline, reconnecting or loading placement: the composer releases its draft immediately into an optimistic user bubble with the animated `.delivery-status__dots` receipt, queues the send under its stable idempotent `messageID`, reconciles against reloaded snapshot and pending state on reconnect, and retries automatically with bounded backoff without rendering red send-error strips or error toasts.
 
 A refused or unconfirmed model switch is not an idempotent admission. Only transient switch failures retry automatically. Keep its submitted prompt or command and attachments on hold without automatic replay, including across reconnects, until the user explicitly retries or discards it. Check `test/remote-session-send.test.ts` and `src/remote/ui/conversation-folio.test.tsx`.

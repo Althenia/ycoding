@@ -49,6 +49,7 @@ Run from the repository root:
 
 ```sh
 bun test --cwd apps/shared ./test/session-prompt.test.ts
+bun test --cwd apps/shared ./test/connection-pacing.test.ts
 bun test --cwd apps/web src/remote/wire.test.ts src/remote/endpoint.test.ts
 bun test --cwd infra/cloudflare test/relay-moq.test.ts test/moq-attachment-wire.test.ts
 cargo test --locked -p ycoding-protocol --test contract_digest

@@ -142,6 +142,8 @@ jobs:
         run: |
           bun test --cwd apps/web ./test/remote-store-container.test.ts
           bun test --cwd apps/web ./src/remote/transport-lifecycle.test.ts ./src/remote/transport-liveness.test.ts ./src/remote/transport.test.ts
+          bun test --cwd apps/web ./test/remote-unsubscribe.test.ts ./src/remote/store-notifications.test.ts ./src/remote/transport-resend.test.ts ./test/remote-track-fragments.test.ts
+          bun test --cwd apps/shared ./test/connection-pacing.test.ts
           bun test --cwd apps/web ./src/remote/endpoint.test.ts ./src/pwa/offline.test.ts ./src/service-worker.push.test.ts
           bun test --cwd apps/web ./test/remote-http.test.ts ./test/remote-http-bulk.test.ts
           bun test --cwd apps/web ./test/remote-sync.test.ts -t 'oversized live invalidations'

@@ -340,6 +340,41 @@ test("small repeated connection grants rotate equally ready dynamic streams", ()
   expect(pair.server.trackQueuedBytes(last)).toBeLessThan(before)
 })
 
+test("QMux gives control the next grant and shares seven further grants across replay, delta and bulk", () => {
+  const pair = carrierPair()
+  const streams = [1, 1, 1, 2, 3].map((priority, index) => {
+    const sub = pair.client.subscribe(priority === 3 ? "bulk/fixture" : `session/ses_${index}/live`)
+    pair.exchangeRecords(pair.client, pair.server, sub.send)
+    pair.exchangeRecords(pair.server, pair.client, pair.server.acceptSubscribe(sub.requestID, priority))
+    return sub.requestID
+  })
+  for (const id of streams.slice(0, 2)) pair.server.sendOnTrack(id, new Uint8Array(2 * 1024 * 1024 - 64))
+  const active = streams.slice(2)
+  for (const id of active) pair.server.sendOnTrack(id, new Uint8Array(4096))
+  expect(pair.server.send(new Uint8Array(512))).toHaveLength(0)
+  const sizes = () => active.map((id) => pair.server.trackQueuedBytes(id))
+  const before = sizes()
+  const grant = (count: number) => {
+    const received = pair.server.receive(Uint8Array.of(0x10, 0x80, 0x40, count >> 8, count & 255))
+    expect(received.failure).toBeUndefined()
+    expect(received.send.length).toBeGreaterThan(0)
+  }
+  grant(512)
+  expect(sizes()).toEqual(before)
+  grant(1024)
+  const turns = [0, 0, 0]
+  for (let i = 1; i <= 7; i++) {
+    const start = sizes()
+    grant(1024 + i * 64)
+    const spent = sizes().map((bytes, index) => start[index]! - bytes)
+    expect(spent.reduce((total, bytes) => total + bytes, 0)).toBe(64)
+    const selected = spent.indexOf(64)
+    expect(selected).toBeGreaterThanOrEqual(0)
+    turns[selected] = turns[selected]! + 1
+  }
+  expect(turns).toEqual([4, 2, 1])
+})
+
 test("a cancelled stream that wrote no header is not advertised in clean completion", () => {
   const pair = carrierPair()
   const first = pair.client.subscribe("session/ses_one/live")

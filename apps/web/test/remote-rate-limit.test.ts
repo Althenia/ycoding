@@ -266,27 +266,34 @@ describe("remote request budget integration", () => {
         expect((await transport.request("session.active")).status).toBe("ok")
       const sent = transport.request("session.interrupt", { sessionID: "ses_test" })
       await waitFor(() => fixture.requests.length === pacedBudget - 1)
-      let settled = 0
-      const delayed = Array.from({ length: 31 }, () => transport.request("session.prompt", {
+      const queued = (timeoutMs: number) => Array.from({ length: WireLimit.PENDING_REQUESTS - 1 }, () => transport.request("session.prompt", {
         sessionID: "ses_test",
         input: { text: "Never replay this prompt" },
-        timeoutMs: 1,
-      }).then((outcome) => {
+        timeoutMs,
+      }))
+      const expired = await Promise.all(queued(1))
+      expect(expired).toEqual(Array.from({ length: WireLimit.PENDING_REQUESTS - 1 }, () => ({
+        status: "failed", error: { code: "timeout", message: "The request timed out." },
+      })))
+      expect(fixture.requests).toHaveLength(pacedBudget - 1)
+      let settled = 0
+      const delayed = queued(WireLimit.RATE_WINDOW_MS).map((pending) => pending.then((outcome) => {
         settled += 1
         return outcome
       }))
       expect(await transport.request("session.active")).toEqual({ status: "unavailable", reason: "in-flight-limit" })
-      await Bun.sleep(20)
       expect(fixture.core.closes).toEqual([])
       expect(settled).toBe(0)
       expect(fixture.requests).toHaveLength(pacedBudget - 1)
       expect(peakClientRate(fixture.core.clientFrames)).toBeLessThanOrEqual(WireLimit.CLIENT_RATE)
       fixture.core.drop()
       expect((await sent).status).toBe("unknown")
-      expect(await Promise.all(delayed)).toEqual(Array.from({ length: 31 }, () => ({ status: "unavailable", reason: "connection-changed" })))
+      expect(await Promise.all(delayed)).toEqual(Array.from({ length: WireLimit.PENDING_REQUESTS - 1 }, () => ({ status: "unavailable", reason: "connection-changed" })))
+      expect(settled).toBe(WireLimit.PENDING_REQUESTS - 1)
       await waitFor(() => transport.status().kind === "open")
       expect((await transport.request("session.active")).status).toBe("ok")
       expect(count(fixture.requests, "session.prompt")).toBe(0)
+      expect(count(fixture.requests, "session.interrupt")).toBe(1)
       expect(fixture.core.closes).toEqual([])
       expect(fixture.core.failures).toEqual([])
     } finally {
