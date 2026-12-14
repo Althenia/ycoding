@@ -1296,7 +1296,7 @@ export type RemoteCoordinationParticipant = { readonly sessionID: string; readon
 export type RemoteCoordinationGroupSummary = { readonly id: string; readonly name: string; readonly revision: number; readonly active: boolean; readonly pausedReason?: "interrupted" | "restart"; readonly masterSessionID: string; readonly memberCount: number; readonly settings: RemoteCoordinationGroupSettings; readonly time: { readonly created: number; readonly updated: number } }
 export type RemoteCoordinationGroup = Omit<RemoteCoordinationGroupSummary, "masterSessionID" | "memberCount"> & { readonly master: RemoteCoordinationParticipant; readonly members: readonly RemoteCoordinationParticipant[] }
 
-const telemetryRequestOperations = new Set(Object.values(enumLabels[Telemetry_RequestSample_operationSchema.typeName] ?? {}))
+let telemetryRequestOperations: ReadonlySet<string> | undefined
 
 export function isRemoteLatencySample(value: unknown): value is RemoteLatencySample {
   if (!isRecord(value) || typeof value.at !== "string" || value.at.length !== 24 ||
@@ -1306,8 +1306,9 @@ export function isRemoteLatencySample(value: unknown): value is RemoteLatencySam
     duration(value.durationMs) && typeof value.durationMs === "number" && value.durationMs >= 50
   if (value.kind === "client") return Object.keys(value).every((key) => key === "kind" || key === "at" || key === "surface" || key === "metric" || key === "durationMs") &&
     value.surface === "web" && ["prompt.admit", "stream.delay", "transcript.load"].includes(value.metric as string) && duration(value.durationMs)
-  if (value.kind !== "request" || typeof value.operation !== "string" || !isOperation(value.operation) ||
-    !telemetryRequestOperations.has(value.operation) ||
+  if (value.kind !== "request" || typeof value.operation !== "string" || !isOperation(value.operation)) return false
+  telemetryRequestOperations ??= new Set(Object.values(enumLabels[Telemetry_RequestSample_operationSchema.typeName] ?? {}))
+  if (!telemetryRequestOperations.has(value.operation) ||
     value.operation === "machine.latency.append" || value.operation === "machine.latency.list" ||
     value.operation === "machine.telemetry.consent.get" || value.operation === "machine.telemetry.consent.set" ||
     (typeof value.outcome !== "string" || !["ok", "failed", "unknown", "unavailable"].includes(value.outcome)) ||

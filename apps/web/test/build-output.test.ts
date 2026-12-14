@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, readdirSync } from "node:fs"
+import { RELEASES } from "../src/content/changelog"
 import { CACHE_NAME } from "../src/pwa/offline"
 
 /**
@@ -76,7 +77,7 @@ describe("built web output", () => {
     const html = await (await fetch(`${serverOrigin}/`)).text()
     const linked = (pattern: RegExp) => [...html.matchAll(pattern)].map((match) => match[1] ?? "")
     const read = async (paths: readonly string[]) => (await Promise.all(paths.map(async (path) => (await fetch(`${serverOrigin}${path}`)).text()))).join("\n")
-    const marker = "One Rust workspace and native plugins"
+    const marker = RELEASES[0]!.title
     const eager = await read([...linked(/<script[^>]+src="(\/assets\/[^"]+\.js)"/g), ...linked(/<link rel="modulepreload"[^>]+href="(\/assets\/[^"]+\.js)"/g)])
     const prefetched = await read(linked(/<link rel="prefetch"[^>]+href="(\/assets\/[^"]+\.js)"/g))
     expect({ eager: eager.includes(marker), prefetched: prefetched.includes(marker), office: prefetched.includes("Phaser") }).toEqual({ eager: false, prefetched: true, office: false })
