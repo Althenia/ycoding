@@ -32,6 +32,13 @@ pub(crate) fn request_changed<T: crate::TableSpec>(
     old: Option<&T::Record>,
     new: Option<&T::Record>,
 ) -> Result<(), Error> {
+    if tx.registered::<crate::session::prepared::AccountTable>() {
+        crate::session::prepared::accounts(
+            tx,
+            old.and_then(|r| (r as &dyn std::any::Any).downcast_ref::<Request>()),
+            new.and_then(|r| (r as &dyn std::any::Any).downcast_ref::<Request>()),
+        )?;
+    }
     if !tx.registered::<DiagnosticRequestTable>() {
         return Ok(());
     }

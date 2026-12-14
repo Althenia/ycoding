@@ -30,7 +30,7 @@ pub(crate) trait Index: Clone + Default + Send + Sync + 'static {
     fn update(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<(), Error>;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Changes {
     keys: BTreeSet<Vec<u8>>,
     bytes: usize,
@@ -56,6 +56,7 @@ impl Changes {
 struct Pending {
     generation: u64,
     running: bool,
+    applying: Option<Arc<Changes>>,
     changes: Changes,
 }
 
@@ -141,6 +142,7 @@ impl<I: Index> Registry<I> {
             pending: Mutex::new(Pending {
                 generation: 1,
                 running: true,
+                applying: None,
                 changes: Changes {
                     reload: true,
                     ..Changes::default()
@@ -159,10 +161,6 @@ impl<I: Index> Registry<I> {
 }
 
 impl<I: Index> Projection<I> {
-    pub(crate) fn observed_position(&self) -> u64 {
-        self.slot.observed.load(Ordering::Acquire)
-    }
-
     fn changed(self: &Arc<Self>, keys: &[(&str, Vec<u8>)], position: u64) {
         let mut changed = keys
             .iter()
@@ -242,11 +240,14 @@ impl<I: Index> Projection<I> {
                 pending.running = false;
                 return Ok(true);
             }
-            (pending.generation, std::mem::take(&mut pending.changes))
+            let changes = Arc::new(std::mem::take(&mut pending.changes));
+            pending.applying = Some(changes.clone());
+            (pending.generation, changes)
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.apply(changes)))
             .unwrap_or_else(|_| Err(crate::session::index::recovering()));
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.applying = None;
         if let Err(error) = result {
             pending.changes.reload = true;
             return Err(error);
@@ -259,19 +260,22 @@ impl<I: Index> Projection<I> {
         Ok(done)
     }
 
-    fn apply(&self, mut changes: Changes) -> Result<(), Error> {
+    fn apply(&self, mut changes: Arc<Changes>) -> Result<(), Error> {
         let client = self.client.upgrade().ok_or(Error::Closed)?;
         let snapshot = client.projection_snapshot()?;
         if !changes.reload {
             if let Some(position) = snapshot.projection_position()
                 && self.slot.observed.load(Ordering::Acquire) < position
             {
-                changes.reload = true;
+                Arc::make_mut(&mut changes).reload = true;
             } else {
                 let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-                changes.reload = pending.changes.reload;
-                for key in &pending.changes.keys {
-                    changes.insert(key);
+                if pending.changes.reload || !pending.changes.keys.is_empty() {
+                    let combined = Arc::make_mut(&mut changes);
+                    combined.reload = pending.changes.reload;
+                    for key in &pending.changes.keys {
+                        combined.insert(key);
+                    }
                 }
             }
         }
@@ -279,8 +283,8 @@ impl<I: Index> Projection<I> {
             && let Some(existing) = self.index.load_full()
         {
             let mut data = (*existing).clone();
-            for key in changes.keys {
-                data.update(&snapshot, &key)?;
+            for key in &changes.keys {
+                data.update(&snapshot, key)?;
             }
             data
         } else {
@@ -291,9 +295,17 @@ impl<I: Index> Projection<I> {
     }
 
     pub(crate) async fn ready(self: &Arc<Self>) -> Result<Arc<I>, Error> {
+        self.ready_by(std::time::Instant::now() + std::time::Duration::from_secs(2))
+            .await
+    }
+
+    pub(crate) async fn ready_by(
+        self: &Arc<Self>,
+        deadline: std::time::Instant,
+    ) -> Result<Arc<I>, Error> {
         let mut settled = self.settled.new_receiver();
         let target = self.generation.load(Ordering::Acquire);
-        crate::exec::timeout(std::time::Duration::from_secs(2), async {
+        crate::exec::timeout_at(deadline, async {
             let mut schedule = true;
             loop {
                 self.client.ensure_open()?;
@@ -329,6 +341,33 @@ impl<I: Index> Projection<I> {
         .map_err(|_| crate::session::index::recovering())?
     }
 
+    pub(crate) fn recent(&self, snapshot: &Snapshot) -> Result<Option<Arc<I>>, Error> {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if snapshot.projection_position() != Some(self.slot.observed.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+        let Some(mut index) = self.index.load_full() else {
+            return Ok(None);
+        };
+        let mut updates = BTreeSet::new();
+        for batch in pending
+            .applying
+            .iter()
+            .map(Arc::as_ref)
+            .chain([&pending.changes])
+        {
+            if batch.reload || batch.keys.len() + updates.len() > 8 || batch.bytes > 64 * 1024 {
+                return Ok(None);
+            }
+            updates.extend(batch.keys.iter().cloned());
+        }
+        drop(pending);
+        for key in updates {
+            Arc::make_mut(&mut index).update(snapshot, &key)?;
+        }
+        Ok(Some(index))
+    }
+
     pub(crate) fn read<T>(
         self: &Arc<Self>,
         query: impl FnOnce(&I) -> Result<T, Error>,
@@ -356,6 +395,13 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use ycoding_store::{Metadata, Options, Store, native};
+
+    impl<I: Index> Projection<I> {
+        pub(crate) fn with_updates_held(&self, observe: impl FnOnce()) {
+            let _guard = self.apply_lock.lock().unwrap();
+            observe();
+        }
+    }
 
     #[derive(Clone, Default)]
     struct TestIndex;

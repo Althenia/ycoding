@@ -5,7 +5,7 @@ use super::{
 use crate::session::{cow_btree::CowBTreeMap, index::SessionEntry, review_fold};
 use std::{ops::Bound, sync::Arc};
 use ycoding_schema::{
-    LosslessString,
+    DomainEncode, LosslessString,
     schema::NonNegativeInt,
     session,
     session_orchestration::{Direction, ListAnchor, ListRank, State, Summary, Task},
@@ -58,6 +58,7 @@ impl Service {
 
 #[derive(Clone, Default)]
 pub(in crate::session) struct TaskIndex {
+    fingerprints: CowBTreeMap<LosslessString, LosslessString>,
     by_id: CowBTreeMap<LosslessString, Arc<Task>>,
     by_parent: CowBTreeMap<LosslessString, Children>,
 }
@@ -75,7 +76,18 @@ impl TaskIndex {
         self.by_id.get(id).map(Arc::as_ref)
     }
 
+    pub(super) fn children(&self, parent: &session::Id) -> impl Iterator<Item = &Task> {
+        self.by_parent
+            .get(parent.as_lossless())
+            .into_iter()
+            .flat_map(|c| c.entries.values().map(Arc::as_ref))
+    }
+    pub(super) fn fingerprint(&self, child: &session::Id) -> Option<&LosslessString> {
+        self.fingerprints.get(child.as_lossless())
+    }
+
     pub(in crate::session) fn remove(&mut self, id: &LosslessString) {
+        self.fingerprints.remove(id);
         if let Some(old) = self.by_id.remove(id) {
             let parent = old.parent_id.as_lossless();
             let children = self.by_parent.get_mut(parent).expect("indexed parent");
@@ -105,6 +117,15 @@ impl TaskIndex {
             return Ok(());
         }
         self.remove(&row.session_id);
+        if task.state == State::Waiting && task.question.is_some() {
+            let model = entry
+                .and_then(|entry| entry.info.model.as_ref())
+                .map_or_else(|| row.model.value().clone(), |model| model.encode());
+            self.fingerprints.insert(
+                row.session_id.clone(),
+                super::service::question_fingerprint(row, &model),
+            );
+        }
         let task = Arc::new(task);
         self.by_id.insert(row.session_id.clone(), task.clone());
         if !self.by_parent.contains_key(&row.parent_id) {

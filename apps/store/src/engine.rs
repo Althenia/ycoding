@@ -276,6 +276,10 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::DiagnosticMessageTable::NAME,
     crate::session::RevisionTable::NAME,
     crate::session::ManifestTable::NAME,
+    crate::session::prepared::BarrierTable::NAME,
+    crate::session::prepared::WinnerTable::NAME,
+    crate::session::prepared::AccountTable::NAME,
+    crate::model_incident::BucketTable::NAME,
     crate::model_incident::IncidentTable::NAME,
     crate::model_incident::PointTable::NAME,
     crate::model_incident::RollupTable::NAME,
@@ -2353,6 +2357,27 @@ impl Write<'_> {
         result
     }
 
+    pub(crate) fn last<T: TableSpec>(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<T::Record>, Error> {
+        self.work(1)?;
+        let result = (|| {
+            self.catalog.require::<T>()?;
+            let table = self.transaction.open_table(definition(T::NAME))?;
+            let Some(entry) = table.range(start..end)?.next_back() else {
+                return Ok(None);
+            };
+            let (key, value) = entry?;
+            let row = decode_record::<T>(key.value(), value.value())?;
+            self.work(1)?;
+            self.materialize::<T>(row).map(Some)
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
     pub fn table_len<T: TableSpec>(&self) -> Result<u64, Error> {
         self.catalog.require::<T>()?;
         Ok(self.transaction.open_table(definition(T::NAME))?.len()?)
@@ -2397,6 +2422,7 @@ impl Write<'_> {
                 || crate::analytics::attribution_event::<T>(record);
         }
         self.update_indexes::<T>(old.as_ref(), Some(record), &key)?;
+        crate::session::prepared::reset_changed::<T>(self, old.as_ref(), Some(record))?;
         self.project_collection::<T>(old.as_ref(), Some(record))?;
         if matches!(
             T::NAME,
@@ -2466,6 +2492,7 @@ impl Write<'_> {
                 || (T::NAME == crate::session::EventTable::NAME
                     && crate::analytics::attribution_event::<T>(&old));
             self.update_indexes::<T>(Some(&old), None, key)?;
+            crate::session::prepared::reset_changed::<T>(self, Some(&old), None)?;
             self.project_collection::<T>(Some(&old), None)?;
             if matches!(
                 T::NAME,
@@ -3333,6 +3360,68 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn isolation_typed_incident_writes_charge_one_projection_pass() {
+        use crate::{
+            model_incident::{Incident, IncidentTable},
+            native::{self, DatabaseKind},
+            session::Document,
+        };
+        use std::ops::Bound;
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([63; 16], 1),
+        )
+        .unwrap();
+        let (direct, typed) = store
+            .submit(|tx| {
+                let sample = |id: &str| Incident {
+                    id: id.into(),
+                    time_created: 1,
+                    kind: "guardrail-escalated".into(),
+                    provider_id: "local".into(),
+                    model_id: id.into(),
+                    variant: None,
+                    profile: None,
+                    agent: "build".into(),
+                    project_id: "prj_test".into(),
+                    session_id: "ses_test".into(),
+                    request_id: Some("req_test".into()),
+                    category: "ordinary".into(),
+                    rule_ids: Document::new(ycoding_schema::JsonValue::Array(vec![])).unwrap(),
+                    target: None,
+                    decided_by: None,
+                };
+                let start = tx.remaining_work;
+                tx.put::<IncidentTable>(&sample("inc_direct"))?;
+                let after = tx.remaining_work;
+                IncidentTable::put(tx, &sample("inc_typed"))?;
+                Ok((start - after, after - tx.remaining_work))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        fn count<T: TableSpec>(snapshot: &crate::Snapshot) -> usize {
+            snapshot
+                .scan::<T>(Bound::Unbounded, Bound::Unbounded, 5)
+                .unwrap()
+                .len()
+        }
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(count::<crate::model_incident::PointTable>(&snapshot), 2);
+        assert_eq!(count::<crate::model_incident::RollupTable>(&snapshot), 4);
+        assert_eq!(count::<crate::model_incident::BucketTable>(&snapshot), 2);
+        assert_eq!(
+            count::<crate::model_incident::GuidanceRequestTable>(&snapshot),
+            2
+        );
+        assert_eq!(
+            typed, direct,
+            "typed put repeated the engine's incident projection work"
+        );
     }
 
     #[test]

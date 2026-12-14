@@ -23,6 +23,9 @@ const DAY: i64 = 86_400_000;
 const NOW: i64 = 400 * DAY;
 const WINDOW: i64 = 30 * DAY;
 
+#[path = "model_incident/isolation.rs"]
+mod isolation;
+
 const HEADER: &str =
     "<model-guidance>\nPast guardrail reviews stopped some of this model's actions:";
 const FOOTER: &str = "</model-guidance>";

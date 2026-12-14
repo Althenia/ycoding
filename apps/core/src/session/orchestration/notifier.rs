@@ -1,6 +1,6 @@
 use super::{
     identity::{Launch, notification_name},
-    service::{Error, Service, launch_ids, now, restart_lost_id, synthetic},
+    service::{Error, Service, launch_ids, now, synthetic},
 };
 use crate::session::{key, review_fold};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,13 +8,7 @@ use ycoding_schema::{
     JsonValue, LosslessString, ObjectEncoder, session, session_message,
     session_orchestration::{Change, NotificationType},
 };
-use ycoding_store::{
-    IndexOrder, IndexQuery, KeyPart,
-    session::{EventTable, Notification, NotificationTable, TaskTable},
-    tuple_key,
-};
-
-const BATCH: usize = 100;
+use ycoding_store::session::{Notification, NotificationTable, TaskTable};
 
 enum Delivery {
     Admitted,
@@ -43,34 +37,14 @@ impl Service {
     }
 
     pub fn lost_sessions(&self) -> Result<BTreeSet<LosslessString>, ycoding_store::Error> {
-        let snapshot = self.sessions.client.snapshot()?;
-        let prefix = tuple_key(&[KeyPart::I64(0)]);
-        let mut after = None;
-        let mut lost = BTreeSet::new();
-        loop {
-            let page = snapshot.index_range::<NotificationTable>(
-                "session_task_notification_delivery_idx",
-                IndexQuery {
-                    lower: std::ops::Bound::Unbounded,
-                    upper: std::ops::Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: BATCH,
-                },
-            )?;
-            let Some(last) = page.last() else {
-                return Ok(lost);
-            };
-            after = Some(last.cursor.clone());
-            for entry in page {
-                let restart_lost =
-                    restart_lost_id(&entry.record.task_session_id, entry.record.revision);
-                if snapshot.get::<EventTable>(&key(&restart_lost))?.is_some() {
-                    lost.insert(entry.record.parent_id);
-                }
-            }
-        }
+        Ok(self
+            .sessions
+            .index_snapshot()?
+            .status
+            .losses_by_parent
+            .keys()
+            .cloned()
+            .collect())
     }
 
     async fn drain_outbox(&self, restart_parent: Option<&session::Id>) -> Result<usize, Error> {
@@ -115,42 +89,47 @@ impl Service {
         &self,
         restart_parent: Option<&session::Id>,
     ) -> Result<Vec<Notification>, Error> {
-        let snapshot = self.sessions.client.snapshot()?;
-        let prefix = tuple_key(&[KeyPart::I64(0)]);
-        let mut after = None;
-        let mut rows = Vec::new();
-        loop {
-            let page = snapshot.index_range::<NotificationTable>(
-                "session_task_notification_delivery_idx",
-                IndexQuery {
-                    lower: std::ops::Bound::Unbounded,
-                    upper: std::ops::Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: BATCH,
-                },
-            )?;
-            if page.is_empty() {
-                break;
-            }
-            after = page.last().map(|entry| entry.cursor.clone());
-            for entry in page {
-                let lost = snapshot
-                    .get::<EventTable>(&key(&restart_lost_id(
-                        &entry.record.task_session_id,
-                        entry.record.revision,
-                    )))?
-                    .is_some();
-                let selected = match restart_parent {
-                    None => !lost,
-                    Some(parent) => lost && entry.record.parent_id == *parent.as_lossless(),
+        let index = self.sessions.index_snapshot()?;
+        let status = &index.status;
+        let ids = match restart_parent {
+            Some(parent) => {
+                let Some(losses) = status.losses_by_parent.get(parent.as_lossless()) else {
+                    return Ok(Vec::new());
                 };
-                if selected {
-                    rows.push(entry.record);
-                }
+                losses.iter().collect::<Vec<_>>()
             }
+            None => status
+                .undelivered_notifications
+                .keys()
+                .filter(|id| !status.lost_notifications.contains_key(*id))
+                .collect(),
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let snapshot = self.sessions.client.projection_snapshot()?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(row) = snapshot
+                .get::<NotificationTable>(&key(id))?
+                .filter(|row| row.delivered == 0)
+            else {
+                continue;
+            };
+            if !status
+                .undelivered_notifications
+                .get(id)
+                .is_some_and(|notice| {
+                    notice.parent_id == row.parent_id
+                        && notice.task_session_id == row.task_session_id
+                        && notice.revision == row.revision
+                })
+            {
+                return Err(crate::session::index::recovering().into());
+            }
+            rows.push(row);
+        }
+        drop(snapshot);
         let mut earliest = BTreeMap::<LosslessString, i64>::new();
         for row in &rows {
             earliest
@@ -173,6 +152,10 @@ impl Service {
         let Some(task) = snapshot.get::<TaskTable>(&key(&row.task_session_id))? else {
             return Ok(Delivery::Retry);
         };
+        drop(snapshot);
+        if task.parent_id != row.parent_id {
+            return Ok(Delivery::Retry);
+        }
         let parent_id = super::service::session_id(&task.parent_id)?;
         if self.sessions.get(&parent_id)?.is_none() {
             return Ok(Delivery::Retry);

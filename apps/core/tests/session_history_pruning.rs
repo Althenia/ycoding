@@ -2551,6 +2551,15 @@ async fn settled_sweep_does_not_erase_an_unchecked_work_declaration() {
 
 #[compio::test]
 async fn settled_sweep_removes_the_last_request_event_without_losing_reset_order() {
+    check_request_order(false).await;
+}
+
+#[compio::test]
+async fn settled_sweep_keeps_step_reset_order_past_helper_requests() {
+    check_request_order(true).await;
+}
+
+async fn check_request_order(helper: bool) {
     use ycoding_core::session::provider_request::Begin;
     let store = support::store();
     let service = Service::new(store.client());
@@ -2560,6 +2569,9 @@ async fn settled_sweep_removes_the_last_request_event_without_losing_reset_order
     checkpoint::publish(&service, name, "session.execution.started.1", 1, "").await;
     let digest = "c".repeat(64);
     checkpoint::publish(&service,name,"session.provider.request.recorded.1",1,&format!(r#", "id":"prq_last","source":"step","agent":"build","model":{{"providerID":"openai","id":"gpt"}},"routeID":"test","promptCacheKey":"abcdefghijkl","systemDigest":"{digest}","toolDigest":"{digest}","request":1,"attempts":1,"invalidation":"first-request","continuation":"full","tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":1"#)).await;
+    if helper {
+        checkpoint::publish(&service,name,"session.provider.request.recorded.1",2,&format!(r#", "id":"prq_helper","source":"title","agent":"build","model":{{"providerID":"openai","id":"gpt"}},"routeID":"test","promptCacheKey":"abcdefghijkl","systemDigest":"{digest}","toolDigest":"{digest}","request":2,"attempts":1,"invalidation":"first-request","continuation":"full","tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"time":1"#)).await;
+    }
     checkpoint::publish(&service, name, "session.execution.succeeded.1", 1, "").await;
     let begin = Begin {
         session: id.clone(),
@@ -2574,7 +2586,7 @@ async fn settled_sweep_removes_the_last_request_event_without_losing_reset_order
         tool_digest: digest,
     };
     let requests = ledger(&store);
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), if helper { 2 } else { 1 });
     let sweep = service
         .prune_history(60_001, none, image_limit)
         .await

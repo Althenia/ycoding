@@ -351,9 +351,9 @@ After the managed service accepts a stop, `ycoding service stop` and `ycoding se
 
 ### Core store downgrade
 
-Runtimes built for Core catalogs 10 through 12 refuse a catalog 13 store. Installing the older binary does not undo the upgrade. **Restoring a backup rolls back every write since that backup**, not just Project work.
+Runtimes built for Core catalogs 10 through 13 refuse a catalog 14 store. Installing the older binary does not undo the upgrade. **Restoring a backup rolls back every write since that backup**, not just Project work.
 
-1. Identify the [store selected by the channel or `YCODING_DB`](./architecture.md#storage). Before upgrading, keep a complete copy of its closed file family. The upgrade to catalog 13 also saves `<database>.pre-upgrade-v13-backup` beside the primary file, for example `core.redb.pre-upgrade-v13-backup`. The suffix names the target version, not the contents. An existing pre-prune backup gets its own copy, `<database>.pre-prune-backup.pre-upgrade-v13-backup`.
+1. Identify the [store selected by the channel or `YCODING_DB`](./architecture.md#storage). Before upgrading, keep a complete copy of its closed file family. The upgrade to catalog 14 also saves `<database>.pre-upgrade-v14-backup` beside the primary file, for example `core.redb.pre-upgrade-v14-backup`. The suffix names the target version, not the contents. An existing pre-prune backup gets its own copy, `<database>.pre-prune-backup.pre-upgrade-v14-backup`.
 2. Before restoring, close clients that could restart the runtime, stop private runtimes and use `ycoding service stop` for the managed service. Confirm shutdown and that no process holds the store open. Preserve the entire upgraded family separately so later writes remain recoverable.
 3. Restore a verified, matching file family from the original catalog at the original paths while the store is closed. Use the pre-upgrade primary copy for the database, not the pre-prune snapshot. Keep any pre-prune backup with its matching `.complete` marker and companion files; do not mix versions. If a consistent set is unavailable, keep the upgraded store and use a compatible runtime.
 

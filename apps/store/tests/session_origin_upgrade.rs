@@ -374,12 +374,12 @@ fn assert_only_sessions_and_metadata_changed(before: &Dump, after: &Dump, mapped
                     .iter()
                     .find(|(name, _)| name == b"catalog_version")
                     .map(|(_, value)| value.clone());
-                assert_eq!(version, Some(13u64.to_be_bytes().to_vec()));
+                assert_eq!(version, Some(14u64.to_be_bytes().to_vec()));
             }
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
     }
-    assert_eq!(common::retained(before) + 48, after.len());
+    assert_eq!(common::retained(before) + 52, after.len());
 }
 
 fn stored_manifest(catalog: Catalog) -> Vec<u8> {
@@ -403,7 +403,7 @@ fn the_current_catalog_is_a_distinct_version_from_its_recognized_predecessor() {
         common::predecessor_tables(target().tables())
     );
     assert_ne!(stored_manifest(predecessor()), stored_manifest(target()));
-    assert_eq!(target().version, 13);
+    assert_eq!(target().version, 14);
     assert_eq!(predecessor().version, 2);
 }
 

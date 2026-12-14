@@ -12,6 +12,7 @@ This folder declares the event log, the projected Session rows and the ledgers a
 | `codec.rs` | Record codec (version 1/2 with transparent `compression` raw-deflate framing `version \| 0x80`) and `Document<T>` |
 | `cleanup.rs` | Expired-Session pages, projection cleanup transactions, and bounded terminal `external_invocation` expiry (`delete_expired_external_invocations`) |
 | `attachment.rs` | Maintain Session and digest references with embedded descriptors in the source transaction; verify the digest before reading bytes. |
+| `prepared.rs` | Transactional skill winners, control rows, provider account references and request reset markers, replayed and verified on upgrade. |
 | `collection.rs` | Ordered pending and todo pages prepared in the canonical transaction and replayed during catalog upgrade. |
 | `transcript.rs` | Transactional prepared transcript rows, bodies and checkpoint restoration |
 | `tool_result.rs` | Storage of a tool result without a second copy that can be rebuilt from its content |

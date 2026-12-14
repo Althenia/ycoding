@@ -18,7 +18,7 @@ It does not own the `subagent`, `subagent_control` and `subagent_report` tool de
 | `preflight.rs` | `authorize` (permission), `reserve` (guardrail reservation), route and model validation. |
 | `ceiling.rs` | `inherit` (deny-only union) and `effective_denies`. |
 | `identity.rs`, `projection.rs` | Deterministic launch and message IDs; applying changes to store rows. |
-| `notifier.rs`, `page.rs`, `view.rs` | Notification outbox, task paging, team view rendering. |
+| `notifier.rs`, `page.rs`, `view.rs` | Notification outbox, indexed task and question reads, task paging and team view rendering. Restart dispatch selects losses by parent before loading outbox rows. |
 | `recovery.rs` | Restart and stale-owner task recovery. |
 
 ## Rules

@@ -182,6 +182,7 @@ fn added_since_usage() -> Vec<&'static str> {
         .filter(|table| {
             ADDED_SINCE_USAGE.contains(&table.name)
                 || table.name.starts_with("session_transcript_")
+                || ycoding_store::session::prepared::TABLES.contains(table)
                 || table.name.starts_with("session_diagnostic_")
         })
         .flat_map(|table| {
@@ -602,6 +603,10 @@ fn v10_tables() -> impl Iterator<Item = TableDeclaration> {
                 | "session_diagnostic_history"
                 | "session_diagnostic_totals"
                 | "session_diagnostic_skill"
+                | "session_skill_winner"
+                | "session_skill_barrier"
+                | "session_request_account"
+                | "session_request_reset"
                 | "session_collection_overflow"
                 | "model_incident_rollup"
                 | "model_incident_bucket"
@@ -644,7 +649,7 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     let after = dump(&path);
     assert_eq!(
         metadata_value(&after, "catalog_version"),
-        13u64.to_be_bytes()
+        14u64.to_be_bytes()
     );
     assert!(after["coordination_work_archive"].is_empty());
     assert!(after["coordination_work_archive_task_idx"].is_empty());
@@ -659,8 +664,8 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     ));
     assert_eq!(dump(&path), after);
     assert_eq!(run(&path).unwrap(), Outcome::Current);
-    let copy = versioned_copy(&path, 13);
-    let history_copy = versioned_copy(&history, 13);
+    let copy = versioned_copy(&path, 14);
+    let history_copy = versioned_copy(&history, 14);
     assert_eq!(dump(&copy), before);
     assert_eq!(dump(&history_copy), history_before);
     let history_after = dump(&history);
@@ -714,8 +719,8 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     assert_eq!(dump(&restored), before);
     assert_eq!(dump(&restored_history), history_before);
     assert_eq!(std::fs::read(backup::marker(&restored)).unwrap(), marker);
-    assert!(!versioned_copy(&restored, 13).exists());
-    assert!(!versioned_copy(&restored_history, 13).exists());
+    assert!(!versioned_copy(&restored, 14).exists());
+    assert!(!versioned_copy(&restored_history, 14).exists());
     assert!(
         family() == upgraded,
         "restore changed the upgraded family or rollback copies"
@@ -1017,8 +1022,8 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 13);
-    assert_eq!(current.tables().len(), 81);
+    assert_eq!(current.version, 14);
+    assert_eq!(current.tables().len(), 85);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -2701,7 +2706,8 @@ fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
                 | "model_incident_guidance_request"
                 | "session_message_captured_idx"
                 | "credential_integration_created_idx"
-        ) || name.starts_with("session_diagnostic_")
+        ) || session::prepared::TABLES.iter().any(|t| t.name == name)
+            || name.starts_with("session_diagnostic_")
         {
             continue;
         }
@@ -2945,7 +2951,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 81);
+    assert_eq!(names.len(), 85);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

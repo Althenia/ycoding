@@ -104,6 +104,53 @@ mod tests {
     }
 
     #[test]
+    fn isolation_dirty_keys_release_retained_owners_on_byte_and_count_overflow() {
+        let mut small = Keys::default();
+        small.add(b"one");
+        small.add(b"one");
+        assert_eq!(small.keys.len(), 1);
+        assert!(!small.all);
+
+        let mut records = Keys::default();
+        for number in 0..=MAX_DIRTY_KEYS {
+            records.add(&number.to_be_bytes());
+        }
+        assert!(records.all);
+        let mut changed = Keys::default();
+        let mut owners = Owners::default();
+        let suffix = "z".repeat(32 * 1024);
+        let keys = (0..129)
+            .map(|n| {
+                let owner = LosslessString::from(format!("ses_{n}_{suffix}"));
+                (ViewTable::NAME, super::super::key(&owner))
+            })
+            .collect::<Vec<_>>();
+        changed.observe(ViewTable::NAME, &[ViewTable::NAME], &keys);
+        owners.observe(ViewTable::NAME, &keys);
+        let bytes = changed.keys.iter().map(Vec::len).sum::<usize>();
+        let retained = owners
+            .ids
+            .iter()
+            .map(LosslessString::heap_bytes)
+            .sum::<usize>();
+        eprintln!(
+            "dirty count-overflow retained={} byte-overflow keys={bytes} owners={retained}",
+            records.keys.len()
+        );
+        assert!(
+            changed.all && changed.keys.is_empty(),
+            "oversized dirty keys retained {bytes} bytes"
+        );
+        assert!(
+            owners.all && owners.ids.is_empty(),
+            "oversized owner set retained {retained} bytes"
+        );
+        assert!(records.keys.is_empty());
+        records.merge_into(&mut small);
+        assert!(small.all && small.keys.is_empty());
+    }
+
+    #[test]
     fn pending_cache_charges_reserved_nested_slots() {
         let store = store();
         let service = Service::new(store.client());
@@ -1662,6 +1709,7 @@ use ycoding_store::{
 
 const CACHE_CAPACITY: usize = 64;
 const MAX_DIRTY_KEYS: usize = 4096;
+const MAX_DIRTY_BYTES: usize = 4 * 1024 * 1024;
 
 type Registry = Vec<(WeakClient, Weak<ReadPipeline>)>;
 type Prepared<T> = Result<Arc<T>, SharedError>;
@@ -1696,7 +1744,7 @@ struct State {
     step_diagnostics: Arc<Cache<Option<StepDiagnostics>>>,
     skills: Arc<Cache<super::skill_status::Prepared>>,
     accounts: Arc<Cache<Accounts>>,
-    accounts_observed: AtomicU64,
+    observed: AtomicU64,
     transcript_cache: super::transcript::Cache,
 }
 
@@ -1763,17 +1811,25 @@ struct Changes {
 
 #[derive(Default)]
 struct Keys {
+    bytes: usize,
     all: bool,
     keys: HashSet<Vec<u8>>,
 }
 
 impl Keys {
+    fn widen(&mut self) {
+        *self = Self {
+            all: true,
+            ..Self::default()
+        };
+    }
     fn add(&mut self, key: &[u8]) {
         if self.all || self.keys.contains(key) {
             return;
         }
-        if self.keys.len() >= MAX_DIRTY_KEYS {
-            self.all = true;
+        self.bytes += key.len();
+        if self.keys.len() >= MAX_DIRTY_KEYS || self.bytes > MAX_DIRTY_BYTES {
+            self.widen();
         } else {
             self.keys.insert(key.to_vec());
         }
@@ -1789,14 +1845,20 @@ impl Keys {
             return;
         }
         let mut matching = keys.iter().filter(|(name, _)| *name == table).peekable();
-        self.all = matching.peek().is_none();
+        if matching.peek().is_none() {
+            self.widen();
+            return;
+        }
         for (_, key) in matching {
             self.add(key);
         }
     }
 
     fn merge_into(self, target: &mut Self) {
-        target.all |= self.all;
+        if self.all {
+            target.widen();
+            return;
+        }
         for key in self.keys {
             target.add(&key);
         }
@@ -1812,29 +1874,52 @@ impl Changes {
 
 #[derive(Default)]
 struct Owners {
+    bytes: usize,
     ids: HashSet<LosslessString>,
     all: bool,
 }
 
 impl Owners {
+    fn widen(&mut self) {
+        *self = Self {
+            all: true,
+            ..Self::default()
+        };
+    }
+    fn insert(&mut self, id: LosslessString) {
+        if self.all || self.ids.contains(&id) {
+            return;
+        }
+        self.bytes += id.heap_bytes();
+        if self.ids.len() >= MAX_DIRTY_KEYS || self.bytes > MAX_DIRTY_BYTES {
+            self.widen();
+        } else {
+            self.ids.insert(id);
+        }
+    }
     fn observe(&mut self, source: &str, keys: &[(&'static str, Vec<u8>)]) {
         if self.all {
             return;
         }
         let mut found = false;
         for (_, raw) in keys.iter().filter(|(name, _)| *name == source) {
+            if raw.len() > MAX_DIRTY_BYTES {
+                self.widen();
+                return;
+            }
             let Some(id) = first_string(raw) else {
-                self.all = true;
+                self.widen();
                 return;
             };
             found = true;
-            self.ids.insert(id);
-            if self.ids.len() > MAX_DIRTY_KEYS {
-                self.all = true;
+            self.insert(id);
+            if self.all {
                 return;
             }
         }
-        self.all = !found;
+        if !found {
+            self.widen();
+        }
     }
 }
 
@@ -2318,7 +2403,7 @@ impl ReadPipeline {
             ),
             skills: Cache::new(skills, super::skill_status::Prepared::weight),
             accounts: Cache::new(Accounts::load, Accounts::weight),
-            accounts_observed: AtomicU64::new(client.projection_position()),
+            observed: AtomicU64::new(client.projection_position()),
             transcript_cache: super::transcript::Cache::default(),
         });
         let observer = Arc::downgrade(&state);
@@ -2345,7 +2430,7 @@ impl ReadPipeline {
                     }
                 }
                 state.invalidate_queries(tables, keys);
-                state.accounts_observed.store(position, Ordering::Release);
+                state.observed.store(position, Ordering::Release);
                 if tables.iter().any(|name| {
                     matches!(
                         *name,
@@ -2519,7 +2604,14 @@ impl ReadPipeline {
         client: &Client,
         id: &session::Id,
     ) -> Result<Arc<super::skill_status::Prepared>, Error> {
-        self.state.skills.read_sync(client, id)
+        let position = client.projection_position();
+        let slot = self.state.skills.query_slot(id);
+        if self.state.observed.load(Ordering::Acquire) < position {
+            return Err(super::index::recovering());
+        }
+        let result = self.state.skills.fill(client, id, &slot)?;
+        client.downgrade().ensure_open()?;
+        Ok(result)
     }
 
     pub(super) fn accounts(
@@ -2531,14 +2623,15 @@ impl ReadPipeline {
         let cache = &self.state.accounts;
         let weak = client.downgrade();
         weak.ensure_open()?;
-        let observed = self.state.accounts_observed.load(Ordering::Acquire);
+        let position = client.projection_position();
         let slot = cache.query_slot(id);
-        let accounts = cache.fill(client, id, &slot)?;
-        let result = accounts.matching(client, id, digest, observed, |bytes| {
-            cache.admit(id, &slot, bytes)
-        })?;
-        weak.ensure_open()?;
-        Ok(result)
+        if self.state.observed.load(Ordering::Acquire) >= position
+            && let Some(matches) = cache.fill(client, id, &slot)?.matching(digest)
+        {
+            weak.ensure_open()?;
+            return Ok(matches);
+        }
+        Accounts::range(&client.projection_snapshot()?, id, digest)
     }
 
     pub(super) async fn read_transcript<T: Send + 'static>(
@@ -2572,24 +2665,20 @@ impl Drop for ReadPipeline {
 
 impl State {
     fn invalidate_skills(&self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
-        use super::skill_status::INDEX;
-        use ycoding_store::session::{ManifestTable, RevisionTable};
-
+        use ycoding_store::session::{
+            ManifestTable, RevisionTable,
+            prepared::{BarrierTable, WinnerTable},
+        };
         let mut owners = Owners::default();
-        if keys.iter().any(|(name, _)| *name == INDEX) {
-            owners.observe(INDEX, keys);
-        }
-        if tables.contains(&RevisionTable::NAME) {
-            owners.observe(RevisionTable::NAME, keys);
+        for table in [WinnerTable::NAME, BarrierTable::NAME, RevisionTable::NAME] {
+            if tables.contains(&table) {
+                owners.observe(table, keys);
+            }
         }
         if tables.contains(&ManifestTable::NAME) {
-            let mut digests = Owners::default();
-            digests.observe(ManifestTable::NAME, keys);
             for (id, (slot, _)) in self.skills.entries.load().iter() {
-                if slot.value.get().is_none_or(|prepared| {
-                    digests.all || !prepared.manifests.is_disjoint(&digests.ids)
-                }) {
-                    owners.ids.insert(id.as_lossless().clone());
+                if slot.value.get().is_none_or(|prepared| prepared.lineage) {
+                    owners.insert(id.as_lossless().clone());
                 }
             }
         }
@@ -2618,23 +2707,7 @@ impl State {
         let mut owners = Owners::default();
         if tables.contains(&RequestTable::NAME) {
             owners.observe(provider_request::REQUEST_ORDER, keys);
-            if owners.all {
-                self.accounts.invalidate(&owners.ids, true);
-            } else {
-                let mut reset = HashSet::new();
-                let entries = self.accounts.entries.load_full();
-                for (id, (entry, _)) in entries.iter() {
-                    if owners.ids.contains(id.as_lossless())
-                        && !entry
-                            .value
-                            .get()
-                            .is_some_and(|accounts| accounts.observe(id, keys))
-                    {
-                        reset.insert(id.as_lossless().clone());
-                    }
-                }
-                self.accounts.invalidate(&reset, false);
-            }
+            self.accounts.invalidate(&owners.ids, owners.all);
         } else if tables.contains(&DiagnosticRequestTable::NAME) {
             owners.observe("session_diagnostic_request_step_idx", keys);
         }
@@ -2723,7 +2796,12 @@ impl State {
             self.stop();
             return WarmPass::default();
         };
-        let snapshot = match client.snapshot() {
+        let read = if recovery.is_some() {
+            self.index.recovery_snapshot(&client)
+        } else {
+            client.snapshot().map(Arc::new)
+        };
+        let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(Error::Closed | Error::WriterFenced) => {
                 self.stop();

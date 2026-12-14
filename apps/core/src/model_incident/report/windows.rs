@@ -1,6 +1,6 @@
 use super::*;
 use crate::exec::TaskError;
-use crate::model_incident::{Error as ReportError, REPORT_LIMIT};
+use crate::model_incident::Error as ReportError;
 use async_lock::Semaphore;
 use futures_channel::oneshot;
 use std::{
@@ -44,6 +44,7 @@ impl Entry {
 struct Cache {
     entries: VecDeque<Entry>,
     bytes: usize,
+    reserved: usize,
     pending: Vec<(Window, Vec<Waiter>)>,
 }
 
@@ -51,10 +52,12 @@ impl Cache {
     fn publish(&mut self, entry: Entry) -> Vec<Entry> {
         let mut evicted = Vec::new();
         let bytes = entry.bytes;
-        if bytes > WINDOW_BYTES {
+        if bytes + self.reserved > WINDOW_BYTES {
             return vec![entry];
         }
-        while self.entries.len() >= WINDOW_LIMIT || self.bytes + bytes > WINDOW_BYTES {
+        while self.entries.len() >= WINDOW_LIMIT
+            || self.bytes + bytes + self.reserved > WINDOW_BYTES
+        {
             let old = self.entries.pop_front().expect("nonempty incident cache");
             self.bytes -= old.bytes;
             evicted.push(old);
@@ -113,6 +116,7 @@ fn page(rows: &Ranked, offset: usize, limit: usize) -> Page {
 }
 
 impl Index {
+    #[cfg(test)]
     pub(in crate::model_incident) async fn page(
         self: &Arc<Self>,
         client: &Client,
@@ -120,21 +124,33 @@ impl Index {
         offset: usize,
         limit: usize,
     ) -> Result<Page, ReportError> {
+        self.page_until(client, window, offset, limit, Instant::now() + RANK_TIMEOUT)
+            .await
+    }
+
+    pub(in crate::model_incident) async fn page_until(
+        self: &Arc<Self>,
+        client: &Client,
+        window: Window,
+        offset: usize,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Page, ReportError> {
+        if Instant::now() >= deadline || !self.current(client) {
+            return Err(TIMEOUT.into());
+        }
         if window.to == Some(window.from) {
             return Ok((0, Vec::new()));
         }
         if window.from == 0 && window.to.is_none() {
-            let groups = self.groups(window.by_agent);
-            if offset >= groups.ranked.len() {
-                return Ok((groups.ranked.len(), Vec::new()));
-            }
-            if offset <= REPORT_LIMIT as usize {
-                return Ok(groups.page(offset, limit));
-            }
+            return Ok(self.groups(window.by_agent).page(offset, limit));
         }
-        let deadline = Instant::now() + RANK_TIMEOUT;
+        if let Some(page) = self.common.page(window, offset, limit) {
+            return Ok(page);
+        }
         let (permit, receive) = {
             let mut cache = self.cache.lock();
+            cache.reserved = self.common.bytes;
             if let Some(rows) = cache.lookup(window) {
                 drop(cache);
                 return Ok(page(&rows, offset, limit));
@@ -168,7 +184,11 @@ impl Index {
             let client = client.downgrade();
             if crate::exec::submit_projection(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    index.rank(&client, window, deadline)
+                    let rows = index.rank(&client, window, deadline)?;
+                    if !index.current(&client.upgrade().ok_or(Error::Closed)?) {
+                        return Err(TIMEOUT);
+                    }
+                    Ok(rows)
                 }))
                 .map(|outcome| outcome.map_err(Arc::new));
                 let entry = match &result {
@@ -185,6 +205,9 @@ impl Index {
                     let _ = waiter.send(match &result {
                         Ok(Ok(rows)) => Ok(rows.clone()),
                         Err(_) => Err(ReportError::Worker(TaskError::Panicked)),
+                        Ok(Err(error)) if crate::session::index::is_recovering(error) => {
+                            Err(TIMEOUT.into())
+                        }
                         Ok(Err(error)) => Err(Error::Record(Box::new(error.clone())).into()),
                     });
                 }
@@ -201,6 +224,9 @@ impl Index {
             .await
             .map_err(|_| TIMEOUT)?
             .map_err(|_| Error::Closed)??;
+        if Instant::now() >= deadline || !self.current(client) {
+            return Err(TIMEOUT.into());
+        }
         Ok(page(&rows, offset, limit))
     }
 }
@@ -208,9 +234,181 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_incident::{ReportInput, Service};
+    use ycoding_store::{Metadata, Options, Store, model_incident::Point, native};
 
     fn group() -> Arc<Group> {
         Arc::new(("provider".into(), "model".into(), Some("agent".into())))
+    }
+
+    #[compio::test]
+    async fn isolation_incident_one_deadline_includes_projection_and_ranking() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([62; 16], 1),
+        )
+        .unwrap();
+        let service = Service::new(store.client());
+        let prior = service.reports.ready().await.unwrap();
+        let input = ReportInput {
+            group: ycoding_schema::model_incident::Group("agent".into()),
+            from: Some(1),
+            to: Some(4),
+            offset: None,
+            limit: None,
+        };
+        let mut report = std::pin::pin!(service.report(input.clone()));
+        service.reports.with_updates_held(|| {
+            store
+                .submit(|tx| {
+                    PointTable::put(
+                        tx,
+                        &Point {
+                            time_created: 2,
+                            id: "inc_deadline".into(),
+                            kind: KIND_FALLBACK,
+                            provider_id: "provider".into(),
+                            model_id: "model".into(),
+                            agent: "agent".into(),
+                        },
+                    )
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(report.as_mut().poll(&mut cx).is_pending());
+        });
+        let resume = Instant::now() + Duration::from_secs(2);
+        let next = service.reports.ready().await.unwrap();
+        assert!(!Arc::ptr_eq(&prior, &next));
+        crate::exec::sleep_until(resume).await;
+        let expired = report.await;
+        let current = service.report(input).await.unwrap();
+        assert_eq!(current.groups.get(), 1);
+        assert_eq!(current.rows[0].fallbacks.get(), 1);
+        assert!(
+            matches!(expired, Err(ReportError::Store(ref error)) if crate::session::index::is_recovering(error)),
+            "an overdue projection waiter received a new ranking budget: {expired:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn isolation_incident_deep_all_time_page_does_not_copy_the_ranking() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([65; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                for id in (0..521).rev() {
+                    RollupTable::insert(
+                        tx,
+                        &Rollup {
+                            by_agent: 0,
+                            provider_id: "provider".into(),
+                            model_id: format!("model-{id:03}").into(),
+                            agent: "".into(),
+                            fallbacks: 1,
+                            escalated: 0,
+                            rejected: 0,
+                            last: 5,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let service = Service::new(store.client());
+        let ready = service.reports.ready().await.unwrap();
+        let before = ready.cache.lock().bytes;
+        let result = service
+            .report(ReportInput {
+                group: ycoding_schema::model_incident::Group("model".into()),
+                from: None,
+                to: None,
+                offset: Some(519),
+                limit: Some(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.groups.get(), 521);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0].model_id.as_str(), Some("model-519"));
+        assert_eq!(result.rows[1].model_id.as_str(), Some("model-520"));
+        assert_eq!(
+            ready.cache.lock().bytes,
+            before,
+            "deep all-time page retained a duplicate ranking"
+        );
+    }
+
+    #[compio::test]
+    async fn isolation_incident_overloaded_window_releases_cancelled_waiters_and_keeps_siblings_readable()
+     {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([63; 16], 1),
+        )
+        .unwrap();
+        let mut index = Index::default();
+        let rollup = Rollup {
+            by_agent: 0,
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+            agent: "".into(),
+            fallbacks: 1,
+            escalated: 0,
+            rejected: 0,
+            last: 5,
+        };
+        index.upsert(RollupTable::primary_key(&rollup), rollup);
+        let index = Arc::new(index);
+        let busy = Window {
+            from: 11,
+            to: Some(29),
+            by_agent: false,
+        };
+        index.cache.lock().pending.push((busy, Vec::new()));
+        let client = store.client();
+        let mut waiting = Vec::new();
+        for offset in 0..WAITERS {
+            let mut page = Box::pin(index.page(&client, busy, offset, 1));
+            assert!(futures_util::poll!(&mut page).is_pending());
+            waiting.push(page);
+        }
+        assert!(matches!(
+            index.page(&client, busy, 0, 1).await,
+            Err(ReportError::Store(Error::QueueFull))
+        ));
+        let all = Window {
+            from: 0,
+            to: None,
+            by_agent: false,
+        };
+        let (total, rows) = index.page(&client, all, 0, 1).await.unwrap();
+        assert_eq!((total, rows[0].1.last), (1, 5));
+        drop(waiting.pop());
+        let mut replacement = std::pin::pin!(index.page(&client, busy, 0, 1));
+        assert!(futures_util::poll!(replacement.as_mut()).is_pending());
+        let deliveries = index.cache.lock().take(busy);
+        assert_eq!(deliveries.len(), WAITERS);
+        for delivery in deliveries {
+            assert!(delivery.send(Ok(Arc::from([]))).is_ok());
+        }
+        for page in waiting {
+            let (total, rows) = page.await.unwrap();
+            assert_eq!((total, rows.len()), (0, 0));
+        }
+        let (total, rows) = replacement.await.unwrap();
+        assert_eq!((total, rows.len()), (0, 0));
+        assert!(index.cache.lock().pending.is_empty());
     }
 
     #[test]

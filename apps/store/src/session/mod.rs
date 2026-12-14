@@ -4,6 +4,7 @@ pub(crate) mod codec;
 pub mod collection;
 pub mod diagnostics;
 mod operations;
+pub mod prepared;
 mod tables;
 pub mod transcript;
 pub use cleanup::*;

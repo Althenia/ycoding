@@ -1988,10 +1988,10 @@ conflicts combine declared, inbound, and instruction-key declarations among
 active skills. `mcp_activation` returns the entry held by the active tool
 activation. The `session.skill.activated.1` and `session.skill.deactivated.1`
 folds append the `skill` message and record deactivations.
-`store::Service::skills` folds the same status from the type index without
-loading the transcript: it reads only skill, agent-switch, completed-compaction
-and assistant rows that carry a completed `skill` tool or a deactivation, decodes
-none of the others, and applies the rows in sequence order.
+`store::Service::skills` reads prepared winners in owner pages and preserves
+first activation order. The lineage projection ranks effective compaction and
+switch boundaries and tracks revision and shared manifest changes. Current
+instruction conflicts are applied separately. See [projection isolation](../../specs/projection-isolation.md#decision-3-keep-scheduling-and-invalidation-local).
 `session::skill` parses exact known `$id` references with the TypeScript delimiter
 rules and reads explicit IDs from `metadata.skills`. `runner::Services::skill_resolver`
 supplies the current catalog and full instruction text. `Execution::prompt` invokes

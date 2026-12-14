@@ -414,10 +414,29 @@ impl Service {
     }
 
     pub fn get(&self, parent_id: &session::Id, child_id: &session::Id) -> Result<Task, Error> {
-        self.present(&self.owned(parent_id, child_id)?)
+        let index = self.parent_index(parent_id)?;
+        if let Some(task) = index.task(child_id.as_lossless())
+            && &task.parent_id == parent_id
+        {
+            return Ok(task.clone());
+        }
+        if index.get(child_id.as_lossless()).is_some() {
+            return Err(Error::Forbidden {
+                parent_id: parent_id.clone(),
+                child_id: child_id.clone(),
+            });
+        }
+        Err(Error::NotFound {
+            parent_id: parent_id.clone(),
+            child_id: child_id.clone(),
+        })
     }
     pub fn managed(&self, child_id: &session::Id) -> Result<bool, Error> {
-        Ok(self.task(child_id)?.is_some())
+        Ok(self
+            .sessions
+            .index_snapshot()?
+            .task(child_id.as_lossless())
+            .is_some())
     }
 
     fn switchable(
@@ -662,14 +681,24 @@ impl Service {
     }
 
     pub fn list(&self, parent_id: &session::Id) -> Result<Vec<Task>, Error> {
-        self.require_session(parent_id)?;
-        let mut rows = self.children(parent_id)?;
-        rows.sort_by(|left, right| {
-            (left.time_created, &left.session_id).cmp(&(right.time_created, &right.session_id))
+        let index = self.parent_index(parent_id)?;
+        let mut tasks = index.tasks.children(parent_id).cloned().collect::<Vec<_>>();
+        tasks.sort_unstable_by(|a, b| {
+            (a.time.created.get(), a.session_id.as_lossless())
+                .cmp(&(b.time.created.get(), b.session_id.as_lossless()))
         });
-        rows.iter()
-            .map(|row| self.present(row))
-            .collect::<Result<Vec<_>, _>>()
+        Ok(tasks)
+    }
+
+    fn parent_index(
+        &self,
+        parent: &session::Id,
+    ) -> Result<Arc<crate::session::index::SessionIndexSnapshot>, Error> {
+        let index = self.sessions.index_snapshot()?;
+        if index.get(parent.as_lossless()).is_none() {
+            return Err(Error::SessionNotFound(parent.clone()));
+        }
+        Ok(index)
     }
 
     pub fn depth(&self, session_id: &session::Id) -> Result<usize, Error> {
@@ -693,14 +722,22 @@ impl Service {
     }
 
     pub fn team_view(&self, parent_id: &session::Id) -> Result<Rendered, Error> {
-        self.require_session(parent_id)?;
-        let tasks = self.tasks(parent_id)?;
+        let tasks = self
+            .parent_index(parent_id)?
+            .tasks
+            .children(parent_id)
+            .cloned()
+            .collect::<Vec<_>>();
         Ok(view::render_team_view(&tasks, TEAM_VIEW_BYTES)?)
     }
 
     pub fn team_observation(&self, parent_id: &session::Id) -> Result<Option<Rendered>, Error> {
-        self.require_session(parent_id)?;
-        let tasks = self.tasks(parent_id)?;
+        let tasks = self
+            .parent_index(parent_id)?
+            .tasks
+            .children(parent_id)
+            .cloned()
+            .collect::<Vec<_>>();
         Ok((!tasks.is_empty()).then(|| view::render_team_observation(&tasks, TEAM_VIEW_BYTES)))
     }
 
@@ -1346,32 +1383,29 @@ impl Service {
         &self,
         parent_id: &session::Id,
     ) -> Result<Vec<QuestionSnapshot>, Error> {
-        self.require_session(parent_id)?;
-        let snapshot = self.sessions.client.snapshot()?;
-        let mut rows = self
-            .children(parent_id)?
-            .into_iter()
-            .filter(|row| {
-                state_of(row) == "waiting" && row.question_id.is_some() && row.question.is_some()
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| {
-            (left.time_created, &left.session_id).cmp(&(right.time_created, &right.session_id))
-        });
+        let index = self.parent_index(parent_id)?;
         let mut found = Vec::new();
-        for row in rows {
-            let child_id = session_id(&row.session_id)?;
-            let Some(question_id) = row.question_id.clone().map(QuestionId) else {
-                continue;
-            };
-            if review_fold::owns_question(&snapshot, &child_id, &question_id)? {
-                continue;
+        for task in index.tasks.children(parent_id) {
+            if task.state == ycoding_schema::session_orchestration::State::Waiting
+                && task
+                    .question
+                    .as_ref()
+                    .is_some_and(|q| q.deferred != Some(true))
+            {
+                let fingerprint = index
+                    .tasks
+                    .fingerprint(&task.session_id)
+                    .ok_or_else(crate::session::index::recovering)?;
+                found.push(QuestionSnapshot {
+                    task: task.clone(),
+                    fingerprint: fingerprint.clone(),
+                });
             }
-            found.push(QuestionSnapshot {
-                task: self.present(&row)?,
-                fingerprint: question_fingerprint(&row, &self.fingerprint_model(&row)),
-            });
         }
+        found.sort_unstable_by(|a, b| {
+            (a.task.time.created.get(), a.task.session_id.as_lossless())
+                .cmp(&(b.task.time.created.get(), b.task.session_id.as_lossless()))
+        });
         Ok(found)
     }
 
@@ -2590,12 +2624,13 @@ impl Service {
     }
 
     fn current(&self, child_id: &session::Id) -> Result<Task, Error> {
-        let row = self
-            .task(child_id)?
+        self.sessions
+            .index_snapshot()?
+            .task(child_id.as_lossless())
+            .cloned()
             .ok_or(Error::Store(ycoding_store::Error::Rejected(
                 "Projected task missing",
-            )))?;
-        self.present(&row)
+            )))
     }
 
     pub(super) fn present(&self, row: &ycoding_store::session::Task) -> Result<Task, Error> {
@@ -2649,41 +2684,6 @@ impl Service {
             .get(id)?
             .map(|_| ())
             .ok_or_else(|| Error::SessionNotFound(id.clone()))
-    }
-
-    pub(super) fn children(
-        &self,
-        parent_id: &session::Id,
-    ) -> Result<Vec<ycoding_store::session::Task>, Error> {
-        let snapshot = self.sessions.client.snapshot()?;
-        let prefix = key(parent_id.as_lossless());
-        let mut after = None;
-        let mut rows = Vec::new();
-        loop {
-            let page = snapshot.index_range::<TaskTable>(
-                "session_task_parent_state_updated_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: after.as_ref(),
-                    limit: 128,
-                },
-            )?;
-            if page.is_empty() {
-                return Ok(rows);
-            }
-            after = page.last().map(|entry| entry.cursor.clone());
-            rows.extend(page.into_iter().map(|entry| entry.record));
-        }
-    }
-
-    fn tasks(&self, parent_id: &session::Id) -> Result<Vec<Task>, Error> {
-        self.children(parent_id)?
-            .iter()
-            .map(|row| self.present(row))
-            .collect::<Result<Vec<_>, _>>()
     }
 }
 
@@ -2751,10 +2751,6 @@ pub(super) fn question_fingerprint(
 
 pub(super) fn state_of(row: &ycoding_store::session::Task) -> String {
     row.state.as_str().unwrap_or_default().to_owned()
-}
-
-pub(super) fn restart_lost_id(session_id: &LosslessString, revision: i64) -> LosslessString {
-    format!("evt_task_restart_lost_{}_{revision}", text_of(session_id)).into()
 }
 
 pub(crate) fn launch_ids(

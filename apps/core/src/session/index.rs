@@ -665,6 +665,7 @@ pub struct StatusPartition {
     pub failed_roots: CowBTreeSet<LosslessString>,
     pub lost_shells: CowBTreeMap<LosslessString, LosslessString>,
     pub lost_notifications: CowBTreeMap<LosslessString, LosslessString>,
+    pub(super) losses_by_parent: CowBTreeMap<LosslessString, CowBTreeSet<LosslessString>>,
     pub lost_sessions: CowBTreeSet<LosslessString>,
     pub durable_owed: CowBTreeSet<LosslessString>,
     pub durable_running: CowBTreeSet<LosslessString>,
@@ -900,9 +901,10 @@ impl StatusPartition {
         for sid in shell_sids {
             self.lost_sessions.insert(sid);
         }
-        let notice_sids: Vec<LosslessString> = self.lost_notifications.values().cloned().collect();
-        for sid in notice_sids {
-            self.lost_sessions.insert(sid);
+        self.losses_by_parent.clear();
+        for (notice, sid) in &self.lost_notifications {
+            self.lost_sessions.insert(sid.clone());
+            insert_into_cow_set_map(&mut self.losses_by_parent, sid.clone(), notice.clone());
         }
     }
 }
@@ -1664,6 +1666,7 @@ struct RegistryEntry {
 /// folds are guarded by sequence.
 #[derive(Default)]
 struct Backlog {
+    bytes: usize,
     keys: Vec<(&'static str, Vec<u8>)>,
     events: Vec<Event>,
     overflowed: bool,
@@ -1674,24 +1677,39 @@ impl Backlog {
         if self.overflowed {
             return;
         }
-        self.keys.extend(
-            changed_keys
-                .iter()
-                .filter(|(table, _)| PROJECTED_TABLES.contains(table))
-                .cloned(),
-        );
-        self.events.extend(
-            events
-                .iter()
-                .filter(|event| is_indexed_event(event))
-                .cloned(),
-        );
-        if self.keys.len() + self.events.len() > BACKLOG_LIMIT {
+        for (table, key) in changed_keys
+            .iter()
+            .filter(|(table, _)| PROJECTED_TABLES.contains(table))
+        {
+            if !self.reserve(size_of::<(&str, Vec<u8>)>() + key.len()) {
+                return;
+            }
+            self.keys.push((table, key.clone()));
+        }
+        for event in events.iter().filter(|event| is_indexed_event(event)) {
+            if !self.reserve(
+                size_of::<Event>()
+                    + event.id.heap_bytes()
+                    + event.aggregate_id.heap_bytes()
+                    + event.type_.heap_bytes()
+                    + event.data.heap_bytes(),
+            ) {
+                return;
+            }
+            self.events.push(event.clone());
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        self.bytes += bytes;
+        if self.keys.len() + self.events.len() >= BACKLOG_LIMIT || self.bytes > 4 * 1024 * 1024 {
             *self = Self {
                 overflowed: true,
                 ..Self::default()
             };
+            return false;
         }
+        true
     }
 
     fn is_empty(&self) -> bool {
@@ -1725,6 +1743,7 @@ pub struct SessionIndex {
     /// agree on which commits the backlog must carry.
     needs_recovery: AtomicBool,
     backlog: Mutex<Backlog>,
+    recovery_read: Mutex<Weak<Snapshot>>,
     degraded_observers: Mutex<Vec<Arc<DegradedObserver>>>,
     state: Mutex<()>,
     live: Mutex<LiveSources>,
@@ -1768,6 +1787,7 @@ impl SessionIndex {
             current: ArcSwapOption::empty(),
             needs_recovery: AtomicBool::new(true),
             backlog: Mutex::default(),
+            recovery_read: Mutex::default(),
             degraded_observers: Mutex::default(),
             state: Mutex::new(()),
             live: Mutex::default(),
@@ -1938,6 +1958,21 @@ impl SessionIndex {
         self.current.load_full().ok_or_else(recovering)
     }
 
+    pub(super) fn recovery_snapshot(&self, client: &Client) -> Result<Arc<Snapshot>, Error> {
+        let mut read = self
+            .recovery_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(snapshot) = read.upgrade()
+            && snapshot.projection_position() == Some(client.projection_position())
+        {
+            return Ok(snapshot);
+        }
+        let snapshot = Arc::new(client.projection_snapshot()?);
+        *read = Arc::downgrade(&snapshot);
+        Ok(snapshot)
+    }
+
     pub(super) fn staging_during_recovery(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
         if !self.is_degraded() {
             return None;
@@ -2005,8 +2040,7 @@ impl SessionIndex {
                     return Ok(None);
                 }
                 let client = self.client.upgrade().ok_or(Error::Closed)?;
-                client
-                    .snapshot()?
+                self.recovery_snapshot(&client)?
                     .get::<SessionTable>(&key(id.as_lossless()))?
                     .map(|row| SessionEntry::from_row(&row).map(Arc::new))
                     .transpose()
@@ -3857,6 +3891,60 @@ mod tests {
     }
 
     #[compio::test]
+    async fn isolation_degraded_session_backlog_widens_by_bytes_without_losing_the_last_commit() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        service
+            .create(create_event("ses_pressure", None, "Before", 1))
+            .await
+            .unwrap();
+        service.pipeline.sync().await.unwrap();
+        let client = store.client();
+        let index = SessionIndex::for_client(&client);
+        index.degrade(&Error::SnapshotLimit);
+        let mut guard = index.state.lock().unwrap();
+        index.hydrate_locked(&mut guard, &client).unwrap();
+        let suffix = "x".repeat(1500);
+        let overflow = {
+            let mut backlog = index.backlog.lock().unwrap();
+            for n in 0..1024 {
+                let raw = key(&format!("ses_{n}_{suffix}").into());
+                backlog.record(&[(SessionTable::NAME, raw)], &[]);
+            }
+            let retained: usize = backlog.keys.iter().map(|(_, key)| key.len()).sum();
+            (backlog.overflowed, retained)
+        };
+        store
+            .submit(|tx| {
+                let mut row = tx
+                    .get::<SessionTable>(&key(&"ses_pressure".into()))?
+                    .unwrap();
+                row.title = "Last".into();
+                SessionTable::put(tx, &row)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(matches!(index.snapshot(), Err(error) if is_recovering(&error)));
+        index.catch_up_locked(&mut guard, &client).unwrap();
+        drop(guard);
+        assert_eq!(
+            index
+                .snapshot()
+                .unwrap()
+                .get(&"ses_pressure".into())
+                .unwrap()
+                .title_text,
+            "Last"
+        );
+        assert_eq!(
+            overflow,
+            (true, 0),
+            "retained a byte-unbounded recovery suffix"
+        );
+    }
+
+    #[compio::test]
     async fn degraded_projection_serves_no_stale_reads_and_recovery_keeps_commits() {
         let store = new_store_with_options(Options {
             cache_bytes: 1024 * 1024,
@@ -3905,8 +3993,18 @@ mod tests {
             "During"
         );
 
+        service.pipeline.sync().await.unwrap();
+        let index = SessionIndex::for_client(&store.client());
+        let staged = index.recovery_snapshot(&store.client()).unwrap();
+        assert_eq!(store.active_snapshots(), 1);
+        assert_eq!(
+            service.get_cached(&a).unwrap().unwrap().title_text,
+            "During"
+        );
         // Commits while degraded stay durable and survive recovery.
         retitle("Again", 300).await.unwrap();
+        assert!(matches!(service.get_cached(&a), Err(Error::SnapshotLimit)));
+        drop(staged);
         service.pipeline.sync().await.unwrap();
         assert!(service.index_is_degraded());
         assert!(service.recover_index_if_needed().unwrap());

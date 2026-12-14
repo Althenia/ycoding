@@ -1028,6 +1028,56 @@ async fn invalid_projected_transitions_are_rejected_without_changing_the_task() 
 }
 
 #[compio::test]
+async fn isolation_team_reads_share_the_published_task_and_review_revision() {
+    let harness = harness();
+    let first = launched(&harness, "call_a").await;
+    let second = launched(&harness, "call_b").await;
+    let parent = id("ses_one");
+    let reads = harness.store.read_statement(usize::MAX);
+    let reader = Service::new(
+        store::Service::new(reads.client().clone()),
+        Arc::new(Recorder::default()),
+    );
+    let initial = reader.list(&parent).unwrap();
+    assert_eq!(initial.len(), 2);
+    assert!(initial.iter().all(|task| task.state == State::Running));
+    harness
+        .service
+        .settle(&second, Settlement::Completed { excerpt: None })
+        .await
+        .unwrap();
+    harness
+        .service
+        .question(&first, "Pick one", None)
+        .await
+        .unwrap();
+    let tasks = reader.list(&parent).unwrap();
+    let waiting = reader.get(&parent, &first).unwrap();
+    let completed = reader.get(&parent, &second).unwrap();
+    assert_eq!(waiting.state, State::Waiting);
+    assert_eq!(completed.state, State::Completed);
+    assert!(tasks.contains(&waiting) && tasks.contains(&completed));
+    assert_eq!(
+        reader.team_view(&parent).unwrap(),
+        render_team_view(&tasks, TEAM_VIEW_BYTES).unwrap()
+    );
+    assert!(reader.team_observation(&parent).unwrap().is_some());
+    let questions = reader.question_snapshots(&parent).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].task, waiting);
+    assert!(matches!(
+        reader.get(&id("ses_two"), &first),
+        Err(Error::Forbidden { .. })
+    ));
+    assert!(reader.list(&id("ses_two")).unwrap().is_empty());
+    assert_eq!(
+        reads.usage(),
+        Default::default(),
+        "task reads reopened task or review history"
+    );
+}
+
+#[compio::test]
 async fn team_view_rehydrates_from_durable_state_and_observations_ignore_clocks() {
     let harness = harness();
     let first = launched(&harness, "call_1").await;
@@ -3083,6 +3133,68 @@ fn notice_revision(row: &ycoding_store::session::Pending) -> i64 {
         panic!("expected numeric revision");
     };
     *revision as i64
+}
+
+#[compio::test]
+async fn isolation_restart_notification_reads_skip_other_parents_and_preserve_the_outbox() {
+    let harness = harness();
+    let child = launched(&harness, "call_outbox").await;
+    harness
+        .store
+        .submit(move |tx| {
+            for revision in 1..=101 {
+                NotificationTable::insert(
+                    tx,
+                    &ycoding_store::session::Notification {
+                        id: format!("ntf_progress_{revision}").into(),
+                        task_session_id: child.as_lossless().clone(),
+                        parent_id: "ses_one".into(),
+                        type_: "progress".into(),
+                        revision,
+                        excerpt: Some(format!("progress {revision}").into()),
+                        delivered: 0,
+                        time_created: 1_000,
+                        time_delivered: None,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let reads = harness.store.read_statement(usize::MAX);
+    let reader = Service::new(
+        store::Service::new(reads.client().clone()),
+        harness.recorder.clone(),
+    );
+    let before = harness.recorder.woken();
+    assert!(reader.lost_sessions().unwrap().is_empty());
+    assert_eq!(
+        reader
+            .dispatch_restart_losses(&id("ses_two"))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(harness.recorder.woken(), before);
+    let pending = harness
+        .store
+        .snapshot()
+        .unwrap()
+        .scan::<NotificationTable>(Bound::Unbounded, Bound::Unbounded, 102)
+        .unwrap();
+    assert_eq!(pending.len(), 101);
+    assert!(
+        pending
+            .iter()
+            .all(|row| row.delivered == 0 && row.time_delivered.is_none())
+    );
+    assert_eq!(
+        reads.usage(),
+        Default::default(),
+        "empty restart lookup walked the global outbox"
+    );
 }
 
 #[compio::test]

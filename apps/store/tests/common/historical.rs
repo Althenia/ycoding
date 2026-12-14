@@ -99,13 +99,23 @@ pub const REMOVED: &[TableDeclaration] = &[
     },
 ];
 
+fn prepared(name: &str) -> bool {
+    matches!(
+        name,
+        "session_skill_winner"
+            | "session_skill_barrier"
+            | "session_request_account"
+            | "session_request_reset"
+    )
+}
+
 pub fn with_removed(tables: &[TableDeclaration]) -> Vec<TableDeclaration> {
     tables
         .iter()
         .chain(REMOVED)
         .copied()
         .filter(|table| !table.name.starts_with("session_transcript_"))
-        .filter(|table| !table.name.starts_with("session_diagnostic_"))
+        .filter(|table| !prepared(table.name) && !table.name.starts_with("session_diagnostic_"))
         .filter(|table| {
             !matches!(
                 table.name,
@@ -163,6 +173,7 @@ pub fn v5_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
                     | "coordination_work_archive"
             ) && !USAGE_VIEWS.contains(&table.name)
                 && !table.name.starts_with("session_transcript_")
+                && !prepared(table.name)
                 && !table.name.starts_with("session_diagnostic_")
         })
         .map(super::before_read_projections)

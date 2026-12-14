@@ -21,11 +21,7 @@ table!(IncidentTable, Incident, "model_incident", {
     "model_incident_guidance_idx" => Ok((r.kind.as_str() != Some("fallback")).then(|| tuple_key(&[KeyPart::String(&r.provider_id), KeyPart::String(&r.model_id), KeyPart::I64(r.time_created), KeyPart::String(&r.id)]))),
     "model_incident_request_idx" => Ok(r.request_id.as_ref().map(|request| tuple_key(&[KeyPart::String(request), KeyPart::String(&r.session_id), KeyPart::String(&r.kind)]))),
     _ => Err(Error::UnregisteredIndex)
-}, validate_incident(r), tx, {
-    validate_incident(r)?;
-    let old = tx.get::<Self>(&<Self as crate::TableSpec>::primary_key(r))?;
-    super::changed::<Self>(tx, old.as_ref(), Some(r))?;
-});
+}, validate_incident(r), tx, { let _ = tx; });
 
 table!(GuidanceClearTable, GuidanceClear, "model_guidance_clear", {
     provider_id: LosslessString, model_id: LosslessString, cleared_at: i64

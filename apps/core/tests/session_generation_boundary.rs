@@ -352,6 +352,67 @@ fn final_review_provider_accounts_never_mix_atomic_request_deletions() {
 }
 
 #[test]
+fn isolation_provider_accounts_cold_and_after_overflow_skip_unrelated_requests() {
+    use ycoding_store::TableSpec;
+
+    let store = support::store();
+    let owner = id("ses_one");
+    let seed = |start: i64, end: i64| {
+        store
+            .submit(move |tx| {
+                for n in start..=end {
+                    let selected = n == end;
+                    let mut request =
+                        Step::new("ses_one", n, if selected { "match" } else { "other" }, 10).row();
+                    request.connection_identity_digest =
+                        Some(if selected { "match" } else { "other" }.into());
+                    RequestTable::insert(tx, &request)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    };
+    seed(1, 257);
+    let owner_service = Service::new(store.client());
+    let reads = store.read_statement(usize::MAX);
+    let reader = Service::new(reads.client().clone());
+    let query = || reader.provider_accounts(&owner, "match").unwrap();
+    let expected = std::collections::BTreeSet::from([ycoding_schema::LosslessString::from(
+        "msg_ses_one_match",
+    )]);
+    assert_eq!(query(), expected);
+    let cold = reads.usage();
+    assert_eq!(query(), expected);
+    assert_eq!(reads.usage(), cold);
+    seed(258, 386);
+    assert_eq!(query(), expected);
+    let after = reads.usage();
+    for n in [257, 386] {
+        let key = RequestTable::primary_key(&Step::new("ses_one", n, "match", 10).row());
+        store
+            .submit(move |tx| RequestTable::delete(tx, &key))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            owner_service
+                .provider_accounts(&owner, "match")
+                .unwrap()
+                .is_empty(),
+            n == 386
+        );
+    }
+    eprintln!("provider accounts cold={cold:?} after 129 changes={after:?}");
+    assert!(
+        !after.tables.contains_key(RequestTable::NAME),
+        "account lookup decoded provider request history"
+    );
+    assert!(after.work <= 16, "unrelated request work: {after:?}");
+}
+
+#[test]
 fn review_cqrs_provider_account_updates_do_not_rescan_previous_steps() {
     use ycoding_store::TableSpec;
 
@@ -902,4 +963,54 @@ fn snapshot_speed_is_absent_when_no_measured_assistant_precedes_the_revert() {
             .generation_speed
             .is_none()
     );
+}
+
+#[compio::test]
+async fn request_reset_boundaries_follow_compaction_replacement_and_helper_order() {
+    use ycoding_core::session::provider_request::Begin;
+    use ycoding_store::TableSpec;
+    let store = support::store();
+    let session = id("ses_one");
+    let first = Step::new("ses_one", 1, "initial", 10).row();
+    let begin = Begin {
+        session,
+        model: first.model.domain().unwrap(),
+        route_id: "test".into(),
+        connection_identity_digest: None,
+        prompt_cache_key: "cachekey-1".into(),
+        system_digest: "system".into(),
+        tool_digest: "tools".into(),
+    };
+    let service = Service::new(store.client());
+    store
+        .submit(move |tx| {
+            RequestTable::insert(tx, &first)?;
+            for n in 2..=260 {
+                let mut helper = Step::new("ses_one", n, "helper", 10).row();
+                helper.source = if n == 2 { "compaction" } else { "title" }.into();
+                RequestTable::insert(tx, &helper)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let next = service.begin_provider_request(&begin).await.unwrap();
+    assert_eq!(next.request, 261);
+    assert_eq!(next.default_invalidation, "compaction-reset");
+    store
+        .submit(|tx| {
+            let mut row = Step::new("ses_one", 2, "helper", 10).row();
+            row.source = "goal".into();
+            RequestTable::put(tx, &row)?;
+            tx.delete::<RequestTable>(&RequestTable::primary_key(
+                &Step::new("ses_one", 260, "helper", 10).row(),
+            ))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let next = service.begin_provider_request(&begin).await.unwrap();
+    assert_eq!(next.request, 262);
+    assert_eq!(next.default_invalidation, "provider-not-reported");
 }

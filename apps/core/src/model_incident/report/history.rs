@@ -278,6 +278,57 @@ mod tests {
     }
 
     #[compio::test]
+    async fn isolation_incident_late_archive_fill_cannot_mix_source_generations() {
+        use ycoding_store::{Metadata, Options, Store, model_incident::Point, native};
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([64; 16], 1),
+        )
+        .unwrap();
+        let point = Point {
+            time_created: 13,
+            id: "inc_late".into(),
+            kind: KIND_FALLBACK,
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+            agent: "agent".into(),
+        };
+        let key = PointTable::primary_key(&point);
+        store
+            .submit(move |tx| PointTable::put(tx, &point))
+            .unwrap()
+            .await
+            .unwrap();
+        let load =
+            || <Index as projection::Index>::load(&store.projection_snapshot().unwrap()).unwrap();
+        let mut captured = load();
+        captured.history.remove(&key);
+        captured.history.omitted_through = Some(13);
+        let captured = Arc::new(captured);
+        let window = Window {
+            from: 12,
+            to: Some(14),
+            by_agent: true,
+        };
+        store
+            .submit(move |tx| tx.delete::<PointTable>(&key))
+            .unwrap()
+            .await
+            .unwrap();
+        let current = Arc::new(load());
+        let late = captured.page(&store.client(), window, 0, 1).await;
+        let (total, rows) = current.page(&store.client(), window, 0, 1).await.unwrap();
+        assert_eq!((total, rows.len()), (0, 0));
+        assert_eq!(store.active_snapshots(), 0);
+        assert!(
+            matches!(late, Err(crate::model_incident::Error::Store(ref error)) if crate::session::index::is_recovering(error)),
+            "an obsolete generation ranked a different archive version: {:?}",
+            late.map(|(total, _)| total)
+        );
+    }
+
+    #[compio::test]
     async fn archived_windows_coalesce_pages_and_release_the_snapshot() {
         use ycoding_store::{
             Metadata, Options, Store,

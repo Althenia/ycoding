@@ -547,26 +547,8 @@ fn dispensable(
         let Some(JsonValue::String(id)) = field(&event.data, "id") else {
             return Ok(false);
         };
-        let Some(request) = tx
-            .get::<RequestTable>(&key(id))?
-            .filter(|r| &r.session_id == session)
-        else {
-            return Ok(false);
-        };
-        if tx
-            .index_range::<RequestTable>(
-                "session_provider_request_session_request_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&key(session)),
-                    order: IndexOrder::Descending,
-                    after: None,
-                    limit: 1,
-                },
-            )?
-            .first()
-            .is_some_and(|r| r.record.request == request.request)
+        if crate::session::provider_request::latest_step(tx, session)?
+            .is_some_and(|step| &step.id == id)
         {
             set_kv(
                 tx,

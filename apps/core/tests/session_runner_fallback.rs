@@ -28,10 +28,10 @@ use ycoding_schema::{
     DomainDecode, JsonValue, ObjectEncoder, parse_json, session, session_message, session_pending,
 };
 use ycoding_store::{
-    Store, TableDeclaration, analytics,
+    Store,
     model_incident::{self, Incident, IncidentTable},
-    project,
-    resources::{self, Request},
+    native, project,
+    resources::Request,
     session::{self as tables, Document, NewEvent},
 };
 
@@ -1555,26 +1555,30 @@ async fn finish(mut fixture: Fixture) {
 }
 
 fn store(setup: &Setup) -> Store {
-    let declarations = project::TABLES
-        .iter()
-        .chain(tables::TABLES)
-        .chain(tables::TRANSCRIPT_TABLES)
-        .chain(tables::DIAGNOSTIC_TABLES)
-        .chain(resources::TABLES)
-        .chain(if setup.without_incidents {
-            &[]
-        } else {
-            model_incident::TABLES
-        })
-        .copied()
-        .chain([
-            TableDeclaration::of::<analytics::DeliveryTable>(),
-            TableDeclaration::of::<analytics::IntentTable>(),
-        ])
-        .collect::<Vec<_>>();
+    let catalog = native::catalog(native::DatabaseKind::Core);
+    let catalog = if setup.without_incidents {
+        static WITHOUT_INCIDENTS: std::sync::OnceLock<Vec<ycoding_store::TableDeclaration>> =
+            std::sync::OnceLock::new();
+        ycoding_store::Catalog::new(
+            1,
+            WITHOUT_INCIDENTS.get_or_init(|| {
+                catalog
+                    .tables()
+                    .iter()
+                    .filter(|table| {
+                        !model_incident::TABLES.contains(table)
+                            && !model_incident::PROJECTION_TABLES.contains(table)
+                    })
+                    .copied()
+                    .collect()
+            }),
+        )
+    } else {
+        catalog
+    };
     let store = Store::disposable(
         ycoding_store::Options::core(),
-        ycoding_store::Catalog::new(1, Box::leak(declarations.into_boxed_slice())),
+        catalog,
         ycoding_store::Metadata::new([11; 16], 1),
     )
     .unwrap();

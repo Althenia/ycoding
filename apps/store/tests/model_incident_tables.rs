@@ -138,6 +138,72 @@ fn the_incident_tables_declare_their_exact_indexes_and_join_the_core_catalog() {
 }
 
 #[test]
+fn isolation_caught_invalid_incident_aborts_source_and_projections_together() {
+    fn empty<T: TableSpec>(snapshot: &ycoding_store::Snapshot) -> bool {
+        snapshot
+            .scan::<T>(Bound::Unbounded, Bound::Unbounded, 1)
+            .unwrap()
+            .is_empty()
+    }
+    let store = store();
+    let result = store
+        .submit(|tx| {
+            IncidentTable::insert(tx, &incident("inc_valid", "fallback", 1))?;
+            let mut invalid = incident("inc_invalid", "guardrail-rejected", 2);
+            invalid.decided_by = None;
+            assert!(IncidentTable::put(tx, &invalid).is_err());
+            Ok(())
+        })
+        .unwrap()
+        .wait();
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        result.is_err(),
+        "caught incident validation failure allowed a partial commit"
+    );
+    assert!(empty::<IncidentTable>(&snapshot));
+    assert!(empty::<model_incident::PointTable>(&snapshot));
+    assert!(empty::<model_incident::BucketTable>(&snapshot));
+    assert!(empty::<model_incident::RollupTable>(&snapshot));
+    assert!(empty::<model_incident::GuidanceRequestTable>(&snapshot));
+}
+
+#[test]
+fn isolation_incident_bucket_retains_tied_last_at_the_maximum_timestamp() {
+    let store = store();
+    let previous = incident("inc_before", "fallback", i64::MAX - 1);
+    let first = incident("inc_first", "fallback", i64::MAX);
+    let second = incident("inc_second", "fallback", i64::MAX);
+    let bucket = model_incident::bucket_key(
+        i64::MAX / model_incident::BUCKET_MILLIS,
+        &first.provider_id,
+        &first.model_id,
+        &first.agent,
+    );
+    let keys = [
+        IncidentTable::primary_key(&first),
+        IncidentTable::primary_key(&second),
+    ];
+    put(&store, vec![previous, first, second]).unwrap();
+    for (key, expected) in keys.into_iter().zip([(2, i64::MAX), (1, i64::MAX - 1)]) {
+        assert!(
+            store
+                .submit(move |tx| tx.delete::<IncidentTable>(&key))
+                .unwrap()
+                .wait()
+                .unwrap()
+        );
+        let actual = store
+            .snapshot()
+            .unwrap()
+            .get::<model_incident::BucketTable>(&bucket)
+            .unwrap()
+            .unwrap();
+        assert_eq!((actual.fallbacks, actual.last), expected);
+    }
+}
+
+#[test]
 fn every_kind_round_trips_without_a_session_reference() {
     let store = store();
     let rows = vec![

@@ -28,8 +28,8 @@ use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, parse_json, session, session_message, session_pending,
 };
 use ycoding_store::{
-    Store, TableDeclaration, analytics, model_incident, project,
-    resources::{self, Secret},
+    Store, native, project,
+    resources::Secret,
     session::{self as tables},
 };
 
@@ -284,22 +284,10 @@ async fn finish(mut fixture: Fixture) {
 }
 
 fn store() -> Store {
-    let declarations = project::TABLES
-        .iter()
-        .chain(tables::TABLES)
-        .chain(tables::TRANSCRIPT_TABLES)
-        .chain(tables::DIAGNOSTIC_TABLES)
-        .chain(resources::TABLES)
-        .chain(model_incident::TABLES)
-        .copied()
-        .chain([
-            TableDeclaration::of::<analytics::DeliveryTable>(),
-            TableDeclaration::of::<analytics::IntentTable>(),
-        ])
-        .collect::<Vec<_>>();
+    let catalog = native::catalog(native::DatabaseKind::Core);
     let store = Store::disposable(
         ycoding_store::Options::core(),
-        ycoding_store::Catalog::new(1, Box::leak(declarations.into_boxed_slice())),
+        catalog,
         ycoding_store::Metadata::new([12; 16], 1),
     )
     .unwrap();

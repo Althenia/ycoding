@@ -281,12 +281,16 @@ pub(super) fn changed(
     let before = old.map(Skill::project).unwrap_or_default();
     let after = new.map(Skill::project).unwrap_or_default();
     if before != after {
-        for row in before {
-            tx.delete::<SkillTable>(&SkillTable::primary_key(&row))?;
+        for row in &before {
+            tx.delete::<SkillTable>(&SkillTable::primary_key(row))?;
         }
-        for row in after {
-            SkillTable::put(tx, &row)?;
+        for row in &after {
+            SkillTable::put(tx, row)?;
         }
+    }
+    if (!before.is_empty() || !after.is_empty()) && tx.registered::<super::prepared::WinnerTable>()
+    {
+        super::prepared::changed(tx, &before, &after, new)?;
     }
     Ok(())
 }

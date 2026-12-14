@@ -106,11 +106,10 @@ impl Service {
             to: input.to,
             by_agent,
         };
-        let (total, rows) = self
-            .reports
-            .ready()
-            .await?
-            .page(&self.client, window, offset, limit)
+        let deadline = std::time::Instant::now() + report::RANK_TIMEOUT;
+        let index = self.reports.ready_by(deadline).await?;
+        let (total, rows) = index
+            .page_until(&self.client, window, offset, limit, deadline)
             .await?;
         let groups = number(total as i64)?;
         let rows = rows

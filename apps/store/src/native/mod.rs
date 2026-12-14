@@ -29,7 +29,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
         return Catalog::new(1, BOOTSTRAP);
     }
     Catalog::new(
-        13,
+        14,
         CORE.get_or_init(|| {
             project::TABLES
                 .iter()
@@ -37,6 +37,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
                 .chain(session::TRANSCRIPT_TABLES)
                 .chain(session::DIAGNOSTIC_TABLES)
                 .chain(session::diagnostics::TABLES)
+                .chain(session::prepared::TABLES)
                 .chain([
                     &TableDeclaration::of::<session::collection::PageTable>(),
                     &TableDeclaration::of::<session::collection::OverflowTable>(),

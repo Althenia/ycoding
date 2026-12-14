@@ -14,6 +14,7 @@ type Cursor<'a, K, V> = Vec<(&'a Node<K, V>, usize)>;
 
 #[derive(Clone)]
 struct Node<K, V> {
+    span: usize,
     keys: Vec<K>,
     vals: Vec<V>,
     children: Vec<Arc<Node<K, V>>>,
@@ -22,6 +23,10 @@ struct Node<K, V> {
 impl<K, V> Node<K, V> {
     fn is_leaf(&self) -> bool {
         self.children.is_empty()
+    }
+
+    fn recount(&mut self) {
+        self.span = self.keys.len() + self.children.iter().map(|child| child.span).sum::<usize>();
     }
 
     fn split(&mut self) -> (K, V, Arc<Self>) {
@@ -35,7 +40,9 @@ impl<K, V> Node<K, V> {
         };
         let median_key = self.keys.pop().expect("split median key");
         let median_val = self.vals.pop().expect("split median val");
+        self.recount();
         let right = Arc::new(Self {
+            span: right_keys.len() + right_children.iter().map(|child| child.span).sum::<usize>(),
             keys: right_keys,
             vals: right_vals,
             children: right_children,
@@ -154,6 +161,39 @@ impl<K, V> CowBTreeMap<K, V> {
         Iter::new(self.root.as_deref(), self.len)
     }
 
+    pub(crate) fn iter_from_offset(&self, mut offset: usize) -> Iter<'_, K, V> {
+        if offset >= self.len {
+            return Iter::new(None, 0);
+        }
+        let remaining = self.len - offset;
+        let mut front = Vec::new();
+        let mut node = self.root.as_deref().expect("nonempty tree");
+        'descend: loop {
+            if node.is_leaf() {
+                front.push((node, offset));
+                break;
+            }
+            for (i, child) in node.children.iter().enumerate() {
+                if offset < child.span {
+                    front.push((node, i));
+                    node = child;
+                    continue 'descend;
+                }
+                if offset == child.span {
+                    front.push((node, i));
+                    break 'descend;
+                }
+                offset -= child.span + 1;
+            }
+            unreachable!("offset is inside subtree");
+        }
+        Iter {
+            front,
+            back: seek_rightmost(self.root.as_deref().expect("nonempty tree")),
+            remaining,
+        }
+    }
+
     pub fn keys(&self) -> Keys<'_, K, V> {
         Keys { inner: self.iter() }
     }
@@ -176,6 +216,7 @@ impl<K: Ord + Clone, V: Clone> CowBTreeMap<K, V> {
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let Some(root) = self.root.as_mut() else {
             self.root = Some(Arc::new(Node {
+                span: 1,
                 keys: vec![key],
                 vals: vec![value],
                 children: Vec::new(),
@@ -196,6 +237,7 @@ impl<K: Ord + Clone, V: Clone> CowBTreeMap<K, V> {
             } => {
                 let left = self.root.take().expect("root exists");
                 self.root = Some(Arc::new(Node {
+                    span: self.len + 1,
                     keys: vec![median_key],
                     vals: vec![median_val],
                     children: vec![left, right],
@@ -290,6 +332,7 @@ fn insert_node<K: Ord + Clone, V: Clone>(
         Ok(idx) => InsertOutcome::Replaced(std::mem::replace(&mut n.vals[idx], val)),
         Err(idx) => {
             if n.is_leaf() {
+                n.span += 1;
                 n.keys.insert(idx, key);
                 n.vals.insert(idx, val);
                 if n.keys.len() > MAX_KEYS {
@@ -305,12 +348,16 @@ fn insert_node<K: Ord + Clone, V: Clone>(
             } else {
                 match insert_node(&mut n.children[idx], key, val) {
                     InsertOutcome::Replaced(old) => InsertOutcome::Replaced(old),
-                    InsertOutcome::Inserted => InsertOutcome::Inserted,
+                    InsertOutcome::Inserted => {
+                        n.span += 1;
+                        InsertOutcome::Inserted
+                    }
                     InsertOutcome::Split {
                         median_key,
                         median_val,
                         right,
                     } => {
+                        n.span += 1;
                         n.keys.insert(idx, median_key);
                         n.vals.insert(idx, median_val);
                         n.children.insert(idx + 1, right);
@@ -341,9 +388,11 @@ where
     match n.keys.binary_search_by(|k| k.borrow().cmp(key)) {
         Ok(idx) => {
             if n.is_leaf() {
+                n.span -= 1;
                 n.keys.remove(idx);
                 Some(n.vals.remove(idx))
             } else {
+                n.span -= 1;
                 let (pred_k, pred_v) = remove_max(&mut n.children[idx]);
                 n.keys[idx] = pred_k;
                 let old_val = std::mem::replace(&mut n.vals[idx], pred_v);
@@ -358,6 +407,9 @@ where
                 return None;
             }
             let removed = remove_node(&mut n.children[idx], key);
+            if removed.is_some() {
+                n.span -= 1;
+            }
             if removed.is_some() && n.children[idx].keys.len() < MIN_KEYS {
                 rebalance_child(n, idx);
             }
@@ -368,6 +420,7 @@ where
 
 fn remove_max<K: Clone, V: Clone>(node: &mut Arc<Node<K, V>>) -> (K, V) {
     let n = Arc::make_mut(node);
+    n.span -= 1;
     if n.is_leaf() {
         let k = n.keys.pop().expect("leaf has keys");
         let v = n.vals.pop().expect("leaf has vals");
@@ -389,6 +442,7 @@ fn rebalance_child<K: Clone, V: Clone>(parent: &mut Node<K, V>, idx: usize) {
         let lv = left.vals.pop().expect("left sibling val");
         let lchild = (!left.is_leaf()).then(|| left.children.pop().expect("left sibling child"));
 
+        left.recount();
         let pk = std::mem::replace(&mut parent.keys[idx - 1], lk);
         let pv = std::mem::replace(&mut parent.vals[idx - 1], lv);
 
@@ -398,6 +452,7 @@ fn rebalance_child<K: Clone, V: Clone>(parent: &mut Node<K, V>, idx: usize) {
         if let Some(lc) = lchild {
             child.children.insert(0, lc);
         }
+        child.recount();
         return;
     }
 
@@ -407,6 +462,7 @@ fn rebalance_child<K: Clone, V: Clone>(parent: &mut Node<K, V>, idx: usize) {
         let rv = right.vals.remove(0);
         let rchild = (!right.is_leaf()).then(|| right.children.remove(0));
 
+        right.recount();
         let pk = std::mem::replace(&mut parent.keys[idx], rk);
         let pv = std::mem::replace(&mut parent.vals[idx], rv);
 
@@ -416,6 +472,7 @@ fn rebalance_child<K: Clone, V: Clone>(parent: &mut Node<K, V>, idx: usize) {
         if let Some(rc) = rchild {
             child.children.push(rc);
         }
+        child.recount();
         return;
     }
 
@@ -424,6 +481,7 @@ fn rebalance_child<K: Clone, V: Clone>(parent: &mut Node<K, V>, idx: usize) {
     let sep_v = parent.vals.remove(left_idx);
     let right_arc = parent.children.remove(left_idx + 1);
     let left = Arc::make_mut(&mut parent.children[left_idx]);
+    left.span += 1 + right_arc.span;
     left.keys.push(sep_k);
     left.vals.push(sep_v);
     match Arc::try_unwrap(right_arc) {
@@ -1091,6 +1149,7 @@ mod tests {
             assert!(&node.keys[node.keys.len() - 1] < hi);
         }
         if node.is_leaf() {
+            assert_eq!(node.span, node.keys.len());
             return (node.keys.len(), 1);
         }
         assert_eq!(node.children.len(), node.keys.len() + 1);
@@ -1114,6 +1173,7 @@ mod tests {
                 Some(h) => assert_eq!(h, child_height),
             }
         }
+        assert_eq!(node.span, total);
         (total, expected_height.unwrap() + 1)
     }
 
@@ -1161,6 +1221,19 @@ mod tests {
                 let cow_items: Vec<_> = cow.iter().map(|(&k, &v)| (k, v)).collect();
                 let std_items: Vec<_> = std_map.iter().map(|(&k, &v)| (k, v)).collect();
                 assert_eq!(cow_items, std_items);
+                for offset in [
+                    0,
+                    cow.len() / 2,
+                    cow.len().saturating_sub(2),
+                    cow.len(),
+                    usize::MAX,
+                ] {
+                    assert!(
+                        cow.iter_from_offset(offset)
+                            .take(5)
+                            .eq(std_map.iter().skip(offset).take(5))
+                    );
+                }
                 let cow_rev: Vec<_> = cow.iter().rev().map(|(&k, &v)| (k, v)).collect();
                 let std_rev: Vec<_> = std_map.iter().rev().map(|(&k, &v)| (k, v)).collect();
                 assert_eq!(cow_rev, std_rev);

@@ -128,7 +128,7 @@ fn latest_point_in_bucket(
     agent: &LosslessString,
 ) -> Result<Option<i64>, Error> {
     let start = bucket.saturating_mul(BUCKET_MILLIS);
-    let end = bucket.saturating_add(1).saturating_mul(BUCKET_MILLIS);
+    let end = (bucket + 1).checked_mul(BUCKET_MILLIS);
     let prefix = tuple_key(&[
         KeyPart::String(provider_id),
         KeyPart::String(model_id),
@@ -144,14 +144,18 @@ fn latest_point_in_bucket(
         KeyPart::String(provider_id),
         KeyPart::String(model_id),
         KeyPart::String(agent),
-        KeyPart::I64(end),
+        KeyPart::I64(end.unwrap_or(i64::MAX)),
     ]);
     Ok(tx
         .index_range::<PointTable>(
             POINT_GROUP_INDEX,
             IndexQuery {
                 lower: Bound::Included(&lower),
-                upper: Bound::Excluded(&upper),
+                upper: if end.is_some() {
+                    Bound::Excluded(&upper)
+                } else {
+                    Bound::Unbounded
+                },
                 prefix: Some(&prefix),
                 order: IndexOrder::Descending,
                 after: None,
@@ -327,32 +331,8 @@ where
     let old_point = old.map(point_from);
     let new_point = new.map(point_from);
     let new_guidance = new.map(guidance_request_from).transpose()?.flatten();
-    let old_present = match old {
-        Some(old) => {
-            tx.get::<PointTable>(&point_key(old.time_created, &old.id))?
-                .as_ref()
-                == old_point.as_ref()
-        }
-        None => false,
-    };
-    let new_present = match new {
-        Some(new) => {
-            tx.get::<PointTable>(&point_key(new.time_created, &new.id))?
-                .as_ref()
-                == new_point.as_ref()
-        }
-        None => false,
-    };
-    let point_changed = old_point != new_point;
-    let apply_point = if point_changed {
-        (old.is_some() && old_present) || (new.is_some() && !new_present)
-    } else {
-        new.is_some() && !new_present
-    };
-    if apply_point {
-        if let Some(old) = old
-            && old_present
-        {
+    if old_point != new_point {
+        if let Some(old) = old {
             tx.delete::<PointTable>(&point_key(old.time_created, &old.id))?;
             remove_from_bucket(tx, old)?;
             remove_from_rollup(tx, old, 1)?;
@@ -360,7 +340,6 @@ where
         }
         if let Some(new) = new
             && let Some(point) = &new_point
-            && (!new_present || point_changed)
         {
             PointTable::put(tx, point)?;
             add_to_bucket(tx, new)?;
@@ -498,9 +477,7 @@ pub fn delete_expired(tx: &mut Write<'_>, cutoff: i64) -> Result<usize, Error> {
     let upper = tuple_key(&[KeyPart::I64(cutoff)]);
     let rows = tx.index_range::<IncidentTable>(TIME_INDEX, expired(&upper, CLEANUP_ROWS))?;
     for row in &rows {
-        if tx.delete::<IncidentTable>(&IncidentTable::primary_key(&row.record))? {
-            changed::<IncidentTable>(tx, Some(&row.record), None)?;
-        }
+        tx.delete::<IncidentTable>(&IncidentTable::primary_key(&row.record))?;
     }
     Ok(rows.len())
 }
@@ -585,19 +562,7 @@ mod tests {
         store
             .submit(move |tx| {
                 IncidentTable::insert(tx, &f)?;
-                if tx
-                    .get::<PointTable>(&point_key(f.time_created, &f.id))?
-                    .is_none()
-                {
-                    changed::<IncidentTable>(tx, None, Some(&f))?;
-                }
                 IncidentTable::insert(tx, &sec)?;
-                if tx
-                    .get::<PointTable>(&point_key(sec.time_created, &sec.id))?
-                    .is_none()
-                {
-                    changed::<IncidentTable>(tx, None, Some(&sec))?;
-                }
                 Ok(())
             })
             .unwrap()
@@ -629,17 +594,10 @@ mod tests {
         assert_eq!(guidance.rule_mask, (1 << 2) | (1 << GUIDANCE_CUSTOM_BIT));
         drop(snap);
 
-        let old = second.clone();
         let rep = replacement.clone();
         store
             .submit(move |tx| {
                 IncidentTable::put(tx, &rep)?;
-                if tx
-                    .get::<PointTable>(&point_key(rep.time_created, &rep.id))?
-                    .is_none()
-                {
-                    changed::<IncidentTable>(tx, Some(&old), Some(&rep))?;
-                }
                 Ok(())
             })
             .unwrap()
@@ -678,12 +636,6 @@ mod tests {
         store
             .submit(move |tx| {
                 tx.delete::<IncidentTable>(&IncidentTable::primary_key(&rep))?;
-                if tx
-                    .get::<PointTable>(&point_key(rep.time_created, &rep.id))?
-                    .is_some()
-                {
-                    changed::<IncidentTable>(tx, Some(&rep), None)?;
-                }
                 Ok(())
             })
             .unwrap()

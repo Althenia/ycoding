@@ -1,3 +1,4 @@
+mod common;
 mod history;
 mod windows;
 
@@ -34,7 +35,7 @@ type Rank = (Reverse<i64>, Reverse<i64>);
 type Page = (usize, Vec<(Group, Counts)>);
 
 const PAGE_LIMIT: usize = 512;
-const RANK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const RANK_TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT: Error = Error::Domain {
     kind: "projection_recovering",
     message: "Incident report preparation timed out",
@@ -91,8 +92,7 @@ impl Groups {
     fn page(&self, offset: usize, limit: usize) -> Page {
         let rows = self
             .ranked
-            .iter()
-            .skip(offset)
+            .iter_from_offset(offset)
             .take(limit)
             .map(|((_, key), counts)| (key.as_ref().clone(), *counts))
             .collect();
@@ -104,6 +104,8 @@ impl Groups {
 pub(super) struct Index {
     keys: CowBTreeMap<Arc<[u8]>, (Rank, Arc<Group>)>,
     history: History,
+    common: common::Common,
+    versions: Option<ycoding_store::Versions>,
     cache: Windows,
     models: Groups,
     agents: Groups,
@@ -144,13 +146,16 @@ impl projection::Index for Index {
     const KEY: &'static str = RollupTable::NAME;
 
     fn observes(tables: &[&str]) -> bool {
-        tables.contains(&Self::SOURCE) || tables.contains(&PointTable::NAME)
+        tables.contains(&Self::SOURCE)
+            || tables.contains(&PointTable::NAME)
+            || tables.contains(&BucketTable::NAME)
     }
 
     fn change_key<'a>(name: &str, key: &'a [u8]) -> Option<Cow<'a, [u8]>> {
         let tag = match name {
             Self::KEY => 0,
             PointTable::NAME => 1,
+            BucketTable::NAME => 2,
             _ => return None,
         };
         Some(Cow::Owned([&[tag][..], key].concat()))
@@ -161,7 +166,11 @@ impl projection::Index for Index {
     }
 
     fn load(snapshot: &Snapshot) -> Result<Self, Error> {
-        let mut index = Self::default();
+        let mut index = Self {
+            versions: Some(source_versions(snapshot)?),
+            common: common::Common::load(snapshot)?,
+            ..Self::default()
+        };
         index.history.load(snapshot)?;
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -190,6 +199,10 @@ impl projection::Index for Index {
         let Some((&tag, key)) = key.split_first() else {
             return Err(Error::Incompatible("empty incident projection key"));
         };
+        self.versions = Some(source_versions(snapshot)?);
+        if tag == 2 {
+            return self.common.update(snapshot, key);
+        }
         if tag == 1 {
             return self.history.update(snapshot, key);
         }
@@ -211,7 +224,18 @@ impl projection::Index for Index {
     }
 }
 
+fn source_versions(snapshot: &Snapshot) -> Result<ycoding_store::Versions, Error> {
+    snapshot
+        .versions(&[RollupTable::NAME, PointTable::NAME, BucketTable::NAME])
+        .ok_or_else(crate::session::index::recovering)
+}
+
 impl Index {
+    fn current(&self, client: &Client) -> bool {
+        self.versions
+            .as_ref()
+            .is_none_or(|versions| client.versions_current(versions))
+    }
     fn rank(
         &self,
         client: &ycoding_store::WeakClient,
@@ -223,14 +247,6 @@ impl Index {
         }
         client.ensure_open()?;
         let Window { from, to, by_agent } = window;
-        if from == 0 && to.is_none() {
-            return Ok(self
-                .groups(by_agent)
-                .ranked
-                .iter()
-                .map(|((_, key), counts)| (key.clone(), *counts))
-                .collect());
-        }
         let mut rows: Vec<_> = if self.history.covers(from) {
             let mut rows: Vec<(Arc<Group>, Counts)> = Vec::new();
             for (group, timeline) in &self.history.groups {
@@ -254,11 +270,20 @@ impl Index {
             rows
         } else {
             let client = client.upgrade().ok_or(Error::Closed)?;
+            let snapshot = client.projection_snapshot()?;
+            if self
+                .versions
+                .as_ref()
+                .is_some_and(|v| !v.current(&snapshot))
+            {
+                return Err(crate::session::index::recovering());
+            }
             let totals = Archive {
-                snapshot: client.snapshot()?,
+                snapshot,
                 deadline,
                 by_agent,
                 totals: BTreeMap::new(),
+                bytes: 0,
             }
             .range(from, to)?;
             totals
@@ -266,7 +291,13 @@ impl Index {
                 .map(|(group, counts)| (Arc::new(group), counts))
                 .collect()
         };
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
         rows.sort_unstable_by(|(a, ac), (b, bc)| ac.rank().cmp(&bc.rank()).then_with(|| a.cmp(b)));
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
         Ok(rows.into())
     }
 }
@@ -276,6 +307,7 @@ struct Archive {
     deadline: Instant,
     by_agent: bool,
     totals: BTreeMap<Group, Counts>,
+    bytes: usize,
 }
 
 impl Archive {
@@ -350,6 +382,12 @@ impl Archive {
             after = page.last().map(T::primary_key);
             for record in page {
                 let (key, counts) = row(record, self.by_agent);
+                if !self.totals.contains_key(&key) {
+                    self.bytes += group_bytes(&key) + size_of::<Counts>() + 64;
+                    if self.bytes > 16 * 1024 * 1024 {
+                        return Err(crate::session::index::recovering());
+                    }
+                }
                 self.totals.entry(key).or_default().merge(counts);
             }
             if done {
