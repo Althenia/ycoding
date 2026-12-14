@@ -2067,7 +2067,8 @@ impl Factory {
                 services.info.clone(),
                 stopped,
                 catalog_start.clone(),
-            )?;
+            )
+            .await?;
             let leaf = Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
                 permissions: services.permissions.clone(),
                 guardrails: services.guardrails.clone(),
@@ -2968,7 +2969,7 @@ impl Factory {
 
     // Watches this generation's configuration sources. A debounced change rebuilds the
     // Location while this generation is current; a failed rebuild keeps it and keeps watching.
-    fn watch(
+    async fn watch(
         &self,
         prepared: &Prepared,
         generation: u64,
@@ -2977,71 +2978,74 @@ impl Factory {
         catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
     ) -> Result<crate::dispatch::Boxed<()>, Failure> {
         use ycoding_core::platform::filesystem::watcher::{Input, Kind};
-        let disk = &prepared.disk;
-        let directories = disk
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                config::Entry::Directory(path)
-                | config::Entry::AgentsDirectory(path)
-                | config::Entry::ClaudeDirectory(path) => Some(path.clone()),
-                _ => None,
-            })
-            .filter(|path| {
-                !self
-                    .options
-                    .roots
-                    .contains_runtime_data(path)
-                    .unwrap_or(false)
-            })
-            .collect::<Vec<_>>();
-        let files = disk
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                config::Entry::File(path)
-                | config::Entry::Document {
-                    path: Some(path), ..
-                } => Some(path.clone()),
-                _ => None,
-            })
-            .filter(|file| {
-                !directories
-                    .iter()
-                    .any(|directory| file.starts_with(directory))
-            })
-            .collect::<Vec<_>>();
-        let legacy = disk
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                config::Entry::Directory(path) => Some(path),
-                _ => None,
-            })
-            .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
-            .collect::<Vec<_>>();
-        let subscriptions = directories
-            .into_iter()
-            .map(|path| (path, Kind::Directory))
-            .chain(files.into_iter().map(|path| (path, Kind::File)))
-            .filter_map(|(path, kind)| {
-                self.globals
-                    .watcher
-                    .subscribe(Input {
-                        ignore: legacy
-                            .iter()
-                            .filter(|directory| directory.starts_with(&path))
-                            .map(|directory| directory.to_string_lossy().into_owned())
-                            .collect(),
-                        path,
-                        kind,
-                    })
-                    .map_err(
-                        |error| tracing::warn!(%error, "configuration source cannot be watched"),
-                    )
-                    .ok()
-            })
-            .collect::<Vec<_>>();
+        let disk = prepared.disk.clone();
+        let roots = self.options.roots.clone();
+        let service = self.globals.watcher.clone();
+        let subscriptions = ycoding_core::exec::spawn_blocking(move || {
+            let directories = disk
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    config::Entry::Directory(path)
+                    | config::Entry::AgentsDirectory(path)
+                    | config::Entry::ClaudeDirectory(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .filter(|path| {
+                    !roots
+                        .contains_runtime_data(path)
+                        .unwrap_or(false)
+                })
+                .collect::<Vec<_>>();
+            let files = disk
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    config::Entry::File(path)
+                    | config::Entry::Document {
+                        path: Some(path), ..
+                    } => Some(path.clone()),
+                    _ => None,
+                })
+                .filter(|file| {
+                    !directories
+                        .iter()
+                        .any(|directory| file.starts_with(directory))
+                })
+                .collect::<Vec<_>>();
+            let legacy = disk
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    config::Entry::Directory(path) => Some(path),
+                    _ => None,
+                })
+                .flat_map(|directory| [directory.join("plugin"), directory.join("plugins")])
+                .collect::<Vec<_>>();
+            directories
+                .into_iter()
+                .map(|path| (path, Kind::Directory))
+                .chain(files.into_iter().map(|path| (path, Kind::File)))
+                .filter_map(|(path, kind)| {
+                    service
+                        .subscribe(Input {
+                            ignore: legacy
+                                .iter()
+                                .filter(|directory| directory.starts_with(&path))
+                                .map(|directory| directory.to_string_lossy().into_owned())
+                                .collect(),
+                            path,
+                            kind,
+                        })
+                        .map_err(|error| {
+                            tracing::warn!(error_kind = ?error.kind(), "configuration source cannot be watched")
+                        })
+                        .ok()
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|_| unavailable("configuration watcher startup worker"))?;
         let locations = self.locations.get().cloned();
         let models = prepared.models_updated.clone();
         let wellknown = prepared.wellknown_updated.clone();
@@ -3060,11 +3064,19 @@ impl Factory {
             for mut subscription in subscriptions {
                 let sender = sender.clone();
                 forwarders.spawn(async move {
-                    while subscription.recv().await.is_ok() {
+                    loop {
+                        let update = subscription.recv().await;
+                        if update
+                            .as_ref()
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotConnected)
+                        {
+                            return;
+                        }
                         if matches!(
                             sender.try_send(()),
                             Err(async_channel::TrySendError::Closed(_))
-                        ) {
+                        ) || update.is_err()
+                        {
                             return;
                         }
                     }

@@ -3366,17 +3366,32 @@ terminate canonical ancestor cycles. Windows path helpers accept drive, Cygwin
 and WSL prefixes, normalize native canonical paths, and preserve directory-glob
 suffixes and drive roots.
 
-`filesystem::watcher::Service` shares native notify subscriptions by watch kind,
-absolute target and sorted unique ignores. Acquisition is serialized per watch
-identity; unrelated identities initialize independently. File watches observe the parent but
-publish only target updates; directory watches publish create/update/delete
-events. The last subscription releases its native watcher. Native callback errors
-are reported to stderr. Directory native startup has a ten-second deadline;
-startup errors and timeouts select notify polling with 100-millisecond
-content-comparing scans. Polling and non-kernel-recursive native backends
-(inotify, kqueue) watch each included directory nonrecursively, pruning
-ignored/protected directories during initial inventory and as new subtrees are
-registered; entries already inside a newly registered directory publish Create.
+`filesystem::watcher::Service` shares the startup result and live backend by
+watch kind, normalized absolute target and sorted unique ignores. File watches
+ignore the filter list and report only updates to the exact target. Native file
+watches observe its parent. Directory watches report create, update and delete.
+`active_count` counts ready entries without waiting for a pending identity.
+
+`watcher/startup.rs` reserves at most four native and four independent fallback
+starts per process, one per backend and identity. A start has ten seconds to hand
+off its result. Native failure, timeout or saturation selects polling. Fallback
+saturation returns `WouldBlock` without queuing. A timed-out worker keeps its
+reservation until it disposes of any late result. A blocked system call cannot be
+forcibly interrupted. At most 256 live or retiring worker bodies own backends.
+Last drop closes delivery and signals stop; the worker releases the backend and
+`exec::WorkerThread` arranges the join off the caller thread.
+
+`watcher/polling.rs` compares snapshots of included paths. On Unix, file identity,
+length, modification time and status-change time detect replacements and rewrites
+even if the modification time is restored. The poller also hashes regular files
+with microsecond-aligned status timestamps, or all regular files where Unix
+status timestamps are unavailable. Idle intervals double from 100 ms to one
+second; changes restore the short interval. Polling observes differences between
+completed snapshots, not every intervening write.
+
+Polling and non-kernel-recursive native backends (inotify, kqueue) prune
+ignored/protected directories during inventory. Entries already inside a newly
+registered directory publish Create.
 Ignore patterns compile once per subscription and match each inventory or
 event path without recompiling. macOS FSEvents and Windows use one
 kernel-recursive watch on the root, which registers nothing per directory
@@ -3388,9 +3403,9 @@ registration. In a directory whose status changed, it keeps only entries
 whose own status is unchanged, so an entry renamed, created or written there
 after registration reports its first event as a creation. Unreadable
 directories are skipped. Per-directory registration is not used there because each
-registration restarts an FSEvents stream and drops events in the gap. A native
-watcher that settles after its deadline is dropped. The fallback uses notify
-polling, not Node's recursive `fs.watch`. `LocationWatcher` skips home and non-VCS root watches,
+registration restarts an FSEvents stream and drops events in the gap.
+An overflow or backend rescan flag preserves the admitted prefix and then ends
+the affected receiver with a rescan error. `LocationWatcher` skips home and non-VCS root watches,
 adds configured/built-in/protected ignores, and separately observes the canonical
 Git directory with its existing members except `HEAD` ignored. It returns Schema
 `ChangedData`. Native rename

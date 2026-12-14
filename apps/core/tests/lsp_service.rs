@@ -70,6 +70,7 @@ fn main() -> ExitCode {
         cancelled_request_reaches_the_server,
         server_edits_need_a_lease,
         close_location_stops_servers,
+        closing_a_retained_server_retires_its_registered_file_watch,
         missing_binary_is_reported,
         process_limit_evicts_idle_server,
         clangd_answers_when_installed,
@@ -444,6 +445,41 @@ async fn close_location_stops_servers() {
     let again = project.server(&service).await;
     assert_ne!(again.pid, first);
     service.shutdown().await;
+}
+
+async fn closing_a_retained_server_retires_its_registered_file_watch() {
+    let project = Project::fake();
+    files(&project);
+    project.write("register-watch", "");
+    let watcher = Arc::new(ycoding_core::platform::filesystem::watcher::Service::new(
+        true,
+    ));
+    let service = Service::new(Options {
+        watcher: Some(watcher.clone()),
+        ..Options::default()
+    });
+    let server = project.server(&service).await;
+    let active = |count| {
+        let watcher = watcher.clone();
+        async move {
+            exec::timeout(Duration::from_secs(5), async {
+                while watcher.active_count().unwrap() != count {
+                    exec::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "expected {count} registered watches, found {}",
+                    watcher.active_count().unwrap()
+                )
+            });
+        }
+    };
+    active(1).await;
+    service.close_location(&project.root).await;
+    active(0).await;
+    assert!(!server.is_alive());
 }
 
 async fn missing_binary_is_reported() {
@@ -989,6 +1025,13 @@ mod fake {
                             },
                             "serverInfo": { "name": "fake-lsp" }
                         }),
+                    );
+                }
+                ("initialized", None) if state.root.join("register-watch").is_file() => {
+                    send(
+                        json!({"jsonrpc":"2.0", "id":"watch", "method":"client/registerCapability",
+                        "params":{"registrations":[{"id":"watch","method":"workspace/didChangeWatchedFiles",
+                            "registerOptions":{"watchers":[{"globPattern":"**/*.fk"}]}}]}}),
                     );
                 }
                 ("initialized", None) => {}

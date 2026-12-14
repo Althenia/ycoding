@@ -23,6 +23,7 @@ generated:
 verified: []
 ---
 
+
 ## Configuration Surfaces
 
 YCoding has three independent configuration surfaces: runtime configuration in `ycoding.json` or `ycoding.jsonc`, terminal preferences in the global `cli.json`, and managed-service settings in `service.json`, `service-local.json` or `service-<channel-hash>.json`.[^config-doc]
@@ -34,6 +35,8 @@ YCoding resolves global configuration, state, data and cache directories through
 YCoding assembles runtime configuration from lowest to highest priority: global files, the file named by `YCODING_CONFIG`, project files discovered upward from the working directory, ancestor project `.ycoding` directories, excluding any directory containing global runtime roots, authenticated well-known integration configuration, and `YCODING_CONFIG_CONTENT`.[^config-doc]
 Within one directory, `ycoding.jsonc` loads after `ycoding.json` and wins for the fields it defines.[^config-doc]
 Both formats accept comments, trailing commas, `$schema` metadata, `{env:NAME}` substitution and `{file:path}` substitution, and a missing `{file:...}` reference fails configuration loading for that Location.[^config-doc]
+
+Native and polling filesystem watches have independent startup capacity and a ten-second deadline per attempt. Native errors, timeouts and saturation select polling; a saturated polling start fails without queuing.[^config-doc]
 
 ## Invalid Configuration Recovery
 

@@ -1782,7 +1782,7 @@ Each server records an origin. A server defined or modified by a document inside
 }
 ```
 
-Location file monitoring becomes ready after its applicable workspace and Git-directory subscriptions have acquired their watchers and registered consumers. Watcher startup retains the native-subscription timeout and fallback behavior; disabled monitoring does not block Location initialization. Closing a watcher's owner while its native subscription is still starting waits until that subscription resolves or the 10-second native-subscription timeout selects the fallback, then releases the watcher, so a short-lived process exits instead of staying alive on an orphaned subscription.
+Location file monitoring becomes ready after its applicable workspace and Git-directory subscriptions have acquired their watchers and registered consumers. Disabled monitoring does not block Location initialization. Each native start has a ten-second deadline. Native errors, timeouts and unavailable startup slots select polling, which has its own ten-second startup deadline and capacity. An unavailable polling slot fails immediately. Both modes apply directory ignores. [Core filesystem watches](../apps/core/README.md#location-scoped-platform-effects) describes the limits and how polling detects changes.
 
 ## Compaction and experimental settings
 

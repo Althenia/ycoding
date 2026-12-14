@@ -155,7 +155,7 @@ struct Activity {
     progress: HashMap<String, String>,
     quiescent: Option<bool>,
     health: Option<String>,
-    watching: bool,
+    watching: Option<exec::TaskHandle<()>>,
 }
 
 struct Negotiated {
@@ -183,7 +183,6 @@ pub struct Server {
     lease: Mutex<Option<Arc<dyn EditApplier>>>,
     events: Arc<dyn Fn(Event) + Send + Sync>,
     watcher: Option<Arc<watcher::Service>>,
-    watching: OnceLock<exec::TaskHandle<()>>,
     shutdown: AtomicBool,
 }
 
@@ -240,7 +239,6 @@ impl Server {
             lease: Mutex::new(None),
             events,
             watcher: launch.watcher.clone(),
-            watching: OnceLock::new(),
             shutdown: AtomicBool::new(false),
         });
         let weak: Weak<Self> = Arc::downgrade(&server);
@@ -433,6 +431,7 @@ impl Server {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return;
         }
+        lock(&self.activity).watching.take();
         let connection = self.connection().clone();
         connection.shutdown(SHUTDOWN_GRACE).await;
     }
@@ -704,22 +703,38 @@ impl Server {
         let Some(service) = self.watcher.clone() else {
             return;
         };
+        let mut activity = lock(&self.activity);
+        if self.shutdown.load(Ordering::Acquire)
+            || activity
+                .watching
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
         let weak = Arc::downgrade(self);
         let root = self.root.clone();
-        let task = exec::spawn(async move {
-            let Ok(mut subscription) = service.subscribe(watcher::Input {
-                path: root,
-                kind: watcher::Kind::Directory,
-                ignore: ignore::patterns(),
-            }) else {
+        activity.watching = Some(exec::spawn(async move {
+            let Ok(Ok(mut subscription)) = exec::spawn_blocking(move || {
+                service.subscribe(watcher::Input {
+                    path: root,
+                    kind: watcher::Kind::Directory,
+                    ignore: ignore::patterns(),
+                })
+            })
+            .await
+            else {
+                tracing::warn!(target: "lsp", "language server file watch unavailable");
                 return;
             };
             while let Ok(update) = subscription.recv().await {
                 let Some(server) = weak.upgrade() else { return };
+                if server.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
                 server.file_changed(update).await;
             }
-        });
-        let _ = self.watching.set(task);
+        }));
     }
 
     async fn file_changed(self: &Arc<Self>, update: watcher::Update) {
@@ -802,7 +817,7 @@ impl Server {
             registration.get("method").and_then(Value::as_str)
                 == Some("workspace/didChangeWatchedFiles")
         });
-        if watches && !std::mem::replace(&mut lock(&self.activity).watching, true) {
+        if watches {
             self.start_watching();
         }
     }
@@ -914,6 +929,7 @@ impl Peer for Server {
 
     fn closed(&self, closed: &Closed) {
         self.shutdown.store(true, Ordering::Release);
+        lock(&self.activity).watching.take();
         let _ = self.readiness.send_replace(true);
         self.diagnostics_changed.send_modify(|_| {});
         (self.events)(Event::Closed(Arc::new(closed.clone())));

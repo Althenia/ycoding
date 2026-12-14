@@ -162,7 +162,8 @@ impl Owner {
     ) -> Result<(), Failure> {
         let mut observer = self.observer.lock().await;
         if observer.is_none() {
-            *observer = super::observer::Owner::start(factory, services, configuration, directory)?;
+            *observer =
+                super::observer::Owner::start(factory, services, configuration, directory).await?;
         }
         Ok(())
     }

@@ -1,13 +1,15 @@
+mod polling;
+mod startup;
+
 use super::{contains, glob, ignore, normalize, protected};
-use crate::platform::git;
-use notify::{
-    Config, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind,
-};
+use crate::{exec::WorkerThread, platform::git};
+use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
+use startup::start;
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::Duration,
 };
 use ycoding_schema::filesystem::{ChangedData, ChangedKind};
@@ -37,7 +39,7 @@ pub struct Input {
 
 struct Entry {
     subscribers: Arc<Mutex<Subscribers>>,
-    _watcher: WatcherOwner,
+    _watcher: Option<WatcherOwner>,
 }
 
 const QUEUE_CAPACITY: usize = 1024;
@@ -139,6 +141,13 @@ impl FileCallback {
                 return;
             }
         };
+        if event.need_rescan() {
+            self.subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .fail(rescan());
+            return;
+        }
         if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
@@ -176,19 +185,44 @@ impl Drop for FileCallback {
     }
 }
 
-struct WatcherOwner {
-    _native: Option<Mutex<Box<dyn Watcher + Send>>>,
-    _directory: Option<DirectoryWatcher>,
+fn rescan() -> io::Error {
+    io::Error::other("Watcher backend lost events; rescan and resubscribe")
 }
 
-struct DirectoryWatcher {
-    stop: std::sync::mpsc::SyncSender<()>,
-    wake_stop: async_channel::WeakReceiver<io::Result<notify::Event>>,
-    worker: Option<std::thread::JoinHandle<()>>,
+struct WatcherOwner {
+    stop: mpsc::SyncSender<()>,
+    wake_stop: Option<async_channel::WeakReceiver<io::Result<notify::Event>>>,
+}
+
+impl WatcherOwner {
+    fn spawn(work: impl FnOnce(mpsc::Receiver<()>) + Send + 'static) -> io::Result<Self> {
+        static WORKERS: async_lock::Semaphore = async_lock::Semaphore::new(256);
+        let permit = WORKERS.try_acquire().ok_or(io::ErrorKind::WouldBlock)?;
+        let (stop, stopping) = mpsc::sync_channel(1);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        WorkerThread::spawn(
+            std::thread::Builder::new().name("ycoding-watch".into()),
+            move || {
+                let _permit = permit;
+                tracing::dispatcher::with_default(&dispatch, || work(stopping));
+            },
+        )?;
+        Ok(Self {
+            stop,
+            wake_stop: None,
+        })
+    }
+
+    fn file(backend: Box<dyn Watcher + Send>) -> io::Result<Self> {
+        Self::spawn(move |stopping| {
+            let _ = stopping.recv();
+            drop(backend);
+        })
+    }
 }
 const KERNEL_RECURSIVE_WATCH: bool = cfg!(any(target_os = "macos", windows));
 struct Slot {
-    entry: Mutex<Weak<Entry>>,
+    entry: OnceLock<Result<Arc<Entry>, Arc<io::Error>>>,
 }
 pub struct Service {
     enabled: bool,
@@ -214,18 +248,10 @@ impl Service {
             .lock()
             .map_err(|_| io::Error::other("Watcher lock poisoned"))?;
         entries.retain(|_, entry| entry.strong_count() > 0);
-        let slots = entries
+        Ok(entries
             .values()
             .filter_map(Weak::upgrade)
-            .collect::<Vec<_>>();
-        drop(entries);
-        Ok(slots
-            .into_iter()
-            .filter(|slot| {
-                slot.entry
-                    .lock()
-                    .is_ok_and(|entry| entry.strong_count() > 0)
-            })
+            .filter(|slot| slot.entry.get().is_some_and(Result::is_ok))
             .count())
     }
 
@@ -263,31 +289,24 @@ impl Service {
                 Some(slot) => slot,
                 None => {
                     let slot = Arc::new(Slot {
-                        entry: Mutex::new(Weak::new()),
+                        entry: OnceLock::new(),
                     });
                     entries.insert(input.clone(), Arc::downgrade(&slot));
                     slot
                 }
             }
         };
-        let mut cached = slot
+        let entry = slot
             .entry
-            .lock()
-            .map_err(|_| io::Error::other("Watcher identity lock poisoned"))?;
-        let entry = match cached.upgrade() {
-            Some(entry) => entry,
-            None => {
-                let entry = initialize(&input)?;
-                *cached = Arc::downgrade(&entry);
-                entry
-            }
-        };
+            .get_or_init(|| initialize(&input).map_err(Arc::new))
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.clone()))?
+            .clone();
         let receiver = entry
             .subscribers
             .lock()
             .map_err(|_| io::Error::other("Watcher subscriber lock poisoned"))?
             .subscribe();
-        drop(cached);
         Ok(Subscription {
             entry: Some(entry),
             _slot: Some(slot),
@@ -297,29 +316,6 @@ impl Service {
 }
 
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn start<T: Send + 'static>(
-    timeout: Duration,
-    native: impl FnOnce() -> io::Result<T> + Send + 'static,
-    fallback: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = sender.send(native());
-    });
-    let error_kind = match receiver.recv_timeout(timeout) {
-        Ok(Ok(watcher)) => return Ok(watcher),
-        Ok(Err(error)) => error.kind(),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => io::ErrorKind::TimedOut,
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => io::ErrorKind::BrokenPipe,
-    };
-    tracing::warn!(
-        component = "watcher",
-        ?error_kind,
-        "native watcher startup failed; using polling fallback"
-    );
-    fallback()
-}
 
 fn backend_error(error: notify::Error) -> io::Error {
     let kind = match &error.kind {
@@ -334,25 +330,33 @@ fn backend_error(error: notify::Error) -> io::Error {
 }
 
 fn initialize(input: &Input) -> io::Result<Arc<Entry>> {
+    start(input, SUBSCRIBE_TIMEOUT, native, polling::initialize)
+}
+
+fn native(input: &Input, stop: &mpsc::Receiver<()>) -> io::Result<Arc<Entry>> {
     let subscribers = Arc::new(Mutex::new(Subscribers::default()));
     let watcher = if input.kind == Kind::File {
-        WatcherOwner {
-            _native: Some(Mutex::new(make::<RecommendedWatcher>(
-                input,
-                subscribers.clone(),
-                Config::default(),
-            )?)),
-            _directory: None,
-        }
+        WatcherOwner::file(make::<RecommendedWatcher>(
+            input,
+            subscribers.clone(),
+            Config::default(),
+            stop,
+        )?)?
     } else {
-        WatcherOwner {
-            _native: None,
-            _directory: Some(initialize_directory(input, subscribers.clone())?),
+        let setup = setup_directory::<RecommendedWatcher>(
+            input,
+            Config::default(),
+            KERNEL_RECURSIVE_WATCH,
+            Some(stop),
+        )?;
+        if stop_requested(stop) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+        spawn_directory_watcher(input, subscribers.clone(), setup)?
     };
     Ok(Arc::new(Entry {
         subscribers,
-        _watcher: watcher,
+        _watcher: Some(watcher),
     }))
 }
 
@@ -371,6 +375,7 @@ fn setup_directory<W: Watcher + Send + 'static>(
     input: &Input,
     config: Config,
     recursive: bool,
+    stop: Option<&mpsc::Receiver<()>>,
 ) -> io::Result<DirectorySetup> {
     let (mut backend, events) = WatchSender::channel();
     let mut watcher = W::new(
@@ -380,6 +385,9 @@ fn setup_directory<W: Watcher + Send + 'static>(
         config,
     )
     .map_err(backend_error)?;
+    if stop.is_some_and(stop_requested) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut matcher = IgnoreMatcher::compile(&input.ignore)?;
     let mut known = HashSet::new();
     let mut watched = HashSet::new();
@@ -391,16 +399,22 @@ fn setup_directory<W: Watcher + Send + 'static>(
         Some(registered_at)
     } else {
         let mut directories = vec![input.path.clone()];
-        inventory(
+        let initial = inventory(
             &mut matcher,
             &input.path,
             &input.path,
             &mut known,
             &mut directories,
-            None,
+            stop,
             None,
         )?;
+        if !initial.completed {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         for directory in directories {
+            if stop.is_some_and(stop_requested) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             watcher
                 .watch(&directory, RecursiveMode::NonRecursive)
                 .map_err(backend_error)?;
@@ -420,110 +434,82 @@ fn setup_directory<W: Watcher + Send + 'static>(
     })
 }
 
-fn initialize_directory(
-    input: &Input,
-    subscribers: Arc<Mutex<Subscribers>>,
-) -> io::Result<DirectoryWatcher> {
-    let native_input = input.clone();
-    let fallback_input = input.clone();
-    let setup = start(
-        SUBSCRIBE_TIMEOUT,
-        move || {
-            setup_directory::<RecommendedWatcher>(
-                &native_input,
-                Config::default(),
-                KERNEL_RECURSIVE_WATCH,
-            )
-        },
-        move || {
-            setup_directory::<PollWatcher>(
-                &fallback_input,
-                Config::default()
-                    .with_poll_interval(Duration::from_millis(100))
-                    .with_compare_contents(true),
-                false,
-            )
-        },
-    )?;
-    Ok(spawn_directory_watcher(input, subscribers, setup))
-}
-
 fn spawn_directory_watcher(
     input: &Input,
     subscribers: Arc<Mutex<Subscribers>>,
     mut setup: DirectorySetup,
-) -> DirectoryWatcher {
-    let (stop, stopping) = std::sync::mpsc::sync_channel(1);
+) -> io::Result<WatcherOwner> {
     let wake_stop = setup.events.downgrade();
     let input = input.clone();
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    let worker = std::thread::spawn(move || {
-        tracing::dispatcher::with_default(&dispatch, || {
-            if setup.inventory_pending {
-                match inventory(
-                    &mut setup.matcher,
-                    &input.path,
-                    &input.path,
-                    &mut setup.known,
-                    &mut Vec::new(),
-                    Some(&stopping),
-                    setup.registered_at,
-                ) {
-                    Ok(outcome) if outcome.completed => outcome.report(),
-                    Ok(_) => return,
-                    Err(error) => {
-                        if !stop_requested(&stopping) {
-                            subscribers
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .fail(error);
-                        }
-                        return;
+    let mut owner = WatcherOwner::spawn(move |stopping| {
+        if setup.inventory_pending {
+            match inventory(
+                &mut setup.matcher,
+                &input.path,
+                &input.path,
+                &mut setup.known,
+                &mut Vec::new(),
+                Some(&stopping),
+                setup.registered_at,
+            ) {
+                Ok(outcome) if outcome.completed => outcome.report(),
+                Ok(_) => return,
+                Err(error) => {
+                    if !stop_requested(&stopping) {
+                        subscribers
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .fail(error);
                     }
+                    return;
                 }
             }
-            loop {
-                if stop_requested(&stopping) {
-                    break;
-                }
-                let error = match setup.events.recv_blocking() {
-                    Ok(Ok(event)) => {
-                        match process_directory_event(&input, &mut setup, &subscribers, event) {
-                            Ok(()) => continue,
-                            Err(error) => error,
-                        }
-                    }
-                    Ok(Err(error)) => error,
-                    Err(_) => io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Watcher backend event channel closed",
-                    ),
-                };
-                if !stop_requested(&stopping) {
-                    subscribers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .fail(error);
-                }
+        }
+        loop {
+            if stop_requested(&stopping) {
                 break;
             }
-        });
-    });
-    DirectoryWatcher {
-        stop,
-        wake_stop,
-        worker: Some(worker),
-    }
+            let error = match setup.events.recv_blocking() {
+                Ok(Ok(event)) => {
+                    match process_directory_event(
+                        &input,
+                        &mut setup,
+                        &subscribers,
+                        event,
+                        &stopping,
+                    ) {
+                        Ok(()) => continue,
+                        Err(error) => error,
+                    }
+                }
+                Ok(Err(error)) => error,
+                Err(_) => io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Watcher backend event channel closed",
+                ),
+            };
+            if !stop_requested(&stopping) {
+                subscribers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .fail(error);
+            }
+            break;
+        }
+    })?;
+    owner.wake_stop = Some(wake_stop);
+    Ok(owner)
 }
 
-impl Drop for DirectoryWatcher {
+impl Drop for WatcherOwner {
     fn drop(&mut self) {
         let _ = self.stop.try_send(());
-        if let Some(events) = self.wake_stop.upgrade() {
+        if let Some(events) = self
+            .wake_stop
+            .as_ref()
+            .and_then(|receiver| receiver.upgrade())
+        {
             events.close();
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
         }
     }
 }
@@ -537,19 +523,25 @@ fn process_directory_event(
     setup: &mut DirectorySetup,
     subscribers: &Arc<Mutex<Subscribers>>,
     event: notify::Event,
+    stop: &mpsc::Receiver<()>,
 ) -> io::Result<()> {
+    if event.need_rescan() {
+        return Err(rescan());
+    }
     if matches!(event.kind, EventKind::Access(_)) {
         return Ok(());
     }
     let mut recovery = InventoryOutcome::default();
     for path in event.paths.into_iter().map(|path| normalize(&path)) {
+        if stop_requested(stop) {
+            return Ok(());
+        }
         if !contains(&input.path, &path) || path == input.path {
             continue;
         }
         if setup.matcher.matches(&input.path, &path)? {
             continue;
         }
-        let mut discovered = Vec::new();
         let deleted = matches!(event.kind, EventKind::Remove(_))
             || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) && !path.exists();
         let kind = if deleted {
@@ -562,6 +554,9 @@ fn process_directory_event(
             removed_directories
                 .sort_by_key(|directory| std::cmp::Reverse(directory.components().count()));
             for directory in removed_directories {
+                if stop_requested(stop) {
+                    return Ok(());
+                }
                 if let Err(error) = setup.watcher.unwatch(&directory) {
                     let error = backend_error(error);
                     if error.kind() != io::ErrorKind::NotFound {
@@ -574,7 +569,7 @@ fn process_directory_event(
             setup.known.retain(|entry| !contains(&path, entry));
             UpdateKind::Delete
         } else {
-            let kind = match event.kind {
+            match event.kind {
                 EventKind::Create(_) => {
                     setup.known.insert(path.clone());
                     UpdateKind::Create
@@ -586,41 +581,26 @@ fn process_directory_event(
                     setup.known.insert(path.clone());
                     UpdateKind::Update
                 }
-            };
-            if !setup.recursive {
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.file_type().is_dir() => {
-                        let outcome = register_subtree(
-                            input,
-                            &path,
-                            &mut setup.watcher,
-                            &mut setup.known,
-                            &mut setup.watched,
-                            &mut setup.matcher,
-                            &mut discovered,
-                        )?;
-                        recovery.missing = recovery.missing.saturating_add(outcome.missing);
-                        recovery.denied = recovery.denied.saturating_add(outcome.denied);
-                    }
-                    Ok(_) => {}
-                    Err(error) if recovery.recover(&error) => {}
-                    Err(error) => return Err(error),
-                }
             }
-            kind
         };
-        let mut subscribers = subscribers
+        let directory = if !deleted && !setup.recursive {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata.file_type().is_dir(),
+                Err(error) if recovery.recover(&error) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        subscribers
             .lock()
-            .map_err(|_| io::Error::other("Watcher subscriber lock poisoned"))?;
-        let updates =
-            std::iter::once(Update { path, kind }).chain(discovered.into_iter().map(|path| {
-                Update {
-                    path,
-                    kind: UpdateKind::Create,
-                }
-            }));
-        for update in updates {
-            subscribers.publish(update);
+            .map_err(|_| io::Error::other("Watcher subscriber lock poisoned"))?
+            .publish(Update {
+                path: path.clone(),
+                kind,
+            });
+        if directory {
+            register_subtree(input, &path, setup, subscribers, stop, &mut recovery)?;
         }
     }
     recovery.report();
@@ -630,43 +610,44 @@ fn process_directory_event(
 fn register_subtree(
     input: &Input,
     directory: &Path,
-    watcher: &mut Box<dyn Watcher + Send>,
-    known: &mut HashSet<PathBuf>,
-    watched: &mut HashSet<PathBuf>,
-    matcher: &mut IgnoreMatcher,
-    discovered: &mut Vec<PathBuf>,
-) -> io::Result<InventoryOutcome> {
-    let mut outcome = InventoryOutcome {
-        completed: true,
-        ..InventoryOutcome::default()
-    };
-    if matcher.matches(&input.path, directory)? {
-        return Ok(outcome);
+    setup: &mut DirectorySetup,
+    subscribers: &Mutex<Subscribers>,
+    stop: &mpsc::Receiver<()>,
+    outcome: &mut InventoryOutcome,
+) -> io::Result<()> {
+    if stop_requested(stop) {
+        return Ok(());
     }
-    if !watched.contains(directory) {
-        if let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive) {
+    if !setup.watched.contains(directory) {
+        if let Err(error) = setup.watcher.watch(directory, RecursiveMode::NonRecursive) {
             let error = backend_error(error);
             return if outcome.recover(&error) {
-                Ok(outcome)
+                Ok(())
             } else {
                 Err(error)
             };
         }
-        watched.insert(directory.to_owned());
+        setup.watched.insert(directory.to_owned());
+    }
+    if stop_requested(stop) {
+        return Ok(());
     }
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if outcome.recover(&error) => return Ok(outcome),
+        Err(error) if outcome.recover(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
     for entry in entries {
+        if stop_requested(stop) {
+            return Ok(());
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if outcome.recover(&error) => continue,
             Err(error) => return Err(error),
         };
         let path = normalize(&entry.path());
-        if matcher.matches(&input.path, &path)? {
+        if setup.matcher.matches(&input.path, &path)? {
             continue;
         }
         let file_type = match entry.file_type() {
@@ -674,23 +655,27 @@ fn register_subtree(
             Err(error) if outcome.recover(&error) => continue,
             Err(error) => return Err(error),
         };
-        if known.insert(path.clone()) {
-            discovered.push(path.clone());
+        if setup.known.insert(path.clone()) {
+            subscribers
+                .lock()
+                .map_err(|_| io::Error::other("Watcher subscriber lock poisoned"))?
+                .publish(Update {
+                    path: path.clone(),
+                    kind: UpdateKind::Create,
+                });
         }
         if file_type.is_dir() {
-            let child =
-                register_subtree(input, &path, watcher, known, watched, matcher, discovered)?;
-            outcome.missing = outcome.missing.saturating_add(child.missing);
-            outcome.denied = outcome.denied.saturating_add(child.denied);
+            register_subtree(input, &path, setup, subscribers, stop, outcome)?;
         }
     }
-    Ok(outcome)
+    Ok(())
 }
 
 fn make<W: Watcher + Send + 'static>(
     input: &Input,
     subscribers: Arc<Mutex<Subscribers>>,
     config: Config,
+    stop: &mpsc::Receiver<()>,
 ) -> io::Result<Box<dyn Watcher + Send>> {
     if input.kind != Kind::File {
         return Err(io::Error::other(
@@ -708,6 +693,9 @@ fn make<W: Watcher + Send + 'static>(
     };
     let mut watcher =
         W::new(move |event| callback.receive(event), config).map_err(backend_error)?;
+    if stop_requested(stop) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     watcher
         .watch(&directory, RecursiveMode::NonRecursive)
         .map_err(backend_error)?;
@@ -816,10 +804,6 @@ fn inventory(
         Err(error) if snapshot_at.is_some() && outcome.recover(&error) => return Ok(outcome),
         Err(error) => return Err(error),
     };
-    let entries = entries.collect::<Vec<_>>();
-    let entries_unchanged = snapshot_at.is_some_and(|snapshot_at| {
-        status_changed(directory).is_some_and(|changed| changed <= snapshot_at)
-    });
     for entry in entries {
         if stop.is_some_and(stop_requested) {
             outcome.completed = false;
@@ -839,15 +823,16 @@ fn inventory(
             Err(error) if snapshot_at.is_some() && outcome.recover(&error) => continue,
             Err(error) => return Err(error),
         };
-        if entries_unchanged
-            || !snapshot_at.is_some_and(|snapshot_at| {
-                status_changed(&path).is_some_and(|changed| changed > snapshot_at)
-            })
-        {
+        if !snapshot_at.is_some_and(|snapshot_at| {
+            status_changed(&path).is_some_and(|changed| changed > snapshot_at)
+                && status_changed(directory).is_none_or(|changed| changed > snapshot_at)
+        }) {
             known.insert(path.clone());
         }
         if file_type.is_dir() {
-            directories.push(path.clone());
+            if snapshot_at.is_none() {
+                directories.push(path.clone());
+            }
             let child = inventory(matcher, root, &path, known, directories, stop, snapshot_at)?;
             outcome.missing = outcome.missing.saturating_add(child.missing);
             outcome.denied = outcome.denied.saturating_add(child.denied);
@@ -1010,11 +995,15 @@ impl LocationWatcher {
 }
 
 #[cfg(test)]
+mod lifecycle;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        Config, Input, Kind, PollWatcher, RecommendedWatcher, SUBSCRIBE_TIMEOUT, Service,
-        Subscribers, UpdateKind, initialize, setup_directory, spawn_directory_watcher, start,
+        Config, Input, Kind, RecommendedWatcher, SUBSCRIBE_TIMEOUT, Service, Subscribers,
+        UpdateKind, initialize, setup_directory, spawn_directory_watcher, start,
     };
+    use notify::PollWatcher;
     use std::{
         fs, io,
         sync::{Arc, Barrier, Mutex, mpsc},
@@ -1046,10 +1035,7 @@ mod tests {
         let directory = spawn_directory_watcher(input, subscribers.clone(), setup);
         Arc::new(super::Entry {
             subscribers,
-            _watcher: super::WatcherOwner {
-                _native: None,
-                _directory: Some(directory),
-            },
+            _watcher: Some(directory.unwrap()),
         })
     }
 
@@ -1085,10 +1071,7 @@ mod tests {
             .subscribe_with(input.clone(), |_| {
                 Ok(Arc::new(super::Entry {
                     subscribers: subscribers.clone(),
-                    _watcher: super::WatcherOwner {
-                        _native: None,
-                        _directory: None,
-                    },
+                    _watcher: None,
                 }))
             })
             .unwrap();
@@ -1168,7 +1151,7 @@ mod tests {
             receiver: subscribers.lock().unwrap().subscribe(),
         };
         let setup = controlled_setup(&input, false, true, events);
-        let _worker = spawn_directory_watcher(&input, subscribers, setup);
+        let _worker = spawn_directory_watcher(&input, subscribers, setup).unwrap();
         for i in 0..super::QUEUE_CAPACITY {
             assert_eq!(
                 subscription.recv().await.unwrap().path,
@@ -1267,6 +1250,14 @@ mod tests {
         assert!(!text.contains("watcher terminated"));
     }
 
+    fn startup_input(name: &str) -> Input {
+        Input {
+            path: std::env::temp_dir().join(name),
+            kind: Kind::Directory,
+            ignore: vec![],
+        }
+    }
+
     #[test]
     fn native_startup_recovery_logs_only_the_error_kind() {
         let logs = Logs::default();
@@ -1278,14 +1269,15 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             start(
+                &startup_input("log-recovery"),
                 SUBSCRIBE_TIMEOUT,
-                || {
+                |_, _| {
                     Err::<(), _>(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "synthetic private native startup detail",
                     ))
                 },
-                || Ok(()),
+                |_, _| Ok(()),
             )
             .unwrap();
         });
@@ -1543,10 +1535,7 @@ mod tests {
             };
             let entry = Arc::new(super::Entry {
                 subscribers: subscribers.clone(),
-                _watcher: super::WatcherOwner {
-                    _native: None,
-                    _directory: None,
-                },
+                _watcher: None,
             });
             let service = Service::new(true);
             let mut subscription = service.subscribe_with(input, |_| Ok(entry)).unwrap();
@@ -1577,10 +1566,7 @@ mod tests {
         };
         drop(super::Entry {
             subscribers: subscribers.clone(),
-            _watcher: super::WatcherOwner {
-                _native: None,
-                _directory: None,
-            },
+            _watcher: None,
         });
         drop(callback);
         assert!(subscribers.lock().unwrap().failure.is_none());
@@ -1597,18 +1583,8 @@ mod tests {
             kind: Kind::Directory,
             ignore: vec!["ignored".into()],
         };
-        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
-        let receiver = subscribers.lock().unwrap().subscribe();
-        let setup = setup_directory::<PollWatcher>(
-            &input,
-            Config::default()
-                .with_poll_interval(Duration::from_millis(10))
-                .with_compare_contents(true),
-            false,
-        )
-        .unwrap();
-        assert!(!setup.watched.contains(&root.join("ignored")));
-        let watcher = spawn_directory_watcher(&input, subscribers, setup);
+        let watcher = super::lifecycle::polling(&Service::new(true), input);
+        let receiver = &watcher.receiver;
         fs::write(root.join("ignored/hidden"), "hidden").unwrap();
         fs::write(root.join("nested/visible"), "visible").unwrap();
         crate::exec::timeout(Duration::from_secs(2), async {
@@ -1680,9 +1656,10 @@ mod tests {
         assert_eq!(SUBSCRIBE_TIMEOUT, Duration::from_secs(10));
         assert_eq!(
             start(
+                &startup_input("fallback-error"),
                 Duration::from_secs(1),
-                || Err::<usize, _>(io::Error::other("native failed")),
-                || Ok(7)
+                |_, _| Err::<usize, _>(io::Error::other("native failed")),
+                |_, _| Ok(7)
             )
             .unwrap(),
             7
@@ -1696,12 +1673,13 @@ mod tests {
         let (release, resumed) = mpsc::channel();
         let (dropped, observed) = mpsc::channel();
         let value = start(
+            &startup_input("fallback-stall"),
             Duration::from_millis(20),
-            move || {
+            move |_, _| {
                 resumed.recv().unwrap();
                 Ok(Some(Native(dropped)))
             },
-            || Ok(None),
+            |_, _| Ok(None),
         )
         .unwrap();
         assert!(value.is_none());
@@ -1780,7 +1758,7 @@ mod tests {
             kind: Kind::Directory,
             ignore: vec![],
         };
-        let setup = setup_directory::<RecommendedWatcher>(&input, Config::default(), true)
+        let setup = setup_directory::<RecommendedWatcher>(&input, Config::default(), true, None)
             .expect("recursive native setup must not depend on reading the whole tree");
         assert!(
             setup.known.is_empty(),
@@ -1789,7 +1767,7 @@ mod tests {
         );
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let receiver = subscribers.lock().unwrap().subscribe();
-        let watcher = spawn_directory_watcher(&input, subscribers, setup);
+        let watcher = spawn_directory_watcher(&input, subscribers, setup).unwrap();
         async fn next(
             receiver: &async_channel::Receiver<io::Result<super::Update>>,
             path: &std::path::Path,
@@ -1854,7 +1832,7 @@ mod tests {
             ignore: vec![],
         };
         let mut setup =
-            setup_directory::<RecommendedWatcher>(&input, Config::default(), true).unwrap();
+            setup_directory::<RecommendedWatcher>(&input, Config::default(), true, None).unwrap();
         fs::write(&existing, "after").unwrap();
         fs::write(&edited, "after").unwrap();
         let moved = root.join("churn/moved.txt");
@@ -1882,6 +1860,7 @@ mod tests {
                 &subscribers,
                 notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
                     .add_path(path.to_path_buf()),
+                &stopping,
             )
             .unwrap();
             receiver.try_recv().unwrap().unwrap().kind
@@ -1933,7 +1912,7 @@ mod tests {
             ignore: vec![],
         };
         let mut setup =
-            setup_directory::<RecommendedWatcher>(&input, Config::default(), true).unwrap();
+            setup_directory::<RecommendedWatcher>(&input, Config::default(), true, None).unwrap();
         let (_stop, stopping) = mpsc::channel();
         let completed = inventory(
             &mut setup.matcher,

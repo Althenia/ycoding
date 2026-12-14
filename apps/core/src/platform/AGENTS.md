@@ -16,6 +16,7 @@ It does not own tool definitions or permission checks (`../tools`), guardrail cl
 | Path | Responsibility |
 | --- | --- |
 | `filesystem/` | `Location`, `mutation::Service`, glob, ignore, fuzzy search, MIME table, watcher. |
+| `filesystem/watcher/` | Native and fallback startup reservations, cancellable polling and lifecycle fixtures. |
 | `shell/`, `process/`, `pty/` | Shell ledger and paging; spawn, descendant ownership and cleanup (`process/macos.rs` reads native identities and group RSS on macOS); PTY transport and control fencing (Unix and Windows). |
 | `git/`, `worktree/`, `project_copy/` | VCS access, managed worktrees, copy strategy and collision handling. |
 | `sandbox/` | OS confinement (macOS Seatbelt, Linux bubblewrap) selected by `ExecutionMode`. Full Access uses no YCoding sandbox. A one-command escalation in a Sandboxed Session retains the macOS agent automation restrictions. |
@@ -41,6 +42,8 @@ It does not own tool definitions or permission checks (`../tools`), guardrail cl
 
 ```sh
 cargo test --locked -p ycoding-core --test 'filesystem_*' --test 'git_*' --test 'worktree_*' --test 'shell_*'
+cargo test --locked -p ycoding-core --lib platform::filesystem::watcher:: -- --test-threads=1
+cargo test --locked --release -p ycoding-core --lib platform::filesystem::watcher::lifecycle::large_tree_fallback_profile -- --exact --ignored --nocapture
 cargo test --locked -p ycoding-core --test pty_platform --test pty_transport --test process_group --test process_spawner
 cargo test --locked -p ycoding-core --test browser_lifecycle --test computer_service --test interaction   # browser, computer, interaction
 cargo fmt --all -- --check

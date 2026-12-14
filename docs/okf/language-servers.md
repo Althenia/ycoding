@@ -19,10 +19,11 @@ sources:
 - id: tool
   resource: repo:///apps/core/src/tools/builtin/lsp.rs
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-08T09:00:00Z'
+  by: agent:ycoding
+  at: '2026-12-14T18:25:23Z'
 verified: []
 ---
+
 
 ## Servers and configuration
 
@@ -32,10 +33,18 @@ YCoding ships a catalog of language servers for Rust, TypeScript and JavaScript,
 
 Servers start lazily on the first matching `lsp` call or file write, and one process serves one Location, workspace root, server ID, execution mode and launch fingerprint, shared by every Session in the Location.[^service][^runtime-doc] The service keeps at most eight servers and evicts the least recently used idle one, backs off 30 s after a failed start, restarts a crashed server on the next call after 1 s, 5 s and 15 s, and disables it after a fourth crash in five minutes until `restart` or Location close.[^service] Closing a Location shuts down its servers.[^runtime-doc]
 
+A server that registers `workspace/didChangeWatchedFiles` releases its forwarding task on shutdown or connection loss, even if a caller retains the server.[^runtime-doc]
+
 ## Permissions
 
 The `lsp` tool asserts `lsp` and `read` on the target file, starting a server asserts `lsp_server` on `<origin>:<command line>`, and a code action command asserts `lsp_command`.[^config-doc][^tool] Built-in defaults ask for `project:*` servers and for every command.[^config-doc] Rename and code-action edits pass the same checks as the `edit` tool before any file is written.[^tool]
 
 ## Diagnostics feedback and events
 
-After a successful write, edit or patch, the result gains the diagnostics that are new since the Session last saw them for the changed files, within an 8 s budget.[^runtime-doc] Server state and diagnostic changes publish the live-only, payload-free `lsp.updated` event at most every 2 s.[^runtime-doc]
+After a successful write, edit or patch, the result gains the diagnostics that are new since that Session last saw them for the changed files, within an 8 s budget.[^runtime-doc] Server state and diagnostic changes publish the live-only, payload-free `lsp.updated` event at most every 2 s.[^runtime-doc]
+
+[^catalog]: repo:///apps/core/src/lsp/catalog.rs
+[^config-doc]: repo:///docs/configuration.md
+[^service]: repo:///apps/core/src/lsp/service.rs
+[^runtime-doc]: repo:///docs/runtime.md
+[^tool]: repo:///apps/core/src/tools/builtin/lsp.rs

@@ -14,21 +14,12 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub fn start(
+    pub async fn start(
         factory: &Factory,
         services: &ServiceSet,
         configuration: &ycoding_core::resources::config::Configuration,
         directory: &Path,
     ) -> Result<Option<Self>, Failure> {
-        if directory == factory.options.roots.home.as_path()
-            && factory
-                .git
-                .discover(directory)
-                .map_err(|_| unavailable("Location repository observation"))?
-                .is_none()
-        {
-            return Ok(None);
-        }
         let ignored = configuration
             .latest("watcher")
             .and_then(|value| match value {
@@ -48,16 +39,38 @@ impl Owner {
                 _ => None,
             })
             .unwrap_or_default();
-        let mut watcher = LocationWatcher::start(
-            &factory.globals.watcher,
-            &factory.git,
-            directory,
-            &factory.options.roots.home,
-            std::env::consts::OS,
-            true,
-            &ignored,
-        )
-        .map_err(|_| unavailable("Location filesystem observer"))?;
+        let service = factory.globals.watcher.clone();
+        let home = factory.options.roots.home.clone();
+        let git = factory.git.clone();
+        let directory = directory.to_path_buf();
+        let Some((mut watcher, mut branch, git, directory)) =
+            ycoding_core::exec::spawn_blocking(move || {
+                if directory == home
+                    && git
+                        .discover(&directory)
+                        .map_err(|_| unavailable("Location repository observation"))?
+                        .is_none()
+                {
+                    return Ok::<_, Failure>(None);
+                }
+                let watcher = LocationWatcher::start(
+                    &service,
+                    &git,
+                    &directory,
+                    &home,
+                    std::env::consts::OS,
+                    true,
+                    &ignored,
+                )
+                .map_err(|_| unavailable("Location filesystem observer"))?;
+                let branch = git::vcs::branch(&git, &directory).current;
+                Ok(Some((watcher, branch, git, directory)))
+            })
+            .await
+            .map_err(|_| unavailable("Location observer startup worker"))??
+        else {
+            return Ok(None);
+        };
         let reference = location::Ref {
             directory: services.info.directory.clone(),
             workspace_id: services.info.workspace_id.clone(),
@@ -67,11 +80,8 @@ impl Owner {
             .bind(factory.events.clone(), Some(reference.clone()))
             .map_err(|_| unavailable("Location observer events"))?;
         let feed = factory.events.clone();
-        let git = factory.git.clone();
-        let directory = directory.to_path_buf();
-        let mut branch = git::vcs::branch(&git, &directory).current;
         let (stop, stopped) = watch::channel(false);
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::spawn_on_pool(async move {
             loop {
                 let update = match futures_util::future::select(
                     std::pin::pin!(stopped.changed()),
