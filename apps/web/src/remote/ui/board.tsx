@@ -11,7 +11,7 @@ import { wiresLive } from "./board-gates"
 import { SwimlaneGraph } from "./timeline"
 import { createDocumentVisibility } from "./visibility"
 import { timelineLive, timelineScrollTarget, type Swimlanes, type TimelineNode } from "./timeline-model"
-import { liveStatusLine, stepsLabel } from "./output-first"
+import { liveStatusLine, stepsLabel } from "./unit-status"
 import type { PromptUnit, UnitStatus } from "./prompt-units"
 import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, atelierTabTarget, type AtelierView } from "./atelier-view"
 import "./board.css"
@@ -144,7 +144,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
   }
   if (sheet.kind === "shell") return <>
     <header class="board-sheet__head"><p class="board-sheet__kicker">Terminal</p></header>
-    <ul class="board-sheet__well recess"><For each={sheet.shells.slice(0, CANVAS.shells)}>{(shell) => <li><code>{shell.command}</code><span class="board-sheet__exit" data-ok={shell.exit === 0 ? "" : undefined}>{shell.exit === undefined ? shell.status : `exit ${shell.exit}`}</span></li>}</For></ul>
+    <ul class="board-sheet__well board-sheet__terminal recess"><For each={sheet.shells.slice(-CANVAS.shells)}>{(shell) => <li><code title={shell.command}>{shell.command ?? "Command unreported"}</code><span class="board-sheet__exit" data-ok={shell.exit === 0 ? "" : undefined}>{shell.exit === undefined ? shell.status : `exit ${shell.exit}`}</span></li>}</For></ul>
     <Show when={sheet.shells.length > CANVAS.shells}><p class="board-sheet__meta">+{sheet.shells.length - CANVAS.shells} more commands</p></Show>
   </>
   return props.handlers.renderGate(sheet.gate.key)

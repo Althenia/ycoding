@@ -171,7 +171,7 @@ test("project context keeps the shared Session search and its draft through rout
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open project Release train"]')`); attempt++) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('[aria-label="Open project Release train"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.project-context')`); attempt++) await Bun.sleep(25)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.top-bar .project-context-toggle')`); attempt++) await Bun.sleep(25)
     await openSheet(page)
     expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations [aria-current="page"]').dataset.destination`)).toBe("chat")
     expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .session-list').length`)).toBe(1)

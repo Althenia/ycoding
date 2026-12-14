@@ -866,8 +866,8 @@ describe("markdown", () => {
       expect(decodeArray(decodeString)(state["labels"])).toEqual(["TypeScript", "TypeScript", "Code"])
       expect(decodeString(state["iconPath"])).toBe("M8 7l-5 5 5 5")
       expect(decodeArray(decodeRecord)(state["buttons"])).toEqual([
-        { label: "Wrap lines", text: "Wrap lines", pressed: "false", action: "wrap" },
-        { label: "Copy code", text: "Copy code", pressed: null, action: "copy" },
+        { label: "Wrap lines", text: "", pressed: "false", action: "wrap" },
+        { label: "Copy code", text: "", pressed: null, action: "copy" },
       ])
       expect(decodeString(state["radius"])).toBe("8px")
       expect(decodeString(state["font"])).toMatch(/JetBrains Mono|monospace/)

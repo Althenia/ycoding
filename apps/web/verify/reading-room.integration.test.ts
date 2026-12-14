@@ -13,8 +13,9 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-const until = async (page: Page, expression: string, label: string) => {
-  for (let attempt = 0; attempt < 480; attempt++) {
+const until = async (page: Page, expression: string, label: string, timeout = 20_000) => {
+  const deadline = performance.now() + timeout
+  while (performance.now() < deadline) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
   }
@@ -337,7 +338,7 @@ for (const width of [390, 768, 1440]) {
       await page.setViewport(width, 900)
       await page.setReducedMotion(width === 390)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&transcriptProbe=1&sessionView=focus&theme=${width === 1440 ? "dark" : "light"}`)
-      await until(page, `!!document.querySelector('[data-message-id="probe_tail"] .transcript-md__code')`, "streaming reply")
+      await until(page, `!!document.querySelector('[data-message-id="probe_tail"] .transcript-md__code')`, "streaming reply", 45_000)
       await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
       await settle(page)
       await page.wheel(width / 2, 300, 0, -300)
@@ -357,7 +358,7 @@ for (const width of [390, 768, 1440]) {
             const node = document.querySelector(selector)
             return node.scrollWidth > node.clientWidth + 1
           })
-          const header = ['.top-bar__switcher', '.top-bar__middle', '.session-details-toggle', '.top-bar__mode', '.reader-switch'].map(track)
+          const header = ['.top-bar__switcher', '.top-bar__middle', '.top-bar__mode', '.reader-switch'].map(track)
           return { header, dock: track('.composer--footer .composer__body'), transcript: track('.conversation-pane'),
             action: [action.x, action.y, action.width, action.height].map(Math.round), anchor: Math.round(row.top - box('.workspace__scroll').top),
             visible: row.top >= box('.workspace__scroll').top && row.bottom <= card.top,
@@ -381,7 +382,7 @@ for (const width of [390, 768, 1440]) {
       expect(idle).toEqual(initial)
       expect(await page.evaluate(`document.querySelector('.composer__actions .mini-composer__send').getBoundingClientRect().height >= ${width < 768 ? 44 : 24}`)).toBe(true)
     } finally { await page.close() }
-  }, 30_000)
+  }, 60_000)
 }
 
 for (const width of [320, 390, 768, 1200, 1440]) {

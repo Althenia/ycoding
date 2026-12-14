@@ -1,4 +1,3 @@
-import { outputFirst } from "../src/remote/ui/output-first"
 import { render } from "solid-js/web"
 import { RouterProvider } from "@tanstack/solid-router"
 import { createAppRouter } from "../src/app"
@@ -11,7 +10,6 @@ import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
 
-if (new URLSearchParams(location.search).get("details") !== "folded") outputFirst.setAll(true)
 
 window.localStorage.setItem(ATELIER_VIEW_KEY, "focus")
 

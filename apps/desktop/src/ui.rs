@@ -133,6 +133,7 @@ pub struct State {
     pub pin_note: Option<Note>,
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
+    pub project_panel: bool,
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
     pub project_board: Option<ProjectBoardRead>,
     pub system: Read<AtRevision<SystemView>>,
@@ -1992,6 +1993,7 @@ pub enum Intent {
         source: ModelSource,
         change: SystemChange,
     },
+    ProjectPanel(bool),
     ToggleProjectBoard(ProjectBoardTarget),
     RetryProjectBoard(ProjectBoardTarget),
     ChangeMember {

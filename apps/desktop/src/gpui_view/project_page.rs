@@ -367,7 +367,7 @@ fn register(
         .children(rows);
     let detail = projects
         .get(list.selected)
-        .map(|project| detail(state, project, revision, submit, palette));
+        .map(|project| detail(state, project, revision, submit, palette, window, cx));
     div()
         .flex()
         .items_start()
@@ -416,6 +416,8 @@ fn detail(
     revision: Option<u64>,
     submit: &Rc<dyn Fn(Intent)>,
     palette: ShellPalette,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Stateful<Div> {
     let target = revision.map(|revision| ProjectBoardTarget {
         revision,
@@ -438,13 +440,26 @@ fn detail(
     let aria = format!("{label}: {name}");
     let control = if let Some(toggle) = target.clone() {
         let action = submit.clone();
-        super::action_button(
+        super::action_button_with_body(
             button_id,
-            format!("{label} {}", if open.is_some() { "↓" } else { "→" }),
+            div()
+                .flex()
+                .gap_1()
+                .items_center()
+                .child(desk::glyph(
+                    if open.is_some() {
+                        desk::Glyph::ChevronDown
+                    } else {
+                        desk::Glyph::ChevronRight
+                    },
+                    palette.current_ink,
+                ))
+                .child(label),
             aria,
             None,
             Rc::new(move || action(Intent::ToggleProjectBoard(toggle.clone()))),
         )
+        .aria_expanded(open.is_some())
         .text_color(rgb(palette.current_ink))
         .hover(move |style| style.bg(rgb(palette.hover)))
     } else {
@@ -542,6 +557,36 @@ fn detail(
                             .text_size(px(12.))
                             .text_color(rgb(palette.secondary_ink))
                             .child(crate::view::safe_text(&participant.state)),
+                    )
+                })
+                .when_some(revision, |row, revision| {
+                    let session_id = participant.session_id.clone();
+                    let send = submit.clone();
+                    let label = format!(
+                        "Open Session: {}",
+                        crate::view::safe_text(&participant.title)
+                    );
+                    row.child(
+                        super::action_button_with_body(
+                            format!("project-open-{session_id}"),
+                            desk::glyph(desk::Glyph::ChevronRight, palette.current_ink),
+                            label.clone(),
+                            None,
+                            Rc::new(move || {
+                                send(Intent::SelectSession {
+                                    revision,
+                                    session_id: session_id.clone(),
+                                })
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_none()
+                        .size(px(32.))
+                        .p_0()
+                        .tooltip(crate::gpui_host::icons::hint(&label, palette))
+                        .hover(move |style| style.bg(rgb(palette.hover))),
                     )
                 })
         });
@@ -653,14 +698,22 @@ fn detail(
                     ))
                     .into_any_element()
             }
-            Read::Ready(board) => board_rows(board, palette).into_any_element(),
+            Read::Ready(board) => {
+                board_rows(board, &project.id, palette, window, cx).into_any_element()
+            }
             Read::Unavailable => message("Project Board unavailable.", palette),
         });
     }
     pane
 }
 
-fn board_rows(board: &ui::ProjectBoard, palette: ShellPalette) -> Div {
+fn board_rows(
+    board: &ui::ProjectBoard,
+    project: &str,
+    palette: ShellPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
     let mut content = div().flex().flex_col().gap_4();
     for (label, rows) in [
         ("Participants", &board.nodes),
@@ -668,6 +721,39 @@ fn board_rows(board: &ui::ProjectBoard, palette: ShellPalette) -> Div {
         ("Handoffs", &board.handoffs),
         ("Reviews", &board.reviews),
     ] {
+        let expanded = window.use_keyed_state(
+            SharedString::from(format!("board-{project}-{label}")),
+            cx,
+            |_, _| true,
+        );
+        let open = *expanded.read(cx);
+        let title = format!("{label} ({})", rows.len());
+        let header = super::action_button_with_context(
+            format!("project-section-{label}"),
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(desk::glyph(
+                    if open {
+                        desk::Glyph::ChevronDown
+                    } else {
+                        desk::Glyph::ChevronRight
+                    },
+                    palette.current_ink,
+                ))
+                .child(desk::stat_label(&title, palette)),
+            title,
+            None,
+            Rc::new(move |cx| {
+                expanded.update(cx, |value, cx| {
+                    *value = !*value;
+                    cx.notify();
+                })
+            }),
+        )
+        .aria_expanded(open)
+        .hover(move |style| style.bg(rgb(palette.hover)));
         let mut section = div()
             .flex()
             .flex_col()
@@ -675,16 +761,18 @@ fn board_rows(board: &ui::ProjectBoard, palette: ShellPalette) -> Div {
             .pt_3()
             .border_t_1()
             .border_color(rgb(palette.divider))
-            .child(desk::stat_label(
-                &format!("{label} ({})", rows.len()),
-                palette,
-            ));
-        for row in rows {
+            .child(header);
+        for (index, row) in rows.iter().enumerate().filter(|_| open) {
             section = section.child(
                 div()
-                    .font_family(MONO)
-                    .text_size(px(12.))
-                    .line_height(px(18.))
+                    .id(format!("project-{label}-{index}"))
+                    .debug_selector(move || format!("project-{label}-{index}"))
+                    .px_3()
+                    .py_2()
+                    .border_l_1()
+                    .border_color(rgb(palette.divider))
+                    .text_size(px(14.))
+                    .line_height(px(21.))
                     .text_color(rgb(palette.ink))
                     .child(crate::view::safe_text(row)),
             );

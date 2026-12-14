@@ -538,7 +538,7 @@ describe("Atelier top bar and switcher", () => {
     const css = await topBar()
     const phone = "@media (max-width: 767px)"
     const hidden = (selector: string) => declarationsWhere(css, (rule) => rule.header.split(",").map((part) => part.trim()).includes(selector) && rule.conditions.includes(phone)).display
-    for (const selector of [".top-bar__repository", ".top-bar__separator", ".top-bar__end > .session-details-toggle"]) expect(hidden(selector)).toBe("none")
+    for (const selector of [".top-bar__repository", ".top-bar__separator"]) expect(hidden(selector)).toBe("none")
     expect(hidden(".top-bar__activity")).toBeUndefined()
     expect(declarationsWhere(css, (rule) => rule.header === ".top-bar__switcher" && rule.conditions.includes(phone)).flex).toBe("1 1 auto")
     expect(declarationsWhere(css, (rule) => rule.header.includes(".top-bar__switcher") && rule.conditions.includes("@media (pointer: coarse)"))["min-block-size"]).toBe("var(--yc-hit-min)")

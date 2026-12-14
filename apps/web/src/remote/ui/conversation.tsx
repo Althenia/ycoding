@@ -50,7 +50,7 @@ import { parentAnswer, questionAnswerState, questionHistory } from "../question-
 import { FormAssessment } from "./form-request"
 import { DecisionActions } from "./decision-actions"
 import { promptUnits } from "./prompt-units"
-import { liveStatusLine } from "./output-first"
+import { liveStatusLine } from "./unit-status"
 import { FormRequest } from "./form-request"
 import { guardrailCommand, guardrailHeader, permissionHeader, uniqueStrings, withQueuePosition } from "../decision-dock"
 import { humanReviewText, readGradedAnswers } from "../decision-grades"

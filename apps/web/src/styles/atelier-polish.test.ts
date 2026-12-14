@@ -42,7 +42,7 @@ describe("Atelier sheets, tabs and focus", () => {
     const landing = (await ui("landing.css")).rules
     expect(base(board, ".sheet.board-sheet:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-elevation-raised), var(--yc-focus-glow)" })
     expect(base(topBar, ".atelier-tabs__tab:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
-    for (const selector of [".board-zoom > button:focus-visible", ".needs-you:focus-visible", ".unit-details__toggle:focus-visible"]) expect(base(board, selector)["box-shadow"]).toBe("var(--yc-focus-glow)")
+    for (const selector of [".board-zoom > button:focus-visible", ".needs-you:focus-visible"]) expect(base(board, selector)["box-shadow"]).toBe("var(--yc-focus-glow)")
     expect(base(composer, ".landing-card:focus-visible")["box-shadow"]).toBe("var(--yc-focus-glow)")
     expect(base(landing, ".landing-starter:focus-visible")).toMatchObject({ outline: "none", "box-shadow": "var(--yc-focus-glow)" })
     expect(base(timeline, ".swimlanes__graph").position).toBe("absolute")
@@ -185,7 +185,7 @@ describe("Atelier top bar priority, sheet labels and Canvas insets (W31, W32)", 
     expect(at(bar, ".top-bar__end .remote-connection-label", "@media (max-width: 1599px)").display).toBe("none")
     expect(at(bar, ".top-bar", "@media (max-width: 1099px)")["grid-template-columns"]).toBe("minmax(min-content, 1fr) auto")
     expect(at(bar, ".top-bar__middle", "@media (max-width: 1099px)")).toMatchObject({ "grid-row": "2", "grid-column": "1 / -1" })
-    expect(at(bar, ".top-bar__end > .session-details-toggle", "@media (max-width: 767px)").display).toBe("none")
+    expect(base(bar, ".top-bar__end > .project-context-toggle").flex).toBe("none")
   })
 
   test("a sheet kicker ellipsizes as a block, never clips mid-word, and a gate column keeps 20rem", async () => {

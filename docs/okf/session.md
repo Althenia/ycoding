@@ -67,7 +67,7 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 ## Compaction and Transcript
 
-Focus shows the delivery mark below the user bubble. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
+Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context without leaving the conversation. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
 
 YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] Each TUI transcript layout bounds retained row and Markdown data by weight (16 MiB) and count (800 entries), and can retain measured heights without the rendered rows. Messages too large to cache still render.[^runtime-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
 

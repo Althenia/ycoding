@@ -409,6 +409,11 @@ impl Desktop {
         if self.state.page != Page::Chat {
             return;
         }
+        if self.state.project_panel
+            && matches!(action, Action::Toggle | Action::Show(_) | Action::Context)
+        {
+            self.write(Intent::ProjectPanel(false));
+        }
         let was_open = self.inspector_open();
         let previous = self.visible_companion_tab();
         let action = if self.companion.reading && !self.companion.state.open {
@@ -1899,7 +1904,7 @@ impl Desktop {
                 .items_center()
                 .justify_between()
                 .child(panels::caps(label, palette))
-                .child(shell::text_action(action, palette).px_0())
+                .child(action)
         };
         let mut body = column()
             .gap_0()
@@ -1907,11 +1912,12 @@ impl Desktop {
             .line_height(px(20.))
             .child(header(
                 "Active window",
-                self.companion_button(
+                self.icon_button(
                     "refresh-context",
                     "Refresh insights",
-                    None,
-                    Action::Read(Query::Context),
+                    super::icons::Icon::Refresh,
+                    palette,
+                    super::Action::Companion(Action::Read(Query::Context)),
                 ),
             ));
         match view::displayable(&chat.context, &self.state.connection) {
@@ -1979,10 +1985,11 @@ impl Desktop {
         body = body.child(
             header(
                 "Session usage",
-                self.button(
+                self.icon_button(
                     "companion-usage",
                     "Open usage",
-                    None,
+                    super::icons::Icon::Gauge,
+                    palette,
                     super::Action::Intent(Intent::Show(Page::Usage)),
                 )
                 .bg(rgb(palette.sheet)),

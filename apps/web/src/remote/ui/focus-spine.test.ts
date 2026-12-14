@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantPart, RemoteMessageView } from "../projection"
 import { spineLive, spineMark } from "./focus-spine"
-import { promptUnits } from "./prompt-units"
 import type { TranscriptRow } from "./transcript-rows"
 
 const row = (message: RemoteMessageView): TranscriptRow => ({ kind: "message", id: message.id, message, continued: false })
@@ -11,7 +10,6 @@ const assistant = (id: string, parts: readonly AssistantPart[], error?: string):
 const first: RemoteMessageView = { kind: "user", id: "u1", text: "Trace the retry", state: "consumed", created: 1 }
 const rows: readonly TranscriptRow[] = [
   row(first),
-  { kind: "details", id: "details:u1", details: { unit: promptUnits([first], "idle")[0]!, expanded: false } },
   row(assistant("a_reply", [{ kind: "text", ordinal: 0, text: "Found it." }, tool("apply_patch")])),
   row(assistant("a_tool", [tool("read"), tool("apply_patch")])),
   row(assistant("a_explore", [tool("read"), { kind: "reasoning", ordinal: 0, text: "…" }])),
@@ -33,7 +31,7 @@ describe("Focus spine", () => {
     expect(reply("")).toBeUndefined()
   })
 
-  test("each event row gets one node of its kind, and Details, exploration-only and notice rows carry the thread without one", () => {
+  test("each event row gets one node of its kind, and exploration-only and notice rows carry the thread without one", () => {
     expect(rows.flatMap((item) => {
       const mark = spineMark(item)
       return mark ? [[item.id, mark.kind]] : []

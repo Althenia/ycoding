@@ -786,8 +786,6 @@ fn focus_tool(id: &str, name: &str, status: &str) -> ui::MessagePart {
 struct FocusSheet {
     state: ui::State,
     session: Vec<ui::Message>,
-    details: bool,
-    details_flipped: std::collections::HashSet<String>,
     saved: Rc<RefCell<Vec<Saved>>>,
     interaction: gpui_view::TranscriptUi,
 }
@@ -803,9 +801,6 @@ impl Render for FocusSheet {
             .child(gpui_view::focus_sheet(
                 &self.state,
                 &units,
-                self.details,
-                &self.details_flipped,
-                Rc::new(|_| {}),
                 None,
                 Some(gpui::div().child("Decision dock").into_any_element()),
                 Presentation::default(),
@@ -840,13 +835,13 @@ fn focus_optimistic_new_chat_precedes_session_selection(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn focus_prompts_use_body_lines_and_keep_delivery_without_details(cx: &mut TestAppContext) {
+fn focus_prompts_use_body_lines_and_show_delivery_and_step_metadata(cx: &mut TestAppContext) {
     let session = vec![
         message("short", true, "Review paging"),
         message("reply", false, "Done"),
         message("multi", true, "First line\nSecond line"),
     ];
-    let (view, cx) = cx.add_window_view(move |_, _| FocusSheet {
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state: interactive_state(session.clone()),
         session,
         ..Default::default()
@@ -854,15 +849,6 @@ fn focus_prompts_use_body_lines_and_keep_delivery_without_details(cx: &mut TestA
     for (id, height) in [("transcript-4-short-0", 24.), ("transcript-4-multi-0", 48.)] {
         assert_eq!(cx.debug_bounds(id).unwrap().size.height, gpui::px(height));
     }
-    assert!(cx.debug_bounds("delivery-sent-short").is_some());
-    assert!(cx.debug_bounds("focus-stats-short").is_none());
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.details = true;
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
     assert!(cx.debug_bounds("focus-stats-short").is_some());
     assert!(cx.debug_bounds("delivery-sent-short").is_some());
 }
@@ -928,7 +914,6 @@ fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
         session,
         interaction: ui,
         saved: output,
-        ..Default::default()
     });
     cx.run_until_parked();
     for (_, bytes) in images {
@@ -960,14 +945,17 @@ fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn focus_long_prompts_are_inset_and_replies_span_the_page(cx: &mut TestAppContext) {
+fn desktop_atelier_focus_prose_and_lists_span_the_code_width(cx: &mut TestAppContext) {
     let prompt = "Review the changes in the paging controls and check how the table responds to a narrow window. ".repeat(6);
     let session = vec![
         message("question", true, &prompt),
         message(
             "answer",
             false,
-            &"The first page keeps its offset while additional records load. ".repeat(6),
+            &format!(
+                "{}\n\n- Check the first page.\n\n```sh\nbun test\n```",
+                "The first page keeps its offset while additional records load. ".repeat(6),
+            ),
         ),
     ];
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
@@ -980,8 +968,14 @@ fn focus_long_prompts_are_inset_and_replies_span_the_page(cx: &mut TestAppContex
         let prompt = cx.debug_bounds("transcript-4-question-0").unwrap();
         let reply = cx.debug_bounds("focus-reply-answer").unwrap();
         let paragraph = cx.debug_bounds("transcript-4-answer-0-0").unwrap();
+        let list = cx.debug_bounds("transcript-4-answer-0-1").unwrap();
+        let code = cx.debug_bounds("transcript-4-answer-0-2-code").unwrap();
         assert_eq!(paragraph.left(), reply.left());
-        assert_eq!(paragraph.size.width, gpui::px(640.));
+        assert!(
+            paragraph.right() >= code.right(),
+            "prose fills the code track"
+        );
+        assert!(list.right() >= code.right(), "lists fill the code track");
         assert!(
             prompt.size.height <= gpui::px(if width > 1000. { 150. } else { 240. }),
             "long prompt is not a display headline: {prompt:?}"
@@ -1043,7 +1037,6 @@ fn focus_shows_all_prompts_and_gates_without_a_pager(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state,
         session,
-        details: true,
         ..Default::default()
     });
     let headline = cx.debug_bounds("focus-prompt-msg_prompt").unwrap();
@@ -1066,9 +1059,7 @@ fn focus_shows_all_prompts_and_gates_without_a_pager(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn focus_compacted_output_first_shows_failed_and_outcome_tools_and_hides_stale_recalls(
-    cx: &mut TestAppContext,
-) {
+fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &mut TestAppContext) {
     let mut failed_glob = ui::Message {
         id: "msg_glob".into(),
         created: 2_000,
@@ -1108,7 +1099,9 @@ fn focus_compacted_output_first_shows_failed_and_outcome_tools_and_hides_stale_r
         parts: vec![
             ui::MessagePart::Reasoning("Inspecting files".into()),
             focus_tool("call_read", "read", "completed"),
+            ui::MessagePart::Text("Checking the test output".into()),
             focus_tool("call_shell", "shell", "completed"),
+            ui::MessagePart::Text("The checks passed".into()),
         ],
     };
     failed_glob.streaming = false;
@@ -1182,62 +1175,100 @@ fn focus_compacted_output_first_shows_failed_and_outcome_tools_and_hides_stale_r
             })),
         ]),
     });
-    let (view, cx) = cx.add_window_view(move |_, _| FocusSheet {
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state,
         session,
-        details: false,
         ..Default::default()
     });
     assert!(
         cx.debug_bounds("focus-compaction-msg_cmp").is_some(),
-        "compaction divider is visible when details is off"
+        "compaction divider is visible"
     );
     assert!(
         cx.debug_bounds("focus-tool-msg_glob-call_glob-chip")
             .is_some(),
-        "failed exploration tools remain visible when details is off"
+        "failed exploration tools remain visible"
     );
     assert!(
         cx.debug_bounds("focus-tool-msg_glob-call_glob-error")
             .is_some(),
-        "failed tool error summary is visible inline when collapsed"
+        "failed tool error summary is visible inline"
     );
     assert!(
         cx.debug_bounds("focus-tool-msg_shell-call_shell-chip")
             .is_some(),
-        "settled outcome tools remain visible when details is off"
+        "settled outcome tools remain visible"
     );
-    assert!(
-        cx.debug_bounds("focus-tool-msg_shell-call_read-chip")
-            .is_none(),
-        "succeeded exploration tools stay hidden behind Details"
-    );
-    assert!(
-        cx.debug_bounds("recall-summary").is_none(),
-        "recall notices stay hidden when details is off"
-    );
-    assert!(
-        cx.debug_bounds("atelier-details-msg_glob").is_some(),
-        "promptless units still expose a Details toggle"
-    );
-    cx.update(|_, cx| {
-        view.update(cx, |view, cx| {
-            view.details_flipped.insert("msg_glob".into());
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
     assert!(
         cx.debug_bounds("focus-tool-msg_shell-call_read-chip")
             .is_some(),
-        "expanding the unit reveals hidden exploration tools"
+        "successful exploration tools are visible without an action"
     );
     assert!(
-        cx.debug_bounds("recall-summary").is_some(),
-        "expanding the unit reveals post-compaction recall notices"
+        cx.debug_bounds("reasoning-ses_focus-msg_shell-0-summary")
+            .is_some(),
+        "reasoning is visible inline"
     );
     assert!(
-        cx.debug_bounds("recall-title").is_some(),
-        "in-window recall notice renders cleanly"
+        cx.debug_bounds("transcript-4-msg_shell-2-0").is_some(),
+        "interim replies are visible inline"
     );
+    assert!(cx.debug_bounds("transcript-4-msg_shell-4-0").is_some());
+    assert!(
+        cx.debug_bounds("atelier-details-msg_glob").is_none(),
+        "there is no per-unit Details control"
+    );
+    let notice = cx.debug_bounds("recall-summary").unwrap();
+    let before = cx
+        .debug_bounds("focus-tool-msg_glob-call_glob-error")
+        .unwrap();
+    let after = cx
+        .debug_bounds("focus-tool-msg_shell-call_read-chip")
+        .unwrap();
+    assert!(before.bottom() <= notice.top() && notice.bottom() <= after.top());
+}
+
+#[test]
+fn desktop_atelier_board_uses_the_reported_shell_command() {
+    use ycoding_desktop::atelier::{self, Lane, Sheet};
+
+    let mut command = focus_tool("call_shell", "shell", "completed");
+    let ui::MessagePart::Tool { input, .. } = &mut command else {
+        unreachable!()
+    };
+    *input = r#"{"description":"Run tests","commandPreview":"bun test"}"#.into();
+    let mut diff = focus_tool("call_bash", "bash", "completed");
+    let ui::MessagePart::Tool { input, .. } = &mut diff else {
+        unreachable!()
+    };
+    *input = r#"{"description":"Compare changes","commandPreview":"git diff"}"#.into();
+    let mut status = focus_tool("call_status", "shell", "completed");
+    let ui::MessagePart::Tool { input, .. } = &mut status else {
+        unreachable!()
+    };
+    *input = r#"{"description":"Check working tree","commandPreview":"git status"}"#.into();
+    let mut reply = message("reply", false, "Checks passed");
+    reply.parts = vec![command, diff, status];
+    let units = atelier::units(&[message("prompt", true, "Run checks"), reply], false);
+    let board = atelier::canvas(&atelier::Input {
+        session: Some("session"),
+        units: &units,
+        children: &[],
+        origins: None,
+        gates: vec![],
+        older_history: false,
+        picked: None,
+    });
+    let (_, artifacts) = board
+        .lanes
+        .iter()
+        .find(|(lane, _)| *lane == Lane::Artifacts)
+        .unwrap();
+    let Sheet::Shells { shells, hidden } = &artifacts[0].sheet else {
+        panic!("expected shell artifact");
+    };
+    assert_eq!(*hidden, 1);
+    assert_eq!(shells.len(), 2);
+    assert_eq!(shells[0].command_preview.as_deref(), Some("git diff"));
+    assert_eq!(shells[1].command_preview.as_deref(), Some("git status"));
 }

@@ -234,6 +234,16 @@ test("MCP Apps support interactive SEP-1865 apps with tools/call, resources/read
     </script></body></html>`
     await page.evaluate(`window.setApp(${JSON.stringify(interactiveHtml)}, { prefersBorder: true })`)
     await waitFor(page, `document.querySelector("main iframe.mcp-app-frame--bordered:not([hidden])") !== null`, "Interactive MCP App did not become ready with border")
+    expect(await page.evaluate(`(() => {
+      const frame = document.querySelector('main iframe.mcp-app-frame--bordered:not([hidden])')
+      const probe = document.createElement('span')
+      probe.style.color = 'var(--yc-line-subtle)'
+      document.body.append(probe)
+      const border = getComputedStyle(frame)
+      const valid = border.borderTopColor === getComputedStyle(probe).color && border.borderTopStyle === 'solid' && parseFloat(border.borderTopWidth) > 0
+      probe.remove()
+      return valid
+    })()`)).toBe(true)
     await waitFor(page, `window.appEvents.some((e) => e.interactiveTool) && window.appEvents.some((e) => e.interactiveResource)`, "Interactive MCP App did not complete tools/call and resources/read")
     const state = await page.evaluate(`({
       height: document.querySelector("main iframe")?.style.blockSize,

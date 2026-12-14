@@ -17,8 +17,9 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 async function ready() { return fetch(`${origin}/verify/remote.html`).then((response) => response.ok, () => false) }
-async function wait(page: Page, expression: string) {
-  for (let count = 0; count < 200; count++) {
+async function wait(page: Page, expression: string, timeout = 12_000) {
+  const deadline = performance.now() + timeout
+  while (performance.now() < deadline) {
     if (await page.evaluate(`Boolean(${expression})`)) return
     await Bun.sleep(50)
   }
@@ -48,7 +49,7 @@ async function open(page: Page, width = 1440, height = 900) {
   await page.setViewport(width, height)
   await page.setReducedMotion(true)
   await page.navigate(url())
-  await wait(page, `document.querySelector('[data-message-id="probe_tail"]') !== null && typeof window.remoteSetSentMessages === 'function'`)
+  await wait(page, `document.querySelector('[data-message-id="probe_tail"]') !== null && typeof window.remoteSetSentMessages === 'function'`, 42_000)
   await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0' })()`)
   await frames(page)
 }

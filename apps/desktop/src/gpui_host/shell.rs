@@ -449,7 +449,7 @@ impl Desktop {
         }
     }
 
-    fn icon_button(
+    pub(super) fn icon_button(
         &self,
         id: &str,
         label: &str,
@@ -467,6 +467,7 @@ impl Desktop {
                 let _ = tx.try_send(action.clone());
             }),
         )
+        .tooltip(super::icons::hint(label, palette))
         .flex()
         .items_center()
         .justify_center()
@@ -867,49 +868,7 @@ impl Desktop {
             .when(
                 session.is_some()
                     || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty()),
-                |bar| {
-                    let details_toggle = (self.atelier_view == crate::atelier::View::Focus
-                        && session.is_some())
-                    .then(|| {
-                        let tx = self.sender.clone();
-                        let on = self.atelier_details;
-                        gpui_view::action_button_with_body(
-                            "atelier-details-toggle".into(),
-                            mono()
-                                .text_size(px(12.))
-                                .text_color(rgb(if on {
-                                    palette.current_ink
-                                } else {
-                                    palette.secondary_ink
-                                }))
-                                .child(if on { "details on" } else { "details off" }),
-                            "All details".into(),
-                            Some(on),
-                            Rc::new(move || {
-                                let _ = tx.try_send(Action::AtelierDetails);
-                            }),
-                        )
-                        .scene_probe("atelier-details-toggle")
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .h(px(32.))
-                        .px_2()
-                        .py_0()
-                        .rounded(px(6.))
-                        .hover(move |style| style.bg(rgb(palette.hover)))
-                        .focus_visible(move |style| style.shadow(glow(palette)))
-                    });
-                    bar.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_2()
-                            .child(self.view_tabs(palette, animate))
-                            .children(details_toggle),
-                    )
-                },
+                |bar| bar.child(self.view_tabs(palette, animate)),
             )
             .child(
                 side()

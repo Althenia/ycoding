@@ -62,9 +62,11 @@ test("Atelier gap: an empty Projects page has one New project action", () => {
   expect(html.match(/New project<\/button>/g)).toHaveLength(1)
 })
 
-test("closed Project context gives its entire column back to chat and wraps row identity", async () => {
+test("Project context floats above the footer without claiming a chat column and wraps row identity", async () => {
   const css = await Bun.file(new URL("projects.css", import.meta.url)).text()
-  expect(css).toMatch(/\.workspace\.workspace--project-closed\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+  expect(css).toMatch(/\.project-desktop \{[^}]*position:absolute;[^}]*anchor\(--project-footer top,/)
+  expect(css).toMatch(/\.project-desktop\[hidden\] \{ display:none; \}/)
+  expect(css).not.toMatch(/\.workspace[^{}]*\{[^}]*grid-template-columns/)
   expect(css).toMatch(/\.project-member strong[^}]*white-space:\s*normal/)
 })
 
@@ -103,7 +105,7 @@ test("Ledger: Projects uses a two-pane Atelier master-detail workspace with open
 
 test("Atelier gap: Project coordination uses open rows and serif hierarchy", async () => {
   const css = await Bun.file(new URL("projects.css", import.meta.url)).text()
-  expect(css).toMatch(/\.project-heading h2[^{}]*\{[^}]*var\(--yc-font-serif\)/)
+  expect(css).toMatch(/\.project-heading h1[^{}]*\{[^}]*var\(--yc-font-serif\)/)
   for (const selector of [".project-coordination__master", ".project-coordination__list li", ".project-coordination__request"]) {
     const row = css.split("\n").find((line) => line.startsWith(`${selector} {`)) ?? ""
     expect(row).not.toBe("")

@@ -1030,6 +1030,7 @@ async fn run(
                         view.usage_force_refresh = page == ui::Page::Usage;
                         update(&snapshot, |state| {
                             state.page = page;
+                            state.project_panel = false;
                             state.project_board = None;
                             state.workspace = ui::Read::Unavailable;
                             state.usage_clear_confirm = None;
@@ -1634,6 +1635,14 @@ async fn run(
                                 revision,
                                 kind,
                                 outcome,
+                            }
+                        });
+                    }
+                    Intent::ProjectPanel(open) => {
+                        update(&snapshot, |state| {
+                            if state.page == ui::Page::Chat {
+                                state.project_panel = open;
+                                pending_reads.page |= open;
                             }
                         });
                     }
@@ -2602,14 +2611,18 @@ async fn run(
                     Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
                         match &event {
                             connection::Event::IndexResync => {
-                                let page = lock(&snapshot).page;
+                                let (page, panel) = {
+                                    let state = lock(&snapshot);
+                                    (state.page, state.project_panel)
+                                };
                                 pending_reads.union(Reads {
                                     rail: true,
                                     directories: true,
-                                    page: matches!(
-                                        page,
-                                        ui::Page::Usage | ui::Page::Projects | ui::Page::Team
-                                    ),
+                                    page: panel
+                                        || matches!(
+                                            page,
+                                            ui::Page::Usage | ui::Page::Projects | ui::Page::Team
+                                        ),
                                     ..Reads::default()
                                 });
                                 if lock(&snapshot).companion.is_some() {
@@ -5096,6 +5109,7 @@ fn native_source(source: ui::ModelSource) -> Source {
 }
 
 fn clear_chat(state: &mut ui::State) {
+    state.project_panel = false;
     state.attachment = None;
     let directories = std::mem::take(&mut state.chat.directories);
     state.chat = ui::Chat {
@@ -6034,6 +6048,30 @@ async fn refresh_with_overlay(
         });
     };
     let page = async {
+        if request.reads.page && request.page == ui::Page::Chat && lock(&snapshot).project_panel {
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if crate::view::visible(&state.projects, Some(request.revision)).is_none() {
+                    state.projects = ui::Read::Loading;
+                }
+            });
+            let result = async {
+                let lease = workspace.lease(Some(request.revision), false)?;
+                let groups = workspace.coordination_groups(&lease).await?;
+                Ok(lease.at(groups))
+            }
+            .await;
+            publish(&workspace, &snapshot, request.revision, |state| {
+                if state.page == ui::Page::Chat && state.project_panel {
+                    state.projects = to_read(result, |groups| {
+                        groups
+                            .iter()
+                            .filter_map(crate::members::parse_group)
+                            .collect()
+                    });
+                }
+            });
+            return;
+        }
         if !request.reads.page
             || matches!(
                 request.page,
@@ -11007,6 +11045,77 @@ mod workspace_page_tests {
             }
             assert_eq!(names, expected);
         }
+    }
+
+    #[compio::test]
+    async fn session_project_panel_loads_only_coordination_while_open() {
+        use workspace_support::{json_domain, operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                let input = request_data(&request);
+                let value = match operation(&request).diagnostic_name.as_str() {
+                    "coordination.list" => {
+                        assert_eq!(input, json_domain(json!({})));
+                        json!({"data":[{
+                            "id":"cgrp_example", "name":"Build", "revision":4, "active":true,
+                            "masterSessionID":"ses_example", "memberCount":0,
+                            "settings":{"concurrency":2}, "time":{"created":1,"updated":2}
+                        }]})
+                    }
+                    "coordination.get" => {
+                        assert_eq!(
+                            input,
+                            json_domain(json!({"params":{"groupID":"cgrp_example"}}))
+                        );
+                        json!({"data":{
+                            "id":"cgrp_example", "name":"Build", "revision":4, "active":true,
+                            "settings":{"concurrency":2}, "time":{"created":1,"updated":2},
+                            "members":[], "master":{
+                                "sessionID":"ses_example", "title":"Lead", "location":{"directory":"/synthetic"},
+                                "state":"running", "lastActivity":1, "pending":[]
+                            }
+                        }})
+                    }
+                    other => panic!("unexpected request {other}"),
+                };
+                Ok(success(request, value))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        for (open, expected) in [(false, 0), (true, 2), (false, 2)] {
+            update(&snapshot, |state| {
+                state.page = ui::Page::Chat;
+                state.project_panel = open;
+            });
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        page: true,
+                        ..Reads::default()
+                    },
+                    selected: view.selected.clone(),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+            assert_eq!(client.calls().len(), expected);
+        }
+        let state = lock(&snapshot);
+        let projects = crate::view::visible(&state.projects, Some(2)).unwrap();
+        assert_eq!(projects[0].master.session_id, "ses_example");
+        assert!(crate::view::visible(&state.projects, Some(3)).is_none());
     }
 
     #[compio::test]

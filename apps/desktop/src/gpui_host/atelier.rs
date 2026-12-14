@@ -41,7 +41,9 @@ impl Desktop {
             } else {
                 0.
             };
-        let layout = self.reading.layout(width, self.atelier_view);
+        let layout = self
+            .reading
+            .layout(width, self.atelier_view, state.project_panel);
         let sessions = (layout.left > 0. && !self.atelier_switcher)
             .then(|| self.reading_sessions(state, palette, window, cx));
         let confirmed = view::displayable(&state.chat.transcript, &state.connection);
@@ -256,18 +258,21 @@ impl Desktop {
         let line = (self.atelier_view == View::Timeline && has_history)
             .then(|| crate::timeline::history(&atelier::board(&input).groups));
         let selected = line.as_ref().and_then(|line| self.reading.selected(line));
-        let changes = (layout.right > 0.
-            && !(self.atelier_view == View::Focus && self.companion.state.open))
-            .then(|| {
-                if self.atelier_view == View::Focus {
-                    column().gap_0().scene_probe("reading-changes").child(
-                        self.companion_panel(palette, layout.right, window, cx)
-                            .size_full(),
-                    )
-                } else {
-                    self.reading_changes(state, palette, &units, selected)
-                }
-            });
+        let changes = if state.project_panel {
+            Some(self.reading_project(state, palette))
+        } else {
+            (layout.right > 0. && !(self.atelier_view == View::Focus && self.companion.state.open))
+                .then(|| {
+                    if self.atelier_view == View::Focus {
+                        column().gap_0().scene_probe("reading-changes").child(
+                            self.companion_panel(palette, layout.right, window, cx)
+                                .size_full(),
+                        )
+                    } else {
+                        self.reading_changes(state, palette, &units, selected)
+                    }
+                })
+        };
         let changes = changes.map(|panel| panel.track_focus(&self.reading_focus));
         let wrap = |desk: AnyElement| layout.render(sessions, desk, changes);
         let use_canvas = self.atelier_view == View::Canvas && has_history;
@@ -614,14 +619,6 @@ impl Desktop {
                         gpui_view::focus_sheet(
                             state,
                             &units,
-                            self.atelier_details,
-                            &self.atelier_details_flipped,
-                            {
-                                let tx = self.sender.clone();
-                                Rc::new(move |unit_id| {
-                                    let _ = tx.try_send(Action::AtelierUnitDetails(unit_id));
-                                })
-                            },
                             self.focus_jump.take(),
                             dock.map(IntoElement::into_any_element),
                             self.appearance,
@@ -1417,7 +1414,7 @@ fn sheet_label(placed: &Placed, unit: &atelier::Unit) -> String {
         Sheet::Subagent(child) => format!("Open {} in Focus Sheet", view::safe_text(&child.title)),
         Sheet::More(count) => format!("Show {count} more in Team"),
         Sheet::Diff { .. } => "Open captured changes".into(),
-        Sheet::Shells { .. } => "Open shell details in Focus Sheet".into(),
+        Sheet::Shells { .. } => "Open all shell calls in Focus".into(),
         Sheet::Gate(gate) => format!("Review {}", view::safe_text(&gate.title)),
     }
 }
@@ -1700,7 +1697,9 @@ fn sheet_body(
                         .items_center()
                         .min_w_0()
                         .gap_2()
-                        .child(code(&shell.title))
+                        .child(code(
+                            shell.command_preview.as_deref().unwrap_or("Shell command"),
+                        ))
                         .child(code(&shell.status).flex_none().text_color(rgb(
                             match shell.status.as_str() {
                                 "completed" => palette.success_ink,
@@ -1711,7 +1710,7 @@ fn sheet_body(
                         )))
                 }))
                 .when(*hidden > 0, |shells| {
-                    shells.child(code(&format!("+{hidden} calls")))
+                    shells.child(code(&format!("+{hidden} more in Focus")))
                 }),
         ),
         Sheet::Gate(gate) => card

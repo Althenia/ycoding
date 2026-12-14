@@ -1,6 +1,8 @@
-import { For, Show, createMemo, type JSX } from "solid-js"
+import { For, Show, createMemo, createSignal, createUniqueId, type JSX } from "solid-js"
 import type { CoordinationBoard, CoordinationPendingRequest } from "../presentation/contracts"
 import { blockedReasonText, swarmCounts, swarmIndex, swarmStateLabel, swarmSummary, type BlockedSubagent, type SwarmMember } from "./team-model"
+import { Icon } from "../../ui/icon"
+import { Collapsible } from "../../ui/collapsible"
 import "./swarm-board.css"
 
 export type SwarmBoardView = {
@@ -42,7 +44,7 @@ export function SwarmHierarchy(props: { readonly members: () => readonly SwarmMe
         <p class="swarm-board__meta"><span class="swarm-board__status">{swarmStateLabel(entry())}</span> · {blocked() ? "Requested subagent" : `Session ${entry().id}`}</p>
         <Show when={blockedReasonText(entry())}>{(reason) => <p class="swarm-board__reason" role="status">Blocked: {reason()}</p>}</Show>
         <p class="swarm-board__meta">Agent {entry().agent ?? "unreported"} · Model {entry().model ?? "unreported"}</p></div>
-        <Show when={!blocked()}><button type="button" onClick={() => props.onOpenSession(node.id)} aria-label={`Open session ${entry().title}`}>Open session</button></Show></div>
+        <Show when={!blocked()}><button type="button" class="button button--ghost button--icon" onClick={() => props.onOpenSession(node.id)} aria-label={`Open session ${entry().title}`} data-tooltip={`Open session ${entry().title}`}><Icon name="external" size={16} /></button></Show></div>
       <Show when={descendants().length > 0}><ul><For each={descendants()}>{(id) => <Node id={id} />}</For></ul></Show>
     </li>
   }
@@ -52,16 +54,27 @@ export function SwarmHierarchy(props: { readonly members: () => readonly SwarmMe
   </>
 }
 
+function BoardSection(props: { readonly label: string; readonly count: number; readonly children: JSX.Element }): JSX.Element {
+  const id = createUniqueId()
+  const [open, setOpen] = createSignal(true)
+  return <section aria-label={props.label}>
+    <h3><button type="button" class="swarm-board__disclosure" aria-expanded={open()} aria-controls={id} onClick={() => setOpen((value) => !value)}>
+      <Icon name={open() ? "chevron-down" : "chevron-right"} size={16} /><span>{props.label}</span><span class="swarm-board__count">{props.count}</span>
+    </button></h3>
+    <Collapsible id={id} open={open()}>{props.children}</Collapsible>
+  </section>
+}
+
 export function SwarmBoard(props: { readonly view: () => SwarmBoardView; readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
   const participants = createMemo(() => props.view().participants)
   const label = (id: string) => participants().find((entry) => entry.id === id)?.title ?? id
   return <div class="swarm-board">
-    <section aria-label="Hierarchy"><h3>Hierarchy</h3><SwarmHierarchy members={participants} blocked={() => props.view().blocked ?? []} onOpenSession={props.onOpenSession} /></section>
-    <section aria-label="Tasks"><h3>Tasks</h3><Show when={props.view().tasks.length > 0} fallback={<p>No tasks reported.</p>}><ul class="swarm-board__list"><For each={props.view().tasks.map((task) => task.id)}>{(id) => {
+    <BoardSection label="Hierarchy" count={participants().length}><SwarmHierarchy members={participants} blocked={() => props.view().blocked ?? []} onOpenSession={props.onOpenSession} /></BoardSection>
+    <BoardSection label="Tasks" count={props.view().tasks.length}><Show when={props.view().tasks.length > 0} fallback={<p>No tasks reported.</p>}><ul class="swarm-board__list"><For each={props.view().tasks.map((task) => task.id)}>{(id) => {
       const task = () => props.view().tasks.find((entry) => entry.id === id)!
       return <li class="swarm-board__item" data-task-id={id}><div class="swarm-board__row"><strong>{task().title}</strong><span class="swarm-board__state">{task().state}</span></div><p>Owner: {label(task().ownerID)} · Session {task().ownerID}</p><p>Task Session: {label(task().sessionID)} · {task().sessionID}</p><p>Dependencies: {task().dependencies.length ? task().dependencies.map((dependency) => props.view().tasks.find((entry) => entry.id === dependency)?.title ?? dependency).join(", ") : "Independent"}</p><Show when={task().result}>{(result) => <p>Result: {result().summary ?? "No summary reported"}<Show when={result().messageID}> · Message {result().messageID}</Show></p>}</Show></li>
-    }}</For></ul></Show></section>
-    <section aria-label="Handoffs"><h3>Handoffs</h3><Show when={props.view().handoffs.length > 0} fallback={<p>No handoffs reported.</p>}><ul class="swarm-board__list"><For each={props.view().handoffs}>{(handoff) => <li class="swarm-board__item"><strong>{label(handoff.sessionID)}</strong><p>From: {handoff.fromID ? label(handoff.fromID) : "Unreported"} · To: {handoff.toID ? label(handoff.toID) : "Unreported"}</p><p>{handoff.time}</p></li>}</For></ul></Show></section>
-    <section aria-label="Reviews"><h3>Reviews</h3><Show when={props.view().reviews.length > 0} fallback={<p>No pending reviews.</p>}><ul class="swarm-board__list"><For each={props.view().reviews}>{(review) => <li class="swarm-board__item"><div class="swarm-board__row"><strong>{review.request.kind}</strong><span class="swarm-board__state">Pending</span></div><p>{review.request.summary}</p><p>Reported by: {label(review.sessionID)} · {review.sessionID}</p><Show when={review.request.requestSessionID} fallback={<p>Request Session unreported.</p>}>{(target) => <button type="button" onClick={() => props.onOpenSession(target())}>Open request Session</button>}</Show></li>}</For></ul></Show></section>
+    }}</For></ul></Show></BoardSection>
+    <BoardSection label="Handoffs" count={props.view().handoffs.length}><Show when={props.view().handoffs.length > 0} fallback={<p>No handoffs reported.</p>}><ul class="swarm-board__list"><For each={props.view().handoffs}>{(handoff) => <li class="swarm-board__item"><strong>{label(handoff.sessionID)}</strong><p>From: {handoff.fromID ? label(handoff.fromID) : "Unreported"} · To: {handoff.toID ? label(handoff.toID) : "Unreported"}</p><p>{handoff.time}</p></li>}</For></ul></Show></BoardSection>
+    <BoardSection label="Reviews" count={props.view().reviews.length}><Show when={props.view().reviews.length > 0} fallback={<p>No pending reviews.</p>}><ul class="swarm-board__list"><For each={props.view().reviews}>{(review) => <li class="swarm-board__item"><div class="swarm-board__row"><strong>{review.request.kind}</strong><span class="swarm-board__state">Pending</span></div><p>{review.request.summary}</p><p>Reported by: {label(review.sessionID)} · {review.sessionID}</p><Show when={review.request.requestSessionID} fallback={<p>Request Session unreported.</p>}>{(target) => <button type="button" class="button button--ghost button--icon" aria-label="Open request Session" data-tooltip="Open request Session" onClick={() => props.onOpenSession(target())}><Icon name="external" size={16} /></button>}</Show></li>}</For></ul></Show></BoardSection>
   </div>
 }

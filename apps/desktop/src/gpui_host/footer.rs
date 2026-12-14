@@ -190,33 +190,27 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
         ));
     }
     if let Some(hit) = facts.cache_tenths {
-        left.extend([
-            Item::new(
+        if let Some(percent) = facts.context {
+            left.push(Item::new(
                 "companion-context",
                 Some("ctx"),
-                facts
-                    .context
-                    .map_or_else(|| "unreported".into(), |percent| format!("{percent}%")),
-                if facts.context.is_some() {
-                    Tone::Sage
-                } else {
-                    Tone::Plain
-                },
-            ),
-            Item::new(
-                "footer-cache",
-                Some("cache"),
-                match hit {
-                    Some(tenths) => format!("{}%", tenths / 10),
-                    _ => "unreported".into(),
-                },
-                if hit.is_some() {
-                    Tone::Accent
-                } else {
-                    Tone::Plain
-                },
-            ),
-        ]);
+                format!("{percent}%"),
+                Tone::Sage,
+            ));
+        }
+        left.push(Item::new(
+            "footer-cache",
+            Some("cache"),
+            match hit {
+                Some(tenths) => format!("{}%", tenths / 10),
+                _ => "unreported".into(),
+            },
+            if hit.is_some() {
+                Tone::Accent
+            } else {
+                Tone::Plain
+            },
+        ));
     }
     right.extend([
         Item::new("footer-usage", None, "Usage", Tone::Strong),
@@ -589,10 +583,8 @@ mod tests {
             cache_tenths: Some(None),
             ..Facts::default()
         });
-        assert_eq!(
-            texts(&session),
-            ["Default agent", "ctx unreported", "cache unreported"]
-        );
+        assert_eq!(texts(&session), ["Default agent", "cache unreported"]);
+        assert!(session.iter().all(|item| item.id != "companion-context"));
         assert!(
             texts(&left)
                 .iter()

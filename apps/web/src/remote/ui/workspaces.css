@@ -140,6 +140,7 @@
 
 .workspaces-page .workspace-nav__list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0;
   margin: 0;
   padding: 0;
@@ -176,6 +177,7 @@
   background: transparent;
   color: var(--yc-ink);
   text-align: start;
+  white-space: normal;
 }
 
 .workspaces-page .workspace-nav__inspect > svg:first-child {

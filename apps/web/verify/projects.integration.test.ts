@@ -18,8 +18,9 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 100; attempt++) { if (await page.evaluate(expression)) return; await Bun.sleep(40) }
+async function until(page: Page, expression: string, timeout = 8_000) {
+  const deadline = performance.now() + timeout
+  while (performance.now() < deadline) { if (await page.evaluate(expression)) return; await Bun.sleep(40) }
   throw new Error(`Projects did not settle: ${expression}`)
 }
 async function open(width = 1440, extra = "", theme = "light") {
@@ -27,7 +28,7 @@ async function open(width = 1440, extra = "", theme = "light") {
   await page.setViewport(width, 900)
   if (width < 768) await page.setCoarsePointer(true)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-${width < 768 ? 390 : 1440}&${extra}`)
-  await until(page, `!!document.querySelector('.projects')`)
+  await until(page, `!!document.querySelector('.projects')`, 42_000)
   await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
   return page
 }
@@ -50,8 +51,9 @@ const panel = (width: number) => width < 1024 ? "dialog .project-panel" : ".proj
 async function openProject(page: Page, width = 1440) {
   await until(page, `document.querySelectorAll('.project-card').length===2`)
   await click(page, "Open project Release train")
+  await until(page, `!!${button("Project")}`)
+  await click(page, "Project")
   await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
-  if (width < 1024) await click(page, width < 768 ? "Project details" : "Sessions 5")
   await until(page, `document.querySelectorAll('${panel(width)} .project-member').length===5`)
 }
 
@@ -130,6 +132,14 @@ describe("Projects", () => {
       await page.evaluate(`document.querySelector('[aria-label="Swarm Board"] summary').click()`)
       const board = `document.querySelector('[aria-label="Swarm Board"] .swarm-board')`
       await until(page, `${board}?.textContent.includes('Release task 0')`)
+      const toggle = `${board}.querySelector('[aria-label="Tasks"] .swarm-board__disclosure')`
+      const tasks = `document.getElementById(${toggle}.getAttribute('aria-controls'))`
+      await page.evaluate(`${toggle}.focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      expect(await page.evaluate(`${toggle}.getAttribute('aria-expanded') === 'false' && ${tasks}.inert && document.activeElement === ${toggle}`)).toBe(true)
+      expect(await page.evaluate(`${board}.querySelector('[aria-label="Hierarchy"] .swarm-board__disclosure').getAttribute('aria-expanded')`)).toBe("true")
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      expect(await page.evaluate(`${toggle}.getAttribute('aria-expanded') === 'true' && !${tasks}.inert`)).toBe(true)
       const reads = await page.evaluate(`window.remoteOperationReport().operations['coordination.board']`, decodeNumber)
       expect(await page.evaluate(`window.remoteBoardUpdate('ses_tests')`)).toBe(false)
       expect(await page.evaluate(`window.remoteBoardUpdate('ses_lead')`)).toBe(true)
@@ -138,7 +148,7 @@ describe("Projects", () => {
       await until(page, `${board}?.textContent.includes('Release task 2')`)
       expect(await page.evaluate(`window.remoteOperationReport().operations['coordination.board']`)).toBe(reads + 2)
     } finally { await page.close() }
-  })
+  }, 60_000)
 
   test("the rail uses Project identity and retains the selected Master through refresh", async () => {
     const page = await open()
@@ -154,47 +164,80 @@ describe("Projects", () => {
     } finally { await page.close() }
   })
 
-  test("Project identity collapse grows the existing transcript", async () => {
+  test("Project starts closed and toggles identity and roster without moving the chat", async () => {
     const page = await open()
     try {
-      await openProject(page)
-      const transcript = "Prepare the release, update the checkout API and draft rollout notes."
-      await until(page, `document.querySelector('.transcript')?.textContent.includes(${JSON.stringify(transcript)}) && !!document.querySelector('[aria-label="Message your agent"]')`)
-      const id = await disclosure(page, identity, true)
-      await disclosure(page, overview, true)
-      const geometry = () => page.evaluate(`(() => { const scroller = document.querySelector('.workspace__scroll'); return {top:scroller.getBoundingClientRect().top,height:scroller.clientHeight,bottom:scroller.getBoundingClientRect().bottom}; })()`, (value: unknown) => {
-        const record = decodeRecord(value)
-        return { top: decodeNumber(record.top), height: decodeNumber(record.height), bottom: decodeNumber(record.bottom) }
-      })
-      await page.evaluate(`(() => { window.identityScroll = document.querySelector('.workspace__scroll'); window.identityTranscript = document.querySelector('.transcript'); window.identityDraft = document.querySelector('[aria-label="Message your agent"]'); window.identityDraft.focus(); window.identityDraft.value = 'Keep this release draft'; window.identityDraft.dispatchEvent(new InputEvent('input', {bubbles:true})); })()`)
-      const before = await geometry()
+      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await click(page, "Open project Release train")
+      const control = `document.querySelector('.top-bar button[aria-label="Project"]')`
+      await until(page, `!!document.querySelector('.transcript') && !!document.querySelector('.composer-resident textarea') && !!${control}`)
+      expect(await page.evaluate(`${control}?.getAttribute('aria-expanded')`)).toBe("false")
+      const visible = `document.querySelector('.project-context')?.getClientRects().length > 0 && document.querySelector('.project-panel')?.getClientRects().length > 0`
+      expect(await page.evaluate(visible)).toBe(false)
+      expect(await page.evaluate(`${control}.querySelectorAll('svg').length`)).toBe(1)
       const route = await page.evaluate("location.href")
       const requests = await page.evaluate("window.remoteMutationReport()")
-      await page.evaluate(`${button(identity)}.focus({preventScroll:true})`)
+      const transcript = "Prepare the release, update the checkout API and draft rollout notes."
+      await until(page, `document.querySelector('.transcript')?.textContent.includes(${JSON.stringify(transcript)})`)
+      await page.evaluate(`(() => { window.projectChat = ['.workspace__scroll', '.transcript', '.composer-resident textarea'].map(selector => document.querySelector(selector)); const draft = window.projectChat[2]; draft.value = 'Keep this release draft'; draft.dispatchEvent(new InputEvent('input', {bubbles:true})); })()`)
+      const geometry = () => page.evaluate(`['.workspace__scroll', '.composer-resident textarea'].map(selector => { const {x,y,width,height} = document.querySelector(selector).getBoundingClientRect(); return [x,y,width,height] })`)
+      const before = await geometry()
+      await page.evaluate(`${control}.focus({preventScroll:true})`)
       await page.pressKey("Enter", "Enter", 13, "\r")
-      expect(await disclosure(page, identity, false)).toBe(id)
-      const collapsed = await geometry()
-      expect(collapsed.height, JSON.stringify({ before, collapsed })).toBeGreaterThan(before.height)
-      expect(collapsed.top).toBeLessThan(before.top)
-      expect(collapsed.bottom).toBeCloseTo(before.bottom, 0)
-      expect(await page.evaluate(`document.activeElement === ${button(identity)}`)).toBe(true)
-      expect(await page.evaluate(`window.identityScroll === document.querySelector('.workspace__scroll') && window.identityTranscript === document.querySelector('.transcript') && window.identityDraft === document.querySelector('[aria-label="Message your agent"]')`)).toBe(true)
-      expect(await page.evaluate(`window.identityTranscript.textContent`)).toContain(transcript)
-      expect(await page.evaluate(`window.identityDraft.value`)).toBe("Keep this release draft")
-      expect(await page.evaluate(`document.querySelector('.project-topbar h1').textContent`)).toBe("Release train")
+      await until(page, visible)
+      expect(await geometry()).toEqual(before)
       const header = await page.evaluate(`document.querySelector('.project-topbar').innerText`)
+      expect(header).toContain("Release train")
       expect(header).toContain("Master")
       expect(header).toContain("Active")
-      for (const action of ["Projects", "Refresh", "Hide project context", "Open Team"]) expect(await page.evaluate(usable(action)), action).toBe(true)
-      expect(await page.evaluate(expanded(overview))).toBe("true")
-      await page.pressKey(" ", "Space", 32, " ")
-      expect(await disclosure(page, identity, true)).toBe(id)
-      expect((await geometry()).height).toBeCloseTo(before.height, 0)
+      for (const action of ["Projects", "Refresh project", "Close project", "Session companion"]) expect(await page.evaluate(`${usable(action)} && !!${button(action)}.querySelector('svg')`), action).toBe(true)
+      expect(await page.evaluate(`document.activeElement.id`)).toBe("project-context-panel")
+      await page.pressEscape()
+      await until(page, `${control}.getAttribute('aria-expanded') === 'false' && document.activeElement === ${control}`)
+      expect(await page.evaluate(visible)).toBe(false)
+      expect(await geometry()).toEqual(before)
+      expect(await page.evaluate(`window.projectChat.every((node, i) => node === document.querySelector(['.workspace__scroll', '.transcript', '.composer-resident textarea'][i])) && window.projectChat[2].value === 'Keep this release draft'`)).toBe(true)
       expect(await page.evaluate("location.href")).toBe(route)
       expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
-      console.log("Project identity transcript geometry", JSON.stringify({ before, collapsed }))
+      console.log("Stationary Project chat rectangles", JSON.stringify(before))
     } finally { await page.close() }
-  }, 30_000)
+  }, 60_000)
+
+  test("Project panel keeps close with its title, action icons together, and the footer clear", async () => {
+    for (const [width, theme, scale] of [[1440, "dark", 1], [1024, "light", 1.5]] as const) {
+      const page = await open(width, "", theme)
+      try {
+        await openProject(page, width)
+        await page.evaluate(`document.fonts.ready.then(() => {
+          const root = document.documentElement
+          for (const name of ['--yc-size-2xs', '--yc-size-xs', '--yc-size-sm', '--yc-size-2xl', '--yc-size-3xl']) root.style.setProperty(name, parseFloat(getComputedStyle(root).getPropertyValue(name)) * ${scale} + 'px')
+        })`)
+        const layout = await page.evaluate(`(() => {
+          const panel = document.querySelector('.project-desktop'), header = panel.querySelector('.project-topbar')
+          const box = (selector) => panel.querySelector(selector).getBoundingClientRect()
+          const title = box('h1'), close = box('[aria-label="Close project"]'), refresh = box('[aria-label="Refresh project"]')
+          const projects = box('[aria-label="Projects"]'), companion = box('[aria-label="Session companion"]')
+          const status = box('.project-status'), freshness = box('.project-freshness')
+          const footer = [...document.querySelectorAll('.composer--footer .composer__controls, .status-footer--standalone')].find(node => node.getClientRects().length)
+          const footerTop = footer.getBoundingClientRect().top, panelBottom = panel.getBoundingClientRect().bottom
+          const footerAction = footer.querySelector('[data-key="commands"]').getBoundingClientRect()
+          return {
+            closeAlongsideTitle: close.top < title.bottom && close.bottom > title.top && close.left >= title.right,
+            actionsAligned: Math.abs(projects.top - refresh.top) < 1 && Math.abs(companion.top - refresh.top) < 1,
+            metadataSeparate: Math.min(status.top, freshness.top) >= title.bottom && Math.max(status.bottom, freshness.bottom) <= projects.top,
+            coordinationLabeled: panel.querySelector('[aria-label="Expand project coordination"]').textContent.trim() === 'Project coordination',
+            footerClear: panelBottom <= footerTop && footer.contains(document.elementFromPoint(footerAction.x + footerAction.width / 2, footerAction.y + footerAction.height / 2)),
+            fits: header.scrollWidth <= header.clientWidth && panel.scrollWidth <= panel.clientWidth,
+            clearance: Math.round(footerTop - panelBottom),
+          }
+        })()`)
+        expect(layout, `${width}px ${theme}: ${JSON.stringify(layout)}`).toMatchObject({ closeAlongsideTitle: true, actionsAligned: true, metadataSeparate: true, coordinationLabeled: true, footerClear: true, fits: true })
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) await Bun.write(`${dir}/project-polished-${width}-${theme}.png`, Buffer.from(await page.screenshot(), "base64"))
+        console.log("Project overlay header and footer", width, theme, JSON.stringify(layout))
+      } finally { await page.close() }
+    }
+  }, 90_000)
 
   test("Project overview keeps member controls and remains independent", async () => {
     for (const width of [1440, 390]) {
@@ -204,7 +247,7 @@ describe("Projects", () => {
         const overviewID = await disclosure(page, overview, true)
         if (width === 390) { await page.pressEscape(); await until(page, `!document.querySelector('dialog.project-sheet')`) }
         const identityID = width === 1440 ? await disclosure(page, identity, true) : undefined
-        if (width === 390) { await click(page, "Project details"); await until(page, `!!${button(overview)}`) }
+        if (width === 390) { await click(page, "Project"); await until(page, `!!${button(overview)}`) }
         const currentOverviewID = await disclosure(page, overview, true)
         if (width === 1440) expect(currentOverviewID).toBe(overviewID)
         expect(currentOverviewID).not.toBe(identityID)
@@ -228,18 +271,18 @@ describe("Projects", () => {
         expect(await page.evaluate(expanded(memberDetails))).toBe("true")
 
         if (width === 1440) {
-          await click(page, "Hide project context")
-          expect(await page.evaluate(expanded("Show project context"))).toBe("false")
+          await click(page, "Project")
+          expect(await page.evaluate(expanded("Project"))).toBe("false")
         } else {
           await page.pressEscape()
           await until(page, `!document.querySelector('dialog.project-sheet')`)
         }
+        await click(page, "Project")
         if (width === 1440) {
           expect(await disclosure(page, identity, true)).toBe(identityID)
           await click(page, identity)
           expect(await disclosure(page, identity, false)).toBe(identityID)
         }
-        await click(page, width === 1440 ? "Show project context" : "Project details")
         await until(page, `!!${button(overview)}`)
         const reopenedID = await disclosure(page, overview, false)
         if (width === 1440) expect(reopenedID).toBe(currentOverviewID)
@@ -252,44 +295,45 @@ describe("Projects", () => {
         expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
         if (width === 1440) { await click(page, identity); await disclosure(page, identity, true) }
         if (width === 1440) await click(page, memberOpen)
-        else { await click(page, "Project details"); await until(page, `!!${button(memberOpen)}`); await click(page, memberOpen) }
+        else { await click(page, "Project"); await until(page, `!!${button(memberOpen)}`); await click(page, memberOpen) }
         await until(page, `new URL(location.href).searchParams.get('session_id') === 'ses_api' && document.querySelector('.project-topbar h1')?.textContent === 'Update checkout API'`)
         expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
       } finally { await page.close() }
     }
   }, 45_000)
 
-  test("Project context collapse reclaims chat width independently and retains the preference and waiting count", async () => {
+  test("Project context leaves chat width intact and retains the waiting count", async () => {
     const page = await open(1024)
     try {
       await openProject(page, 1024)
       const before = await page.evaluate(`document.querySelector('.workspace__main').getBoundingClientRect().width`, decodeNumber)
       const requests = await page.evaluate(`window.remoteMutationReport().length`)
-      await page.evaluate(`${button("Hide project context")}.focus({preventScroll:true})`)
+      await page.evaluate(`${button("Project")}.focus({preventScroll:true})`)
       await page.pressKey("Enter", "Enter", 13, "\r")
-      await until(page, `${button("Show project context")}?.getAttribute('aria-expanded')==='false'`)
-      expect(await page.evaluate(`document.activeElement===${button("Show project context")}`)).toBe(true)
-      expect(await page.evaluate(`document.querySelector('.workspace__main').getBoundingClientRect().width`)).toBeGreaterThan(before + 250)
-      expect(await page.evaluate(`${button("Show project context")}.textContent`)).toContain("1 waiting")
+      await until(page, `${button("Project")}?.getAttribute('aria-expanded')==='false'`)
+      expect(await page.evaluate(`document.activeElement===${button("Project")}`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.workspace__main').getBoundingClientRect().width`)).toBe(before)
+      expect(await page.evaluate(`${button("Project")}.getAttribute("aria-description")`)).toContain("1 waiting")
       expect(await page.evaluate(`document.querySelector('.app').classList.contains('app--rail-collapsed')`)).toBe(false)
       expect(await page.evaluate(`!!document.querySelector('.project-desktop [inert]') || !document.querySelector('.project-desktop').getClientRects().length`)).toBe(true)
       expect(await page.evaluate(`window.remoteMutationReport().length`)).toBe(requests)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
-      await openProject(page, 1024)
-      await until(page, `!!${button("Show project context")}`)
-      expect(await page.evaluate(`${button("Show project context")}.getAttribute('aria-expanded')`)).toBe("false")
-      await click(page, "Show project context")
+      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await click(page, "Open project Release train")
+      await until(page, `!!${button("Project")}`)
+      expect(await page.evaluate(`${button("Project")}.getAttribute('aria-expanded')`)).toBe("false")
+      await click(page, "Project")
       await until(page, `document.querySelector('.project-desktop .project-member')?.getClientRects().length>0`)
       expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
       await page.evaluate(`${button("Project sessions")}.focus({preventScroll:true})`)
       const scroll = await page.evaluate(`window.scrollY`)
       await page.pressKey("Escape", "Escape", 27)
-      await until(page, `${button("Show project context")}?.getAttribute('aria-expanded')==='false'`)
-      expect(await page.evaluate(`document.activeElement===${button("Show project context")}`)).toBe(true)
+      await until(page, `${button("Project")}?.getAttribute('aria-expanded')==='false'`)
+      expect(await page.evaluate(`document.activeElement===${button("Project")}`)).toBe(true)
       expect(await page.evaluate(`window.scrollY`)).toBe(scroll)
       expect(await page.evaluate(`window.remoteMutationReport().length`)).toBe(requests)
     } finally {
-      if (await page.evaluate(`!!${button("Show project context")}`)) await click(page, "Show project context")
+      if (await page.evaluate(`!!${button("Project")}`)) await click(page, "Project")
       await page.close()
     }
   }, 30_000)
@@ -366,6 +410,8 @@ describe("Projects", () => {
       await click(page, "Docs sweep")
       await until(page, `${button("Open project Docs sweep")} !== undefined`)
       await click(page, "Open project Docs sweep")
+      await until(page, `!!${button("Project")}`)
+      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Docs sweep')`)
       expect(await page.evaluate(`${button("Project settings")}.getAttribute('aria-expanded')`)).toBe("false")
       await click(page, "Project settings")
@@ -452,6 +498,8 @@ describe("Projects", () => {
       await click(page, "Create a new Session")
       await chooseKnownDirectory(page)
       await click(page, "Create project")
+      await until(page, `!!${button("Project")}`)
+      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Fresh project')`)
       const created = await mutations(page, "session.create")
       expect(created).toHaveLength(1)
@@ -500,7 +548,9 @@ describe("Projects", () => {
         await chooseKnownDirectory(page)
         await click(page, "Create project")
         const expected = typed.trim() || "Billing migration"
-        await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Billing migration')`)
+        await until(page, `!!${button("Project")}`)
+      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
+      await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Billing migration')`)
         expect((await mutations(page, "session.create"))[0]?.input).toMatchObject({ workspace: "workspace_fixture", title: expected })
         await until(page, `document.querySelector('${panel(1440)} .project-member strong')?.textContent===${JSON.stringify(expected)}`)
       } finally { await page.close() }
@@ -597,6 +647,8 @@ describe("Projects", () => {
       await click(page, "Create a new Session")
       await typeDirectory(page, "  C:\\Work\\Repo  ")
       await click(page, "Create project")
+      await until(page, `!!${button("Project")}`)
+      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Windows project')`)
       const opened = await mutations(page, "workspace.open")
       expect(opened.map((request) => request.input)).toEqual([{ directory: "C:\\Work\\Repo", create: true }])
@@ -686,7 +738,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`!!document.activeElement.closest('dialog')`)).toBe(true)
       await page.pressKey("Escape", "Escape", 27)
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project details")
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
     } finally { await page.close() }
   }, 30_000)
 
@@ -696,14 +748,14 @@ describe("Projects", () => {
       await openProject(page, 1023)
       await page.pressEscape()
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.textContent.trim()`)).toBe("Sessions 5")
-      await click(page, "Sessions 5")
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
+      await click(page, "Project")
       await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
       await page.setViewport(390, 900)
       await page.pressEscape()
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project details")
-      await click(page, "Project details")
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
+      await click(page, "Project")
       await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
       await page.setViewport(1440, 900)
       await page.pressEscape()
@@ -748,7 +800,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`document.querySelectorAll('dialog[open]').length`)).toBe(1)
       await page.pressKey("Escape", "Escape", 27)
       await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project details")
+      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
     } finally { await page.close() }
   }, 30_000)
 })

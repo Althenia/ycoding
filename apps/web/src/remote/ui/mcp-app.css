@@ -7,8 +7,8 @@
 }
 
 .mcp-app-frame--bordered {
-  border: 1px solid var(--yc-border);
-  border-radius: var(--yc-radius-sm, 0.375rem);
+  border: var(--yc-border-width) solid var(--yc-line-subtle);
+  border-radius: var(--yc-radius-control);
 }
 
 .mcp-app-frame[hidden] {

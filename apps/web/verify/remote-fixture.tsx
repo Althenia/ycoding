@@ -7,7 +7,6 @@
  * synthetic, so browser checks of layout, streaming, requests, and reconnect can
  * run without a hosted relay or credentials.
  */
-import { outputFirst } from "../src/remote/ui/output-first"
 import { accountedTask } from "../test/usage-fixture"
 import { render } from "solid-js/web"
 import { Show, onMount } from "solid-js"
@@ -100,7 +99,6 @@ const inventoryWaiters: (() => void)[] = []
 Object.assign(window, { remoteReleaseInventory: () => { inventoryHeld = false; inventoryWaiters.splice(0).forEach((release) => release()) } })
 const sessionView = accountParams.get("sessionView")
 if (sessionView !== "keep") window.localStorage.setItem(ATELIER_VIEW_KEY, sessionView === "board" || sessionView === "timeline" ? sessionView : "focus")
-if (accountParams.get("details") !== "folded") outputFirst.setAll(true)
 if (accountParams.get("presentation") !== "keep") {
   window.localStorage.setItem(WORKSPACE_PRESENTATION_KEY, accountParams.get("presentation") === "office" ? "office" : "conversation")
   window.localStorage.removeItem(OFFICE_PREFERENCES_KEY)

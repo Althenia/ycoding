@@ -32,8 +32,9 @@ afterAll(async () => {
   if (server) await server.exited
 })
 
-async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 120; attempt++) {
+async function until(page: Page, expression: string, timeout = 8_000) {
+  const deadline = performance.now() + timeout
+  while (performance.now() < deadline) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
@@ -58,6 +59,24 @@ async function openWorkspaces(width: number, height: number, theme: "dark" | "li
   await until(page, `document.querySelectorAll('.workspaces-page .workspace-nav__item').length > 0`)
   return page
 }
+
+test("long Workspaces labels and paths stay inside their rail rows at enlarged text", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(834, 950)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=workspaces&workspaces=many`)
+    await until(page, `document.querySelector('.workspaces-rail')?.textContent.includes('llama-cpp-proxy-with-a-long-repository-name')`, 42_000)
+    await page.evaluate(`(() => { const root = document.documentElement; for (const name of ['--yc-size-2xs', '--yc-size-xs', '--yc-size-sm']) root.style.setProperty(name, parseFloat(getComputedStyle(root).getPropertyValue(name)) * 1.5 + 'px'); return document.fonts.ready.then(() => true) })()`)
+    expect(await page.evaluate(`(() => {
+      const rail = document.querySelector('.workspaces-rail').getBoundingClientRect()
+      return [...document.querySelectorAll('.workspace-nav__inspect strong, .workspace-nav__inspect .project-meta')].every(node => {
+        const row = node.closest('button').getBoundingClientRect(), range = document.createRange()
+        range.selectNodeContents(node)
+        return [...range.getClientRects()].every(rect => rect.left >= rail.left - 1 && rect.right <= rail.right + 1 && rect.bottom <= row.bottom + 1)
+      })
+    })()`)).toBe(true)
+  } finally { await page.close() }
+}, 55_000)
 
 const mutations = (page: Page, operation: string) =>
   page.evaluate(

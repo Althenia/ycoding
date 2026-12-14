@@ -1,4 +1,4 @@
-import { dotSteerDisplay, modelLabel, toolSummary, toolTone, visibleTranscriptMessages, type AssistantPart, type MessageAttachment, type RemoteMessageView, type SessionView } from "../projection"
+import { dotSteerDisplay, modelLabel, toolShellID, toolSummary, toolTone, visibleTranscriptMessages, type AssistantPart, type MessageAttachment, type RemoteMessageView, type SessionView } from "../projection"
 
 type Assistant = Extract<RemoteMessageView, { kind: "assistant" }>
 type ToolPart = Extract<AssistantPart, { kind: "tool" }>
@@ -13,7 +13,7 @@ export type UnitStatus = "running" | "done" | "failed" | "interrupted"
 
 export type UnitChild = { readonly sessionID: string; readonly agent?: string; readonly description?: string }
 export type UnitTool = { readonly callID: string; readonly summary: string; readonly tone: ReturnType<typeof toolTone>; readonly duration?: number }
-export type UnitShell = { readonly id: string; readonly command: string; readonly status: string; readonly exit?: number }
+export type UnitShell = { readonly id: string; readonly command?: string; readonly status: string; readonly exit?: number }
 
 export type PromptUnit = {
   /** First resident message of the unit; stable across live updates. */
@@ -30,8 +30,6 @@ export type PromptUnit = {
   /** Model Steps (assistant messages) in the unit. */
   readonly steps: number
   readonly tools: number
-  /** Process items folded behind Details: reasoning, exploration tools, interim text, step notes. */
-  readonly hidden: number
   readonly final?: { readonly messageID: string; readonly ordinal: number; readonly text: string }
   readonly agent?: string
   readonly model?: string
@@ -107,6 +105,7 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
     const prompt = isPrompt(head) ? head : undefined
     const assistants = group.filter((message): message is Assistant => message.kind === "assistant")
     const tools = assistants.flatMap((message) => message.parts.filter((part): part is ToolPart => part.kind === "tool"))
+    const shells = unitShells(group)
     const final = finalAnswer(assistants)
     const last = index === groups.length - 1
     const lastAssistant = assistants.at(-1)
@@ -118,9 +117,6 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
       : last && session === "interrupted" ? "interrupted"
       : assistants.length === 0 ? "interrupted"
       : "done"
-    const hiddenParts = assistants.reduce((count, message) => count + message.parts.filter((part) =>
-      isProcessPart(part) || part.kind === "text" && part.text.trim() !== "" && !(message.id === final?.messageID && part.ordinal === final.ordinal)).length, 0)
-    const notes = group.filter((message) => message.kind === "recall" || message.kind === "lifecycle").length
     const times = group.flatMap((message) => "created" in message && typeof message.created === "number" ? [message.created] : [])
     const ended = running ? undefined : Math.max(...assistants.map((message) => message.completed ?? message.created), ...(times.length ? [times.at(-1)!] : []))
     const compaction = group.findLast((message) => message.kind === "compaction")
@@ -134,7 +130,6 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
       ...(ended !== undefined && Number.isFinite(ended) ? { ended } : {}),
       steps: assistants.length,
       tools: tools.length,
-      hidden: hiddenParts + notes,
       ...(final ? { final } : {}),
       ...(lastAssistant?.agent ? { agent: lastAssistant.agent } : {}),
       ...(modelLabel(lastAssistant?.model) ? { model: modelLabel(lastAssistant?.model) } : {}),
@@ -143,14 +138,13 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
         const sessionID = childSession(part)
         return sessionID === undefined ? [] : [{ sessionID, ...(field(part, "agent") ?? field(part, "subagent_type") ? { agent: field(part, "agent") ?? field(part, "subagent_type") } : {}), ...(field(part, "description") ? { description: field(part, "description") } : {}) }]
       }).filter((child, position, all) => all.findIndex((other) => other.sessionID === child.sessionID) === position),
-      shells: group.flatMap((message) => message.kind === "shell" ? [{ id: message.id, command: message.command, status: message.status, ...(message.exit !== undefined ? { exit: message.exit } : {}) }] : []),
-      recent: tools.filter((part) => !isProcessPart(part) && childSession(part) === undefined).slice(-3).map((part) => ({
+      shells,
+      recent: tools.filter((part) => !isProcessPart(part) && !isShellTool(part) && childSession(part) === undefined).slice(-3).map((part) => ({
         callID: part.callID, summary: toolSummary(part), tone: toolTone(part),
         ...(part.started !== undefined && part.completed !== undefined && part.completed >= part.started ? { duration: part.completed - part.started } : {}),
       })),
       ...(activity !== undefined ? { activity } : {}),
       ...(compaction?.kind === "compaction" && (compaction.status === "running" || compaction.status === "completed") ? { compaction: compaction.status } : {}),
-      ...(lastAssistant ? { lastAssistantID: lastAssistant.id } : {}),
     }
   })
 }
@@ -159,41 +153,20 @@ function childSession(part: ToolPart): string | undefined {
   return part.name.toLowerCase() === "subagent" && typeof part.structured?.sessionID === "string" ? part.structured.sessionID : undefined
 }
 
-export type UnitDetails = {
-  readonly unit: PromptUnit
-  readonly expanded: boolean
-}
+const isShellTool = (part: ToolPart) => ["shell", "bash"].includes(part.name.toLowerCase())
 
-/**
- * Output-first transcript: hides each folded unit's process (reasoning, exploration tool
- * rows, interim text, step notes, retries, and the running unit's in-flight calls) and
- * keeps its outcomes and everything that needs the user. Expanded units pass through
- * unchanged so the existing renderers show the full progression.
- */
-export function outputFirstMessages(
-  messages: readonly RemoteMessageView[],
-  units: readonly PromptUnit[],
-  expanded: (unitID: string) => boolean,
-): { readonly messages: readonly RemoteMessageView[]; readonly details: ReadonlyMap<string, UnitDetails> } {
-  const unitOf = new Map(units.flatMap((unit) => unit.messageIDs.map((id) => [id, unit] as const)))
-  const details = new Map<string, UnitDetails>()
-  for (const unit of units) {
-    if (unit.hidden > 0 || unit.status === "running") details.set(unit.id, { unit, expanded: expanded(unit.id) })
-  }
-  const visible = visibleTranscriptMessages(messages)
-  const kept = visible.flatMap((message): readonly RemoteMessageView[] => {
-    const unit = unitOf.get(message.id)
-    if (unit === undefined || expanded(unit.id)) return [message]
-    if (message.kind === "recall" || message.kind === "lifecycle") return []
-    if (message.kind !== "assistant") return [message]
-    const running = unit.status === "running"
-    const parts = message.parts.filter((part) => {
-      if (part.kind === "text") return message.id === unit.final?.messageID && part.ordinal === unit.final.ordinal
-      if (isProcessPart(part)) return false
-      return !(running && part.kind === "tool" && (part.status === "running" || part.status === "streaming"))
+function unitShells(group: readonly RemoteMessageView[]): readonly UnitShell[] {
+  const standalone = new Set(group.flatMap((message) => message.kind === "shell" && message.shellID ? [message.shellID] : []))
+  return group.flatMap((message): readonly UnitShell[] => {
+    if (message.kind === "shell") return [{ id: message.id, command: message.command, status: message.status, exit: message.exit }]
+    if (message.kind !== "assistant") return []
+    return message.parts.flatMap((part) => {
+      if (part.kind !== "tool" || !isShellTool(part)) return []
+      const shellID = toolShellID(part)
+      if (shellID && standalone.has(shellID)) return []
+      const command = field(part, "command")
+      const exit = part.structured?.exit
+      return [{ id: part.callID, status: part.status, ...(command ? { command } : {}), ...(typeof exit === "number" ? { exit } : {}) }]
     })
-    if (parts.length === 0 && message.error === undefined && message.id !== unit.lastAssistantID) return []
-    return [{ ...message, parts, retry: undefined }]
   })
-  return { messages: kept, details }
 }

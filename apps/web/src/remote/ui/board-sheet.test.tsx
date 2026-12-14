@@ -9,7 +9,7 @@ import type { PromptUnit } from "./prompt-units"
 
 const unit = (attachments: PromptUnit["attachments"]): PromptUnit => ({
   id: "u1", promptID: "u1", prompt: "Review the chart", attachments, messageIDs: ["u1"],
-  status: "done", steps: 0, tools: 0, hidden: 0, children: [], shells: [], recent: [],
+  status: "done", steps: 0, tools: 0, children: [], shells: [], recent: [],
 })
 
 function render(attachments: PromptUnit["attachments"]): string {

@@ -30,6 +30,7 @@ const MANAGED_POLL: Duration = Duration::from_millis(100);
 const MANAGED_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIAL_RESUBSCRIBE_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_RESUBSCRIBE_BACKOFF: Duration = Duration::from_secs(5);
+const READ_UNAVAILABLE: &str = "The backend is temporarily unable to complete this read.";
 pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 fn resubscribe_backoff(attempt: u32) -> Duration {
@@ -109,8 +110,8 @@ pub enum ClientError {
     Authentication,
     #[error("Could not reach the backend. Check that it is running.")]
     Unavailable,
-    #[error("The backend is temporarily unable to complete this read.")]
-    ReadUnavailable,
+    #[error("{0}")]
+    ReadUnavailable(&'static str),
     #[error("Could not reach the backend: {0}. Check that it is running.")]
     Refused(&'static str),
     #[error("The backend returned HTTP {0}.")]
@@ -1431,10 +1432,46 @@ fn workspace_outcome(
             if operation.mutation == v5::MutationClass::Read as i32
                 && error.service_unavailable() =>
         {
-            Err(ClientError::ReadUnavailable)
+            let reason = match (operation.diagnostic_name.as_str(), error) {
+                ("session.usage" | "session.taskCosts", SharedError::Server { payload, .. }) => {
+                    public_usage_unavailable_reason(&payload).unwrap_or(READ_UNAVAILABLE)
+                }
+                _ => READ_UNAVAILABLE,
+            };
+            Err(ClientError::ReadUnavailable(reason))
         }
         Err(_) => Err(ClientError::Protocol),
     }
+}
+
+fn public_usage_unavailable_reason(payload: &Domain) -> Option<&'static str> {
+    let Domain::Text(units) = field(payload, "message")? else {
+        return None;
+    };
+    if units.len() > 128 {
+        return None;
+    }
+    let message = String::from_utf16(units).ok()?;
+    if message
+        .strip_prefix("Usage consumer is ")
+        .and_then(|rest| rest.strip_suffix(" changes behind the change log"))
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Some("The usage consumer is still catching up with the change log.");
+    }
+    [
+        "Usage history is still being added to the change log.",
+        "Usage cells for older records are still being built.",
+        "This Usage report is queued for preparation.",
+        "Usage has not been published yet.",
+        "Usage preparation failed and is retrying.",
+        "Usage store is unavailable.",
+        "Usage read worker unavailable.",
+        "Session store unavailable.",
+        "Storage budget exceeded.",
+    ]
+    .into_iter()
+    .find(|public| public.strip_suffix('.') == Some(message.as_str()))
 }
 
 fn attachment_response(
@@ -1600,9 +1637,78 @@ mod tests {
         };
         assert!(matches!(
             outcome("unavailable"),
-            Err(ClientError::ReadUnavailable)
+            Err(ClientError::ReadUnavailable(READ_UNAVAILABLE))
         ));
         assert!(matches!(outcome("invalid"), Err(ClientError::Protocol)));
+    }
+
+    #[test]
+    fn context_usage_reads_keep_distinct_public_causes_without_echoing_backend_text() {
+        let refusal = |name, error_type, kind, message: &str| {
+            let operation = OPERATIONS
+                .iter()
+                .find(|op| op.diagnostic_name == name)
+                .unwrap();
+            workspace_outcome(
+                operation,
+                Err(SharedError::Server {
+                    type_name: format!("ycoding.v5.{error_type}"),
+                    payload: Domain::Object(
+                        [("_tag", error_type), ("kind", kind), ("message", message)]
+                            .into_iter()
+                            .filter(|(key, _)| {
+                                *key != "kind" || error_type == "InvalidRequestError"
+                            })
+                            .map(|(key, value)| {
+                                (
+                                    key.encode_utf16().collect(),
+                                    Domain::Text(value.encode_utf16().collect()),
+                                )
+                            })
+                            .collect(),
+                    ),
+                }),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            refusal(
+                "session.usage",
+                "InvalidRequestError",
+                "unavailable",
+                "Usage cells for older records are still being built",
+            ),
+            "Usage cells for older records are still being built."
+        );
+        assert_eq!(
+            refusal(
+                "session.taskCosts",
+                "ServiceUnavailableError",
+                "",
+                "Usage has not been published yet",
+            ),
+            "Usage has not been published yet."
+        );
+        assert_eq!(
+            refusal(
+                "session.taskCosts",
+                "ServiceUnavailableError",
+                "",
+                "Usage consumer is 25 changes behind the change log",
+            ),
+            "The usage consumer is still catching up with the change log."
+        );
+        for message in [
+            "private backend detail",
+            "Usage has not been published yet: private backend detail",
+            "Usage consumer is private backend detail changes behind the change log",
+        ] {
+            assert_eq!(
+                refusal("session.taskCosts", "ServiceUnavailableError", "", message),
+                "The backend is temporarily unable to complete this read."
+            );
+        }
     }
 
     #[test]

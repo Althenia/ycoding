@@ -813,14 +813,12 @@ impl Desktop {
             );
         }
         let refresh = div().flex().child(
-            ghost(
-                self.button(
-                    "refresh-backend-settings",
-                    "Refresh backend settings",
-                    None,
-                    Action::BackendSettingsRefresh,
-                ),
+            self.icon_button(
+                "refresh-backend-settings",
+                "Refresh backend settings",
+                super::icons::Icon::Refresh,
                 palette,
+                Action::BackendSettingsRefresh,
             )
             .ml(px(-12.)),
         );
@@ -1147,14 +1145,12 @@ impl Desktop {
                 cx,
             );
             let search_btn = if connected {
-                secondary(
-                    self.button(
-                        "overview-dot-threads-search",
-                        "Search",
-                        None,
-                        Action::SearchDotThreads,
-                    ),
+                self.icon_button(
+                    "overview-dot-threads-search",
+                    "Search",
+                    super::icons::Icon::Search,
                     palette,
+                    Action::SearchDotThreads,
                 )
             } else {
                 unavailable_control(
@@ -1165,14 +1161,12 @@ impl Desktop {
                 )
             };
             let refresh_btn = if connected {
-                secondary(
-                    self.button(
-                        "overview-dot-threads-refresh",
-                        "Refresh",
-                        None,
-                        Action::Intent(Intent::RefreshDotThreads),
-                    ),
+                self.icon_button(
+                    "overview-dot-threads-refresh",
+                    "Refresh",
+                    super::icons::Icon::Refresh,
                     palette,
+                    Action::Intent(Intent::RefreshDotThreads),
                 )
             } else {
                 unavailable_control(
@@ -2026,16 +2020,16 @@ impl Desktop {
                         heading,
                         palette,
                     ))
-                    .child(secondary(
-                        self.button(
+                    .child(
+                        self.icon_button(
                             "close-system",
                             "Close system tools",
-                            None,
+                            super::icons::Icon::Close,
+                            palette,
                             Action::CloseSystem,
                         )
                         .track_focus(&self.system_close_focus),
-                        palette,
-                    )),
+                    ),
             );
         if window.viewport_size().width < px(1100.) {
             let tabs = segmented("system-tabs", "System tools").children(management::Tab::ALL.map(
@@ -2065,14 +2059,12 @@ impl Desktop {
                     palette,
                 )))
             } else {
-                panel.child(div().flex().child(ghost(
-                    self.button(
-                        "refresh-system",
-                        "Refresh status",
-                        None,
-                        Action::RefreshSystem(tab),
-                    ),
+                panel.child(div().flex().child(self.icon_button(
+                    "refresh-system",
+                    "Refresh status",
+                    super::icons::Icon::Refresh,
                     palette,
+                    Action::RefreshSystem(tab),
                 )))
             }
         });

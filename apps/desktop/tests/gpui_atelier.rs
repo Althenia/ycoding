@@ -1080,7 +1080,6 @@ fn the_focus_top_bar_keeps_title_tabs_and_controls_apart_from_1000_to_1440() {
             "atelier-view-Board",
             "atelier-view-Focus",
             "atelier-view-Timeline",
-            "atelier-details-toggle",
             "atelier-bell",
         ]
         .iter()
@@ -1102,6 +1101,10 @@ fn the_focus_top_bar_keeps_title_tabs_and_controls_apart_from_1000_to_1440() {
                 pair[0].1,
                 pair[1].1
             );
+        }
+        assert!(!scene.has("atelier-details-toggle"));
+        if viewport.0 >= 1200 {
+            assert!(scene.has("reading-toggle-project"));
         }
         assert!(!scene.has("atelier-details-outcome"));
         assert!(!scene.has("atelier-details-all"));
@@ -1394,6 +1397,9 @@ fn every_page_ends_in_the_status_footer_and_the_composer_holds_no_chips() {
             }
         }
     }
+    let stale = capture("atelier-processing-board", (1280, 840));
+    assert!(!stale.has("companion-context"));
+    assert!(stale.has("footer-cache"));
     let focus = capture("atelier-focus", (1280, 840));
     let footer = focus.rect("status-footer");
     for item in [
@@ -1719,6 +1725,29 @@ fn animated_reading_panels_stay_out_of_flow() {
 }
 
 #[test]
+fn session_project_overlays_the_same_track_at_both_widths() {
+    for viewport in [(1000, 700), (1440, 900)] {
+        let baseline = capture("reading-focus", viewport);
+        for name in ["reading-project", "reading-project-daylight"] {
+            let scene = capture(name, viewport);
+            let panel = scene.rect("reading-float");
+            for id in [
+                "reading-project",
+                "project-panel-close",
+                "reading-member-prj_release-ses_relay",
+                "project-panel-open",
+            ] {
+                assert_inside(scene.rect(id), panel, id);
+            }
+            for id in ["focus-manuscript", "composer-dock"] {
+                assert_eq!(scene.rect(id), baseline.rect(id));
+            }
+            assert!(!scene.has("reading-changes"));
+        }
+    }
+}
+
+#[test]
 fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
     for (name, left_open, right_open) in [
         ("reading-focus", false, false),
@@ -1759,7 +1788,11 @@ fn reading_room_panels_leave_a_centered_conversation_and_real_evidence() {
     }
     let menu = capture("reading-menu", (1000, 600));
     let popup = menu.rect("reading-panel-menu");
-    for id in ["reading-toggle-sessions", "reading-toggle-changes"] {
+    for id in [
+        "reading-toggle-sessions",
+        "reading-toggle-project",
+        "reading-toggle-changes",
+    ] {
         assert_inside(menu.rect(id), popup, id);
     }
     let inspector = capture("reading-inspector", (1600, 1000));

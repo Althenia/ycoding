@@ -139,7 +139,25 @@ pub(super) fn pill_with_context(
         Tone::Primary => palette.ink,
         Tone::Danger => palette.danger_ink,
     };
-    super::action_button_with_context(id, label.to_owned(), label.to_owned(), None, activate)
+    use crate::gpui_host::icons::{self, Icon};
+    let glyph = match id.as_str() {
+        "projects-refresh" | "team-refresh" | "usage-refresh" => Some(Icon::Refresh),
+        "projects-new" | "projects-create" | "team-more" => Some(Icon::Plus),
+        "projects-create-cancel" => Some(Icon::Close),
+        id if id.starts_with("retry-project-board-") => Some(Icon::Refresh),
+        _ => None,
+    };
+    let compact = glyph == Some(Icon::Refresh);
+    let body = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .children(glyph.map(|symbol| icons::icon(symbol, 16., ink)))
+        .when(!compact, |body| body.child(label.to_owned()));
+    super::action_button_with_context(id, body, label.to_owned(), None, activate)
+        .when(compact, |button| {
+            button.tooltip(icons::hint(label, palette))
+        })
         .flex()
         .items_center()
         .justify_center()

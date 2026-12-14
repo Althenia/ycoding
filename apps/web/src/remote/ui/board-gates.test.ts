@@ -11,7 +11,7 @@ const question: DockedDecision = { key: "child:ses_child:qst_1", kind: "subagent
   task: { sessionID: "ses_child", parentID: root, description: "Audit the carrier", state: "waiting", revision: 1, updatedAt: 3 }, question: { id: "qst_1", text: "Cap at 30s?" } }
 
 const unit: PromptUnit = {
-  id: "u1", promptID: "u1", prompt: "Harden", attachments: [], messageIDs: ["u1", "a1"], status: "running", steps: 1, tools: 0, hidden: 0,
+  id: "u1", promptID: "u1", prompt: "Harden", attachments: [], messageIDs: ["u1", "a1"], status: "running", steps: 1, tools: 0,
   children: [{ sessionID: "ses_child", agent: "researcher", description: "Audit the carrier" }], shells: [], recent: [], lastAssistantID: "a1",
 }
 const layout = (decisions: readonly DockedDecision[]) => boardLayout({ units: [unit], tasks: [], changes: [], gates: boardGates(decisions, root), olderHistory: false } satisfies CanvasInput)

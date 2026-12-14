@@ -4,7 +4,7 @@ import type { PromptUnit } from "./prompt-units"
 
 const unit = (index: number, extra: Partial<PromptUnit> = {}): PromptUnit => ({
   id: `u${index}`, promptID: `u${index}`, prompt: `Prompt ${index}`, attachments: [], messageIDs: [`u${index}`, `a${index}`],
-  status: "done", steps: 1, tools: 2, hidden: 1, children: [], shells: [], recent: [], lastAssistantID: `a${index}`, ...extra,
+  status: "done", steps: 1, tools: 2, children: [], shells: [], recent: [], lastAssistantID: `a${index}`, ...extra,
 })
 
 const input = (units: readonly PromptUnit[], extra: Partial<CanvasInput> = {}): CanvasInput =>

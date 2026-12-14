@@ -2036,7 +2036,7 @@ fn scoped_markdown(
                     quote_depth,
                     div()
                         .min_w_0()
-                        .max_w(px(640.))
+                        .w_full()
                         .when_some(heading_level, |heading, level| {
                             let size = match level {
                                 1 => 20.,

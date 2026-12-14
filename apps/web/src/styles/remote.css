@@ -360,20 +360,6 @@ body:has(.app) {
 .composer-resident.route-panel--idle { position: absolute; inset: auto 0 0; display: block; content-visibility: hidden; pointer-events: none; }
 :is(.composer-resident, .subagent-resident).route-panel--exiting { inset: auto 0 0; }
 
-.project-topbar > .project-heading { flex: 1 1 0; align-items: center; }
-.project-heading__identity { min-inline-size: 0; overflow-wrap: anywhere; }
-.project-heading__identity h1 { margin: 0; }
-.project-heading__actions { min-inline-size: 0; }
-.project-heading__actions > .project-context-toggle { display: none; }
-.project-topbar > .project-identity-details { flex: 0 0 100%; min-inline-size: 0; order: 1; }
-.project-identity-details .project-context { overflow-wrap: anywhere; }
-.project-header-details, .project-sheet__phone-details { display: none; }
-
-@media (min-width: 1024px) {
-  .project-heading__actions > .project-context-toggle { display: inline-flex; }
-  .project-heading__actions > .project-phone { display: none; }
-}
-
 .new-session {
   display: grid;
   gap: var(--yc-space-4);
@@ -2280,17 +2266,6 @@ form .request__actions .button--secondary {
 
   .app > .app__head { padding: env(safe-area-inset-top) 0 0; background-color: var(--yc-plane-chrome); }
 
-  .project-topbar .project-heading__identity { overflow: hidden; }
-  .project-topbar .project-heading__identity h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--yc-size-sm); line-height: var(--yc-leading-sm); }
-  .project-topbar .project-heading__identity > .project-meta { display: none; }
-  .project-topbar .project-header-details { display: inline-flex; min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
-  .project-topbar .project-header-details[data-stale="true"] { color: var(--yc-warning-ink); }
-
-  .project-topbar :is(.project-heading__actions, .project-identity-details) { display: none; }
-  .project-sheet__phone-details { display: grid; gap: var(--yc-space-3); padding: var(--yc-space-4); border-block-end: 1px solid var(--yc-line-subtle); }
-  .project-sheet__phone-details ~ .project-panel .project-phone { display: none; }
-  .project-sheet__actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: var(--yc-space-2); }
-  .project-sheet__actions > * { min-block-size: var(--yc-hit-min); justify-content: center; }
   .overlay--workspace-details .pane { display: grid; gap: var(--yc-space-4); padding: var(--yc-space-4); }
   .sessions-page { gap: var(--yc-space-3); }
   .sessions-page .page-head { gap: var(--yc-space-2); }

@@ -572,9 +572,7 @@ impl Workspace {
             WorkspaceError::Read
         };
         let failed = |error| match error {
-            ClientError::ReadUnavailable if !mutation => {
-                after("The backend is temporarily unable to complete this read.")
-            }
+            ClientError::ReadUnavailable(reason) if !mutation => after(reason),
             _ => after(FAILED),
         };
         let descriptor = OPERATIONS
@@ -2144,16 +2142,13 @@ impl Workspace {
         self.projects_at(&lease, query).await
     }
 
-    pub(crate) async fn projects_at(
+    pub(crate) async fn coordination_groups(
         &self,
         lease: &Lease,
-        query: Value,
-    ) -> Result<AtRevision<Projects>, WorkspaceError> {
-        let (settings, listed, inventory) = futures_util::try_join!(
-            self.read(lease, "coordination.settings", machine(), json!({})),
-            self.read(lease, "coordination.list", machine(), json!({})),
-            self.inventory(lease, query),
-        )?;
+    ) -> Result<Vec<Value>, WorkspaceError> {
+        let listed = self
+            .read(lease, "coordination.list", machine(), json!({}))
+            .await?;
         let mut groups = Vec::new();
         for group in array(field(&listed, "data")?)? {
             let id = text(group, "id")?;
@@ -2171,6 +2166,19 @@ impl Workspace {
             }
             groups.push(project_group(detail)?);
         }
+        Ok(groups)
+    }
+
+    pub(crate) async fn projects_at(
+        &self,
+        lease: &Lease,
+        query: Value,
+    ) -> Result<AtRevision<Projects>, WorkspaceError> {
+        let (settings, groups, inventory) = futures_util::try_join!(
+            self.read(lease, "coordination.settings", machine(), json!({})),
+            self.coordination_groups(lease),
+            self.inventory(lease, query),
+        )?;
         let (repositories, repositories_next) = inventory;
         self.remember_cursor(lease, repositories_next.as_deref(), true)?;
         Ok(lease.at(Projects {
@@ -3241,32 +3249,98 @@ pub(crate) fn display_tool_input(name: &str, input: &Value) -> String {
         && let Some(fields) = display.as_object_mut()
     {
         fields.remove("description");
-        let mut words = input["command"]
-            .as_str()
-            .unwrap_or_default()
-            .split_whitespace();
+        fields.remove("commandPreview");
+        let command = input["command"].as_str().unwrap_or_default().trim_start();
+        let command = command
+            .strip_prefix("cd ")
+            .and_then(|cd| cd.split_once(" && "))
+            .map_or(command, |(_, command)| command);
+        let mut words = command.split_whitespace();
         let program = words.next().unwrap_or_default();
-        let verb = match words.next() {
-            Some("run") => words.next(),
-            other => other,
-        };
-        let action = match (program, verb) {
-            ("cargo" | "go" | "bun" | "npm" | "yarn" | "pnpm", Some("test"))
-            | ("pytest" | "vitest" | "jest", _) => Some("Run tests"),
-            ("cargo" | "go" | "bun" | "npm" | "yarn" | "pnpm", Some("build")) => {
-                Some("Build project")
+        let first = words.next();
+        let package = matches!(program, "cargo" | "go" | "bun" | "npm" | "yarn" | "pnpm");
+        let run = package && first == Some("run");
+        let verb = if run {
+            words.next()
+        } else if program == "git" && first == Some("-C") {
+            let path = words.next().unwrap_or_default();
+            if let Some(quote) = path.chars().next().filter(|c| matches!(c, '\'' | '"'))
+                && !path[1..].ends_with(quote)
+            {
+                let _ = words.find(|word| word.ends_with(quote));
             }
-            ("git", Some("status")) => Some("Check working tree"),
-            ("git", Some("diff")) => Some("Compare changes"),
-            ("cat" | "head" | "tail" | "sed" | "less", _) => Some("Inspect files"),
-            ("rg" | "grep" | "find" | "ls", _) => Some("Search files"),
-            _ => None,
+            words.next()
+        } else {
+            first
         };
-        if let Some(action) = action {
-            fields.insert("description".into(), action.into());
+        let (subcommand, action) = match (program, verb) {
+            (_, Some("test")) if package => (Some("test"), Some("Run tests")),
+            (_, Some("build")) if package => (Some("build"), Some("Build project")),
+            (_, Some(verb @ ("check" | "clippy" | "fmt" | "lint" | "typecheck"))) if package => {
+                (Some(verb), None)
+            }
+            ("pytest" | "vitest" | "jest", _) => (None, Some("Run tests")),
+            ("git", Some("status")) => (Some("status"), Some("Check working tree")),
+            ("git", Some("diff")) => (Some("diff"), Some("Compare changes")),
+            ("git", Some(verb @ ("log" | "show" | "rev-parse"))) => (Some(verb), None),
+            ("cat" | "head" | "tail" | "sed" | "less", _) => (None, Some("Inspect files")),
+            ("rg" | "grep" | "find" | "ls", _) => (None, Some("Search files")),
+            _ => (None, None),
+        };
+        if subcommand.is_some() || action.is_some() {
+            let preview = match subcommand {
+                Some(verb) if run => format!("{program} run {verb}"),
+                Some(verb) => format!("{program} {verb}"),
+                None => program.to_owned(),
+            };
+            fields.insert("commandPreview".into(), preview.into());
+            if let Some(action) = action {
+                fields.insert("description".into(), action.into());
+            }
         }
     }
     crate::view::safe_text(&display.to_string())
+}
+
+#[cfg(test)]
+mod shell_preview_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_atelier_shell_preview_keeps_only_a_safe_command_prefix() {
+        for (command, preview, activity) in [
+            (
+                "bun run test synthetic-argument",
+                "bun run test",
+                "Run tests",
+            ),
+            (
+                "cargo build synthetic-argument",
+                "cargo build",
+                "Build project",
+            ),
+            (
+                "cd 'synthetic folder' && git -C 'synthetic repo' status --short",
+                "git status",
+                "Check working tree",
+            ),
+            ("git diff synthetic-argument", "git diff", "Compare changes"),
+        ] {
+            let input = json!({"command": command, "commandPreview": "spoofed"});
+            let projected = display_tool_input("shell", &input);
+            assert!(
+                !projected.contains("synthetic"),
+                "raw arguments are withheld"
+            );
+            let value: Value = serde_json::from_str(&projected).unwrap();
+            assert_eq!(value["description"], activity);
+            assert_eq!(value["commandPreview"], preview);
+            assert!(value.get("command").is_none());
+        }
+        let input = json!({"command": "unknown-synthetic --private", "commandPreview": "spoofed", "description": "spoofed"});
+        let projected = display_tool_input("bash", &input);
+        assert_eq!(projected, "{}");
+    }
 }
 
 pub(crate) fn sanitize(value: &Value) -> Value {

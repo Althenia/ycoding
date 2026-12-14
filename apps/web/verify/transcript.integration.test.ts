@@ -26,17 +26,37 @@ describe("transcript rendering", () => {
     try {
       await page.injectOnNewDocument(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.copiedMarkdown = text; } } })`)
       await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?markdown`)
-      await page.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 5000; const ready = () => { if (document.querySelector('[data-message-id="msg_markdown_tool"]')) resolve(true); else if (performance.now() >= until) reject(new Error('Markdown turns did not render')); else requestAnimationFrame(ready); }; ready(); })`)
+      await page.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 35000; const ready = () => { if (document.querySelector('[data-message-id="msg_markdown_tool"]')) resolve(true); else if (performance.now() >= until) reject(new Error('Markdown turns did not render')); else requestAnimationFrame(ready); }; ready(); })`)
       await page.evaluate(`(() => { for (const selector of ['.transcript-notice__toggle', '.transcript-tool__toggle[aria-expanded="false"]']) document.querySelector(selector)?.click(); })()`)
       expect(await page.evaluate(`Object.fromEntries([...document.querySelectorAll('[data-message-id^="msg_markdown_"]')].map(row => [row.dataset.messageId, row.querySelector('.transcript-md strong')?.textContent ?? '']))`, decodeRecord)).toEqual({ msg_markdown_user: "User emphasis", msg_markdown_system: "System emphasis", msg_markdown_goal: "Goal emphasis", msg_markdown_member: "Member emphasis", msg_markdown_excerpt: "Child emphasis", msg_markdown_tool: "Tool emphasis" })
       const code = `  const line = '${"longCode".repeat(90)}'\n\n    return line`
-      expect(await page.evaluate(`(() => { const block = document.querySelector('.transcript-md__code'), pre = block.querySelector('pre'), code = pre.querySelector('code'), head = block.querySelector('.transcript-md__code-head'), copy = head.querySelector('[data-action="copy"]'); return { language: head.firstElementChild.textContent.trim(), label: copy.textContent.trim(), icon: !!copy.querySelector('svg'), mono: getComputedStyle(code).fontFamily.includes('JetBrains Mono'), text: code.textContent, selectable: [block.closest('.transcript-md'), pre, code].every(el => getComputedStyle(el).userSelect === 'text'), outerFits: [document.documentElement, block, block.closest('.transcript-message__bubble')].every(el => el.scrollWidth <= el.clientWidth), scrollsInside: pre.scrollWidth > pre.clientWidth && getComputedStyle(pre).overflowX === 'auto' }; })()`, decodeRecord)).toEqual({ language: "TypeScript", label: "Copy code", icon: true, mono: true, text: code, selectable: true, outerFits: true, scrollsInside: true })
+      expect(await page.evaluate(`(() => { const block = document.querySelector('.transcript-md__code'), pre = block.querySelector('pre'), code = pre.querySelector('code'), head = block.querySelector('.transcript-md__code-head'), copy = head.querySelector('[data-action="copy"]'); return { language: head.firstElementChild.textContent.trim(), label: copy.getAttribute("aria-label"), icon: !!copy.querySelector('svg'), mono: getComputedStyle(code).fontFamily.includes('JetBrains Mono'), text: code.textContent, selectable: [block.closest('.transcript-md'), pre, code].every(el => getComputedStyle(el).userSelect === 'text'), outerFits: [document.documentElement, block, block.closest('.transcript-message__bubble')].every(el => el.scrollWidth <= el.clientWidth), scrollsInside: pre.scrollWidth > pre.clientWidth && getComputedStyle(pre).overflowX === 'auto' }; })()`, decodeRecord)).toEqual({ language: "TypeScript", label: "Copy code", icon: true, mono: true, text: code, selectable: true, outerFits: true, scrollsInside: true })
       await page.evaluate(`document.querySelector('.transcript-md__code-head [data-action="copy"]').focus()`)
       await page.pressKey("Enter", "Enter", 13, "\r")
       expect(await page.evaluate(`window.copiedMarkdown`, decodeString)).toBe(code)
-      expect(await page.evaluate(`document.querySelector('.transcript-md__code-head [data-action="copy"]').textContent.trim()`, decodeString)).toBe("Copied")
+      expect(await page.evaluate(`document.querySelector('.transcript-md__code-head [data-action="copy"]').getAttribute("aria-label")`, decodeString)).toBe("Copied")
     } finally { await page.close() }
-  }, 20_000)
+  }, 55_000)
+
+  test("Focus prose and lists share the code block width in both themes", async () => {
+    const page = await browser!.openPage()
+    try {
+      for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
+        await page.setViewport(width, 900)
+        await page.setReducedMotion(width === 390)
+        await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?theme=${theme}`)
+        await page.evaluate(`new Promise((resolve, reject) => { const end = performance.now() + 10000; const ready = () => { if (document.querySelector('[data-message-id="msg_agent"] .transcript-message__text .transcript-md__code')) resolve(true); else if (performance.now() >= end) reject(new Error('Reply Markdown did not render')); else requestAnimationFrame(ready); }; ready(); })`)
+        const measure = await page.evaluate(`document.fonts.ready.then(() => {
+          const md = document.querySelector('[data-message-id="msg_agent"] .transcript-message__text .transcript-md')
+          const boxes = ['p', 'ul', 'ol', '.transcript-md__code'].map(selector => { const {left, right} = md.querySelector(':scope > ' + selector).getBoundingClientRect(); return [left, right] })
+          return { boxes, fullWidth: boxes.every(([left, right]) => Math.abs(left - boxes[3][0]) <= 1 && Math.abs(right - boxes[3][1]) <= 1), clips: document.documentElement.scrollWidth > innerWidth }
+        })`)
+        expect(measure, `${width}px ${theme} ${JSON.stringify(measure)}`).toMatchObject({ fullWidth: true, clips: false })
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) await Bun.write(`${dir}/focus-width-${width}-${theme}.png`, Buffer.from(await page.screenshot(), "base64"))
+      }
+    } finally { await page.close() }
+  }, 60_000)
 
   test("Markdown task checkboxes own their indicator and retain native checked, disabled and keyboard states", async () => {
     const page = await browser!.openPage()

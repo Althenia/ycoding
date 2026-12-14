@@ -82,6 +82,7 @@ impl Attachment {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shell {
     pub title: String,
+    pub command_preview: Option<String>,
     pub summary: Option<String>,
     pub status: String,
     pub started: Option<u64>,
@@ -276,6 +277,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                                     .unwrap_or_else(|| {
                                         format!("Command {:02}", unit.shells.len() + 1)
                                     }),
+                                command_preview: tool_field(input, "commandPreview"),
                                 summary: (!summary.is_empty()).then_some(summary),
                                 status: status.into(),
                                 started: time.created.or(time.ran),
@@ -657,12 +659,13 @@ fn compose(input: &Input<'_>, index: Option<usize>) -> Canvas {
     let mut artifacts = Vec::new();
     artifacts.extend(diff_sheet(&unit, input.origins));
     if !unit.shells.is_empty() {
+        let hidden = unit.shells.len().saturating_sub(SHELLS);
         artifacts.push(Placed {
             id: format!("shell:{}", unit.id),
             lane: Lane::Artifacts,
             sheet: Sheet::Shells {
-                hidden: unit.shells.len().saturating_sub(SHELLS),
-                shells: unit.shells.iter().take(SHELLS).cloned().collect(),
+                hidden,
+                shells: unit.shells[hidden..].to_vec(),
             },
         });
     }
@@ -888,6 +891,7 @@ mod tests {
             units[0].shells,
             [Shell {
                 title: "Run tests".into(),
+                command_preview: None,
                 summary: None,
                 status: "completed".into(),
                 started: None

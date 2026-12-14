@@ -131,6 +131,7 @@ export function Modal(props: {
             type="button"
             class="button button--ghost button--icon overlay__close"
             aria-label={`Close ${props.label}`}
+            data-tooltip={`Close ${props.label}`}
             data-pointer-focus={pointerFocus() ? "" : undefined}
             onClick={close}
           >

@@ -104,12 +104,13 @@ export function WorkspacesPage(props: {
         <div class="workspaces-head__actions">
           <button
             type="button"
-            class="button button--ghost button--small"
+            class="button button--ghost button--icon"
+            aria-label="Refresh workspaces"
+            data-tooltip="Refresh workspaces"
             disabled={!connected() || query().isFetching}
             onClick={() => void query().refetch()}
           >
             <Icon name="refresh" size={16} />
-            Refresh
           </button>
           <button
             type="button"

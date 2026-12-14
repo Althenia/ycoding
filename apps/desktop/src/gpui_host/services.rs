@@ -492,14 +492,12 @@ impl Desktop {
         let refresh = if self.state.system_busy {
             disabled("Refresh providers").into_any_element()
         } else {
-            shell::text_action(
-                self.button(
-                    "refresh-providers",
-                    "Refresh providers",
-                    None,
-                    Action::RefreshSystem(management::Tab::Providers),
-                ),
+            self.icon_button(
+                "refresh-providers",
+                "Refresh providers",
+                super::icons::Icon::Refresh,
                 palette,
+                Action::RefreshSystem(management::Tab::Providers),
             )
             .into_any_element()
         };

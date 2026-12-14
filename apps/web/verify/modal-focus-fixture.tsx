@@ -1,4 +1,3 @@
-import { outputFirst } from "../src/remote/ui/output-first"
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { CustomSelect } from "../src/ui/custom-select"
@@ -12,7 +11,6 @@ import "../src/remote/ui/subagent-bar.css"
 import "../src/remote/ui/transcript-nav.css"
 import "../src/remote/ui/composer.css"
 
-if (new URLSearchParams(location.search).get("details") !== "folded") outputFirst.setAll(true)
 
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") ?? "dark"
 

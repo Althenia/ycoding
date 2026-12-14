@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { AssistantPart, RemoteMessageView } from "../projection"
-import { activityLabel, outputFirstMessages, promptUnits } from "./prompt-units"
-import { liveStatusLine } from "./output-first"
+import { activityLabel, promptUnits } from "./prompt-units"
+import { liveStatusLine } from "./unit-status"
 
 const user = (id: string, text: string, created: number): RemoteMessageView => ({ kind: "user", id, text, state: "consumed", created })
 const assistant = (id: string, parts: readonly AssistantPart[], created: number, extra: Partial<Extract<RemoteMessageView, { kind: "assistant" }>> = {}): RemoteMessageView =>
@@ -44,6 +44,17 @@ describe("prompt units", () => {
     expect(second?.error).toBe("provider stopped")
   })
 
+  test("keeps reported agent commands, exit codes, and unknown input on the Board", () => {
+    const [unit] = promptUnits([user("u", "Run checks", 1), assistant("a", [
+      tool("s1", "shell", "completed", { command: "bun run lint && bun run typecheck" }, { exit: 0 }),
+      tool("s2", "shell", "running"),
+    ], 2)], "running")
+    expect(unit?.shells).toEqual([
+      { id: "s1", command: "bun run lint && bun run typecheck", status: "completed", exit: 0 },
+      { id: "s2", status: "running" },
+    ])
+  })
+
   test("a prompt that never got a reply is interrupted, never done", () => {
     expect(promptUnits([user("u", "Go", 1)], "idle").map((unit) => unit.status)).toEqual(["interrupted"])
     expect(promptUnits([user("u", "Go", 1)], "running").map((unit) => unit.status)).toEqual(["running"])
@@ -71,38 +82,5 @@ describe("prompt units", () => {
     expect(activityLabel(part("read", { path: "a.ts" }))).toBe("Reading a.ts")
     expect(activityLabel(part("shell", { command: "cargo test" }))).toBe("Running cargo test")
     expect(activityLabel(part("grep", { pattern: "x" }))).toBe("Searching for x")
-  })
-})
-
-describe("output-first split", () => {
-  const units = promptUnits(session)
-  const folded = outputFirstMessages(session, units, () => false)
-
-  test("folds reasoning, exploration tools and interim text, keeping outcomes and failures", () => {
-    const parts = (id: string) => folded.messages.find((message) => message.id === id)
-    expect(parts("a1")).toBeUndefined()
-    const edited = parts("a2")
-    expect(edited?.kind === "assistant" && edited.parts.map((part) => part.kind === "tool" ? part.name : part.kind)).toEqual(["edit", "subagent", "text"])
-    const failed = parts("a3")
-    expect(failed?.kind === "assistant" && failed.parts.map((part) => part.kind === "tool" ? `${part.name}:${part.status}` : part.kind)).toEqual(["grep:failed", "text"])
-    expect(folded.messages.map((message) => message.id)).toEqual(["u1", "a2", "u2", "a3"])
-  })
-
-  test("offers Details for every unit with folded process", () => {
-    expect([...folded.details.entries()].map(([id, entry]) => [id, entry.expanded, entry.unit.hidden])).toEqual([["u1", false, 3]])
-  })
-
-  test("an expanded unit passes through with its full progression", () => {
-    const open = outputFirstMessages(session, units, (id) => id === "u1")
-    expect(open.messages.filter((message) => message.id === "a1" || message.id === "a2")).toEqual(session.filter((message) => message.id === "a1" || message.id === "a2"))
-    expect(open.details.get("u1")?.expanded).toBe(true)
-  })
-
-  test("a running unit hides its in-flight calls and keeps its settled outcomes and Details", () => {
-    const live = [user("u", "Edit", 1), assistant("a", [tool("e", "edit", "completed", { path: "x" }), tool("s", "shell", "running", { command: "make" })], 2, { completed: undefined })]
-    const shaped = outputFirstMessages(live, promptUnits(live, "running"), () => false)
-    const message = shaped.messages.find((entry) => entry.id === "a")
-    expect(message?.kind === "assistant" && message.parts.map((part) => part.kind === "tool" ? part.callID : part.kind)).toEqual(["e"])
-    expect(shaped.details.get("u")?.unit.status).toBe("running")
   })
 })

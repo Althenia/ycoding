@@ -87,7 +87,6 @@ body:has(.conversation-pane[data-session-view="focus"]) .reader-sheet:has(#reade
 @media (min-width:768px) {
   .top-bar:has(.reader-switch) .top-bar__activity { min-inline-size:calc(11ch + var(--yc-space-2) + 6px); }
   .top-bar:has(.reader-switch) .top-bar__cost { min-inline-size:6ch; text-align:end; }
-  .top-bar:has(.reader-switch) .session-details-toggle { min-inline-size:11ch; }
 }
 .app--conversation.app--selected .workspace__main:has(> .composer-resident:not(.route-panel--idle)):has(.conversation-pane:is([data-session-view="focus"], [data-session-view="timeline"])) > .workspace__scroll { clip-path:inset(0 0 var(--yc-composer-reserve, 0px)); }
 .top-bar:has(.reader-switch) .top-bar__end > .button--icon { margin-inline:0; }

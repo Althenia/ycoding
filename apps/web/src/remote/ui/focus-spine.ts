@@ -12,7 +12,6 @@ const failed = (part: ToolPart) => part.status === "failed"
 
 function rowKind(row: TranscriptRow): SpineKind | undefined {
   if (row.kind === "decision") return "gate"
-  if (row.kind === "details") return undefined
   const message = row.message
   if (message.kind === "user" || dotSteerDisplay(message) !== undefined) return "prompt"
   if (message.kind === "shell") return message.exit !== undefined && message.exit !== 0 ? "error" : "tool"

@@ -10,6 +10,7 @@
 .board-sheet__kicker--agent { color:var(--yc-accent-ink); }
 .board-sheet__delta { flex:none; font:var(--yc-weight-semibold) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
 .board-sheet__chip { display:inline-flex; max-inline-size:100%; color:var(--yc-accent-ink); font:var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.board-sheet__well.board-sheet__terminal code { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: pre-wrap; overflow-wrap: anywhere; text-overflow: clip; }
 .board-sheet__exit[data-ok] { color:var(--yc-success-ink); }
 .board-sheet__kicker { flex:1 1 0; min-inline-size:0; margin:0; color:var(--yc-ink-secondary); font:var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); letter-spacing:var(--yc-tracking-wide); text-transform:uppercase; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .board-sheet__kicker > :is(svg, .board-sheet__pulse) { display:inline-block; vertical-align:-2px; margin-inline-end:var(--yc-space-1); }
@@ -87,13 +88,6 @@
 
 .conversation-pane[data-session-view="timeline"] > .requests { inline-size:min(100% - 2 * var(--yc-gutter), 48rem); margin-inline:auto; }
 
-.unit-details { display:flex; margin-block:var(--yc-space-2); }
-.unit-details__toggle { display:inline-flex; align-items:center; gap:var(--yc-space-1); min-block-size:var(--yc-control-h-dense); padding-inline:var(--yc-space-2); border:0; border-radius:var(--yc-radius-control); background:transparent; color:var(--yc-ink-secondary); font:var(--yc-weight-medium) var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); }
-.unit-details__toggle[aria-expanded="true"] { color:var(--yc-ink); }
-.unit-details__toggle:focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; }
-@media (hover: hover) { .unit-details__toggle:hover { background:var(--yc-plane-hover); color:var(--yc-ink); } }
-@media (pointer: coarse) { .unit-details__toggle { min-block-size:var(--yc-hit-min); } }
-
 @media (forced-colors: active) {
   .canvas__wire-path { stroke:CanvasText; }
   .board-sheet[data-kind="gate"] { border-color:Highlight; }
@@ -101,8 +95,6 @@
 }
 
 .conversation-pane:is([data-session-view="board"], [data-session-view="timeline"]) > .requests:empty { display:none; }
-.session-details-toggle[aria-pressed="true"] { color:var(--yc-accent-ink); }
-@media (max-width: 1599px) { .session-details-toggle > span { display:none; } }
 
 /* Focus runs full width from the gutter on the desk; the prompt map floats in the reserved band at the right. */
 .app--conversation.app--selected .workspace__scroll > .remote-conversation-view > .conversation-pane[data-session-view="focus"] { --focus-map:clamp(14rem, 18vw, 22rem); inline-size:min(100%, var(--reader-width)); padding-inline:0; }
@@ -231,7 +223,7 @@
 .canvas[data-live] :is(.sheet.board-sheet[data-kind="gate"], .needs-you):not(:focus-visible) { animation:gate-breathe var(--yc-dur-breathe) ease-in-out infinite; }
 .board-sheet__title, .board-sheet__live, .board-sheet__meta, .board-sheet__delta, .board-sheet__well, .board-zoom__value, .needs-you { font-variant-numeric:tabular-nums; }
 .needs-you { box-shadow:var(--yc-elevation-raised), var(--yc-elevation-gate-glow); }
-.board-zoom > button:focus-visible, .needs-you:focus-visible, .unit-details__toggle:focus-visible { outline:none; box-shadow:var(--yc-focus-glow); }
+.board-zoom > button:focus-visible, .needs-you:focus-visible { outline:none; box-shadow:var(--yc-focus-glow); }
 .minimap, .board-zoom { box-shadow:var(--yc-elevation-raised); }
 
 @keyframes sheet-rise { from { opacity:0; transform:translateY(calc(4px * var(--yc-motion-travel))); } }

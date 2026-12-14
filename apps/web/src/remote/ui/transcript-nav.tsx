@@ -3,15 +3,12 @@ import { Portal } from "solid-js/web"
 import { TranscriptActivityRow } from "./conversation"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
-import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, visibleTranscriptMessages, type RemoteMessageView } from "../projection"
+import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
 import { MessageRow } from "./conversation"
 import { GuardrailDecisionRows } from "./decision-grades"
-import { transcriptHistory, transcriptRows, type TranscriptRow } from "./transcript-rows"
-import { outputFirstMessages, promptUnits, type UnitDetails } from "./prompt-units"
-import { outputFirst, stepsLabel } from "./output-first"
-import { Icon } from "../../ui/icon"
+import { transcriptRows, type TranscriptRow } from "./transcript-rows"
 export { rowKey } from "./transcript-rows"
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
@@ -54,16 +51,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const status = createMemo(() => remote.state().view?.status)
   const messages = createMemo(() => props.messages())
   const decisions = createMemo(() => props.decisions)
-  const resident = createMemo(() => visibleTranscriptMessages(messages()))
-  const history = createMemo<readonly RemoteMessageView[]>((previous) => transcriptHistory(resident(), previous), [])
-  const earlier = createMemo(() => outputFirstMessages(history(), promptUnits(history()), outputFirst.expanded))
-  const currentUnit = createMemo(() => {
-    const tail = resident().slice(history().length)
-    return outputFirstMessages(tail, promptUnits(tail, status()), outputFirst.expanded)
-  })
-  const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(
-    [...earlier().messages, ...currentUnit().messages], decisions() ?? [], new Map([...earlier().details, ...currentUnit().details]), previous,
-  ), [])
+  const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous), [])
   const visibleDocument = createDocumentVisibility()
   const live = () => spineLive({ active: props.active !== false, visible: visibleDocument(), running: status() === "running", waiting: props.waiting === true })
   const checkpoint = createMemo(() => hasCompactionCheckpoint(messages()))
@@ -184,7 +172,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     list: () => list,
     scroller: () => scrollRoot ??= wrapper?.closest<HTMLElement>(".workspace__scroll") ?? undefined,
     keys: ids,
-    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" ? 56 : row?.kind === "details" ? 60 : estimateRowHeight(row?.message) },
+    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" ? 56 : estimateRowHeight(row?.message) },
     overscan: 8,
     scrollPaddingStart: 12,
     scrollEndThreshold: 48,
@@ -492,7 +480,6 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
         const spine = createMemo(() => spineMark(item()))
         const message = () => { const current = item(); return current.kind === "message" ? current.message : undefined }
         const decision = () => { const current = item(); return current.kind === "decision" ? current.decision : undefined }
-        const details = () => { const current = item(); return current.kind === "details" ? current.details : undefined }
         const continued = () => { const current = item(); return current.kind === "message" && current.continued }
         const first = () => { const current = message(); return current !== undefined && current.id === id }
         const prompt = () => { const current = message(); return current !== undefined && (current.kind === "user" || dotSteerDisplay(current) !== undefined) }
@@ -505,23 +492,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
               pendingFocus = undefined
               element.focus({ preventScroll: true })
             })
-          }}><Show when={spine()}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={details()}>{(value) => <UnitDetailsToggle details={value()} onToggle={() => { setFollowing(false); outputFirst.toggle(value().unit.id) }} />}</Show><Show when={message()}><MessageRow preview={setPreview} message={() => message()!} continued={continued()} head={first()} /></Show></li>
+          }}><Show when={spine()}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={message()}><MessageRow preview={setPreview} message={() => message()!} continued={continued()} head={first()} /></Show></li>
       }}</For>
     </ol>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
     <TranscriptActivityRow />
     <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
-  </div>
-}
-
-/** The per-unit disclosure that folds a unit's process behind its outcomes (output-first). Opening it leaves latest-follow so the reader stays on the clicked unit. */
-function UnitDetailsToggle(props: { readonly details: UnitDetails; readonly onToggle: () => void }): JSX.Element {
-  const unit = () => props.details.unit
-  const label = () => unit().steps > 0 ? `Details · ${stepsLabel(unit().steps)}` : "Details"
-  return <div class="unit-details" data-unit-id={unit().id} data-status={unit().status}>
-    <button type="button" class="unit-details__toggle" aria-expanded={props.details.expanded} onClick={() => props.onToggle()}>
-      <Icon name={props.details.expanded ? "chevron-down" : "chevron-right"} size={14} />
-      <span>{label()}</span>
-    </button>
   </div>
 }

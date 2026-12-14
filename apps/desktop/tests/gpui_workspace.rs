@@ -177,6 +177,34 @@ fn projects_state() -> ui::State {
 }
 
 #[gpui::test]
+fn project_board_sections_collapse_independently(cx: &mut TestAppContext) {
+    let mut state = projects_state();
+    state.project_board = Some(ui::ProjectBoardRead {
+        target: ui::ProjectBoardTarget {
+            revision: 5,
+            group_id: "cgrp_example".into(),
+            group_revision: 2,
+        },
+        read: ui::Read::Ready(ui::ProjectBoard {
+            tasks: vec!["Build · running".into()],
+            nodes: vec!["Owner · master".into()],
+            ..Default::default()
+        }),
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: Default::default(),
+    });
+    let toggle = cx.debug_bounds("project-section-Tasks").unwrap();
+    assert!(cx.debug_bounds("project-Tasks-0").is_some());
+    cx.simulate_click(toggle.center(), Default::default());
+    assert!(cx.debug_bounds("project-Tasks-0").is_none());
+    assert!(cx.debug_bounds("project-Participants-0").is_some());
+    cx.simulate_click(toggle.center(), Default::default());
+    assert!(cx.debug_bounds("project-Tasks-0").is_some());
+}
+
+#[gpui::test]
 fn project_delete_dispatches_the_confirmed_intent_for_that_project(cx: &mut TestAppContext) {
     let actions = Rc::new(RefCell::new(Vec::new()));
     let output = actions.clone();
@@ -489,6 +517,17 @@ fn projects_list_selects_a_project_into_the_detail_pane_by_click_and_arrow_keys(
     cx.simulate_keystrokes("down");
     assert!(cx.debug_bounds("project-detail-cgrp_docs").is_some());
     assert!(actions.borrow().is_empty(), "selection reads nothing");
+    let open = cx
+        .debug_bounds("project-open-ses_docs")
+        .expect("Open Session control");
+    cx.simulate_click(open.center(), Default::default());
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[Intent::SelectSession {
+            revision: 5,
+            session_id: "ses_docs".into()
+        }]
+    );
 }
 
 #[gpui::test]

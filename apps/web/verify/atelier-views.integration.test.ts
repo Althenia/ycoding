@@ -127,7 +127,7 @@ for (const width of [390, 1024, 1280, 1440]) {
       await until(page, `document.querySelector('.atelier-tabs [aria-selected="true"]')?.id === 'atelier-tab-focus'`, "the Focus tab")
       const clashes = await page.evaluate(`(() => {
         const bar = document.querySelector('.top-bar').getBoundingClientRect()
-        const parts = [...document.querySelectorAll('.top-bar__brand, .top-bar__switcher, .atelier-tabs__tab, .session-details-toggle, .top-bar__end > *')].filter((node) => node.getBoundingClientRect().width > 0)
+        const parts = [...document.querySelectorAll('.top-bar__brand, .top-bar__switcher, .atelier-tabs__tab, .project-context-toggle, .top-bar__end > *')].filter((node) => node.getBoundingClientRect().width > 0)
         const box = (node) => node.getBoundingClientRect()
         const name = (node) => node.getAttribute('aria-label') ?? node.textContent.trim()
         const outside = parts.filter((node) => box(node).left < bar.left - 0.5 || box(node).right > bar.right + 0.5).map(name)

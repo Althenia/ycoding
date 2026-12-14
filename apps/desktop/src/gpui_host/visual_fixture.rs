@@ -120,6 +120,7 @@ enum Scene {
     AtelierModel,
     AtelierDaylight,
     ReadingFocus,
+    ReadingProject,
     ReadingBoth,
     ReadingSessions,
     ReadingChanges,
@@ -202,6 +203,7 @@ impl Scene {
             | Self::AtelierFloating
             | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
             Self::ReadingFocus
+            | Self::ReadingProject
             | Self::ReadingBoth
             | Self::ReadingSessions
             | Self::ReadingChanges
@@ -239,6 +241,7 @@ impl Scene {
             "atelier-canvas" => Ok(Self::AtelierCanvas),
             "atelier-daylight" => Ok(Self::AtelierDaylight),
             "reading-focus" => Ok(Self::ReadingFocus),
+            "reading-project" => Ok(Self::ReadingProject),
             "reading-both" => Ok(Self::ReadingBoth),
             "reading-sessions" => Ok(Self::ReadingSessions),
             "reading-outcomes" => Ok(Self::ReadingOutcomes),
@@ -338,6 +341,11 @@ impl Scene {
             }
             return state;
         }
+        if self == Self::AtelierFocus {
+            let mut state = atelier_state();
+            state.chat.context = Self::ContextMeter.state().chat.context;
+            return state;
+        }
         if self == Self::AtelierFocusDetails {
             return focus_details_state();
         }
@@ -355,6 +363,12 @@ impl Scene {
                 | Self::AtelierProcessingBoard
         ) {
             let mut state = atelier_state();
+            if self == Self::AtelierProcessingBoard {
+                state.chat.context = Self::ContextMeter.state().chat.context;
+                if let Read::Ready(report) = &mut state.chat.context {
+                    report.value.as_mut().unwrap().stale = Some("No current report");
+                }
+            }
             if matches!(self, Self::AtelierProcessing | Self::AtelierProcessingBoard) {
                 if let Some(session) = state.chat.session.as_mut() {
                     session.waiting = false;
@@ -410,6 +424,7 @@ impl Scene {
         if matches!(
             self,
             Self::ReadingFocus
+                | Self::ReadingProject
                 | Self::ReadingBoth
                 | Self::ReadingChanges
                 | Self::ReadingSessions
@@ -418,6 +433,13 @@ impl Scene {
                 | Self::ReadingInspector
         ) {
             let mut state = timeline_state();
+            if self == Self::ReadingProject {
+                state.project_panel = true;
+                state.projects = pages::projects().projects;
+                if let Read::Ready(groups) = &mut state.projects {
+                    groups.value[0].master.session_id = SESSION_ID.into();
+                }
+            }
             if let Some(row) = state.chat.session.as_mut() {
                 row.running = false;
                 row.waiting = false;
@@ -1359,7 +1381,6 @@ pub fn capture_frames(
                             if scene == Scene::AtelierPaletteEmpty {
                                 desktop.palette.set_query("zzz".into());
                             }
-                            desktop.atelier_details = scene == Scene::AtelierFocusDetails;
                             desktop.reading.left = matches!(scene,Scene::ReadingSessions|Scene::ReadingBoth);
                             desktop.reading.right = matches!(scene,Scene::ReadingChanges|Scene::ReadingBoth|Scene::ReadingInspector|Scene::ReadingOutcomes);
                             if matches!(scene, Scene::ReadingChanges | Scene::ReadingBoth) {

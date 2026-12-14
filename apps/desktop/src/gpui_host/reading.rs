@@ -10,6 +10,7 @@ pub(super) enum Action {
     Menu,
     Left,
     Right,
+    Project,
     Select(EventKey),
 }
 
@@ -37,11 +38,11 @@ pub(super) struct Layout {
 }
 
 impl Panels {
-    pub(super) fn layout(&self, width: f32, view: View) -> Layout {
+    pub(super) fn layout(&self, width: f32, view: View, project: bool) -> Layout {
         let left = if self.left { 248. } else { 0. };
-        let right = if !self.right {
+        let right = if !self.right && !project {
             0.
-        } else if view == View::Timeline {
+        } else if view == View::Timeline && !project {
             506.
         } else if width < 1200. {
             320.
@@ -206,7 +207,24 @@ impl Desktop {
                     self.focus_panel_switch(0, window, cx);
                 }
             }
+            Action::Project => {
+                let open = !self.state.project_panel;
+                if self.write(Intent::ProjectPanel(open)) {
+                    if open {
+                        if self.companion.state.open {
+                            self.handle_companion(companion::Action::Close, window, cx);
+                        }
+                        self.reading.right = false;
+                        window.focus(&self.reading_focus, cx);
+                    } else {
+                        self.focus_panel_switch(3, window, cx);
+                    }
+                }
+            }
             Action::Right => {
+                if self.state.project_panel {
+                    self.write(Intent::ProjectPanel(false));
+                }
                 self.reading.right = !self.reading.right;
                 if self.reading.right {
                     window.focus(&self.reading_focus, cx);
@@ -242,6 +260,13 @@ impl Desktop {
                 Action::Left,
             ),
             (
+                "reading-toggle-project",
+                "Project",
+                icons::Icon::People,
+                self.state.project_panel,
+                Action::Project,
+            ),
+            (
                 "reading-toggle-changes",
                 if inspector { "Inspector" } else { "Changes" },
                 if inspector {
@@ -253,7 +278,11 @@ impl Desktop {
                 Action::Right,
             ),
         ] {
-            let switch = usize::from(matches!(action, Action::Right));
+            let switch = match action {
+                Action::Project => 3,
+                Action::Right => 1,
+                _ => 0,
+            };
             let ink = if open {
                 palette.current_ink
             } else {
@@ -265,7 +294,7 @@ impl Desktop {
                 .gap_1()
                 .items_center()
                 .child(icons::icon(icon, 16., ink))
-                .child(title);
+                .when(self.reading.menu, |body| body.child(title));
             buttons = buttons.child(
                 gpui_view::action_button_with_body(
                     id.into(),
@@ -276,6 +305,7 @@ impl Desktop {
                         let _ = tx.try_send(super::Action::Reading(action.clone()));
                     }),
                 )
+                .tooltip(icons::hint(title, palette))
                 .track_focus(&self.panel_switches[switch])
                 .aria_expanded(open)
                 .relative()
@@ -283,6 +313,8 @@ impl Desktop {
                 .items_center()
                 .flex_none()
                 .h(px(32.))
+                .min_w(px(32.))
+                .justify_center()
                 .px_1()
                 .py_0()
                 .text_size(px(13.))
@@ -291,7 +323,7 @@ impl Desktop {
                     button.child(
                         div()
                             .absolute()
-                            .left_1()
+                            .left(px(8.))
                             .bottom_0()
                             .w(px(16.))
                             .h(px(2.))
@@ -351,6 +383,128 @@ impl Desktop {
         })
     }
 
+    pub(super) fn reading_project(&self, state: &State, palette: ShellPalette) -> Div {
+        let revision = state.connection.revision();
+        let selected = state.chat.selected_session.as_deref();
+        let mut body = column().px_4().gap_3();
+        let mut found = false;
+        if let (Some(groups), Some(revision)) = (view::visible(&state.projects, revision), revision)
+        {
+            for group in groups {
+                let roster = crate::members::roster(group);
+                if !roster
+                    .iter()
+                    .any(|(member, _)| Some(member.session_id.as_str()) == selected)
+                {
+                    continue;
+                }
+                found = true;
+                body = body
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(view::safe_text(&group.name)),
+                    )
+                    .child(label("SESSIONS", palette));
+                for (member, role) in roster {
+                    let current = Some(member.session_id.as_str()) == selected;
+                    let title = view::safe_text(&member.title);
+                    let session_id = member.session_id.clone();
+                    let tx = self.sender.clone();
+                    let item = column()
+                        .gap_1()
+                        .child(div().truncate().text_size(px(14.)).child(title.clone()))
+                        .child(
+                            shell::mono()
+                                .text_size(px(12.))
+                                .text_color(rgb(if current {
+                                    palette.current_ink
+                                } else {
+                                    palette.secondary_ink
+                                }))
+                                .child(format!("{role} · {}", view::safe_text(&member.state))),
+                        );
+                    body = body.child(
+                        gpui_view::action_button_with_body(
+                            format!("reading-member-{}-{session_id}", group.id),
+                            item,
+                            format!("{role}: {title}"),
+                            Some(current),
+                            Rc::new(move || {
+                                if !current {
+                                    let _ =
+                                        tx.try_send(super::Action::Intent(Intent::SelectSession {
+                                            revision,
+                                            session_id: session_id.clone(),
+                                        }));
+                                }
+                            }),
+                        )
+                        .w_full()
+                        .py_2()
+                        .when(current, |row| {
+                            row.bg(rgb(palette.selected))
+                                .border_l_2()
+                                .border_color(rgb(palette.accent_graphic))
+                        })
+                        .hover(move |style| style.bg(rgb(palette.hover))),
+                    );
+                }
+            }
+        }
+        if !found {
+            body = body.child(match &state.projects {
+                Read::Loading => "Loading projects…".into(),
+                Read::Failed(reason) => view::safe_text(reason),
+                Read::Ready(data) if Some(data.revision) == revision => {
+                    "This Session is not in a Project.".into()
+                }
+                _ => "Projects unavailable.".into(),
+            });
+        }
+        column()
+            .scene_probe("reading-project")
+            .bg(rgb(palette.sheet))
+            .text_color(rgb(palette.ink))
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .child(label("PROJECT", palette).flex_1())
+                    .child(self.icon_button(
+                        "project-panel-refresh",
+                        "Refresh projects",
+                        icons::Icon::Refresh,
+                        palette,
+                        super::Action::Intent(Intent::ProjectPanel(true)),
+                    ))
+                    .child(self.icon_button(
+                        "project-panel-close",
+                        "Collapse project",
+                        icons::Icon::Close,
+                        palette,
+                        super::Action::Reading(Action::Project),
+                    )),
+            )
+            .child(scroll_panel("project-panel-roster", body))
+            .child(
+                shell::text_action(
+                    self.button(
+                        "project-panel-open",
+                        "All projects",
+                        None,
+                        super::Action::Intent(Intent::Show(Page::Projects)),
+                    ),
+                    palette,
+                )
+                .mx_3()
+                .mb_3(),
+            )
+    }
+
     pub(super) fn reading_sessions(
         &mut self,
         state: &State,
@@ -359,10 +513,11 @@ impl Desktop {
         cx: &mut App,
     ) -> Div {
         let new = if state.connection.revision().is_some() {
-            self.button(
+            self.icon_button(
                 "reading-new",
-                "+",
-                None,
+                "New chat",
+                icons::Icon::Plus,
+                palette,
                 super::Action::Intent(Intent::NewChat),
             )
         } else {
@@ -381,16 +536,13 @@ impl Desktop {
                     .h(px(64.))
                     .px_4()
                     .child(label("SESSIONS", palette).flex_1())
-                    .child(shell::text_action(new.aria_label("New chat"), palette))
-                    .child(shell::text_action(
-                        self.button(
-                            "reading-close-sessions",
-                            "|‹",
-                            None,
-                            super::Action::Reading(Action::Left),
-                        )
-                        .aria_label("Collapse Sessions"),
+                    .child(new)
+                    .child(self.icon_button(
+                        "reading-close-sessions",
+                        "Collapse Sessions",
+                        icons::Icon::Close,
                         palette,
+                        super::Action::Reading(Action::Left),
                     )),
             )
             .child(self.session_directory(
@@ -680,19 +832,16 @@ impl Desktop {
                             .and_then(|row| row.offset)
                             .map(|ms| shell::mono().child(crate::timeline::offset_label(ms))),
                     )
-                    .child(shell::text_action(
-                        self.button(
-                            "reading-close-right",
-                            "›|",
-                            None,
-                            super::Action::Reading(Action::Right),
-                        )
-                        .aria_label(if inspector {
+                    .child(self.icon_button(
+                        "reading-close-right",
+                        if inspector {
                             "Collapse Inspector"
                         } else {
                             "Collapse Changes"
-                        }),
+                        },
+                        icons::Icon::Close,
                         palette,
+                        super::Action::Reading(Action::Right),
                     )),
             )
             .child(body)

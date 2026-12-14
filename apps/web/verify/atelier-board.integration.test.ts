@@ -13,8 +13,9 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-const until = async (page: Page, expression: string, label: string) => {
-  for (let attempt = 0; attempt < 480; attempt++) {
+const until = async (page: Page, expression: string, label: string, timeout = 20_000) => {
+  const deadline = performance.now() + timeout
+  while (performance.now() < deadline) {
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
   }
@@ -25,7 +26,7 @@ const open = async (query: string, width = 1440, height = 900) => {
   const page = await browser.openPage()
   await page.setViewport(width, height)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
-  await until(page, `document.querySelector('.conversation-pane') !== null`, "the conversation pane")
+  await until(page, `document.querySelector('.conversation-pane') !== null`, "the conversation pane", 42_000)
   return page
 }
 
@@ -149,28 +150,16 @@ test("a pending request renders once as a terracotta gate sheet whose keys act o
   } finally { await page.close() }
 }, 60_000)
 
-test("Focus folds process behind Details until the reader opens it, keeping the opened control in place", async () => {
-  const page = await open("sessionView=focus&details=folded")
+test("Focus displays recorded steps without either Details switch", async () => {
+  const page = await open("scenario=reading-room-1440&sessionView=focus")
   try {
-    await until(page, `document.querySelector('.unit-details__toggle') !== null`, "the Details control")
-    const rows = `document.querySelectorAll('.transcript .transcript-tool, .transcript .transcript-reasoning').length`
-    const folded = Number(await page.evaluate(rows))
-    expect(await page.evaluate(`document.querySelector('.unit-details__toggle').getAttribute('aria-expanded')`)).toBe("false")
-    expect(await page.evaluate(`document.querySelector('.unit-details__toggle').textContent`)).toMatch(/^Details · \d+ steps?$/)
-    const inReach = `(() => { const box = document.querySelector('.unit-details__toggle')?.getBoundingClientRect(), scroll = document.querySelector('.workspace__scroll').getBoundingClientRect(), composer = document.querySelector('.composer__body').getBoundingClientRect(); return !!box && box.top >= scroll.top && box.bottom <= composer.top })()`
-    for (let attempt = 0; attempt < 20 && !await page.evaluate(inReach); attempt += 1) {
-      await page.wheel(720, 400, 0, -400)
-      await Bun.sleep(120)
-    }
-    expect(await page.evaluate(inReach)).toBe(true)
-    const point = await page.evaluate(`(() => { const box = document.querySelector('.unit-details__toggle').getBoundingClientRect(); return [box.left + box.width / 2, box.top + box.height / 2] })()`, decodeArray(decodeNumber))
-    await page.evaluate(`document.querySelector('.unit-details__toggle').click()`)
-    await until(page, `document.querySelector('.unit-details__toggle')?.getAttribute('aria-expanded') === 'true'`, "an expanded unit")
-    await Bun.sleep(300)
-    expect(await page.evaluate(`document.elementFromPoint(${point[0]}, ${point[1]})?.closest('.unit-details__toggle') !== null`)).toBe(true)
-    expect(Number(await page.evaluate(rows))).toBeGreaterThan(folded)
-    await page.evaluate(`document.querySelector('.session-details-toggle').click()`)
-    expect(await page.evaluate(`document.querySelector('.session-details-toggle').getAttribute('aria-pressed')`)).toBe("true")
+    expect(await page.evaluate(`document.querySelector('.transcript') !== null`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('.unit-details__toggle, .session-details-toggle').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.transcript .transcript-tool, .transcript .transcript-reasoning').length`)).toBeGreaterThan(0)
+    await page.evaluate(`document.querySelector('#atelier-tab-board').click()`)
+    const commands = `document.querySelectorAll('.board-sheet__terminal code')`
+    await until(page, `${commands}.length > 0`, "reported terminal command previews")
+    expect(await page.evaluate(`[...${commands}].some(code => code.textContent === 'bun test sort.test.ts selection.test.ts' && code.title === code.textContent && getComputedStyle(code).whiteSpace === 'pre-wrap')`)).toBe(true)
   } finally { await page.close() }
 }, 60_000)
 

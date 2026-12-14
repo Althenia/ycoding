@@ -1,4 +1,3 @@
-import { outputFirst } from "../src/remote/ui/output-first"
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { TeamView } from "../src/remote/ui/team-view"
@@ -15,7 +14,6 @@ import type { RemoteMessageView } from "../src/remote/projection"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 
-if (new URLSearchParams(location.search).get("details") !== "folded") outputFirst.setAll(true)
 
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light"
 const [loaded, setLoaded] = createSignal(false)

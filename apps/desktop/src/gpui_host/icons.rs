@@ -198,3 +198,28 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
     .size(px(dimension))
     .flex_none()
 }
+
+struct Hint(String, crate::presentation::ShellPalette);
+
+impl gpui::Render for Hint {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(rgb(self.1.sheet))
+            .text_color(rgb(self.1.ink))
+            .text_size(px(12.))
+            .border_1()
+            .border_color(rgb(self.1.divider))
+            .child(self.0.clone())
+    }
+}
+
+pub(crate) fn hint(
+    label: &str,
+    palette: crate::presentation::ShellPalette,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + use<> {
+    let label = label.to_owned();
+    move |_, cx| cx.new(|_| Hint(label.clone(), palette)).into()
+}
