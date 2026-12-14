@@ -37,36 +37,44 @@ pub fn run() {
         let (retire, retired) = std::sync::mpsc::sync_channel(1);
         production_owner::run(move |host| {
             Box::pin(async move {
-                exec::timeout(Duration::from_secs(soak + 90), async {
-                    let provider = Provider::start(phase == "recover").await;
-                    let (store, core) =
-                        boot(host, &path, &provider.endpoint, phase == "recover").await;
-                    match phase.as_str() {
-                        "pressure" => {
-                            super::exercise(&store, &core, provider).await;
-                        }
-                        "recover" | "soak" => {
-                            if phase == "soak" {
-                                super::soak(&store, &core, &provider, Duration::from_secs(soak))
-                                    .await;
-                                core.shutdown().await.unwrap();
-                            } else {
-                                super::recover(&store, &core).await;
+                exec::timeout(
+                    Duration::from_secs(if soak == 0 { 90 } else { soak + 180 }),
+                    async {
+                        let provider = Provider::start(phase == "recover", 0).await;
+                        let (store, core) =
+                            boot(host, &path, &provider.endpoint, phase == "recover").await;
+                        match phase.as_str() {
+                            "pressure" => {
+                                super::exercise(&store, &core, provider).await;
                             }
-                            assert!(provider.started.is_empty(), "provider replay on restart");
-                            provider.stop.send(()).unwrap();
-                            provider.server.await.unwrap();
-                            assert!(
-                                provider.started.is_empty(),
-                                "late provider replay on restart"
-                            );
-                            retire.send(store).unwrap();
+                            "recover" | "soak" => {
+                                if phase == "soak" {
+                                    super::soak(
+                                        &store,
+                                        &core,
+                                        &provider,
+                                        Duration::from_secs(soak),
+                                    )
+                                    .await;
+                                    core.shutdown().await.unwrap();
+                                } else {
+                                    super::recover(&store, &core).await;
+                                }
+                                assert!(provider.started.is_empty(), "provider replay on restart");
+                                provider.stop.send(()).unwrap();
+                                provider.server.await.unwrap();
+                                assert!(
+                                    provider.started.is_empty(),
+                                    "late provider replay on restart"
+                                );
+                                retire.send(store).unwrap();
+                            }
+                            _ => panic!("unknown pressure phase"),
                         }
-                        _ => panic!("unknown pressure phase"),
-                    }
-                })
+                    },
+                )
                 .await
-                .expect("combined pressure exceeded 90 seconds");
+                .expect("combined pressure watchdog expired");
             })
         });
         exec::CorePool::clear_global();
@@ -231,8 +239,10 @@ pub struct Provider {
 }
 
 impl Provider {
-    async fn start(recovery: bool) -> Self {
-        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    pub async fn start(recovery: bool, port: u16) -> Self {
+        let listener = compio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (send, started) = async_channel::bounded(8);
         let router = axum::Router::new().fallback(
@@ -326,6 +336,78 @@ impl Provider {
             matches!(body.get(&"tools".into()), Some(JsonValue::Array(tools)) if !tools.is_empty())
         );
         sender
+    }
+
+    pub async fn close(self) {
+        self.stop.send(()).unwrap();
+        self.server.await.unwrap();
+        assert!(self.started.is_empty(), "unexpected provider call");
+    }
+
+    pub async fn turn(&self, session: &str, marker: &str) {
+        let first = self.next(session, marker).await;
+        let tool = r#"data: {"id":"call","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read_note","type":"function","function":{"name":"read","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
+        first
+            .send(Ok(format!("{tool}\n\ndata: [DONE]\n\n").into()))
+            .await
+            .unwrap();
+        drop(first);
+        let (body, response) = self.request(session, "synthetic-tool-result").await;
+        assert!(
+            ycoding_core::ycoding_schema::stringify_json(&JsonValue::Object(body)).contains(marker)
+        );
+        for part in 0..super::ROUNDS {
+            delta(&response, part).await;
+            exec::sleep(Duration::from_millis(80)).await;
+        }
+        finish(response).await;
+        let (helper, body, summary) = exec::timeout(Duration::from_secs(15), self.started.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("missing compaction helper");
+        assert!(helper.starts_with("ses_compaction_"));
+        let JsonValue::Object(request) = parse_json(&body).unwrap() else {
+            panic!("invalid helper body")
+        };
+        assert_eq!(request.get(&"stream".into()), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            request.get(&"model".into()),
+            Some(&JsonValue::String("gpt-runtime".into()))
+        );
+        assert!(body.contains("conversation_memory") && body.contains(marker));
+        let through = body
+            .split_once("message sequences up to and including ")
+            .unwrap()
+            .1
+            .split_once('.')
+            .unwrap()
+            .0
+            .parse::<i64>()
+            .unwrap();
+        let memory = ycoding_core::session::summary_toon::Memory {
+            through_sequence: through,
+            objective: marker.into(),
+            current_state: "Read note".into(),
+            continuation: "Continue".into(),
+            in_progress: vec![],
+            pending: vec![],
+            blocked: vec![],
+            decision: vec![],
+            skill: vec![],
+            requirements: vec![],
+            acceptance_criteria: vec![],
+            facts: vec![],
+            preferences: vec![],
+            constraints: vec![],
+            completed: vec![],
+            unresolved: vec![],
+            important_identifiers: vec![],
+        };
+        let text = ycoding_core::ycoding_schema::stringify_json(&JsonValue::String(
+            ycoding_core::session::summary_toon::encode(&memory).into(),
+        ));
+        finish_with(summary, &text[1..text.len() - 1]).await;
     }
 
     pub async fn predict(&self) {

@@ -5,13 +5,21 @@ the channel compiled into the CLI if it differs from the source default (latest)
 """
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
+import platform
+import re
+import signal
 import socket
+import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -33,9 +41,13 @@ class Profile:
             path.mkdir(parents=True)
             self.env[key] = str(path)
         self.env.update(YCODING_DISABLE_MODELS_FETCH="true", YCODING_CONFIG_PROJECT_DISABLE="true",
+                        WRANGLER_SEND_METRICS="false",
                         YCODING_CHANNEL=os.environ.get("YCODING_CHANNEL", "latest"))
         paths = json.loads(subprocess.check_output(
-            [cli.with_name("ycoding-runtime"), "--paths"], env=self.env, cwd=directory))
+            [cli.with_name("ycoding-runtime"), "--paths"], env=self.env, cwd=directory, timeout=10))
+        for key in ("state", "config", "data", "cache"):
+            assert Path(paths[key]).resolve().is_relative_to(directory), key
+        self.data = Path(paths["data"])
         self.registration = Path(paths["state"]) / paths["serviceFilename"]
         config = Path(paths["config"]) / paths["serviceFilename"]
         assert all(p.is_relative_to(directory) for p in (self.registration, config))
@@ -228,8 +240,224 @@ def timeouts(cli, root):
     print("PASS authentication, readiness deadline and unconfirmed shutdown without replacement", flush=True)
 
 
+def report(**fields):
+    print(json.dumps(fields, allow_nan=False), flush=True)
+
+
+def darwin_swap(text, size):
+    if size <= 0 or re.findall(r"page size of (\d+) bytes", text) != [str(size)]:
+        raise ValueError("UNVERIFIED: invalid vm_stat page size")
+    counts = []
+    for name in ("Swapins", "Swapouts"):
+        lines = [s for s in text.splitlines() if s.startswith(name + ":")]
+        match = len(lines) == 1 and re.fullmatch(name + r":\s*(\d+)\.\s*", lines[0])
+        if not match:
+            raise ValueError(f"UNVERIFIED: invalid vm_stat {name}")
+        counts.append(int(match[1]) * size)
+    return tuple(counts)
+
+
+def contention(host, owned, cores, services, jobs, swap, streak, admission):
+    streak = streak + 1 if host - owned / cores > 25 else 0
+    busy = bool(jobs) or max(services.values(), default=0) >= 5 or sum(services.values()) >= 10
+    return swap or busy or streak >= 3 or (admission and host > 20), streak
+
+
+def host_sample():
+    import psutil
+
+    owner = psutil.Process()
+    owned = {p.pid for p in owner.children(recursive=True)} | {owner.pid}
+    processes = {}
+    jobs = Counter()
+    unknown = Counter()
+    for process in psutil.process_iter(['name']):
+        name = process.info['name'] or ''
+        ours = process.pid in owned
+        if not ours:
+            if name in {'rustc', 'ld', 'ld64', 'ld.lld', 'cc', 'cc1', 'gcc', 'g++', 'clang', 'clang++',
+                        'clippy-driver', 'rustfmt', 'swift-frontend', 'cargo-test', 'cargo-clippy',
+                        'xcodebuild', 'ninja', 'cmake'} or name.startswith((
+                        'combined_pressur', 'session_read_lat', 'connector_relay', 'connector_events',
+                        'criterion', 'sysbench', 'stress-ng', 'hyperfine', 'ffmpeg')):
+                jobs[name] += 1
+            if name not in {'cargo', 'workerd', 'bun', 'bun-debug', 'esbuild', 'vite', 'node',
+                            'chrome-headless-', 'chrome-headless-shell'}:
+                continue
+        try:
+            born = process.create_time()
+            cpu = process.cpu_times()
+            processes[(process.pid, born, 'owned' if ours else name)] = cpu.user + cpu.system
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            unknown[name] += 1
+    if sys.platform == 'darwin':
+        swap = darwin_swap(subprocess.check_output(['/usr/bin/vm_stat'], text=True, timeout=3),
+                           os.sysconf('SC_PAGE_SIZE'))
+    else:
+        counters = psutil.swap_memory()
+        swap = counters.sin, counters.sout
+    cpu = psutil.cpu_times()
+    return (time.monotonic(), time.time(), cpu.idle, sum(cpu), swap, jobs, processes, unknown)
+
+
+def assess(previous, current, streak, admission):
+    at, wall, idle, total, swap, jobs, processes, _ = previous
+    now, _, idle_now, total_now, swap_now, active, latest, unknown = current
+    elapsed = now - at
+    if total_now <= total or elapsed <= 0:
+        raise ValueError('UNVERIFIED: missing interval CPU')
+    host = max(0, 100 * (1 - (idle_now - idle) / (total_now - total)))
+    services = Counter()
+    launches = Counter()
+    for key, cpu in latest.items():
+        _, born, name = key
+        if key not in processes and name != 'owned':
+            launches[name] += 1
+        prior = processes.get(key, 0 if born >= wall else cpu)
+        services[name] += max(0, cpu - prior) * 100 / elapsed
+    owned = services.pop('owned', 0)
+    busy = jobs | active
+    if launches['bun'] >= 2 or launches['chrome-headless-'] + launches['chrome-headless-shell'] >= 2:
+        busy['workload-launch'] += 1
+    cores = os.cpu_count()
+    refused, streak = contention(host, owned, cores, services, busy, swap != swap_now, streak, admission)
+    report(phase='admission' if admission else 'load', at=now, seconds=elapsed, host=host, owned=owned,
+           other=max(0, host - owned / cores), cores=cores, load1=os.getloadavg()[0], swap_before=swap,
+           swap_after=swap_now, services=services, busy=busy, inaccessible=unknown, refused=refused)
+    return refused, streak
+
+
+@contextmanager
+def quiet_host():
+    before = host_sample()
+    time.sleep(2)
+    first = host_sample()
+    if assess(before, first, 0, True)[0]:
+        raise SystemExit(75)
+    done = threading.Event()
+
+    def monitor():
+        previous = first
+        invalid = False
+        streak = 0
+        while True:
+            final = done.wait(1)
+            current = host_sample()
+            if current[0] - previous[0] >= 0.02 or current[4] != previous[4]:
+                refused, streak = assess(previous, current, streak, False)
+                invalid |= refused
+            if final:
+                return invalid
+            previous = current
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(monitor)
+        try:
+            yield
+        finally:
+            done.set()
+            contaminated = result.result()
+            report(contamination=contaminated)
+        if contaminated:
+            raise SystemExit(75)
+
+
+@contextmanager
+def owned(command, descendants=None, **options):
+    child = subprocess.Popen(command, start_new_session=True, **options)
+    try:
+        yield child
+    finally:
+        if descendants is not None:
+            import psutil
+            if child.poll() is None:
+                try:
+                    descendants.update(psutil.Process(child.pid).children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=5)
+        if descendants:
+            survivors = [p for p in descendants if p.is_running()]
+            for process in survivors:
+                try:
+                    process.terminate()
+                except psutil.NoSuchProcess:
+                    pass
+            _, stalled = psutil.wait_procs(survivors, timeout=5)
+            for process in stalled:
+                try:
+                    process.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            assert not psutil.wait_procs(stalled, timeout=5)[1], "fixture descendants survived teardown"
+
+
+def run_fixture(command, log, seconds, *, env=None, tick=None, cwd=None):
+    deadline = time.monotonic() + seconds
+    descendants = set() if tick else None
+    with owned(command, descendants, stdin=subprocess.PIPE if tick else subprocess.DEVNULL,
+               stdout=log, stderr=subprocess.STDOUT, env=env, cwd=cwd) as child:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, seconds)
+            try:
+                code = child.wait(timeout=min(0.5, remaining) if tick else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                if not tick:
+                    raise
+                import psutil
+                try:
+                    descendants.intersection_update([p for p in descendants if p.is_running()])
+                    descendants.update(psutil.Process(child.pid).children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+                response = tick(child.pid)
+                if response:
+                    child.stdin.write(response)
+                    child.stdin.flush()
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+
+
+@contextmanager
+def managed(profile):
+    import psutil
+
+    executable = profile.cli.with_name("ycoding-runtime")
+    with owned([executable, "serve", "--service"], env=profile.env, cwd=profile.directory,
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        deadline = time.monotonic() + 45
+        while not profile.registration.exists():
+            assert child.poll() is None, f"managed process exited {child.returncode}"
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(child.args, 45)
+            time.sleep(0.05)
+        runtime = psutil.Process(child.pid)
+        assert Path(runtime.exe()).samefile(executable)
+        info = profile.info()
+        assert info["pid"] == child.pid and info["url"].startswith("http://127.0.0.1:")
+        assert info["password"] == PASSWORD
+        report(role="managed", pid=child.pid, executable=str(executable), version=info["version"],
+               cli=str(profile.cli), channel=profile.env["YCODING_CHANNEL"])
+        try:
+            profile.run("service", "start", contains="already running", watchdog=45)
+            yield runtime
+        finally:
+            if child.poll() is None and profile.registration.exists() and profile.info() == info:
+                profile.run("service", "stop", contains="stopped", watchdog=75)
+            assert child.wait(timeout=10) == 0
+            assert not profile.registration.exists(), "service registration survived exit"
+
+
 def process_sample(runtime, inspect_heap):
-    import sys
 
     cpu = runtime.cpu_times()
     switches = runtime.num_ctx_switches()
@@ -240,289 +468,478 @@ def process_sample(runtime, inspect_heap):
                   switches=switches.voluntary + switches.involuntary)
     if sys.platform == "darwin":
         import ctypes
-        import re
-
         counters = (ctypes.c_uint64 * 37)()
         libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
         if libproc.proc_pid_rusage(runtime.pid, 4, ctypes.byref(counters)) != 0:
             raise OSError(ctypes.get_errno(), "runtime resource sampling failed")
         sample.update(physical=counters[9], peak_physical=counters[30],
+                      disk_read_bytes=counters[18], disk_write_bytes=counters[19],
                       interrupt_wakeups=counters[5], idle_wakeups=counters[4])
         if inspect_heap:
+            started = time.monotonic()
             output = subprocess.check_output(["heap", "-s", str(runtime.pid)], text=True, timeout=60)
             match = re.search(r"All zones: (\d+) nodes \((\d+) bytes\)", output)
-            assert match, "Missing live heap totals"
-            sample.update(live_allocations=int(match[1]), live_bytes=int(match[2]))
+            if not match:
+                raise ValueError("UNVERIFIED: missing live heap totals")
+            sample.update(live_allocations=int(match[1]), live_bytes=int(match[2]),
+                          profiler_seconds=time.monotonic() - started)
+    else:
+        sample["private_bytes"] = runtime.memory_full_info().uss
     return sample
 
 
-def measured_workload(binary, case):
-    import psutil
-
-    started_at = time.monotonic()
-    peak = {}
-    samples = 0
-    with subprocess.Popen([binary, "--exact", case, "--nocapture"], text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-        try:
-            owner = psutil.Process(child.pid)
-            while True:
-                left = 240 - (time.monotonic() - started_at)
-                if left <= 0:
-                    raise subprocess.TimeoutExpired(child.args, 240)
-                try:
-                    output, _ = child.communicate(timeout=min(left, 0.5))
-                    break
-                except subprocess.TimeoutExpired:
-                    tree = {"rss": 0, "threads": 0, "descriptors": 0, "processes": 0}
-                    try:
-                        for process in [owner, *owner.children(recursive=True)]:
-                            with process.oneshot():
-                                tree["rss"] += process.memory_info().rss
-                                tree["threads"] += process.num_threads()
-                                tree["descriptors"] += process.num_fds()
-                                tree["processes"] += 1
-                    except psutil.NoSuchProcess:
-                        continue
-                    samples += 1
-                    for key, value in tree.items():
-                        peak[key] = max(peak.get(key, 0), value)
-        except BaseException:
-            child.kill()
-            child.communicate()
-            raise
-    print(json.dumps(dict(case=case, seconds=time.monotonic() - started_at,
-                          tree_samples=samples, tree_sampled_peak=peak)), flush=True)
-    if child.returncode:
-        print(output[-4096:], flush=True)
-        raise subprocess.CalledProcessError(child.returncode, child.args)
-    assert "test result: ok. 1 passed;" in output
-    return output
+TREND = ("rss", "live_bytes", "live_allocations")
+LOADS = ("streams", "tools", "compactions", "commands", "analytics", "reads", "remote", "slow", "reconnects")
+MONITOR = {"event_subscribers", "core_queued_jobs", "core_active_tasks", "read_active_tasks",
+           "read_queued_jobs", "blocking_queued_jobs", "session_view_cached_bytes",
+           "transcript_resident_bytes", "projection_lag", "event_subscriber_depth",
+           "event_subscriber_lag_micros", "store_active_snapshots", "store_observer_lag_micros"}
 
 
-def exercise_session(profile, sessions, requests, positions):
-    index = requests % len(sessions)
-    session = sessions[index]
-    param = f"sessionID={session}"
-    title = f"soak-{index}"
-    if requests % 9 == 0:
-        title += f"-{requests}"
-        profile.run("api", "session.rename", "--param", param, "--data", json.dumps({"title": title}))
-        snapshot = json.loads(profile.run("api", "session.snapshot", "--param", param))
-        assert snapshot["session"]["title"] == title
-        mark = snapshot["watermark"]
-        assert mark["aggregateID"] == session and mark["seq"] > positions.get(session, 0)
-        positions[session] = mark["seq"]
-    profile.run("api", "session.get", "--param", param, contains=title)
-    if (requests + 1) % 10 == 0:
-        profile.run("api", "usage.get")
+def metric(sample, key):
+    value = sample.get(key)
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"UNVERIFIED: missing or invalid {key}")
+    return value
 
 
 def check_retirement(warm, settled):
-    for metric, headroom in (("descriptors", 8), ("sockets", 0), ("threads", 4),
-                             ("children", 0), ("rss", 128 * 1024 * 1024)):
-        assert settled[metric] <= warm[metric] + headroom, (metric, warm, settled)
+    for key, headroom in (("descriptors", 8), ("sockets", 0), ("threads", 4),
+                          ("children", 0), ("rss", 128 * 1024 * 1024)):
+        assert metric(settled, key) <= metric(warm, key) + headroom, (key, warm, settled)
     assert settled["children"] == 0, ("children", settled)
 
 
-def fixed_churn(cli, root, cycles):
-    import psutil
+def noise_bounds(trials):
+    if len(trials) < 2 or any(len(samples) < 4 for samples in trials):
+        raise ValueError("UNVERIFIED: need two warmed controls of four idle samples")
+    bounds = {}
+    for key in TREND:
+        runs = [[metric(s, key) for s in samples] for samples in trials]
+        bounds[key] = max(max(run) - min(run) for run in runs)
+    return bounds
 
-    profile = Profile(cli, root / "fixed")
+
+def check_windows(samples, noise):
+    if len(samples) < 4:
+        raise ValueError("UNVERIFIED: fewer than four equivalent settled windows")
+    for sample in samples:
+        assert metric(sample, "idle_cpu_percent") < 1, ("idle_cpu_percent", sample)
+    for key in TREND:
+        values = [metric(s, key) for s in samples]
+        slopes = [(b - a) / (j - i) for i, a in enumerate(values)
+                  for j, b in enumerate(values) if i < j]
+        band = metric(noise, key)
+        if values[-1] - values[0] > band and statistics.median(slopes) * (len(values) - 1) > band:
+            raise AssertionError((key, "sustained growth", values, band))
+
+
+def latencies(name, samples, expected):
+    if not samples or len(samples) != expected:
+        raise ValueError(f"UNVERIFIED: {name}: {len(samples)} of {expected}")
+    values = sorted(metric({name: value}, name) for value in samples)
+    limits = {"read": (10, 25), "fresh": (100, 500), "ack": (50, None), "local": (1000, None),
+              "remote_read": (3000, 5000), "remote_live": (3000, 5000)}
+    summary = {f"p{p}": values[math.ceil(p * expected / 100) - 1] for p in (50, 95, 99)}
+    summary.update(n=expected, max=values[-1])
+    report(latency_ms=name, **summary)
+    if name in limits:
+        for key, limit in zip(('p95', 'p99'), limits[name]):
+            if limit is not None:
+                assert summary[key] <= limit, (name, key, limit, summary)
+    return summary
+
+
+def check_mixed(rows, pid, seconds, epoch):
+    elapsed = 0
+    for index, row in enumerate(rows):
+        assert row["pid"] == pid and row["start"] == elapsed, ("mixed discontinuity", row)
+        assert row["epoch"] == epoch and row["round"] == index, ("mixed generation", row)
+        elapsed = metric(row, "end")
+        assert 0 < elapsed - row["start"] <= 60, ("mixed stall", row)
+        for key in LOADS:
+            assert metric(row, key) > 0, ("missing load", key, row)
+    assert elapsed >= seconds, ("short mixed workload", elapsed, seconds)
+
+
+def monitoring_coverage(rows, start, end):
+    if not rows or len({metric(row, 'generation') for row in rows}) != 1:
+        raise ValueError('UNVERIFIED: missing or inconsistent monitoring generation')
+    last = start
+    published = -1
+    missing = MONITOR.copy()
+    for row in rows:
+        at = metric(row, 'at')
+        generated = metric(row, 'generated')
+        if not 0 <= at - last <= 45 or generated <= published:
+            raise ValueError('UNVERIFIED: stalled monitoring publication')
+        last, published = at, generated
+        missing.difference_update(row['metrics'])
+    if missing or not 0 <= end - last <= 45:
+        raise ValueError(f'UNVERIFIED: incomplete monitoring coverage: {sorted(missing)}')
+
+
+def quiet(runtime):
     started = time.monotonic()
+    before = runtime.cpu_times()
+    time.sleep(30)
+    after = runtime.cpu_times()
+    elapsed = time.monotonic() - started
+    return dict(idle_seconds=elapsed, idle_cpu_percent=100 * (
+        after.user + after.system - before.user - before.system) / elapsed)
 
-    def sample(stage, count, heap=True):
-        assert profile.info()["pid"] == runtime.pid and runtime.is_running()
-        values = process_sample(runtime, heap)
-        print(json.dumps(dict(stage=stage, pid=runtime.pid, cycles=count,
-                              elapsed=time.monotonic() - started,
-                              db_bytes=sum(p.stat().st_size for p in root.rglob("*.redb")),
-                              **values)), flush=True)
+
+class Measurement:
+    def __init__(self, profile, runtime):
+        self.profile = profile
+        self.runtime = runtime
+        self.started = time.monotonic()
+        self.epoch = profile.info()["id"]
+        self.publications = []
+
+    def sample(self, stage, count, heap=True, idle=False):
+        profile = self.profile
+        runtime = self.runtime
+        info = profile.info()
+        assert (info["pid"], info["id"]) == (runtime.pid, self.epoch) and runtime.is_running()
+        values = quiet(runtime) if idle else {}
+        values.update(process_sample(runtime, heap))
+        sizes = {p.relative_to(profile.data).as_posix(): p.stat().st_size
+                 for p in profile.data.rglob("*") if p.suffix in (".redb", ".duckdb", ".wal") and p.exists()}
+        if not any(path.endswith('.redb') and size > 0 for path, size in sizes.items()):
+            raise ValueError('UNVERIFIED: missing service database')
+        monitoring = json.loads(profile.run("api", "monitoring.get", watchdog=15))["data"]
+        assert monitoring['live']['state'] == 'healthy'
+        historical = monitoring['historical']
+        rows = [row for row in historical.get("rows", []) if row["metric"] in MONITOR and "mean" in row]
+        at = time.monotonic()
+        if stage != 'before':
+            if historical.get('availability') != 'fresh':
+                raise ValueError('UNVERIFIED: monitoring history is not fresh')
+            self.publications.append(dict(at=at, generation=historical.get('runtimeGeneration'),
+                                          generated=historical.get('generatedAtMs'),
+                                          metrics={r['metric'] for r in rows if metric(r, 'samples') > 0}))
+        values.update(db_bytes=sum(sizes.values()), databases=sizes)
+        report(stage=stage, pid=runtime.pid, epoch=self.epoch, at=at, elapsed=at - self.started,
+               generation=historical.get('runtimeGeneration'), dropped=historical.get('droppedSamples'),
+               cycles=count, windows=rows, window_at=historical.get("generatedAtMs"), **values)
         return values
 
-    def cycle():
-        created = json.loads(profile.run("api", "session.create", "--data", '{"title":"fixed"}'))
-        param = "sessionID=" + created["data"]["id"]
-        profile.run("api", "session.snapshot", "--param", param, contains="fixed")
-        profile.run("api", "session.remove", "--param", param)
-
-    def empty():
-        page = json.loads(profile.run("api", "session.list", "--param", "limit=1"))
-        assert page["data"] == [], "retired Session is still listed"
-
-    try:
-        profile.run("service", "start", contains="started")
-        runtime = psutil.Process(profile.info()["pid"])
-        assert Path(runtime.exe()).samefile(cli.with_name("ycoding-runtime"))
-        sample("before", 0)
-        for _ in range(16):
-            cycle()
-        empty()
+    def settle(self, count):
+        self.sample("drained", count)
         time.sleep(65)
-        warm = sample("warm", 0)
+        self.sample("retired", count)
+        return self.sample("settled", count, idle=True)
+
+
+def create_session(profile, title):
+    return json.loads(profile.run("api", "session.create", "--data", json.dumps({"title": title})))["data"]["id"]
+
+
+def empty(profile):
+    page = json.loads(profile.run("api", "session.list", "--param", "limit=1"))
+    assert page["data"] == [], "retired Session is still listed"
+
+
+def cycle(profile):
+    session = create_session(profile, "fixed")
+    param = "sessionID=" + session
+    snapshot = json.loads(profile.run("api", "session.snapshot", "--param", param))
+    assert snapshot["session"]["id"] == session and snapshot["session"]["title"] == "fixed"
+    profile.run("api", "session.remove", "--param", param)
+
+
+def warmup(measurement):
+    measurement.sample("before", 0)
+    for _ in range(16):
+        cycle(measurement.profile)
+    empty(measurement.profile)
+    time.sleep(65)
+    return measurement.sample("warm", 0, idle=True)
+
+
+def calibration(cli, root):
+    trials = []
+    for index in range(2):
+        profile = Profile(cli, root / f"control-{index}")
+        with managed(profile) as runtime:
+            measurement = Measurement(profile, runtime)
+            observations = [warmup(measurement)]
+            for _ in range(3):
+                observations.append(measurement.sample("control", 0, idle=True))
+            trials.append(observations)
+    bounds = noise_bounds(trials)
+    report(noise=bounds)
+    return dict(platform=platform.platform(), cores=os.cpu_count(), cli=str(cli),
+                trials=trials, noise=bounds)
+
+
+def fixed_churn(cli, root, cycles, noise):
+    profile = Profile(cli, root / "fixed")
+    with managed(profile) as runtime:
+        measurement = Measurement(profile, runtime)
+        warm = warmup(measurement)
+        windows = [warm]
         for count in range(1, cycles + 1):
-            cycle()
+            cycle(profile)
             if count % 50 == 0:
-                empty()
-                sample("active", count, count % 250 == 0)
-        empty()
-        sample("drained", cycles)
-        time.sleep(65)
-        retired = sample("retired", cycles)
-        idle = time.monotonic()
-        time.sleep(30)
-        settled = sample("settled", cycles)
-        print(json.dumps(dict(idle_cpu_percent=100 * (settled["cpu"] - retired["cpu"]) /
-                              (time.monotonic() - idle))), flush=True)
-        check_retirement(warm, settled)
-    finally:
-        if profile.registration.exists():
-            profile.run("service", "stop", contains="stopped")
-            assert not profile.registration.exists()
+                empty(profile)
+                measurement.sample("active", count, count % 250 == 0)
+            if count in {cycles * i // 4 for i in range(1, 5)}:
+                empty(profile)
+                windows.append(measurement.settle(count))
+                empty(profile)
+        for settled in windows[1:]:
+            check_retirement(warm, settled)
+        check_windows(windows, noise)
 
 
-def sustained_pressure(binary, seconds):
+def growing_history(cli, root, cycles, noise):
+    profile = Profile(cli, root / "history")
+    with managed(profile) as runtime:
+        measurement = Measurement(profile, runtime)
+        warm = warmup(measurement)
+        param = "sessionID=" + create_session(profile, "history")
+        snapshot = lambda: json.loads(profile.run("api", "session.snapshot", "--param", param))
+        initial = snapshot()["watermark"]["seq"]
+        created = measurement.sample("created", 0)
+        for count in range(1, cycles + 1):
+            title = f"history-{count}"
+            profile.run("api", "session.rename", "--param", param, "--data", json.dumps({"title": title}))
+            if count % 100 == 0 or count == cycles:
+                page = snapshot()
+                assert page["session"]["title"] == title
+                retained = page["watermark"]["seq"] - initial
+                assert retained == count, (retained, count)
+                sample = measurement.sample("growing", count)
+                report(retained_events=retained, per_event={key: (metric(sample, key) - metric(created, key)) / retained
+                       for key in (*TREND, "db_bytes")})
+        profile.run("api", "session.remove", "--param", param)
+        empty(profile)
+        windows = [measurement.settle(cycles)]
+        for _ in range(3):
+            windows.append(measurement.sample("settled", cycles, idle=True))
+        check_windows(windows, noise)
+        for window in windows:
+            check_retirement(warm, window)
+        empty(profile)
+
+
+def measured_workload(binary, case, directory, env, seconds, tick=None, ignored=False):
     import psutil
-    import re
+
+    command = [binary, "--exact", case, "--nocapture"]
+    if ignored:
+        command.append("--ignored")
+    listing = subprocess.check_output([binary, "--list", "--exact", case], env=env, text=True, timeout=15)
+    assert f"{case}: test" in listing.splitlines()
+    started = time.monotonic()
+    peak = {}
+    samples = 0
+
+    def observe(pid):
+        nonlocal samples
+        tree = dict(rss=0, threads=0, descriptors=0, processes=0)
+        try:
+            owner = psutil.Process(pid)
+            for process in [owner, *owner.children(recursive=True)]:
+                with process.oneshot():
+                    tree["rss"] += process.memory_info().rss
+                    tree["threads"] += process.num_threads()
+                    tree["descriptors"] += process.num_fds()
+                    tree["processes"] += 1
+        except psutil.NoSuchProcess:
+            pass
+        else:
+            samples += 1
+            for key, value in tree.items():
+                peak[key] = max(peak.get(key, 0), value)
+        if tick:
+            return tick(pid)
+
+    log = directory / f"{case}.log"
+    report(case=case, binary=str(binary), log=str(log), deadline_seconds=seconds)
+    with log.open("x") as output:
+        try:
+            run_fixture(command, output, seconds, env=env, tick=observe)
+        finally:
+            report(case=case, seconds=time.monotonic() - started, tree_samples=samples, tree_sampled_peak=peak)
+    data = log.read_text()
+    assert "test result: ok. 1 passed;" in data, case
+    return data
+
+
+def sustained_pressure(binary, seconds, profile, directory):
+    import psutil
 
     stages = {}
-    pid = None
-    env = dict(os.environ, YCODING_PRESSURE_SECONDS=str(seconds))
-    command = [binary, "--exact", "combined_pressure", "--nocapture"]
-    with subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT) as child:
-        for line in child.stdout:
-            print(line.rstrip(), flush=True)
-            match = re.search(r"soak pid=(\d+) stage=(\w+) elapsed=(\d+) rounds=(\d+)", line)
-            if not match:
-                continue
-            current, stage, elapsed, rounds = match.groups()
-            if pid is None:
-                pid = int(current)
-            assert int(current) == pid
-            process = psutil.Process(pid)
-            assert process.ppid() == child.pid and Path(process.exe()).samefile(binary)
-            inspect = stage in ("baseline", "drained", "retired") or (
-                stage == "active" and (int(rounds) == 1 or int(rounds) % 128 == 0))
-            sample = process_sample(process, inspect)
-            print(json.dumps(dict(stage=stage, pid=pid, elapsed=int(elapsed), rounds=int(rounds), **sample)), flush=True)
-            stages.setdefault(stage, []).append(sample)
-            if stage == "drained":
-                assert int(elapsed) >= seconds and int(rounds) > 0
-        if child.wait():
-            raise subprocess.CalledProcessError(child.returncode, command)
+    owner = None
+    offset = 0
+    env = dict(profile.env, YCODING_PRESSURE_SECONDS=str(seconds))
+
+    def observe(parent):
+        nonlocal offset, owner
+        with (directory / "combined_pressure.log").open() as log:
+            log.seek(offset)
+            for line in log:
+                if not line.endswith("\n"):
+                    break
+                offset += len(line.encode())
+                match = re.search(r"soak pid=(\d+) stage=(\w+) elapsed=(\d+) rounds=(\d+)", line)
+                if not match:
+                    continue
+                current, stage, elapsed, rounds = match.groups()
+                if owner is None:
+                    owner = psutil.Process(int(current))
+                assert int(current) == owner.pid and owner.is_running()
+                assert owner.ppid() == parent and Path(owner.exe()).samefile(binary)
+                inspect = stage != "active" or int(rounds) == 1 or int(rounds) % 128 == 0
+                sample = process_sample(owner, inspect)
+                if stage == "retired":
+                    sample.update(quiet(owner))
+                report(stage=stage, pid=owner.pid, elapsed=int(elapsed), rounds=int(rounds), **sample)
+                stages.setdefault(stage, []).append(sample)
+                if stage == "drained":
+                    assert int(elapsed) >= seconds and int(rounds) > 0
+                if stage == "settled":
+                    return b"sampled\n"
+
+    measured_workload(binary, "combined_pressure", directory, env, seconds + 300, observe)
     assert list(stages) == ["baseline", "active", "drained", "retired", "settled"]
     check_retirement(stages["active"][0], stages["settled"][0])
+    assert metric(stages["retired"][0], "idle_cpu_percent") < 1, "pressure idle_cpu_percent"
+    for key in TREND:
+        metric(stages["settled"][0], key)
 
 
-def mixed_soak(cli, root, minutes, pressure, relay):
-    import psutil
-
-    tests = [(pressure, "combined_pressure"),
-             (relay, "real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_rust_connector")]
-    for binary, case in tests:
-        listing = subprocess.check_output([binary, "--list", "--exact", case], text=True)
-        assert f"{case}: test" in listing.splitlines()
-
+def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
+    seconds = minutes * 60
     profile = Profile(cli, root / "soak")
-
-    def workload(binary, case):
-        for line in measured_workload(binary, case).splitlines():
-            if line.startswith(("storage_growth=", "peak_rss_bytes=", "remote_loopback_ms ", "remote_path_ms ",
-                                "held_burst_recovery_ms=", "restore_to_live_ms=", "snapshot_us ", "usage_cursor=",
-                                "uncredited=", "recovered=", "test result:", "thread '", "assertion ")):
-                print(case, line, flush=True)
-
-    def measure(stage, inspect_heap=False):
-        assert profile.info()["pid"] == runtime.pid and runtime.is_running()
-        sample = process_sample(runtime, inspect_heap)
-        historical = json.loads(profile.run("api", "monitoring.get"))["data"]["historical"]
-        history = {row["metric"]: row["mean"] for row in historical.get("rows", [])
-                   if "mean" in row and row["metric"] in ("event_subscribers", "core_queued_jobs", "core_active_tasks",
-                                        "session_view_cached_bytes", "session_view_cache_eviction",
-                                        "transcript_resident_bytes", "projection_lag", "event_subscriber_depth",
-                                        "event_subscriber_lag_micros", "store_active_snapshots")}
-        print(json.dumps(dict(stage=stage, pid=runtime.pid, elapsed=time.monotonic() - started,
-                              db_bytes=sum(p.stat().st_size for p in root.rglob("*.redb")),
-                              requests=requests, completed=completed, window_means=history,
-                              window_at=historical.get("generatedAtMs"), **sample)), flush=True)
-        return sample
-
-    try:
-        profile.run("service", "start", contains="started")
-        runtime = psutil.Process(profile.info()["pid"])
-        assert Path(runtime.exe()).samefile(cli.with_name("ycoding-runtime"))
-        sessions = [json.loads(profile.run("api", "session.create", "--data",
-                                           json.dumps({"title": f"soak-{i}"})))["data"]["id"] for i in range(4)]
-        requests = 0
-        positions = {}
-        completed = {case: 0 for _, case in tests}
+    for binary, case in [(pressure, "combined_pressure"),
+                         (relay, "real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_rust_connector")]:
+        measured_workload(binary, case, directory, profile.env, 300)
+    models = profile.directory / "catalog.json"
+    models.write_text(json.dumps({"openai": {"id": "openai", "name": "OpenAI", "env": ["OPENAI_API_KEY"],
+        "npm": "@ai-sdk/openai-compatible", "models": {"gpt-runtime": {"id": "gpt-runtime", "name": "Runtime",
+        "release_date": "2026-01-01", "attachment": False, "reasoning": False, "tool_call": True,
+        "limit": {"context": 128000, "output": 8192}}}}}))
+    (profile.directory / "note.txt").write_text("synthetic-tool-result")
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    profile.env.update(YCODING_MODELS_PATH=str(models), OPENAI_API_KEY="synthetic-combined-pressure",
+        YCODING_CONFIG_CONTENT=json.dumps({
+            "model": {"providerID": "openai", "model": "gpt-runtime"},
+            "providers": {"openai": {"settings": {"baseURL": f"http://127.0.0.1:{port}"}}},
+            "efficiency": {"title": "off", "prediction": "off"},
+            "compaction": {"keep_recent_messages": 0},
+            "permissions": [{"action": "read", "resource": "*", "effect": "allow"}]}))
+    with managed(profile) as runtime:
+        measurement = Measurement(profile, runtime)
+        sessions = [create_session(profile, f"soak-{i}") for i in range(4)]
+        measurement.sample("before", 0)
+        for i in range(20):
+            profile.run("api", "session.get", "--param", f"sessionID={sessions[i % 4]}")
+        time.sleep(65)
+        warm = measurement.sample("warm", 0, idle=True)
+        env = dict(profile.env, YCODING_TEST_REGISTRATION=str(profile.registration), YCODING_TEST_EPOCH=measurement.epoch,
+                   YCODING_TEST_PID=str(runtime.pid), YCODING_TEST_PROVIDER_PORT=str(port),
+                   YCODING_TEST_SESSIONS=",".join(sessions), YCODING_TEST_MIXED_SECONDS=str(seconds))
         started = time.monotonic()
-        measure("before", True)
-        for _ in range(20):
-            exercise_session(profile, sessions, requests, positions)
-            requests += 1
-        time.sleep(65)
-        warm = measure("warm", True)
-        deadline = time.monotonic() + minutes * 60
-        next_sample = time.monotonic() + 30
-        next_heap = time.monotonic() + 600
-        with ThreadPoolExecutor(max_workers=len(tests) + 1) as pool:
-            sustained = pool.submit(sustained_pressure, pressure, minutes * 60)
-            jobs = {pool.submit(workload, *test): test for test in tests}
-            while jobs:
-                if sustained.done():
-                    sustained.result()
-                exercise_session(profile, sessions, requests, positions)
-                requests += 1
-                if time.monotonic() >= next_sample:
-                    inspect_heap = time.monotonic() >= next_heap
-                    measure("active", inspect_heap)
-                    next_sample += 30
-                    if inspect_heap:
-                        next_heap += 600
-                for job in list(jobs):
-                    if job.done():
-                        job.result()
-                        test = jobs.pop(job)
-                        completed[test[1]] += 1
-                        if time.monotonic() < deadline:
-                            jobs[pool.submit(workload, *test)] = test
-                time.sleep(0.25)
-            sustained.result()
-        assert all(completed.values())
-        measure("drained", True)
-        time.sleep(65)
-        measure("retired")
-        time.sleep(30)
-        check_retirement(warm, measure("settled", True))
-    finally:
-        if profile.registration.exists():
-            profile.run("service", "stop", contains="stopped")
-            assert not profile.registration.exists()
+        next_sample = started + 30
+        first = len(measurement.publications)
+
+        def observe(_):
+            nonlocal next_sample
+            if time.monotonic() >= next_sample:
+                index = round((next_sample - started) / 30)
+                measurement.sample("active", index, index % 20 == 0)
+                next_sample += 30
+
+        log = measured_workload(pressure, "managed_mixed_load", directory, env, seconds + 240, observe, True)
+        finished = time.monotonic()
+        active = measurement.publications[first:]
+        rounds = [json.loads(line.removeprefix("mixed ")) for line in log.splitlines() if line.startswith("mixed ")]
+        check_mixed(rounds, runtime.pid, seconds, measurement.epoch)
+        report(mixed_seconds=rounds[-1]["end"], pid=runtime.pid, rounds=len(rounds),
+               totals={key: sum(row[key] for row in rounds) for key in LOADS})
+        windows = [measurement.settle(len(rounds))]
+        for _ in range(3):
+            windows.append(measurement.sample("settled", len(rounds), idle=True))
+        times = [dict(re.findall(r"(\w+)=(\d+)", line)) for line in log.splitlines() if line.startswith('mixed_us ')]
+        attachments = re.findall(r'^mixed_attachment_us ready=\d+ read=(\d+)$', log, re.M)
+        remote = [json.loads(line.removeprefix('mixed_remote ')) for line in log.splitlines() if line.startswith('mixed_remote ')]
+        assert [s['title'] for s in remote] == [f'remote-{i}' for i in range(len(rounds))]
+        for key in ('detect', 'backoff', 'handshake', 'rtt', 'read', 'live'):
+            latencies('remote_' + key, [metric(s, key) for s in remote], len(rounds))
+        latencies('local', [int(t) / 1000 for t in attachments], len(rounds))
+        for key in ('read', 'ack', 'fresh'):
+            latencies(key, [int(t[key]) / 1000 for t in times], sum(row['reads'] for row in rounds))
+        for window in windows:
+            check_retirement(warm, window)
+        check_windows(windows, noise)
+        monitoring_coverage(active, started, finished)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--calibrate", type=Path, help="Write noise bounds from two disposable warmed controls")
+    mode.add_argument("--growth-cycles", type=int, help="Retain one rename event per cycle, then retire the Session")
+    mode.add_argument("--pressure-seconds", type=int, help="Measure the separate sustained pressure fixture")
     mode.add_argument("--soak-minutes", type=int, help="Mixed load with psutil and release-mode test executables")
     mode.add_argument("--fixed-cycles", type=int, help="Create, read and retire Sessions on one managed service")
+    parser.add_argument("--noise", type=Path, help="Use the reviewed release's --calibrate output")
     parser.add_argument("--pressure", type=Path)
     parser.add_argument("--relay", type=Path)
+    parser.add_argument("--artifacts", type=Path, help="New attempt directory for fixture logs")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="ycoding-lifecycle-") as tmp:
+    if not __debug__:
+        parser.error("validation requires Python assertions")
+    cli = args.cli.resolve(strict=True)
+    if args.soak_minutes is not None or args.pressure_seconds is not None:
+        if not args.pressure or not args.artifacts:
+            parser.error("sustained load requires --pressure and a new --artifacts path")
+        args.artifacts.mkdir()
+    if any(value is not None for value in (args.fixed_cycles, args.growth_cycles, args.soak_minutes)):
+        if not args.noise:
+            parser.error("UNVERIFIED: supply baseline --noise before measuring")
+        baseline = json.loads(args.noise.read_text())
+        assert baseline["platform"] == platform.platform() and baseline["cores"] == os.cpu_count()
+        noise = noise_bounds(baseline["trials"])
+        assert noise == baseline["noise"]
+        report(noise=noise, source=str(args.noise.resolve()))
+    measured = any(value is not None for value in (args.calibrate, args.fixed_cycles, args.growth_cycles,
+                                                   args.pressure_seconds, args.soak_minutes))
+    with (quiet_host() if measured else nullcontext()), tempfile.TemporaryDirectory(prefix="ycoding-lifecycle-") as tmp:
         root = Path(tmp).resolve()
-        if args.fixed_cycles is not None:
-            if args.fixed_cycles < 1:
-                parser.error("--fixed-cycles must be positive")
-            fixed_churn(args.cli.resolve(), root, args.fixed_cycles)
-            raise SystemExit(0)
-        if args.soak_minutes is not None:
+        if args.calibrate:
+            if args.calibrate.exists():
+                parser.error("use a new calibration destination")
+            control = calibration(cli, root)
+        elif args.fixed_cycles is not None:
+            if args.fixed_cycles < 4:
+                parser.error("--fixed-cycles requires at least four cycles")
+            fixed_churn(cli, root, args.fixed_cycles, noise)
+        elif args.growth_cycles is not None:
+            if args.growth_cycles < 1:
+                parser.error("--growth-cycles must be positive")
+            growing_history(cli, root, args.growth_cycles, noise)
+        elif args.pressure_seconds is not None:
+            if args.pressure_seconds < 1:
+                parser.error("--pressure-seconds must be positive")
+            sustained_pressure(args.pressure.resolve(), args.pressure_seconds,
+                               Profile(cli, root / "pressure"), args.artifacts)
+        elif args.soak_minutes is not None:
             if args.soak_minutes < 1 or not args.pressure or not args.relay:
                 parser.error("a positive --soak-minutes requires --pressure and --relay")
-            mixed_soak(args.cli.resolve(), root, args.soak_minutes, args.pressure.resolve(), args.relay.resolve())
-            raise SystemExit(0)
-        lifecycle(args.cli.resolve(), root)
-        existing_versions(args.cli.resolve(), root)
-        timeouts(args.cli.resolve(), root)
+            mixed_soak(cli, root, args.soak_minutes, args.pressure.resolve(), args.relay.resolve(), noise,
+                       args.artifacts)
+        else:
+            lifecycle(cli, root)
+            existing_versions(cli, root)
+            timeouts(cli, root)
+    if args.calibrate:
+        with args.calibrate.open("x") as output:
+            json.dump(control, output, allow_nan=False)

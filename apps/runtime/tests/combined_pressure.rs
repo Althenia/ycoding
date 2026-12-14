@@ -2,6 +2,8 @@
 mod checkpoint;
 #[path = "combined_pressure/fixture.rs"]
 mod fixture;
+#[path = "combined_pressure/managed.rs"]
+mod managed;
 #[path = "support/production_owner.rs"]
 mod production_owner;
 mod support;
@@ -42,6 +44,12 @@ const BEFORE_RESTART: &str = "archive-messages.bin";
 #[test]
 fn combined_pressure() {
     fixture::run();
+}
+
+#[compio::test]
+#[ignore = "release managed service, loopback provider and local workerd; run via runtime-lifecycle-test.py"]
+async fn managed_mixed_load() {
+    managed::run().await;
 }
 
 fn now() -> i64 {
@@ -167,6 +175,17 @@ async fn soak(store: &Client, core: &Core, provider: &fixture::Provider, duratio
     sample("retired", rounds);
     exec::sleep(Duration::from_secs(50)).await;
     sample("settled", rounds);
+    exec::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(
+            line.trim(),
+            "sampled",
+            "missing settled sample acknowledgement"
+        );
+    })
+    .await
+    .unwrap();
     assert!(core.events.subscribers() <= baseline.unwrap().0);
     let snapshot = store.snapshot().unwrap();
     assert_eq!(usage_cells::position(&snapshot).unwrap().behind(), 0);

@@ -83,7 +83,7 @@ Dependencies point one way: Schema, then Store, AI and JSONC, then Core, then Ru
 
 ## Checks
 
-For runtime resource or transport work, use the [disposable lifecycle and mixed load checks](./apps/runtime/README.md#local-lifecycle-and-mixed-load). Keep local provider fixtures, transport impairment and process measurements separate from CI unit cases.
+For runtime resource or transport work, use the [disposable lifecycle and mixed load checks](./apps/runtime/README.md#local-lifecycle-and-mixed-load). Calibrate a matching release baseline before evaluating the candidate. Keep local provider fixtures, transport impairment and process measurements separate from CI unit cases.
 
 Run named test files or cases for the behavior you changed and the contracts it touches. Do not run whole-workspace suites as a substitute; the root `bun test` script fails on purpose.
 
