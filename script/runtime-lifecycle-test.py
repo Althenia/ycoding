@@ -490,10 +490,13 @@ def process_sample(runtime, inspect_heap):
 
 TREND = ("rss", "live_bytes", "live_allocations")
 LOADS = ("streams", "tools", "compactions", "commands", "analytics", "reads", "remote", "slow", "reconnects")
-MONITOR = {"event_subscribers", "core_queued_jobs", "core_active_tasks", "read_active_tasks",
-           "read_queued_jobs", "blocking_queued_jobs", "session_view_cached_bytes",
-           "transcript_resident_bytes", "projection_lag", "event_subscriber_depth",
-           "event_subscriber_lag_micros", "store_active_snapshots", "store_observer_lag_micros"}
+GAUGES = {"event_subscribers", "core_queued_jobs", "core_active_tasks", "read_active_tasks",
+          "read_queued_jobs", "blocking_queued_jobs", "store_active_snapshots"}
+SPARSE = {"session_view_cached_bytes", "transcript_resident_bytes", "projection_lag",
+          "event_subscriber_depth", "event_subscriber_lag_micros", "store_observer_lag_micros"}
+MONITOR = GAUGES | SPARSE
+GAUGE_INTERVAL_MS = 60_000
+PUBLICATION_GRACE_MS = 15_000
 
 
 def metric(sample, key):
@@ -562,21 +565,68 @@ def check_mixed(rows, pid, seconds, epoch):
     assert elapsed >= seconds, ("short mixed workload", elapsed, seconds)
 
 
+def monitoring_publication(monitoring, at, previous=None):
+    history = monitoring['historical']
+    if history.get('availability') != 'fresh':
+        raise ValueError('UNVERIFIED: monitoring history is not fresh')
+    generated = metric(history, 'generatedAtMs')
+    window = metric(history, 'windowStartMs')
+    observed = metric(monitoring['live'], 'observedAtMs')
+    if not window <= generated <= observed:
+        raise ValueError('UNVERIFIED: invalid monitoring publication times')
+    generation = metric(history, 'runtimeGeneration')
+    dropped = metric(history, 'droppedSamples')
+    if previous and (generation != previous['generation'] or dropped < previous['dropped']):
+        raise ValueError('UNVERIFIED: monitoring generation changed or drop counter regressed')
+    metrics = {}
+    for row in history.get('rows', []):
+        name = row.get('metric')
+        if name not in MONITOR or not metric(row, 'samples'):
+            continue
+        metric(row, 'mean')
+        stamp = metric(row, 'lastObservedAtMs')
+        if not window <= stamp <= generated:
+            raise ValueError(f'UNVERIFIED: {name} observation outside report window')
+        metrics[name] = max(metrics.get(name, 0), stamp)
+    return dict(at=at, observed=observed, generated=generated, metrics=metrics, generation=generation,
+                dropped=dropped, dropped_delta=dropped - previous['dropped'] if previous else None)
+
+
+def check_gauges(row, previous=None):
+    observed = metric(row, 'observed')
+    for name in sorted(GAUGES):
+        stamp = metric(row['metrics'], name)
+        age = observed - stamp
+        if not 0 <= age <= GAUGE_INTERVAL_MS + PUBLICATION_GRACE_MS:
+            raise ValueError(f'UNVERIFIED: {name} observation age {age} ms')
+        if previous:
+            gap = stamp - previous['metrics'][name]
+            if not 0 <= gap <= GAUGE_INTERVAL_MS + PUBLICATION_GRACE_MS:
+                raise ValueError(f'UNVERIFIED: {name} observation gap {gap} ms')
+
+
 def monitoring_coverage(rows, start, end):
     if not rows or len({metric(row, 'generation') for row in rows}) != 1:
         raise ValueError('UNVERIFIED: missing or inconsistent monitoring generation')
     last = start
     published = -1
     missing = MONITOR.copy()
+    previous = None
     for row in rows:
         at = metric(row, 'at')
         generated = metric(row, 'generated')
-        if not 0 <= at - last <= 45 or generated <= published:
+        observed = metric(row, 'observed')
+        if not 0 <= at - last <= 45 or generated <= published or not 0 <= observed - generated <= 45_000:
             raise ValueError('UNVERIFIED: stalled monitoring publication')
+        check_gauges(row, previous)
+        start_ms = observed - (at - start) * 1000
+        missing.difference_update(name for name, stamp in row['metrics'].items() if stamp >= start_ms)
+        previous = row
         last, published = at, generated
-        missing.difference_update(row['metrics'])
-    if missing or not 0 <= end - last <= 45:
-        raise ValueError(f'UNVERIFIED: incomplete monitoring coverage: {sorted(missing)}')
+    if not 0 <= end - last <= 45:
+        raise ValueError('UNVERIFIED: missing final monitoring publication')
+    if missing:
+        raise ValueError(f'UNVERIFIED: no active observation for {sorted(missing)}')
 
 
 def quiet(runtime):
@@ -611,18 +661,21 @@ class Measurement:
         monitoring = json.loads(profile.run("api", "monitoring.get", watchdog=15))["data"]
         assert monitoring['live']['state'] == 'healthy'
         historical = monitoring['historical']
-        rows = [row for row in historical.get("rows", []) if row["metric"] in MONITOR and "mean" in row]
+        rows = [row for row in historical.get("rows", []) if row.get("metric") in MONITOR]
         at = time.monotonic()
-        if stage != 'before':
-            if historical.get('availability') != 'fresh':
-                raise ValueError('UNVERIFIED: monitoring history is not fresh')
-            self.publications.append(dict(at=at, generation=historical.get('runtimeGeneration'),
-                                          generated=historical.get('generatedAtMs'),
-                                          metrics={r['metric'] for r in rows if metric(r, 'samples') > 0}))
+        publication = None
+        if stage != 'before' or historical.get('availability') == 'fresh':
+            previous = self.publications[-1] if self.publications else None
+            publication = monitoring_publication(monitoring, at, previous)
+            self.publications.append(publication)
         values.update(db_bytes=sum(sizes.values()), databases=sizes)
         report(stage=stage, pid=runtime.pid, epoch=self.epoch, at=at, elapsed=at - self.started,
                generation=historical.get('runtimeGeneration'), dropped=historical.get('droppedSamples'),
+               dropped_delta=publication['dropped_delta'] if publication else None,
+               observed_at=monitoring['live'].get('observedAtMs'),
                cycles=count, windows=rows, window_at=historical.get("generatedAtMs"), **values)
+        if stage != 'before':
+            check_gauges(publication)
         return values
 
     def settle(self, count):
@@ -863,6 +916,7 @@ def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
         check_mixed(rounds, runtime.pid, seconds, measurement.epoch)
         report(mixed_seconds=rounds[-1]["end"], pid=runtime.pid, rounds=len(rounds),
                totals={key: sum(row[key] for row in rounds) for key in LOADS})
+        monitoring_coverage(active, started, finished)
         windows = [measurement.settle(len(rounds))]
         for _ in range(3):
             windows.append(measurement.sample("settled", len(rounds), idle=True))
@@ -878,7 +932,6 @@ def mixed_soak(cli, root, minutes, pressure, relay, noise, directory):
         for window in windows:
             check_retirement(warm, window)
         check_windows(windows, noise)
-        monitoring_coverage(active, started, finished)
 
 
 if __name__ == "__main__":

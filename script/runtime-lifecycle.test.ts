@@ -121,21 +121,106 @@ for invalid in (rows[:-1], rows[:300]+rows[302:], [{**rows[0],'pid':43}]+rows[1:
 `)
 })
 
+test("monitoring rejects a frozen gauge despite advancing publications and other fresh metrics", () => {
+  python(`
+check = module['monitoring_coverage']
+rows = []
+for at in range(0, 181, 30):
+    now = 1_000_000 + at * 1000
+    metrics = dict.fromkeys(module['MONITOR'], now - at % 60 * 1000)
+    rows.append(dict(at=at, generated=now, observed=now, generation=9, dropped=at, metrics=metrics))
+check(rows, 0, 181)
+for name in ('event_subscribers', 'core_active_tasks', 'core_queued_jobs', 'read_active_tasks',
+             'read_queued_jobs', 'blocking_queued_jobs', 'store_active_snapshots'):
+    frozen = [dict(row, metrics=row['metrics'] | {name: 1_000_000}) for row in rows]
+    try: check(frozen, 0, 181)
+    except ValueError as error: assert 'UNVERIFIED' in str(error) and name in str(error)
+    else: raise AssertionError('fresh report masked stale ' + name)
+`)
+})
+
 test("monitoring evidence needs fresh, complete sampling and cannot cross service generations", () => {
   python(`
 check = module.get('monitoring_coverage')
 assert check, 'missing monitoring evidence can pass'
 def row(at):
-    return dict(at=at, generated=at * 1000, generation=9, metrics=module['MONITOR'])
+    return dict(at=at, generated=at * 1000, observed=at * 1000, generation=9,
+                metrics=dict.fromkeys(module['MONITOR'], at * 1000))
 rows = [row(i) for i in (0,30,60,90)]
 check(rows,0,91)
 for invalid in ([], rows[2:], rows[:-2], rows[:1]+rows[3:],
-                [dict(r, metrics=r['metrics']-{'event_subscribers'}) for r in rows],
+                [dict(r, metrics={k:v for k,v in r['metrics'].items() if k != 'event_subscribers'}) for r in rows],
                 [*rows[:-1],dict(rows[-1],generation=10)],
                 [dict(r,generated=0) for r in rows]):
     try: check(invalid,0,91)
     except ValueError as e: assert 'UNVERIFIED' in str(e)
     else: raise AssertionError('accepted missing or stale monitoring')
+`)
+})
+
+test("monitoring allows repeated minute gauges and sparse observations but not gaps or pre-warm evidence", () => {
+  python(`
+check = module['monitoring_coverage']
+gauges = module['GAUGES']
+sparse = {'session_view_cached_bytes','transcript_resident_bytes','projection_lag',
+          'event_subscriber_depth','event_subscriber_lag_micros','store_observer_lag_micros'}
+assert module['MONITOR'] - gauges == sparse
+def row(at, gauge):
+    metrics = dict.fromkeys(gauges, 1_000_000 + gauge * 1000)
+    if at == 60: metrics.update(dict.fromkeys(sparse, 1_015_000))
+    return dict(at=at, generated=995_000 + at * 1000, observed=1_000_000 + at * 1000,
+                generation=9, metrics=metrics)
+rows = [row(30,0),row(60,0),row(90,60),row(120,60),row(150,120),row(180,120)]
+check(rows,0,181)
+def reject(bad, name):
+    try: check(bad,0,181)
+    except ValueError as error: assert 'UNVERIFIED' in str(error) and name in str(error), error
+    else: raise AssertionError('accepted missing monitoring evidence: '+name)
+for name in sparse:
+    stale = dict(rows[1], metrics=rows[1]['metrics'] | {name: 999_999})
+    reject([rows[0],stale,*rows[2:]],name)
+for stamp in (1_080_000, 999_999):
+    changed = dict(rows[2],metrics=rows[2]['metrics'] | {'core_active_tasks':stamp})
+    reject([*rows[:2],changed,*rows[3:]],'core_active_tasks')
+reject([*rows[:3],row(120,60) | {'metrics':{}},*rows[4:]],'blocking_queued_jobs')
+reject([*rows[:2],dict(rows[2],generated=1_040_000),*rows[3:]],'publication')
+`)
+})
+
+test("monitoring uses retained source timestamps and reports generation drops independently of gauge coverage", () => {
+  python(`
+publish = module['monitoring_publication']
+check = module['check_gauges']
+def sample(name, stamp):
+    return dict(metric=name, samples=1, mean=0, lastObservedAtMs=stamp)
+def read(rows, previous=None, **changes):
+    history = dict(availability='fresh', runtimeGeneration=7, windowStartMs=100_000,
+                   generatedAtMs=290_000, droppedSamples=0, rows=rows) | changes
+    return publish(dict(live=dict(observedAtMs=300_000), historical=history), 300, previous)
+before = read([])
+assert before['dropped_delta'] is None
+rows = [sample(k,225_000) for k in module['GAUGES']]
+name = 'event_subscribers'
+current = read([*rows, sample(name,180_000), dict(metric='tui_render')],before,droppedSamples=6806)
+assert current['dropped_delta'] == current['dropped'] == 6806
+assert current['metrics'][name] == 225_000
+check(current)
+assert read(rows,current,droppedSamples=6806)['dropped_delta'] == 0
+others = [r for r in rows if r['metric'] != name]
+for bad in [None, -1, 99_999, 224_999, 290_001, float('nan'), float('inf')]:
+    try: check(read([*others,sample(name,bad)]))
+    except ValueError as error: assert 'UNVERIFIED' in str(error)
+    else: raise AssertionError('accepted invalid or stale source time')
+for bad in [dict(metric=name,samples=1,mean=0), dict(sample(name,280_000),samples=0),
+            dict(sample(name,280_000),mean=None)]:
+    try: check(read([*others,bad],current,droppedSamples=7000))
+    except ValueError as error: assert 'UNVERIFIED' in str(error)
+    else: raise AssertionError('accepted missing gauge data despite drops')
+for changes in [dict(droppedSamples=None),dict(droppedSamples=6805),dict(runtimeGeneration=8,droppedSamples=7000),
+                dict(availability='stale',droppedSamples=7000),dict(generatedAtMs=300_001,droppedSamples=7000)]:
+    try: read(rows,current,**changes)
+    except ValueError as error: assert 'UNVERIFIED' in str(error)
+    else: raise AssertionError('accepted inconsistent publication')
 `)
 })
 
