@@ -151,6 +151,10 @@ cargo test --locked -p ycoding-runtime --test config_ops
 
 `debug.location` lists the cached Location keys. `debug.location.evict` removes the canonical key for the request Location scope; held leases keep their service set, the next acquisition builds a new one, and durable history is unchanged.
 
+## Project work reviews
+
+The coordination worker in `src/coordination.rs` checks for due Project work at startup and every 30 seconds, independently of member events. Core decides whether to admit a [Master review notice](../../specs/coordination.md#master-review-notices) through the Session runner. The timer neither runs Board tasks nor grants authority. `tests/coordination_binding.rs` checks delivery for an overdue routine without a member event.
+
 ## Location Project identity
 
 `Locations::location` resolves the Project with `platform::project_identity::resolve`, as TypeScript `Project.resolve` does, so a never-seen directory opens without a stored row. A recorded Project for the directory (a Session in it, a `project_directory` row, or a Project worktree) takes precedence only when its ID differs from the resolved ID; it then keeps that ID and its recorded worktree so Sessions and permissions already bound to it stay attached. When the IDs agree, the resolved worktree is the Project directory, so a linked worktree copy reports its own root. A root `session.create` inserts the Location's Project row if absent, without a directory row.

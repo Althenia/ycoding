@@ -1,7 +1,7 @@
 use super::codec::{Document, check, key, require, table};
 use crate::{Error, IndexDefinition, KeyPart, tuple_key};
 use ycoding_schema::{
-    LosslessString, coordination,
+    JsonValue, LosslessString, coordination,
     schema::{NonNegativeInt, PositiveInt},
     session,
 };
@@ -83,4 +83,25 @@ table!(MemberTable, Member, "coordination_member", {
     require::<GroupTable>(tx,&key(&row.group_id))?;
     require::<crate::session::SessionTable>(tx,&key(&row.session_id))?;
     if let Some(owner)=&row.owner_session_id { require::<crate::session::SessionTable>(tx,&key(owner))?; }
+});
+
+table!(WorkArchiveTable, WorkArchive, "coordination_work_archive", {
+    group_id: LosslessString,
+    work_id: LosslessString,
+    task_id: Option<LosslessString>,
+    value: Document<JsonValue>
+}, row, tuple_key(&[KeyPart::String(&row.group_id), KeyPart::String(&row.work_id)]), &[
+    IndexDefinition::unique("coordination_work_archive_task_idx")
+], index, {
+    match index.name {
+        "coordination_work_archive_task_idx" => Ok(row.task_id.as_ref().map(|task| {
+            tuple_key(&[KeyPart::String(&row.group_id), KeyPart::String(task)])
+        })),
+        _ => Err(Error::UnregisteredIndex)
+    }
+}, {
+    coordination::GroupId::new(row.group_id.clone()).map_err(|error| Error::Record(Box::new(error)))?;
+    Ok(())
+}, tx, {
+    require::<GroupTable>(tx, &key(&row.group_id))?;
 });

@@ -581,6 +581,7 @@ async fn the_updated_event_is_published_only_after_a_joining_member_holds_the_ma
         observed.lock().unwrap().clear();
     };
     let published = || {
+        assert!(feed.drain_notifications(std::time::Duration::from_secs(5)));
         let seen = observed.lock().unwrap().clone();
         assert!(!seen.is_empty(), "the Updated event was published");
         assert!(

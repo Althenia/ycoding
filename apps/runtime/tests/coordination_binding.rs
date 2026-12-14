@@ -404,6 +404,94 @@ fn production_worker_turns_member_events_into_master_notices_and_stops_with_the_
 }
 
 #[test]
+fn production_worker_admits_due_project_work_without_a_member_event() {
+    if isolated("production_worker_admits_due_project_work_without_a_member_event") {
+        return;
+    }
+    production_owner::run(|host| {
+        Box::pin(async move {
+            use ycoding_core::{
+                event_feed::Payload,
+                ycoding_schema::{
+                    DomainEncode, JsonPath, ObjectDecoder, session_delivery::Delivery,
+                    session_pending,
+                },
+            };
+            let fixture = Fixture::open(host, "{}").await;
+            let group = fixture.project().await;
+            fixture
+                .core
+                .coordination
+                .activate_async(&group)
+                .await
+                .unwrap();
+            let directory = fixture.root.join("project").to_str().unwrap().to_owned();
+            let services = fixture
+                .core
+                .locations
+                .location(&directory.into(), None)
+                .unwrap();
+            let tools = &services.production.as_ref().unwrap().tools;
+            let master = session::Id::new("ses_bind_master").unwrap();
+            let admitted = Arc::new(maitake_sync::WaitQueue::new());
+            let wake = admitted.clone();
+            let watch = fixture
+                .core
+                .events
+                .subscribe_types(
+                    Scope::Session(master),
+                    &["session.input.admitted.1"],
+                    move || wake.wake(),
+                )
+                .unwrap();
+            let tracked = tools.materialize(&[]).invoke(
+                "project",
+                parse_json(r#"{"action":"track","workID":"startup","kind":"routine","objective":"Measure startup","acceptance":"Report the duration","intervalMinutes":5,"firstDueAt":1}"#).unwrap(),
+                Context::new("ses_bind_master", "god", "msg_project_tool", "call_track").unwrap(),
+            ).await.unwrap();
+            assert!(tracked.error.is_none(), "{:?}", tracked.error);
+            let item = ycoding_core::exec::timeout(Duration::from_secs(45), async {
+                loop {
+                    if let Some(item) = watch.next().unwrap() {
+                        break item;
+                    }
+                    admitted.wait().await.unwrap();
+                }
+            })
+            .await
+            .expect("the periodic Project review must admit due work without a member event");
+            let Payload::Durable(event) = &item.payload else {
+                panic!("expected durable admission")
+            };
+            let input: session_pending::Message =
+                ObjectDecoder::new(&event.data, &JsonPath::default())
+                    .unwrap()
+                    .field("input")
+                    .unwrap();
+            let session_pending::Message::Synthetic(input) = input else {
+                panic!("expected synthetic work notice")
+            };
+            assert_eq!(input.delivery, Delivery::Queue);
+            let metadata = input.data.metadata.unwrap();
+            assert_eq!(
+                metadata.get(&"source".into()),
+                Some(&"project_notification".encode())
+            );
+            assert_eq!(
+                metadata.get(&"title".into()),
+                Some(&"Project work".encode())
+            );
+            assert_eq!(metadata.get(&"event".into()), Some(&"progress".encode()));
+            assert_eq!(metadata.get(&"groupID".into()), Some(&group.encode()));
+            assert!(metadata.get(&"memberSessionID".into()).is_none());
+            drop(watch);
+            drop(services);
+            fixture.finish().await;
+        })
+    });
+}
+
+#[test]
 fn production_registry_serves_the_shared_project_tool_and_refuses_unscoped_callers() {
     if isolated("production_registry_serves_the_shared_project_tool_and_refuses_unscoped_callers") {
         return;

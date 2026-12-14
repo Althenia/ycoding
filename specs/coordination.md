@@ -10,17 +10,19 @@ Schema owns the wire shapes and durable events. Core owns Project storage, membe
 
 ## Human operations
 
-| Operation | Method and path | Request | Response |
-| --- | --- | --- | --- |
-| `coordination.settings` | `GET /api/coordination/settings` | — | Resolved user-level delegated-decision policy |
-| `coordination.list` | `GET /api/coordination` | — | Project summaries |
-| `coordination.create` | `POST /api/coordination` | `name`, `masterSessionID`, `memberSessionIDs` | Project detail |
-| `coordination.get` | `GET /api/coordination/:groupID` | — | Project detail |
-| `coordination.board` | `GET /api/coordination/:groupID/board` | — | Read-only `{ data: { groupID, nodes, tasks, handoffs, reviews } }` |
-| `coordination.update` | `PATCH /api/coordination/:groupID` | `revision`, optional `name`, `masterSessionID`, `memberSessionIDs`, `settings` | Project detail |
-| `coordination.delete` | `DELETE /api/coordination/:groupID` | — | 204 No Content |
-| `coordination.attach` | `POST /api/coordination/:groupID/members` | `sessionID`, optional `ownerSessionID` | `{ data: { groupID, sessionID, location, ownerSessionID, reconciled } }` |
-| `coordination.detach` | `DELETE /api/coordination/:groupID/members/:sessionID` | — | `{ data: { sessionID, removed: true } }` |
+[Native v5 operations](../protocol/ycoding/v5/coordination.proto) manage the Project and read its Board. The Master manages [tracked work](#tracked-project-work) in chat through the scoped `project` tool, not through a client operation.
+
+| Operation | Request | Response |
+| --- | --- | --- |
+| `coordination.settings` | — | Resolved user-level delegated-decision policy |
+| `coordination.list` | — | Project summaries |
+| `coordination.create` | `name`, `masterSessionID`, `memberSessionIDs` | Project detail |
+| `coordination.get` | `groupID` | Project detail |
+| `coordination.board` | `groupID` | Read-only Board with nodes, tasks, handoffs and reviews |
+| `coordination.update` | `groupID`, `revision`, optional `name`, `masterSessionID`, `memberSessionIDs`, `settings` | Project detail |
+| `coordination.delete` | `groupID` | Empty result data |
+| `coordination.attach` | `groupID`, `sessionID`, optional `ownerSessionID` | `groupID`, `sessionID`, `location`, `ownerSessionID`, `reconciled` |
+| `coordination.detach` | `groupID`, `sessionID` | `sessionID`, `removed: true` |
 
 Data responses use `{ data }`. Revision conflicts and invalid membership are explicit failures. Omitted update fields retain their values. Supplied member lists and settings replace their previous values. Settings contain `concurrency` (positive integer or null) and optional `delegatedDecisions` narrowing. New Projects default to null concurrency and inherited decision policy.
 
@@ -28,7 +30,7 @@ Creating a Session for a Project composes `session.create` at the chosen Locatio
 
 When creating a Master or member Session, keep the selected directory rather than replacing it with a repository root. Accept absolute paths, `~`, and `~/…`, plus `~\…` on a Windows host; expand and normalize on the machine that hosts the Session, in that machine's own path form. On Windows an absolute path is drive-rooted (`C:\…`) or names a complete UNC share (`\\server\share\…`); drive-relative (`C:folder`), root-relative (`\folder`), incomplete UNC and device (`\\?\…`, `\\.\…`) paths are rejected. A path in another machine's form is rejected, never rewritten into a local folder. Create and register missing folders and reject relative paths, files, and inaccessible folders. Project deletion is directly visible in TUI keyboard hints and requires confirmation: cancellation changes nothing; confirmation removes only selected Project metadata and leaves Sessions, histories and files intact, including for an active Project. Empty and New project rows have no deletion target. The waiting-state `?` glyph is not a help control.
 
-The CLI operation set is `ycoding coordination list|get|create|update|delete`. Browser relay operations use the same coordination-prefixed names, validation, ownership, and backend-resolved Locations. Uncertain mutation outcomes require reconciliation, not an automatic retry with a new identity.
+Use `ycoding api coordination.list` to find a Project and `ycoding api coordination.board --param groupID=<id>` to inspect its Board. Browser relay operations use the same coordination-prefixed names, validation, ownership, and backend-resolved Locations. Uncertain mutation outcomes require reconciliation, not an automatic retry with a new identity.
 
 ## Activation
 
@@ -91,6 +93,47 @@ A supplied `messageID` makes send retries idempotent. The same ID and text recon
 
 Transfers, membership changes, member controls, and event delivery serialize through one process-local Project ownership fence. Controls admitted before transfer complete under their original ownership; later controls recheck the recorded owner. Delivered history remains immutable. Pending requests retain native identities and are handed to the current owner with deterministic notice identities. Late events route to the owner current at delivery, and stale owner-change notifications cannot redirect them. Restart retains ownership and preserves an explicit Project pause. Role instruction updates revoke controller guidance when ownership ends.
 
+## Tracked Project work
+
+Only the current Master can read or change tracked work, including when a supervisor owns the linked member. These are `action` values of the [project tool](../apps/core/src/tools/builtin/project.tool.json). Omit unused fields. A paused Project allows only `work` and `resolve` with `cancelled` among these actions.
+
+| Action | Input | Effect |
+| --- | --- | --- |
+| `work` | Optional `workID` | Returns `items`: up to 64 open items in descending priority order. With an ID, returns only that open or archived item, or `[]` if absent. |
+| `track` | `workID`, `kind`, `objective`, `acceptance`, optional `priority`; schedule only for `routine` | Records the outcome at revision 1. An identical retry returns the existing item, even if archived, without reopening it. A different definition under that ID is refused. |
+| `link` | `workID`, `revision`, `taskID` | Links one fresh Board task to a `ready` attempt. |
+| `prioritize` | `workID`, `revision`, `priority` | Changes review order, not Board dependencies, dispatch order or running work. |
+| `resolve` | `workID`, `revision`, `outcome`, `evidence`; `taskID` required for `verified` and forbidden otherwise | Records verification evidence or a reason for blocking, rework or cancellation. |
+
+Each mutation returns `action` and `item`. Read the current item `revision`, not the Project revision, before changing an open item. Reconcile conflicts through `work`; closed items cannot be changed. `workID` is a stable Project-local ID of 1–64 ASCII letters, digits, underscores or hyphens. A Project can have 64 open items. `priority` is an integer from 1 to 5 (default 3, highest 5). `objective`, `acceptance` and `evidence` each require nonblank text of at most 2,000 characters.
+
+### Attempts and acceptance
+
+Tracking does not dispatch. Give the recorded supervisor the ID and acceptance check. The supervisor records a Board task with `send` and `taskTitle` and returns its `messageID` as `taskID`. The task must belong to this Project, have been recorded after the current attempt began and not be linked to another item. A plain message is not a task. The Board keeps its own admission, concurrency, dependency and recovery rules.
+
+For each ready `responsibility` attempt, Core allocates a fresh `checkTaskID` before dispatch. Reprioritizing preserves that ID. The Master passes it to the supervisor, who must use it as the Board `send` operation’s `messageID`. Only the Master can `link` the matching `taskID`. Other responsibilities ignore these checks even if they complete before the link is recorded.
+
+The item reports `state`, `occurrence`, the linked `taskID`, member `sessionID`, result summary `taskResult`, evidence and schedule. A linked task shows `assigned` until it settles, then `review` for `completed` or `attention` for `failed` or `cancelled`. Resolve an open occurrence with one of these outcomes:
+
+- `verified`: requires `review`, the current revision, the exact linked `taskID` and evidence of an independent check. Core checks the successful link and evidence field, not whether the result satisfies the objective. The Master must inspect the actual result against `acceptance` independently.
+- `blocked`: record the obstacle and what would clear it. The item stays open.
+- `rework`: after any linked task settles, clear the link and return to `ready` for a fresh task. Use this when a blocker clears or acceptance fails.
+- `cancelled`: end tracking, including while `scheduled` or `watching`. This does not cancel a task or stop a tool. Route a requested stop through the recorded owner and check its effect.
+
+### Occurrences and follow-up
+
+An `assignment` starts ready and closes on verification. A `responsibility` starts ready and enters `watching` after verification. Later successful Board work in this Project opens another occurrence, excluding the responsibilities’ own checks. There is no external watcher.
+
+A `routine` requires an explicit `intervalMinutes` (integer, 5–525600). Optional `firstDueAt` is Unix time in milliseconds (1–253402300799999); a past value is valid. The default is now plus one interval. Missed ticks coalesce into one ready occurrence. Occurrences never overlap: only verification advances `nextDueAt` to the first future tick on the original schedule. Each new occurrence clears the previous task link and evidence and advances the item revision.
+
+Core stores open items and the pending review batch in `coordination.work.<groupID>`. Closing an assignment as verified or cancelling any item moves it to `coordination_work_archive` in the same transaction. Open work protects the roster from [automatic family deletion](../docs/runtime.md#automatic-session-retention), even while paused. Deleting the Project or its Master deletes both open and archived work. Archived items do not extend the exemption.
+
+### Master review notices
+
+For an active Project, Core batches actionable `ready`, `review` and `attention` items by work ID and revision. The batch produces one queued synthetic input to the Master through normal Session admission. Metadata includes `source: project_notification`, `title: Project work`, `event: progress`, `groupID` and `inputOrigin: runtime`, with no `memberSessionID`. This is distinct from [member notifications](#member-notifications). It is neither a user instruction nor permission. The Master rereads `work` and checks current results before acting.
+
+A deterministic notice ID lets recovery distinguish an unsent batch from a pending admission and a promoted notice. Recheck the gates before waking a pending input; never admit it twice. Promotion ends delivery, not the work. See [Local coordination](../docs/runtime.md#local-coordination) for runtime availability and wake conditions.
+
 ## Provenance and transcript presentation
 
 Member messages are the owner's first-person instruction channel: an outcome, direct actions and checks, exclusions, and a stop/report condition. The `ycoding/coordination-voice` instruction source guides the Master and its subagents. The member transcript renders these as ordinary user messages under TUI rule T55, without a separate sender persona or delegation label.
@@ -103,13 +146,13 @@ A subagent launch that the runtime refuses records one durable `coordination.sub
 
 Member lifecycle events and requests raised in the member's family produce notifications only for the recorded owner. Lifecycle events of descendant Sessions produce none. Completion requires no unfinished child task (including supervising ownership), no undelivered task notice, no outstanding or running job and no member pending input of any kind. Token deltas and tool progress do not notify. Deterministic admission identities prevent duplicate delivery.
 
-Project notifications appear only in a member's live recorded owner Session. The Master receives them only for members it explicitly owns; siblings, unrelated Sessions and other Projects receive none. `started` and `progress` never wake their receiver. Completion and interruption wake only while the Project is active; urgent items retain their inactive-Project wake behavior. Waiting or starting owners retain inputs until they run; supervising owners return to running on an eligible wake, subject to open-review and revert gates. Cancelled, cancelling, failed, lost or archived owners never resume from member notices.
+Member notifications appear only in a member's live recorded owner Session. The Master receives them only for members it explicitly owns; siblings, unrelated Sessions and other Projects receive none. `started` and `progress` never wake their receiver. Completion and interruption wake only while the Project is active; urgent items retain their inactive-Project wake behavior. Waiting or starting owners retain inputs until they run; supervising owners return to running on an eligible wake, subject to open-review and revert gates. Cancelled, cancelling, failed, lost or archived owners never resume from member notices.
 
 Unowned or stale-owner routine events (`started`, `progress`, `completed`, `interrupted`) write nothing to any transcript and wake nobody. Retained member history in the current membership interval holds their state. Attachment or transfer delivers the held state once as one compact latest lifecycle notice with a retained-event count, plus still-pending native requests; deterministic admission receipts prevent duplication after transfer or restart. A paused Project permits only urgent handoff wakes, never member replay or an automatic restart of a stopped owner.
 
 Material items without a live owner—member failures, questions/forms, permissions, guardrail reviews and managed-child questions—reach the Project's Master as `Project escalation:` inputs with metadata `source: project_escalation`, an ownership reason (`unowned` or `owner-failed`) and request/event identities, not routine `Project notification:` rows. Explicit owner `escalate` calls use the same class and carry the supplied reason. Request handoffs deduplicate by request ID and fingerprint; child questions carry child Session ID, question ID and task revision and disappear from handoff after native answer or withdrawal. These observations grant no authority and settle nothing. Only the existing native answer path with its own ownership and approval checks can settle a child question.
 
-Notification text starts with `Project notification:` and carries JSON metadata:
+Member notification text starts with `Project notification:` and carries JSON metadata:
 
 ```text
 { source: "project_notification", groupID, memberSessionID, title,
@@ -157,6 +200,7 @@ TUI, web-system notifications, and phone Web Push use the same Master selection 
 
 ## Verification
 
+- `apps/core/tests/coordination_scheduling.rs` covers fresh task links, revision conflicts and verification after restart. `apps/core/tests/session_retention.rs` covers paused work and `apps/store/tests/coordination.rs` covers Project archive cleanup and `apps/store/tests/core_upgrade.rs` covers the catalog 10 → 11 upgrade and downgrade refusal. `apps/runtime/tests/coordination_binding.rs` checks due delivery without a member event.
 - `apps/core/tests/coordination_owner_chain.rs`, `coordination_receipt.rs`, `coordination_admission.rs` and `coordination_scheduling.rs` enforce ownership, transfer ordering, stale-owner refusal, native delivery, deduplication, task dispatch and restart recovery.
 - `apps/core/tests/coordination_member_autonomy.rs` enforces the member's mode inheritance from the Master at join time.
 - `apps/core/tests/coordination_member_family.rs` and `coordination_decisions.rs` enforce routing, listing, inspection, settlement, and escalation of requests raised by member descendants, and the exclusion of requests outside the member's family.

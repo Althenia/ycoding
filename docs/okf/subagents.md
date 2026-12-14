@@ -22,8 +22,8 @@ sources:
 - id: arch-doc
   resource: repo:///docs/architecture.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  by: agent:ycoding
+  at: '2026-12-14T01:37:52Z'
 verified: []
 ---
 
@@ -54,6 +54,12 @@ A YCoding Project `send` admits a pending member input and defaults to `queue`, 
 A `send` with `taskTitle` or `dependsOnTaskIDs` records a durable Board task in the state `queued`, and Board task states are `queued`, `blocked`, `running`, `waiting`, `completed`, `failed` and `cancelled`.[^arch-doc]
 The Project dispatches a queued task once its dependencies completed, the Project is active and the member can take work, and each task has `recorded`, `dispatched`, `admitted` and `settled` receipts.[^arch-doc]
 Member notifications go to the member's recorded owner, material items escalate to the Master when no live owner exists, and YCoding Projects have no lease controls.[^arch-doc]
+
+The Master reads up to 64 open items by priority or looks up one open or archived item by `workID`. Retrying the original definition does not reopen a closed item.[^runtime-doc]
+
+The Master links each attempt to a fresh Board task from the recorded supervisor. For a responsibility, the supervisor uses the attempt’s `checkTaskID` as `messageID`, so the check is excluded from rechecks even before linking. A successful task is ready for review, not proof of acceptance. Verification requires the current revision, linked `taskID` and evidence of the Master’s independent check. Rework needs a fresh task. Cancelling tracking does not interrupt execution.[^runtime-doc]
+
+Verification closes an assignment, puts a responsibility on watch for later successful Board work other than responsibility checks, or schedules a routine’s next future tick. Missed intervals coalesce. At startup and every 30 seconds, the runtime checks active Projects and can queue one synthetic notice covering several actionable items. The notice grants no authority and does not replay interrupted work.[^runtime-doc]
 
 ## Restart
 

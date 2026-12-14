@@ -158,6 +158,8 @@ Hold one snapshot when reading coupled records and domain watermarks. Commits do
 
 ## Metadata and catalog
 
+Core catalog 11 adds the [Project work archive](#coordination-group-deletion). Startup recognizes the exact catalog 10 manifest and preserves the database in `<database>.pre-upgrade-v11-backup` before migration. An existing pre-prune snapshot gets its own verified copy. The upgrade adds an empty archive and task index without converting Session or task rows. Catalog 10 refuses to open a catalog 11 database. The retained catalog 10 copy contains only data from before the upgrade; it does not include later writes.
+
 Core catalog 10 adds `session_collection_page` (Session, kind, bucket), `session_attachment_reference` (Session, digest, kind, position), `session_message_captured_idx` and `credential_integration_created_idx`. Message and pending mutations update references in the canonical transaction, including replacements and deletes. Pending and todo changes flush affected buckets before commit. The credential index omits absent and empty integration IDs. [Conversion and verification](./src/upgrade/projections.rs) replay the four structures from source rows, compare derived entries and check counts before accepting an upgrade from catalog 9 or an earlier recognized version.
 
 The Core catalog also maintains `session_diagnostic_message` and `session_diagnostic_request` with their source records. Conversion from catalog 8 populates them from projected messages and retained requests, not a replay of potentially pruned events. [Upgrade verification](./src/upgrade/diagnostics.rs) checks the derived records and index entries against those sources before accepting the converted store. The bootstrap and Meeting catalogs have separate versions.
@@ -200,6 +202,12 @@ The inventory below uses the current `packages/core/src/database/schema.gen.ts` 
 | `permission_project_action_resource_idx` | Unique `(project_id, action, resource)` | `permission/saved.ts:57–64` admits rules with conflict suppression | `permission_identity_rejects_different_owner_and_rolls_back_batch`: different primary owner fails with this exact index name; an unrelated earlier write rolls back |
 
 `project::delete(tx, id)` is the single project cascade entry point: it deletes owned Sessions through `session::delete`, then workspaces, directory records and permissions in the same transaction. Other projects survive. It neither touches files nor deletes unrelated event aggregates or shared blobs. Domain additions with project references must extend this entry point, not add parallel cleanup paths. Tables without a usable baseline parent index are traversed in explicit 128-record pages; no new index is introduced. `project_children_and_permission_unique_index_survive_file_reopen` verifies all four tables and permission index ownership after initialize/shutdown/reopen.
+
+## Coordination group deletion
+
+`coordination::work_name` keys the Master’s [tracked work](../../specs/coordination.md#tracked-project-work) by coordination group, not repository: `coordination.work.<groupID>` in `resources::KvTable`. `coordination_work_archive` stores each archived JSON document under `(group_id, work_id)`. The unique `coordination_work_archive_task_idx` indexes `(group_id, task_id)` only for records linked to a task.
+
+`coordination::delete` removes the work KV row, archive records and their index entries with the roster and group. `coordination::remove_session` uses that same path for the Master. Removing a member leaves the group’s work intact. `tests/coordination.rs` checks that another group’s records survive across page boundaries.
 
 ## Session-core tables
 

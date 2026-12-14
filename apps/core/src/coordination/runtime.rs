@@ -1,5 +1,7 @@
 mod board;
 mod types;
+mod work;
+mod work_wake;
 pub(crate) use board::Boards;
 pub use board::TaskOptions;
 pub use types::{
@@ -3167,22 +3169,7 @@ impl Runtime {
         {
             return Ok(false);
         }
-        let aborted = |error: &ycoding_schema::session_error::Error| {
-            matches!(error.r#type.as_str(), Some("interrupted" | "aborted"))
-        };
-        if let Some(session_message::Info::Assistant(assistant)) =
-            self.0.sessions.latest(member, "assistant")?
-            && (assistant.time.completed.is_none()
-                || assistant.error.as_ref().is_some_and(aborted)
-                || assistant.content.iter().any(|part| {
-                    matches!(part, session_message::AssistantContent::Tool(tool) if match &tool.state {
-                        session_message::ToolState::Streaming(_)
-                        | session_message::ToolState::Running(_) => true,
-                        session_message::ToolState::Error(failed) => aborted(&failed.error),
-                        session_message::ToolState::Completed(_) => false,
-                    })
-                }))
-        {
+        if Self::uncertain_work(&snapshot, member)? {
             return Ok(false);
         }
         Ok(self.pending(scope, caller, member).await?.is_empty())

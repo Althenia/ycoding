@@ -93,7 +93,7 @@ Each row has one source anchor. Open it first when you change that component.
 | Core: guardrails | Root-family classification, reviews, caps | `apps/core/src/process/guardrails/service.rs` |
 | Core: autonomy and Goal | Category modes, defer and Goal state; continuation rules are in `continuation.rs` beside it | `apps/core/src/session/autonomy/state.rs` |
 | Core: subagents | Managed child Sessions, ceilings, notifications, restart recovery | `apps/core/src/session/orchestration/service.rs` |
-| Core: Projects | Coordination roles, ownership, Board tasks, escalation | `apps/core/src/coordination/service.rs` |
+| Core: Projects | Coordination roles, ownership, Board tasks, tracked outcomes, escalation | `apps/core/src/coordination/service.rs` |
 | Core: Recall | Selection, injection, receipts, replay | `apps/core/src/session/recall.rs` |
 | Core: retrieval engine | Chunking, Tantivy BM25, embeddings, fusion, gates | `apps/core/src/resources/recall/hybrid.rs` |
 | Core: memory | OKF bundles, writes, provenance, lifecycle | `apps/core/src/resources/memory/mod.rs` |
@@ -324,7 +324,7 @@ The core store is one redb file in the YCoding data directory (`apps/runtime/src
 | `beta` | `ycoding.redb` | `runtime.lock` | `analytics` |
 | Any other, such as `local` | `ycoding-<channel>.redb` | `runtime-<channel>.lock` | `analytics-<channel>` |
 
-`YCODING_DB` names another file under the data directory with companion `<name>.runtime.lock` and `<name>.analytics` entries, and `:memory:` selects a disposable store with temporary analytics. Every write transaction commits with `Durability::Immediate` (`apps/store/src/engine.rs`). `storage_metadata` records the format, codec and catalog versions; opening compares the table set with the compiled catalog, and an existing file is upgraded before use. The runtime fails startup on an unreadable or unsupported store instead of resetting it. Core catalog 10 retains indexed diagnostic projections and prepares collection pages, attachment references, captured-message lookups and credential ordering. Conversion uses canonical rows even when earlier events are no longer retained. See [catalog verification](../apps/store/README.md#metadata-and-catalog).
+`YCODING_DB` names another file under the data directory with companion `<name>.runtime.lock` and `<name>.analytics` entries, and `:memory:` selects a disposable store with temporary analytics. Every write transaction commits with `Durability::Immediate` (`apps/store/src/engine.rs`). `storage_metadata` records the format, codec and catalog versions; opening compares the table set with the compiled catalog, and an existing file is upgraded before use. The runtime fails startup on an unreadable or unsupported store instead of resetting it. Core catalog 11 retains indexed diagnostic projections and prepares collection pages, attachment references, captured-message lookups and credential ordering. Conversion uses canonical rows even when earlier events are no longer retained. Upgrading the exact catalog 10 manifest adds `coordination_work_archive` and its unique per-Project task index without rewriting existing Session or task rows. Startup preserves a verified pre-upgrade copy before migration. Catalog 10 cannot open catalog 11. See [catalog verification](../apps/store/README.md#metadata-and-catalog) and [downgrade precautions](./configuration.md#core-store-downgrade).
 
 | Store | Location under the data directory | Purpose | Authority |
 | --- | --- | --- | --- |
@@ -458,13 +458,15 @@ A Project groups existing root Sessions under one Master (`apps/core/src/coordin
 
 | Role | Who | May do |
 | --- | --- | --- |
-| Master | The Project's one coordinating root Session | Create, attach, assign, release and remove members (assigning a member again transfers its owner); send work; answer or escalate member requests |
+| Master | The Project's one coordinating root Session | Create, attach, assign, release and remove members (assigning a member again transfers its owner); track and verify outcomes; send work; answer or escalate member requests |
 | Supervisor | A managed subagent of the Master recorded as a member's owner | Send work to and steer its owned members; answer their routine requests within recorded authority |
 | Executor | Any other Session in the Project that owns no member: a member, its descendants, and the Master's subagents that own nothing | A member and its descendants do the work under their own agent, model and permissions. A Master's subagent is a coordinator and does read-only work. |
 
 Every Session in the Master's family is a Project coordinator. The permission service denies a coordinator's `edit` requests and every `shell` command that is not recognized as read-only, ahead of every other rule and mode (`apps/core/src/coordination/authority.rs`). Members make the changes.
 
 A `send` admits a pending member input and returns; it defaults to `queue`. A plain send is checked at once and refused, not held, when the member has a pending request or the Project's concurrency limit is full. A send with `taskTitle` or `dependsOnTaskIDs` instead records a durable Board task in state `queued` (task states: `queued`, `blocked`, `running`, `waiting`, `completed`, `failed`, `cancelled`). The Project dispatches it once its dependencies completed, the Project is active and the member can take work. Each task has `recorded`, `dispatched`, `admitted` and `settled` receipts (`apps/core/src/coordination/runtime/board.rs`). Member notifications go to the member's recorded owner. Without a live owner, material items such as failures and pending requests escalate to the Master, and routine notices are held for the next owner. There are no lease controls.
+
+Core keeps [tracked Project work](../specs/coordination.md#tracked-project-work) separate from Board execution. `apps/core/src/coordination/runtime/work.rs` reads the Board projection under the Project ownership fence. `coordination.work.<groupID>` holds at most 64 open items and the pending review batch. Closing an item moves it atomically to `coordination_work_archive`, keyed by group and work ID. Deleting the Project, directly or by deleting its Master Session, removes both the key-value record and the group’s archive rows in the same transaction. While any item remains open, [automatic family deletion](./runtime.md#automatic-session-retention) skips the Master and current member families, including in a paused Project.
 
 ### Who performs inference and who runs tools
 

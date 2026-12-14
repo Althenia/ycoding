@@ -729,7 +729,10 @@ fn remove_index_prefix<T: TableSpec>(
     }
 }
 
-fn remove_primary_prefix<T: TableSpec>(tx: &mut Write<'_>, prefix: &[u8]) -> Result<(), Error> {
+pub(crate) fn remove_primary_prefix<T: TableSpec>(
+    tx: &mut Write<'_>,
+    prefix: &[u8],
+) -> Result<(), Error> {
     let mut upper = prefix.to_vec();
     loop {
         let byte = upper

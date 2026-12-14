@@ -86,6 +86,8 @@ Orchestration preserves explicit agent selection, bounded nesting, permission ce
 
 Projects organize existing independent root Sessions across directories without reparenting them or merging their goals. Each Project has one Master. A member's recorded owner is the Master or one of the Master's subagents acting as Supervisor, and member Sessions do the work. Recorded ownership, dependency waits and task receipts (`recorded`, `dispatched`, `admitted`, `settled`) preserve responsibility and evidence; there are no lease controls. The TUI and web provide full-screen Projects controls, and the `coordination.*` operations (for example `ycoding api coordination.list`) expose the same backend operations. Web and phone notification filters affect external delivery only. Interrupting the Master pauses the Project, and that pause persists across a backend restart until the next user message in the Master chat. A Project's concurrency policy never removes hard runtime or resource limits. See [Projects](./architecture.md#projects).
 
+The Master tracks outcomes from chat: one-time assignments, responsibilities to revisit after successful Board work and routines on an explicit interval. Members execute Board tasks. The Master checks the result against the requested outcome and records evidence. Follow-up depends on the local runtime, not an open client. See [Local coordination](./runtime.md#local-coordination).
+
 ### 6. Repository-native customization
 
 Customization is a product capability. Supported domains include:

@@ -20,6 +20,9 @@ use ycoding_core::{
 use ycoding_schema::{DomainDecode, parse_json, session, session_message, session_pending};
 #[path = "session_support/guardrails.rs"]
 mod guardrails;
+#[path = "prompt_support/project_runtime.rs"]
+mod project_runtime;
+pub mod prompt_support;
 #[path = "session_support/mod.rs"]
 mod support;
 #[allow(dead_code)]
@@ -576,6 +579,142 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_master_tracking_work_appends_result_without_changing_prefix() {
+    use ycoding_core::tools::{builtin::project, registry::Options};
+
+    const TRACK: &str = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_track","call_id":"call_track","type":"function_call","name":"project","arguments":"{\"action\":\"track\",\"workID\":\"csv-export\",\"kind\":\"responsibility\",\"objective\":\"Keep exports readable\",\"acceptance\":\"CSV opens with the expected columns\"}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_track","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}
+
+"#;
+    const WORK: &str = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_work","call_id":"call_work","type":"function_call","name":"project","arguments":"{\"action\":\"work\",\"workID\":\"csv-export\"}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_work","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}
+
+"#;
+
+    let prompts = prompt_support::world().await;
+    prompts
+        .context
+        .configuration
+        .roots()
+        .seed_user_prompts()
+        .unwrap();
+    let coordination = prompts.context.coordination.clone();
+    let group = coordination.list().unwrap().remove(0);
+    coordination.activate(&group.id).unwrap();
+    let sessions = Service::new(prompts.store.client());
+    let (runtime, execution) = project_runtime::bind(coordination, sessions.clone(), None);
+    initial_context_for(&prompts.store, "ses_master");
+    admit_session_input(
+        &sessions,
+        "ses_master",
+        "responsibility",
+        "Keep checking that the exported CSV opens with the expected columns",
+        "steer",
+    )
+    .await;
+    let tools = prompts.context.registry.clone();
+    let _registration = tools
+        .register(
+            vec![(
+                project::NAME.into(),
+                Arc::new(project::Project {
+                    runtime: Arc::new(std::sync::OnceLock::from(runtime)),
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) =
+        server(vec![TRACK, RESPONSES_TEXT, WORK, RESPONSES_TEXT]).await;
+    let local = responses_local_with_registry(&prompts.store, &endpoint, tools)
+        .with_instructions(prompts.context);
+    let coordinator = Coordinator::new(Arc::new(local));
+    let master = session::Id::new("ses_master").unwrap();
+    let run = async || {
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(15), coordinator.run(&master))
+            .await
+            .expect("Master must settle the scripted tool round within 15s")
+            .unwrap();
+        let call = requests.try_recv().expect("missing Project tool request");
+        let result = requests.try_recv().expect("missing Project result request");
+        assert!(requests.is_empty(), "unexpected extra provider request");
+        (call, result)
+    };
+    let (first, second) = run().await;
+    admit_session_input(
+        &sessions,
+        "ses_master",
+        "status",
+        "How is the CSV check going?",
+        "steer",
+    )
+    .await;
+    let (third, fourth) = run().await;
+    assert_prefix(&first, &second, "Master tracks a responsibility");
+    assert_prefix(&second, &third, "User asks about tracked work");
+    assert_prefix(&third, &fourth, "Master reads the same responsibility");
+    let [first, second, third, fourth] = [first, second, third, fourth].map(|request| {
+        serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(&request))
+            .unwrap()
+    });
+    let prompt = first["input"].to_string();
+    assert!(prompt.contains("Project role: Master."));
+    assert!(prompt.contains("`project track`"));
+    assert!(prompt.contains("pass its reserved `checkTaskID` verbatim to the supervisor"));
+    let project = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "project")
+        .unwrap();
+    assert!(project["parameters"]["properties"]["workID"].is_object());
+    assert!(
+        project["description"]
+            .as_str()
+            .unwrap()
+            .contains("checkTaskID")
+    );
+    let result = |before: &serde_json::Value, after: &serde_json::Value, action: &str| {
+        let offset = before["input"].as_array().unwrap().len();
+        let call = &after["input"][offset];
+        assert_eq!(call["type"], "function_call");
+        assert_eq!(call["name"], "project");
+        let result = &after["input"][offset + 1];
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(result["call_id"], format!("call_{action}"));
+        let output: serde_json::Value =
+            serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["action"], action);
+        output
+    };
+    let tracked = result(&first, &second, "track");
+    let item = &tracked["item"];
+    assert_eq!(item["workID"], "csv-export");
+    assert_eq!(item["revision"], 1);
+    assert_eq!(item["state"], "ready");
+    assert_eq!(item["acceptance"], "CSV opens with the expected columns");
+    assert!(
+        item["checkTaskID"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("msg")),
+        "{item}"
+    );
+    assert!(item["taskID"].is_null());
+    assert!(
+        third["input"]
+            .to_string()
+            .contains("How is the CSV check going?")
+    );
+    let work = result(&third, &fourth, "work");
+    assert_eq!(work["items"], serde_json::json!([item]));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    execution.shutdown().await.unwrap();
 }
 
 #[compio::test]

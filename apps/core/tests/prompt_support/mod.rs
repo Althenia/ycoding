@@ -30,7 +30,7 @@ fn row(id: &str, parent: Option<&str>) -> tables::Session {
         fork_session_id: None,
         fork_message_id: None,
         fork_seq: None,
-        directory: "/synthetic".into(),
+        directory: "/project".into(),
         path: None,
         title: id.into(),
         cost: 0.0,

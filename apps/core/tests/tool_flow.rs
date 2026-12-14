@@ -2629,16 +2629,41 @@ async fn test048_service_disconnect_and_killed_peer_fail_the_held_tool_until_rec
     );
     assert_eq!(log.matches("\"tools/call\"").count(), 2);
 
-    let killed = Command::new("pkill")
-        .args(["-9", "-f", &state_pattern(&fixture, "svc-peer")])
-        .status()
-        .unwrap();
-    assert!(killed.success(), "the real peer process was killed");
-    let stale = call().await;
+    use ycoding_core::exec;
+    let mut table: serde_json::Value =
+        serde_json::from_slice(&exec::fs::read(&state).await.unwrap()).unwrap();
+    table["calls"]["act"]["gate"] = serde_json::json!(fixture.root.join("hold-response"));
+    exec::fs::write(&state, table.to_string()).await.unwrap();
+    let log_path = fixture.root.join("svc-peer.log");
+    let (stale, ()) = futures_util::join!(
+        call(),
+        within(async {
+            while exec::fs::read_to_string(&log_path)
+                .await
+                .unwrap()
+                .matches("\"tools/call\"")
+                .count()
+                < 3
+            {
+                exec::sleep(Duration::from_millis(20)).await;
+            }
+            let pattern = state_pattern(&fixture, "svc-peer");
+            let killed = exec::spawn_blocking(move || {
+                Command::new("pkill").args(["-9", "-f", &pattern]).status()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(killed.success(), "the real peer process was killed");
+        })
+    );
     assert!(
         is_error(&stale),
         "a killed peer cannot deliver a stale success: {stale:?}"
     );
+    let log = exec::fs::read_to_string(log_path).await.unwrap();
+    assert_eq!(log.matches("\"initialize\"").count(), 2);
+    assert_eq!(log.matches("\"tools/call\"").count(), 3);
     mcp_tools.stop().await.unwrap();
     service.shutdown().await.unwrap();
     fixture.cleanup();

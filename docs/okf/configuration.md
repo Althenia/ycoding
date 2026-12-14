@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-13T19:11:24Z'
+  at: '2026-12-14T01:37:52Z'
 verified: []
 ---
 
@@ -52,6 +52,10 @@ On installer-managed Apple silicon installations, `/update` checks or offers the
 A private runtime started with `--standalone` takes its configuration and store from environment variables such as `YCODING_CONFIG`, `YCODING_CONFIG_CONTENT`, the XDG directories and `YCODING_DB`, and `YCODING_DB=:memory:` gives a disposable store with no persisted Sessions.[^config-doc]
 The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]
 Global `session_retention.days` (default `7`) controls both idle whole-family Session deletion and `Roots.data` housekeeping (`tasks/`, `tasks/decision-follow/`, `shell/`, `snapshot/`, `tool-output/`, and clean, merged, unreferenced `worktrees/`). Latency reports apply `analytics_retention.latency_days` to server receipt time without starting cleanup. Startup, accepted writes and hourly maintenance prune old samples.[^config-doc]
+
+A Core catalog 10 → 11 upgrade preserves `<database>.pre-upgrade-v11-backup`. Downgrading requires a closed store and a matching catalog 10 file family, including any pre-prune backup and marker. Preserve the upgraded family separately: restoring the backup loses subsequent writes in the restored store.[^config-doc]
+
+Interrupting a Project Master pauses dispatch and tracked-work reviews across restarts until the next user message in the Master chat. A restart alone does not pause a Project.[^config-doc]
 
 Desktop starts new local runtimes with login shell exports (trying interactive login first, falling back to non-interactive login and standard user/Homebrew/mise tool directories) so local shells and MCP servers can resolve commands on the user’s PATH. Shared mode reuses a healthy compatible local service on the channel even when its version differs, and a running shared service keeps its original environment.[^config-doc]
 The Apple Silicon installer installs Desktop and the terminal together unless given `--cli-only`. Desktop’s explicit update action installs both clients and their matching runtime; terminal updates leave Desktop alone.[^config-doc]

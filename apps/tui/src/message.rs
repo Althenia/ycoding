@@ -8161,6 +8161,30 @@ width boundary|t14
     }
 
     #[test]
+    fn project_work_review_shows_the_due_item_in_master_chat() {
+        let app = app(json!([
+            {"id":"msg_request", "type":"user", "text":"Review startup each morning", "time":{"created":1,"consumed":2}},
+            {"id":"msg_review", "type":"synthetic", "text":"Private coordination details", "description":"Project work",
+             "metadata":{"source":"project_notification","groupID":"cgrp_1","title":"Project work","event":"progress","excerpt":"Review due: startup"},
+             "time":{"created":3}}
+        ]));
+        for size in [(80, 24), (110, 50)] {
+            let frame = view::session_frame(&app, size, "local", None, 0);
+            let rows: Vec<_> = frame.lines.iter().map(|line| line.text.as_str()).collect();
+            assert!(
+                rows.iter()
+                    .any(|line| line.contains("Project work progress · Review due: startup")),
+                "{rows:?}"
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .any(|line| line.contains("Private coordination details"))
+            );
+        }
+    }
+
+    #[test]
     fn subagent_and_project_notifications_render_compact_status_rows_instead_of_generic_notice() {
         let messages = json!([
             {"id": "msg_user_1", "type": "user", "text": "Track work", "time": {"created": 1, "consumed": 2}},

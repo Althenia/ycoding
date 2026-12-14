@@ -17,6 +17,8 @@ use ycoding_schema::{
     permission::{Effect, Rule},
     session,
 };
+#[path = "prompt_support/project_runtime.rs"]
+mod project_runtime;
 mod prompt_support;
 
 struct World {
@@ -353,44 +355,8 @@ fn provider_tool_call(
 async fn project_create_preserves_each_model_in_direct_and_nested_placements() {
     use serde_json::{Value, json};
     use ycoding_ai::{auth::Credential, llm::Request, openai_codex};
-    use ycoding_core::{
-        coordination::runtime,
-        job,
-        session::{execution, run_coordinator, store},
-    };
+    use ycoding_core::{coordination::runtime, session::store};
     use ycoding_schema::{LosslessString, agent, permission, project, stringify_json};
-
-    struct NoWake;
-    impl execution::Locations for NoWake {
-        fn get(
-            &self,
-            _: &session::Info,
-        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
-            panic!("a member without a prompt must not start a runner")
-        }
-    }
-
-    struct NoDecisions;
-    impl runtime::Decisions for NoDecisions {
-        fn settings(&self) -> runtime::Future<'_, c::Settings> {
-            unreachable!()
-        }
-        fn pending(&self, _: runtime::PendingInput) -> runtime::Future<'_, Vec<runtime::Pending>> {
-            Box::pin(async { Ok(vec![]) })
-        }
-        fn evaluate(
-            &self,
-            _: runtime::EvaluateInput,
-        ) -> runtime::Future<'_, runtime::DecisionResult> {
-            unreachable!()
-        }
-        fn escalate(
-            &self,
-            _: runtime::DecisionEscalateInput,
-        ) -> runtime::Future<'_, runtime::DecisionEscalateResult> {
-            unreachable!()
-        }
-    }
 
     struct Placement(String);
     impl runtime::MemberCreator for Placement {
@@ -453,25 +419,12 @@ async fn project_create_preserves_each_model_in_direct_and_nested_placements() {
         .into_string()
         .unwrap();
     let sessions = store::Service::new(world.prompts.store.client());
-    let jobs = job::Jobs::new();
-    let execution =
-        execution::Execution::install(sessions.clone(), Arc::new(NoWake), jobs.clone(), None)
-            .unwrap();
-    assert!(
-        world
-            .runtime
-            .set(runtime::Runtime::new(runtime::Options {
-                coordination: world.coordination.clone(),
-                sessions: sessions.clone(),
-                execution,
-                jobs,
-                decisions: Arc::new(NoDecisions),
-                validate_model: Arc::new(|_, _| Box::pin(async { Ok(()) })),
-                model_services: Arc::new(|_| unreachable!()),
-                creator: Some(Arc::new(Placement(directory.clone()))),
-            }))
-            .is_ok()
+    let (runtime, _) = project_runtime::bind(
+        world.coordination.clone(),
+        sessions.clone(),
+        Some(Arc::new(Placement(directory.clone()))),
     );
+    assert!(world.runtime.set(runtime).is_ok());
 
     let tools = world.registry.materialize(&[]);
     let model = openai_codex::model(

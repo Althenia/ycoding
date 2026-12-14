@@ -7,6 +7,7 @@ use std::{
 use ycoding_schema::{JsonValue, LosslessString, session};
 use ycoding_store::{
     Client, Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    coordination::{self, GroupTable, MemberTable},
     resources,
     session::{
         ContextStateTable, EventTable, ExclusionTable, InstructionBlobTable, InstructionStateTable,
@@ -175,9 +176,15 @@ impl Service {
         let root = root.as_lossless().clone();
         let candidate = root.clone();
         let client = self.client.clone();
+        let tables = client.catalog().tables();
+        let has_coordination = coordination::TABLES
+            .iter()
+            .all(|table| tables.contains(table));
         let (eligible, active) = crate::exec::spawn_blocking(move || {
             let mut snapshot = client.snapshot()?;
-            let eligible = eligible_family(&mut snapshot, &candidate, cutoff, &active)?.is_some();
+            let eligible =
+                eligible_family(&mut snapshot, &candidate, cutoff, &active, has_coordination)?
+                    .is_some();
             Ok::<_, Error>((eligible, active))
         })
         .await
@@ -188,7 +195,8 @@ impl Service {
         let (family, instructions) = self
             .client
             .submit_background(move |tx| {
-                let Some(family) = eligible_family(tx, &root, cutoff, &active)? else {
+                let Some(family) = eligible_family(tx, &root, cutoff, &active, has_coordination)?
+                else {
                     return Ok((Vec::new(), BTreeSet::new()));
                 };
                 let manifests = manifests(tx, &family)?;
@@ -362,15 +370,41 @@ fn eligible_family<R: ReadStore + ?Sized>(
     root: &LosslessString,
     cutoff: i64,
     active: impl FnOnce() -> Vec<session::Id>,
+    has_coordination: bool,
 ) -> Result<Option<Vec<LosslessString>>, Error> {
-    let Some(row) = store.get::<SessionTable>(&key(root))? else {
+    let root_key = key(root);
+    let Some(row) = store.get::<SessionTable>(&root_key)? else {
         return Ok(None);
     };
-    if row.parent_id.is_some() {
+    if row.parent_id.is_some() || (has_coordination && project_work_open(store, &root_key)?) {
         return Ok(None);
     }
     let family = store.family(root)?;
     Ok((!exempt(store, &family, cutoff, &active())?).then_some(family))
+}
+
+fn project_work_open<R: ReadStore + ?Sized>(store: &mut R, root: &[u8]) -> Result<bool, Error> {
+    let group = if let Some(master) = store
+        .index_range::<GroupTable>("coordination_group_master_idx", prefixed(root, 1))?
+        .pop()
+    {
+        master.record.id
+    } else if let Some(member) = store
+        .index_range::<MemberTable>("coordination_member_session_idx", prefixed(root, 1))?
+        .pop()
+    {
+        member.record.group_id
+    } else {
+        return Ok(false);
+    };
+    let Some(work) = store.get::<resources::KvTable>(&crate::coordination::work_key(&group))?
+    else {
+        return Ok(false);
+    };
+    let JsonValue::Object(fields) = work.value.value() else {
+        return Ok(false);
+    };
+    Ok(fields.get(&"open".into()) == Some(&JsonValue::Bool(true)))
 }
 
 fn exempt<R: ReadStore + ?Sized>(

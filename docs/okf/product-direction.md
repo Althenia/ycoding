@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T11:44:12Z'
+  at: '2026-12-14T00:28:31Z'
 verified: []
 ---
 
@@ -76,6 +76,8 @@ Subagents are durable background child Sessions that preserve explicit agent sel
 A YCoding Project has one Master, and each member Session is owned by the Master or by one of its subagents acting as a Supervisor.[^product-dir]
 
 Project ownership uses recorded ownership, dependency waits, and task receipts, and there are no lease controls.[^product-dir]
+
+The Master tracks one-time assignments, standing responsibilities and explicit recurring checks from chat. Members perform Board tasks; the Master checks results against the requested outcome. Follow-up needs the local runtime, not an open client.[^product-dir]
 
 ## Compatibility and Provider Efficiency
 

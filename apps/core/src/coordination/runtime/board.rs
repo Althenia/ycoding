@@ -97,12 +97,7 @@ impl Runtime {
         let group = self.0.coordination.get(group_id)?;
         let scope = scope(&group);
         let index = self.0.sessions.index_snapshot()?;
-        let journal = index
-            .boards
-            .0
-            .get(group_id.as_lossless())
-            .and_then(Option::as_deref)
-            .ok_or_else(|| Error::refused("Project Board projection unavailable"))?;
+        let journal = index.boards.for_work(group_id)?;
         let snapshot = self.0.coordination.client().snapshot()?;
         let members = ycoding_store::coordination::members(&snapshot, group_id.as_lossless())?;
         let owners = members
@@ -698,15 +693,23 @@ impl Runtime {
 pub(crate) struct Boards(CowBTreeMap<LosslessString, Option<Arc<BoardView>>>);
 
 #[derive(Clone, Default)]
-struct BoardView {
+pub(super) struct BoardView {
+    pub(super) successes: CowBTreeMap<i64, session_message::Id>,
     tasks: CowBTreeMap<i64, (Arc<c::BoardTask>, bool)>,
     positions: CowBTreeMap<session_message::Id, i64>,
     owners: BTreeMap<session::Id, Option<session::Id>>,
     handoffs: CowBTreeMap<i64, Arc<c::BoardHandoff>>,
-    last: Option<i64>,
+    pub(super) last: Option<i64>,
 }
 
 impl Boards {
+    pub(super) fn for_work(&self, id: &c::GroupId) -> Result<&BoardView, Error> {
+        self.0
+            .get(id.as_lossless())
+            .and_then(Option::as_deref)
+            .ok_or_else(|| Error::refused("Project Board projection unavailable"))
+    }
+
     pub(crate) fn tracks(kind: &str) -> bool {
         matches!(
             kind,
@@ -759,6 +762,14 @@ impl Boards {
 }
 
 impl BoardView {
+    pub(super) fn task(&self, id: &str) -> Result<(i64, &c::BoardTask), Error> {
+        let id = session_message::Id::new(id)?;
+        self.positions
+            .get(&id)
+            .and_then(|seq| self.tasks.get(seq).map(|(task, _)| (*seq, task.as_ref())))
+            .ok_or_else(|| Error::refused("Unknown task in this Project"))
+    }
+
     fn load(
         &mut self,
         snapshot: &Snapshot,
@@ -808,6 +819,9 @@ impl BoardView {
                     } else {
                         let task = Arc::make_mut(task);
                         task.state = object.field("state")?;
+                        if task.state == c::TaskState::Completed {
+                            self.successes.insert(event.seq, id);
+                        }
                         task.result = object.optional("result")?;
                     }
                 }

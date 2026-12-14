@@ -61,6 +61,12 @@ Desktop starts its own private runtime or attaches to the shared one. Use **Sett
 > [!WARNING]
 > While a machine's remote connection is on, the signed-in owner can reach every existing and future Session on that machine. Connect only machines and accounts you trust.
 
+### Give a Project ongoing work
+
+Open **Projects**, choose a Project and tell its Master what you want and how to check it. For example: “Every hour, check the documentation links and report any broken targets with their source files.” For a one-time result, leave out the interval. For a standing responsibility, ask for a recheck after successful Board work.
+
+Ask in the same chat what’s due or blocked. To revisit a closed item, give the Master its work ID and ask what evidence it checked. You can change priorities or stop tracking an item. If you also want running work stopped, say so explicitly. The runtime must be running to follow up. Missed intervals count as one check. Interrupting the Master pauses the Project across restarts until you message it again.
+
 ## How it fits together
 
 ```text

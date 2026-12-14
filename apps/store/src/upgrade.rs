@@ -53,6 +53,7 @@ pub enum Predecessor {
     ActiveTranscript,
     SessionDiagnostics,
     ReadProjections,
+    WorkArchive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +157,7 @@ fn upgrade_open(
             | Predecessor::ActiveTranscript
             | Predecessor::SessionDiagnostics
             | Predecessor::ReadProjections
+            | Predecessor::WorkArchive
     ) && decimal::current_layout(&read)?
     {
         None
@@ -170,13 +172,16 @@ fn upgrade_open(
             | Predecessor::ActiveTranscript
             | Predecessor::SessionDiagnostics
             | Predecessor::ReadProjections
+            | Predecessor::WorkArchive
             | Predecessor::BeforeUsageFacts
     ) && (decimals.is_some()
         || (current
             && matches!(
                 &pruned,
                 Pruned::Predecessor {
-                    predecessor: Predecessor::SessionDiagnostics | Predecessor::ReadProjections,
+                    predecessor: Predecessor::SessionDiagnostics
+                        | Predecessor::ReadProjections
+                        | Predecessor::WorkArchive,
                     decimals: Some(_)
                 }
             ))) {
@@ -274,7 +279,9 @@ fn repair_prune_migration(
         if recovered_catalog.version != target.version || plan.is_some() {
             if matches!(
                 recovered,
-                Predecessor::ActiveTranscript | Predecessor::SessionDiagnostics
+                Predecessor::ActiveTranscript
+                    | Predecessor::SessionDiagnostics
+                    | Predecessor::ReadProjections
             ) && (recovered != predecessor
                 || (plan.is_none()
                     && copy == backup::catalog_upgrade_path(path, recovered_catalog.version)))
@@ -390,7 +397,9 @@ impl Pruned {
         }
         let intermediate = matches!(
             predecessor,
-            Predecessor::ActiveTranscript | Predecessor::SessionDiagnostics
+            Predecessor::ActiveTranscript
+                | Predecessor::SessionDiagnostics
+                | Predecessor::ReadProjections
         );
         let prior = if intermediate {
             prune_upgrade_copy(&backup, catalog.version)?
@@ -506,7 +515,8 @@ impl Predecessor {
             | Self::ProviderQuota
             | Self::ActiveTranscript
             | Self::SessionDiagnostics
-            | Self::ReadProjections => backup::catalog_upgrade_path(database, target_version),
+            | Self::ReadProjections
+            | Self::WorkArchive => backup::catalog_upgrade_path(database, target_version),
             Self::BeforeAnalytics
             | Self::BeforeIncidents
             | Self::BeforeMcpEvents
@@ -527,6 +537,9 @@ impl Predecessor {
     fn pinned(manifest: &[u8]) -> Option<Self> {
         let target = native::catalog(DatabaseKind::Core);
         if manifest == target.manifest() {
+            return Some(Self::WorkArchive);
+        }
+        if manifest == Catalog::new(10, read_projections_tables()).manifest() {
             return Some(Self::ReadProjections);
         }
         if manifest == Catalog::new(9, session_diagnostics_tables()).manifest() {
@@ -612,7 +625,8 @@ impl Predecessor {
             Self::ProviderQuota => return Ok(Catalog::new(7, provider_quota_tables())),
             Self::ActiveTranscript => return Ok(Catalog::new(8, active_transcript_tables())),
             Self::SessionDiagnostics => return Ok(Catalog::new(9, session_diagnostics_tables())),
-            Self::ReadProjections => return Ok(native::catalog(DatabaseKind::Core)),
+            Self::ReadProjections => return Ok(Catalog::new(10, read_projections_tables())),
+            Self::WorkArchive => return Ok(native::catalog(DatabaseKind::Core)),
         };
         let artifacts = !matches!(
             self,
@@ -655,7 +669,8 @@ impl Predecessor {
 
     fn converter(self, table: &str) -> Option<Convert> {
         match self {
-            Self::ReadProjections
+            Self::WorkArchive
+            | Self::ReadProjections
             | Self::SessionDiagnostics
             | Self::ActiveTranscript
             | Self::ProviderQuota
@@ -708,7 +723,8 @@ impl Predecessor {
             | Self::ProviderQuota
             | Self::ActiveTranscript
             | Self::SessionDiagnostics
-            | Self::ReadProjections => false,
+            | Self::ReadProjections
+            | Self::WorkArchive => false,
         }
     }
 }
@@ -726,11 +742,22 @@ pub fn before_read_projections(mut table: TableDeclaration) -> TableDeclaration 
     table
 }
 
-fn session_diagnostics_tables() -> &'static [TableDeclaration] {
+fn read_projections_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
         native::catalog(DatabaseKind::Core)
             .tables()
+            .iter()
+            .copied()
+            .filter(|table| table.name != crate::coordination::WorkArchiveTable::NAME)
+            .collect()
+    })
+}
+
+fn session_diagnostics_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        read_projections_tables()
             .iter()
             .copied()
             .filter(|table| !projections::ADDED.contains(&table.name))
@@ -1796,6 +1823,10 @@ mod mcp_events_tests {
             .copied()
             .chain(added_since_usage())
             .chain(super::projections::ADDED)
+            .chain([
+                "coordination_work_archive",
+                "coordination_work_archive_task_idx",
+            ])
             .collect::<Vec<_>>();
         assert_eq!(after.len(), before.len() + added.len() - removed.len());
         for name in added {
@@ -2114,6 +2145,7 @@ mod mcp_events_tests {
             Predecessor::ActiveTranscript,
             Predecessor::SessionDiagnostics,
             Predecessor::ReadProjections,
+            Predecessor::WorkArchive,
         ] {
             for table in target().tables() {
                 assert!(

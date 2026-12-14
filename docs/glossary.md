@@ -58,6 +58,7 @@ One definition per term, with the page that specifies it. Source uses these word
 | Subagent | A managed child Session that a parent launches in the background. | [Runtime](./runtime.md#subagents) |
 | TeamView | The bounded view of a Session's direct children that the runtime gives the parent. | [Runtime](./runtime.md#subagents) |
 | Project | A coordination group of root Sessions under one Master. Its ID starts with `cgrp_`. A repository Project ID is a different thing: it places a Session. | [Projects](../specs/coordination.md) |
+| Project work | An outcome the Master tracks across Board tasks: a one-time assignment, a standing responsibility or a scheduled routine. The acceptance check belongs to the outcome; the task link belongs to the attempt. | [Tracked Project work](../specs/coordination.md#tracked-project-work) |
 | Master | The one coordinating root Session of a Project. | [Architecture](./architecture.md#projects) |
 | Supervisor | A managed subagent of the Master that is recorded as a member's owner. | [Architecture](./architecture.md#projects) |
 | Executor | Any Session in a Project that is not the Master and owns no member: a member, a descendant of one, or a Master's subagent that owns nothing. | [Architecture](./architecture.md#projects) |

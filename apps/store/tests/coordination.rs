@@ -1,7 +1,7 @@
 use ycoding_schema::{LosslessString, parse_json};
 use ycoding_store::{
     Error, KeyPart, Metadata, Options, Store, TableSpec,
-    coordination::{self, Group, GroupTable, Member, MemberTable},
+    coordination::{self, Group, GroupTable, Member, MemberTable, WorkArchive, WorkArchiveTable},
     native::{self, DatabaseKind},
     project, session, tuple_key,
 };
@@ -253,11 +253,105 @@ fn stored_put_retains_archived_sessions_and_checks_foreign_keys() {
 }
 
 #[test]
+fn archived_work_is_unique_by_group_and_task_and_cascades_across_pages() {
+    fn archive(group: &str, work: &str, task: Option<&str>) -> WorkArchive {
+        WorkArchive {
+            group_id: group.into(),
+            work_id: work.into(),
+            task_id: task.map(Into::into),
+            value: session::Document::new(parse_json(r#"{"status":"completed"}"#).unwrap())
+                .unwrap(),
+        }
+    }
+    let store = store();
+    let task_index = "coordination_work_archive_task_idx";
+    let task_key = |group: &str| {
+        tuple_key(&[
+            KeyPart::String(&group.into()),
+            KeyPart::String(&"task".into()),
+        ])
+    };
+    store
+        .submit(|tx| {
+            for (id, master) in [("cgrp_a", "ses_master"), ("cgrp_ab", "ses_other")] {
+                GroupTable::insert(tx, &group(id, master))?;
+                WorkArchiveTable::insert(tx, &archive(id, "work", Some("task")))?;
+            }
+            for i in 0..129 {
+                WorkArchiveTable::insert(tx, &archive("cgrp_a", &format!("work_{i}"), None))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(
+        matches!(store.submit(|tx| WorkArchiveTable::insert(tx, &archive("cgrp_a", "duplicate", Some("task")))).unwrap().wait(),
+        Err(Error::UniqueViolation { index }) if index == task_index)
+    );
+    store
+        .submit(|tx| coordination::remove_session(tx, &"ses_master".into()))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let survivor = archive("cgrp_ab", "work", Some("task"));
+    assert_eq!(
+        snapshot
+            .scan::<WorkArchiveTable>(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 2)
+            .unwrap(),
+        vec![survivor.clone()]
+    );
+    assert!(
+        snapshot
+            .index::<WorkArchiveTable>(task_index, &task_key("cgrp_a"), None, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        snapshot
+            .index::<WorkArchiveTable>(task_index, &task_key("cgrp_ab"), None, 1)
+            .unwrap(),
+        vec![survivor]
+    );
+    drop(snapshot);
+    assert!(
+        store
+            .submit(|tx| coordination::delete(tx, &"cgrp_ab".into()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<WorkArchiveTable>(&tuple_key(&[
+                KeyPart::String(&"cgrp_ab".into()),
+                KeyPart::String(&"work".into())
+            ]))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn cleanup_matches_cascade_and_set_null_without_touching_group_version_or_events() {
     let store = store();
     store
         .submit(|tx| {
             GroupTable::insert(tx, &group("cgrp_doomed", "ses_master"))?;
+            for group in ["cgrp_doomed", "cgrp_survives"] {
+                ycoding_store::resources::KvTable::insert(
+                    tx,
+                    &ycoding_store::resources::Kv {
+                        key: format!("coordination.work.{group}").into(),
+                        value: session::Document::new(parse_json(r#"{"open":true}"#).unwrap())?,
+                        time_created: 1,
+                        time_updated: 1,
+                    },
+                )?;
+            }
             GroupTable::insert(tx, &group("cgrp_survives", "ses_other"))?;
             MemberTable::insert(tx, &member("cgrp_doomed", "ses_member", Some("ses_owner")))?;
             MemberTable::insert(
@@ -270,7 +364,18 @@ fn cleanup_matches_cascade_and_set_null_without_touching_group_version_or_events
                     .owner_session_id
                     .is_none()
             );
-            coordination::remove_session(tx, &"ses_master".into())
+            coordination::remove_session(tx, &"ses_master".into())?;
+            assert!(
+                tx.get::<ycoding_store::resources::KvTable>(&key("coordination.work.cgrp_doomed"))?
+                    .is_none()
+            );
+            assert!(
+                tx.get::<ycoding_store::resources::KvTable>(&key(
+                    "coordination.work.cgrp_survives"
+                ))?
+                .is_some()
+            );
+            Ok(())
         })
         .unwrap()
         .wait()

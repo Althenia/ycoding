@@ -59,6 +59,7 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "usage_cell_backfill",
     "coordination_group",
     "coordination_member",
+    "coordination_work_archive",
     "usage_fact",
     "usage_fact_backfill",
     "consumer_cursor",
@@ -588,14 +589,130 @@ fn strip_origin(path: &Path) {
     strip_legacy_task(path);
 }
 
+fn v10_tables() -> impl Iterator<Item = TableDeclaration> {
+    target()
+        .tables()
+        .iter()
+        .copied()
+        .filter(|table| table.name != "coordination_work_archive")
+}
+
+#[test]
+fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let previous = Catalog::new(10, v10_tables().collect::<Vec<_>>().leak());
+    assert_eq!(previous.tables().len(), 72);
+    let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+    seed(&store);
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    prune_setting(&path);
+    let before = dump(&path);
+    let history = backup::path(&path);
+    let history_before = dump(&history);
+    let marker = std::fs::read(backup::marker(&path)).unwrap();
+    assert_ne!(before["kv"], history_before["kv"]);
+    assert_eq!(
+        metadata_value(&before, "catalog_version"),
+        10u64.to_be_bytes()
+    );
+    assert_eq!(before["session"].len(), SESSIONS + 2);
+    assert_eq!(before["session_task"].len(), 1);
+
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::ReadProjections)
+    );
+    let after = dump(&path);
+    assert_eq!(
+        metadata_value(&after, "catalog_version"),
+        11u64.to_be_bytes()
+    );
+    assert!(after["coordination_work_archive"].is_empty());
+    assert!(after["coordination_work_archive_task_idx"].is_empty());
+    for (name, rows) in &before {
+        if name != "storage_metadata" {
+            assert_eq!(after.get(name), Some(rows), "{name}");
+        }
+    }
+    assert!(matches!(
+        Store::open(&path, Options::core(), previous),
+        Err(ycoding_store::Error::Incompatible("table catalog mismatch"))
+    ));
+    assert_eq!(dump(&path), after);
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let copy = versioned_copy(&path, 11);
+    let history_copy = versioned_copy(&history, 11);
+    assert_eq!(dump(&copy), before);
+    assert_eq!(dump(&history_copy), history_before);
+    let history_after = dump(&history);
+    for table in ["session", "session_task"] {
+        assert_eq!(history_after[table], after[table]);
+        assert_eq!(history_before[table], before[table]);
+    }
+    let check = |file: &Path, catalog: Catalog| {
+        let store = Store::open(file, Options::core(), catalog).unwrap();
+        assert_eq!(store.metadata(), &identity());
+        assert_eq!(store.catalog().version, catalog.version);
+        assert_eq!(
+            store
+                .prepare_pruning(NOW + 1, |_| panic!("must reuse the existing backup"))
+                .unwrap(),
+            backup::Status::Ready
+        );
+        let snapshot = store.snapshot().unwrap();
+        let child = session_row("ses_child", Some("ses_root"));
+        let key = session::SessionTable::primary_key(&child);
+        assert_eq!(
+            snapshot.get::<session::SessionTable>(&key).unwrap(),
+            Some(child)
+        );
+        assert_eq!(
+            snapshot.get::<session::TaskTable>(&key).unwrap(),
+            Some(task())
+        );
+        drop(snapshot);
+        store.shutdown().unwrap();
+    };
+    check(&path, target());
+    let family = || {
+        [
+            &path,
+            &history,
+            &backup::marker(&path),
+            &copy,
+            &history_copy,
+        ]
+        .map(|file| std::fs::read(file).unwrap())
+    };
+    let upgraded = family();
+    let rollback = Directory::new();
+    let restored = rollback.database();
+    let restored_history = backup::path(&restored);
+    place(&copy, &restored);
+    place(&history_copy, &restored_history);
+    std::fs::write(backup::marker(&restored), &marker).unwrap();
+    check(&restored, previous);
+    assert_eq!(dump(&restored), before);
+    assert_eq!(dump(&restored_history), history_before);
+    assert_eq!(std::fs::read(backup::marker(&restored)).unwrap(), marker);
+    assert!(!versioned_copy(&restored, 11).exists());
+    assert!(!versioned_copy(&restored_history, 11).exists());
+    assert!(
+        family() == upgraded,
+        "restore changed the upgraded family or rollback copies"
+    );
+}
+
 #[test]
 fn isolated_collection_upgrade_preserves_v9_rows_and_projects_only_current_items() {
     let directory = Directory::new();
     let path = directory.database();
-    let tables = target()
-        .tables()
-        .iter()
-        .copied()
+    let tables = v10_tables()
         .filter(|table| {
             !matches!(
                 table.name,
@@ -722,10 +839,7 @@ fn isolated_collection_upgrade_preserves_v9_rows_and_projects_only_current_items
 fn diagnostics_upgrade_prepares_existing_requests_and_messages_once() {
     let directory = Directory::new();
     let path = directory.database();
-    let previous = target()
-        .tables()
-        .iter()
-        .copied()
+    let previous = v10_tables()
         .filter(|table| {
             !matches!(
                 table.name,
@@ -797,10 +911,7 @@ fn diagnostics_upgrade_prepares_existing_requests_and_messages_once() {
 fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
     let directory = Directory::new();
     let path = directory.database();
-    let previous = target()
-        .tables()
-        .iter()
-        .copied()
+    let previous = v10_tables()
         .filter(|table| !table.name.starts_with("session_transcript_"))
         .filter(|table| !table.name.starts_with("session_diagnostic_"))
         .filter(|table| {
@@ -892,8 +1003,8 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 10);
-    assert_eq!(current.tables().len(), 72);
+    assert_eq!(current.version, 11);
+    assert_eq!(current.tables().len(), 73);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -920,6 +1031,7 @@ fn the_current_catalog_registers_new_usage_tables_only_in_core() {
         "coordination_group_updated_idx",
         "coordination_member_session_idx",
         "coordination_member_owner_idx",
+        "coordination_work_archive_task_idx",
     ] {
         assert!(added_since_usage().contains(&name), "{name}");
     }
@@ -1023,7 +1135,11 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
         Outcome::Upgraded(Predecessor::BeforeUsage)
     );
     let after = dump(&path);
-    for name in ["coordination_group", "coordination_member"] {
+    for name in [
+        "coordination_group",
+        "coordination_member",
+        "coordination_work_archive",
+    ] {
         assert!(
             after[name].is_empty(),
             "{name} must not be reconstructed from historical events"
@@ -1352,10 +1468,7 @@ fn transcript_predecessor(version: u64) -> Catalog {
     Catalog::new(
         version,
         Box::leak(
-            target()
-                .tables()
-                .iter()
-                .copied()
+            v10_tables()
                 .filter(|table| {
                     !table.name.starts_with("session_diagnostic_")
                         && !matches!(
@@ -2555,6 +2668,8 @@ fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
         if matches!(
             name.as_str(),
             "storage_metadata"
+                | "coordination_work_archive"
+                | "coordination_work_archive_task_idx"
                 | "session_collection_page"
                 | "session_attachment_reference"
                 | "session_message_captured_idx"
@@ -2803,7 +2918,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 72);
+    assert_eq!(names.len(), 73);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

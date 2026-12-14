@@ -548,7 +548,10 @@ impl Worker {
                 true
             });
         }
-        let retry = durable && drain_durable_facts(&runtime, &stopped).await.is_err();
+        let retry = durable
+            && drain_durable_facts(&runtime, &stopped, &notify, None)
+                .await
+                .is_err();
         let task = ycoding_core::exec::spawn(drive(
             runtime, feed, subscriber, notify, stopped, durable, retry,
         ));
@@ -602,8 +605,14 @@ async fn ensure_durable_consumer(
     }
 }
 
-async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>) -> Result<(), ()> {
+async fn drain_durable_facts(
+    runtime: &Runtime,
+    stopped: &watch::Receiver<bool>,
+    notify: &WaitQueue,
+    review_at: Option<Instant>,
+) -> Result<(), ()> {
     use ycoding_core::ycoding_store::{Error as StoreError, analytics::facts};
+    let mut high_water = None;
     loop {
         if *stopped.borrow() {
             return Ok(());
@@ -681,6 +690,14 @@ async fn drain_durable_facts(runtime: &Runtime, stopped: &watch::Receiver<bool>)
         if target != batch.last_sequence {
             return Err(());
         }
+        if target >= *high_water.get_or_insert(batch.position.high_water)
+            || review_at.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if target < batch.position.high_water {
+                notify.wake();
+            }
+            return Ok(());
+        }
         ycoding_core::exec::yield_now().await;
     }
 }
@@ -695,35 +712,37 @@ async fn drive(
     retry: bool,
 ) {
     const MIN_RETRY: Duration = Duration::from_millis(250);
+    const WORK_INTERVAL: Duration = Duration::from_secs(30);
     let mut backoff = MIN_RETRY;
     let mut retry_at = retry.then(|| Instant::now() + backoff);
+    let mut review_at = Instant::now();
     loop {
         if *stopped.borrow() {
             return;
         }
-        let stopped_wait = std::pin::pin!(stopped.changed());
-        let deadline = retry_at;
-        let notify_wait = std::pin::pin!(async {
-            if let Some(deadline) = deadline {
-                let _ = ycoding_core::exec::timeout(
-                    deadline.saturating_duration_since(Instant::now()),
-                    notify.wait(),
-                )
-                .await;
-            } else {
-                let _ = notify.wait().await;
+        if Instant::now() >= review_at {
+            if runtime.review_work(crate::ids::now_millis()).await.is_err() {
+                tracing::error!("Project work review failed");
             }
-        });
-        if matches!(
-            futures_util::future::select(stopped_wait, notify_wait).await,
-            futures_util::future::Either::Left(_)
-        ) {
-            return;
+            review_at = Instant::now() + WORK_INTERVAL;
+            continue;
+        }
+        let stopped_wait = std::pin::pin!(stopped.changed());
+        let deadline = retry_at.map_or(review_at, |retry| retry.min(review_at));
+        let notify_wait = std::pin::pin!(ycoding_core::exec::timeout_at(deadline, notify.wait()));
+        match futures_util::future::select(stopped_wait, notify_wait).await {
+            futures_util::future::Either::Left(_) => return,
+            futures_util::future::Either::Right((Err(_), _)) if deadline == review_at => continue,
+            futures_util::future::Either::Right(_) => {}
         }
         let mut overflowed = false;
         loop {
             if *stopped.borrow() {
                 return;
+            }
+            if Instant::now() >= review_at {
+                notify.wake();
+                break;
             }
             match subscriber.next() {
                 Ok(Some(item)) => {
@@ -752,7 +771,10 @@ async fn drive(
             && !*stopped.borrow()
             && retry_at.is_none_or(|deadline| Instant::now() >= deadline)
         {
-            if drain_durable_facts(&runtime, &stopped).await.is_err() {
+            if drain_durable_facts(&runtime, &stopped, &notify, Some(review_at))
+                .await
+                .is_err()
+            {
                 retry_at = Some(Instant::now() + backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             } else {

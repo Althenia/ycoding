@@ -1,4 +1,4 @@
-use super::{GroupTable, Member, MemberTable, codec::key};
+use super::{GroupTable, Member, MemberTable, WorkArchiveTable, codec::key};
 use crate::{Error, Snapshot, TableSpec, Write};
 use std::ops::Bound;
 use ycoding_schema::LosslessString;
@@ -60,6 +60,10 @@ pub fn delete(tx: &mut Write<'_>, group: &LosslessString) -> Result<bool, Error>
     for member in members_in(tx, group)? {
         tx.delete::<MemberTable>(&MemberTable::primary_key(&member))?;
     }
+    if tx.registered::<WorkArchiveTable>() {
+        crate::session::remove_primary_prefix::<WorkArchiveTable>(tx, &key(group))?;
+    }
+    crate::resources::remove_kv(tx, &super::work_name(group))?;
     tx.delete::<GroupTable>(&key(group))
 }
 

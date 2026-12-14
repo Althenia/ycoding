@@ -687,6 +687,93 @@ async fn keeps_exempt_families() {
 }
 
 #[compio::test]
+async fn keeps_project_families_until_paused_work_closes() {
+    use ycoding_store::coordination::{Group, GroupTable, Member, MemberTable};
+
+    const WORK: &str = "coordination.work.cgrp_retention";
+    let store = store();
+    for (id, parent) in [
+        ("ses_master", None),
+        ("ses_member", None),
+        ("ses_child", Some("ses_member")),
+        ("ses_unrelated", None),
+    ] {
+        seed(
+            &store,
+            Seed {
+                id,
+                parent,
+                updated: OLD,
+                ..Seed::default()
+            },
+        );
+    }
+    store
+        .submit(|tx| {
+            GroupTable::insert(
+                tx,
+                &Group {
+                    id: "cgrp_retention".into(),
+                    name: "Retention".into(),
+                    revision: 1,
+                    master_session_id: "ses_master".into(),
+                    concurrency: None,
+                    delegated_decisions: None,
+                    time_created: OLD,
+                    time_updated: OLD,
+                },
+            )?;
+            MemberTable::insert(
+                tx,
+                &Member {
+                    group_id: "cgrp_retention".into(),
+                    session_id: "ses_member".into(),
+                    owner_session_id: None,
+                },
+            )?;
+            resources::set_kv(
+                tx,
+                &"coordination.paused.cgrp_retention".into(),
+                &tables::Document::new(json("true"))?,
+                OLD,
+            )?;
+            resources::set_kv(
+                tx,
+                &WORK.into(),
+                &tables::Document::new(json(r#"{"open":true,"items":[{"status":"paused"}]}"#))?,
+                OLD,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let set = Active::default();
+    assert_eq!(cleanup(&store, 7, &set).await, 1);
+    removed(&store, "ses_unrelated");
+    for session in ["ses_master", "ses_member", "ses_child"] {
+        kept(&store, session);
+    }
+
+    store
+        .submit(|tx| {
+            resources::set_kv(
+                tx,
+                &WORK.into(),
+                &tables::Document::new(json(r#"{"open":false,"items":[{"status":"completed"}]}"#))?,
+                NOW,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(cleanup(&store, 7, &set).await, 3);
+    for session in ["ses_master", "ses_member", "ses_child"] {
+        removed(&store, session);
+    }
+}
+
+#[compio::test]
 async fn idle_retention_seals_backup_only_for_an_eligible_family() {
     use ycoding_store::backup;
 

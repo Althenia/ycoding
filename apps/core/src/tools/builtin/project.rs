@@ -44,6 +44,7 @@ impl Tool for Project {
                 .ok_or_else(|| Failure::Defect("Project runtime is not bound".into()))?;
             let caller = &context.session_id;
             let value = match operation {
+                Input::Work => runtime.work(caller, &value).await.map_err(failure)?,
                 Input::List => flatten(
                     "list",
                     runtime.roster(caller).await.map_err(failure)?.encode(),
@@ -252,6 +253,7 @@ impl Tool for Project {
     }
 }
 enum Input {
+    Work,
     List,
     Inspect(runtime::InspectInput),
     Send(runtime::SendInput, Option<runtime::TaskOptions>),
@@ -279,6 +281,11 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
         .tag(
             "action",
             &[
+                "work",
+                "track",
+                "link",
+                "resolve",
+                "prioritize",
                 "list",
                 "inspect",
                 "send",
@@ -298,6 +305,7 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
         .as_str()
         .ok_or_else(|| Failure::message("Invalid project operation"))?;
     let allowed: &[&str] = match action {
+        "work" | "track" | "link" | "resolve" | "prioritize" => return Ok(Input::Work),
         "list" => &["action"],
         "inspect" => &["action", "sessionID", "requestID"],
         "send" => &[
@@ -581,6 +589,65 @@ fn failure(error: Error) -> Failure {
 mod tests {
     use super::*;
     use ycoding_schema::parse_json;
+
+    #[test]
+    fn master_work_actions_are_advertised_and_decode() {
+        use serde_json::json;
+
+        let definition: serde_json::Value =
+            serde_json::from_str(include_str!("project.tool.json")).unwrap();
+        let schema = jsonschema::validator_for(&definition["inputSchema"]).unwrap();
+        let mut track = json!({"action":"track","workID":"api_v2-1","kind":"assignment","objective":"Restore exports","acceptance":"CSV opens"});
+        for value in [
+            json!({"action":"work"}),
+            json!({"action":"work","workID":"audit"}),
+            track.clone(),
+            json!({"action":"track","workID":"health","kind":"responsibility","objective":"Keep API healthy","acceptance":"Probe passes","priority":5}),
+            json!({"action":"track","workID":"audit","kind":"routine","objective":"Audit exports","acceptance":"CSV opens","intervalMinutes":5,"firstDueAt":1}),
+            json!({"action":"link","workID":"audit","revision":1,"taskID":"msg_audit"}),
+            json!({"action":"prioritize","workID":"audit","revision":2,"priority":1}),
+            json!({"action":"resolve","workID":"audit","revision":3,"outcome":"blocked","evidence":"Access denied"}),
+            json!({"action":"resolve","workID":"audit","revision":3,"outcome":"verified","taskID":"msg_audit","evidence":"Opened export.csv; headers match the three expected columns"}),
+        ] {
+            assert!(schema.is_valid(&value), "not advertised: {value}");
+            assert!(
+                matches!(
+                    input(&parse_json(&value.to_string()).unwrap()),
+                    Ok(Input::Work)
+                ),
+                "{value}"
+            );
+        }
+        track["intervalMinutes"] = json!(5);
+        assert!(!schema.is_valid(&track));
+        track["kind"] = json!("routine");
+        track["intervalMinutes"] = json!(525600);
+        assert!(schema.is_valid(&track));
+        for minutes in [4, 525601] {
+            track["intervalMinutes"] = json!(minutes);
+            assert!(!schema.is_valid(&track));
+        }
+        track.as_object_mut().unwrap().remove("intervalMinutes");
+        assert!(!schema.is_valid(&track));
+        for outcome in ["blocked", "rework", "cancelled"] {
+            let mut resolution = json!({"action":"resolve","workID":"audit","revision":1,"outcome":outcome,"evidence":"The export format changed"});
+            assert!(schema.is_valid(&resolution));
+            resolution["taskID"] = json!("msg_audit");
+            assert!(!schema.is_valid(&resolution));
+        }
+        for value in [
+            json!({"action":"work","sessionID":"ses_member"}),
+            json!({"action":"work","workID":"bad slug"}),
+            json!({"action":"link","workID":"bad slug","revision":1,"taskID":"msg_audit"}),
+            json!({"action":"link","workID":"audit","revision":0,"taskID":"msg_audit"}),
+            json!({"action":"prioritize","workID":"audit","revision":1,"priority":6}),
+            json!({"action":"resolve","workID":"audit","revision":1,"outcome":"verified","evidence":"Compared CSV headers"}),
+            json!({"action":"resolve","workID":"audit","revision":1,"outcome":"verified","taskID":"msg_audit","evidence":" "}),
+        ] {
+            assert!(!schema.is_valid(&value), "unexpectedly advertised: {value}");
+        }
+    }
+
     #[test]
     fn every_action_decodes_and_unknown_fields_never_reach_runtime() {
         for text in [

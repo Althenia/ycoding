@@ -236,7 +236,7 @@ fn catalog_version(dump: &Dump) -> Option<Vec<u8>> {
 }
 
 fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
-    assert_eq!(common::retained(before) + 36, after.len());
+    assert_eq!(common::retained(before) + 38, after.len());
     for (name, rows) in before {
         if common::removed(name) {
             assert!(!after.contains_key(name), "{name}");
@@ -273,7 +273,7 @@ fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
                     };
                     assert_eq!(find(before), find(after), "{key}");
                 }
-                assert_eq!(catalog_version(after), Some(10u64.to_be_bytes().to_vec()));
+                assert_eq!(catalog_version(after), Some(11u64.to_be_bytes().to_vec()));
             }
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
@@ -296,7 +296,7 @@ fn stored_manifest(catalog: Catalog) -> Vec<u8> {
 
 #[test]
 fn the_scope_catalog_is_a_new_version_over_the_same_tables() {
-    assert_eq!(target().version, 10);
+    assert_eq!(target().version, 11);
     assert_eq!(
         predecessor().tables(),
         common::predecessor_tables(target().tables())

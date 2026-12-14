@@ -109,7 +109,9 @@ pub fn with_removed(tables: &[TableDeclaration]) -> Vec<TableDeclaration> {
         .filter(|table| {
             !matches!(
                 table.name,
-                "session_collection_page" | "session_attachment_reference"
+                "session_collection_page"
+                    | "session_attachment_reference"
+                    | "coordination_work_archive"
             )
         })
         .map(super::before_read_projections)
@@ -146,7 +148,9 @@ pub fn v5_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
         .filter(|table| {
             !matches!(
                 table.name,
-                "session_collection_page" | "session_attachment_reference"
+                "session_collection_page"
+                    | "session_attachment_reference"
+                    | "coordination_work_archive"
             ) && !USAGE_VIEWS.contains(&table.name)
                 && !table.name.starts_with("session_transcript_")
                 && !table.name.starts_with("session_diagnostic_")

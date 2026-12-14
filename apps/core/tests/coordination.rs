@@ -485,22 +485,22 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
         (
             Role::Master,
             false,
-            "1d176a55b1da7f40b37cc627c7f67873563f05ff45431faa8e0e43751bc3aec9",
+            "613ab266789defe93f85e9ddef39aa82859c0c830ecba5008266a182a86bbf43",
         ),
         (
             Role::Master,
             true,
-            "1d176a55b1da7f40b37cc627c7f67873563f05ff45431faa8e0e43751bc3aec9",
+            "613ab266789defe93f85e9ddef39aa82859c0c830ecba5008266a182a86bbf43",
         ),
         (
             Role::Supervisor,
             false,
-            "5b03702922d0348ea87fd08bf0a83c9d08c548a29b925e5c8fec4efe7c5e7bb6",
+            "60aefbba3f51803c2e928f4f3203fb14ef4200606804eed37ff13d9f7e131472",
         ),
         (
             Role::Supervisor,
             true,
-            "5b03702922d0348ea87fd08bf0a83c9d08c548a29b925e5c8fec4efe7c5e7bb6",
+            "60aefbba3f51803c2e928f4f3203fb14ef4200606804eed37ff13d9f7e131472",
         ),
         (
             Role::Executor,
@@ -520,6 +520,43 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
             panic!()
         };
         let initial = (source.initial)(&value).unwrap();
+        for directive in [
+            "For a new outcome use `project track` with a stable workID",
+            "Use `project work` with workID to look up one open or archived item",
+            "pass its reserved `checkTaskID` verbatim to the supervisor",
+            "Never infer a schedule or extra authority.",
+            "Use that ID as taskID with `project link`.",
+            "Treat missed intervals as one occurrence.",
+            "verified only when the current linked task succeeded and you independently confirmed the outcome",
+            "Inspect the artifact or read back the target state yourself",
+            "record what you compared and what you observed",
+            "For verified, include the exact `taskID` of the linked task in review",
+            "use rework to clear the link",
+            "Apply priority changes with `project prioritize`",
+            "This does not stop running tools: route the requested stop through the recorded owner",
+        ] {
+            assert_eq!(
+                initial.as_str().unwrap().contains(directive),
+                role == Role::Master,
+                "{role:?}: {directive}"
+            );
+        }
+        assert_eq!(
+            initial
+                .as_str()
+                .unwrap()
+                .contains("Return its `messageID` to the Master with the workID"),
+            role == Role::Supervisor,
+            "{role:?}"
+        );
+        assert_eq!(
+            initial
+                .as_str()
+                .unwrap()
+                .contains("use `checkTaskID` verbatim as `messageID`"),
+            role == Role::Supervisor,
+            "{role:?}"
+        );
         assert_eq!(digest(&initial), expected, "{role:?}, {coordinating}");
         assert_eq!((source.changed)(&value, &value).unwrap(), initial);
         if role == Role::Executor {

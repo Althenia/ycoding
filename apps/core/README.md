@@ -1652,6 +1652,16 @@ returned from the settlement.
 the newest receipt of each root Session in ascending Session ID order after
 `after`, with `next` set to the last Session ID when more remain.
 
+### Tracked Project work
+
+`src/coordination/runtime/work.rs` handles the Master-only actions in the
+[Project contract](../../specs/coordination.md#tracked-project-work). It checks
+item revisions and reads the current Board projection under the ownership
+fence. Closing an item archives it atomically with the open-list update.
+`work` looks up archived items by `workID` without listing the archive.
+`src/coordination/runtime/work_wake.rs` reconciles synthetic review notices
+against the Master inbox. A promoted notice is delivery, not verification.
+
 ### Session retention
 
 `session::retention::days(&Configuration)` reads `session_retention.days` from
@@ -1673,6 +1683,10 @@ when the root has gained a parent or any member:
 - has an unconsumed pending input;
 - is returned by `active`; or
 - is the fork source of a Session outside the family.
+
+`project_work_open` also exempts the Master and current member families of a
+Project with open work, paused or not. The sweep checks this before backup
+and again in the deletion transaction (`tests/session_retention.rs`).
 
 A deleted family publishes `session.deleted.2` for each member, children first,
 through the same cascade as `Service::remove`, then removes each member's event

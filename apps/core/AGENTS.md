@@ -19,7 +19,7 @@ It does not own wire shapes (`apps/schema`, `protocol/ycoding/v5`), storage engi
 | `src/tools` | Registry, built-in tools, Code Mode, policy services ([guide](./src/tools/AGENTS.md)). |
 | `src/lsp` | Language server catalog, process service and protocol client behind the `lsp` tool ([guide](./src/lsp/AGENTS.md)). |
 | `src/process` | Guardrail classification and review ([guide](./src/process/AGENTS.md)). |
-| `src/coordination` | Local Projects: roles, ownership, Board ([guide](./src/coordination/AGENTS.md)). |
+| `src/coordination` | Local Projects: roles, ownership, Board, tracked work and Master review notices ([guide](./src/coordination/AGENTS.md)). |
 | `src/platform` | Filesystem, shell, PTY, git, browser, computer ([guide](./src/platform/AGENTS.md)). |
 | `src/extension` | Process-extension host and plugins ([guide](./src/extension/AGENTS.md)). |
 | `src/event_feed` | In-process event fan-out ([guide](./src/event_feed/AGENTS.md)). |
