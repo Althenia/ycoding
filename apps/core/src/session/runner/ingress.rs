@@ -228,22 +228,24 @@ impl Local {
         let observed = instructions::read(&sources)
             .await
             .map_err(|error| IngressError::Invalid(error.to_string()))?;
-        let id = id.clone();
-        self.read_ingress(move |local| {
-            let store = &local.0.services.store;
-            let state = read(&store.client.snapshot()?, &id)?;
-            let keys = instruction_assembly::observation(&id, observed, state.as_ref())
-                .map_err(|error| IngressError::Invalid(error.to_string()))?
-                .current
-                .0
-                .iter()
-                .filter_map(|(key, _)| {
-                    instruction::Key::decode(&JsonValue::String(key.clone())).ok()
-                })
-                .collect::<Vec<_>>();
-            Ok(store.skills(&id, &keys)?)
-        })
-        .await
+        let owner = id.clone();
+        let keys = self
+            .read_ingress(move |local| {
+                let store = &local.0.services.store;
+                let state = read(&store.client.snapshot()?, &owner)?;
+                let keys = instruction_assembly::observation(&owner, observed, state.as_ref())
+                    .map_err(|error| IngressError::Invalid(error.to_string()))?
+                    .current
+                    .0
+                    .iter()
+                    .filter_map(|(key, _)| {
+                        instruction::Key::decode(&JsonValue::String(key.clone())).ok()
+                    })
+                    .collect::<Vec<_>>();
+                Ok(keys)
+            })
+            .await?;
+        Ok(services.store.skills_async(id, &keys).await?)
     }
     pub async fn load_skill(
         &self,
@@ -290,7 +292,10 @@ impl Local {
         ));
         let _guard = lock.lock().await;
         if self
-            .read_session(id, |store, id| Ok(store.skills(id, &[])?))
+            .0
+            .services
+            .store
+            .skills_async(id, &[])
             .await?
             .iter()
             .any(|status| {

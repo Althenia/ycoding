@@ -1,25 +1,44 @@
+mod history;
+mod windows;
+
+use crate::session::cow_btree::CowBTreeMap;
 use crate::session::store::projection::{self, Projection};
+use history::History;
 use std::{
+    borrow::Cow,
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::BTreeMap,
     ops::Bound,
     sync::Arc,
+    time::{Duration, Instant},
 };
+use windows::{Ranked, Windows};
 use ycoding_schema::LosslessString;
 use ycoding_store::{
     Client, Error, KeyPart, Snapshot, TableSpec,
     model_incident::{
-        BUCKET_MILLIS, BucketTable, IncidentTable, KIND_ESCALATED, KIND_FALLBACK, PointTable,
-        Rollup, RollupTable,
+        BUCKET_MILLIS, BucketTable, KIND_ESCALATED, KIND_FALLBACK, PointTable, Rollup, RollupTable,
     },
     tuple_key,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Window {
+    pub(super) from: i64,
+    pub(super) to: Option<i64>,
+    pub(super) by_agent: bool,
+}
 
 type Group = (LosslessString, LosslessString, Option<LosslessString>);
 type Rank = (Reverse<i64>, Reverse<i64>);
 type Page = (usize, Vec<(Group, Counts)>);
 
 const PAGE_LIMIT: usize = 512;
+const RANK_TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Error = Error::Domain {
+    kind: "projection_recovering",
+    message: "Incident report preparation timed out",
+};
 
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Counts {
@@ -47,39 +66,28 @@ impl Counts {
         self.last = self.last.max(time);
     }
 
-    fn add_bucket(&mut self, fallbacks: i64, escalated: i64, rejected: i64, last: i64) {
-        self.fallbacks += fallbacks;
-        self.escalated += escalated;
-        self.rejected += rejected;
-        self.last = self.last.max(last);
+    fn merge(&mut self, other: Counts) {
+        self.fallbacks += other.fallbacks;
+        self.escalated += other.escalated;
+        self.rejected += other.rejected;
+        self.last = self.last.max(other.last);
     }
+}
+
+fn group_bytes(group: &Group) -> usize {
+    size_of::<Group>()
+        + 2 * size_of::<usize>()
+        + group.0.heap_bytes()
+        + group.1.heap_bytes()
+        + group.2.as_ref().map_or(0, LosslessString::heap_bytes)
 }
 
 #[derive(Clone, Default)]
 struct Groups {
-    counts: BTreeMap<Arc<Group>, Counts>,
-    ranked: BTreeMap<(Rank, Arc<Group>), Counts>,
+    ranked: CowBTreeMap<(Rank, Arc<Group>), Counts>,
 }
 
 impl Groups {
-    fn set(&mut self, group: Group, counts: Counts) -> Arc<Group> {
-        let key = self
-            .counts
-            .get_key_value(&group)
-            .map_or_else(|| Arc::new(group), |(key, _)| key.clone());
-        if let Some(previous) = self.counts.insert(key.clone(), counts) {
-            self.ranked.remove(&(previous.rank(), key.clone()));
-        }
-        self.ranked.insert((counts.rank(), key.clone()), counts);
-        key
-    }
-
-    fn remove(&mut self, key: &Arc<Group>) {
-        if let Some(previous) = self.counts.remove(key) {
-            self.ranked.remove(&(previous.rank(), key.clone()));
-        }
-    }
-
     fn page(&self, offset: usize, limit: usize) -> Page {
         let rows = self
             .ranked
@@ -94,7 +102,9 @@ impl Groups {
 
 #[derive(Clone, Default)]
 pub(super) struct Index {
-    keys: BTreeMap<Vec<u8>, (bool, Arc<Group>)>,
+    keys: CowBTreeMap<Arc<[u8]>, (Rank, Arc<Group>)>,
+    history: History,
+    cache: Windows,
     models: Groups,
     agents: Groups,
 }
@@ -105,9 +115,8 @@ impl Index {
         INDEXES.attach(client)
     }
 
-    pub(super) fn page(&self, by_agent: bool, offset: usize, limit: usize) -> Page {
-        let groups = if by_agent { &self.agents } else { &self.models };
-        groups.page(offset, limit)
+    fn groups(&self, by_agent: bool) -> &Groups {
+        if by_agent { &self.agents } else { &self.models }
     }
 
     fn upsert(&mut self, key: Vec<u8>, row: Rollup) {
@@ -124,8 +133,9 @@ impl Index {
         } else {
             &mut self.models
         };
-        let group = groups.set(group, counts);
-        self.keys.insert(key, (by_agent, group));
+        let rank = (counts.rank(), Arc::new(group));
+        groups.ranked.insert(rank.clone(), counts);
+        self.keys.insert(key.into(), rank);
     }
 }
 
@@ -134,7 +144,16 @@ impl projection::Index for Index {
     const KEY: &'static str = RollupTable::NAME;
 
     fn observes(tables: &[&str]) -> bool {
-        tables.contains(&RollupTable::NAME) || tables.contains(&IncidentTable::NAME)
+        tables.contains(&Self::SOURCE) || tables.contains(&PointTable::NAME)
+    }
+
+    fn change_key<'a>(name: &str, key: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        let tag = match name {
+            Self::KEY => 0,
+            PointTable::NAME => 1,
+            _ => return None,
+        };
+        Some(Cow::Owned([&[tag][..], key].concat()))
     }
 
     fn reload_without_keys() -> bool {
@@ -143,6 +162,7 @@ impl projection::Index for Index {
 
     fn load(snapshot: &Snapshot) -> Result<Self, Error> {
         let mut index = Self::default();
+        index.history.load(snapshot)?;
         let mut after: Option<Vec<u8>> = None;
         loop {
             let page = match snapshot.scan::<RollupTable>(
@@ -167,13 +187,20 @@ impl projection::Index for Index {
     }
 
     fn update(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<(), Error> {
-        if let Some((by_agent, group)) = self.keys.remove(key) {
-            let groups = if by_agent {
+        let Some((&tag, key)) = key.split_first() else {
+            return Err(Error::Incompatible("empty incident projection key"));
+        };
+        if tag == 1 {
+            return self.history.update(snapshot, key);
+        }
+        if let Some(rank) = self.keys.remove(key) {
+            let (_, group) = &rank;
+            let groups = if group.2.is_some() {
                 &mut self.agents
             } else {
                 &mut self.models
             };
-            groups.remove(&group);
+            groups.ranked.remove(&rank);
         }
         match snapshot.get::<RollupTable>(key) {
             Ok(Some(row)) => self.upsert(key.to_vec(), row),
@@ -184,171 +211,150 @@ impl projection::Index for Index {
     }
 }
 
-pub(super) fn query_range(
-    snapshot: &Snapshot,
-    by_agent: bool,
-    from: i64,
-    to: Option<i64>,
-    offset: usize,
-    limit: usize,
-) -> Result<Page, Error> {
-    if to.is_some_and(|end| end <= from) {
-        return Ok((0, Vec::new()));
+impl Index {
+    fn rank(
+        &self,
+        client: &ycoding_store::WeakClient,
+        window: Window,
+        deadline: Instant,
+    ) -> Result<Ranked, Error> {
+        if Instant::now() >= deadline {
+            return Err(TIMEOUT);
+        }
+        client.ensure_open()?;
+        let Window { from, to, by_agent } = window;
+        if from == 0 && to.is_none() {
+            return Ok(self
+                .groups(by_agent)
+                .ranked
+                .iter()
+                .map(|((_, key), counts)| (key.clone(), *counts))
+                .collect());
+        }
+        let mut rows: Vec<_> = if self.history.covers(from) {
+            let mut rows: Vec<(Arc<Group>, Counts)> = Vec::new();
+            for (group, timeline) in &self.history.groups {
+                let counts = timeline.range(from, to);
+                if counts.total() == 0 {
+                    continue;
+                }
+                if by_agent {
+                    rows.push((group.clone(), counts));
+                    continue;
+                }
+                if let Some((model, previous)) = rows.last_mut()
+                    && model.0 == group.0
+                    && model.1 == group.1
+                {
+                    previous.merge(counts);
+                    continue;
+                }
+                rows.push((Arc::new((group.0.clone(), group.1.clone(), None)), counts));
+            }
+            rows
+        } else {
+            let client = client.upgrade().ok_or(Error::Closed)?;
+            let totals = Archive {
+                snapshot: client.snapshot()?,
+                deadline,
+                by_agent,
+                totals: BTreeMap::new(),
+            }
+            .range(from, to)?;
+            totals
+                .into_iter()
+                .map(|(group, counts)| (Arc::new(group), counts))
+                .collect()
+        };
+        rows.sort_unstable_by(|(a, ac), (b, bc)| ac.rank().cmp(&bc.rank()).then_with(|| a.cmp(b)));
+        Ok(rows.into())
     }
-    let mut totals = BTreeMap::<Group, Counts>::new();
-    let first_full_bucket = if from % BUCKET_MILLIS == 0 {
-        from / BUCKET_MILLIS
-    } else {
-        from.div_euclid(BUCKET_MILLIS).saturating_add(1)
-    };
-    let first_full_ms = first_full_bucket.checked_mul(BUCKET_MILLIS);
-    match (to, first_full_ms) {
-        (Some(end), Some(full_ms)) if end <= full_ms => {
-            scan_points(snapshot, from, Some(end), by_agent, &mut totals)?;
-        }
-        (Some(end), Some(full_ms)) => {
-            let end_bucket = end.div_euclid(BUCKET_MILLIS);
-            let end_bucket_ms = end_bucket.saturating_mul(BUCKET_MILLIS);
-            if from < full_ms {
-                scan_points(snapshot, from, Some(full_ms), by_agent, &mut totals)?;
-            }
-            if first_full_bucket < end_bucket {
-                scan_buckets(
-                    snapshot,
-                    first_full_bucket,
-                    Some(end_bucket),
-                    by_agent,
-                    &mut totals,
-                )?;
-            }
-            if end_bucket_ms < end {
-                scan_points(snapshot, end_bucket_ms, Some(end), by_agent, &mut totals)?;
-            }
-        }
-        (Some(end), None) => {
-            scan_points(snapshot, from, Some(end), by_agent, &mut totals)?;
-        }
-        (None, Some(full_ms)) => {
-            if from < full_ms {
-                scan_points(snapshot, from, Some(full_ms), by_agent, &mut totals)?;
-            }
-            scan_buckets(snapshot, first_full_bucket, None, by_agent, &mut totals)?;
-        }
-        (None, None) => {
-            scan_points(snapshot, from, None, by_agent, &mut totals)?;
-        }
-    }
-    Ok(paginate(totals, offset, limit))
 }
 
-fn scan_points(
-    snapshot: &Snapshot,
-    from: i64,
-    to: Option<i64>,
+struct Archive {
+    snapshot: Snapshot,
+    deadline: Instant,
     by_agent: bool,
-    totals: &mut BTreeMap<Group, Counts>,
-) -> Result<(), Error> {
-    let lower_key = tuple_key(&[KeyPart::I64(from)]);
-    let upper_key = to.map(|end| tuple_key(&[KeyPart::I64(end)]));
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let lower = match &after {
-            Some(key) => Bound::Excluded(key.as_slice()),
-            None => Bound::Included(lower_key.as_slice()),
-        };
-        let upper = upper_key
-            .as_deref()
-            .map_or(Bound::Unbounded, Bound::Excluded);
-        let page = match snapshot.scan::<PointTable>(lower, upper, PAGE_LIMIT) {
-            Ok(page) => page,
-            Err(Error::UnregisteredTable(_)) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let done = page.len() < PAGE_LIMIT;
-        after = page.last().map(PointTable::primary_key);
-        for point in page {
-            let group = (
+    totals: BTreeMap<Group, Counts>,
+}
+
+impl Archive {
+    fn range(mut self, from: i64, to: Option<i64>) -> Result<BTreeMap<Group, Counts>, Error> {
+        let first = from.div_euclid(BUCKET_MILLIS) + i64::from(from % BUCKET_MILLIS != 0);
+        let last = to.map(|end| end / BUCKET_MILLIS);
+        if let Some(start) = first.checked_mul(BUCKET_MILLIS)
+            && last.is_none_or(|end| first < end)
+        {
+            if from < start {
+                self.points(from, Some(start))?;
+            }
+            self.scan::<BucketTable>(first, last, |bucket, by_agent| {
+                let key = (
+                    bucket.provider_id,
+                    bucket.model_id,
+                    by_agent.then_some(bucket.agent),
+                );
+                let counts = Counts {
+                    fallbacks: bucket.fallbacks,
+                    escalated: bucket.escalated,
+                    rejected: bucket.rejected,
+                    last: bucket.last,
+                };
+                (key, counts)
+            })?;
+            if let Some(end) = to
+                && end % BUCKET_MILLIS != 0
+            {
+                self.points(end - end % BUCKET_MILLIS, Some(end))?;
+            }
+        } else {
+            self.points(from, to)?;
+        }
+        Ok(self.totals)
+    }
+
+    fn points(&mut self, from: i64, to: Option<i64>) -> Result<(), Error> {
+        self.scan::<PointTable>(from, to, |point, by_agent| {
+            let key = (
                 point.provider_id,
                 point.model_id,
                 by_agent.then_some(point.agent),
             );
-            totals
-                .entry(group)
-                .or_default()
-                .add_point(point.kind, point.time_created);
-        }
-        if done {
-            return Ok(());
-        }
+            let mut counts = Counts::default();
+            counts.add_point(point.kind, point.time_created);
+            (key, counts)
+        })
     }
-}
 
-fn scan_buckets(
-    snapshot: &Snapshot,
-    from_bucket: i64,
-    to_bucket: Option<i64>,
-    by_agent: bool,
-    totals: &mut BTreeMap<Group, Counts>,
-) -> Result<(), Error> {
-    let lower_key = tuple_key(&[KeyPart::I64(from_bucket)]);
-    let upper_key = to_bucket.map(|end| tuple_key(&[KeyPart::I64(end)]));
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let lower = match &after {
-            Some(key) => Bound::Excluded(key.as_slice()),
-            None => Bound::Included(lower_key.as_slice()),
-        };
-        let upper = upper_key
-            .as_deref()
-            .map_or(Bound::Unbounded, Bound::Excluded);
-        let page = match snapshot.scan::<BucketTable>(lower, upper, PAGE_LIMIT) {
-            Ok(page) => page,
-            Err(Error::UnregisteredTable(_)) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let done = page.len() < PAGE_LIMIT;
-        after = page.last().map(BucketTable::primary_key);
-        for bucket in page {
-            let group = (
-                bucket.provider_id,
-                bucket.model_id,
-                by_agent.then_some(bucket.agent),
-            );
-            totals.entry(group).or_default().add_bucket(
-                bucket.fallbacks,
-                bucket.escalated,
-                bucket.rejected,
-                bucket.last,
-            );
-        }
-        if done {
-            return Ok(());
+    fn scan<T: TableSpec>(
+        &mut self,
+        from: i64,
+        to: Option<i64>,
+        row: impl Fn(T::Record, bool) -> (Group, Counts),
+    ) -> Result<(), Error> {
+        let lower_key = tuple_key(&[KeyPart::I64(from)]);
+        let upper_key = to.map(|end| tuple_key(&[KeyPart::I64(end)]));
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            if Instant::now() >= self.deadline {
+                return Err(TIMEOUT);
+            }
+            let lower = after
+                .as_deref()
+                .map_or(Bound::Included(lower_key.as_slice()), Bound::Excluded);
+            let upper = upper_key
+                .as_deref()
+                .map_or(Bound::Unbounded, Bound::Excluded);
+            let page = self.snapshot.scan::<T>(lower, upper, PAGE_LIMIT)?;
+            let done = page.len() < PAGE_LIMIT;
+            after = page.last().map(T::primary_key);
+            for record in page {
+                let (key, counts) = row(record, self.by_agent);
+                self.totals.entry(key).or_default().merge(counts);
+            }
+            if done {
+                return Ok(());
+            }
         }
     }
-}
-
-fn paginate(totals: BTreeMap<Group, Counts>, offset: usize, limit: usize) -> Page {
-    let total = totals.len();
-    if offset >= total {
-        return (total, Vec::new());
-    }
-    let end = offset.saturating_add(limit);
-    let mut best = BinaryHeap::new();
-    for (group, counts) in totals {
-        let row = (counts.rank(), group, counts);
-        if best.len() < end {
-            best.push(row);
-        } else if let Some(mut worst) = best.peek_mut()
-            && row < *worst
-        {
-            *worst = row;
-        }
-    }
-    let mut rows = Vec::with_capacity(best.len().saturating_sub(offset));
-    while best.len() > offset {
-        let (_, key, counts) = best.pop().expect("nonempty page");
-        rows.push((key, counts));
-    }
-    rows.reverse();
-    (total, rows)
 }

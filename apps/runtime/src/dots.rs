@@ -1224,42 +1224,53 @@ impl native::Backend for Backend {
             let mut transitions = Vec::new();
             let mut locations = Vec::new();
             loop {
-                let family = crate::handlers::removal_family(self.locations.client(), &root)
-                    .await
-                    .map_err(|_| access::Error::Unavailable)?;
-                let Some(member) = family.into_iter().find(|member| !members.contains(member))
-                else {
-                    break;
-                };
-                transitions.push(
+                let family = crate::handlers::removal_family(
+                    self.locations.client(),
+                    &self.sessions,
+                    &root,
+                    members.is_empty(),
+                )
+                .await
+                .map_err(|_| access::Error::Unavailable)?;
+                let before = members.len();
+                for member in family {
+                    if !members.insert(member.clone()) {
+                        continue;
+                    }
+                    transitions.push(
+                        self.execution
+                            .transition(&member)
+                            .await
+                            .map_err(|_| access::Error::Unavailable)?,
+                    );
                     self.execution
-                        .transition(&member)
+                        .request_interrupt(&member)
+                        .map_err(|_| access::Error::Unavailable)?;
+                    self.execution.await_idle(&member).await;
+                    self.locations
+                        .cancel_session(&member)
                         .await
-                        .map_err(|_| access::Error::Unavailable)?,
-                );
-                self.execution
-                    .request_interrupt(&member)
-                    .map_err(|_| access::Error::Unavailable)?;
-                self.execution.await_idle(&member).await;
-                self.locations
-                    .cancel_session(&member)
-                    .await
-                    .map_err(|_| access::Error::Unavailable)?;
-                let info = self
-                    .sessions
-                    .get(&member)
-                    .map_err(|_| access::Error::Unavailable)?
-                    .ok_or(access::Error::Unavailable)?;
-                if let Ok(held) = self.locations.loaded_location(
-                    info.location.directory.as_lossless(),
-                    info.location
-                        .workspace_id
-                        .as_ref()
-                        .map(|id| id.as_lossless()),
-                ) {
-                    locations.push(held);
+                        .map_err(|_| access::Error::Unavailable)?;
+                    let info = self
+                        .sessions
+                        .get_cached_async(&member)
+                        .await
+                        .map_err(|_| access::Error::Unavailable)?
+                        .ok_or(access::Error::Unavailable)?;
+                    if let Ok(held) = self.locations.loaded_location(
+                        info.info.location.directory.as_lossless(),
+                        info.info
+                            .location
+                            .workspace_id
+                            .as_ref()
+                            .map(|id| id.as_lossless()),
+                    ) {
+                        locations.push(held);
+                    }
                 }
-                members.insert(member);
+                if members.len() == before {
+                    break;
+                }
             }
             admission
                 .validate(&self.sessions, Some(&root))

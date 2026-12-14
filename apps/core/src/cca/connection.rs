@@ -20,7 +20,7 @@ use super::{
     http::{BodyDelta, Emit, HttpHandler, HttpOutcome, HttpRequestContext, HttpRequestParams},
     policy::{SandboxAccess, SandboxPolicy, parse_path_uri, within},
     signal::HandlerContext,
-    transcript::{WriteOperation, WriteRecord},
+    transcript::{Record, RecordKind, WriteOperation, WriteRecord},
     value::{LosslessString, Value},
 };
 use std::{
@@ -412,12 +412,12 @@ impl Connection {
         }
     }
     fn record_write(
-        active: &ActiveScope,
+        recorder: Option<Box<dyn Record>>,
         operation: WriteOperation,
         path: String,
         destination: Option<String>,
     ) {
-        active.record(|recorder| {
+        if let Some(recorder) = recorder {
             recorder.write(WriteRecord {
                 operation,
                 path,
@@ -425,8 +425,8 @@ impl Connection {
                 bytes: None,
                 before: None,
                 after: None,
-            })
-        });
+            });
+        }
     }
 
     pub async fn create_directory(
@@ -436,9 +436,10 @@ impl Connection {
     ) -> Result<(), ExecutorError> {
         refusing(async {
             let (active, handlers) = self.scoped(ctx, params.sandbox.as_ref()).await?;
+            let recorder = active.recorder(RecordKind::Operation, &ctx.signal).await?;
             handlers.create_directory(params.clone(), ctx).await?;
             Self::record_write(
-                &active,
+                recorder,
                 WriteOperation::CreateDirectory,
                 native_path(&params.path),
                 None,
@@ -542,6 +543,17 @@ impl Connection {
         ctx: &HandlerContext,
     ) -> Result<(), ExecutorError> {
         refusing(async {
+            let active = self
+                .0
+                .handles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&params.handle_id)
+                .map(|handle| handle.active.clone());
+            let recorder = match active {
+                Some(active) => active.recorder(RecordKind::Operation, &ctx.signal).await?,
+                None => None,
+            };
             self.owner(&params.handle_id, ctx)
                 .await?
                 .close_handle(params.clone(), ctx)
@@ -552,20 +564,16 @@ impl Connection {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&params.handle_id);
-            if let Some(handle) = handle {
+            if let (Some(handle), Some(recorder)) = (handle, recorder) {
                 match handle.mode {
-                    OpenMode::Read => handle
-                        .active
-                        .record(|recorder| recorder.read(&handle.path, handle.bytes)),
-                    OpenMode::Replace => handle.active.record(|recorder| {
-                        recorder.write(WriteRecord {
-                            operation: WriteOperation::Write,
-                            path: handle.path.clone(),
-                            destination: None,
-                            bytes: Some(handle.bytes),
-                            before: handle.before.clone(),
-                            after: handle.sequential.then(|| handle.blocks.clone()),
-                        })
+                    OpenMode::Read => recorder.read(&handle.path, handle.bytes),
+                    OpenMode::Replace => recorder.write(WriteRecord {
+                        operation: WriteOperation::Write,
+                        path: handle.path,
+                        destination: None,
+                        bytes: Some(handle.bytes),
+                        before: handle.before,
+                        after: handle.sequential.then_some(handle.blocks),
                     }),
                 }
             }
@@ -591,9 +599,10 @@ impl Connection {
     ) -> Result<(), ExecutorError> {
         refusing(async {
             let (active, handlers) = self.scoped(ctx, params.sandbox.as_ref()).await?;
+            let recorder = active.recorder(RecordKind::Operation, &ctx.signal).await?;
             handlers.remove(params.clone(), ctx).await?;
             Self::record_write(
-                &active,
+                recorder,
                 WriteOperation::Remove,
                 native_path(&params.path),
                 None,
@@ -609,9 +618,10 @@ impl Connection {
     ) -> Result<(), ExecutorError> {
         refusing(async {
             let (active, handlers) = self.scoped(ctx, params.sandbox.as_ref()).await?;
+            let recorder = active.recorder(RecordKind::Operation, &ctx.signal).await?;
             handlers.copy(params.clone(), ctx).await?;
             Self::record_write(
-                &active,
+                recorder,
                 WriteOperation::Copy,
                 native_path(&params.source_path),
                 Some(native_path(&params.destination_path)),
@@ -652,28 +662,37 @@ impl Connection {
             let status: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
             let (method, url) = (params.method.clone(), params.url.clone());
             let record = {
-                let active = active.clone();
+                let transcript = active.scope.transcript();
                 move |status: Option<u16>, bytes: u64| {
-                    active.record(|recorder| recorder.http(&method, &url, status, bytes))
+                    let transcript = transcript.clone();
+                    let (method, url) = (method.clone(), url.clone());
+                    async move {
+                        if let Some(transcript) = transcript {
+                            match transcript.reserve(RecordKind::Operation).await {
+                                Ok(recorder) => recorder.http(&method, &url, status, bytes),
+                                Err(_) => tracing::warn!("CCA HTTP transcript unavailable"),
+                            }
+                        }
+                    }
                 }
             };
             let wrapped: Emit = {
-                let (streamed, status, record, emit) = (
-                    streamed.clone(),
-                    status.clone(),
-                    record.clone(),
-                    emit.clone(),
-                );
+                let (status, record) = (status.clone(), record.clone());
                 Arc::new(move |delta: BodyDelta| {
                     let total = streamed.fetch_add(delta.delta.len() as u64, Ordering::AcqRel)
                         + delta.delta.len() as u64;
-                    if delta.done {
-                        record(
-                            *status.lock().unwrap_or_else(|error| error.into_inner()),
-                            total,
-                        );
+                    if !delta.done {
+                        return emit(delta);
                     }
-                    emit(delta)
+                    let recording = record(
+                        *status.lock().unwrap_or_else(|error| error.into_inner()),
+                        total,
+                    );
+                    let emit = emit.clone();
+                    Box::pin(async move {
+                        recording.await;
+                        emit(delta).await
+                    })
                 })
             };
             let outcome = handler
@@ -689,7 +708,7 @@ impl Connection {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     if error.code != -32001 {
-                        record(None, 0);
+                        record(None, 0).await;
                     }
                     return Err(error);
                 }
@@ -700,7 +719,8 @@ impl Connection {
                 record(
                     Some(outcome.response.status),
                     outcome.response.body.len() as u64,
-                );
+                )
+                .await;
             }
             Ok(outcome)
         })

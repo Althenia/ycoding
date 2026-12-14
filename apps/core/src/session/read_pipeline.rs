@@ -716,6 +716,35 @@ mod tests {
     }
 
     #[test]
+    fn removed_session_retires_query_slots_before_late_fills() {
+        let store = store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let other = session::Id::new("ses_other").unwrap();
+        let state = &service.pipeline.state;
+        let survivor = state.todos.slot(&other);
+        let late = state.todos.slot(&id);
+        state.pending.slot(&id);
+        state.current_diagnostics.slot(&id);
+        state.step_diagnostics.slot(&id);
+        state.accounts.slot(&id);
+        state.skills.slot(&id);
+        store
+            .submit(|tx| rows::delete(tx, &"ses_one".into()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        state.todos.admit(&id, &late, 1024);
+        assert!(!state.todos.entries.load().contains_key(&id));
+        assert!(!state.pending.entries.load().contains_key(&id));
+        assert!(!state.current_diagnostics.entries.load().contains_key(&id));
+        assert!(!state.step_diagnostics.entries.load().contains_key(&id));
+        assert!(!state.accounts.entries.load().contains_key(&id));
+        assert!(!state.skills.entries.load().contains_key(&id));
+        assert!(Arc::ptr_eq(&state.todos.slot(&other), &survivor));
+    }
+
+    #[test]
     fn cqrs_cache_admission_charges_the_current_slot_once_and_evicts_by_bytes() {
         let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
         let a = session::Id::new("ses_a").unwrap();
@@ -1908,6 +1937,25 @@ impl<T: Send + Sync + 'static> Cache<T> {
         }
     }
 
+    fn retire(&self, owners: &Owners) {
+        if owners.all {
+            self.entries.store(Arc::default());
+            return;
+        }
+        self.entries.rcu(|current| {
+            let mut next = None;
+            for id in &owners.ids {
+                if let Ok(id) = session::Id::new(id.clone())
+                    && current.contains_key(&id)
+                {
+                    next.get_or_insert_with(|| current.as_ref().clone())
+                        .remove(&id);
+                }
+            }
+            next.map_or_else(|| current.clone(), Arc::new)
+        });
+    }
+
     fn invalidate(&self, keys: &HashSet<LosslessString>, all: bool) {
         if !all && keys.is_empty() {
             return;
@@ -2124,7 +2172,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
             .get_or_try_init_blocking(|| {
                 let rows = if operations::recording() {
                     let statement = client.read_statement(usize::MAX);
-                    let result = (self.load)(&statement.client().snapshot()?, id);
+                    let result = (self.load)(&statement.client().projection_snapshot()?, id);
                     operations::record(
                         Metric::SessionViewStoreRows,
                         statement.usage().rows as u64,
@@ -2136,7 +2184,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
                     );
                     result?
                 } else {
-                    (self.load)(&client.snapshot()?, id)?
+                    (self.load)(&client.projection_snapshot()?, id)?
                 };
                 self.admit(id, slot, (self.weight)(&rows));
                 Ok(Arc::new(rows))
@@ -2549,6 +2597,23 @@ impl State {
     }
 
     fn invalidate_queries(&self, tables: &[&'static str], keys: &[(&'static str, Vec<u8>)]) {
+        if tables.contains(&SessionTable::NAME) {
+            let mut retired = Owners::default();
+            retired.observe(SessionTable::NAME, keys);
+            if !retired.all
+                && let Ok(snapshot) = self.index.snapshot()
+            {
+                retired.ids.retain(|id| snapshot.get(id).is_none());
+            }
+            if retired.all || !retired.ids.is_empty() {
+                self.pending.retire(&retired);
+                self.todos.retire(&retired);
+                self.current_diagnostics.retire(&retired);
+                self.step_diagnostics.retire(&retired);
+                self.skills.retire(&retired);
+                self.accounts.retire(&retired);
+            }
+        }
         self.invalidate_skills(tables, keys);
         let mut owners = Owners::default();
         if tables.contains(&RequestTable::NAME) {

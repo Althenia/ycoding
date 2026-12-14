@@ -64,11 +64,15 @@ function createStoreHarness(options: StoreHarnessOptions = {}) {
   const flushMicrotasks = async (rounds = 8) => {
     for (let index = 0; index < rounds; index += 1) await Promise.resolve()
   }
-  const advance = async (ms: number) => {
+  const advance = async (ms: number, limit = Infinity) => {
     const end = clock.now + ms
-    for (;;) {
-      const next = tasks.filter((task) => !task.cancelled && task.at <= end).sort((left, right) => left.at - right.at)[0]
+    let callbacks = 0
+    while (callbacks < limit) {
+      const next = tasks
+        .filter((task) => !task.cancelled && task.at <= end)
+        .sort((left, right) => left.at - right.at)[0]
       if (!next) break
+      callbacks += 1
       next.cancelled = true
       clock.now = next.at
       next.callback()
@@ -76,6 +80,7 @@ function createStoreHarness(options: StoreHarnessOptions = {}) {
     }
     clock.now = end
     await flushMicrotasks()
+    return callbacks
   }
 
   const connections: FakeConnection[] = []
@@ -275,6 +280,7 @@ function createStoreHarness(options: StoreHarnessOptions = {}) {
     openDevice,
     sessionPayload,
     advance,
+    deadlines: () => tasks.filter((task) => !task.cancelled).map((task) => task.at),
     flushMicrotasks,
   }
 }
@@ -282,6 +288,157 @@ function createStoreHarness(options: StoreHarnessOptions = {}) {
 function notice(id: string, sessionID: string, createdAt = 1_000): RemoteNotice {
   return { id, category: "agent-completed", sessionID, createdAt }
 }
+
+function holdTitleReads() {
+  const reads: { id: string; signal: AbortSignal; reply: Deferred<RemoteRequestOutcome> }[] = []
+  const h = createStoreHarness({
+    request: (call) => {
+      if (call.operation !== "session.get") return undefined
+      const id = call.request.sessionID
+      const signal = call.request.signal
+      if (!id || !signal || call.request.timeoutMs !== 5_000) throw new Error("Unexpected title request")
+      const reply = deferred<RemoteRequestOutcome>()
+      reads.push({ id, signal, reply })
+      return reply.promise
+    },
+  })
+  const add = (conn: FakeConnection, index: number, count = 1) => {
+    const notices = Array.from({ length: count }, (_, i) => notice(`ntc_${index + i}`, `ses_${index + i}`, index + i))
+    conn.emitNotice({ type: "notice.added", notices, total: index + count })
+  }
+  const fail = async (index: number) => {
+    reads[index]!.reply.resolve({ status: "unavailable", reason: "in-flight-limit" })
+    await h.flushMicrotasks()
+  }
+  return { ...h, reads, add, fail }
+}
+
+describe("notification title scheduler", () => {
+  test("parks a due retry behind eight occupied slots and serves it before later arrivals", async () => {
+    const h = holdTitleReads()
+    try {
+      const conn = await h.openDevice()
+      h.add(conn, 0)
+      await h.fail(0)
+      expect(h.deadlines()).toEqual([6_000])
+      h.add(conn, 1, 8)
+      expect(h.reads).toHaveLength(9)
+      expect(await h.advance(5_000, 100)).toBe(0)
+      expect(h.deadlines()).toEqual([])
+      h.add(conn, 9)
+      expect(h.reads).toHaveLength(9)
+      const first = h.reads[1]!
+      first.reply.resolve(h.sessionPayload(first.id, "Done"))
+      await h.flushMicrotasks()
+      expect(h.reads.slice(9).map((read) => read.id)).toEqual(["ses_0"])
+      await h.fail(9)
+      expect(h.reads[10]?.id).toBe("ses_9")
+      expect(h.deadlines()).toEqual([])
+      conn.emitNotice({ type: "notice.removed", ids: ["ntc_9"], total: 9 })
+      expect(h.deadlines()).toEqual([16_000])
+      expect(await h.advance(10_000)).toBe(1)
+      expect(h.reads.slice(11).map((read) => read.id)).toEqual(["ses_0"])
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("hands cancelled slots to waiting sessions in arrival order and ignores stale results", async () => {
+    const h = holdTitleReads()
+    try {
+      const conn = await h.openDevice()
+      h.add(conn, 1, 8)
+      h.add(conn, 9)
+      h.add(conn, 10)
+      conn.emitNotice({ type: "notice.added", notices: [notice("ntc_11", "ses_9", 11)], total: 11 })
+      expect(h.reads).toHaveLength(8)
+      const first = h.reads[0]!
+      conn.emitNotice({ type: "notice.removed", ids: [`ntc_${first.id.slice(4)}`], total: 10 })
+      expect(first.signal.aborted).toBe(true)
+      expect(h.reads[8]?.id).toBe("ses_9")
+      first.reply.reject(new Error("cancelled"))
+      await h.flushMicrotasks()
+      expect(h.reads).toHaveLength(9)
+      h.add(conn, 12)
+      h.reads[8]!.reply.resolve(h.sessionPayload("ses_9", "Shared"))
+      await h.flushMicrotasks()
+      expect(h.reads.slice(9).map((read) => read.id)).toEqual(["ses_10"])
+      expect(h.store.state().notifications.filter((n) => n.sessionTitle === "Shared")).toHaveLength(2)
+      expect(h.deadlines()).toEqual([])
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("retires delayed and active reads when session.list supplies the titles", async () => {
+    const h = holdTitleReads()
+    try {
+      const conn = await h.openDevice()
+      h.add(conn, 1, 2)
+      await h.fail(0)
+      expect(h.deadlines()).toEqual([6_000])
+      h.sessionListData.push(...h.reads.map((read) => ({ id: read.id, title: "Listed", updatedAt: 2 })))
+      h.store.searchSessions("Listed")
+      expect(await h.advance(250)).toBe(1)
+      expect(h.store.state().notifications.map((n) => n.sessionTitle)).toEqual(["Listed", "Listed"])
+      expect(h.reads[1]!.signal.aborted).toBe(true)
+      expect(h.deadlines()).toEqual([])
+      await h.fail(1)
+      expect(await h.advance(30_000)).toBe(0)
+      expect(h.reads).toHaveLength(2)
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("coalesces simultaneous failures into one capped backoff and retires the last removed retry", async () => {
+    const h = holdTitleReads()
+    try {
+      const conn = await h.openDevice()
+      h.add(conn, 1, 8)
+      for (const delay of [5_000, 10_000, 20_000, 30_000, 30_000]) {
+        const count = h.reads.length
+        for (const read of h.reads.slice(-8)) read.reply.reject(new Error("temporary"))
+        await h.flushMicrotasks()
+        expect(h.deadlines()).toEqual([h.clock.now + delay])
+        expect(await h.advance(delay - 1)).toBe(0)
+        expect(h.reads).toHaveLength(count)
+        expect(await h.advance(1)).toBe(1)
+        expect(h.reads).toHaveLength(count + 8)
+        expect(new Set(h.reads.slice(-8).map((read) => read.id)).size).toBe(8)
+      }
+      await h.fail(h.reads.length - 1)
+      expect(h.deadlines()).toEqual([h.clock.now + 30_000])
+      conn.emitNotice({ type: "notice.cleared" })
+      expect(h.deadlines()).toEqual([])
+      expect(await h.advance(30_000)).toBe(0)
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  for (const transition of ["reconnecting", "disconnect", "dispose"]) {
+    test(`cancels reads and the retry timer on ${transition}`, async () => {
+      const h = holdTitleReads()
+      try {
+        const conn = await h.openDevice()
+        h.add(conn, 1, 2)
+        await h.fail(0)
+        expect(h.deadlines()).toEqual([6_000])
+        if (transition === "reconnecting") conn.setStatus({ kind: "reconnecting", attempt: 1, delayMs: 500 })
+        if (transition === "disconnect") h.store.disconnect()
+        if (transition === "dispose") h.store.dispose()
+        expect(h.reads[1]!.signal.aborted).toBe(true)
+        expect(h.deadlines()).toEqual([])
+        await h.fail(1)
+        expect(await h.advance(30_000)).toBe(0)
+        expect(h.reads).toHaveLength(2)
+      } finally {
+        h.store.dispose()
+      }
+    })
+  }
+})
 
 describe("store notification title retention (Section 3.1)", () => {
   test("prunes notificationTitles on notice.removed, notice.cleared, replaceSynced, local dismissal, and NOTICE_WINDOW eviction", async () => {
@@ -372,7 +529,8 @@ describe("store notification title retention (Section 3.1)", () => {
       expect(h.store.state().notifications.some((n) => n.sessionID === "ses_evict_0")).toBe(false)
       titles.set("ses_evict_0", "Evicted v2")
       conn.emitNotice({ type: "notice.added", notices: [notice("ntc_999", "ses_evict_0", 9_999)], total: batch.length + 2 })
-      await h.flushMicrotasks()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(h.store.state().notifications.filter((n) => n.sessionTitle !== undefined)).toHaveLength(NOTICE_WINDOW)
       expect(getCount.get("ses_evict_0")).toBe(2)
       expect(h.store.state().notifications.find((n) => n.id === "ntc_999")?.sessionTitle).toBe("Evicted v2")
       for (let batch = 0; batch < 20; batch++) {
@@ -381,8 +539,9 @@ describe("store notification title retention (Section 3.1)", () => {
           return notice(`ntc_${index}`, `ses_churn_${index}`, index)
         })
         conn.emitNotice({ type: "notice.added", notices, total: 100 * (batch + 1) })
-        await h.flushMicrotasks()
+        await new Promise<void>((resolve) => setImmediate(resolve))
         expect(h.store.state().notifications.length).toBeLessThanOrEqual(NOTICE_WINDOW)
+        expect(h.store.state().notifications.every((n) => n.sessionTitle !== undefined)).toBe(true)
         if (batch % 5 === 4) {
           conn.emitNotice({ type: "notice.cleared" })
           expect(h.store.state().notifications).toHaveLength(0)

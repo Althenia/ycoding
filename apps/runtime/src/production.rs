@@ -3553,11 +3553,25 @@ fn reconcile_retention_analytics(
 struct Deadlines {
     due: std::collections::BTreeSet<(i64, session::Id)>,
     owners: std::collections::BTreeMap<session::Id, i64>,
+    reconciliation: Option<(i64, i64)>,
 }
 
 impl Deadlines {
-    fn first(&self) -> Option<&(i64, session::Id)> {
-        self.due.first()
+    fn reconcile(&mut self, deadline: i64) -> bool {
+        let previous = self.reconciliation;
+        let (first, last) = previous.unwrap_or((deadline, deadline));
+        self.reconciliation = Some((first.min(deadline), last.max(deadline)));
+        previous.is_none() || deadline < first
+    }
+
+    fn first(&self) -> Option<(i64, Option<session::Id>)> {
+        let owner = self.due.first();
+        if let Some((first, _)) = self.reconciliation
+            && owner.is_none_or(|(due, _)| first <= *due)
+        {
+            return Some((first, None));
+        }
+        owner.map(|(deadline, id)| (*deadline, Some(id.clone())))
     }
 
     fn len(&self) -> usize {
@@ -3581,7 +3595,7 @@ fn schedule_settled(pending: &mut Deadlines, created: i64, id: session::Id) -> b
         }
         pending.due.remove(&(previous, id.clone()));
     } else if pending.len() >= 4096 || id.as_lossless().heap_bytes() > 2048 {
-        return false;
+        return pending.reconcile(deadline);
     }
     pending.owners.insert(id.clone(), deadline);
     pending.due.insert((deadline, id))
@@ -3786,7 +3800,7 @@ impl Maintenance {
             factory,
             Arc::new(runner::WallClock),
             Arc::new(move || execution.active()),
-        );
+        )?;
         crate::launch::startup_stage("maintenance", started);
         Ok(())
     }
@@ -3826,7 +3840,7 @@ impl Maintenance {
         factory: Arc<Factory>,
         clock: Arc<dyn runner::Clock>,
         active: Arc<dyn Fn() -> Vec<ycoding_core::ycoding_schema::session::Id> + Send + Sync>,
-    ) {
+    ) -> Result<(), Failure> {
         let stopped = self.stop.subscribe();
         let eviction_stopped = self.stop.subscribe();
         let memory_stopped = self.stop.subscribe();
@@ -3841,26 +3855,41 @@ impl Maintenance {
         let (deadlines, mut due) = watch::channel(Deadlines::default());
         let deadlines = Arc::new(deadlines);
         let updates = Arc::downgrade(&deadlines);
-        let event_observation = factory.client.observe_events(move |events| {
-            let Some(updates) = updates.upgrade() else {
-                return false;
-            };
-            let _ = updates.send_if_modified(|pending| {
-                let mut changed = false;
-                for event in events {
-                    if event
-                        .type_
-                        .as_str()
-                        .is_some_and(|kind| history_pruning::TERMINALS.contains(&kind))
-                        && let Ok(id) = session::Id::new(event.aggregate_id.clone())
-                    {
-                        changed |= schedule_settled(pending, event.created, id);
+        let gaps = updates.clone();
+        let gap_clock = clock.clone();
+        let event_observation = factory
+            .client
+            .observe_event_batches(
+                move |events| {
+                    let Some(updates) = updates.upgrade() else {
+                        return false;
+                    };
+                    let _ = updates.send_if_modified(|pending| {
+                        let mut changed = false;
+                        for event in events {
+                            if event
+                                .type_
+                                .as_str()
+                                .is_some_and(|kind| history_pruning::TERMINALS.contains(&kind))
+                                && let Ok(id) = session::Id::new(event.aggregate_id.clone())
+                            {
+                                changed |= schedule_settled(pending, event.created, id);
+                            }
+                        }
+                        changed
+                    });
+                    true
+                },
+                move || {
+                    if let Some(gaps) = gaps.upgrade() {
+                        let deadline = gap_clock
+                            .now()
+                            .saturating_add(history_pruning::SETTLE_GRACE_MS);
+                        let _ = gaps.send_if_modified(|pending| pending.reconcile(deadline));
                     }
-                }
-                changed
-            });
-            true
-        });
+                },
+            )
+            .map_err(|_| unavailable("history pruning subscription"))?;
         let task = ycoding_core::exec::spawn(async move {
             let limit = {
                 let factory = factory.clone();
@@ -4075,7 +4104,7 @@ impl Maintenance {
             };
             let settled = async {
                 while !*settle_stopped.borrow() {
-                    let next = due.borrow_and_update().first().cloned();
+                    let next = due.borrow_and_update().first();
                     let Some((deadline, id)) = next else {
                         match futures_util::future::select(
                             std::pin::pin!(settle_stopped.changed()),
@@ -4098,6 +4127,27 @@ impl Maintenance {
                             _ = timer => continue,
                         }
                     }
+                    let Some(id) = id else {
+                        let now = clock.now();
+                        deadlines.send_modify(|pending| {
+                            if let Some((_, last)) = pending.reconciliation {
+                                pending.reconciliation = (last > now).then_some((last, last));
+                            }
+                        });
+                        let pruning = active.clone();
+                        match sessions
+                            .prune_history(now, move || pruning(), limit.clone())
+                            .await
+                        {
+                            Ok(sweep) if sweep.failures.is_empty() => {}
+                            Ok(sweep) => tracing::error!(
+                                failures = sweep.failures.len(),
+                                "history reconciliation failed"
+                            ),
+                            Err(error) => tracing::error!(%error, "history reconciliation failed"),
+                        }
+                        continue;
+                    };
                     let mut claimed = false;
                     deadlines.send_modify(|pending| {
                         claimed = pending.remove(&(deadline, id.clone()));
@@ -4152,6 +4202,7 @@ impl Maintenance {
             drop(event_observation);
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        Ok(())
     }
 
     #[cfg(test)]

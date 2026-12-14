@@ -214,8 +214,12 @@ type Pending = {
   superseded?: boolean
   readonly scope: Scope
   readonly resolve: (outcome: RemoteRequestOutcome) => void
-  readonly timeout: number
+  logID?: string
+  cleanupDeadline?: number
+  readonly withdrawalID?: string
+  readonly supervised: boolean
   readonly deadline?: number
+  readonly timeoutOutcome: () => RemoteRequestOutcome
   readonly expire: (repump?: boolean) => void
   readonly bulk?: { readonly path: string; readonly controller: AbortController } & (
     { readonly kind: "http"; readonly fetch: BulkFetch } | { readonly kind: "moq" }
@@ -268,6 +272,8 @@ type PendingTrackSub = {
   readonly id: string
   readonly resolve: (outcome: RemoteRequestOutcome) => void
   readonly cleanup: () => void
+  readonly deadline?: number
+  readonly expire: () => void
   superseded: boolean
 }
 type PartialTrackEvent = {
@@ -286,8 +292,7 @@ type Owner = {
   readonly resendFences: Set<() => void>
   readonly queuedWithdrawals: Set<QueuedWithdrawal>
   readonly supervisedCleanups: Map<string, SupervisedCleanup>
-  readonly activeLogs: Set<string>
-  readonly logs: Map<string, { readonly requestID: string; readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
+  readonly logs: Map<string, { readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
   // Multiple live IDs can share a Session. Its latest admission owns snapshot hydration.
   readonly liveByID: Map<string, EventSubscription>
   readonly subscriptions: Map<string, EventSubscription>
@@ -367,6 +372,7 @@ function assembleTrackBatch(owner: Owner, requestID: number, batch: EventBatch) 
 }
 
 const neverWritten = new WeakSet<RemoteRequestOutcome>()
+const streamTimedOut: RemoteRequestOutcome = { status: "unknown", error: { code: "outcome_unknown", message: "The stream did not settle before its deadline" } }
 const readTimedOut: RemoteRequestOutcome = { status: "failed", error: { code: "timeout", message: "The request timed out." } }
 // Track rejection reasons that name a lost or replaced machine connection rather than the Session.
 const agentReasons: ReadonlySet<string> = new Set([
@@ -539,7 +545,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     for (const entry of value.pending.values()) {
       entry.resolve(
         entry.deadline !== undefined && now() >= entry.deadline
-          ? readTimedOut
+          ? entry.timeoutOutcome()
           : entry.sent
           ? {
               status: "unknown",
@@ -560,7 +566,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     for (const cleanup of value.supervisedCleanups.values()) cleanup.cancelTimer?.()
     value.supervisedCleanups.clear()
-    value.activeLogs.clear()
     for (const withdrawal of value.queuedWithdrawals) withdrawal.finish({ status: "unavailable", reason: "connection-changed" })
     value.pending.clear()
     value.pendingTrackSubs.clear()
@@ -642,7 +647,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           )
         })
         const log = value.logs.get(decision.batch.subscriptionId)
-        if (log) {
+        if (log && log.entry.cleanupDeadline === undefined) {
           for (const event of events) {
             if (typeof event !== "object" || event === null) continue
             const type = Reflect.get(event, "type")
@@ -654,7 +659,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             else if (type === "session.cue.detected" || type === "session.recall.recorded") log.recall.push(event)
             else if (lifecycleEventType(type)) log.lifecycle.push(event)
           }
-        } else if (decision.batch.events[0]?.event?.typeName === PublicEventSchema.typeName)
+        } else if (!log && !value.liveByID.get(decision.batch.subscriptionId)?.retired && decision.batch.events[0]?.event?.typeName === PublicEventSchema.typeName)
           handlers.onEvents?.(decision.batch.scope.target.value, events)
         if (decision.ordinal !== undefined) {
           const trackID =
@@ -673,22 +678,20 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         continue
       }
       if (decision.type === "streamEnded") {
-        value.supervisedCleanups.get(decision.subscriptionID)?.cancelTimer?.()
-        value.supervisedCleanups.delete(decision.subscriptionID)
         const log = value.logs.get(decision.subscriptionID)
         if (!log) {
-          value.activeLogs.delete(decision.subscriptionID)
           const subscription = value.liveByID.get(decision.subscriptionID)
           if (!subscription) continue
           const { sessionID, id } = subscription
           value.liveByID.delete(id)
           if (value.subscriptions.get(sessionID) === subscription) value.subscriptions.delete(sessionID)
           subscription.ended = true
+          finishCleanup(value, id)
           if (!subscription.withdrawals && !subscription.retired) handlers.onSubscriptionLost?.(sessionID, id)
           continue
         }
         value.logs.delete(decision.subscriptionID)
-        value.activeLogs.delete(decision.subscriptionID)
+        finishCleanup(value, decision.subscriptionID)
         log.entry.resolve(log.synced
           ? { status: "ok", value: { ...(log.watermark === undefined ? {} : { watermark: log.watermark }), ...(log.execution === undefined ? {} : { execution: log.execution }), ...(log.recall.length === 0 ? {} : { recall: log.recall }), ...(log.lifecycle.length === 0 ? {} : { lifecycle: log.lifecycle }) } }
           : { status: "unknown", error: { code: "outcome_unknown", message: "The log stream ended before synchronization" } })
@@ -726,10 +729,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (decision.type === "settled") {
         const entry = value.pending.get(decision.requestID)
         if (!entry) continue
-        if (entry.deadline !== undefined && now() >= entry.deadline) {
+        if (entry.deadline !== undefined && now() >= entry.deadline &&
+          entry.operation !== "event.unsubscribe" && entry.operation !== "event.subscribe" && entry.operation !== "session.log") {
           const asset = completed.find((delivery) => delivery.start.requestId === decision.requestID)
           if (asset) value.connection.releaseBulk(asset.transferID)
-          entry.resolve(readTimedOut)
+          entry.resolve(entry.timeoutOutcome())
           continue
         }
         if (decision.status === "unsent") {
@@ -803,7 +807,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
               entry.operation === "session.deleteMessage" &&
                 decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "subagent_read_only"
                 ? "subagent_read_only"
-                : failureCode(decision.payload.typeName, record.kind)
+                : entry.operation === "event.unsubscribe" && decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "not_found"
+                  ? "not_found"
+                  : failureCode(decision.payload.typeName, record.kind)
             ),
             message: record.message ?? record._tag ?? "The device rejected the request",
           }
@@ -827,57 +833,37 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           continue
         }
         const fields = result as Record<string, unknown>
-        if (entry.operation === "session.log") {
-          if (typeof fields.subscription_id !== "string") throw new Error("Missing log subscription identity")
+        if (entry.operation === "session.log" || entry.operation === "event.subscribe") {
           const subscriptionID = fields.subscription_id
-          entry.cancel()
-          value.logs.set(subscriptionID, { requestID: decision.requestID, entry, synced: false, recall: [], lifecycle: [] })
-          value.activeLogs.add(subscriptionID)
-          if (entry.timeout > 0) entry.cancel = schedule(() => {
-            if (!currentOwner(value) || value.logs.get(subscriptionID)?.entry !== entry) return
-            value.logs.delete(subscriptionID)
-            if (entry.scope.target.case === "session")
-              void send("event.unsubscribe", {
-                sessionID: entry.scope.target.value,
-                input: { subscription_id: subscriptionID },
-              })
-            entry.resolve({
-              status: "unknown",
-              error: { code: "outcome_unknown", message: "The log stream did not synchronize" },
-            })
-            pump(value)
-          }, entry.timeout)
-          process(
-            value,
-            value.connection.acceptSubscription(
-              decision.requestID,
-              subscriptionID,
-              entry.scope,
-              now(),
-              "receive",
-              entry.admission?.sourceEpoch,
-            ),
-          )
-          continue
-        }
-        if (entry.operation === "event.subscribe") {
-          if (typeof fields.subscription_id !== "string") throw new Error("Missing subscription identity")
-          process(
-            value,
-            value.connection.acceptSubscription(decision.requestID, fields.subscription_id, entry.scope, now()),
-          )
+          if (typeof subscriptionID !== "string" || entry.scope.target.case !== "session") throw new Error("Missing subscription identity")
+          const sessionID = entry.scope.target.value
+          const isLog = entry.operation === "session.log"
+          process(value, value.connection.acceptSubscription(
+            decision.requestID, subscriptionID, entry.scope, now(), "receive", isLog ? entry.admission?.sourceEpoch : undefined,
+          ))
           if (!currentOwner(value)) return
-          value.connection.beginHydration(fields.subscription_id)
-          if (entry.scope.target.case === "session") {
+          const abandoned = entry.cleanupDeadline !== undefined || (entry.deadline !== undefined && now() >= entry.deadline)
+          if (isLog) {
+            entry.logID = subscriptionID
+            value.logs.set(subscriptionID, { entry, synced: false, recall: [], lifecycle: [] })
+            if (!abandoned) continue
+          } else {
             const subscription: EventSubscription = {
-              sessionID: entry.scope.target.value, id: fields.subscription_id, admission: entry.admission!,
-              hydration: "active", withdrawals: 0, ended: false, retired: false,
+              sessionID, id: subscriptionID, admission: entry.admission!,
+              hydration: "active", withdrawals: 0, ended: false, retired: abandoned,
             }
-            value.liveByID.set(subscription.id, subscription)
-            if (!entry.superseded) {
-              value.subscriptions.set(subscription.sessionID, subscription)
+            value.liveByID.set(subscriptionID, subscription)
+            if (!abandoned) value.connection.beginHydration(subscriptionID)
+            if (!abandoned && !entry.superseded) {
+              value.subscriptions.set(sessionID, subscription)
               if (subscription.admission.sourceEpoch) completeHydration(value, subscription, subscription.admission.sourceEpoch)
             }
+          }
+          if (abandoned) {
+            entry.cleanupDeadline ??= (entry.deadline ?? now()) + supervisedCleanupCapMs
+            entry.resolve(streamTimedOut)
+            scheduleSupervisedCleanup(value, sessionID, subscriptionID, false, entry.cleanupDeadline)
+            continue
           }
         }
         if (entry.operation === "session.snapshot" && entry.admission && entry.scope.target.case === "session") {
@@ -1184,7 +1170,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       resendFences: new Set(),
       queuedWithdrawals: new Set(),
       supervisedCleanups: new Map(),
-      activeLogs: new Set(),
       logs: new Map(),
       subscriptions: new Map(),
       liveByID: new Map(),
@@ -1217,11 +1202,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       write(value, value.carrier.start())
     }
     const receiveTrackSubscribeEvent = (trackEvent: MoqTrackEvent) => {
+      const pending = value.pendingTrackSubs.get(trackEvent.requestID)
+      if (!pending) return
+      if (pending.deadline !== undefined && now() >= pending.deadline) return pending.expire()
+      value.pendingTrackSubs.delete(trackEvent.requestID)
+      pending.cleanup()
       if (trackEvent.type === "subscribeOk") {
-        const pending = value.pendingTrackSubs.get(trackEvent.requestID)
-        if (!pending) return
-        value.pendingTrackSubs.delete(trackEvent.requestID)
-        pending.cleanup()
         const subscription: EventSubscription = {
           sessionID: pending.sessionID,
           id: pending.id,
@@ -1251,10 +1237,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         return
       }
       if (trackEvent.type === "subscribeError") {
-        const pending = value.pendingTrackSubs.get(trackEvent.requestID)
-        if (!pending) return
-        value.pendingTrackSubs.delete(trackEvent.requestID)
-        pending.cleanup()
         const code: RemoteError["code"] =
           trackEvent.code === MOQ_REQUEST_ERROR_UNAUTHORIZED
             ? "unauthorized"
@@ -1507,8 +1489,21 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     pump(value)
   }
-  const isOwnedSubscription = (value: Owner, subscriptionID: string | undefined) =>
-    subscriptionID !== undefined && (value.liveByID.has(subscriptionID) || value.activeLogs.has(subscriptionID))
+  const subscriptionOwner = (value: Owner, subscriptionID: string) =>
+    value.liveByID.get(subscriptionID) ?? value.logs.get(subscriptionID)
+  const finishCleanup = (value: Owner, subscriptionID: string) => {
+    value.supervisedCleanups.get(subscriptionID)?.cancelTimer?.()
+    value.supervisedCleanups.delete(subscriptionID)
+    const done: RemoteRequestOutcome = { status: "ok", value: { data: {} } }
+    for (const queued of value.queuedWithdrawals)
+      if (queued.subscriptionID === subscriptionID) queued.finish(done)
+    for (const [id, entry] of value.pending) {
+      if (entry.withdrawalID !== subscriptionID || (entry.sent && !entry.supervised && !entry.cleanupDeadline)) continue
+      value.pending.delete(id)
+      process(value, value.connection.cancel(id, now()))
+      entry.resolve(done)
+    }
+  }
   const enqueueWithdrawal = (
     value: Owner,
     requestedOperation: string,
@@ -1517,7 +1512,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     deadline: number | undefined,
     supervised: boolean,
     started: number,
-    onDone?: (outcome: RemoteRequestOutcome) => void,
   ): Promise<RemoteRequestOutcome> => {
     const subscriptionID = typeof input.input?.subscription_id === "string" ? input.input.subscription_id : undefined
     return new Promise((resolve) => {
@@ -1538,16 +1532,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             connection: value.connection.connectionEpoch,
           })
         }
-        onDone?.(outcome)
         resolve(outcome)
       }
       const onAbort = () => {
+        if (withdrawal.settled) return
         finish({ status: "unavailable", reason: "cancelled" })
         if (!supervised) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID)
       }
       const onTimeout = () => {
+        if (withdrawal.settled) return
         finish(readTimedOut)
-        if (!supervised) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID)
+        if (!supervised) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false, (deadline ?? now()) + supervisedCleanupCapMs)
       }
       const withdrawal: QueuedWithdrawal = {
         subscriptionID,
@@ -1572,17 +1567,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           withdrawal.settled = true
           withdrawal.cancelTimer?.()
           withdrawal.cleanupAbort()
-          void admitRequest(value, requestedOperation, operation, input, deadline, supervised, started, true).then(
-            (outcome) => {
-              onDone?.(outcome)
-              resolve(outcome)
-            },
-          )
+          void admitRequest(value, requestedOperation, operation, input, deadline, supervised, started, true).then(resolve)
         },
         finish,
       }
       value.queuedWithdrawals.add(withdrawal)
-      if (deadline !== undefined) withdrawal.cancelTimer = schedule(onTimeout, Math.max(0, deadline - now()))
+      if (!supervised && deadline !== undefined) withdrawal.cancelTimer = schedule(onTimeout, Math.max(0, deadline - now()))
       input.signal?.addEventListener("abort", onAbort, { once: true })
     })
   }
@@ -1591,13 +1581,14 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     sessionID: string | undefined,
     subscriptionID: string | undefined,
     transmitted = false,
+    supervisorDeadline = now() + supervisedCleanupCapMs,
   ) => {
     if (
       !currentOwner(value) ||
       value.socket.readyState !== 1 ||
       !sessionID ||
       !subscriptionID ||
-      !isOwnedSubscription(value, subscriptionID) ||
+      !subscriptionOwner(value, subscriptionID) ||
       value.supervisedCleanups.has(subscriptionID)
     )
       return
@@ -1606,7 +1597,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       end(value, 4000, "CLEANUP_TIMEOUT", { initiator: "client", reason: "CLEANUP_TIMEOUT" }, true)
       return
     }
-    const supervisorDeadline = now() + supervisedCleanupCapMs
     const record: SupervisedCleanup = {
       subscriptionID,
       sessionID,
@@ -1616,26 +1606,15 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (!currentOwner(value) || value.supervisedCleanups.get(subscriptionID) !== record) return
       value.supervisedCleanups.delete(subscriptionID)
       end(value, 4000, "CLEANUP_TIMEOUT", { initiator: "client", reason: "CLEANUP_TIMEOUT" }, true)
-    }, supervisedCleanupCapMs)
+    }, Math.max(0, supervisorDeadline - now()))
     value.supervisedCleanups.set(subscriptionID, record)
     if (transmitted) return
     const input: RemoteTransportRequest = { sessionID, input: { subscription_id: subscriptionID } }
-    const onDone = (outcome: RemoteRequestOutcome) => {
-      const active = value.supervisedCleanups.get(subscriptionID)
-      if (active === record && !isOwnedSubscription(value, subscriptionID)) {
-        record.cancelTimer?.()
-        value.supervisedCleanups.delete(subscriptionID)
-      }
-      if (outcome.status === "failed" && outcome.error.code === "timeout" && currentOwner(value))
-        end(value, 4000, "CLEANUP_TIMEOUT", { initiator: "client", reason: "CLEANUP_TIMEOUT" }, true)
-    }
     if (value.pending.size + value.pendingTrackSubs.size >= maxInFlight || value.connection.requestSlots === 0) {
-      void enqueueWithdrawal(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now(), onDone)
-    } else {
-      void admitRequest(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now(), false).then(
-        onDone,
-      )
+      void enqueueWithdrawal(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now())
+      return
     }
+    void admitRequest(value, "event.unsubscribe", "event.unsubscribe", input, supervisorDeadline, true, now())
   }
   const admitRequest = (
     value: Owner,
@@ -1690,7 +1669,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       const id = `track:${subscribed.requestID}`
       return new Promise((resolve) => {
         let settled = false
-        const timeoutMs = input.timeoutMs ?? options.requestTimeoutMs ?? 30_000
         let cancelTimer = () => {}
         const finish = (outcome: RemoteRequestOutcome) => {
           if (settled) return
@@ -1720,19 +1698,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           cancelTimer()
           input.signal?.removeEventListener("abort", onAbort)
         }
-        if (timeoutMs > 0)
-          cancelTimer = schedule(() => {
-            if (settled || !currentOwner(value)) return
-            value.pendingTrackSubs.delete(subscribed.requestID)
-            if (currentOwner(value) && value.carrier && value.socket.readyState === 1)
-              write(value, value.carrier.unsubscribe(subscribed.requestID))
-            finish({
-              status: "unknown",
-              error: { code: "outcome_unknown", message: "The track subscription timed out" },
-            })
-            pump(value)
-          }, timeoutMs)
+        const expire = () => {
+          if (settled || !currentOwner(value)) return
+          value.pendingTrackSubs.delete(subscribed.requestID)
+          if (value.carrier && value.socket.readyState === 1) write(value, value.carrier.unsubscribe(subscribed.requestID))
+          finish(streamTimedOut)
+          pump(value)
+        }
+        if (deadline !== undefined) cancelTimer = schedule(expire, Math.max(0, deadline - now()))
         value.pendingTrackSubs.set(subscribed.requestID, {
+          deadline,
+          expire,
           moqRequestID: subscribed.requestID,
           admission: {},
           track,
@@ -1787,61 +1763,80 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     return new Promise((resolve) => {
       const sessionID = prepared.scope.target.case === "session" ? prepared.scope.target.value : undefined
       // StreamEnd may arrive before the unsubscribe settles, including during cancellation.
-      const targetID = input.input?.subscription_id
-      const candidate = operation === "event.unsubscribe" && typeof targetID === "string" ? value.liveByID.get(targetID) : undefined
-      const withdrawal = candidate && candidate.sessionID === sessionID ? candidate : undefined
+      const targetID = operation === "event.unsubscribe" && typeof subscriptionID === "string" ? subscriptionID : undefined
+      const target = targetID && subscriptionOwner(value, targetID)
+      const withdrawal = target && "sessionID" in target && target.sessionID === sessionID ? target : undefined
       if (withdrawal) withdrawal.withdrawals++
-      let transmitted: number | undefined
-      let settled = false
-      const abort = () => {
-        const entry = value.pending.get(id)
-        if (!entry) return
-        const wasSent = entry.sent
-        value.pending.delete(id)
-        for (const [key, log] of value.logs)
-          if (log.requestID === id) {
-            value.logs.delete(key)
-            if (currentOwner(value) && log.entry.scope.target.case === "session")
-              void send("event.unsubscribe", {
-                sessionID: log.entry.scope.target.value,
-                input: { subscription_id: key },
-              })
-          }
-        entry.cancel()
-        process(value, value.connection.cancel(id, now()))
-        entry.resolve(
-          wasSent
-            ? {
-                status: "unknown",
-                error: { code: "outcome_unknown", message: "The transmitted request was cancelled before settlement" },
-              }
-            : { status: "unavailable", reason: "cancelled" },
-        )
-        if (!supervised && operation === "event.unsubscribe" && typeof targetID === "string")
-          scheduleSupervisedCleanup(value, sessionID, targetID, wasSent)
-        pump(value)
+      const stream = prepared.codec.operation.streaming === Streaming.EVENTS
+      const mutation = prepared.codec.operation.mutation === MutationClass.MUTATION && !targetID
+      const timeoutOutcome = (): RemoteRequestOutcome => {
+        if (!entry.sent) return readTimedOut
+        if (stream) return streamTimedOut
+        if (mutation) return { status: "unknown", error: { code: "outcome_unknown", message: "The transmitted request did not settle before its deadline" } }
+        return readTimedOut
       }
-      const expire = (repump = true) => {
-        if (!value.pending.has(id)) return
-        if (deadline !== undefined) {
-          const wasSent = entry.sent
+      let transmitted: number | undefined
+      let callerSettled = false
+      const settleCaller = (outcome: RemoteRequestOutcome) => {
+        if (callerSettled) return
+        callerSettled = true
+        input.signal?.removeEventListener("abort", abort)
+        resolve(outcome)
+        const totalMs = Math.max(0, Math.round(now() - started))
+        const queueMs = Math.min(totalMs, Math.max(0, Math.round((transmitted ?? now()) - started)))
+        if (!supervised)
+          reportTiming({
+            operation: requestedOperation,
+            outcome: outcome.status,
+            ...(outcome.status === "unavailable" ? { reason: outcome.reason } : {}),
+            queueMs,
+            ...(transmitted === undefined ? {} : { settlementMs: totalMs - queueMs }),
+            totalMs,
+            connection: value.connection.connectionEpoch,
+            requestID: id,
+          })
+      }
+      const stop = (outcome: RemoteRequestOutcome, repump = true) => {
+        if (value.pending.get(id) !== entry || callerSettled) return
+        const ownsTarget = targetID && target && subscriptionOwner(value, targetID) === target
+        const cleanupDeadline = Math.min(now(), deadline ?? Infinity) + supervisedCleanupCapMs
+        if (entry.sent && !entry.logID && (stream || ownsTarget)) {
+          entry.cancel()
+          entry.superseded = true
+          entry.cleanupDeadline = cleanupDeadline
+          if (stream) {
+            entry.cancel = schedule(() => {
+              if (currentOwner(value) && value.pending.get(id) === entry)
+                end(value, 4000, "CLEANUP_TIMEOUT", { initiator: "client", reason: "CLEANUP_TIMEOUT" }, true)
+            }, Math.max(0, cleanupDeadline - now()))
+          } else scheduleSupervisedCleanup(value, sessionID, targetID, true, entry.cleanupDeadline)
+          settleCaller(outcome)
+        } else {
           value.pending.delete(id)
-          process(value, value.connection.expireRequest(id, now()))
-          entry.resolve(readTimedOut)
-          if (!supervised && operation === "event.unsubscribe" && typeof targetID === "string")
-            scheduleSupervisedCleanup(value, sessionID, targetID, wasSent)
-        } else process(value, value.connection.expireRequest(id, now()))
+          if (!entry.logID) process(value, value.connection.cancel(id, now()))
+          if (entry.logID) entry.cleanupDeadline = cleanupDeadline
+          entry.resolve(outcome)
+          if (!supervised && (entry.logID || ownsTarget))
+            scheduleSupervisedCleanup(value, sessionID, entry.logID ?? targetID, false, cleanupDeadline)
+        }
         if (repump) pump(value)
       }
+      const abort = () => stop(entry.sent
+        ? { status: "unknown", error: { code: "outcome_unknown", message: "The transmitted request was cancelled before settlement" } }
+        : { status: "unavailable", reason: "cancelled" })
+      const expire = (repump = true) => stop(timeoutOutcome(), repump)
+      let settled = false
       const entry: Pending = {
         operation,
         deadline,
+        timeoutOutcome,
         expire,
         admission,
+        supervised,
+        withdrawalID: targetID,
         scope: prepared.scope,
         bulk,
         sent: false,
-        timeout: input.timeoutMs ?? options.requestTimeoutMs ?? 30_000,
         cancel: () => {},
         resolve: (outcome) => {
           if (settled) return
@@ -1849,27 +1844,18 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           entry.cancel()
           value.pending.delete(id)
           bulk?.controller.abort()
+          const expired = deadline !== undefined && now() >= deadline
           // The peer can already have handed off events or StreamEnd before it reads our unsubscribe.
           // Its successful reply fences those deliveries on this ordered socket.
-          if (
-            operation === "event.unsubscribe" &&
-            typeof targetID === "string" &&
-            (outcome.status === "ok" || (supervised && outcome.status === "failed" && outcome.error.code === "not_found"))
-          ) {
-            value.activeLogs.delete(targetID)
-            const cleanup = value.supervisedCleanups.get(targetID)
-            if (cleanup) {
-              cleanup.cancelTimer?.()
-              value.supervisedCleanups.delete(targetID)
-            }
-          }
-          if (operation === "event.unsubscribe" &&
-            (outcome.status === "ok" || (supervised && outcome.status === "failed" && outcome.error.code === "not_found")) &&
-            typeof targetID === "string" &&
-            (!withdrawal || value.liveByID.get(targetID) === withdrawal)) {
-            process(value, value.connection.releaseSubscription(targetID, now()))
-            value.liveByID.delete(targetID)
-            if (withdrawal && value.subscriptions.get(withdrawal.sessionID) === withdrawal) value.subscriptions.delete(withdrawal.sessionID)
+          if (targetID && target && subscriptionOwner(value, targetID) === target) {
+            if (outcome.status === "ok" || (outcome.status === "failed" && outcome.error.code === "not_found")) {
+              process(value, value.connection.releaseSubscription(targetID, now()))
+              value.liveByID.delete(targetID)
+              value.logs.delete(targetID)
+              if (withdrawal && value.subscriptions.get(withdrawal.sessionID) === withdrawal) value.subscriptions.delete(withdrawal.sessionID)
+              finishCleanup(value, targetID)
+              if ("entry" in target) target.entry.resolve({ status: "unknown", error: { code: "outcome_unknown", message: "The log was withdrawn" } })
+            } else if (expired && !supervised && entry.sent) scheduleSupervisedCleanup(value, sessionID, targetID, true)
           }
           if (withdrawal) {
             withdrawal.withdrawals--
@@ -1877,7 +1863,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             if (!supervised && withdrawal.ended && !withdrawal.withdrawals && !withdrawal.retired && !value.liveByID.has(withdrawal.id) && currentOwner(value))
               handlers.onSubscriptionLost?.(withdrawal.sessionID, withdrawal.id)
           }
-          input.signal?.removeEventListener("abort", abort)
           if (
             operation === "session.snapshot" &&
             admission && value.sourceEpoch &&
@@ -1893,25 +1878,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             else if (pendingAdmission(value, prepared.scope.target.value) === admission)
               admission.sourceEpoch = value.sourceEpoch
           }
-          resolve(outcome)
-          const totalMs = Math.max(0, Math.round(now() - started))
-          const queueMs = Math.min(totalMs, Math.max(0, Math.round((transmitted ?? now()) - started)))
-          if (!supervised)
-            reportTiming({
-              operation: requestedOperation,
-              outcome: outcome.status,
-              ...(outcome.status === "unavailable" ? { reason: outcome.reason } : {}),
-              queueMs,
-              ...(transmitted === undefined ? {} : { settlementMs: totalMs - queueMs }),
-              totalMs,
-              connection: value.connection.connectionEpoch,
-              requestID: id,
-            })
+          settleCaller(expired && (targetID || entry.logID || outcome.status !== "ok") ? timeoutOutcome() : outcome)
         },
         transmit: () => {
           entry.sent = true
           transmitted = now()
-          if (deadline === undefined && entry.timeout > 0) entry.cancel = schedule(expire, entry.timeout)
         },
       }
       if (operation === "event.subscribe" && prepared.scope.target.case === "session") {
@@ -1920,7 +1891,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             pending.scope.target.value === prepared.scope.target.value) pending.superseded = true
       }
       value.pending.set(id, entry)
-      if (deadline !== undefined) entry.cancel = schedule(expire, Math.max(0, deadline - now()))
+      if (!supervised && deadline !== undefined) entry.cancel = schedule(expire, Math.max(0, deadline - now()))
       input.signal?.addEventListener("abort", abort, { once: true })
       process(value, admitted.decisions)
       if (operation === "session.snapshot" && prepared.scope.target.case === "session") {
@@ -1963,12 +1934,22 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const subscriptionID = input.input?.subscription_id
     if (operation === "event.subscribe" || operation === "session.log") {
-      let subscriptions = value.liveByID.size + value.pendingTrackSubs.size + value.activeLogs.size
+      let subscriptions = value.liveByID.size + value.pendingTrackSubs.size + value.logs.size
       for (const pending of value.pending.values())
-        if (pending.operation === "event.subscribe" || pending.operation === "session.log") subscriptions++
+        if (pending.operation === "event.subscribe" || (pending.operation === "session.log" && !pending.logID)) subscriptions++
       if (subscriptions >= value.connection.budgets.subscriptions) return unavailable("request-limit")
     }
     const trackWithdrawal = value.moqMode === "tracks" && operation === "event.unsubscribe" && typeof subscriptionID === "string" && subscriptionID.startsWith("track:")
+    if (!trackWithdrawal && operation === "event.unsubscribe" && typeof subscriptionID === "string") {
+      const live = value.liveByID.get(subscriptionID)
+      const sessionID = live?.sessionID ?? value.logs.get(subscriptionID)?.entry.scope.target.value
+      if (sessionID && input.sessionID !== sessionID)
+        return Promise.resolve({ status: "failed", error: { code: "invalid_message", message: "The subscription belongs to another Session" } })
+      if (live && live.hydration !== "idle" && value.sourceEpoch) {
+        value.connection.beginHydration(subscriptionID)
+        completeHydration(value, live, live.admission.sourceEpoch ?? value.sourceEpoch)
+      }
+    }
     const saturated = value.pending.size + value.pendingTrackSubs.size >= maxInFlight
     const maxQueuedWithdrawals = Math.max(maxInFlight, value.connection.budgets.subscriptions * 2)
     if (!trackWithdrawal && (saturated || (operation === "event.unsubscribe" && value.connection.requestSlots === 0))) {
@@ -1981,9 +1962,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   }
   const request: RemoteTransport["request"] = async (operation, input = {}) => {
     const timeout = input.timeoutMs ?? options.requestTimeoutMs ?? 30_000
-    const descriptor = remotePayloadCodecs.get(operation)?.operation
-    const deadline = timeout > 0 && ((descriptor?.mutation === MutationClass.READ && descriptor.streaming !== Streaming.EVENTS) || operation === "event.unsubscribe")
-      ? now() + timeout : undefined
+    const deadline = timeout > 0 ? now() + timeout : undefined
     const issuedRevision = options.revision()
     const issuedEpoch = owner?.sourceEpoch
     const outcome = await send(operation, input, deadline)

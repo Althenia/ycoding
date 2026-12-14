@@ -1222,9 +1222,7 @@ impl Local {
         }
         if requested.is_empty() {
             let permissions = super::instruction_assembly::tool_permissions(agent, ceiling);
-            let active = self
-                .read_session(&session.id, |store, id| Ok(store.skills(id, &[])?))
-                .await?;
+            let active = services.store.skills_async(&session.id, &[]).await?;
             let mut automatic = Vec::new();
             let mut remaining = super::recall::AUTOMATIC_TOKEN_LIMIT;
             let mut candidates = Vec::new();
@@ -1451,9 +1449,9 @@ impl Local {
             .filter_map(|(key, _)| instruction::Key::decode(&JsonValue::String(key.clone())).ok())
             .collect::<Vec<_>>();
         for (info, content, automatic) in skills {
-            let keys = instruction_keys.clone();
-            if let Some(active) = self
-                .read_session(&session.id, move |store, id| Ok(store.skills(id, &keys)?))
+            if let Some(active) = services
+                .store
+                .skills_async(&session.id, &instruction_keys)
                 .await?
                 .iter()
                 .find(|status| {

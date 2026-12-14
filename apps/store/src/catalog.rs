@@ -64,7 +64,7 @@ impl Catalog {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if !matches!(self.version, 1..=12) {
+        if !matches!(self.version, 1..=13) {
             return Err(Error::InvalidConfiguration("unsupported catalog version"));
         }
         let mut names = BTreeSet::from(["storage_metadata"]);

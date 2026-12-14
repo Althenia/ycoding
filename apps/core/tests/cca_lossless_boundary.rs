@@ -25,7 +25,7 @@ use ycoding_core::cca::{
     network_proxy::Platform,
     shell_snapshot::{PrepareInput, ShellInfo, ShellSnapshotCache, ShellSnapshotRequest},
     signal::{HandlerContext, Signal},
-    transcript::{ProcessRecord, ProcessRecording, Recorder, WriteRecord},
+    transcript::{ProcessRecord, ProcessRecording, Record, RecordKind, Recorder, WriteRecord},
     value::{LosslessString, Value, object_get, parse_json, stringify_json},
 };
 
@@ -1088,28 +1088,41 @@ impl ProcessRecording for RecordedProcess {
     fn ended(&self, _: Option<i64>, _: bool) {}
 }
 impl Recorder for RecordingInputs {
-    fn process(&self, input: ProcessRecord) -> Arc<dyn ProcessRecording> {
-        self.processes.lock().unwrap().push(input);
+    fn reserve(
+        self: Arc<Self>,
+        _: RecordKind,
+    ) -> BoxFuture<'static, Result<Box<dyn Record>, ExecutorError>> {
+        Box::pin(async move { Ok(Box::new(TestRecord(self)) as Box<dyn Record>) })
+    }
+}
+struct TestRecord(Arc<RecordingInputs>);
+impl Record for TestRecord {
+    fn process(self: Box<Self>, input: ProcessRecord) -> Arc<dyn ProcessRecording> {
+        self.0.processes.lock().unwrap().push(input);
         Arc::new(RecordedProcess)
     }
-    fn read(&self, _: &str, _: u64) {}
-    fn write(&self, _: WriteRecord) {}
-    fn http(&self, method: &LosslessString, url: &LosslessString, _: Option<u16>, _: u64) {
-        self.http
+    fn read(self: Box<Self>, _: &str, _: u64) {}
+    fn write(self: Box<Self>, _: WriteRecord) {}
+    fn http(
+        self: Box<Self>,
+        method: &LosslessString,
+        url: &LosslessString,
+        _: Option<u16>,
+        _: u64,
+    ) {
+        self.0
+            .http
             .lock()
             .unwrap()
             .push((method.clone(), url.clone()));
     }
     fn denied(
-        &self,
+        self: Box<Self>,
         _: &str,
         subject: &LosslessString,
         _: &ycoding_core::cca::error::DecisionTrace,
     ) {
-        self.denied.lock().unwrap().push(subject.clone());
-    }
-    fn flush(&self) -> BoxFuture<'static, ()> {
-        Box::pin(async {})
+        self.0.denied.lock().unwrap().push(subject.clone());
     }
 }
 struct RecordingPolicy;

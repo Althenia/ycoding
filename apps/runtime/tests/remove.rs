@@ -20,6 +20,59 @@ fn remove_request(session: &str) -> Vec<u8> {
 }
 
 #[compio::test]
+async fn removing_a_stable_family_does_not_rescan_it_per_child() {
+    let world = world();
+    const CHILDREN: usize = 32;
+    world
+        .store
+        .submit(|tx| {
+            use ycoding_core::ycoding_store::session::SessionTable;
+            SessionTable::insert(tx, &record("ses_wide"))?;
+            for i in 0..CHILDREN {
+                let mut row = record(&format!("ses_wide_{i}"));
+                row.parent_id = Some("ses_wide".into());
+                SessionTable::insert(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let statement = world.store.read_statement(usize::MAX);
+    let mut settings = services(LocalAuth::disabled(), true);
+    let core = settings.core.as_mut().unwrap();
+    core.locations = ycoding_runtime::Locations::new(
+        statement.client().clone(),
+        core.sessions.clone(),
+        configuration(),
+        core.events.clone(),
+        core.autonomy.clone(),
+        core.reviews.clone(),
+    );
+    let server = start(settings, standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let _: v5::SessionRemoveResult = success(
+        client
+            .call(
+                "session.remove",
+                session_scope("ses_wide"),
+                remove_request("ses_wide"),
+            )
+            .await,
+    );
+    server.shutdown().await.unwrap();
+    for i in 0..CHILDREN {
+        let id = session::Id::new(format!("ses_wide_{i}")).unwrap();
+        assert!(world.core.sessions.get(&id).unwrap().is_none());
+    }
+    let reads = statement.usage().rows;
+    assert!(
+        reads <= 3 * (CHILDREN + 1),
+        "read {reads} rows for {CHILDREN} children"
+    );
+}
+
+#[compio::test]
 async fn session_remove_deletes_the_family_and_reports_unknown_sessions() {
     timeout(Duration::from_secs(60), async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

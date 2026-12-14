@@ -1071,103 +1071,91 @@ async fn session_remove(
 ) -> Result<v5::SessionRemoveResult, Failure> {
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
-    let removed = remove_subtree(core, &id, std::collections::BTreeSet::new()).await?;
+    let mut guards = std::collections::BTreeMap::new();
+    loop {
+        let family = removal_family(
+            core.locations.client(),
+            &core.sessions,
+            &id,
+            guards.is_empty(),
+        )
+        .await?;
+        let before = guards.len();
+        for member in family {
+            if guards.contains_key(&member) {
+                continue;
+            }
+            let guard = core.execution.transition(&member).await.map_err(|_| {
+                Failure::Unavailable("Session removal transition unavailable".into())
+            })?;
+            core.execution
+                .request_interrupt(&member)
+                .map_err(|_| Failure::Unavailable("Session interruption unavailable".into()))?;
+            core.execution.await_idle(&member).await;
+            core.locations.cancel_session(&member).await?;
+            core.locations.retire_session(&member).await;
+            guards.insert(member, guard);
+        }
+        if guards.len() == before {
+            break;
+        }
+    }
+    let removed = core
+        .sessions
+        .remove(&id)
+        .await
+        .map_err(|error| store_failure(error, &id))?;
     if removed.is_empty() {
         return Err(Failure::SessionNotFound(name(&id)));
     }
     Ok(v5::SessionRemoveResult { data: v5::Empty {} })
 }
 
-fn remove_subtree<'a>(
-    core: &'a crate::services::Core,
-    root: &'a session::Id,
-    mut stopped: std::collections::BTreeSet<session::Id>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Vec<session::Id>, Failure>> + Send + 'a>,
-> {
-    Box::pin(async move {
-        let family = removal_family(core.locations.client(), root).await?;
-        let next = family.into_iter().find(|member| !stopped.contains(member));
-        let Some(member) = next else {
-            return core
-                .sessions
-                .remove(root)
-                .await
-                .map_err(|error| store_failure(error, root));
-        };
-        core.execution
-            .with_transition(&member, async {
-                core.execution
-                    .request_interrupt(&member)
-                    .map_err(|_| Failure::Unavailable("Session interruption unavailable".into()))?;
-                core.execution.await_idle(&member).await;
-                core.locations.cancel_session(&member).await?;
-                core.locations.retire_session(&member).await;
-                stopped.insert(member.clone());
-                remove_subtree(core, root, stopped).await
-            })
-            .await
-            .map_err(|_| Failure::Unavailable("Session removal transition unavailable".into()))?
-    })
-}
-
 pub(crate) async fn removal_family(
     client: &ycoding_core::ycoding_store::Client,
+    sessions: &ycoding_core::session::store::Service,
     root: &session::Id,
+    initial: bool,
 ) -> Result<Vec<session::Id>, Failure> {
     let client = client.clone();
     let root = root.clone();
-    ycoding_core::exec::spawn_blocking(move || stored_family(&client, &root))
-        .await
-        .map_err(|_| Failure::Unavailable("Session family read failed".into()))?
-}
-
-fn stored_family(
-    client: &ycoding_core::ycoding_store::Client,
-    root: &session::Id,
-) -> Result<Vec<session::Id>, Failure> {
-    use std::ops::Bound;
-    use ycoding_core::ycoding_store::{
-        IndexOrder, IndexQuery, KeyPart, session::SessionTable, tuple_key,
-    };
-    let snapshot = client
-        .snapshot()
-        .map_err(|error| store_failure(error, root))?;
-    let mut family = vec![root.clone()];
-    let mut seen = std::collections::BTreeSet::from([root.clone()]);
-    let mut index = 0;
-    while index < family.len() {
-        let prefix = tuple_key(&[KeyPart::String(family[index].as_lossless())]);
-        let mut after = None;
-        loop {
-            let page = snapshot
-                .index_range::<SessionTable>(
-                    "session_parent_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Ascending,
-                        after: after.as_ref(),
-                        limit: 128,
-                    },
-                )
-                .map_err(|error| store_failure(error, root))?;
-            if page.is_empty() {
-                break;
-            }
-            after = page.last().map(|entry| entry.cursor.clone());
-            for entry in page {
-                let member = session::Id::new(entry.record.id)
-                    .map_err(|_| Failure::Unavailable("Invalid descendant Session".into()))?;
-                if seen.insert(member.clone()) {
-                    family.push(member);
+    let index = initial.then(|| sessions.index_snapshot()).transpose();
+    ycoding_core::exec::spawn_blocking(move || {
+        match index {
+            Ok(Some(index)) => {
+                let mut family = vec![root.clone()];
+                let mut seen = std::collections::BTreeSet::from([root]);
+                let mut next = 0;
+                while next < family.len() {
+                    for child in index.children_of(family[next].as_lossless()) {
+                        if seen.insert(child.info.id.clone()) {
+                            family.push(child.info.id.clone());
+                        }
+                    }
+                    next += 1;
                 }
+                return Ok(family);
             }
+            Err(error) if !ycoding_core::session::index::is_recovering(&error) => {
+                return Err(store_failure(error, &root));
+            }
+            _ => {}
         }
-        index += 1;
-    }
-    Ok(family)
+        let snapshot = client
+            .snapshot()
+            .map_err(|error| store_failure(error, &root))?;
+        ycoding_core::session::removal::family_in_snapshot(&snapshot, root.as_lossless())
+            .map_err(|error| store_failure(error, &root))?
+            .into_iter()
+            .rev()
+            .map(|member| {
+                session::Id::new(member)
+                    .map_err(|_| Failure::Unavailable("Invalid descendant Session".into()))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session family read failed".into()))?
 }
 
 fn messages(infos: &[session_message::Info]) -> Result<Vec<v5::SessionMessageInfo>, Failure> {

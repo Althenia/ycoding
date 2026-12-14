@@ -20,7 +20,9 @@ use super::{
         PrepareInput, ShellInfo, ShellSnapshotCache, ShellSnapshotLaunch, ShellSnapshotRequest,
     },
     signal::{HandlerContext, Signal},
-    transcript::{ProcessRecord, ProcessRecording, Recorder, WriteOperation, WriteRecord},
+    transcript::{
+        ProcessRecord, ProcessRecording, Record, RecordKind, Recorder, WriteOperation, WriteRecord,
+    },
     value::{
         JsonObject, LosslessString, Value as PValue, concat, from_serde, join as join_units,
         object_get, os_text, stringify_json, trim,
@@ -28,7 +30,7 @@ use super::{
 };
 use async_channel as mpsc;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 use maitake_sync::WaitQueue;
 use see::sync as watch;
 use serde_json::{Value, json};
@@ -47,8 +49,9 @@ pub const CHUNK_SPLIT_SIZE: usize = 64 * 1024;
 pub const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_FS_DIR_ENTRIES: usize = 50_000;
 const MAX_RETAINED_EXITED_PROCESSES: usize = 25;
+const SCOPE_CLOSE_CONCURRENCY: usize = 16;
 const MAX_ACCEPTED_WRITE_IDS: usize = 4096;
-const DEFAULT_MAX_LIVE_PROCESSES: usize = 64;
+pub(super) const DEFAULT_MAX_LIVE_PROCESSES: usize = 64;
 pub const CONTENT_CAPTURE_BYTES: u64 = 1024 * 1024;
 const OUTSIDE_ROOTS_MESSAGE: &str = "Operation not permitted (os error 1)";
 
@@ -482,14 +485,24 @@ pub(super) struct ActiveScope {
     pub(super) scope: Arc<dyn ExecutorScope>,
     pub(super) outside: Vec<String>,
     pub(super) access: ExecutorAccess,
+    stopping: Signal,
 }
 impl ActiveScope {
     pub(super) fn roots(&self) -> Vec<String> {
         self.scope.roots()
     }
-    pub(super) fn record(&self, write: impl FnOnce(&dyn Recorder)) {
-        if let Some(recorder) = self.scope.transcript() {
-            write(recorder.as_ref());
+    pub(super) async fn recorder(
+        &self,
+        kind: RecordKind,
+        signal: &Signal,
+    ) -> Result<Option<Box<dyn Record>>, ExecutorError> {
+        let Some(recorder) = self.scope.transcript() else {
+            return Ok(None);
+        };
+        futures_util::select_biased! {
+            _ = self.stopping.cancelled().fuse() => Err(ExecutorError::session_closed()),
+            _ = signal.cancelled().fuse() => Err(ExecutorError::new(-32603, "cancelled")),
+            result = recorder.reserve(kind).fuse() => result.map(Some),
         }
     }
     pub(super) async fn authorize(
@@ -509,7 +522,13 @@ impl ActiveScope {
             Ok(grant) => Ok(grant),
             Err(denied) => {
                 let subject = denied_subject(&input);
-                self.record(|recorder| recorder.denied(&input.action, &subject, &denied.trace));
+                if let Some(recorder) = self.scope.transcript() {
+                    if let Ok(recorder) = recorder.reserve(RecordKind::Denial).await {
+                        recorder.denied(&input.action, &subject, &denied.trace);
+                    } else {
+                        tracing::warn!("CCA denial transcript unavailable");
+                    }
+                }
                 if let Some(text) = denied.refusal_text() {
                     REFUSALS.with(|cell| {
                         if let Some(slot) = cell.borrow().as_ref() {
@@ -1197,6 +1216,7 @@ struct StdioChunk {
 pub(super) struct ProcState {
     active: Option<Arc<ActiveScope>>,
     recording: Option<Arc<dyn ProcessRecording>>,
+    recorder: Option<Box<dyn Record>>,
     pid: Option<u32>,
     stdin: Option<Arc<maitake_sync::Mutex<Option<compio::process::ChildStdin>>>>,
     spawned: bool,
@@ -1238,6 +1258,8 @@ pub(super) struct Inner {
     pub(super) options: ExecutorOptions,
     access: ExecutorAccess,
     pub(super) closed: AtomicBool,
+    stopping: Signal,
+    closing: async_lock::OnceCell<Result<(), ExecutorError>>,
     notifiers: Mutex<HashMap<String, mpsc::Sender<(String, PValue)>>>,
     callers: Mutex<HashMap<String, SessionCall>>,
     pub(super) processes: Mutex<HashMap<LosslessString, Arc<ProcEntry>>>,
@@ -1333,6 +1355,8 @@ impl Executor {
         let inner = Arc::new(Inner {
             access,
             closed: AtomicBool::new(false),
+            stopping: Signal::default(),
+            closing: async_lock::OnceCell::new(),
             notifiers: Mutex::new(HashMap::new()),
             callers: Mutex::new(HashMap::new()),
             processes: Mutex::new(HashMap::new()),
@@ -1518,14 +1542,19 @@ impl Executor {
         let active = Arc::new(ActiveScope {
             id: self.0.scope_ids.fetch_add(1, Ordering::AcqRel) + 1,
             scope,
+            stopping: self.0.stopping.clone(),
             outside,
             access,
         });
-        self.0
+        let mut scopes = self
+            .0
             .scope_list
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(active.clone());
+            .unwrap_or_else(|error| error.into_inner());
+        if self.0.scopes_released.load(Ordering::Acquire) {
+            return Err(ExecutorError::session_closed());
+        }
+        scopes.push(active.clone());
         Ok(active)
     }
 
@@ -1559,11 +1588,15 @@ impl Executor {
                     .scope_for(provided, context)
                     .await
                     .map_err(|_| ExecutorError::new(-32603, "Executor scope unavailable"))?;
-                if executor.0.scopes_released.load(Ordering::Acquire) {
-                    let _ = scope.close().await;
-                    return Err(ExecutorError::new(-32603, "Executor session closed"));
+                let activated = executor.activate(scope.clone());
+                if activated.is_err() && scope.close().await.is_err() {
+                    executor
+                        .0
+                        .release_failure_recorded
+                        .store(true, Ordering::Release);
+                    return Err(ExecutorError::internal());
                 }
-                executor.activate(scope)
+                activated
             })
             .await
             .clone();
@@ -1882,6 +1915,7 @@ impl Executor {
             state: Mutex::new(ProcState {
                 active: None,
                 recording: None,
+                recorder: None,
                 pid: None,
                 stdin: None,
                 spawned: false,
@@ -1991,7 +2025,11 @@ impl Executor {
                         false,
                     );
                 }
-                let recording = Self::lock(&entry).recording.clone();
+                let recording = {
+                    let mut state = Self::lock(&entry);
+                    state.recorder.take();
+                    state.recording.take()
+                };
                 if let Some(recording) = recording {
                     recording.ended(None, false);
                 }
@@ -2026,23 +2064,20 @@ impl Executor {
         attribution: Option<&Attribution>,
         cwd: &str,
     ) {
-        let active = Self::lock(entry).active.clone();
-        let Some(active) = active else { return };
+        let recorder = Self::lock(entry).recorder.take();
+        let Some(recorder) = recorder else { return };
         let command = shell_wrapper_script(&params.argv)
             .cloned()
             .unwrap_or_else(|| join_units(&params.argv, " "));
-        let mut recording = None;
-        active.record(|recorder| {
-            recording = Some(recorder.process(ProcessRecord {
-                process_id: params.process_id.clone(),
-                command,
-                shell: basename(&params.argv.first().map(os_text).unwrap_or_default()),
-                cwd: cwd.to_owned(),
-                thread_id: attribution.and_then(|attribution| attribution.thread_id.clone()),
-                tool_call_id: attribution.and_then(|attribution| attribution.tool_call_id.clone()),
-            }));
+        let recording = recorder.process(ProcessRecord {
+            process_id: params.process_id.clone(),
+            command,
+            shell: basename(&params.argv.first().map(os_text).unwrap_or_default()),
+            cwd: cwd.to_owned(),
+            thread_id: attribution.and_then(|attribution| attribution.thread_id.clone()),
+            tool_call_id: attribution.and_then(|attribution| attribution.tool_call_id.clone()),
         });
-        Self::lock(entry).recording = recording;
+        Self::lock(entry).recording = Some(recording);
     }
 
     fn complete_without_spawn(
@@ -2074,7 +2109,7 @@ impl Executor {
             .iter()
             .map(|chunk| (chunk.seq, chunk.stream, chunk.bytes.clone()))
             .collect::<Vec<_>>();
-        {
+        let recording = {
             let mut state = Self::lock(entry);
             state.retained_bytes = chunks.iter().map(|chunk| chunk.bytes.len()).sum();
             state.chunks = chunks.into();
@@ -2091,12 +2126,13 @@ impl Executor {
             state.sandbox_denied = sandbox_denied;
             state.exited_notified = true;
             state.closed_notified = true;
-            if let Some(recording) = state.recording.clone() {
-                for (_, _, bytes) in &emitted {
-                    recording.output(bytes);
-                }
-                recording.ended(Some(exit_code), sandbox_denied);
+            state.recording.take()
+        };
+        if let Some(recording) = recording {
+            for (_, _, bytes) in &emitted {
+                recording.output(bytes);
             }
+            recording.ended(Some(exit_code), sandbox_denied);
         }
         let executor = self.clone();
         let settle = entry.clone();
@@ -2190,7 +2226,10 @@ impl Executor {
                 )
                 .await?
             };
-            Self::lock(entry).active = Some(active.clone());
+            let recorder = active.recorder(RecordKind::Process, &ctx.signal).await?;
+            let mut state = Self::lock(entry);
+            state.active = Some(active.clone());
+            state.recorder = recorder;
             Ok::<_, ExecutorError>(active)
         };
         let (active, resolved_cwd, sandbox) = if self.0.access == ExecutorAccess::UnrestrictedHost {
@@ -2903,7 +2942,7 @@ impl Executor {
                 } else {
                     None
                 };
-                (state.recording.clone(), state.exit_code, seq)
+                (state.recording.take(), state.exit_code, seq)
             };
             executor.maybe_emit_exited(&entry);
             if let Some(recording) = recording {
@@ -2940,6 +2979,9 @@ impl Executor {
                 return Err(unavailable());
             }
         }
+        let recorder = active
+            .recorder(RecordKind::Operation, &self.0.stopping)
+            .await?;
         let uri = to_path_uri(&resolve(cwd, requested))
             .map_err(|error| ExecutorError::new(-32602, error.message))?;
         let opened = authorize_fs_path(
@@ -3008,7 +3050,9 @@ impl Executor {
             }
             drop(state);
             let length = bytes.len() as u64;
-            active.record(|recorder| recorder.read(&canonical, length));
+            if let Some(recorder) = recorder {
+                recorder.read(&canonical, length);
+            }
             Ok((canonical, bytes))
         })
         .await
@@ -3354,11 +3398,14 @@ impl Executor {
         self.check_not_closed()?;
         let sandbox = params.sandbox.clone();
         let active = self.session_scope(&ctx.session_id).await?;
+        let recorder = active.recorder(RecordKind::Operation, &ctx.signal).await?;
         let (resolved, data) = self
             .read_file_in(&active, &params.path, sandbox.as_ref())
             .await?;
         let length = data.len() as u64;
-        active.record(|recorder| recorder.read(&resolved, length));
+        if let Some(recorder) = recorder {
+            recorder.read(&resolved, length);
+        }
         Ok(data)
     }
 
@@ -3378,6 +3425,7 @@ impl Executor {
         self.check_not_closed()?;
         let sandbox = params.sandbox.clone();
         let active = self.session_scope(&ctx.session_id).await?;
+        let recorder = active.recorder(RecordKind::Operation, &ctx.signal).await?;
         let opened = authorize_fs_path(
             &active,
             &params.path,
@@ -3401,7 +3449,7 @@ impl Executor {
                 .map_err(|error| map_fs_error(&error))?;
             let length = params.data.len() as u64;
             let after = (length <= CONTENT_CAPTURE_BYTES).then(|| params.data.clone());
-            active.record(|recorder| {
+            if let Some(recorder) = recorder {
                 recorder.write(WriteRecord {
                     operation: WriteOperation::Write,
                     path: resolved.clone(),
@@ -3410,7 +3458,7 @@ impl Executor {
                     before,
                     after,
                 });
-            });
+            }
             Ok(())
         })
         .await
@@ -3527,6 +3575,7 @@ impl Executor {
             return Err(ExecutorError::new(-32602, "Invalid path"));
         }
         let active = self.session_scope(&ctx.session_id).await?;
+        let recorder = active.recorder(RecordKind::Operation, &ctx.signal).await?;
         let parent_uri = to_path_uri(&dirname(&native))
             .map_err(|error| ExecutorError::new(-32602, error.message))?;
         let (parent, target, grant) = if active.access == ExecutorAccess::UnrestrictedHost {
@@ -3576,7 +3625,7 @@ impl Executor {
                 }
                 return Err(map_fs_error(&error));
             }
-            active.record(|recorder| {
+            if let Some(recorder) = recorder {
                 recorder.write(WriteRecord {
                     operation: WriteOperation::CreateDirectory,
                     path: target.clone(),
@@ -3585,7 +3634,7 @@ impl Executor {
                     before: None,
                     after: None,
                 });
-            });
+            }
             Ok(CreateDirectoryResult::Created {
                 path: to_path_uri(&target)
                     .map_err(|error| ExecutorError::new(-32602, error.message))?,
@@ -3595,7 +3644,12 @@ impl Executor {
     }
 
     pub async fn close(&self) -> Result<(), ExecutorError> {
+        self.0.closing.get_or_init(|| self.shutdown()).await.clone()
+    }
+
+    async fn shutdown(&self) -> Result<(), ExecutorError> {
         self.0.closed.store(true, Ordering::Release);
+        self.0.stopping.cancel();
         self.0
             .notifiers
             .lock()
@@ -3648,34 +3702,44 @@ impl Executor {
         for entry in &entries {
             self.settle_grant(entry).await;
         }
+        if entries.iter().any(|entry| Self::lock(entry).release_failed) {
+            self.0
+                .release_failure_recorded
+                .store(true, Ordering::Release);
+        }
         self.0
             .processes
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
         self.0.scopes_released.store(true, Ordering::Release);
-        let opened = std::mem::take(
-            &mut *self
-                .0
-                .scope_list
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
+        let opened = self
+            .0
+            .scope_list
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         self.0.scopes.lock().await.clear();
         self.0
             .bindings
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
-        let mut scope_failed = false;
-        for active in opened {
-            if active.scope.close().await.is_err() {
-                scope_failed = true;
-            }
-        }
-        let release_failed = entries.iter().any(|entry| Self::lock(entry).release_failed);
-        if self.0.release_failure_recorded.load(Ordering::Acquire) || release_failed || scope_failed
-        {
+        futures_util::stream::iter(opened)
+            .for_each_concurrent(SCOPE_CLOSE_CONCURRENCY, |active| async move {
+                if active.scope.close().await.is_err() {
+                    self.0
+                        .release_failure_recorded
+                        .store(true, Ordering::Release);
+                }
+            })
+            .await;
+        self.0
+            .scope_list
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        if self.0.release_failure_recorded.load(Ordering::Acquire) {
             return Err(ExecutorError::internal());
         }
         Ok(())

@@ -94,12 +94,13 @@ mod net_monitor {
                 return;
             };
             let mut buf = [0u8; 2048];
-            loop {
+            for _ in 0..64 {
                 match read_nonblocking(fd.as_raw_fd(), &mut buf) {
                     Ok(0) => break,
                     Ok(_) => continue,
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => break,
                     Err(_) => {
                         self.fd = None;
                         break;
@@ -122,26 +123,9 @@ mod net_monitor {
                     Ok(0) => {
                         self.fd = None;
                     }
-                    Ok(n) => {
-                        let mut relevant = route_message_relevant(&buf[..n]);
-                        loop {
-                            match read_nonblocking(fd.as_raw_fd(), &mut buf) {
-                                Ok(0) => break,
-                                Ok(m) => {
-                                    relevant |= route_message_relevant(&buf[..m]);
-                                }
-                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(_) => {
-                                    self.fd = None;
-                                    break;
-                                }
-                            }
-                        }
-                        if relevant {
-                            return;
-                        }
-                    }
+                    Ok(n) if route_message_relevant(&buf[..n]) => return,
+                    Ok(_) => ycoding_core::exec::yield_now().await,
+                    Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => return,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         self.fd = None;
@@ -237,6 +221,15 @@ mod net_monitor {
         false
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn route_and_address_changes_wake_but_route_lookups_do_not() {
+        for message in [1, 2, 3, 0xc, 0xd, 0xe, 0x12] {
+            assert!(route_message_relevant(&[4, 0, 5, message]));
+        }
+        assert!(!route_message_relevant(&[4, 0, 5, 4]));
+    }
+
     #[cfg(target_os = "linux")]
     fn open_socket() -> Option<OwnedFd> {
         let raw = unsafe {
@@ -252,7 +245,11 @@ mod net_monitor {
         let owned = unsafe { OwnedFd::from_raw_fd(raw) };
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        addr.nl_groups = 1 | 0x10 | 0x100;
+        addr.nl_groups = (libc::RTMGRP_LINK
+            | libc::RTMGRP_IPV4_IFADDR
+            | libc::RTMGRP_IPV6_IFADDR
+            | libc::RTMGRP_IPV4_ROUTE
+            | libc::RTMGRP_IPV6_ROUTE) as u32;
         let rc = unsafe {
             libc::bind(
                 owned.as_raw_fd(),
@@ -266,13 +263,154 @@ mod net_monitor {
         Some(owned)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn netlink_watches_link_address_and_route_changes_for_both_families() {
+        let fd = open_socket().unwrap();
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&addr) as libc::socklen_t;
+        assert_eq!(
+            unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut addr).cast(), &mut len) },
+            0
+        );
+        for group in [
+            libc::RTMGRP_LINK,
+            libc::RTMGRP_IPV4_IFADDR,
+            libc::RTMGRP_IPV6_IFADDR,
+            libc::RTMGRP_IPV4_ROUTE,
+            libc::RTMGRP_IPV6_ROUTE,
+        ] {
+            assert_ne!(addr.nl_groups & group as u32, 0);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn route_message_relevant(buf: &[u8]) -> bool {
         buf.len() >= 16
     }
 }
 
+#[cfg(windows)]
+mod net_monitor {
+    use std::{
+        collections::BTreeMap,
+        ffi::c_void,
+        ptr,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            CancelMibChangeNotify2, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
+            NotifyRouteChange2, NotifyUnicastIpAddressChange,
+        },
+        Networking::WinSock::AF_UNSPEC,
+    };
+
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    static SIGNALS: Mutex<BTreeMap<usize, async_channel::Sender<()>>> = Mutex::new(BTreeMap::new());
+
+    unsafe extern "system" fn changed<T>(
+        ctx: *const c_void,
+        _: *const T,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        if let Some(signal) = SIGNALS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&ctx.addr())
+        {
+            let _ = signal.try_send(());
+        }
+    }
+
+    pub(super) struct NetworkMonitor {
+        handles: [HANDLE; 3],
+        id: usize,
+        rx: async_channel::Receiver<()>,
+    }
+
+    impl NetworkMonitor {
+        pub(super) fn new() -> Self {
+            let (tx, rx) = async_channel::bounded(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            SIGNALS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(id, tx);
+            let ctx = ptr::without_provenance(id);
+            let mut handles = [ptr::null_mut(); 3];
+            let results = unsafe {
+                [
+                    NotifyRouteChange2(AF_UNSPEC, Some(changed), ctx, false, &mut handles[0]),
+                    NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), ctx, false, &mut handles[1]),
+                    NotifyUnicastIpAddressChange(
+                        AF_UNSPEC,
+                        Some(changed),
+                        ctx,
+                        false,
+                        &mut handles[2],
+                    ),
+                ]
+            };
+            for (handle, status) in handles.iter_mut().zip(results) {
+                if status != NO_ERROR {
+                    *handle = ptr::null_mut();
+                    tracing::warn!(status, "remote network notification registration failed");
+                }
+            }
+            Self { handles, id, rx }
+        }
+
+        pub(super) fn drain_pending(&mut self) {
+            let _ = self.rx.try_recv();
+        }
+
+        pub(super) async fn wait(&mut self) {
+            if self.rx.recv().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    impl Drop for NetworkMonitor {
+        fn drop(&mut self) {
+            SIGNALS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&self.id);
+            for handle in self.handles {
+                if !handle.is_null() {
+                    let status = unsafe { CancelMibChangeNotify2(handle) };
+                    if status != NO_ERROR {
+                        tracing::warn!(status, "remote network notification cancellation failed");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn windows_network_callbacks_coalesce_and_unregister() {
+        let monitor = NetworkMonitor::new();
+        assert!(monitor.handles.iter().all(|handle| !handle.is_null()));
+        let ctx = ptr::without_provenance(monitor.id);
+        for _ in 0..5 {
+            unsafe { changed::<c_void>(ctx, ptr::null(), 0) };
+        }
+        assert_eq!(monitor.rx.len(), 1);
+        let rx = monitor.rx.clone();
+        drop(monitor);
+        assert!(rx.is_closed());
+    }
+}
+
 #[cfg(not(any(
+    windows,
     target_os = "macos",
     target_os = "freebsd",
     target_os = "openbsd",
@@ -483,6 +621,7 @@ pub(super) struct WakeMonitor {
     net: net_monitor::NetworkMonitor,
     power: Option<power_monitor::PowerMonitor>,
     clock: SleepClock,
+    next_wake: Instant,
     manual_rx: Option<async_channel::Receiver<()>>,
 }
 
@@ -492,6 +631,7 @@ impl WakeMonitor {
             net: net_monitor::NetworkMonitor::new(),
             power: power_monitor::PowerMonitor::start(),
             clock: SleepClock::new(),
+            next_wake: Instant::now(),
             manual_rx: None,
         }
     }
@@ -503,6 +643,7 @@ impl WakeMonitor {
             net: net_monitor::NetworkMonitor::new(),
             power: None,
             clock: SleepClock::new(),
+            next_wake: Instant::now(),
             manual_rx: Some(rx),
         };
         (monitor, tx)
@@ -527,6 +668,9 @@ impl WakeMonitor {
     }
 
     pub(super) async fn wait(&mut self) {
+        if self.next_wake > Instant::now() {
+            ycoding_core::exec::sleep_until(self.next_wake).await;
+        }
         let mut net = std::pin::pin!(self.net.wait().fuse());
         let mut power = std::pin::pin!(
             async {
@@ -555,6 +699,7 @@ impl WakeMonitor {
             _ = power => {}
             _ = net => {}
         }
+        self.next_wake = Instant::now() + Duration::from_millis(500);
     }
 }
 
@@ -594,6 +739,18 @@ mod tests {
             mono0 + Duration::from_secs(1),
         );
         assert_eq!(jump, Some(Duration::from_secs(29)));
+    }
+
+    #[compio::test]
+    async fn network_bursts_do_not_spin_the_reconnect_supervisor() {
+        let (mut monitor, tx) = WakeMonitor::for_test();
+        tx.try_send(()).unwrap();
+        monitor.wait().await;
+        tx.try_send(()).unwrap();
+        assert!(monitor.wait().now_or_never().is_none());
+        ycoding_core::exec::timeout(Duration::from_secs(1), monitor.wait())
+            .await
+            .expect("a later route change still wakes the supervisor");
     }
 
     #[compio::test]

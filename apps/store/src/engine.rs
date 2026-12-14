@@ -277,6 +277,7 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::RevisionTable::NAME,
     crate::session::ManifestTable::NAME,
     crate::model_incident::IncidentTable::NAME,
+    crate::model_incident::PointTable::NAME,
     crate::model_incident::RollupTable::NAME,
     crate::session::TranscriptRowTable::NAME,
     crate::session::TranscriptCheckpointTable::NAME,
@@ -1169,6 +1170,7 @@ impl Client {
                 Ok((
                     value,
                     Snapshot {
+                        deleting: None,
                         read: Arc::new(read),
                         usage_validated,
                         _permit: permit,
@@ -1535,6 +1537,14 @@ impl Client {
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        self.read_snapshot(false)
+    }
+
+    pub fn projection_snapshot(&self) -> Result<Snapshot, Error> {
+        self.read_snapshot(true)
+    }
+
+    fn read_snapshot(&self, committed: bool) -> Result<Snapshot, Error> {
         let start = Instant::now();
         let max = self.0.options.max_snapshots;
         let reserve = if self
@@ -1549,7 +1559,7 @@ impl Client {
         } else {
             0
         };
-        let result = self.open_snapshot(max - reserve, false);
+        let result = self.open_snapshot(max - reserve, committed);
         operations::record(
             Metric::StoreReadMicros,
             start.elapsed().as_micros() as u64,
@@ -1586,6 +1596,7 @@ impl Client {
         let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
         let usage_validated = self.usage_validation().complete();
         let state = &self.0.write;
+        let mut deleting = None;
         let (read, view) = if state.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2)
             && let (read, Some(view)) = stamped(database, &state.stamp)?
         {
@@ -1596,18 +1607,19 @@ impl Client {
                 .read()
                 .unwrap_or_else(|error| error.into_inner());
             self.0.ensure_open()?;
-            if let Some(published) = flushing.as_ref() {
+            if let Some(PublishedRead::Pinned { read, view }) = flushing.as_ref() {
                 operations::record(Metric::StoreCommitOverlap, 1, Outcome::Ok);
-                (
-                    published.read.clone(),
-                    committed.then(|| published.view.clone()),
-                )
+                (read.clone(), committed.then(|| view.clone()))
             } else {
+                if committed && let Some(PublishedRead::Deleting(change)) = flushing.as_ref() {
+                    deleting = Some(change.clone());
+                }
                 let (read, view) = stamped(database, &state.stamp)?;
                 (Arc::new(read), view)
             }
         };
         Ok(Snapshot {
+            deleting,
             read,
             usage_validated,
             _permit: permit,
@@ -1836,9 +1848,17 @@ fn stamped(
     Ok((read, view))
 }
 
-struct PublishedRead {
-    read: Arc<ReadTransaction>,
-    view: SnapshotView,
+enum PublishedRead {
+    Pinned {
+        read: Arc<ReadTransaction>,
+        view: SnapshotView,
+    },
+    Deleting(Arc<Deleting>),
+}
+
+struct Deleting {
+    position: u64,
+    tables: Vec<&'static str>,
 }
 
 struct Changes {
@@ -2015,6 +2035,7 @@ impl WriteState {
             metadata,
             catalog: self.catalog,
             dirty: false,
+            deleted: false,
             analytics_privacy_changed: false,
             usage_structure_changed: false,
             changed: Vec::new(),
@@ -2033,6 +2054,7 @@ impl WriteState {
             Ok(value)
         }));
         let dirty = write.dirty || !write.events.is_empty();
+        let deleted = write.deleted;
         let failed = write.failed;
         let rejection = write.rejection.take();
         let changes = Changes {
@@ -2047,17 +2069,22 @@ impl WriteState {
             Ok(Ok(value)) if !failed && dirty => {
                 transaction.set_quick_repair(true);
                 if self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2) {
-                    if matches!(durability, Durability::None) {
+                    let published = if matches!(durability, Durability::None) || !deleted {
                         let (read, view) = stamped(database, &self.stamp)?;
-                        let mut flushing = self
-                            .flushing
-                            .write()
-                            .unwrap_or_else(|error| error.into_inner());
-                        *flushing = Some(PublishedRead {
+                        PublishedRead::Pinned {
                             read: Arc::new(read),
                             view: view.ok_or(Error::WriterFenced)?,
-                        });
-                    }
+                        }
+                    } else {
+                        PublishedRead::Deleting(Arc::new(Deleting {
+                            position: self.stamp.projection_position.load(Ordering::SeqCst),
+                            tables: changes.tables.clone(),
+                        }))
+                    };
+                    *self
+                        .flushing
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(published);
                     epoch_advance(&self.stamp.epoch);
                 }
                 transaction
@@ -2097,6 +2124,7 @@ pub struct Write<'a> {
     metadata: &'a Metadata,
     catalog: Catalog,
     dirty: bool,
+    deleted: bool,
     analytics_privacy_changed: bool,
     usage_structure_changed: bool,
     changed: Vec<&'static str>,
@@ -2469,8 +2497,9 @@ impl Write<'_> {
             crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
             Ok(true)
         })();
-        self.dirty |= matches!(result, Ok(true));
         if matches!(result, Ok(true)) {
+            self.dirty = true;
+            self.deleted = true;
             if !self.changed.contains(&T::NAME) {
                 self.changed.push(T::NAME);
             }
@@ -2664,6 +2693,7 @@ impl Versions {
 }
 
 pub struct Snapshot {
+    deleting: Option<Arc<Deleting>>,
     pub(crate) usage_validated: bool,
     pub(crate) read: Arc<ReadTransaction>,
     _permit: SnapshotPermit,
@@ -2731,6 +2761,16 @@ impl Snapshot {
             .tables
             .index(T::NAME)
             .map(|index| view.versions[index])
+    }
+
+    pub fn projection_position_for(&self, tables: &[&str]) -> Option<u64> {
+        self.projection_position().or_else(|| {
+            let change = self.deleting.as_ref()?;
+            (!tables.is_empty()
+                && !change.tables.is_empty()
+                && tables.iter().all(|name| !change.tables.contains(name)))
+            .then_some(change.position)
+        })
     }
 
     pub fn projection_position(&self) -> Option<u64> {
@@ -3854,6 +3894,13 @@ mod tests {
             .unwrap()
             .get::<Stamp>(&Stamp::primary_key(&1))
             .unwrap();
+        let projected = store.client().projection_snapshot().unwrap();
+        assert_eq!(projected.projection_position(), Some(baseline_position));
+        assert_eq!(
+            projected.get::<Stamp>(&Stamp::primary_key(&1)).unwrap(),
+            None
+        );
+        drop(projected);
         let during = store.client().transcript_snapshot().unwrap();
         let visible = during.get::<Stamp>(&Stamp::primary_key(&1)).unwrap();
         let position = during.projection_position();
@@ -4827,10 +4874,37 @@ mod tests {
         let during = store.snapshot().unwrap();
         assert!(during.view().is_none());
         drop(during);
+        let projected = store.client().projection_snapshot().unwrap();
+        let position = projected.projection_position();
+        let visible = projected.get::<Stamp>(&Stamp::primary_key(&1)).unwrap();
+        drop(projected);
         release.send(()).unwrap();
         receipt.wait().unwrap();
+        assert_eq!(position, Some(before.projection_position));
+        assert_eq!(visible, None);
         let after = store.snapshot().unwrap().view().unwrap().clone();
         assert!(!before.same(&after));
+        let state = &store.client.0.write;
+        let database = store.client.0.database.read().unwrap();
+        let (_, changes) = state
+            .transact(
+                database.as_ref().unwrap(),
+                store.metadata(),
+                redb::Durability::Immediate,
+                |tx| tx.delete::<Stamp>(&Stamp::primary_key(&1)),
+            )
+            .unwrap();
+        let projected = store.client().projection_snapshot().unwrap();
+        assert!(state.bump(&mut changes.unwrap()));
+        state.stabilize();
+        drop(database);
+        assert!(projected.view().is_none());
+        assert_eq!(
+            projected.projection_position_for(&[Other::NAME]),
+            Some(after.projection_position)
+        );
+        assert_eq!(projected.projection_position_for(&[Stamp::NAME]), None);
+        drop(projected);
         store.shutdown().unwrap();
         std::fs::remove_file(path).unwrap();
     }

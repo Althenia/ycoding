@@ -680,6 +680,7 @@ async function subscribeSession(
     h.now(),
   )
   await h.send(agentName)
+  expect(agent.acceptSubscription(input.requestID, subscriptionID, scope, h.now(), "send", "backend-epoch")).toEqual([])
   const received = h.receive("client")
   expect(settled(received)).toContainEqual(expect.objectContaining({ requestID, status: "success" }))
   consumeSettled(h, client, received)
@@ -796,6 +797,42 @@ test("an older browser keeps a narrow terminal for an operation that already dec
   ])
   expect(h.close.filter((entry) => entry.id !== "agent")).toEqual([])
   expect(client.state).toBe("established")
+  h.relay.closeDevice()
+  expect(h.relay.reservation.used).toBe(0)
+})
+
+test("relay-local withdrawals and duplicate acknowledgements need no agent slot under congestion", async () => {
+  const h = await harness({ start: 1_000 })
+  const agent = await h.attach("agent", "agent")
+  const client = await h.attach("client")
+  const busy = await h.attach("busy")
+  await subscribeSession(h, "agent", agent, client, "sub_busy")
+  for (let i = defaultBudgets.pendingRequests - 1; i >= 0; i--) h.request(busy)
+  await h.send("busy")
+  expect(h.relay.connection("agent")!.requestSlots).toBe(0)
+  const operation = operations.find((item) => item.diagnosticName === "event.unsubscribe")!
+  for (let i = 0; i < 2; i++) {
+    const requestID = client.request(
+      operation.operationId,
+      create(ScopeSchema, { target: { case: "session", value: "ses_1" } }),
+      encodeStrict(event_unsubscribe_RequestSchema, create(event_unsubscribe_RequestSchema, { subscriptionId: "sub_busy" })),
+      512,
+      h.now(),
+    ).requestID!
+    await h.send("client")
+    expect(settled(h.receive("client"))).toEqual([expect.objectContaining({ requestID, status: "success" })])
+    expect(h.relay.connection("agent")!.requestSlots).toBe(0)
+  }
+  const received = dispatches(h, "agent")
+  expect(agent.state).toBe("established")
+  expect(received.filter((entry) => entry.operation.diagnosticName === "session.todo.list")).toHaveLength(defaultBudgets.pendingRequests)
+  expect(received.filter((entry) => entry.operation.diagnosticName === "event.unsubscribe")).toEqual([])
+  const snapshots = h.collected.get("agent")!.flatMap(({ frame }) =>
+    frame?.body.case === "control" && frame.body.value.kind.case === "subscriptionSnapshot"
+      ? [frame.body.value.kind.value.sessionIds] : [],
+  )
+  expect(snapshots.at(-1)).toEqual([])
+  expect(h.close).toEqual([])
   h.relay.closeDevice()
   expect(h.relay.reservation.used).toBe(0)
 })

@@ -221,6 +221,12 @@ export class BinaryRelayAdapter {
     this.#beginBatch()
     try {
       if (!this.#transmit(pair[1], identity.connectionID, carrier.start())) throw new Error("Relay transport failed during upgrade")
+      if (identity.role === "agent") {
+        for (const prior of this.#attached.values()) {
+          if (prior.role !== "agent" || prior === identity) continue
+          if (this.#socketFor(prior.connectionID)?.readyState !== WebSocket.OPEN) await this.#closed(prior, 1006)
+        }
+      }
       await this.#relay.attach(identity)
       this.#settle()
       await this.#armAlarm()

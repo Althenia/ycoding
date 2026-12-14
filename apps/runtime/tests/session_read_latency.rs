@@ -1671,6 +1671,32 @@ async fn cqrs_read_event_and_storage_benchmark() {
     summarize_us("local_commit_to_client_index", commit_to_client);
     print_resources("cqrs_after_index_delivery");
     drop(index_sub);
+    let mut acknowledgements = Vec::with_capacity(200);
+    let mut reads = Vec::with_capacity(200);
+    for i in 0..200 {
+        let id = &created_ids[2 + i % 10];
+        let title = format!("committed-{i}");
+        let scope = || Scope::Session(id.clone());
+        let (_, elapsed) = timed_call(
+            &client,
+            "session.rename",
+            scope(),
+            &format!(r#"{{"params":{{"sessionID":"{id}"}},"payload":{{"title":"{title}"}}}}"#),
+        )
+        .await;
+        acknowledgements.push(elapsed);
+        let (row, elapsed) = timed_call(
+            &client,
+            "session.get",
+            scope(),
+            &format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#),
+        )
+        .await;
+        reads.push(elapsed);
+        assert_eq!(json_text(&row, &["data", "title"]), Some(title));
+    }
+    summarize_us("local_rename_ack", acknowledgements);
+    summarize_us("local_read_after_ack", reads);
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
     remote_derived_support::stop(&created_ids[0]).await;

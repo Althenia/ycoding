@@ -75,13 +75,15 @@ async fn housekeeping_retries_abandoned_stages_and_preserves_live_paths() {
         sleeps,
     });
     let maintenance = Maintenance::new(&f.factory);
-    maintenance.spawn(
-        f.sessions(),
-        f.locations(),
-        f.factory.clone(),
-        clock.clone(),
-        Arc::new(Vec::new),
-    );
+    maintenance
+        .spawn(
+            f.sessions(),
+            f.locations(),
+            f.factory.clone(),
+            clock.clone(),
+            Arc::new(Vec::new),
+        )
+        .unwrap();
     let mut timers = vec![];
     let tick = hourly(&receiver, &mut timers).await;
     assert!(
@@ -471,13 +473,15 @@ async fn production_startup_and_hourly_sweep_prune_local_only() {
     let active = Arc::new(Mutex::new(vec![session::Id::new("ses_active").unwrap()]));
     let activity = active.clone();
     let maintenance = Maintenance::new(&f.factory);
-    maintenance.spawn(
-        f.sessions(),
-        f.locations(),
-        f.factory.clone(),
-        clock.clone(),
-        Arc::new(move || activity.lock().unwrap().clone()),
-    );
+    maintenance
+        .spawn(
+            f.sessions(),
+            f.locations(),
+            f.factory.clone(),
+            clock.clone(),
+            Arc::new(move || activity.lock().unwrap().clone()),
+        )
+        .unwrap();
     let present = |name: &str| {
         f.store
             .snapshot()
@@ -554,13 +558,15 @@ async fn terminal_after_startup_prunes_without_an_hourly_tick() {
         sleeps,
     });
     let maintenance = Maintenance::new(&f.factory);
-    maintenance.spawn(
-        f.sessions(),
-        f.locations(),
-        f.factory.clone(),
-        clock.clone(),
-        Arc::new(Vec::new),
-    );
+    maintenance
+        .spawn(
+            f.sessions(),
+            f.locations(),
+            f.factory.clone(),
+            clock.clone(),
+            Arc::new(Vec::new),
+        )
+        .unwrap();
     let mut held = Vec::new();
     let _hour = hourly(&timers, &mut held).await;
     for (id, kind, fields) in [

@@ -4,7 +4,7 @@ use std::{
     future::Future,
     ops::Bound,
     sync::{Arc, Mutex},
-    task::{Context, Poll, Waker},
+    task::Poll,
 };
 use ycoding_core::{
     process::guardrails::{self, CustomLayer, Guardrails, Input, Limits, Settings},
@@ -511,8 +511,19 @@ async fn ordinary_permission_assert_keeps_pending_wait_and_cancellation() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
     let mut waiting = Box::pin(service.assert(request(&h.root, "per_ordinary", "one"), None));
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Pending));
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(5),
+        std::future::poll_fn(|context| {
+            assert!(waiting.as_mut().poll(context).is_pending());
+            if h.emitted("permission.asked") == 1 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("manual request reached the pending state");
     assert_eq!(service.list().len(), 1);
     assert_eq!(h.emitted("permission.asked"), 1);
     drop(waiting);

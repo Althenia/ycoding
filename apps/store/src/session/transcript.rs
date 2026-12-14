@@ -82,6 +82,9 @@ where
             .downcast_ref::<Message>()
             .map(|row| (row, stored))
     });
+    if tx.registered::<super::diagnostics::HistoryTable>() {
+        super::diagnostics::changed(tx, old, new.map(|(row, _)| row))?;
+    }
     if tx.registered::<DiagnosticMessageTable>() {
         if let Some((row, _)) = new {
             let projection = DiagnosticMessage::project(row);

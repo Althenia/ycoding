@@ -2835,13 +2835,15 @@ async fn retention_runs_at_boot_waits_an_hour_after_settlement_reloads_global_an
     let active = Arc::new(Mutex::new(vec![session::Id::new("ses_active").unwrap()]));
     let runtime_active = active.clone();
     let maintenance = Maintenance::new(&f.factory);
-    maintenance.spawn(
-        f.sessions(),
-        f.locations(),
-        f.factory.clone(),
-        clock.clone(),
-        Arc::new(move || runtime_active.lock().unwrap().clone()),
-    );
+    maintenance
+        .spawn(
+            f.sessions(),
+            f.locations(),
+            f.factory.clone(),
+            clock.clone(),
+            Arc::new(move || runtime_active.lock().unwrap().clone()),
+        )
+        .unwrap();
     let mut held = Vec::new();
     let first = hourly(&receiver, &mut held).await;
     assert!(
@@ -3138,13 +3140,15 @@ async fn retention_configuration_failure_preserves_data_and_recovers_on_the_next
         sleeps,
     });
     let maintenance = Maintenance::new(&f.factory);
-    maintenance.spawn(
-        f.sessions(),
-        locations,
-        f.factory.clone(),
-        clock,
-        Arc::new(Vec::new),
-    );
+    maintenance
+        .spawn(
+            f.sessions(),
+            locations,
+            f.factory.clone(),
+            clock,
+            Arc::new(Vec::new),
+        )
+        .unwrap();
     let mut held = Vec::new();
     let first = hourly(&receiver, &mut held).await;
     assert!(
@@ -4560,13 +4564,15 @@ mod shell_retry {
             }
             true
         });
-        maintenance.spawn(
-            f.sessions(),
-            f.locations(),
-            f.factory.clone(),
-            Arc::new(runner::WallClock),
-            Arc::new(Vec::new),
-        );
+        maintenance
+            .spawn(
+                f.sessions(),
+                f.locations(),
+                f.factory.clone(),
+                Arc::new(runner::WallClock),
+                Arc::new(Vec::new),
+            )
+            .unwrap();
         let pins = std::iter::repeat_with(|| f.store.transcript_snapshot())
             .map_while(Result::ok)
             .collect::<Vec<_>>();
@@ -4599,13 +4605,15 @@ mod shell_retry {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
             false
         });
-        maintenance.spawn(
-            f.sessions(),
-            f.locations(),
-            f.factory.clone(),
-            Arc::new(runner::WallClock),
-            Arc::new(Vec::new),
-        );
+        maintenance
+            .spawn(
+                f.sessions(),
+                f.locations(),
+                f.factory.clone(),
+                Arc::new(runner::WallClock),
+                Arc::new(Vec::new),
+            )
+            .unwrap();
         ycoding_core::exec::timeout(Duration::from_secs(5), first.recv())
             .await
             .unwrap()
@@ -4919,6 +4927,28 @@ async fn codex_quota_command_comes_only_from_global_config() {
         );
         quota.shutdown().await.unwrap();
     }
+}
+
+#[test]
+fn settled_history_overflow_wakes_one_reconciliation() {
+    let mut deadlines = Deadlines::default();
+    for n in 0..4096 {
+        assert!(schedule_settled(
+            &mut deadlines,
+            10,
+            session::Id::new(format!("ses_{n}")).unwrap()
+        ));
+    }
+    assert!(
+        schedule_settled(&mut deadlines, 11, session::Id::new("ses_gap").unwrap()),
+        "missing reconciliation wake"
+    );
+    assert!(!schedule_settled(
+        &mut deadlines,
+        11,
+        session::Id::new("ses_gap_2").unwrap()
+    ));
+    assert_eq!(deadlines.len(), 4096);
 }
 
 #[test]

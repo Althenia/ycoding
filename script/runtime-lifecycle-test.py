@@ -318,6 +318,69 @@ def exercise_session(profile, sessions, requests, positions):
         profile.run("api", "usage.get")
 
 
+def check_retirement(warm, settled):
+    for metric, headroom in (("descriptors", 8), ("sockets", 0), ("threads", 4),
+                             ("children", 0), ("rss", 128 * 1024 * 1024)):
+        assert settled[metric] <= warm[metric] + headroom, (metric, warm, settled)
+    assert settled["children"] == 0, ("children", settled)
+
+
+def fixed_churn(cli, root, cycles):
+    import psutil
+
+    profile = Profile(cli, root / "fixed")
+    started = time.monotonic()
+
+    def sample(stage, count, heap=True):
+        assert profile.info()["pid"] == runtime.pid and runtime.is_running()
+        values = process_sample(runtime, heap)
+        print(json.dumps(dict(stage=stage, pid=runtime.pid, cycles=count,
+                              elapsed=time.monotonic() - started,
+                              db_bytes=sum(p.stat().st_size for p in root.rglob("*.redb")),
+                              **values)), flush=True)
+        return values
+
+    def cycle():
+        created = json.loads(profile.run("api", "session.create", "--data", '{"title":"fixed"}'))
+        param = "sessionID=" + created["data"]["id"]
+        profile.run("api", "session.snapshot", "--param", param, contains="fixed")
+        profile.run("api", "session.remove", "--param", param)
+
+    def empty():
+        page = json.loads(profile.run("api", "session.list", "--param", "limit=1"))
+        assert page["data"] == [], "retired Session is still listed"
+
+    try:
+        profile.run("service", "start", contains="started")
+        runtime = psutil.Process(profile.info()["pid"])
+        assert Path(runtime.exe()).samefile(cli.with_name("ycoding-runtime"))
+        sample("before", 0)
+        for _ in range(16):
+            cycle()
+        empty()
+        time.sleep(65)
+        warm = sample("warm", 0)
+        for count in range(1, cycles + 1):
+            cycle()
+            if count % 50 == 0:
+                empty()
+                sample("active", count, count % 250 == 0)
+        empty()
+        sample("drained", cycles)
+        time.sleep(65)
+        retired = sample("retired", cycles)
+        idle = time.monotonic()
+        time.sleep(30)
+        settled = sample("settled", cycles)
+        print(json.dumps(dict(idle_cpu_percent=100 * (settled["cpu"] - retired["cpu"]) /
+                              (time.monotonic() - idle))), flush=True)
+        check_retirement(warm, settled)
+    finally:
+        if profile.registration.exists():
+            profile.run("service", "stop", contains="stopped")
+            assert not profile.registration.exists()
+
+
 def sustained_pressure(binary, seconds):
     import psutil
     import re
@@ -339,7 +402,9 @@ def sustained_pressure(binary, seconds):
             assert int(current) == pid
             process = psutil.Process(pid)
             assert process.ppid() == child.pid and Path(process.exe()).samefile(binary)
-            sample = process_sample(process, stage in ("baseline", "drained", "retired"))
+            inspect = stage in ("baseline", "drained", "retired") or (
+                stage == "active" and (int(rounds) == 1 or int(rounds) % 128 == 0))
+            sample = process_sample(process, inspect)
             print(json.dumps(dict(stage=stage, pid=pid, elapsed=int(elapsed), rounds=int(rounds), **sample)), flush=True)
             stages.setdefault(stage, []).append(sample)
             if stage == "drained":
@@ -347,11 +412,7 @@ def sustained_pressure(binary, seconds):
         if child.wait():
             raise subprocess.CalledProcessError(child.returncode, command)
     assert list(stages) == ["baseline", "active", "drained", "retired", "settled"]
-    warm = stages["active"][0]
-    settled = stages["settled"][0]
-    for metric, headroom in (("descriptors", 8), ("sockets", 0), ("threads", 4), ("children", 0)):
-        assert settled[metric] <= warm[metric] + headroom, (metric, warm, settled)
-    assert settled["rss"] <= warm["rss"] + 128 * 1024 * 1024, (warm, settled)
+    check_retirement(stages["active"][0], stages["settled"][0])
 
 
 def mixed_soak(cli, root, minutes, pressure, relay):
@@ -381,10 +442,11 @@ def mixed_soak(cli, root, minutes, pressure, relay):
                                         "session_view_cached_bytes", "session_view_cache_eviction",
                                         "transcript_resident_bytes", "projection_lag", "event_subscriber_depth",
                                         "event_subscriber_lag_micros", "store_active_snapshots")}
-        print(json.dumps(dict(stage=stage, elapsed=time.monotonic() - started,
+        print(json.dumps(dict(stage=stage, pid=runtime.pid, elapsed=time.monotonic() - started,
                               db_bytes=sum(p.stat().st_size for p in root.rglob("*.redb")),
                               requests=requests, completed=completed, window_means=history,
                               window_at=historical.get("generatedAtMs"), **sample)), flush=True)
+        return sample
 
     try:
         profile.run("service", "start", contains="started")
@@ -397,9 +459,14 @@ def mixed_soak(cli, root, minutes, pressure, relay):
         completed = {case: 0 for _, case in tests}
         started = time.monotonic()
         measure("before", True)
+        for _ in range(20):
+            exercise_session(profile, sessions, requests, positions)
+            requests += 1
+        time.sleep(65)
+        warm = measure("warm", True)
         deadline = time.monotonic() + minutes * 60
-        next_sample = started + 30
-        next_heap = started + 600
+        next_sample = time.monotonic() + 30
+        next_heap = time.monotonic() + 600
         with ThreadPoolExecutor(max_workers=len(tests) + 1) as pool:
             sustained = pool.submit(sustained_pressure, pressure, minutes * 60)
             jobs = {pool.submit(workload, *test): test for test in tests}
@@ -428,7 +495,7 @@ def mixed_soak(cli, root, minutes, pressure, relay):
         time.sleep(65)
         measure("retired")
         time.sleep(30)
-        measure("settled", True)
+        check_retirement(warm, measure("settled", True))
     finally:
         if profile.registration.exists():
             profile.run("service", "stop", contains="stopped")
@@ -438,12 +505,19 @@ def mixed_soak(cli, root, minutes, pressure, relay):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
-    parser.add_argument("--soak-minutes", type=int, help="Mixed load with psutil and release-mode test executables")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--soak-minutes", type=int, help="Mixed load with psutil and release-mode test executables")
+    mode.add_argument("--fixed-cycles", type=int, help="Create, read and retire Sessions on one managed service")
     parser.add_argument("--pressure", type=Path)
     parser.add_argument("--relay", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ycoding-lifecycle-") as tmp:
         root = Path(tmp).resolve()
+        if args.fixed_cycles is not None:
+            if args.fixed_cycles < 1:
+                parser.error("--fixed-cycles must be positive")
+            fixed_churn(args.cli.resolve(), root, args.fixed_cycles)
+            raise SystemExit(0)
         if args.soak_minutes is not None:
             if args.soak_minutes < 1 or not args.pressure or not args.relay:
                 parser.error("a positive --soak-minutes requires --pressure and --relay")

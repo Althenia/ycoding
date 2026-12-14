@@ -126,6 +126,26 @@ test("records sent timeout once and a rejected preflight with no wire time", asy
   } finally { f.transport.close() }
 })
 
+test.each([100, 20])("a mutation with %i ms of pacing left spends one deadline and never replays", async (wait) => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    await fillWindow(f, requestCapacity)
+    f.advance(WireLimit.RATE_WINDOW_MS - wait)
+    const pending = f.transport.request("session.interrupt", { sessionID: "ses_a", timeoutMs: 50 })
+    f.advance(50)
+    expect(socket.cancelled.size).toBe(wait < 50 ? 1 : 0)
+    f.advance(WireLimit.RATE_WINDOW_MS)
+    const mutations = socket.dispatches.filter((entry) => entry.operation.diagnosticName === "session.interrupt")
+    expect(mutations).toHaveLength(wait < 50 ? 1 : 0)
+    if (wait < 50) {
+      expect(await pending).toMatchObject({ status: "unknown", error: { code: "outcome_unknown" } })
+      expect(socket.cancelled.has(mutations[0]!.requestID)).toBe(true)
+    }
+    if (wait > 50) expect(await pending).toMatchObject({ status: "failed", error: { code: "timeout" } })
+  } finally { f.transport.close() }
+})
+
 test("a timed-out mutation cancels relay work without replaying or reporting a definite failure", async () => {
   const f = transportFixture()
   try {

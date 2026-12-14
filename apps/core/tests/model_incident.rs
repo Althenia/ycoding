@@ -541,6 +541,167 @@ async fn incident_projection_is_shared_until_the_last_service_is_dropped() {
 }
 
 #[compio::test]
+async fn filtered_reports_observe_both_point_keys_when_an_incident_moves() {
+    use ycoding_store::{
+        TableSpec,
+        model_incident::{PointTable, point_key},
+    };
+    let store = store();
+    put(&store, vec![row("inc_move", "fallback", 10, "", &[])]);
+    let (send, receive) = std::sync::mpsc::channel();
+    let _watch = store.observe_projections(move |_, keys, _, _| {
+        let changed: Vec<_> = keys
+            .iter()
+            .filter(|(name, _)| *name == PointTable::NAME)
+            .map(|(_, key)| key.clone())
+            .collect();
+        send.send(changed).is_ok()
+    });
+    store
+        .submit(|tx| IncidentTable::put(tx, &row("inc_move", "fallback", 20, "", &[])))
+        .unwrap()
+        .await
+        .unwrap();
+    let mut keys = receive.try_recv().unwrap();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [point_key(10, &s("inc_move")), point_key(20, &s("inc_move"))]
+    );
+}
+
+#[compio::test]
+async fn filtered_reports_page_cold_and_distinct_windows_without_reader_history_work() {
+    use ycoding_store::model_incident::BUCKET_MILLIS;
+
+    let store = store();
+    let mut rows: Vec<_> = (0..1024)
+        .map(|i| row(&format!("inc_{i}"), "fallback", i, "", &[]))
+        .collect();
+    for i in 1..=128 {
+        for agent in ["build", "plan"] {
+            rows.push(Incident {
+                agent: s(agent),
+                model_id: s("mini"),
+                ..row(
+                    &format!("inc_{agent}_{i}"),
+                    "fallback",
+                    i * BUCKET_MILLIS,
+                    "",
+                    &[],
+                )
+            });
+        }
+    }
+    put(&store, rows);
+    let _owner = Service::new(store.client());
+    let reads = store.read_statement(usize::MAX);
+    let service = Service::new(reads.client().clone());
+    let window = ReportInput {
+        from: Some(512),
+        to: Some(128 * BUCKET_MILLIS),
+        limit: Some(1),
+        ..report_input("agent")
+    };
+    let page = service.report(window.clone()).await.unwrap();
+    assert_eq!(page.groups.get(), 3);
+    assert_eq!(
+        summary(&page),
+        [owned("openai", "gpt", Some("build"), [512, 0, 0, 1023])]
+    );
+    for (offset, agent) in [(1, "build"), (2, "plan")] {
+        let page = service
+            .report(ReportInput {
+                offset: Some(offset),
+                ..window.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.groups.get(), 3);
+        assert_eq!(
+            summary(&page),
+            [owned(
+                "openai",
+                "mini",
+                Some(agent),
+                [127, 0, 0, 127 * BUCKET_MILLIS]
+            )]
+        );
+    }
+    for i in 1..=48 {
+        let page = service
+            .report(ReportInput {
+                from: Some(i),
+                to: Some(1024 - i),
+                ..report_input("model")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            summary(&page),
+            [owned("openai", "gpt", None, [1024 - 2 * i, 0, 0, 1023 - i])]
+        );
+    }
+    assert_eq!(reads.usage(), Default::default());
+}
+
+#[compio::test]
+async fn filtered_reports_invalidate_when_totals_and_last_do_not_change() {
+    let store = store();
+    put(
+        &store,
+        vec![
+            row("inc_move", "fallback", 10, "", &[]),
+            row("inc_keep", "fallback", 10, "", &[]),
+            row("inc_last", "fallback", 40, "", &[]),
+        ],
+    );
+    let _owner = Service::new(store.client());
+    let reads = store.read_statement(usize::MAX);
+    let service = Service::new(reads.client().clone());
+    let window = ReportInput {
+        from: Some(10),
+        to: Some(20),
+        ..report_input("model")
+    };
+    let initial = service.report(window.clone()).await.unwrap();
+    assert_eq!(
+        summary(&initial),
+        [owned("openai", "gpt", None, [2, 0, 0, 10])]
+    );
+    store
+        .submit(|tx| IncidentTable::put(tx, &row("inc_move", "fallback", 20, "", &[])))
+        .unwrap()
+        .await
+        .unwrap();
+    let changed = service.report(window.clone()).await.unwrap();
+    assert_eq!(
+        summary(&changed),
+        [owned("openai", "gpt", None, [1, 0, 0, 10])]
+    );
+    store
+        .submit(|tx| ycoding_store::model_incident::delete_expired(tx, 11))
+        .unwrap()
+        .await
+        .unwrap();
+    let expired = service.report(window).await.unwrap();
+    assert_eq!(expired.groups.get(), 0);
+    assert!(expired.rows.is_empty());
+    let retained = service
+        .report(ReportInput {
+            from: Some(20),
+            ..report_input("model")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        summary(&retained),
+        [owned("openai", "gpt", None, [2, 0, 0, 40])]
+    );
+    assert_eq!(reads.usage(), Default::default());
+}
+
+#[compio::test]
 async fn report_pages_use_prepared_counts_after_replacement_and_expiry() {
     use ycoding_store::TableSpec;
     let store = store();

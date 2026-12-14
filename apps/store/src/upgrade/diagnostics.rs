@@ -91,3 +91,108 @@ fn emit<S: TableSpec, D: TableSpec>(
     }
     Ok(())
 }
+
+fn replay_windows<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    open: impl Fn(&'static str) -> Result<T, TableError>,
+    mut emit: impl FnMut(usize, &[u8], &[u8]) -> Result<(), Error>,
+) -> Result<[u64; 3], Error> {
+    use crate::session::diagnostics::{
+        History, HistoryTable, Skill, SkillTable, Totals, TotalsTable,
+    };
+    let mut counts = [0; 3];
+    let mut totals = None::<Totals>;
+    let messages = open(MessageTable::NAME)?;
+    let order = open("session_message_session_seq_idx")?;
+    if order.len()? != messages.len()? {
+        return Err(mismatch());
+    }
+    for item in order.iter()? {
+        let (logical, primary) = item?;
+        let row =
+            MessageTable::decode(messages.get(primary.value())?.ok_or_else(mismatch)?.value())?;
+        if MessageTable::primary_key(&row) != primary.value()
+            || crate::tuple_key(&[
+                crate::KeyPart::String(&row.session_id),
+                crate::KeyPart::I64(row.seq),
+            ]) != logical.value()
+        {
+            return Err(mismatch());
+        }
+        if let Some(job) = History::project(&row) {
+            if totals.as_ref().is_some_and(|t| t.owner != job.owner)
+                && let Some(old) = totals.take()
+            {
+                emit(
+                    1,
+                    &TotalsTable::primary_key(&old),
+                    &TotalsTable::encode(&old)?,
+                )?;
+                counts[1] += 1;
+            }
+            totals
+                .get_or_insert_with(|| Totals::empty(&job.owner))
+                .adjust(&job, 1)?;
+            emit(
+                0,
+                &HistoryTable::primary_key(&job),
+                &HistoryTable::encode(&job)?,
+            )?;
+            counts[0] += 1;
+        }
+        for skill in Skill::project(&row) {
+            emit(
+                2,
+                &SkillTable::primary_key(&skill),
+                &SkillTable::encode(&skill)?,
+            )?;
+            counts[2] += 1;
+        }
+    }
+    if let Some(old) = totals {
+        emit(
+            1,
+            &TotalsTable::primary_key(&old),
+            &TotalsTable::encode(&old)?,
+        )?;
+        counts[1] += 1;
+    }
+    Ok(counts)
+}
+
+pub(super) fn backfill_windows(write: &WriteTransaction) -> Result<(), Error> {
+    let mut tables = crate::session::diagnostics::TABLES
+        .iter()
+        .map(|table| write.open_table(definition(table.name)))
+        .collect::<Result<Vec<_>, _>>()?;
+    replay_windows(
+        |name| write.open_table(definition(name)),
+        |i, key, value| {
+            if tables[i].insert(key, value)?.is_some() {
+                return Err(mismatch());
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+pub(super) fn verify_windows<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    open: impl Fn(&'static str) -> Result<T, TableError>,
+) -> Result<(), Error> {
+    let tables = crate::session::diagnostics::TABLES
+        .iter()
+        .map(|table| open(table.name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let counts = replay_windows(&open, |i, key, value| {
+        if tables[i].get(key)?.is_none_or(|row| row.value() != value) {
+            return Err(mismatch());
+        }
+        Ok(())
+    })?;
+    for (table, count) in tables.iter().zip(counts) {
+        if table.len()? != count {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}

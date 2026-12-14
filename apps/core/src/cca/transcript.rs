@@ -1,15 +1,19 @@
 use super::{
-    error::{BoxFuture, DecisionBy, DecisionKind, DecisionReply, DecisionTrace},
+    error::{BoxFuture, DecisionBy, DecisionKind, DecisionReply, DecisionTrace, ExecutorError},
     policy::SEP,
     value::{concat, os_text},
 };
 use crate::{platform::diff, session::projector};
 use async_channel as mpsc;
-use futures_channel::oneshot;
+use futures_util::{FutureExt, future::Shared};
+use maitake_sync::{Semaphore, semaphore::OwnedPermit};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, session};
 use ycoding_store::session::NewEvent;
@@ -46,13 +50,32 @@ pub struct WriteRecord {
     pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
 }
+#[derive(Clone, Copy)]
+pub enum RecordKind {
+    Operation,
+    Process,
+    Denial,
+}
+
 pub trait Recorder: Send + Sync {
-    fn process(&self, input: ProcessRecord) -> Arc<dyn ProcessRecording>;
-    fn read(&self, path: &str, bytes: u64);
-    fn write(&self, input: WriteRecord);
-    fn http(&self, method: &LosslessString, url: &LosslessString, status: Option<u16>, bytes: u64);
-    fn denied(&self, action: &str, subject: &LosslessString, trace: &DecisionTrace);
-    fn flush(&self) -> BoxFuture<'static, ()>;
+    fn reserve(
+        self: Arc<Self>,
+        kind: RecordKind,
+    ) -> BoxFuture<'static, Result<Box<dyn Record>, ExecutorError>>;
+}
+
+pub trait Record: Send + Sync {
+    fn process(self: Box<Self>, input: ProcessRecord) -> Arc<dyn ProcessRecording>;
+    fn read(self: Box<Self>, path: &str, bytes: u64);
+    fn write(self: Box<Self>, input: WriteRecord);
+    fn http(
+        self: Box<Self>,
+        method: &LosslessString,
+        url: &LosslessString,
+        status: Option<u16>,
+        bytes: u64,
+    );
+    fn denied(self: Box<Self>, action: &str, subject: &LosslessString, trace: &DecisionTrace);
 }
 
 pub type CommandHook = Arc<dyn Fn(LosslessString) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -66,14 +89,50 @@ pub(crate) struct TranscriptOptions {
     pub record_reads: bool,
 }
 
-enum Job {
-    Run(BoxFuture<'static, ()>),
-    Flush(oneshot::Sender<()>),
+pub(crate) const OPERATION_CAPACITY: usize = 16;
+const PROCESS_CAPACITY: usize = super::executor::DEFAULT_MAX_LIVE_PROCESSES;
+const DENIAL_CAPACITY: usize = 8;
+const QUEUE_CAPACITY: usize = OPERATION_CAPACITY * 2 + PROCESS_CAPACITY * 2 + DENIAL_CAPACITY;
+
+struct Job {
+    work: BoxFuture<'static, Result<(), ()>>,
+    queued: Instant,
+    _permit: Arc<OwnedPermit>,
+}
+
+struct Ticket {
+    queue: mpsc::Sender<Job>,
+    permit: Arc<OwnedPermit>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Ticket {
+    fn enqueue(&self, work: BoxFuture<'static, Result<(), ()>>) {
+        let job = Job {
+            work,
+            queued: Instant::now(),
+            _permit: self.permit.clone(),
+        };
+        if self.queue.try_send(job).is_err() {
+            self.failed.store(true, Ordering::Release);
+            tracing::warn!("CCA transcript submission failed");
+        }
+    }
 }
 
 pub(crate) struct SessionTranscript {
-    options: TranscriptOptions,
-    queue: mpsc::Sender<Job>,
+    options: Arc<TranscriptOptions>,
+    queue: Mutex<Option<mpsc::Sender<Job>>>,
+    operations: Arc<Semaphore>,
+    processes: Arc<Semaphore>,
+    denials: Arc<Semaphore>,
+    failed: Arc<AtomicBool>,
+    worker: Shared<crate::exec::TaskHandle<()>>,
+}
+
+struct Slot {
+    transcript: Arc<TranscriptOptions>,
+    ticket: Ticket,
 }
 
 fn now_ms() -> i64 {
@@ -95,36 +154,70 @@ fn inside(directory: &str, target: &str) -> Option<String> {
 
 impl SessionTranscript {
     pub(crate) fn new(options: TranscriptOptions) -> Arc<Self> {
-        let (queue, jobs) = mpsc::unbounded::<Job>();
-        crate::exec::spawn(async move {
+        let (queue, jobs) = mpsc::bounded::<Job>(QUEUE_CAPACITY);
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_failed = failed.clone();
+        let worker = crate::exec::spawn(async move {
             while let Ok(job) = jobs.recv().await {
-                match job {
-                    Job::Run(work) => work.await,
-                    Job::Flush(done) => {
-                        let _ = done.send(());
-                    }
+                let wait = job.queued.elapsed();
+                let started = Instant::now();
+                if !matches!(
+                    std::panic::AssertUnwindSafe(job.work).catch_unwind().await,
+                    Ok(Ok(()))
+                ) {
+                    worker_failed.store(true, Ordering::Release);
+                    tracing::warn!("CCA transcript recording failed");
                 }
+                tracing::trace!(
+                    wait_us = wait.as_micros() as u64,
+                    execution_us = started.elapsed().as_micros() as u64,
+                    "CCA transcript job"
+                );
             }
+        });
+        Arc::new(Self {
+            options: Arc::new(options),
+            queue: Mutex::new(Some(queue)),
+            failed,
+            operations: Arc::new(Semaphore::new(OPERATION_CAPACITY)),
+            processes: Arc::new(Semaphore::new(PROCESS_CAPACITY)),
+            denials: Arc::new(Semaphore::new(DENIAL_CAPACITY)),
+            worker: worker.shared(),
         })
-        .detach();
-        Arc::new(Self { options, queue })
     }
 
-    fn enqueue(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
-        let _ = self.queue.try_send(Job::Run(Box::pin(work)));
+    pub(crate) fn stop(&self) {
+        self.operations.close();
+        self.processes.close();
+        self.denials.close();
+        self.queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
     }
 
-    fn publish(&self, type_: &'static str, data: JsonValue) -> BoxFuture<'static, ()> {
-        let store = self.options.store.clone();
-        let aggregate = self.options.session_id.as_lossless().clone();
+    pub(crate) async fn shutdown(&self) -> Result<(), ExecutorError> {
+        self.stop();
+        if self.worker.clone().await.is_err() {
+            tracing::warn!("CCA transcript worker failed");
+            return Err(ExecutorError::internal());
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return Err(ExecutorError::internal());
+        }
+        Ok(())
+    }
+}
+
+impl TranscriptOptions {
+    fn publish(&self, type_: &'static str, data: JsonValue) -> BoxFuture<'static, Result<(), ()>> {
+        let store = self.store.clone();
+        let aggregate = self.session_id.as_lossless().clone();
         Box::pin(async move {
-            let id = match projector::random_event_id() {
-                Ok(id) => id.as_lossless().clone(),
-                Err(error) => {
-                    tracing::warn!(%error, "CCA transcript recording failed");
-                    return;
-                }
-            };
+            let id = projector::random_event_id()
+                .map_err(|_| ())?
+                .as_lossless()
+                .clone();
             let event = NewEvent {
                 id,
                 aggregate_id: aggregate,
@@ -132,35 +225,27 @@ impl SessionTranscript {
                 type_: type_.into(),
                 data,
             };
-            if let Err(error) = store.publish(event).await {
-                tracing::warn!(%error, "CCA transcript recording failed");
-            }
+            store.publish(event).await.map(|_| ()).map_err(|_| ())
         })
     }
 
-    fn synthetic(&self, text: LosslessString, dots: JsonValue) {
+    fn synthetic(&self, ticket: &Ticket, text: LosslessString, dots: JsonValue) {
         let metadata = ObjectEncoder::new().field("dots", &dots).finish();
         let data = ObjectEncoder::new()
-            .field("sessionID", &self.options.session_id)
+            .field("sessionID", &self.session_id)
             .field("text", &text)
             .field("description", &text)
             .field("metadata", &metadata)
             .finish();
         let work = self.publish("session.synthetic.1", data);
-        self.enqueue(work);
+        ticket.enqueue(work);
     }
 
     fn shown(&self, target: &str) -> String {
-        inside(&(self.options.directory)(), target).unwrap_or_else(|| target.to_owned())
+        inside(&(self.directory)(), target).unwrap_or_else(|| target.to_owned())
     }
 
-    fn file_change(
-        &self,
-        target: &str,
-        before: Option<&[u8]>,
-        after: Option<&[u8]>,
-    ) -> Option<JsonValue> {
-        let (before, after) = (before?, after?);
+    fn file_change(relative: String, before: &[u8], after: &[u8]) -> Option<JsonValue> {
         if before.len() > CONTENT_CAP_BYTES
             || after.len() > CONTENT_CAP_BYTES
             || before.contains(&0)
@@ -168,7 +253,7 @@ impl SessionTranscript {
         {
             return None;
         }
-        let relative = inside(&(self.options.directory)(), target)?;
+
         let previous = String::from_utf8_lossy(before).into_owned();
         let next = String::from_utf8_lossy(after).into_owned();
         let parts = diff::diff_lines(&previous, &next);
@@ -196,7 +281,7 @@ impl SessionTranscript {
 }
 
 struct Recording {
-    transcript: Arc<SessionTranscript>,
+    transcript: Arc<TranscriptOptions>,
     info: ShellInfoParts,
     state: Mutex<RecordingState>,
 }
@@ -215,7 +300,7 @@ struct ShellInfoParts {
 struct RecordingState {
     captured: Vec<u8>,
     total: usize,
-    ended: bool,
+    ticket: Option<Ticket>,
 }
 
 fn dots_metadata(parts: &ShellInfoParts, sandbox_denied: Option<bool>) -> JsonValue {
@@ -265,7 +350,7 @@ fn shell_info(parts: &ShellInfoParts, exited: Option<(Option<i64>, bool)>) -> Js
 impl ProcessRecording for Recording {
     fn output(&self, chunk: &[u8]) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.ended {
+        if state.ticket.is_none() {
             return;
         }
         state.total += chunk.len();
@@ -277,24 +362,23 @@ impl ProcessRecording for Recording {
         state.captured.extend_from_slice(kept);
     }
     fn ended(&self, exit_code: Option<i64>, sandbox_denied: bool) {
-        let (output, total) = {
+        let (output, total, ticket) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if state.ended {
+            let Some(ticket) = state.ticket.take() else {
                 return;
-            }
-            state.ended = true;
-            (state.captured.clone(), state.total)
+            };
+            (std::mem::take(&mut state.captured), state.total, ticket)
         };
         let file = self.info.file.clone();
-        let text = String::from_utf8_lossy(&output).into_owned();
+        let text = String::from_utf8_lossy(&output);
         let info = shell_info(&self.info, Some((exit_code, sandbox_denied)));
         let data = ObjectEncoder::new()
-            .field("sessionID", &self.transcript.options.session_id)
+            .field("sessionID", &self.transcript.session_id)
             .field("shell", &info)
             .field(
                 "output",
                 &ObjectEncoder::new()
-                    .field("output", text.as_str())
+                    .field("output", text.as_ref())
                     .field("cursor", &(output.len() as f64))
                     .field("size", &(output.len() as f64))
                     .field("truncated", &(total > output.len()))
@@ -302,20 +386,57 @@ impl ProcessRecording for Recording {
             )
             .finish();
         let publish = self.transcript.publish("session.shell.ended.1", data);
-        self.transcript.enqueue(async move {
-            if let Err(error) = crate::exec::fs::write(&file, &output).await {
-                tracing::warn!(%error, "CCA transcript recording failed");
-            }
-            publish.await;
-        });
+        ticket.enqueue(Box::pin(async move {
+            let written = crate::exec::fs::write_owned(file, output).await;
+            publish.await.and(written.map_err(|_| ()))
+        }));
     }
 }
 
-impl Recorder for Arc<SessionTranscript> {
-    fn process(&self, input: ProcessRecord) -> Arc<dyn ProcessRecording> {
+impl Recorder for SessionTranscript {
+    fn reserve(
+        self: Arc<Self>,
+        kind: RecordKind,
+    ) -> BoxFuture<'static, Result<Box<dyn Record>, ExecutorError>> {
+        Box::pin(async move {
+            let capacity = match kind {
+                RecordKind::Operation => &self.operations,
+                RecordKind::Process => &self.processes,
+                RecordKind::Denial => &self.denials,
+            };
+            let admission = Instant::now();
+            let permit = capacity
+                .acquire_owned(1)
+                .await
+                .map_err(|_| ExecutorError::session_closed())?;
+            tracing::trace!(
+                admission_us = admission.elapsed().as_micros() as u64,
+                "CCA transcript admission"
+            );
+            let queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+                .ok_or_else(ExecutorError::session_closed)?;
+            let ticket = Ticket {
+                queue,
+                permit: Arc::new(permit),
+                failed: self.failed.clone(),
+            };
+            Ok(Box::new(Slot {
+                transcript: self.options.clone(),
+                ticket,
+            }) as Box<dyn Record>)
+        })
+    }
+}
+
+impl Record for Slot {
+    fn process(self: Box<Self>, input: ProcessRecord) -> Arc<dyn ProcessRecording> {
         let id = crate::platform::identifier("sh_")
             .unwrap_or_else(|_| format!("sh_{}", super::encoding::random_hex(12)));
-        let file = (self.options.shell_directory)().join(format!("{id}.out"));
+        let file = (self.transcript.shell_directory)().join(format!("{id}.out"));
         let parts = ShellInfoParts {
             id,
             command: input.command.clone(),
@@ -328,12 +449,17 @@ impl Recorder for Arc<SessionTranscript> {
             process_id: input.process_id,
         };
         let started = ObjectEncoder::new()
-            .field("sessionID", &self.options.session_id)
+            .field("sessionID", &self.transcript.session_id)
             .field("shell", &shell_info(&parts, None))
             .finish();
-        let publish = self.publish("session.shell.started.1", started);
-        let hook = self.options.command.clone().map(|hook| hook(input.command));
-        self.enqueue(async move {
+        let publish = self.transcript.publish("session.shell.started.1", started);
+        let hook = self
+            .transcript
+            .command
+            .clone()
+            .map(|hook| hook(input.command));
+        let ticket = self.ticket;
+        ticket.enqueue(Box::pin(async move {
             let prepared = async {
                 if let Some(parent) = file.parent() {
                     crate::exec::fs::create_dir_all(parent).await?;
@@ -341,23 +467,24 @@ impl Recorder for Arc<SessionTranscript> {
                 crate::exec::fs::write(&file, b"").await
             }
             .await;
-            if let Err(error) = prepared {
-                tracing::warn!(%error, "CCA transcript recording failed");
-            }
-            publish.await;
+            let published = publish.await;
             if let Some(hook) = hook {
                 hook.await;
             }
-        });
+            published.and(prepared.map_err(|_| ()))
+        }));
         Arc::new(Recording {
-            transcript: self.clone(),
+            transcript: self.transcript.clone(),
             info: parts,
-            state: Mutex::new(RecordingState::default()),
+            state: Mutex::new(RecordingState {
+                ticket: Some(ticket),
+                ..RecordingState::default()
+            }),
         })
     }
 
-    fn read(&self, path: &str, bytes: u64) {
-        if !self.options.record_reads {
+    fn read(self: Box<Self>, path: &str, bytes: u64) {
+        if !self.transcript.record_reads {
             return;
         }
         let dots = ObjectEncoder::new()
@@ -365,14 +492,15 @@ impl Recorder for Arc<SessionTranscript> {
             .field("path", path)
             .field("bytes", &(bytes as f64))
             .finish();
-        self.synthetic(
-            format!("Read {bytes} bytes from {}", self.shown(path)).into(),
+        self.transcript.synthetic(
+            &self.ticket,
+            format!("Read {bytes} bytes from {}", self.transcript.shown(path)).into(),
             dots,
         );
     }
 
-    fn write(&self, input: WriteRecord) {
-        let target = self.shown(&input.path);
+    fn write(self: Box<Self>, input: WriteRecord) {
+        let target = self.transcript.shown(&input.path);
         let text = match input.operation {
             WriteOperation::Write => {
                 format!("Wrote {} bytes to {target}", input.bytes.unwrap_or(0))
@@ -381,7 +509,8 @@ impl Recorder for Arc<SessionTranscript> {
             WriteOperation::Remove => format!("Removed {target}"),
             WriteOperation::Copy => format!(
                 "Copied {target} to {}",
-                self.shown(input.destination.as_deref().unwrap_or(""))
+                self.transcript
+                    .shown(input.destination.as_deref().unwrap_or(""))
             ),
         };
         let operation = match input.operation {
@@ -398,20 +527,41 @@ impl Recorder for Arc<SessionTranscript> {
             .optional("destination", &destination)
             .optional("bytes", &bytes)
             .finish();
-        self.synthetic(text.into(), dots);
-        if let Some(change) =
-            self.file_change(&input.path, input.before.as_deref(), input.after.as_deref())
-        {
-            let data = ObjectEncoder::new()
-                .field("sessionID", &self.options.session_id)
-                .field("change", &change)
-                .finish();
-            let work = self.publish("session.file-change.recorded.1", data);
-            self.enqueue(work);
+        let ticket = self.ticket;
+        self.transcript.synthetic(&ticket, text.into(), dots);
+        if let (Some(before), Some(after), Some(relative)) = (
+            input.before,
+            input.after,
+            inside(&(self.transcript.directory)(), &input.path),
+        ) {
+            let transcript = self.transcript;
+            ticket.enqueue(Box::pin(async move {
+                let change = crate::exec::spawn_blocking(move || {
+                    TranscriptOptions::file_change(relative, &before, &after)
+                })
+                .await
+                .map_err(|_| ())?;
+                if let Some(change) = change {
+                    let data = ObjectEncoder::new()
+                        .field("sessionID", &transcript.session_id)
+                        .field("change", &change)
+                        .finish();
+                    transcript
+                        .publish("session.file-change.recorded.1", data)
+                        .await?;
+                }
+                Ok(())
+            }));
         }
     }
 
-    fn http(&self, method: &LosslessString, url: &LosslessString, status: Option<u16>, bytes: u64) {
+    fn http(
+        self: Box<Self>,
+        method: &LosslessString,
+        url: &LosslessString,
+        status: Option<u16>,
+        bytes: u64,
+    ) {
         let parsed = url::Url::parse(&os_text(url)).ok();
         let origin = parsed
             .as_ref()
@@ -439,7 +589,8 @@ impl Recorder for Arc<SessionTranscript> {
             .optional("status", &status_value)
             .field("bytes", &(bytes as f64))
             .finish();
-        self.synthetic(
+        self.transcript.synthetic(
+            &self.ticket,
             concat(&[
                 &"HTTP ".into(),
                 method,
@@ -449,7 +600,7 @@ impl Recorder for Arc<SessionTranscript> {
         );
     }
 
-    fn denied(&self, action: &str, subject: &LosslessString, trace: &DecisionTrace) {
+    fn denied(self: Box<Self>, action: &str, subject: &LosslessString, trace: &DecisionTrace) {
         let steps = trace
             .iter()
             .map(|step| {
@@ -492,19 +643,42 @@ impl Recorder for Arc<SessionTranscript> {
             .field("trace", &JsonValue::Array(steps))
             .finish();
         let clipped = LosslessString::from_utf16(subject.code_units().take(200).collect());
-        self.synthetic(
+        self.transcript.synthetic(
+            &self.ticket,
             concat(&[&format!("Denied {action} ").into(), &clipped]),
             dots,
         );
     }
+}
 
-    fn flush(&self) -> BoxFuture<'static, ()> {
-        let (done, wait) = oneshot::channel();
-        let queued = self.queue.try_send(Job::Flush(done)).is_ok();
-        Box::pin(async move {
-            if queued {
-                let _ = wait.await;
-            }
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[compio::test]
+    async fn cca_transcript_closed_sender_never_reports_successful_drain() {
+        let store = crate::test_support::store();
+        let transcript = SessionTranscript::new(TranscriptOptions {
+            session_id: session::Id::new("ses_one").unwrap(),
+            store: crate::session::store::Service::new(store.client()),
+            directory: Arc::new(|| "/project".into()),
+            shell_directory: Arc::new(PathBuf::new),
+            command: None,
+            record_reads: true,
+        });
+        let accepted = transcript
+            .clone()
+            .reserve(RecordKind::Operation)
+            .await
+            .unwrap();
+        {
+            let queue = transcript.queue.lock().unwrap();
+            let sender = queue.as_ref().unwrap();
+            assert_eq!(sender.capacity(), Some(QUEUE_CAPACITY));
+            assert!(sender.close());
+        }
+        accepted.read("/project/test", 1);
+        assert_eq!(transcript.shutdown().await, Err(ExecutorError::internal()));
+        assert_eq!(transcript.shutdown().await, Err(ExecutorError::internal()));
     }
 }

@@ -144,6 +144,8 @@ async fn ownership(log: bool, input: &str) {
         standard().unwrap(),
     )
     .await;
+    let id = ycoding_core::ycoding_schema::session::Id::new("ses_prompt").unwrap();
+    let (_, _location) = world().core.locations.session_async(&id).await.unwrap();
     let server_subscribers = world().core.events.subscribers();
     let mut owner = open(server.address()).await;
     let mut peer = open(server.address()).await;

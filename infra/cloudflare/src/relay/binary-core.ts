@@ -317,6 +317,7 @@ type Admission = {
   transferID?: string
   clientTransferID?: string
   interest?: boolean
+  withdrawal?: { id: string; owner?: PeerSubscription }
   subscription?: { id: string; scope: Scope; epoch: string }
   start?: BulkStart
   mime?: string
@@ -887,7 +888,7 @@ export function createRelay(deps: RelayDeps) {
       await loadOffline()
       retireStaleAgent()
       const current = agent
-      if (current && current.connection.state === "established" && current.connection.requestSlots > 0)
+      if (current && current.connection.state === "established" && (admission.withdrawal || current.connection.requestSlots > 0))
         return { agent: current }
       if (!alive(admission.peer) || admission.cancelled) return undefined
       if (!current && !reconnectWindowOpen()) return { offlineAt: window?.closedAt ?? deps.now() }
@@ -1415,9 +1416,9 @@ export function createRelay(deps: RelayDeps) {
   function forwardRequest(admission: Admission, current: Peer) {
     const peer = admission.peer
     const operation = admission.dispatch.operation
-    if (operation.diagnosticName === "event.unsubscribe") {
-      const id = decodeCompatible(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
-      const subscription = peer.subscriptions.get(id)
+    if (admission.withdrawal) {
+      const id = admission.withdrawal.id
+      const subscription = admission.withdrawal.owner
       if (
         admission.dispatch.request.scope?.target.case !== "session" ||
         (subscription && (subscription.scope.target.case !== "session" ||
@@ -1427,7 +1428,7 @@ export function createRelay(deps: RelayDeps) {
         return true
       }
       // StreamEnd can retire this peer's interest while its unsubscribe is in flight.
-      if (subscription) {
+      if (subscription && peer.subscriptions.get(id) === subscription) {
         peer.subscriptions.delete(id)
         budget.release(RelayLimits.forwardingMetadataBytes)
         decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
@@ -2162,13 +2163,13 @@ export function createRelay(deps: RelayDeps) {
     if (!(await authorize(peer)) || entry.ordinal === undefined) return
     const key = inputKey(peer, LedgerClass.EVENT, entry.ordinal, fromTrackID)
     heldInputs.add(key)
-    const candidates = [...peers.values()].filter((client) => {
+    const candidates = [...peers.values()].flatMap((client) => {
       const accepted = client.subscriptions.get(entry.subscriptionID)
-      return accepted !== undefined && accepted.epoch === entry.batch.sourceEpoch
+      return accepted?.epoch === entry.batch.sourceEpoch ? [{ client, accepted }] : []
     })
-    const authorized = await authorizeBatch(candidates)
-    for (const client of candidates) {
-      if (!authorized.get(client)) continue
+    const authorized = await authorizeBatch(candidates.map((item) => item.client))
+    for (const { client, accepted } of candidates) {
+      if (!authorized.get(client) || client.subscriptions.get(entry.subscriptionID) !== accepted) continue
       if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
         drop(client, tryAgainLaterCloseCode, "LIMIT", "budget-subscription")
         continue
@@ -2435,14 +2436,18 @@ export function createRelay(deps: RelayDeps) {
           break
         }
         const scope = entry.request.scope?.target
+        const withdrawalID = entry.operation.diagnosticName === "event.unsubscribe"
+          ? decodeCompatible(event_unsubscribe_RequestSchema, entry.request.payload).subscriptionId
+          : undefined
         const lane = entry.operation.diagnosticName.startsWith("notice.")
           ? `${connectionID}:notice`
-          : entry.operation.mutation === MutationClass.MUTATION
+          : withdrawalID === undefined && entry.operation.mutation === MutationClass.MUTATION
             ? scope?.case === "session"
               ? `session:${scope.value}`
               : `${connectionID}:mutation`
             : undefined
         const admission: Admission = { peer, dispatch: entry, cancelled: false, lane }
+        if (withdrawalID !== undefined) admission.withdrawal = { id: withdrawalID, owner: peer.subscriptions.get(withdrawalID) }
         peer.requests.set(entry.requestID, admission)
         const task = lane === undefined ? admit(admission) : inLane(lane, () => admit(admission))
         const forget = () => {
@@ -2639,10 +2644,13 @@ export function createRelay(deps: RelayDeps) {
               if (!(await authorize(peer))) return
               const key = inputKey(peer, LedgerClass.EVENT, frame.deliveryOrdinal, fromTrackID)
               heldInputs.add(key)
-              const streamEndClients = [...peers.values()].filter((client) => client.subscriptions.has(entry.subscriptionID))
-              const streamEndAuth = await authorizeBatch(streamEndClients)
-              for (const client of streamEndClients) {
-                if (!streamEndAuth.get(client)) continue
+              const streamEndClients = [...peers.values()].flatMap((client) => {
+                const held = client.subscriptions.get(entry.subscriptionID)
+                return held ? [{ client, held }] : []
+              })
+              const streamEndAuth = await authorizeBatch(streamEndClients.map((item) => item.client))
+              for (const { client, held } of streamEndClients) {
+                if (!streamEndAuth.get(client) || client.subscriptions.get(entry.subscriptionID) !== held) continue
                 forward(peer, frame, client, frame.body, undefined, fromTrackID)
                 client.subscriptions.delete(entry.subscriptionID)
                 budget.release(RelayLimits.forwardingMetadataBytes)

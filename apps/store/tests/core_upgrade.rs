@@ -599,6 +599,9 @@ fn v10_tables() -> impl Iterator<Item = TableDeclaration> {
         !matches!(
             table.name,
             "coordination_work_archive"
+                | "session_diagnostic_history"
+                | "session_diagnostic_totals"
+                | "session_diagnostic_skill"
                 | "session_collection_overflow"
                 | "model_incident_rollup"
                 | "model_incident_bucket"
@@ -641,7 +644,7 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     let after = dump(&path);
     assert_eq!(
         metadata_value(&after, "catalog_version"),
-        12u64.to_be_bytes()
+        13u64.to_be_bytes()
     );
     assert!(after["coordination_work_archive"].is_empty());
     assert!(after["coordination_work_archive_task_idx"].is_empty());
@@ -656,8 +659,8 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     ));
     assert_eq!(dump(&path), after);
     assert_eq!(run(&path).unwrap(), Outcome::Current);
-    let copy = versioned_copy(&path, 12);
-    let history_copy = versioned_copy(&history, 12);
+    let copy = versioned_copy(&path, 13);
+    let history_copy = versioned_copy(&history, 13);
     assert_eq!(dump(&copy), before);
     assert_eq!(dump(&history_copy), history_before);
     let history_after = dump(&history);
@@ -711,8 +714,8 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     assert_eq!(dump(&restored), before);
     assert_eq!(dump(&restored_history), history_before);
     assert_eq!(std::fs::read(backup::marker(&restored)).unwrap(), marker);
-    assert!(!versioned_copy(&restored, 12).exists());
-    assert!(!versioned_copy(&restored_history, 12).exists());
+    assert!(!versioned_copy(&restored, 13).exists());
+    assert!(!versioned_copy(&restored_history, 13).exists());
     assert!(
         family() == upgraded,
         "restore changed the upgraded family or rollback copies"
@@ -1014,8 +1017,8 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 12);
-    assert_eq!(current.tables().len(), 78);
+    assert_eq!(current.version, 13);
+    assert_eq!(current.tables().len(), 81);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -2942,7 +2945,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 78);
+    assert_eq!(names.len(), 81);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

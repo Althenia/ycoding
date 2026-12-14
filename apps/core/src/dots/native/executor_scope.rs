@@ -13,6 +13,7 @@ use crate::{
     dots::authority::{Gate, Lifetime, unavailable},
     session::projector,
 };
+use futures_util::{FutureExt, future::Shared};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -127,7 +128,7 @@ struct Entry {
     opened: maitake_sync::WaitQueue,
     refs: Mutex<usize>,
     subscriptions: Mutex<Vec<Subscription>>,
-    authorization_closing: OnceLock<Mutex<BoxFuture<'static, Result<(), ExecutorError>>>>,
+    authorization_closing: OnceLock<Shared<BoxFuture<'static, Result<(), ExecutorError>>>>,
     closing: async_lock::OnceCell<Result<(), ExecutorError>>,
 }
 
@@ -140,6 +141,7 @@ impl Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         self.retire();
+        self.transcript.stop();
     }
 }
 
@@ -642,13 +644,16 @@ impl ExecutorScopes {
                         .unwrap_or_else(|error| error.into_inner())
                         .as_ref()
                         .and_then(std::sync::Weak::upgrade);
-                    if let (Some(scopes), Some(entry)) = (scopes.upgrade(), entry)
-                        && ExecutorScopes(scopes)
-                            .retitle(&entry, &command)
-                            .await
-                            .is_err()
-                    {
-                        tracing::warn!("Native executor Session title update failed");
+                    if let (Some(scopes), Some(entry)) = (scopes.upgrade(), entry) {
+                        let scopes = ExecutorScopes(scopes);
+                        futures_util::select_biased! {
+                            _ = entry.library_signal.cancelled().fuse() => {},
+                            result = scopes.retitle(&entry, &command).fuse() => {
+                                if result.is_err() {
+                                    tracing::warn!("Native executor Session title update failed");
+                                }
+                            },
+                        }
                     }
                 }) as BoxFuture<'static, ()>
             }) as CommandHook
@@ -984,22 +989,24 @@ impl ExecutorScopes {
                         entry.library_failed.store(true, Ordering::Release);
                     }
                 }
-                entry.transcript.flush().await;
-                let closed = match entry.authorization.get() {
-                    Some(authorization) => {
-                        let closing = entry
-                            .authorization_closing
-                            .get_or_init(|| Mutex::new(authorization.close()));
-                        std::future::poll_fn(|context| {
-                            let mut future =
-                                closing.lock().unwrap_or_else(|error| error.into_inner());
-                            std::future::Future::poll(future.as_mut(), context)
-                        })
-                        .await
+                let authorization = async {
+                    match entry.authorization.get() {
+                        Some(authorization) => {
+                            entry
+                                .authorization_closing
+                                .get_or_init(|| authorization.close().shared())
+                                .clone()
+                                .await
+                        }
+                        None => Ok(()),
                     }
-                    None => Ok(()),
                 };
-                if entry.library_failed.load(Ordering::Acquire) || closed.is_err() {
+                let (transcript, closed) =
+                    futures_util::join!(entry.transcript.shutdown(), authorization);
+                if entry.library_failed.load(Ordering::Acquire)
+                    || transcript.is_err()
+                    || closed.is_err()
+                {
                     Err(scope_unavailable())
                 } else {
                     Ok(())
@@ -1057,8 +1064,7 @@ impl ExecutorScope for Handle {
             .clone()
     }
     fn transcript(&self) -> Option<Arc<dyn Recorder>> {
-        let recorder: Arc<dyn Recorder> = Arc::new(self.entry.transcript.clone());
-        Some(recorder)
+        Some(self.entry.transcript.clone())
     }
     fn library(&self) -> Option<Arc<dyn LibraryFactory>> {
         self.entry.library.get().cloned()
@@ -1309,4 +1315,136 @@ impl LibraryProcess for FencedProcess {
 #[cfg(test)]
 mod tests {
     include!("executor_scope_tests.rs");
+
+    #[compio::test]
+    async fn cca_transcript_file_failure_drains_events_and_fails_close_after_cleanup() {
+        let fixture = Fixture::new().await;
+        let handle = fixture.scope().await;
+        let authorization = fixture.authorization();
+        crate::exec::fs::write(fixture.directory.join("data"), b"not a directory")
+            .await
+            .unwrap();
+        let recorder = handle.transcript().unwrap();
+        let recorder = recorder
+            .reserve(crate::cca::transcript::RecordKind::Process)
+            .await
+            .unwrap();
+        let recording = recorder.process(crate::cca::transcript::ProcessRecord {
+            process_id: "synthetic".into(),
+            command: "echo example".into(),
+            shell: "sh".into(),
+            cwd: "/workspace/project".into(),
+            thread_id: None,
+            tool_call_id: None,
+        });
+        recording.output(b"example");
+        recording.ended(Some(0), false);
+        recording.ended(Some(0), false);
+        let result = handle.close().await;
+        let mut events = fixture
+            .store
+            .client()
+            .snapshot()
+            .unwrap()
+            .scan::<ycoding_store::session::EventTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                256,
+            )
+            .unwrap();
+        events.sort_by_key(|event| event.seq);
+        let shell = events
+            .iter()
+            .filter_map(|event| event.type_.as_str())
+            .filter(|name| name.starts_with("session.shell."))
+            .collect::<Vec<_>>();
+        assert_eq!(shell, ["session.shell.started.1", "session.shell.ended.1"]);
+        let ended = events
+            .iter()
+            .find(|event| event.type_.as_str() == Some("session.shell.ended.1"))
+            .unwrap();
+        assert!(ycoding_schema::stringify_json(&ended.data).contains(r#""output":"example""#));
+        assert_eq!(authorization.closes.load(Ordering::Relaxed), 1);
+        assert_eq!(result, Err(scope_unavailable()));
+        assert_eq!(handle.close().await, result);
+        assert_eq!(authorization.closes.load(Ordering::Relaxed), 1);
+    }
+
+    #[compio::test]
+    async fn cca_transcript_saturation_cancellation_and_shutdown_are_lossless() {
+        use crate::cca::transcript::{OPERATION_CAPACITY, RecordKind, WriteOperation, WriteRecord};
+        let fixture = Fixture::new().await;
+        let handle = fixture.scope().await;
+        let mut slots = Vec::new();
+        for _ in 0..OPERATION_CAPACITY {
+            let recorder = handle.transcript().unwrap();
+            let recorder = recorder.reserve(RecordKind::Operation).await.unwrap();
+            slots.push(recorder);
+        }
+        let waiting = handle.transcript().unwrap();
+        assert!(
+            waiting
+                .clone()
+                .reserve(RecordKind::Operation)
+                .now_or_never()
+                .is_none()
+        );
+        let denial = handle.transcript().unwrap();
+        let denial = denial.reserve(RecordKind::Denial).await.unwrap();
+        denial.denied("read", &"synthetic".into(), &vec![]);
+        slots.pop().unwrap().read("first", 1);
+        let waiting = waiting.reserve(RecordKind::Operation).await.unwrap();
+        assert!(handle.close().now_or_never().is_none());
+        assert!(
+            handle
+                .transcript()
+                .unwrap()
+                .reserve(RecordKind::Operation)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.authorization().closes.load(Ordering::Relaxed), 1);
+        slots.pop().unwrap().write(WriteRecord {
+            operation: WriteOperation::Write,
+            path: format!("/workspace/project{}example.txt", std::path::MAIN_SEPARATOR),
+            destination: None,
+            bytes: Some(3),
+            before: Some(b"a\n".to_vec()),
+            after: Some(b"bb\n".to_vec()),
+        });
+        for (index, slot) in slots.into_iter().enumerate() {
+            slot.read("middle", index as u64);
+        }
+        waiting.read("last", 2);
+        handle.close().await.unwrap();
+        handle.close().await.unwrap();
+        let mut events = fixture
+            .store
+            .client()
+            .snapshot()
+            .unwrap()
+            .scan::<ycoding_store::session::EventTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                256,
+            )
+            .unwrap();
+        events.sort_by_key(|event| event.seq);
+        let synthetic = events
+            .iter()
+            .filter(|event| event.type_.as_str() == Some("session.synthetic.1"))
+            .map(|event| ycoding_schema::stringify_json(&event.data))
+            .collect::<Vec<_>>();
+        assert_eq!(synthetic.len(), OPERATION_CAPACITY + 2);
+        assert!(synthetic[0].contains("Denied read"));
+        assert!(synthetic[1].contains("first"));
+        assert!(synthetic.last().unwrap().contains("last"));
+        let changes = events
+            .iter()
+            .filter(|event| event.type_.as_str() == Some("session.file-change.recorded.1"))
+            .collect::<Vec<_>>();
+        assert_eq!(changes.len(), 1);
+        assert!(ycoding_schema::stringify_json(&changes[0].data).contains("example.txt"));
+        assert_eq!(fixture.authorization().closes.load(Ordering::Relaxed), 1);
+    }
 }

@@ -10,7 +10,6 @@ use crate::{
     server::Shared,
     wire_trace::Trace,
 };
-use futures_channel::oneshot;
 use futures_util::FutureExt as _;
 use maitake_sync::{Semaphore, WaitQueue};
 use prost::{Message, Name};
@@ -101,30 +100,56 @@ fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
     }
 }
 
+type WriteQueue = VecDeque<(futures_util::future::BoxFuture<'static, ()>, Unsettled)>;
+
 #[derive(Default)]
-struct Lanes(HashMap<Option<String>, oneshot::Receiver<()>>);
+struct Lanes(Arc<std::sync::Mutex<HashMap<Option<String>, WriteQueue>>>);
 
 impl Lanes {
     fn submit<F>(&mut self, key: Option<String>, job: F, unsettled: Unsettled)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        if self.0.len() >= limits::PENDING_REQUESTS as usize {
-            self.0.retain(|_, tail| matches!(tail.try_recv(), Ok(None)));
+        let mut lanes = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queue) = lanes.get_mut(&key) {
+            queue.push_back((job.boxed(), unsettled));
+            return;
         }
-        let (release, tail) = oneshot::channel();
-        let core_key = key.clone().unwrap_or_default();
-        let predecessor = self.0.insert(key, tail);
+        lanes.insert(key.clone(), VecDeque::new());
+        drop(lanes);
+        let lanes = self.0.clone();
         ycoding_core::exec::spawn_local(async move {
-            if let Some(predecessor) = predecessor {
-                let _ = predecessor.await;
+            let mut current = (job.boxed(), unsettled);
+            loop {
+                let (job, unsettled) = current;
+                if !unsettled.cancelled.load(Ordering::Acquire) {
+                    run_write(key.as_deref().unwrap_or_default(), job, unsettled).await;
+                }
+                let mut lanes = lanes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(next) = lanes.get_mut(&key).and_then(VecDeque::pop_front) else {
+                    lanes.remove(&key);
+                    break;
+                };
+                current = next;
             }
-            if !unsettled.cancelled.load(Ordering::Acquire) {
-                run_write(&core_key, job, unsettled).await;
-            }
-            let _ = release.send(());
         })
         .detach();
+    }
+
+    fn discard_cancelled(&self) {
+        for queue in self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            queue.retain(|(_, pending)| !pending.cancelled.load(Ordering::Acquire));
+        }
     }
 }
 
@@ -1010,6 +1035,8 @@ impl Driver {
         inflight.cancelled.store(true, Ordering::Release);
         if let Some(mut abort) = inflight.abort {
             abort.abort();
+        } else {
+            self.lanes.discard_cancelled();
         }
     }
 
@@ -1667,6 +1694,7 @@ impl Driver {
                 abort.abort();
             }
         }
+        self.lanes.discard_cancelled();
         self.pending_logs.clear();
         self.pending_events.clear();
         self.pending_completions.clear();
@@ -2158,6 +2186,60 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[compio::test]
+    async fn queued_write_cancel_returns_permits_without_releasing_the_lane() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let driver = &mut harness.driver;
+        let operation_id = driver
+            .shared
+            .dispatcher
+            .operation_id("session.rename")
+            .unwrap();
+        let unsettled = |id: &str| Unsettled {
+            completions: driver.write_completions.clone(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            request_id: id.to_owned(),
+            descriptor: driver
+                .shared
+                .dispatcher
+                .descriptor(operation_id)
+                .unwrap()
+                .clone(),
+        };
+        let (release, gate) = futures_channel::oneshot::channel();
+        let (sent, mut ran) = futures_channel::oneshot::channel();
+        let lane = Some("ses_busy".to_owned());
+        let last = unsettled("last");
+        driver.lanes.submit(
+            lane.clone(),
+            async move { gate.await.unwrap() },
+            unsettled("held"),
+        );
+        let capacity = driver.write_slots.available_permits();
+        for i in 0..1000 {
+            let request_id = i.to_string();
+            driver.dispatch(v5::Request {
+                request_id: request_id.clone(),
+                operation_id,
+                scope: session_scope("ses_busy"),
+                payload: vec![],
+            });
+            assert_eq!(driver.write_slots.available_permits(), capacity - 1);
+            driver.cancel(&v5::cancel::Target::RequestId(request_id), true);
+            assert_eq!(driver.write_slots.available_permits(), capacity);
+        }
+        driver
+            .lanes
+            .submit(lane, async move { sent.send(()).unwrap() }, last);
+        ycoding_core::exec::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ran.try_recv(), Ok(None));
+        release.send(()).unwrap();
+        ycoding_core::exec::timeout(Duration::from_secs(2), ran)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[compio::test]

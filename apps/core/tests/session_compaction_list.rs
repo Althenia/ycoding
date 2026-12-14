@@ -264,3 +264,299 @@ fn an_empty_session_has_an_empty_history_and_a_missing_session_is_not_found() {
         })
     ));
 }
+
+#[test]
+fn large_cold_history_reads_only_the_window_and_totals_even_after_a_rewrite() {
+    use ycoding_store::TableSpec;
+    let store = support::store();
+    let count = 1200;
+    seed(
+        &store,
+        (0..count)
+            .map(|i| {
+                row(
+                    "ses_one",
+                    format!("msg_job_{i}"),
+                    count - i,
+                    &data(&job_id(i), "completed", i, i),
+                )
+            })
+            .collect(),
+    );
+    let owner = Service::new(store.client());
+    let read = store.read_statement(usize::MAX);
+    let service = Service::new(read.client().clone());
+    let before = read.usage().rows;
+    let first = history(&service, "ses_one");
+    let rows = read.usage().rows - before;
+    eprintln!("cold jobs={count} rows={rows}");
+    assert_eq!(items(&first).len(), WINDOW);
+    assert_eq!(field(&first, "completedBefore"), &JsonValue::Number(1100.));
+    assert_eq!(
+        field(&first, "totalSavedTokens"),
+        &JsonValue::Number(1_799_400.)
+    );
+    assert!(rows <= WINDOW + 1, "cold history read {rows} rows");
+    store
+        .submit(move |tx| {
+            tx.delete::<MessageTable>(&MessageTable::primary_key(&row(
+                "ses_one",
+                "msg_job_1199".into(),
+                1,
+                "{}",
+            )))?;
+            MessageTable::put(
+                tx,
+                &row(
+                    "ses_one",
+                    "msg_job_0".into(),
+                    count,
+                    &data("cmp_promoted", "failed", count, 0),
+                ),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let before = read.usage().rows;
+    let next = history(&service, "ses_one");
+    let rows = read.usage().rows - before;
+    eprintln!("updated jobs={} rows={rows}", count - 1);
+    assert_eq!(
+        field(&items(&next)[0], "jobID"),
+        &JsonValue::String(job_id(1100).into())
+    );
+    assert_eq!(
+        field(&items(&next)[99], "jobID"),
+        &JsonValue::String("cmp_promoted".into())
+    );
+    assert_eq!(field(&next, "completedCount"), &JsonValue::Number(1198.));
+    assert_eq!(
+        field(&next, "totalSavedTokens"),
+        &JsonValue::Number(1_796_401.)
+    );
+    assert!(rows <= WINDOW + 1, "updated history read {rows} rows");
+    assert_eq!(next, history(&owner, "ses_one"));
+}
+
+#[test]
+fn rejected_compaction_replacement_leaves_the_window_and_counts_unchanged() {
+    let (store, service) = seeded();
+    let before = history(&service, "ses_one");
+    let result = store
+        .submit(|tx| {
+            MessageTable::put(
+                tx,
+                &row(
+                    "ses_one",
+                    "msg_cmp_job104".into(),
+                    896,
+                    &data("cmp_replaced", "failed", 5000, 104),
+                ),
+            )?;
+            Err::<(), _>(tx.reject(Error::Rejected("synthetic rollback")))
+        })
+        .unwrap()
+        .wait();
+    assert!(matches!(result, Err(Error::Rejected("synthetic rollback"))));
+    assert_eq!(history(&service, "ses_one"), before);
+}
+#[test]
+fn history_update_and_read_cost_at_two_catalog_sizes() {
+    use std::time::Instant;
+    for count in [120, 1200] {
+        let store = support::store();
+        seed(
+            &store,
+            (0..count)
+                .map(|i| {
+                    row(
+                        "ses_one",
+                        format!("msg_scale_{i}"),
+                        i,
+                        &data(&job_id(i), "completed", i, i),
+                    )
+                })
+                .collect(),
+        );
+        let owner = Service::new(store.client());
+        let read = store.read_statement(usize::MAX);
+        let service = Service::new(read.client().clone());
+        let mut writes = Vec::new();
+        let mut queries = Vec::new();
+        for i in 0..20 {
+            let failed = i % 2 == 0;
+            let replacement = row(
+                "ses_one",
+                "msg_scale_0".into(),
+                0,
+                &data(
+                    "cmp_replaced",
+                    if failed { "failed" } else { "completed" },
+                    count + i,
+                    0,
+                ),
+            );
+            let started = Instant::now();
+            store
+                .submit(move |tx| MessageTable::put(tx, &replacement))
+                .unwrap()
+                .wait()
+                .unwrap();
+            writes.push(started.elapsed().as_micros());
+            let before = read.usage().rows;
+            let started = Instant::now();
+            let result = service.compaction_history(&id("ses_one")).unwrap();
+            queries.push(started.elapsed().as_micros());
+            assert_eq!(result.completed_count.get(), count - i64::from(failed));
+            assert_eq!(result.data.len(), WINDOW);
+            assert_eq!(result.data.last().unwrap().created.get(), count + i);
+            assert_eq!(read.usage().rows - before, WINDOW + 1);
+        }
+        writes.sort_unstable();
+        queries.sort_unstable();
+        eprintln!(
+            "jobs={count} trials=20 write_us median={} p95={} read_us median={} p95={} rows=101",
+            writes[9], writes[18], queries[9], queries[18]
+        );
+        drop(owner);
+    }
+}
+
+#[test]
+fn compaction_owner_move_retires_the_last_counter_and_an_out_of_window_error_is_not_decoded() {
+    let store = support::store();
+    let hidden = row(
+        "ses_one",
+        "msg_bad".into(),
+        0,
+        r#"{"jobID":"cmp_invalid","time":{"created":1},"status":"failed"}"#,
+    );
+    let mut records = vec![hidden];
+    records.extend((1..=100).map(|i| {
+        row(
+            "ses_one",
+            format!("msg_move_{i}"),
+            i,
+            &data(&job_id(i), "completed", i + 1, i),
+        )
+    }));
+    seed(&store, records);
+    let service = Service::new(store.client());
+    let first = history(&service, "ses_one");
+    assert_eq!(items(&first).len(), WINDOW);
+    assert_eq!(field(&first, "truncated"), &JsonValue::Bool(true));
+    store
+        .submit(|tx| {
+            MessageTable::put(
+                tx,
+                &row(
+                    "ses_two",
+                    "msg_move_100".into(),
+                    100,
+                    &data(&job_id(100), "completed", 101, 100),
+                ),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(matches!(
+        service.compaction_history(&id("ses_one")),
+        Err(Error::Record(_))
+    ));
+    assert_eq!(
+        field(&history(&service, "ses_two"), "completedCount"),
+        &JsonValue::Number(1.)
+    );
+    store
+        .submit(|tx| {
+            MessageTable::put(
+                tx,
+                &row(
+                    "ses_one",
+                    "msg_move_100".into(),
+                    100,
+                    &data(&job_id(100), "completed", 101, 100),
+                ),
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(history(&service, "ses_one"), first);
+    assert!(items(&history(&service, "ses_two")).is_empty());
+}
+
+#[test]
+fn removing_a_session_discards_history_totals_and_skill_metadata_together() {
+    use std::ops::Bound::Unbounded;
+    use ycoding_store::session::{
+        self,
+        diagnostics::{HistoryTable, SkillTable, TotalsTable},
+    };
+    let store = support::store();
+    seed(
+        &store,
+        vec![row(
+            "ses_one",
+            "msg_remove".into(),
+            1,
+            &data("cmp_remove", "completed", 1, 1),
+        )],
+    );
+    let service = Service::new(store.client());
+    assert_eq!(items(&history(&service, "ses_one")).len(), 1);
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(
+        snapshot
+            .scan::<HistoryTable>(Unbounded, Unbounded, 2)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        snapshot
+            .scan::<SkillTable>(Unbounded, Unbounded, 2)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        snapshot
+            .scan::<TotalsTable>(Unbounded, Unbounded, 2)
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(snapshot);
+    assert!(
+        store
+            .submit(|tx| session::delete(tx, &"ses_one".into()))
+            .unwrap()
+            .wait()
+            .unwrap()
+    );
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(
+        snapshot
+            .scan::<HistoryTable>(Unbounded, Unbounded, 2)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        snapshot
+            .scan::<SkillTable>(Unbounded, Unbounded, 2)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        snapshot
+            .scan::<TotalsTable>(Unbounded, Unbounded, 2)
+            .unwrap()
+            .len(),
+        0
+    );
+}

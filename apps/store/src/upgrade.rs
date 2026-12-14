@@ -55,6 +55,7 @@ pub enum Predecessor {
     ReadProjections,
     WorkArchive,
     DurableProjections,
+    DiagnosticWindows,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +161,7 @@ fn upgrade_open(
             | Predecessor::ReadProjections
             | Predecessor::WorkArchive
             | Predecessor::DurableProjections
+            | Predecessor::DiagnosticWindows
     ) && decimal::current_layout(&read)?
     {
         None
@@ -176,6 +178,7 @@ fn upgrade_open(
             | Predecessor::ReadProjections
             | Predecessor::WorkArchive
             | Predecessor::DurableProjections
+            | Predecessor::DiagnosticWindows
             | Predecessor::BeforeUsageFacts
     ) && (decimals.is_some()
         || (current
@@ -185,7 +188,8 @@ fn upgrade_open(
                     predecessor: Predecessor::SessionDiagnostics
                         | Predecessor::ReadProjections
                         | Predecessor::WorkArchive
-                        | Predecessor::DurableProjections,
+                        | Predecessor::DurableProjections
+                        | Predecessor::DiagnosticWindows,
                     decimals: Some(_)
                 }
             ))) {
@@ -287,6 +291,7 @@ fn repair_prune_migration(
                     | Predecessor::SessionDiagnostics
                     | Predecessor::ReadProjections
                     | Predecessor::WorkArchive
+                    | Predecessor::DurableProjections
             ) && (recovered != predecessor
                 || (plan.is_none()
                     && copy == backup::catalog_upgrade_path(path, recovered_catalog.version)))
@@ -406,6 +411,7 @@ impl Pruned {
                 | Predecessor::SessionDiagnostics
                 | Predecessor::ReadProjections
                 | Predecessor::WorkArchive
+                | Predecessor::DurableProjections
         );
         let prior = if intermediate {
             prune_upgrade_copy(&backup, catalog.version)?
@@ -523,7 +529,8 @@ impl Predecessor {
             | Self::SessionDiagnostics
             | Self::ReadProjections
             | Self::WorkArchive
-            | Self::DurableProjections => backup::catalog_upgrade_path(database, target_version),
+            | Self::DurableProjections
+            | Self::DiagnosticWindows => backup::catalog_upgrade_path(database, target_version),
             Self::BeforeAnalytics
             | Self::BeforeIncidents
             | Self::BeforeMcpEvents
@@ -544,6 +551,9 @@ impl Predecessor {
     fn pinned(manifest: &[u8]) -> Option<Self> {
         let target = native::catalog(DatabaseKind::Core);
         if manifest == target.manifest() {
+            return Some(Self::DiagnosticWindows);
+        }
+        if manifest == Catalog::new(12, durable_projection_tables()).manifest() {
             return Some(Self::DurableProjections);
         }
         if manifest == Catalog::new(11, work_archive_tables()).manifest() {
@@ -637,7 +647,8 @@ impl Predecessor {
             Self::SessionDiagnostics => return Ok(Catalog::new(9, session_diagnostics_tables())),
             Self::ReadProjections => return Ok(Catalog::new(10, read_projections_tables())),
             Self::WorkArchive => return Ok(Catalog::new(11, work_archive_tables())),
-            Self::DurableProjections => return Ok(native::catalog(DatabaseKind::Core)),
+            Self::DurableProjections => return Ok(Catalog::new(12, durable_projection_tables())),
+            Self::DiagnosticWindows => return Ok(native::catalog(DatabaseKind::Core)),
         };
         let artifacts = !matches!(
             self,
@@ -680,7 +691,8 @@ impl Predecessor {
 
     fn converter(self, table: &str) -> Option<Convert> {
         match self {
-            Self::DurableProjections
+            Self::DiagnosticWindows
+            | Self::DurableProjections
             | Self::WorkArchive
             | Self::ReadProjections
             | Self::SessionDiagnostics
@@ -737,7 +749,8 @@ impl Predecessor {
             | Self::SessionDiagnostics
             | Self::ReadProjections
             | Self::WorkArchive
-            | Self::DurableProjections => false,
+            | Self::DurableProjections
+            | Self::DiagnosticWindows => false,
         }
     }
 }
@@ -755,11 +768,22 @@ pub fn before_read_projections(mut table: TableDeclaration) -> TableDeclaration 
     table
 }
 
-fn work_archive_tables() -> &'static [TableDeclaration] {
+fn durable_projection_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
         native::catalog(DatabaseKind::Core)
             .tables()
+            .iter()
+            .copied()
+            .filter(|table| !crate::session::diagnostics::TABLES.contains(table))
+            .collect()
+    })
+}
+
+fn work_archive_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        durable_projection_tables()
             .iter()
             .copied()
             .filter(|table| !projections::V12_ADDED.contains(&table.name))
@@ -917,6 +941,10 @@ fn migrate(
     if !previous.contains(crate::session::collection::OverflowTable::NAME) {
         projections::backfill_v12(&write)?;
         projections::verify_v12(|name| write.open_table(definition(name)))?;
+    }
+    if !previous.contains(crate::session::diagnostics::HistoryTable::NAME) {
+        diagnostics::backfill_windows(&write)?;
+        diagnostics::verify_windows(|name| write.open_table(definition(name)))?;
     }
     if !previous.contains(facts::BackfillTable::NAME) {
         write
@@ -1241,10 +1269,22 @@ fn migrated_rows(
     if v12_projections {
         projections::verify_v12(|name| upgraded.open_table(definition(name)))?;
     }
+    let windows = names.contains(crate::session::diagnostics::HistoryTable::NAME)
+        && !previous.contains(crate::session::diagnostics::HistoryTable::NAME);
+    if windows {
+        diagnostics::verify_windows(|name| upgraded.open_table(definition(name)))?;
+    }
     let v10_only_tables = names.contains(crate::session::collection::PageTable::NAME)
         && !names.contains(crate::session::collection::OverflowTable::NAME)
         && !previous.contains(crate::session::collection::PageTable::NAME);
     for name in names {
+        if windows
+            && crate::session::diagnostics::TABLES
+                .iter()
+                .any(|table| table.name == name)
+        {
+            continue;
+        }
         if v10_indexes && projections::V10_INDEXES.contains(&name) {
             continue;
         }
@@ -1866,6 +1906,7 @@ mod mcp_events_tests {
             .chain(added_since_usage())
             .chain(super::projections::V10_INDEXES)
             .chain(super::projections::V12_PROJECTIONS)
+            .chain(crate::session::diagnostics::TABLES.iter().map(|t| t.name))
             .chain([
                 "coordination_work_archive",
                 "coordination_work_archive_task_idx",
@@ -2190,6 +2231,7 @@ mod mcp_events_tests {
             Predecessor::ReadProjections,
             Predecessor::WorkArchive,
             Predecessor::DurableProjections,
+            Predecessor::DiagnosticWindows,
         ] {
             for table in target().tables() {
                 assert!(
@@ -2210,6 +2252,12 @@ mod mcp_events_tests {
     #[test]
     fn v11_work_archive_upgrades_cleanly_with_populated_rows_and_projections() {
         populated_upgrade(Predecessor::WorkArchive, 11);
+    }
+
+    #[test]
+    fn v12_durable_projections_upgrade_preserves_populated_sessions_and_tasks() {
+        assert_eq!(target().version, 13);
+        populated_upgrade(Predecessor::DurableProjections, 12);
     }
 
     fn populated_upgrade(source: Predecessor, version: u64) {
@@ -2376,6 +2424,15 @@ mod mcp_events_tests {
                 crate::session::PendingTable::insert(tx, &seeded_pending)?;
                 crate::session::TodoTable::insert(tx, &seeded_todo)?;
                 crate::session::MessageTable::insert(tx, &seeded_message)?;
+                for (seq, kind, data) in [
+                    (2, "skill", r#"{"skill":"alpha","name":"alpha","text":"example","time":{"created":1}}"#),
+                    (3, "compaction", r#"{"jobID":"cmp_one","status":"completed","time":{"created":2},"metrics":{"inputTokens":105,"retainedTokens":5}}"#),
+                ] {
+                    crate::session::MessageTable::insert(tx, &crate::session::Message {
+                        id: format!("msg_{seq}").into(), type_: s(kind), seq,
+                        data: ycoding_schema::parse_json(data).unwrap(), ..seeded_message.clone()
+                    })?;
+                }
                 crate::model_incident::IncidentTable::insert(tx, &seeded_incident)
             })
             .unwrap()
@@ -2392,6 +2449,26 @@ mod mcp_events_tests {
                 .unwrap(),
             Some(task)
         );
+        assert!(
+            snapshot
+                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&s("ses_parent"))]))
+                .unwrap()
+                .is_some()
+        );
+        use crate::session::diagnostics::{HistoryTable, SkillTable, TotalsTable};
+        let totals = snapshot
+            .get::<TotalsTable>(&tuple_key(&[KeyPart::String(&s("ses_parent"))]))
+            .unwrap()
+            .unwrap();
+        assert_eq!((totals.count, totals.completed, totals.saved), (1, 1, 100));
+        let history = snapshot
+            .scan::<HistoryTable>(Bound::Unbounded, Bound::Unbounded, 2)
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        let skills = snapshot
+            .scan::<SkillTable>(Bound::Unbounded, Bound::Unbounded, 3)
+            .unwrap();
+        assert_eq!(skills.len(), 2);
         let pending_rows =
             crate::session::collection::pending(&snapshot, &s("ses_parent")).unwrap();
         assert_eq!(pending_rows, vec![pending]);

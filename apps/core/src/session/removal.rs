@@ -64,7 +64,7 @@ pub(super) fn family(
     })
 }
 
-pub(super) fn family_in_snapshot(
+pub fn family_in_snapshot(
     snapshot: &Snapshot,
     id: &LosslessString,
 ) -> Result<Vec<LosslessString>, Error> {

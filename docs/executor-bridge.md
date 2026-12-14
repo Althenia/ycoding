@@ -102,6 +102,8 @@ Codex `turn/steer` and `turn/interrupt` require an exact active turn ID; native 
 
 ## Dot integration
 
+The executor bounds outstanding recordings separately for operations, processes and denials. Scope close drains admitted work. A recording error fails close without replaying a tool or bypassing cleanup.
+
 To grant a ChatGPT Dot access to this computer, use **Allow access** in YCoding Desktop or `/dots`. This attaches YCoding’s Dots computer executor, not the local thread-and-turn app-server. The bridge itself does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
 
 The Dots executor publishes the private `ycoding_app` MCP server once, as the selected executor plugin `ycoding-app-tools@ycoding` at `<data>/dots/plugins/ycoding-app-tools`. Its `.mcp.json` registers `mcpServers.ycoding_app` through the stdio launcher `ycoding-dots-mcp --stdio`, which `process/start` intercepts in-process on the authenticated CCA connection without spawning a subprocess or opening a listener. `environmentConfig/read` returns only the ordinary executor-local configuration layers and does not create a competing top-level `mcp_servers.ycoding_app` entry. An ordinary executor without Dots authority cannot start the private launcher.[^cca]

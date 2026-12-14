@@ -174,13 +174,105 @@ test("a finite log owns one timer through acceptance and releases both stages af
     socket.log("ses_log", "log", [], 3)
     f.advance(100)
     expect(await pending).toEqual({ status: "ok", value: { watermark: 3 } })
-    expect(deadlines).toContain(505)
-    expect(deadlines).not.toContain(500)
+    expect(deadlines).toContain(500)
+    expect(deadlines).not.toContain(505)
     expect(activeTimers(f).some((task) => task.at === 500 || task.at === 505)).toBe(false)
   } finally {
     f.transport.close()
   }
   expect(activeTimers(f)).toHaveLength(0)
+})
+
+test.each(["legacy", "tracks"] as const)("%s charges one slot for a log from admission through withdrawal", async (mode) => {
+  const f = transportFixture({
+    mode,
+    handler(request, dispatch, socket) {
+      if (request.operation === "event.subscribe") socket.result(dispatch, { subscription_id: `live-${dispatch.requestID}` })
+    },
+  })
+  const socket = f.sockets[0]!
+  const overflow = () => f.transport.request("event.subscribe", { sessionID: "ses_overflow" })
+  try {
+    for (let i = 0; i < WireLimit.SUBSCRIPTIONS - 2; i++) await subscribe(f, `ses_${i}`)
+    const controller = new AbortController()
+    const pending = f.transport.request("session.log", {
+      sessionID: "ses_log", input: { after: 3, follow: false }, signal: controller.signal,
+    })
+    const dispatch = socket.dispatches.at(-1)!
+    const last = log(f, "ses_last")
+    expect(await overflow()).toEqual({ status: "unavailable", reason: "request-limit" })
+    socket.error(socket.dispatches.at(-1)!, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "invalid", message: "invalid" })
+    expect((await last).status).toBe("failed")
+    socket.result(dispatch, { subscription_id: "log" })
+    socket.log("ses_log", "log", [], 3, false)
+    await subscribe(f, "ses_final")
+    expect(await overflow()).toEqual({ status: "unavailable", reason: "request-limit" })
+    controller.abort()
+    expect((await pending).status).toBe("unknown")
+    expect(await overflow()).toEqual({ status: "unavailable", reason: "request-limit" })
+    expect(socket.requests().at(-1)).toMatchObject({ operation: "event.unsubscribe", sessionID: "ses_log", input: { subscription_id: "log" } })
+    socket.result(socket.dispatches.at(-1)!, { data: {} })
+    await subscribe(f, "ses_reused")
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test.each(["abort", "timeout"] as const)("a log %s cannot strand cleanup behind a saturated request window", async (reason) => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 1 })
+  const socket = f.sockets[0]!
+  try {
+    const controller = new AbortController()
+    const pending = f.transport.request("session.log", {
+      sessionID: "ses_log", input: { after: 3, follow: false }, timeoutMs: 100, signal: controller.signal,
+    })
+    f.advance(40)
+    socket.result(socket.dispatches[0]!, { subscription_id: "log" })
+    const blocker = f.transport.request("event.unsubscribe", { sessionID: "ses_other", input: { subscription_id: "other" }, timeoutMs: 0 })
+    if (reason === "abort") controller.abort()
+    if (reason === "timeout") f.advance(60)
+    expect(activeTimers(f).map((timer) => timer.at)).toContain(f.clock.now + 15_000)
+    expect((await pending).status).toBe("unknown")
+    f.advance(15_000)
+    expect(socket.closes).toEqual([{ code: 4000, reason: "CLEANUP_TIMEOUT" }])
+    expect((await blocker).status).not.toBe("ok")
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test.each(["event.subscribe", "session.log"] as const)("a cancelled transmitted %s retires a late successful admission", async (operation) => {
+  const f = transportFixture({ mode: "legacy" })
+  const socket = f.sockets[0]!
+  try {
+    const controller = new AbortController()
+    const pending = f.transport.request(operation, {
+      sessionID: "ses_late", signal: controller.signal, ...(operation === "session.log" ? { input: { after: 3, follow: false } } : {}),
+    })
+    socket.holdMessages = true
+    socket.result(socket.dispatches[0]!, { subscription_id: "late" })
+    controller.abort()
+    expect((await pending).status).toBe("unknown")
+    socket.releaseMessages()
+    expect(socket.requests().slice(1)).toMatchObject([{ operation: "event.unsubscribe", sessionID: "ses_late", input: { subscription_id: "late" } }])
+    socket.result(socket.dispatches[1]!, { data: {} })
+    f.advance(15_001)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("a delayed track acceptance cannot outrun its expired caller", async () => {
+  const f = transportFixture({ mode: "tracks", trackSubscribe: () => {} })
+  const socket = f.sockets[0]!
+  try {
+    const pending = f.transport.request("event.subscribe", { sessionID: "ses_late", timeoutMs: 100 })
+    const track = socket.trackEvents.find((event) => event.type === "subscribe")!
+    f.clock.now = 101
+    socket.acceptTrackSubscribe(track.requestID, track.track)
+    expect((await pending).status).toBe("unknown")
+    expect(socket.activeTracks.size).toBe(0)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
 })
 
 test("500 completed logs retire their subscription and request timers on one socket", async () => {

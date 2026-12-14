@@ -64,7 +64,7 @@ Core records each thread Session's operations in one ordered queue:
 | `http/request` | Method, origin and path, status, and byte size |
 | Denials | The decision trace: for each entry its kind (`permission` or `guardrail`), reply, and decider (`rule`, `user`, `auto`, `yolo`, or `expired`) |
 
-Never recorded: environment values, `envPolicy` values, header values (including `httpHeaderEnvVars` headers), query strings, request and response bodies, and file contents. A recording failure is logged and never fails the operation.
+Never recorded: environment values, `envPolicy` values, header values (including `httpHeaderEnvVars` headers), query strings, request and response bodies, and file contents. The executor reserves recording capacity before an effect. One worker drains at most 168 queued jobs per scope in order. A recording failure does not undo an effect; it remains visible at scope shutdown even after authorization cleanup.
 
 Retryable failures are a socket drop, a credential lookup error, an enrollment file I/O failure before any Flora request, a registry network error, a registry 5xx, 408, or 429 response, and a socket open failure. After one, the host waits a jittered delay between half and all of the current backoff, which starts at 1 s and doubles to 30 s; a connection that stayed up at least 120 s resets it. A registry 4xx other than 408 or 429, a Flora rejection, and a missing or mismatched pinned credential stop retries until the next configuration change.
 

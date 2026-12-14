@@ -50,13 +50,21 @@ impl Settings {
     pub fn new(credentials: Arc<dyn Credentials>) -> Self {
         Self {
             credentials,
-            reconnect_initial: Duration::from_secs(1),
-            reconnect_max: Duration::from_secs(30),
+            reconnect_initial: Duration::from_millis(250),
+            reconnect_max: Duration::from_secs(2),
             reconnect_reset_after: Duration::from_secs(60),
             conflict_delay: Duration::from_secs(60),
             read_bound: crate::liveness::STALL_BOUND,
             lock: None,
         }
+    }
+
+    fn reconnect_base(&self, attempt: u32, established: bool) -> Duration {
+        let exponent = if established { attempt.min(1) } else { attempt };
+        let jitter_room = self.reconnect_max / 5;
+        self.reconnect_initial
+            .saturating_mul(2u32.saturating_pow(exponent))
+            .min((self.reconnect_max - jitter_room).max(self.reconnect_initial))
     }
 
     pub fn with_lock(mut self, path: PathBuf) -> Self {
@@ -127,7 +135,7 @@ async fn supervise(
     let mut attempt = 0u32;
     let mut lost = None;
     let mut lease = None;
-    let mut wake_monitor = super::wake::WakeMonitor::new();
+    let mut monitor = None;
     let mut tasks = DispatchTasks {
         jobs: Vec::new(),
         read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
@@ -147,6 +155,7 @@ async fn supervise(
             break;
         }
         if !current.enabled {
+            monitor = None;
             lease = None;
             lost = None;
             match futures_util::future::select(
@@ -202,6 +211,7 @@ async fn supervise(
             }
         }
         control.publish(current.generation, State::Connecting, None);
+        let wake_monitor = monitor.get_or_insert_with(super::wake::WakeMonitor::new);
         wake_monitor.drain_pending();
         wake_monitor.reset_clock();
         let lifetime = ConnectionLifetime::new(attempt, lost);
@@ -215,7 +225,7 @@ async fn supervise(
                     dispatcher.clone(),
                     &mut tasks,
                     &lifetime,
-                    &mut wake_monitor,
+                    wake_monitor,
                 )
                 .fuse()
             );
@@ -298,6 +308,7 @@ async fn supervise(
                 "remote reconnect suppressed until the connection setting changes"
             );
             lost = None;
+            monitor = None;
             control.publish(current.generation, State::Error, Some(message));
             match futures_util::future::select(
                 std::pin::pin!(intent.changed()),
@@ -322,10 +333,7 @@ async fn supervise(
             )
         } else {
             (
-                settings
-                    .reconnect_initial
-                    .saturating_mul(2u32.saturating_pow(attempt))
-                    .min(settings.reconnect_max),
+                settings.reconnect_base(attempt, established_ms.is_some()),
                 match result {
                     Err(Error::Connection(failure)) => failure.retry_message(),
                     _ => {
@@ -339,14 +347,7 @@ async fn supervise(
         } else if is_conflict {
             super::wake::jittered_delay(base_delay)
         } else {
-            let ceiling = if established_ms.is_some() {
-                settings
-                    .reconnect_max
-                    .min(settings.reconnect_initial.saturating_mul(2))
-            } else {
-                settings.reconnect_max
-            };
-            super::wake::jittered_delay(base_delay.min(ceiling)).min(settings.reconnect_max)
+            super::wake::jittered_delay(base_delay).min(settings.reconnect_max)
         };
         tracing::info!(
             attempt,
@@ -363,7 +364,7 @@ async fn supervise(
             match wait_reconnect_backoff(
                 delay,
                 !is_conflict,
-                &mut wake_monitor,
+                wake_monitor,
                 &mut intent,
                 &mut stopped,
             )
@@ -796,8 +797,9 @@ async fn connect(
         .map_err(|_| Error::Unauthorized)?;
     axum::http::HeaderValue::set_sensitive(&mut authorization, true);
     request.headers_mut().insert(AUTHORIZATION, authorization);
-    let upgrade = ycoding_core::exec::timeout(
-        Duration::from_secs(10),
+    let ready_by = Instant::now() + Duration::from_secs(3);
+    let upgrade = ycoding_core::exec::timeout_at(
+        ready_by,
         ycoding_moq::dial_websocket(request, limits::CLIENT_FRAME_BYTES),
     )
     .await
@@ -837,7 +839,10 @@ async fn connect(
             peer_role: v5::PeerRole::Relay,
             source_epoch: environment.services.identity.source_epoch.clone(),
             connection_epoch: String::new(),
-            budgets: environment.services.budgets.clone(),
+            budgets: ycoding_protocol::connection::Budgets {
+                ping_interval_ms: environment.services.budgets.ping_interval_ms.min(2_000),
+                ..environment.services.budgets.clone()
+            },
             authorized_sessions: BTreeSet::new(),
             authorized_workspaces: BTreeSet::new(),
             reservation: None,
@@ -852,6 +857,7 @@ async fn connect(
         0,
     )
     .map_err(|_| Error::Setup)?;
+    machine.set_pong_timeout_ms(2_000);
     let (track_stop, _) = watch::channel(false);
     let dynamic_tracks = crate::tracks::DynamicTracks::new(tasks.pacing.wake.clone());
     dynamic_tracks.bind(&mut machine);
@@ -914,6 +920,9 @@ async fn connect(
     loop {
         if !control.current(intent.generation) {
             return Err(Error::Transport);
+        }
+        if !driver.established && Instant::now() >= ready_by {
+            return Err(ConnectionFailure::HandshakeTimedOut.into());
         }
         let now = driver.now();
         for decision in driver.machine.advance(now) {
@@ -1027,7 +1036,7 @@ async fn connect(
                 (None, None) => None,
             }
         } else {
-            None
+            Some(ready_by)
         };
         if let Some(due) = shell_invalidation {
             deadline = Some(deadline.map_or(due, |value| value.min(due)));
@@ -1136,6 +1145,18 @@ async fn connect(
         } else {
             wait_event.await
         };
+        let jumped = wake_monitor.check_sleep_jump().is_some();
+        if jumped || matches!(event, Event::SystemWake) {
+            driver.machine.probe().map_err(protocol_error)?;
+            let now_ms = ids::now_millis();
+            if now_ms >= credential_expires_at {
+                return Err(ConnectionFailure::CredentialRenewal.into());
+            }
+            let remaining = Duration::from_millis((credential_expires_at - now_ms) as u64);
+            expiry_at = Instant::now() + remaining;
+            renew_due =
+                renew_due.min(Instant::now() + renewal_delay(credential_expires_at, now_ms));
+        }
         match event {
             Event::Expired => {
                 let now_ms = ids::now_millis();
@@ -1146,17 +1167,7 @@ async fn connect(
                 }
                 return Err(ConnectionFailure::CredentialRenewal.into());
             }
-            Event::SystemWake => {
-                wake_monitor.drain_pending();
-                let _ = wake_monitor.check_sleep_jump();
-                let now_ms = ids::now_millis();
-                if now_ms >= credential_expires_at {
-                    return Err(ConnectionFailure::CredentialRenewal.into());
-                }
-                let remaining = Duration::from_millis((credential_expires_at - now_ms) as u64);
-                expiry_at = Instant::now() + remaining;
-                renew_due = Instant::now() + renewal_delay(credential_expires_at, now_ms);
-            }
+            Event::SystemWake => wake_monitor.drain_pending(),
             Event::StartRenew => {
                 let credentials = settings.credentials.clone();
                 renewal = Some(Box::pin(async move {
@@ -1181,7 +1192,7 @@ async fn connect(
                             renew_due = Instant::now() + renewal_delay(credential_expires_at, now);
                             tracing::debug!("renewed remote device credential in place");
                         } else {
-                            renew_due = Instant::now() + settings.reconnect_initial;
+                            renew_due = Instant::now() + Duration::from_secs(1);
                         }
                     }
                     Err(
@@ -1196,7 +1207,7 @@ async fn connect(
                         tracing::debug!(
                             "remote device credential renewal failed; retrying before expiry"
                         );
-                        renew_due = Instant::now() + settings.reconnect_initial;
+                        renew_due = Instant::now() + Duration::from_secs(1);
                     }
                 }
             }
@@ -2296,6 +2307,30 @@ async fn verify_track_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_failures_preserve_jitter_at_the_reconnect_ceiling() {
+        let settings = Settings::new(Arc::new(
+            ycoding_core::remote::Device::new(&std::env::temp_dir()).unwrap(),
+        ));
+        for (attempt, low) in [
+            (0, 250),
+            (1, 500),
+            (2, 1000),
+            (3, 1600),
+            (30, 1600),
+            (u32::MAX, 1600),
+        ] {
+            let base = settings.reconnect_base(attempt, false);
+            assert_eq!(base, Duration::from_millis(low));
+            let high = super::super::wake::jitter_duration(base, 10_000);
+            assert!(base < high && high <= Duration::from_secs(2));
+        }
+        assert_eq!(
+            settings.reconnect_base(30, true),
+            Duration::from_millis(500)
+        );
+    }
 
     #[test]
     fn local_state_faults_reconnect_and_peer_frame_faults_stay_incompatible() {

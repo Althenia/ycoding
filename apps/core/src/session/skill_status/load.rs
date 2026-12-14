@@ -1,4 +1,4 @@
-use super::status::{Changes, finish, fold, with_instructions};
+use super::status::{finish, fold, with_instructions};
 use crate::session::{
     context_manifest, key,
     read_pipeline::first_string,
@@ -8,21 +8,23 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     ops::Bound,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
 };
 use ycoding_schema::{
     LosslessString, instruction, session, session_message,
     session_skill_status::{Conflict, Info, State},
 };
 use ycoding_store::{
-    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec,
+    Client, Error, IndexOrder, KeyPart, Snapshot, TableSpec,
     session::{
-        DiagnosticMessage, DiagnosticMessageTable, ManifestTable, MessageTable, RevisionTable,
+        DiagnosticMessageTable, ManifestTable, MessageTable, RevisionTable,
+        diagnostics::{Skill, SkillTable},
     },
     tuple_key,
 };
 
-const PAGE: usize = 128;
+const BOOTSTRAP_LIMIT: usize = 16;
+const MAX_WINNERS: usize = 128;
 const MAX_SESSIONS: usize = 256;
 pub(in crate::session) const INDEX: &str = "session_diagnostic_message_skill_idx";
 
@@ -31,7 +33,21 @@ pub(in crate::session) struct Prepared {
     pub(in crate::session) manifests: HashSet<LosslessString>,
 }
 
+static INDEXES: projection::Registry<Index> = projection::Registry::new();
+
 impl Service {
+    pub async fn skills_async(
+        &self,
+        id: &session::Id,
+        instruction_keys: &[instruction::Key],
+    ) -> Result<Vec<Info>, Error> {
+        INDEXES.attach(&self.client).ready().await?;
+        let service = self.clone();
+        let id = id.clone();
+        let keys = instruction_keys.to_vec();
+        crate::session::read_pipeline::read_rows(move || service.skills(&id, &keys)).await
+    }
+
     pub fn skills(
         &self,
         id: &session::Id,
@@ -100,15 +116,14 @@ impl Prepared {
     pub(in crate::session) fn loader(
         client: &Client,
     ) -> impl Fn(&Snapshot, &session::Id) -> Result<Self, Error> + Send + Sync + 'static {
-        static INDEXES: projection::Registry<Index> = projection::Registry::new();
         let projection = INDEXES.attach(client);
         move |snapshot, id| {
             let owner = id.as_lossless();
-            let roster = match projection
-                .read(|index| index.roster_for(snapshot, owner, projection.observed_position()))
+            let observed = projection.observed_position();
+            let roster = match projection.read(|index| index.roster_for(snapshot, owner, observed))
             {
                 Err(error) if crate::session::index::is_recovering(&error) => {
-                    Arc::new(scan_session(snapshot, owner, None, None)?)
+                    current(snapshot, owner)?
                 }
                 result => result?,
             };
@@ -122,7 +137,6 @@ impl Prepared {
     }
 }
 
-#[derive(Clone)]
 struct Winner {
     order: usize,
     holder: LosslessString,
@@ -131,59 +145,14 @@ struct Winner {
     state: State,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Roster {
     winners: BTreeMap<LosslessString, Winner>,
     barrier: Option<(i64, &'static str)>,
     manifests: HashSet<LosslessString>,
     has_lineage: bool,
     invalid: Option<(LosslessString, i64)>,
-    last: Vec<u8>,
     position: Option<u64>,
-}
-
-struct Change<'a> {
-    roster: &'a mut Roster,
-    seq: i64,
-}
-
-impl Changes for Change<'_> {
-    fn upsert(&mut self, status: Info) {
-        let order = self
-            .roster
-            .winners
-            .get(&status.id)
-            .map_or(self.roster.winners.len(), |old| old.order);
-        self.roster.winners.insert(
-            status.id,
-            Winner {
-                order,
-                holder: status.activation_message_id.as_lossless().clone(),
-                seq: self.seq,
-                changed: self.seq,
-                state: State::Active,
-            },
-        );
-    }
-
-    fn deactivate(&mut self, changes: Option<&[session_message::SkillDeactivation]>) {
-        for change in changes.unwrap_or_default() {
-            if let Some(winner) = self.roster.winners.get_mut(&change.skill) {
-                winner.changed = self.seq;
-                winner.state = State::Inactive {
-                    inactive_reason: change.reason.clone(),
-                };
-            }
-        }
-    }
-
-    fn deactivate_all(&mut self, reason: &'static str) {
-        if self.roster.barrier.is_none_or(|(seq, previous)| {
-            self.seq > seq || (self.seq == seq && previous != "compacted")
-        }) {
-            self.roster.barrier = Some((self.seq, reason));
-        }
-    }
 }
 
 const INVALID: Error = Error::Incompatible("inconsistent skill status projection");
@@ -202,40 +171,6 @@ fn message(
 }
 
 impl Roster {
-    fn append(
-        &mut self,
-        snapshot: &Snapshot,
-        row: DiagnosticMessage,
-        link: impl FnOnce(LosslessString),
-    ) -> Result<(), Error> {
-        if self.invalid.is_some() {
-            return Ok(());
-        }
-        let Some(info) = snapshot
-            .get::<MessageTable>(&key(&row.id))?
-            .filter(|message| message.session_id == row.session_id && message.seq == row.seq)
-            .and_then(|message| message.info().ok())
-        else {
-            self.invalid = Some((row.id, row.seq));
-            return Ok(());
-        };
-        let seq = match &info {
-            session_message::Info::Compaction(session_message::Compaction::Completed(
-                completed,
-            )) => {
-                self.has_lineage = true;
-                compaction_anchor(snapshot, &row.session_id, completed, |digest| {
-                    if self.manifests.insert(digest.clone()) {
-                        link(digest);
-                    }
-                })?
-            }
-            _ => row.seq,
-        };
-        fold(&mut Change { roster: self, seq }, &info, |_| true);
-        Ok(())
-    }
-
     fn hydrate(&self, snapshot: &Snapshot, owner: &LosslessString) -> Result<Prepared, Error> {
         if let Some((id, seq)) = &self.invalid {
             message(snapshot, owner, id, *seq)?;
@@ -275,100 +210,134 @@ impl Roster {
     }
 }
 
-#[derive(Clone, Default)]
-struct RosterCache {
-    epoch: u64,
-    tick: u64,
-    sessions: BTreeMap<LosslessString, (u64, Arc<Roster>)>,
-    dependents: BTreeMap<LosslessString, HashSet<LosslessString>>,
-}
-
-impl RosterCache {
-    fn remove_session(&mut self, owner: &LosslessString) {
-        if let Some((_, old)) = self.sessions.remove(owner) {
-            for digest in &old.manifests {
-                if let Some(set) = self.dependents.get_mut(digest) {
-                    set.remove(owner);
-                    if set.is_empty() {
-                        self.dependents.remove(digest);
-                    }
-                }
-            }
-        }
-    }
-
-    fn insert_session(&mut self, owner: LosslessString, roster: Arc<Roster>) {
-        self.remove_session(&owner);
-        for digest in &roster.manifests {
-            self.dependents
-                .entry(digest.clone())
-                .or_default()
-                .insert(owner.clone());
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.sessions.insert(owner, (tick, roster));
-        if self.sessions.len() > MAX_SESSIONS
-            && let Some(oldest) = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(owner, _)| owner.clone())
-        {
-            self.remove_session(&oldest);
-        }
-    }
-}
-
-#[derive(Default)]
-struct Index {
-    cache: Mutex<RosterCache>,
-}
-
-impl Clone for Index {
-    fn clone(&self) -> Self {
-        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        Self {
-            cache: Mutex::new(cache.clone()),
-        }
-    }
-}
-
 fn scan_session(
     snapshot: &Snapshot,
     owner: &LosslessString,
-    base: Option<&Roster>,
-    start: Option<&[u8]>,
-) -> Result<Roster, Error> {
-    let mut roster = base.cloned().unwrap_or_default();
-    let prefix = key(owner);
-    let mut after = None;
-    loop {
-        let rows = snapshot.index_range::<DiagnosticMessageTable>(
-            INDEX,
-            IndexQuery {
-                lower: start.map_or(Bound::Unbounded, Bound::Excluded),
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: PAGE,
-            },
-        )?;
-        let done = rows.len() < PAGE;
-        after = rows.last().map(|row| row.cursor.clone());
-        for row in rows {
-            roster.position = snapshot.projection_position();
-            roster.last = row.cursor.logical_key;
-            roster.append(snapshot, row.record, |_| {})?;
+    limit: usize,
+) -> Result<Option<Roster>, Error> {
+    let mut roster = Roster {
+        position: snapshot.projection_position(),
+        ..Roster::default()
+    };
+    let prefix = |kind| tuple_key(&[KeyPart::String(owner), KeyPart::I64(kind)]);
+    let end = |mut key: Vec<u8>| {
+        key.push(u8::MAX);
+        key
+    };
+    let last = |prefix: Vec<u8>| -> Result<Option<Skill>, Error> {
+        Ok(snapshot
+            .scan_ordered::<SkillTable>(
+                Bound::Included(&prefix),
+                Bound::Excluded(&end(prefix.clone())),
+                IndexOrder::Descending,
+                1,
+            )?
+            .pop())
+    };
+    if let Some(bad) = last(prefix(Skill::INVALID))? {
+        roster.invalid = Some((bad.holder, bad.seq));
+        return Ok(Some(roster));
+    }
+    let mut start = prefix(Skill::ACTIVATION);
+    let stop = end(start.clone());
+    let mut ordered = Vec::new();
+    while let Some(first) = snapshot
+        .scan::<SkillTable>(Bound::Included(&start), Bound::Excluded(&stop), 1)?
+        .pop()
+    {
+        if ordered.len() == limit {
+            return Ok(None);
         }
-        if done {
-            if roster.position.is_none() {
-                roster.position = snapshot.projection_position();
-            }
-            return Ok(roster);
+        let id = first.skill.ok_or(INVALID)?;
+        let group = |kind| {
+            tuple_key(&[
+                KeyPart::String(owner),
+                KeyPart::I64(kind),
+                KeyPart::String(&id),
+            ])
+        };
+        let activation = group(Skill::ACTIVATION);
+        start = end(activation.clone());
+        let active = last(activation)?.ok_or(INVALID)?;
+        let mut winner = Winner {
+            order: 0,
+            holder: active.holder,
+            seq: active.seq,
+            changed: active.seq,
+            state: State::Active,
+        };
+        if let Some(change) = last(group(Skill::DEACTIVATION))?
+            && change.seq >= active.seq
+        {
+            winner.changed = change.seq;
+            winner.state = State::Inactive {
+                inactive_reason: change.reason.ok_or(INVALID)?,
+            };
+        }
+        ordered.push(((first.seq, first.ordinal), id, winner));
+    }
+    if ordered.is_empty() {
+        return Ok(Some(roster));
+    }
+    ordered.sort_unstable_by_key(|(order, _, _)| *order);
+    let mut oldest = i64::MAX;
+    for (order, (_, id, mut winner)) in ordered.into_iter().enumerate() {
+        winner.order = order;
+        oldest = oldest.min(winner.changed);
+        roster.winners.insert(id, winner);
+    }
+    if let Some(agent) = last(prefix(Skill::SWITCH))? {
+        roster.barrier = Some((agent.seq, "agent_switched"));
+    }
+    let start = prefix(Skill::COMPACTION);
+    let mut stop = end(start.clone());
+    let mut visited = 0;
+    while let Some(job) = snapshot
+        .scan_ordered::<SkillTable>(
+            Bound::Included(&start),
+            Bound::Excluded(&stop),
+            IndexOrder::Descending,
+            1,
+        )?
+        .pop()
+    {
+        if job.boundary < oldest
+            || roster.barrier.is_some_and(|(seq, reason)| {
+                seq > job.boundary || seq == job.boundary && reason == "compacted"
+            })
+        {
+            break;
+        }
+        if visited == limit {
+            return Ok(None);
+        }
+        visited += 1;
+        stop = SkillTable::primary_key(&job);
+        let anchor = if let Some(revision) = job.revision {
+            roster.has_lineage = true;
+            compaction_anchor(snapshot, owner, job.boundary, revision, |digest| {
+                roster.manifests.insert(digest);
+            })?
+        } else {
+            job.seq
+        };
+        if roster.barrier.is_none_or(|(seq, _)| anchor >= seq) {
+            roster.barrier = Some((anchor, "compacted"));
         }
     }
+    Ok(Some(roster))
+}
+
+fn current(snapshot: &Snapshot, owner: &LosslessString) -> Result<Arc<Roster>, Error> {
+    scan_session(snapshot, owner, usize::MAX)?
+        .map(Arc::new)
+        .ok_or(INVALID)
+}
+
+#[derive(Clone, Default)]
+struct Index {
+    sessions: BTreeMap<LosslessString, (u64, Arc<Roster>)>,
+    tick: u64,
 }
 
 impl Index {
@@ -378,69 +347,53 @@ impl Index {
         owner: &LosslessString,
         observed: u64,
     ) -> Result<Arc<Roster>, Error> {
-        let observed_current = snapshot.projection_position() == Some(observed);
-        let start_epoch = {
-            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.tick = cache.tick.wrapping_add(1);
-            let tick = cache.tick;
-            if observed_current && let Some((used, roster)) = cache.sessions.get_mut(owner) {
-                *used = tick;
-                return Ok(Arc::clone(roster));
-            }
-            cache.epoch
-        };
-        let roster = Arc::new(scan_session(snapshot, owner, None, None)?);
-        if observed_current {
-            let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if cache.epoch == start_epoch {
-                cache.insert_session(owner.clone(), Arc::clone(&roster));
-            }
+        if snapshot.projection_position_for(&[
+            SkillTable::NAME,
+            DiagnosticMessageTable::NAME,
+            MessageTable::NAME,
+            ManifestTable::NAME,
+            RevisionTable::NAME,
+        ]) == Some(observed)
+            && let Some((_, roster)) = self.sessions.get(owner)
+        {
+            return Ok(roster.clone());
         }
-        Ok(roster)
+        current(snapshot, owner)
     }
 
     fn refresh(
-        &self,
+        &mut self,
         snapshot: &Snapshot,
-        owner: &LosslessString,
-        first: Option<&[u8]>,
+        owner: LosslessString,
+        limit: usize,
     ) -> Result<(), Error> {
-        let existing = {
-            let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            cache
-                .sessions
-                .get(owner)
-                .map(|(_, roster)| Arc::clone(roster))
-        };
-        let Some(existing) = existing else {
-            if first.is_some() {
-                let roster = scan_session(snapshot, owner, None, None)?;
-                self.cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert_session(owner.clone(), Arc::new(roster));
-            }
-            return Ok(());
-        };
-        if existing.position.is_some() && existing.position == snapshot.projection_position() {
+        if self.sessions.get(&owner).is_some_and(|(_, roster)| {
+            roster.position.is_some() && roster.position == snapshot.projection_position()
+        }) {
             return Ok(());
         }
-        let next = if first.is_some_and(|key| key > existing.last.as_slice()) {
-            let start = existing.last.clone();
-            scan_session(snapshot, owner, Some(&existing), Some(&start))?
-        } else {
-            scan_session(snapshot, owner, None, None)?
-        };
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.sessions.contains_key(owner) {
-            cache.insert_session(owner.clone(), Arc::new(next));
+        self.sessions.remove(&owner);
+        if let Some(roster) = scan_session(snapshot, &owner, limit)?
+            && (!roster.winners.is_empty() || roster.invalid.is_some())
+        {
+            self.tick = self.tick.wrapping_add(1);
+            self.sessions.insert(owner, (self.tick, Arc::new(roster)));
+            if self.sessions.len() > MAX_SESSIONS
+                && let Some(oldest) = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, (tick, _))| *tick)
+                    .map(|(id, _)| id.clone())
+            {
+                self.sessions.remove(&oldest);
+            }
         }
         Ok(())
     }
 }
 
 impl projection::Index for Index {
-    const PREPARE_DIAGNOSTICS: bool = true;
+    const WARM_ON_ATTACH: bool = true;
     const SOURCE: &'static str = DiagnosticMessageTable::NAME;
     const KEY: &'static str = INDEX;
 
@@ -450,30 +403,34 @@ impl projection::Index for Index {
             .any(|table| tables.contains(table))
     }
 
-    fn change_key<'a>(name: &str, key: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    fn change_key<'a>(name: &str, bytes: &'a [u8]) -> Option<Cow<'a, [u8]>> {
         let tag = match name {
             RevisionTable::NAME => 0,
             ManifestTable::NAME => 1,
             Self::KEY => 2,
             _ => return None,
         };
-        Some(Cow::Owned([&[tag][..], key].concat()))
+        let owner = if tag == 1 {
+            bytes
+        } else {
+            &bytes[..bytes.len().saturating_sub(1 + size_of::<i64>())]
+        };
+        Some(Cow::Owned([&[tag][..], owner].concat()))
     }
 
     fn load(snapshot: &Snapshot) -> Result<Self, Error> {
         let mut index = Self::default();
-        let cache = index
-            .cache
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        for owner in projection::diagnostic_owners(snapshot, Self::KEY)?
-            .into_iter()
-            .take(MAX_SESSIONS)
-        {
-            cache.insert_session(
-                owner.clone(),
-                Arc::new(scan_session(snapshot, &owner, None, None)?),
-            );
+        let mut start = Vec::new();
+        for _ in 0..BOOTSTRAP_LIMIT {
+            let Some(row) = snapshot
+                .scan::<SkillTable>(Bound::Included(&start), Bound::Unbounded, 1)?
+                .pop()
+            else {
+                break;
+            };
+            start = key(&row.owner);
+            start.push(u8::MAX);
+            index.refresh(snapshot, row.owner, BOOTSTRAP_LIMIT)?;
         }
         Ok(index)
     }
@@ -483,37 +440,26 @@ impl projection::Index for Index {
         let id = first_string(key).ok_or(INVALID)?;
         match tag {
             0 => {
-                let has_lineage = {
-                    let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    cache.epoch = cache.epoch.wrapping_add(1);
-                    cache
-                        .sessions
-                        .get(&id)
-                        .is_some_and(|(_, roster)| roster.has_lineage)
-                };
-                if has_lineage {
-                    self.refresh(snapshot, &id, None)?;
+                if self
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|(_, roster)| roster.has_lineage)
+                {
+                    self.refresh(snapshot, id, MAX_WINNERS)?;
                 }
             }
             1 => {
-                let owners = {
-                    let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    cache.epoch = cache.epoch.wrapping_add(1);
-                    cache.dependents.get(&id).cloned()
-                };
-                if let Some(owners) = owners {
-                    for owner in owners {
-                        self.refresh(snapshot, &owner, None)?;
-                    }
+                let owners = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, (_, roster))| roster.manifests.contains(&id))
+                    .map(|(owner, _)| owner.clone())
+                    .collect::<Vec<_>>();
+                for owner in owners {
+                    self.refresh(snapshot, owner, MAX_WINNERS)?;
                 }
             }
-            2 => {
-                {
-                    let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-                    cache.epoch = cache.epoch.wrapping_add(1);
-                }
-                self.refresh(snapshot, &id, Some(key))?;
-            }
+            2 => self.refresh(snapshot, id, MAX_WINNERS)?,
             _ => return Err(INVALID),
         }
         Ok(())
@@ -523,11 +469,11 @@ impl projection::Index for Index {
 fn compaction_anchor(
     snapshot: &Snapshot,
     id: &LosslessString,
-    completed: &session_message::CompactionCompleted,
+    boundary: i64,
+    revision: i64,
     link: impl FnOnce(LosslessString),
 ) -> Result<i64, Error> {
-    let boundary = completed.boundary.seq.get();
-    let revision_key = tuple_key(&[KeyPart::String(id), KeyPart::I64(completed.revision.get())]);
+    let revision_key = tuple_key(&[KeyPart::String(id), KeyPart::I64(revision)]);
     let Some(digest) = snapshot
         .get::<RevisionTable>(&revision_key)?
         .and_then(|revision| revision.manifest_digest)
@@ -561,5 +507,5 @@ fn a_late_snapshot_cannot_populate_a_newer_skill_cache() {
     let owner = "ses_cold".into();
     let historical = index.roster_for(&old, &owner, observed).unwrap();
     assert_eq!(historical.position, old.projection_position());
-    assert!(!index.cache.lock().unwrap().sessions.contains_key(&owner));
+    assert!(!index.sessions.contains_key(&owner));
 }

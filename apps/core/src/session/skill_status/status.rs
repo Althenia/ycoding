@@ -1,12 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use ycoding_schema::{
-    DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, instruction, mcp_skill,
+    DomainEncode, JsonValue, LosslessString, instruction, mcp_skill,
     session_message::{self, AssistantContent, Compaction, ToolState},
     session_skill_status::{Conflict, Info, State},
     skill,
 };
-
-const SKILL_TOOL: &str = "skill";
+use ycoding_store::session::diagnostics::tool_activations;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpActivation {
@@ -18,16 +17,6 @@ pub struct McpActivation {
 pub struct LocalActivation {
     pub status: Info,
     pub directory: LosslessString,
-}
-
-struct ToolActivation {
-    id: skill::Id,
-    name: skill::Name,
-    directory: LosslessString,
-    output: LosslessString,
-    already_active: bool,
-    conflicts: Option<skill::Conflicts>,
-    entry: Option<mcp_skill::Entry>,
 }
 
 pub fn list(
@@ -115,9 +104,39 @@ pub(super) fn fold(
 }
 
 pub(super) fn finish(statuses: Vec<Info>, instruction_keys: &[instruction::Key]) -> Vec<Info> {
+    let mut active = BTreeMap::new();
+    let mut incoming = BTreeMap::<&skill::Id, Vec<&skill::Id>>::new();
+    for status in statuses
+        .iter()
+        .filter(|status| status.state == State::Active)
+    {
+        active.insert(&status.id, &status.name);
+        for id in &status.declarations.skills {
+            incoming.entry(id).or_default().push(&status.id);
+        }
+    }
     let conflicts = statuses
         .iter()
-        .map(|status| conflicts_of(status, &statuses))
+        .map(|status| {
+            if status.state != State::Active {
+                return Vec::new();
+            }
+            let mut seen = BTreeSet::new();
+            status
+                .declarations
+                .skills
+                .iter()
+                .chain(incoming.get(&status.id).into_iter().flatten().copied())
+                .filter(|id| **id != status.id && seen.insert(*id))
+                .filter_map(|id| {
+                    active.get(id).map(|name| Conflict {
+                        r#type: "skill".into(),
+                        id: id.clone(),
+                        name: (*name).clone(),
+                    })
+                })
+                .collect()
+        })
         .collect::<Vec<_>>();
     let statuses = statuses
         .into_iter()
@@ -229,44 +248,6 @@ impl Changes for Vec<Info> {
     }
 }
 
-fn conflicts_of(status: &Info, statuses: &[Info]) -> Vec<Conflict> {
-    if status.state != State::Active {
-        return Vec::new();
-    }
-    let active = |id: &skill::Id| {
-        statuses
-            .iter()
-            .find(|candidate| &candidate.id == id && candidate.state == State::Active)
-    };
-    let mut related = status.declarations.skills.clone();
-    for source in statuses
-        .iter()
-        .filter(|candidate| candidate.state == State::Active)
-        .filter(|candidate| candidate.declarations.skills.contains(&status.id))
-    {
-        related.push(source.id.clone());
-    }
-    let mut seen = Vec::<&skill::Id>::new();
-    related
-        .iter()
-        .filter(|id| {
-            if seen.contains(id) {
-                return false;
-            }
-            seen.push(id);
-            true
-        })
-        .filter(|id| **id != status.id)
-        .filter_map(|id| {
-            active(id).map(|target| Conflict {
-                r#type: "skill".into(),
-                id: id.clone(),
-                name: target.name.clone(),
-            })
-        })
-        .collect()
-}
-
 pub(super) fn with_instructions(
     mut statuses: Vec<Info>,
     instruction_keys: &[instruction::Key],
@@ -295,66 +276,4 @@ pub(super) fn with_instructions(
         );
     }
     statuses
-}
-
-fn tool_activations(content: &AssistantContent) -> Vec<ToolActivation> {
-    let AssistantContent::Tool(tool) = content else {
-        return Vec::new();
-    };
-    if tool.name.as_str() == Some(SKILL_TOOL) {
-        let ToolState::Completed(state) = &tool.state else {
-            return Vec::new();
-        };
-        return activation_from(
-            &JsonValue::Object(state.input.clone()),
-            &JsonValue::Object(state.structured.clone()),
-        )
-        .into_iter()
-        .collect();
-    }
-    if tool.name.as_str() != Some("execute") {
-        return Vec::new();
-    }
-    let structured = match &tool.state {
-        ToolState::Running(state) => &state.structured,
-        ToolState::Completed(state) => &state.structured,
-        ToolState::Error(state) => &state.structured,
-        ToolState::Streaming(_) => return Vec::new(),
-    };
-    let Some(JsonValue::Array(calls)) = structured.get(&"toolCalls".into()) else {
-        return Vec::new();
-    };
-    calls.iter().filter_map(nested_activation).collect()
-}
-
-fn nested_activation(call: &JsonValue) -> Option<ToolActivation> {
-    let JsonValue::Object(call) = call else {
-        return None;
-    };
-    let string = |key: &str| match call.get(&key.into()) {
-        Some(JsonValue::String(value)) => value.as_str(),
-        _ => None,
-    };
-    if string("id").is_none()
-        || string("name") != Some(SKILL_TOOL)
-        || string("status") != Some("completed")
-    {
-        return None;
-    }
-    activation_from(call.get(&"input".into())?, call.get(&"structured".into())?)
-}
-
-fn activation_from(input: &JsonValue, output: &JsonValue) -> Option<ToolActivation> {
-    let path = JsonPath::default();
-    let input = ObjectDecoder::new(input, &path).ok()?;
-    let output = ObjectDecoder::new(output, &path).ok()?;
-    Some(ToolActivation {
-        id: input.field("id").ok()?,
-        name: output.field("name").ok()?,
-        directory: output.field("directory").ok()?,
-        output: output.field("output").ok()?,
-        already_active: output.optional("alreadyActive").ok()?.unwrap_or(false),
-        conflicts: output.optional("conflicts").ok()?,
-        entry: output.optional("entry").ok()?,
-    })
 }

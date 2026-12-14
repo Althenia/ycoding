@@ -1057,6 +1057,70 @@ fn receipt_does_not_satisfy_the_matching_pong_deadline() {
 }
 
 #[test]
+fn network_probe_coalesces_and_bounds_only_the_matching_pong() {
+    let (mut client, _) = pair();
+    client.machine.set_pong_timeout_ms(2_000);
+    let sent = stop(&mut client, 4);
+    send(client.poll(4));
+    client.machine.probe().unwrap();
+    client.machine.probe().unwrap();
+    let ping = client
+        .machine
+        .prepare_handoff(5)
+        .expect("prompt network probe");
+    assert!(matches!(
+        ping.frame().body,
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Ping(_)),
+        }))
+    ));
+    client.machine.probe().unwrap();
+    let bytes = ping.frame().encoded_len() as u64;
+    client.machine.handoff(ping, bytes, 100).unwrap();
+    client.machine.probe().unwrap();
+    assert!(client.machine.prepare_handoff(101).is_none());
+    assert_eq!(client.machine.next_deadline(), Some(2_100));
+    assert!(client.machine.advance(2_099).is_empty());
+    assert!(matches!(
+        client.machine.advance(2_100).as_slice(),
+        [Decision::Settled { request_id, outcome: Outcome::Unknown }, Decision::Closed(close)]
+            if request_id == &sent && close.category == ProtocolError::Limit && close.code == 1002
+    ));
+    assert_eq!(client.machine.close_cause(), Some("ping_timeout"));
+}
+
+#[test]
+fn a_matching_network_probe_preserves_the_uncredited_request_budget() {
+    let (mut client, mut server) = pair();
+    client.machine.set_pong_timeout_ms(2_000);
+    stop(&mut client, 4);
+    send(client.poll(4));
+    client.machine.probe().unwrap();
+    let ping = send(client.poll(5));
+    assert!(
+        server
+            .receive(ping.clone(), ping.encoded_len() as u64, 6)
+            .is_empty()
+    );
+    let pong = send(server.poll(6));
+    assert!(
+        client
+            .receive(pong.clone(), pong.encoded_len() as u64, 2_005)
+            .is_empty()
+    );
+    assert!(client.machine.advance(2_006).is_empty());
+    assert_eq!(client.machine.next_deadline(), Some(20_005));
+    assert!(
+        client
+            .machine
+            .advance(30_004)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+    assert_eq!(client.machine.close_cause(), Some("delivery_timeout"));
+}
+
+#[test]
 fn next_deadline_tracks_uncredited_delivery() {
     let (mut client, _) = pair();
     stop(&mut client, 4);

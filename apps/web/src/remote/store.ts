@@ -583,10 +583,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const sealedCoveredLimit = 512
   const sealedPartsLimit = 1024
   const notificationTitles = new Map<string, string>()
-  const activeNoticeTitleReads = new Map<string, { readonly epoch: number; readonly controller: AbortController }>()
-  const noticeTitleRetries = new Map<string, { readonly kind: "permanent" | "retry"; readonly until: number; readonly attempts: number }>()
-  let noticeTitleEpoch = 0
-  let cancelNoticeTitleRetry: (() => void) | undefined
+  const activeNoticeTitleReads = new Map<string, AbortController>()
+  const noticeTitleQueue = new Map<string, { readonly until: number; readonly delay: number }>()
+  let noticeTitleTimer: { readonly at: number; readonly cancel: () => void } | undefined
   let noticeFault = false
 
   const capSet = (set: Set<string>, limit: number) => {
@@ -1037,63 +1036,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
-  const setNoticeTitleRetry = (sessionID: string, entry: { readonly kind: "permanent" | "retry"; readonly until: number; readonly attempts: number }) => {
-    noticeTitleRetries.delete(sessionID)
-    noticeTitleRetries.set(sessionID, entry)
-    for (const oldest of noticeTitleRetries.keys()) {
-      if (noticeTitleRetries.size <= noticeTitleCacheLimit) break
-      noticeTitleRetries.delete(oldest)
-    }
+  const retireNoticeTitle = (sessionID: string) => {
+    noticeTitleQueue.delete(sessionID)
+    activeNoticeTitleReads.get(sessionID)?.abort()
+    activeNoticeTitleReads.delete(sessionID)
   }
 
-  const retainedNoticeSessionIDs = () =>
-    new Set(delivery.entries().flatMap((entry) => entry.sessionID === undefined ? [] : [entry.sessionID]))
-
-  const scheduleNoticeTitleRetry = () => {
-    cancelNoticeTitleRetry?.()
-    cancelNoticeTitleRetry = undefined
-    if (transport === undefined || container.state.transport.kind !== "open") return
-    const retained = retainedNoticeSessionIDs()
-    let nextAt = Infinity
-    for (const [sessionID, retry] of noticeTitleRetries) {
-      if (retry.kind !== "retry" || !retained.has(sessionID) || notificationTitles.has(sessionID) || activeNoticeTitleReads.has(sessionID)) continue
-      nextAt = Math.min(nextAt, retry.until)
-    }
-    if (nextAt === Infinity) return
-    cancelNoticeTitleRetry = schedule(() => {
-      cancelNoticeTitleRetry = undefined
-      resolveNoticeTitles()
-    }, Math.max(0, nextAt - monotonicNow()))
-  }
-
-  const abortNoticeTitleReads = () => {
-    cancelNoticeTitleRetry?.()
-    cancelNoticeTitleRetry = undefined
-    noticeTitleEpoch += 1
-    for (const read of activeNoticeTitleReads.values()) read.controller.abort()
+  const stopNoticeTitleReads = () => {
+    noticeTitleTimer?.cancel()
+    noticeTitleTimer = undefined
+    noticeTitleQueue.clear()
+    for (const controller of activeNoticeTitleReads.values()) controller.abort()
     activeNoticeTitleReads.clear()
-  }
-
-  const resetNoticeTitles = () => {
-    abortNoticeTitleReads()
-    notificationTitles.clear()
-    noticeTitleRetries.clear()
-  }
-
-  const pruneNotificationTitles = () => {
-    const retained = retainedNoticeSessionIDs()
-    for (const sessionID of notificationTitles.keys()) {
-      if (!retained.has(sessionID)) notificationTitles.delete(sessionID)
-    }
-    for (const sessionID of noticeTitleRetries.keys()) {
-      if (!retained.has(sessionID)) noticeTitleRetries.delete(sessionID)
-    }
-    for (const [sessionID, read] of activeNoticeTitleReads.entries()) {
-      if (retained.has(sessionID)) continue
-      read.controller.abort()
-      activeNoticeTitleReads.delete(sessionID)
-    }
-    scheduleNoticeTitleRetry()
   }
 
   const syncSessionTitle = (sessionID: string, title: string, publish = true): boolean => {
@@ -1103,45 +1057,33 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return false
     }
     cacheNotificationTitle(sessionID, title)
-    noticeTitleRetries.delete(sessionID)
+    retireNoticeTitle(sessionID)
     const changed = delivery.updateSessionTitle(sessionID, title)
-    if (changed && publish) setState({ notifications: delivery.entries() })
+    if (changed && publish) {
+      setState({ notifications: delivery.entries() })
+      drainNoticeTitles()
+    }
     return changed
   }
 
-  const syncSessionTitles = (rows: readonly { readonly id: string; readonly title: string }[], publish = true): boolean => {
+  const syncSessionTitles = (rows: readonly { readonly id: string; readonly title: string }[]) => {
     let changed = false
     for (const row of rows) {
       if (syncSessionTitle(row.id, row.title, false)) changed = true
     }
-    if (changed && publish) setState({ notifications: delivery.entries() })
-    return changed
-  }
-
-  const invalidateSessionTitle = (sessionID: string, publish = true): boolean => {
-    notificationTitles.delete(sessionID)
-    noticeTitleRetries.delete(sessionID)
-    const active = activeNoticeTitleReads.get(sessionID)
-    if (active !== undefined) {
-      active.controller.abort()
-      activeNoticeTitleReads.delete(sessionID)
-    }
-    const changed = delivery.updateSessionTitle(sessionID, undefined)
-    if (changed && publish) setState({ notifications: delivery.entries() })
-    scheduleNoticeTitleRetry()
-    return changed
+    if (changed) drainNoticeTitles()
   }
 
   const endAlerts = (retainMachineOffline = false, closeSystemAlerts = true) => {
     delivery.dispose(retainMachineOffline, closeSystemAlerts)
     noticeFault = false
-    resetNoticeTitles()
+    stopNoticeTitleReads()
+    notificationTitles.clear()
     setState({ notifications: delivery.entries(), noticeSync: { ...container.state.noticeSync, status: "idle", total: 0, loaded: 0, hidden: 0, loadingMore: false, message: undefined } })
   }
 
   const notifySession = (category: NotificationCategory, sessionID: string) => {
     delivery.deliver(category, { sessionID, ...titleOf(sessionID) })
-    pruneNotificationTitles()
     resolveNoticeTitles()
   }
 
@@ -1150,78 +1092,94 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return title === undefined ? {} : { sessionTitle: title }
   }
 
-  const recordNoticeTitleTransientFailure = (sessionID: string) => {
-    const attempts = (noticeTitleRetries.get(sessionID)?.attempts ?? 0) + 1
-    const delay = Math.min(noticeTitleRetryBaseMs * 2 ** (attempts - 1), noticeTitleRetryMaxMs)
-    setNoticeTitleRetry(sessionID, { kind: "retry", until: monotonicNow() + delay, attempts })
+  const drainNoticeTitles = () => {
+    const owner = transport
+    if (owner === undefined || container.state.transport.kind !== "open") return
+    const nowAt = monotonicNow()
+    let nextAt = Infinity
+    for (const [sessionID, pending] of noticeTitleQueue) {
+      if (activeNoticeTitleReads.size >= noticeTitleReads) break
+      if (pending.until > nowAt) {
+        nextAt = Math.min(nextAt, pending.until)
+        continue
+      }
+      noticeTitleQueue.delete(sessionID)
+      const controller = new AbortController()
+      activeNoticeTitleReads.set(sessionID, controller)
+      const settle = (outcome?: RemoteRequestOutcome) => {
+        if (!isCurrentConnection(owner) || activeNoticeTitleReads.get(sessionID) !== controller) return
+        activeNoticeTitleReads.delete(sessionID)
+        const data =
+          outcome?.status === "ok" && typeof outcome.value === "object" && outcome.value !== null
+            ? Reflect.get(outcome.value, "data")
+            : undefined
+        const resolved = readSessionInfo(data)
+        if (resolved?.id === sessionID) {
+          cacheNotificationTitle(sessionID, resolved.title)
+          if (delivery.setSessionTitle(sessionID, resolved.title)) setState({ notifications: delivery.entries() })
+        } else if (
+          outcome?.status === "failed" &&
+          ["not_found", "forbidden", "session_not_allowed"].includes(outcome.error.code)
+        ) {
+          noticeTitleQueue.set(sessionID, { until: Infinity, delay: 0 })
+        } else {
+          noticeTitleQueue.set(sessionID, {
+            until: monotonicNow() + pending.delay,
+            delay: Math.min(pending.delay * 2, noticeTitleRetryMaxMs),
+          })
+        }
+        drainNoticeTitles()
+      }
+      void owner
+        .request("session.get", { sessionID, timeoutMs: 5_000, signal: controller.signal })
+        .then(settle, () => settle())
+    }
+    if (activeNoticeTitleReads.size >= noticeTitleReads) nextAt = Infinity
+    if (noticeTitleTimer?.at === nextAt) return
+    noticeTitleTimer?.cancel()
+    noticeTitleTimer = undefined
+    if (nextAt === Infinity) return
+    const cancel = schedule(() => {
+      if (noticeTitleTimer?.cancel !== cancel) return
+      noticeTitleTimer = undefined
+      drainNoticeTitles()
+    }, nextAt - nowAt)
+    noticeTitleTimer = { at: nextAt, cancel }
   }
 
   const resolveNoticeTitles = () => {
-    const owner = transport
-    const unresolved = [...new Set(delivery.entries().flatMap((entry) =>
-      entry.sessionID === undefined || entry.sessionTitle !== undefined ? [] : [entry.sessionID]))]
-    const resident = unresolved.filter((sessionID) => {
-      const title = titleOf(sessionID).sessionTitle
-      if (title === undefined) return false
-      cacheNotificationTitle(sessionID, title)
-      noticeTitleRetries.delete(sessionID)
-      return delivery.setSessionTitle(sessionID, title)
-    })
-    if (resident.length > 0) setState({ notifications: delivery.entries() })
-    if (owner === undefined || !isCurrentConnection(owner) || container.state.transport.kind !== "open") return
-    const nowAt = monotonicNow()
-    const eligible = unresolved.filter((id) => {
-      if (resident.includes(id) || activeNoticeTitleReads.has(id) || notificationTitles.has(id)) return false
-      const retry = noticeTitleRetries.get(id)
-      if (retry === undefined) return true
-      return retry.kind === "retry" && nowAt >= retry.until
-    })
-    for (const sessionID of eligible.slice(0, Math.max(0, noticeTitleReads - activeNoticeTitleReads.size))) {
-      const epoch = noticeTitleEpoch
-      const controller = new AbortController()
-      activeNoticeTitleReads.set(sessionID, { epoch, controller })
-      void owner.request("session.get", { sessionID, timeoutMs: 5_000, signal: controller.signal }).then((outcome) => {
-        if (!isCurrentConnection(owner) || epoch !== noticeTitleEpoch || activeNoticeTitleReads.get(sessionID)?.controller !== controller) return
-        activeNoticeTitleReads.delete(sessionID)
-        if (!delivery.entries().some((entry) => entry.sessionID === sessionID)) {
-          resolveNoticeTitles()
-          return
-        }
-        if (outcome.status === "ok") {
-          const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
-          const resolved = readSessionInfo(data)
-          if (resolved?.id === sessionID) {
-            noticeTitleRetries.delete(sessionID)
-            cacheNotificationTitle(sessionID, resolved.title)
-            if (delivery.setSessionTitle(sessionID, resolved.title)) setState({ notifications: delivery.entries() })
-            resolveNoticeTitles()
-            return
-          }
-          recordNoticeTitleTransientFailure(sessionID)
-          resolveNoticeTitles()
-          return
-        }
-        if (outcome.status === "failed" && (outcome.error.code === "not_found" || outcome.error.code === "forbidden" || outcome.error.code === "session_not_allowed")) {
-          notificationTitles.delete(sessionID)
-          setNoticeTitleRetry(sessionID, { kind: "permanent", until: Infinity, attempts: 1 })
-          if (delivery.updateSessionTitle(sessionID, undefined)) setState({ notifications: delivery.entries() })
-          resolveNoticeTitles()
-          return
-        }
-        recordNoticeTitleTransientFailure(sessionID)
-        resolveNoticeTitles()
-      }, () => {
-        if (!isCurrentConnection(owner) || epoch !== noticeTitleEpoch || activeNoticeTitleReads.get(sessionID)?.controller !== controller) return
-        activeNoticeTitleReads.delete(sessionID)
-        if (delivery.entries().some((entry) => entry.sessionID === sessionID)) recordNoticeTitleTransientFailure(sessionID)
-        resolveNoticeTitles()
-      })
+    const retained = new Set<string>()
+    const unresolved = new Set<string>()
+    for (const entry of delivery.entries()) {
+      if (entry.sessionID === undefined) continue
+      retained.add(entry.sessionID)
+      if (entry.sessionTitle === undefined) unresolved.add(entry.sessionID)
     }
-    scheduleNoticeTitleRetry()
+    for (const sessionID of notificationTitles.keys()) {
+      if (!retained.has(sessionID)) notificationTitles.delete(sessionID)
+    }
+    for (const sessionID of noticeTitleQueue.keys()) {
+      if (!unresolved.has(sessionID)) noticeTitleQueue.delete(sessionID)
+    }
+    for (const sessionID of activeNoticeTitleReads.keys()) {
+      if (!unresolved.has(sessionID)) retireNoticeTitle(sessionID)
+    }
+    for (const sessionID of unresolved) {
+      const title = titleOf(sessionID).sessionTitle
+      if (title !== undefined) {
+        retireNoticeTitle(sessionID)
+        cacheNotificationTitle(sessionID, title)
+        delivery.setSessionTitle(sessionID, title)
+        continue
+      }
+      if (!activeNoticeTitleReads.has(sessionID) && !noticeTitleQueue.has(sessionID)) {
+        noticeTitleQueue.set(sessionID, { until: 0, delay: noticeTitleRetryBaseMs })
+      }
+    }
+    drainNoticeTitles()
   }
 
   const publishNotices = (patch: Partial<NoticeSyncState> = {}) => {
-    pruneNotificationTitles()
     setState({ notifications: delivery.entries(),
       noticeSync: { ...container.state.noticeSync, loaded: delivery.syncedLoaded(), hidden: delivery.syncedHidden(), ...patch } })
   }
@@ -1250,7 +1208,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!isCurrentConnection(owner)) return
     if (frame.type === "notice.quota") {
       delivery.quota(frame, ownerDeviceID, frame.at)
-      pruneNotificationTitles()
+      resolveNoticeTitles()
       setState({ notifications: delivery.entries() })
       return
     }
@@ -1266,7 +1224,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       offlineEpisode = episode
       holdMachineOffline(deviceID, deviceName(deviceID), true)
       delivery.offline(deviceID, episode.at)
-      pruneNotificationTitles()
+      resolveNoticeTitles()
       setState({ notifications: delivery.entries() })
       watchOfflineWakeups()
       scheduleOfflineProbe()
@@ -1275,17 +1233,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (frame.type === "notice.present") return
     if (frame.type === "notice.cleared") {
       delivery.clearSynced()
-      abortNoticeTitleReads()
+      resolveNoticeTitles()
       noticeFault = false
       publishNotices({ total: 0, status: container.state.noticeSync.status === "loading" ? "loading" : "ready", message: undefined })
-      resolveNoticeTitles()
       return
     }
     const deviceID = container.state.activeDeviceID
     if (frame.type === "notice.removed") delivery.remove(frame.ids)
     else if (deviceID !== undefined) for (const notice of frame.notices) delivery.receive(withTitle(notice), deviceID)
+    resolveNoticeTitles()
     publishNotices({ total: frame.total })
-    if (frame.type === "notice.added") resolveNoticeTitles()
   }
 
   const loadNotices = async (owner: RemoteTransport) => {
@@ -1298,16 +1255,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     if ("message" in read) {
-      failNoticeSync(read.message)
       resolveNoticeTitles()
+      failNoticeSync(read.message)
       return
     }
     noticeFault = read.page.unavailable
-    abortNoticeTitleReads()
     delivery.replaceSynced(read.page.notices.map(withTitle))
+    resolveNoticeTitles()
     if (noticeFault) setState({ notice: noticeUnavailableMessage })
     publishNotices({ total: read.page.total, status: noticeStatus(), message: noticeFault ? noticeUnavailableMessage : undefined })
-    resolveNoticeTitles()
   }
 
   const loadMoreNotices = async () => {
@@ -1332,8 +1288,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     noticeFault = read.page.unavailable || noticeFault
     delivery.appendSynced(read.page.notices.map(withTitle))
-    publishNotices({ total: read.page.total, loadingMore: false, status: noticeStatus(), message: noticeFault ? noticeUnavailableMessage : undefined })
     resolveNoticeTitles()
+    publishNotices({
+      total: read.page.total,
+      loadingMore: false,
+      status: noticeStatus(),
+      message: noticeFault ? noticeUnavailableMessage : undefined,
+    })
   }
 
   const readNotices = async (operation: "notice.read" | "notice.readAll", input?: { readonly ids: readonly string[] }) => {
@@ -1640,7 +1601,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         carouselSessions: sortSessions(container.state.carouselSessions?.map(update) ?? []) }
     }
     for (const [sessionID, title] of renamedTitles) syncSessionTitle(sessionID, title, false)
-    for (const sessionID of deletedSessions) invalidateSessionTitle(sessionID, false)
+    for (const sessionID of deletedSessions) {
+      notificationTitles.delete(sessionID)
+      retireNoticeTitle(sessionID)
+      delivery.updateSessionTitle(sessionID, undefined)
+    }
+    if (renamedTitles.size > 0 || deletedSessions.size > 0) drainNoticeTitles()
     const publishedView = view && container.state.sessionStatus?.running.has(view.id) ? reconcileSessionStatus(view, container.state.sessionStatus,
       container.state.selectedSessionInfo?.id === view.id ? container.state.selectedSessionInfo.parentID : undefined) : view
     if (publishedView?.messages !== container.state.view?.messages) headValidator = undefined
@@ -2125,7 +2091,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     // replaced it: it must not overwrite the live transport, clear the live
     // subscription, raise or end the live alerts, or report a rejected credential.
     if (!isCurrentConnection(owner)) return
-    if (status.kind !== "open") answeredBy = undefined
+    if (status.kind !== "open") {
+      answeredBy = undefined
+      stopNoticeTitleReads()
+    }
     const opened = status.kind === "open" && lastStatusKind !== "open"
     const reopened = opened && connectionOpened
     if (status.kind === "open") connectionOpened = true
@@ -2169,7 +2138,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       cancelSnapshotWork()
       discardBatch()
       stopFormRead()
-      abortNoticeTitleReads()
       clearSubscriptionResubscribe()
       subscriptionLossRetries.delete(owner)
       ownedSubscriptions.delete(owner)
@@ -2233,11 +2201,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ transport: status, connection: offlineEpisode !== undefined && status.kind !== "closed" ? container.state.connection : connectionFor(owner, status, container.state.activeDeviceID), notifications: delivery.entries(),
       ...(status.kind === "closed" ? { lastRelayDrop: { code: status.code, reason: status.reason } } : {}) })
     syncInteraction()
-    if (reopened) {
-      latencyUnsupported = false
-      noticeTitleRetries.clear()
-      abortNoticeTitleReads()
-    }
+    if (reopened) latencyUnsupported = false
     if (opened) queueMicrotask(() => { if (isCurrentConnection(owner) && container.state.transport.kind === "open") void api.readTelemetryConsent() })
     if (status.kind === "open") scheduleLatencyUpload()
     if (opened) void loadNotices(owner)
@@ -3200,12 +3164,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const recent = running.length === carouselLimit ? undefined : await owner.request("session.list", { input: { limit: carouselLimit, order: "active", status: "idle", parentID: null, background: "exclude" } })
     if (!isCurrentConnection(owner) || revision !== carouselRevision) return
     if (recent !== undefined && recent.status !== "ok") {
-      syncSessionTitles(running, false)
+      syncSessionTitles(running)
       setState({ notice: describeOutcome(recent, "Recent Sessions"), carouselSessions: withWorkspaceNames(running), carouselStatus: "error", notifications: delivery.entries() })
       return
     }
     const combined = sortSessions([...running, ...(recent === undefined ? [] : rows(recent.value, "idle"))]).slice(0, carouselLimit)
-    syncSessionTitles(combined, false)
+    syncSessionTitles(combined)
     setState({ carouselSessions: withWorkspaceNames(combined), carouselStatus: waitingUnavailable ? "error" : "ready", notifications: delivery.entries() })
   }
 
@@ -3306,7 +3270,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const previous = container.state.sessions.find((row) => row.id === item.id)
       return replaceEqualDeep(previous, item)
     })
-    syncSessionTitles(sessions, false)
+    syncSessionTitles(sessions)
     setState({
       ...recoveredConnection(active),
       sessions,
@@ -5458,6 +5422,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const entry = delivery.entries().find((item) => item.id === id)
       if (entry !== undefined && !entry.synced) {
         delivery.remove([id])
+        resolveNoticeTitles()
         publishNotices()
         return
       }
@@ -5466,6 +5431,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     readAllNotifications: async () => {
       delivery.remove(delivery.entries().filter((entry) => !entry.synced).map((entry) => entry.id))
+      resolveNoticeTitles()
       publishNotices()
       await readNotices("notice.readAll")
     },

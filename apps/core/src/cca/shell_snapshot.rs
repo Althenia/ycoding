@@ -1570,6 +1570,10 @@ mod tests {
         ] {
             let output = compio::process::Command::new(os_text(&launch.argv[0]))
                 .args(launch.argv.iter().skip(1).map(os_text))
+                .stdout(std::process::Stdio::piped())
+                .unwrap()
+                .stderr(std::process::Stdio::piped())
+                .unwrap()
                 .env_clear()
                 .envs(
                     launch

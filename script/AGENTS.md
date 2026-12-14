@@ -27,7 +27,7 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 | `chrome-for-testing.ts` | Provisions a Chrome for Testing build (major 152 or newer) for local browser checks. |
 | `ast-grep/` | Pattern rules (`no-import-alias`, `no-json-parse-cast`, `no-star-import`) with `rule-tests/` and snapshots. |
 | `ycoding-rebrand.ts`, `ycoding-residuals.ts` | Classification and scan of legacy product names ([migration identifiers](../docs/ycoding-migration.md)). |
-| `runtime-lifecycle-test.py`, `legacy-startup-rehearsal.py`, `test-harness-plugin-linux.sh`, `appkit-scene-summary.py` | Local or CI rehearsals of runtime lifecycle (including sampling one sustained pressure PID through retirement), legacy upgrade, the harness plugin and AppKit scenes. |
+| `runtime-lifecycle-test.py`, `legacy-startup-rehearsal.py`, `test-harness-plugin-linux.sh`, `appkit-scene-summary.py` | Local or CI rehearsals of runtime lifecycle (including fixed Session churn and independent retirement limits for the managed service and pressure process), legacy upgrade, the harness plugin and AppKit scenes. |
 | `*.test.ts` | Bun tests beside the script they cover. |
 
 ## Rules

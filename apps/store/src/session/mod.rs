@@ -2,6 +2,7 @@ pub mod attachment;
 mod cleanup;
 pub(crate) mod codec;
 pub mod collection;
+pub mod diagnostics;
 mod operations;
 mod tables;
 pub mod transcript;

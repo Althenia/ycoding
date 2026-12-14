@@ -5,11 +5,16 @@ use crate::{
     ids,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
-use std::{cmp::Ordering, collections::BTreeSet, ops::Bound, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+    sync::Arc,
+};
 use ycoding_core::{
     regexp::{Budget, RegExp},
     session::{
-        index::UpdatedKey,
+        index::{SessionEntry, UpdatedKey},
         list::{Background, Order, Parent, Query},
         prompt_cache::sha256,
     },
@@ -78,6 +83,64 @@ fn selected(
     Ok(ids)
 }
 
+fn distinct_placements<'a>(
+    members: impl Iterator<Item = &'a Arc<SessionEntry>>,
+) -> impl Iterator<Item = Arc<SessionEntry>> {
+    let mut seen = BTreeSet::new();
+    members
+        .filter(move |member| {
+            let info = &member.info;
+            seen.insert((
+                &info.project_id,
+                &info.location.directory,
+                &info.location.workspace_id,
+            ))
+        })
+        .cloned()
+}
+
+async fn verify_placements(
+    core: &crate::Core,
+    placements: Vec<Arc<SessionEntry>>,
+) -> Result<(), Failure> {
+    stream::iter(placements)
+        .map(|entry| {
+            let core = core.clone();
+            async move {
+                ycoding_core::exec::spawn_read_blocking(move || {
+                    target::verify_recorded_entry(&core, &entry)
+                })
+                .await
+                .map_err(|_| target::error(10, "Session placement check failed"))?
+            }
+        })
+        .buffered(FAMILY_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+async fn selected_members(
+    core: &crate::Core,
+    ids: &[session::Id],
+) -> Result<Vec<Arc<SessionEntry>>, Failure> {
+    let index = core
+        .sessions
+        .index_snapshot()
+        .map_err(|_| target::error(10, "Session lifecycle unavailable"))?;
+    let entries = ids
+        .iter()
+        .map(|id| {
+            index
+                .get(id.as_lossless())
+                .cloned()
+                .ok_or_else(|| target::error(5, "Session is deleted"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(index);
+    verify_placements(core, distinct_placements(entries.iter()).collect()).await?;
+    Ok(entries)
+}
+
 pub async fn economics(
     invocation: Invocation,
     request: v5::SessionTeamEconomicsRequest,
@@ -85,19 +148,17 @@ pub async fn economics(
     let root = target::root_async(&invocation).await?;
     let core = invocation.core()?;
     let selected_ids = selected(&invocation, &request.payload.session_i_ds.items)?;
-    let members = stream::iter(selected_ids)
-        .map(|id| {
-            let root = &root;
-            async move { target::member_async(core, root, &id, true).await }
-        })
-        .buffered(FAMILY_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
+    let members = selected_members(core, &selected_ids).await?;
+    for member in &members {
+        target::check_member(&root, &member.info, true)?;
+    }
+
     let sessions = core.sessions.clone();
     let items = ycoding_core::exec::spawn_read_blocking(move || {
         members
             .iter()
-            .map(|member| {
+            .map(|entry| {
+                let member = &entry.info;
                 let diagnostics = sessions
                     .step_diagnostics(&member.id)
                     .map_err(|_| target::error(10, "Session diagnostics unavailable"))?;
@@ -452,30 +513,39 @@ async fn platforms(
         .platform
         .clone()
         .ok_or_else(|| target::error(10, "Location platform services are not composed"))?;
-    let mut locations = vec![root.location.clone()];
-    {
-        let index = core
-            .sessions
+    let sessions = core.sessions.clone();
+    let root_id = root.id.clone();
+    let root_location = root.location.clone();
+    let (locations, placements) = ycoding_core::exec::spawn_read_blocking(move || {
+        let index = sessions
             .index_snapshot()
             .map_err(|_| target::error(10, "Family inventory unavailable"))?;
-        if let Some(scope) = index.scope_orders_for_parent(Some(root.id.as_lossless())) {
-            let children = scope.by_updated.iter().rev().cloned().filter_map(|key| {
-                let child = index.get(key.id())?;
-                (child.info.parent_id.as_ref() == Some(&root.id)).then(|| child.info.id.clone())
-            });
-            let mut verified = stream::iter(children)
-                .map(|id| async move { target::member_async(core, root, &id, false).await })
-                .buffered(FAMILY_CONCURRENCY);
-            while let Some(current) = verified.try_next().await? {
-                if !locations.contains(&current.location) {
-                    if locations.len() >= 16 {
-                        return Err(target::error(2, "Family spans too many Locations"));
-                    }
-                    locations.push(current.location);
+        let mut locations = vec![root_location];
+        let Some(scope) = index.scope_orders_for_parent(Some(root_id.as_lossless())) else {
+            return Ok((locations, Vec::new()));
+        };
+        let children = scope
+            .by_updated
+            .iter()
+            .rev()
+            .filter_map(|key| index.get(key.id()))
+            .filter(|child| child.info.parent_id.as_ref() == Some(&root_id));
+        let mut placements = Vec::new();
+        for child in distinct_placements(children) {
+            if !locations.contains(&child.info.location) {
+                if locations.len() >= 16 {
+                    return Err(target::error(2, "Family spans too many Locations"));
                 }
+                locations.push(child.info.location.clone());
             }
+            placements.push(child);
         }
-    }
+        Ok((locations, placements))
+    })
+    .await
+    .map_err(|_| target::error(10, "Family inventory unavailable"))??;
+    verify_placements(core, placements).await?;
+
     stream::iter(locations)
         .map(|location| {
             let resolver = resolver.clone();
@@ -533,50 +603,63 @@ pub async fn shell_list(
     _: v5::SessionTeamShellListRequest,
 ) -> Result<v5::SessionTeamShellListResult, Failure> {
     let root = target::root_async(&invocation).await?;
-    let core = invocation.core()?;
-    let mut items = Vec::new();
-    for (location, platform) in platforms(&invocation, &root).await? {
-        let jobs = platform
-            .shell
-            .list()
-            .into_iter()
-            .filter_map(|shell| owner(&shell).map(|id| (shell, id)));
-        let mut verified = stream::iter(jobs)
-            .map(|(shell, id)| {
-                let root = &root;
-                let location = &location;
-                async move {
-                    let member = target::member_async(core, root, &id, false).await.ok()?;
-                    (member.location == *location).then_some((shell, id))
-                }
-            })
-            .buffered(FAMILY_CONCURRENCY.min(SHELL_LIMIT + 1 - items.len()));
-        while let Some(next) = verified.next().await {
-            let Some((shell, id)) = next else {
+    let platforms = platforms(&invocation, &root).await?;
+    let core = invocation.core()?.clone();
+    ycoding_core::exec::spawn_read_blocking(move || {
+        let mut items = Vec::new();
+        for (location, platform) in platforms {
+            let jobs = platform.shell.list();
+            if jobs.is_empty() {
                 continue;
+            }
+            let index = core
+                .sessions
+                .index_snapshot()
+                .map_err(|_| target::error(10, "Family inventory unavailable"))?;
+            let Some(current) = index.get(root.id.as_lossless()) else {
+                return Err(target::error(5, "Session is deleted"));
             };
-            if items.len() == SHELL_LIMIT {
-                return Ok(v5::SessionTeamShellListResult {
-                    data: v5::SessionTeamShellListResultData { items },
-                    truncated: true,
+            let mut projects = BTreeMap::new();
+            for shell in jobs {
+                let Some(id) = owner(&shell) else {
+                    continue;
+                };
+                let Some(member) = index.get(id.as_lossless()) else {
+                    continue;
+                };
+                if member.info.location != location
+                    || target::check_member(&current.info, &member.info, false).is_err()
+                    || !*projects
+                        .entry(&member.info.project_id)
+                        .or_insert_with(|| target::verify_recorded_entry(&core, member).is_ok())
+                {
+                    continue;
+                }
+                if items.len() == SHELL_LIMIT {
+                    return Ok(v5::SessionTeamShellListResult {
+                        data: v5::SessionTeamShellListResultData { items },
+                        truncated: true,
+                    });
+                }
+                items.push(v5::SessionTeamShellListResultDataItem {
+                    id: convert::identity(&shell.id)?,
+                    owner_id: convert::wire(id.as_lossless()),
+                    command: convert::wire(&LosslessString::from_utf16(
+                        shell.command.code_units().take(256).collect(),
+                    )),
+                    status: convert::text(shell.status.as_str()),
+                    started_at: shell.time.started.get(),
+                    completed_at: shell.time.completed.map(|value| value.get()),
                 });
             }
-            items.push(v5::SessionTeamShellListResultDataItem {
-                id: convert::identity(&shell.id)?,
-                owner_id: convert::wire(id.as_lossless()),
-                command: convert::wire(&LosslessString::from_utf16(
-                    shell.command.code_units().take(256).collect(),
-                )),
-                status: convert::text(shell.status.as_str()),
-                started_at: shell.time.started.get(),
-                completed_at: shell.time.completed.map(|value| value.get()),
-            });
         }
-    }
-    Ok(v5::SessionTeamShellListResult {
-        data: v5::SessionTeamShellListResultData { items },
-        truncated: false,
+        Ok(v5::SessionTeamShellListResult {
+            data: v5::SessionTeamShellListResultData { items },
+            truncated: false,
+        })
     })
+    .await
+    .map_err(|_| target::error(10, "Location shell services unavailable"))?
 }
 
 pub async fn shell_kill(
@@ -594,13 +677,12 @@ pub async fn shell_kill(
         };
         let owner =
             owner(&shell).ok_or_else(|| target::error(12, "Shell has no verified family owner"))?;
-        if target::member_async(core, &root, &owner, false)
-            .await?
-            .location
-            != location
-        {
+        let member = target::verify_recorded_async(core, &owner).await?;
+        target::check_member(&root, &member, false)?;
+        if member.location != location {
             return Err(target::error(12, "Shell Location does not match its owner"));
         }
+
         platform
             .shell
             .remove(&id)
@@ -627,19 +709,13 @@ pub async fn activity(
             "Family activity accepts direct children only",
         ));
     }
-    let root_id = &root.id;
-    let children = stream::iter(ids)
-        .map(|id| async move {
-            let member = target::verify_recorded_async(core, &id).await?;
-            if member.parent_id.as_ref() != Some(root_id) {
-                return Err(target::error(5, "Session is not a direct family member"));
-            }
-            Ok(id)
-        })
-        .buffered(FAMILY_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
-    let items = stream::iter(std::iter::once(root.id).chain(children))
+    for member in selected_members(core, &ids).await? {
+        if member.info.parent_id.as_ref() != Some(&root.id) {
+            return Err(target::error(5, "Session is not a direct family member"));
+        }
+    }
+
+    let items = stream::iter(std::iter::once(root.id).chain(ids))
         .map(|id| async move {
             let active = core.execution.is_active(&id);
             let activity = if active {

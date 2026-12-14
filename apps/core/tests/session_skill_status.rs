@@ -1036,14 +1036,15 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
         .unwrap();
 
     let read = store.read_statement(usize::MAX);
-    let skills = Service::new(read.client().clone())
-        .skills(&id(), &[])
-        .unwrap();
+    let reader = Service::new(read.client().clone());
+    let skills = reader.skills_async(&id(), &[]).await.unwrap();
+    assert_eq!(reader.skills(&id(), &[]).unwrap(), skills);
     assert_eq!(reason(find(&skills, "covered-skill")), Some("compacted"));
     assert_eq!(find(&skills, "tail-skill").state, State::Active);
     assert!(
         read.usage().rows <= skills.len(),
-        "cold query reconstructed compaction lineage"
+        "cold query reconstructed compaction lineage: {} rows",
+        read.usage().rows
     );
 
     use ycoding_store::session::ManifestTable;
@@ -1078,4 +1079,40 @@ async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
         .await
         .unwrap();
     assert_eq!(service.skills(&id(), &[]).unwrap(), fallback);
+}
+
+#[test]
+fn large_cold_skill_roster_seeks_past_superseded_holders() {
+    use ycoding_store::session::MessageTable;
+    let store = support::store();
+    store.submit(|tx| {
+        for other in 0..20 {
+            let owner = format!("ses_bystander_{other}");
+            ycoding_store::session::SessionTable::insert(tx, &support::record(&owner))?;
+            MessageTable::insert(tx, &Message {
+                id: format!("msg_other_{other}").into(), session_id: owner.into(),
+                type_: "skill".into(), seq: 1, time_created: 1, time_updated: 1,
+                data: parse_json(r#"{"skill":"alpha","name":"alpha","text":"other","time":{"created":1}}"#).unwrap(),
+            })?;
+        }
+        for seq in 0..1200 {
+            MessageTable::insert(tx, &Message {
+                id: format!("msg_repeat_{seq}").into(), session_id: "ses_one".into(),
+                type_: "skill".into(), seq, time_created: seq, time_updated: seq,
+                data: parse_json(&format!(r#"{{"skill":"alpha","name":"alpha","text":"body {seq}","time":{{"created":1}}}}"#)).unwrap(),
+            })?;
+        }
+        Ok(())
+    }).unwrap().wait().unwrap();
+    let owner = Service::new(store.client());
+    let read = store.read_statement(usize::MAX);
+    let service = Service::new(read.client().clone());
+    let before = read.usage().rows;
+    let skills = service.skills(&id(), &[]).unwrap();
+    let rows = read.usage().rows - before;
+    eprintln!("cold holders=1200 rows={rows}");
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].content.as_str(), Some("body 1199"));
+    assert!(rows <= 8, "cold roster read {rows} rows");
+    assert_eq!(skills, owner.skills(&id(), &[]).unwrap());
 }

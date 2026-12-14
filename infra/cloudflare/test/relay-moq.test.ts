@@ -2236,6 +2236,27 @@ test("a browser track subscribe during the agent's reconnect window waits for th
   })
 })
 
+test.each(["legacy", "tracks"] as const)("%s permits immediate agent replacement after socket loss before the close callback", async (mode) => {
+  await withDevice(async (d) => {
+    const browser = d.peer("client", "browser", operations, mode)
+    const prior = d.peer("agent", "device", operations, mode)
+    await prior.open(600_000)
+    await browser.open(600_000)
+    prior.vanish()
+    await d.advance(4_000)
+    const replacement = d.peer("agent", "device", operations, mode)
+    await replacement.open(600_000)
+    expect(replacement.connection.state).toBe("established")
+    await prior.disconnect({ deviceStaysActive: true })
+    enqueueStatus(replacement, "ses_recovered")
+    await replacement.exchange()
+    await browser.exchange()
+    expect(forwardedStatus(browser)).toContainEqual(["ses_recovered"])
+    expect(browser.closes).toEqual([])
+    expect(replacement.closes).toEqual([])
+  })
+})
+
 test("a Frame for an agent whose socket left before its close event settles that agent, never the browser that sent", async () => {
   await withDevice(async (d) => {
     const browser = d.peer("client", "browser", operations, "tracks")

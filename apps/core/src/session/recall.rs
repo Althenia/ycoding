@@ -263,7 +263,7 @@ impl Context {
             Some(resolver) => resolver.list().await.ok(),
             None => None,
         };
-        let active_skills = store.skills(parent, &[])?;
+        let active_skills = store.skills_async(parent, &[]).await?;
         for (_, mut item) in previous {
             item.activation_message_id = None;
             let value = match item.kind {

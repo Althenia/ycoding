@@ -13,10 +13,3 @@ pub(super) fn text(value: &JsonValue) -> Option<&ycoding_schema::LosslessString>
         _ => None,
     }
 }
-
-pub(super) fn number(value: &JsonValue) -> Option<f64> {
-    match value {
-        JsonValue::Number(value) => Some(*value),
-        _ => None,
-    }
-}

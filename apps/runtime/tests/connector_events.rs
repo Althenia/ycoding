@@ -676,7 +676,15 @@ async fn a_remote_session_log_waits_for_its_session_interest_and_is_unavailable_
 
 #[compio::test]
 async fn automatic_recovery_after_repeated_relay_interruptions() {
-    let session = "ses_auto_recovery";
+    exercise_recovery("ses_auto_recovery", false).await;
+}
+
+#[compio::test]
+async fn automatic_recovery_after_silent_break() {
+    exercise_recovery("ses_silent_break", true).await;
+}
+
+async fn exercise_recovery(session: &str, silent: bool) {
     let directory = std::env::temp_dir().join(format!("{session}-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     support::insert_session(session, directory.to_str().unwrap(), None).await;
@@ -695,10 +703,38 @@ async fn automatic_recovery_after_repeated_relay_interruptions() {
         subscriptions: Subscriptions::default(),
         uploads: Default::default(),
     });
-    let mut settings = Settings::new(Arc::new(Access(relay.origin())));
-    let cycles = if cfg!(debug_assertions) {
-        settings.reconnect_initial = Duration::from_millis(10);
-        settings.reconnect_max = Duration::from_millis(40);
+    let (cut, pause) = async_channel::bounded(1);
+    let (origin, proxy) = if silent {
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let target = relay.address;
+        let task = ycoding_core::exec::spawn_local(async move {
+            let (agent, _) = listener.accept().await.unwrap();
+            let upstream = compio::net::TcpStream::connect(target).await.unwrap();
+            {
+                let traffic = compio::io::util::copy_bidirectional(&agent, &upstream);
+                assert!(matches!(
+                    futures_util::future::select(
+                        std::pin::pin!(pause.recv()),
+                        std::pin::pin!(traffic)
+                    )
+                    .await,
+                    futures_util::future::Either::Left((Ok(()), _))
+                ));
+            }
+            let (next, _) = listener.accept().await.unwrap();
+            drop((agent, upstream));
+            let replacement = compio::net::TcpStream::connect(target).await.unwrap();
+            let _ = compio::io::util::copy_bidirectional(next, replacement).await;
+        });
+        (origin, Some(task))
+    } else {
+        (relay.origin(), None)
+    };
+    let settings = Settings::new(Arc::new(Access(origin)));
+    let cycles = if silent {
+        1
+    } else if cfg!(debug_assertions) {
         3
     } else {
         100
@@ -726,84 +762,125 @@ async fn automatic_recovery_after_repeated_relay_interruptions() {
     snapshot(&opening, "browser", &[session]).await;
     subscribe(&mut relay, &opening, session).await;
     let baseline = feed.subscribers();
+    let mut read_times = Vec::new();
+    let mut live_times = Vec::new();
     for index in 0..cycles {
-        relay.interrupt(true);
         let generation = opening.generation;
-        let attempts = relay.upgrades();
-        opening.commands.send(Command::Close(1012)).await.unwrap();
-        relay.closed(generation).await;
-        if index == 0 {
-            ycoding_core::exec::timeout(connector_support::WAIT, async {
-                while relay.upgrades() == attempts {
-                    ycoding_core::exec::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
+        if silent {
+            cut.send(()).await.unwrap();
+        } else {
+            relay.interrupt(true);
+            let attempts = relay.upgrades();
+            opening.commands.send(Command::Close(1012)).await.unwrap();
+            relay.closed(generation).await;
+            if index == 0 {
+                ycoding_core::exec::timeout(connector_support::WAIT, async {
+                    while relay.upgrades() < attempts + 4 {
+                        ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("four unsuccessful attempts should fit in ten seconds");
+            }
         }
         let restored = std::time::Instant::now();
         relay.interrupt(false);
-        opening = ycoding_core::exec::timeout(Duration::from_secs(45), relay.openings.recv())
+        let verify = async {
+            let opening = relay.opening().await;
+            assert_eq!(opening.generation, generation + 1);
+            wait_ready().await;
+            let ready = restored.elapsed().as_micros();
+            let request = opening
+                .request(
+                    operation("session.get").operation_id,
+                    session_scope(session),
+                    v5::SessionGetRequest {
+                        params: v5::SessionGetRequestParams {
+                            session_id: text(session),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await;
+            let frame = relay
+                .matching(opening.generation, |frame| {
+                    matches!(
+                        &frame.body,
+                        Some(v5::frame::Body::Result(result)) if result.request_id == request
+                    )
+                })
+                .await;
+            let Some(v5::frame::Body::Result(v5::Result {
+                outcome: Some(v5::result::Outcome::Success(payload)),
+                ..
+            })) = frame.body
+            else {
+                panic!("session.get did not succeed: {:?}", frame.body)
+            };
+            let result = decode_strict::<v5::SessionGetResult>(&payload.payload).unwrap();
+            assert_eq!(support::units(&result.data.id), session);
+            let read = restored.elapsed().as_micros();
+            snapshot(&opening, "browser", &[session]).await;
+            let subscription = subscribe(&mut relay, &opening, session).await;
+            let subscribed = restored.elapsed().as_micros();
+            emit(&feed, session, index, 0);
+            let frame = relay
+                .matching(opening.generation, |frame| {
+                    matches!(frame.body, Some(v5::frame::Body::EventBatch(_)))
+                })
+                .await;
+            let Some(v5::frame::Body::EventBatch(batch)) = frame.body else {
+                unreachable!()
+            };
+            assert_eq!(batch.subscription_id, subscription);
+            let public = decode_strict::<v5::PublicEvent>(&batch.events[0].event.payload).unwrap();
+            let Some(v5::public_event::Kind::SessionTextDelta(delta)) = public.kind else {
+                panic!("missing live delta")
+            };
+            assert_eq!(delta.data.ordinal, index as u64);
+            let live = restored.elapsed().as_micros();
+            eprintln!(
+                "automatic_recovery_us cycle={index} ready={ready} read={read} subscribed={subscribed} live={live}"
+            );
+            opening
+                .commands
+                .send(Command::ConsumeEvent(frame.delivery_ordinal.unwrap()))
+                .await
+                .unwrap();
+            (opening, read, live)
+        };
+        let (next, read, live) = ycoding_core::exec::timeout(Duration::from_secs(5), verify)
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(opening.generation, generation + 1);
-        wait_ready().await;
-        let ready = restored.elapsed().as_micros();
-        let request = opening
-            .request(
-                operation("session.get").operation_id,
-                session_scope(session),
-                v5::SessionGetRequest {
-                    params: v5::SessionGetRequestParams {
-                        session_id: text(session),
-                    },
-                }
-                .encode_to_vec(),
-            )
-            .await;
-        let frame=relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id==request)).await;
-        let Some(v5::frame::Body::Result(v5::Result {
-            outcome: Some(v5::result::Outcome::Success(payload)),
-            ..
-        })) = frame.body
-        else {
-            panic!("session.get did not succeed: {:?}", frame.body)
-        };
-        let result = decode_strict::<v5::SessionGetResult>(&payload.payload).unwrap();
-        assert_eq!(support::units(&result.data.id), session);
-        let read = restored.elapsed().as_micros();
-        snapshot(&opening, "browser", &[session]).await;
-        let subscription = subscribe(&mut relay, &opening, session).await;
-        let subscribed = restored.elapsed().as_micros();
-        emit(&feed, session, index, 0);
-        let frame = relay
-            .matching(opening.generation, |frame| {
-                matches!(frame.body, Some(v5::frame::Body::EventBatch(_)))
-            })
-            .await;
-        let Some(v5::frame::Body::EventBatch(batch)) = frame.body else {
-            unreachable!()
-        };
-        assert_eq!(batch.subscription_id, subscription);
-        let public = decode_strict::<v5::PublicEvent>(&batch.events[0].event.payload).unwrap();
-        let Some(v5::public_event::Kind::SessionTextDelta(delta)) = public.kind else {
-            panic!("missing live delta")
-        };
-        assert_eq!(delta.data.ordinal, index as u64);
-        eprintln!(
-            "automatic_recovery_us cycle={index} ready={ready} read={read} subscribed={subscribed} live={}",
-            restored.elapsed().as_micros()
-        );
-        opening
-            .commands
-            .send(Command::ConsumeEvent(frame.delivery_ordinal.unwrap()))
-            .await
-            .unwrap();
+            .expect(
+                "automatic recovery must reach a verified read and live event within five seconds",
+            );
+        opening = next;
+        read_times.push(read);
+        live_times.push(live);
         assert_eq!(control.status().state, State::On);
         assert_eq!(feed.subscribers(), baseline);
     }
     connector.shutdown().await.unwrap();
+    if let Some(proxy) = proxy {
+        ycoding_core::exec::timeout(connector_support::WAIT, proxy)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     relay.shutdown().await;
     assert_eq!(feed.subscribers(), 0);
+    if !silent {
+        for (name, mut samples) in [("read", read_times), ("live", live_times)] {
+            samples.sort_unstable();
+            let percentile = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1];
+            eprintln!(
+                "automatic_recovery_us {name} p50={} p95={} p99={}",
+                percentile(50),
+                percentile(95),
+                percentile(99)
+            );
+            assert!(percentile(95) <= 3_000_000, "{name} p95 exceeds 3s");
+            assert!(percentile(99) <= 5_000_000, "{name} p99 exceeds 5s");
+        }
+    }
 }

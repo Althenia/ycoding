@@ -10,7 +10,7 @@ use std::{
 use ycoding_store::{Client, Error, ProjectionObservation, Snapshot, WeakClient};
 
 pub(crate) trait Index: Clone + Default + Send + Sync + 'static {
-    const PREPARE_DIAGNOSTICS: bool = false;
+    const WARM_ON_ATTACH: bool = false;
     const SOURCE: &'static str;
     const KEY: &'static str;
 
@@ -28,37 +28,6 @@ pub(crate) trait Index: Clone + Default + Send + Sync + 'static {
 
     fn load(snapshot: &Snapshot) -> Result<Self, Error>;
     fn update(&mut self, snapshot: &Snapshot, key: &[u8]) -> Result<(), Error>;
-}
-
-pub(in crate::session) fn diagnostic_owners(
-    snapshot: &Snapshot,
-    name: &str,
-) -> Result<BTreeSet<ycoding_schema::LosslessString>, Error> {
-    use std::ops::Bound;
-    use ycoding_store::{IndexOrder, IndexQuery, session::DiagnosticMessageTable};
-    const LIMIT: usize = 1024;
-    let keys = snapshot.index_cursors::<DiagnosticMessageTable>(
-        name,
-        IndexQuery {
-            lower: Bound::Unbounded,
-            upper: Bound::Unbounded,
-            prefix: None,
-            order: IndexOrder::Ascending,
-            after: None,
-            limit: LIMIT + 1,
-        },
-    )?;
-    let mut owners = BTreeSet::new();
-    for (i, key) in keys.iter().enumerate() {
-        let owner = crate::session::read_pipeline::first_string(&key.logical_key)
-            .ok_or(Error::Incompatible("invalid diagnostic owner"))?;
-        if i == LIMIT {
-            owners.remove(&owner);
-        } else {
-            owners.insert(owner);
-        }
-    }
-    Ok(owners)
 }
 
 #[derive(Default)]
@@ -98,6 +67,8 @@ pub(crate) struct Projection<I> {
     pending: Mutex<Pending>,
     apply_lock: Mutex<()>,
     index: ArcSwapOption<I>,
+    settled: async_broadcast::Sender<()>,
+    _settled: async_broadcast::InactiveReceiver<()>,
 }
 
 struct Slot<I> {
@@ -158,7 +129,11 @@ impl<I: Index> Registry<I> {
         }
         slot.observed
             .fetch_max(client.projection_position(), Ordering::Release);
+        let (mut settled, receiver) = async_broadcast::broadcast(1);
+        settled.set_overflow(true);
         let projection = Arc::new(Projection {
+            settled,
+            _settled: receiver.deactivate(),
             client: client.downgrade(),
             slot: slot.clone(),
             generation: AtomicU64::new(1),
@@ -176,9 +151,7 @@ impl<I: Index> Registry<I> {
         });
         *current = Arc::downgrade(&projection);
         drop(current);
-        if I::PREPARE_DIAGNOSTICS {
-            let _ = projection.catch_up();
-        } else {
+        if !I::WARM_ON_ATTACH || !projection.prepare_next().is_ok_and(|done| done) {
             projection.schedule();
         }
         projection
@@ -207,23 +180,17 @@ impl<I: Index> Projection<I> {
         if reload {
             pending.changes.keys.clear();
             pending.changes.reload = true;
-        } else {
+        } else if !pending.changes.reload {
             for key in changed {
                 pending.changes.insert(&key);
+                if pending.changes.reload {
+                    break;
+                }
             }
         }
         if !pending.running {
             pending.running = true;
-            let prepare = I::PREPARE_DIAGNOSTICS
-                && !pending.changes.reload
-                && pending.changes.keys.len() <= 8;
             drop(pending);
-            if prepare
-                && let Ok(_guard) = self.apply_lock.try_lock()
-                && self.prepare_next(Some(64)).is_ok_and(|done| done)
-            {
-                return;
-            }
             self.schedule();
         }
     }
@@ -232,6 +199,8 @@ impl<I: Index> Projection<I> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.changes.reload = true;
         pending.running = false;
+        drop(pending);
+        let _ = self.settled.try_broadcast(());
     }
 
     fn schedule(self: &Arc<Self>) {
@@ -253,7 +222,7 @@ impl<I: Index> Projection<I> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         loop {
-            match self.prepare_next(None) {
+            match self.prepare_next() {
                 Ok(true) => return Ok(()),
                 Ok(false) => continue,
                 Err(error) => {
@@ -264,7 +233,7 @@ impl<I: Index> Projection<I> {
         }
     }
 
-    fn prepare_next(&self, limit: Option<usize>) -> Result<bool, Error> {
+    fn prepare_next(&self) -> Result<bool, Error> {
         let (generation, changes) = {
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if self.applied.load(Ordering::Acquire) >= pending.generation
@@ -275,9 +244,8 @@ impl<I: Index> Projection<I> {
             }
             (pending.generation, std::mem::take(&mut pending.changes))
         };
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.apply(changes, limit)))
-                .unwrap_or_else(|_| Err(crate::session::index::recovering()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.apply(changes)))
+            .unwrap_or_else(|_| Err(crate::session::index::recovering()));
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(error) = result {
             pending.changes.reload = true;
@@ -285,15 +253,15 @@ impl<I: Index> Projection<I> {
         }
         self.applied.store(generation, Ordering::Release);
         pending.running = pending.generation != generation;
-        Ok(!pending.running)
+        let done = !pending.running;
+        drop(pending);
+        let _ = self.settled.try_broadcast(());
+        Ok(done)
     }
 
-    fn apply(&self, mut changes: Changes, limit: Option<usize>) -> Result<(), Error> {
+    fn apply(&self, mut changes: Changes) -> Result<(), Error> {
         let client = self.client.upgrade().ok_or(Error::Closed)?;
-        let snapshot = match limit {
-            Some(limit) => client.read_statement(limit).client().snapshot()?,
-            None => client.snapshot()?,
-        };
+        let snapshot = client.projection_snapshot()?;
         if !changes.reload {
             if let Some(position) = snapshot.projection_position()
                 && self.slot.observed.load(Ordering::Acquire) < position
@@ -320,6 +288,45 @@ impl<I: Index> Projection<I> {
         };
         self.index.store(Some(Arc::new(next)));
         Ok(())
+    }
+
+    pub(crate) async fn ready(self: &Arc<Self>) -> Result<Arc<I>, Error> {
+        let mut settled = self.settled.new_receiver();
+        let target = self.generation.load(Ordering::Acquire);
+        crate::exec::timeout(std::time::Duration::from_secs(2), async {
+            let mut schedule = true;
+            loop {
+                self.client.ensure_open()?;
+                if self.applied.load(Ordering::Acquire) >= target
+                    && let Some(index) = self.index.load_full()
+                {
+                    return Ok(index);
+                }
+                {
+                    let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    if self.applied.load(Ordering::Acquire) >= target {
+                        continue;
+                    }
+                    if !pending.running {
+                        if !schedule {
+                            return Err(crate::session::index::recovering());
+                        }
+                        pending.running = true;
+                        drop(pending);
+                        self.schedule();
+                    }
+                }
+                schedule = false;
+                if matches!(
+                    settled.recv().await,
+                    Err(async_broadcast::RecvError::Closed)
+                ) {
+                    return Err(Error::Closed);
+                }
+            }
+        })
+        .await
+        .map_err(|_| crate::session::index::recovering())?
     }
 
     pub(crate) fn read<T>(
@@ -362,6 +369,71 @@ mod tests {
         fn update(&mut self, _: &Snapshot, _: &[u8]) -> Result<(), Error> {
             Ok(())
         }
+    }
+
+    #[compio::test]
+    async fn small_diagnostic_changes_do_not_run_updates_on_the_observer_thread() {
+        #[derive(Clone, Default)]
+        struct Probe(Option<std::thread::ThreadId>);
+        impl Index for Probe {
+            const WARM_ON_ATTACH: bool = true;
+            const SOURCE: &'static str = "session";
+            const KEY: &'static str = "session";
+            fn load(_: &Snapshot) -> Result<Self, Error> {
+                Ok(Self::default())
+            }
+            fn update(&mut self, _: &Snapshot, _: &[u8]) -> Result<(), Error> {
+                self.0 = Some(std::thread::current().id());
+                Ok(())
+            }
+        }
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([72; 16], 1),
+        )
+        .unwrap();
+        let index = Registry::<Probe>::new().attach(&store.client());
+        index.catch_up().unwrap();
+        index.changed(&[("session", vec![1])], 1);
+        let worker = index.ready().await.unwrap().0.unwrap();
+        assert_ne!(worker, std::thread::current().id());
+    }
+
+    #[compio::test]
+    async fn ready_wakes_on_failure_without_returning_a_previous_generation() {
+        #[derive(Clone, Default)]
+        struct Failing;
+        impl Index for Failing {
+            const SOURCE: &'static str = "session";
+            const KEY: &'static str = "session";
+            fn load(_: &Snapshot) -> Result<Self, Error> {
+                Ok(Self)
+            }
+            fn update(&mut self, _: &Snapshot, _: &[u8]) -> Result<(), Error> {
+                Err(Error::Rejected("synthetic update failure"))
+            }
+        }
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([72; 16], 1),
+        )
+        .unwrap();
+        let index = Registry::<Failing>::new().attach(&store.client());
+        index.ready().await.unwrap();
+        let mut waiting = std::pin::pin!(index.ready());
+        {
+            let _guard = index.apply_lock.lock().unwrap();
+            index.changed(&[("session", vec![1])], 1);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(waiting.as_mut(), &mut context).is_pending());
+        }
+        let result = crate::exec::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(ref error) if crate::session::index::is_recovering(error)));
+        index.ready().await.unwrap();
     }
 
     #[test]

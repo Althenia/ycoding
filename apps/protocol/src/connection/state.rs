@@ -205,6 +205,7 @@ pub struct Connection {
     transfers: BTreeMap<String, Transfer>,
     outgoing_transfers: BTreeMap<String, Transfer>,
     ping: Option<u64>,
+    pong_timeout_ms: u64,
     next_ping: u64,
     last_ping: Option<u64>,
     peer_ping: Option<u64>,
@@ -1504,6 +1505,7 @@ impl Connection {
         };
         Ok(Self {
             deadline: now_ms.saturating_add(limits::HANDSHAKE_TIMEOUT_MS),
+            pong_timeout_ms: config.budgets.delivery_timeout_ms,
             config,
             reservation,
             descriptors,
@@ -3726,12 +3728,22 @@ impl Connection {
             })
     }
 
+    pub fn set_pong_timeout_ms(&mut self, timeout: u64) {
+        self.pong_timeout_ms = timeout.max(1).min(self.config.budgets.delivery_timeout_ms);
+    }
+
+    pub fn probe(&mut self) -> Result<(), ProtocolError> {
+        if self.phase == Phase::Established
+            && self.tiny_room(TINY_PING_HEADROOM, limits::TINY_FRAME_BYTES)
+        {
+            self.queue_ping()?;
+        }
+        Ok(())
+    }
+
     fn pong_deadline(&self) -> Option<u64> {
         self.ping?;
-        Some(
-            self.last_ping?
-                .saturating_add(self.config.budgets.delivery_timeout_ms),
-        )
+        Some(self.last_ping?.saturating_add(self.pong_timeout_ms))
     }
 
     fn ping_due(&self) -> Option<u64> {

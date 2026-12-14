@@ -161,24 +161,32 @@ impl DiagnosticMessage {
                 .then(|| subset(&["jobID", "trigger", "status", "time", "metrics", "code"])),
             completed: i64::from(completed),
             legacy: i64::from(legacy),
-            skill_status: i64::from(
-                matches!(row.type_.as_str(), Some(kind @ ("skill" | "agent-switched" | "compaction" | "assistant")) if changes_status(kind, &row.data)),
-            ),
+            skill_status: i64::from(row.changes_skill_status()),
         }
     }
 }
 
-fn changes_status(type_: &str, data: &JsonValue) -> bool {
-    let JsonValue::Object(data) = data else {
-        return true;
-    };
-    match type_ {
-        "compaction" => data.get(&"status".into()) == Some(&JsonValue::String("completed".into())),
-        "assistant" => {
-            matches!(data.get(&"skillDeactivations".into()), Some(JsonValue::Array(items)) if !items.is_empty())
-                || matches!(data.get(&"content".into()), Some(JsonValue::Array(parts)) if parts.iter().any(completed_skill_tool))
+impl Message {
+    pub(super) fn changes_skill_status(&self) -> bool {
+        let Some(kind @ ("skill" | "agent-switched" | "compaction" | "assistant")) =
+            self.type_.as_str()
+        else {
+            return false;
+        };
+        let data = &self.data;
+        let JsonValue::Object(data) = data else {
+            return true;
+        };
+        match kind {
+            "compaction" => {
+                data.get(&"status".into()) == Some(&JsonValue::String("completed".into()))
+            }
+            "assistant" => {
+                matches!(data.get(&"skillDeactivations".into()), Some(JsonValue::Array(items)) if !items.is_empty())
+                    || matches!(data.get(&"content".into()), Some(JsonValue::Array(parts)) if parts.iter().any(completed_skill_tool))
+            }
+            _ => true,
         }
-        _ => true,
     }
 }
 

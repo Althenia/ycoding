@@ -88,8 +88,8 @@ jobs:
           git config --global user.email "bot@ycoding.ai"
           git config --global user.name "ycoding"
 
-      - name: Verify production build selection
-        run: bun test --cwd script ./ci-build-inputs.test.ts
+      - name: Verify production build selection and lifecycle limits
+        run: bun test --cwd script ./ci-build-inputs.test.ts ./runtime-lifecycle.test.ts
 
       - name: Setup Rust for dependency audit
         if: needs.build-inputs.outputs.rust-audit != 'false'

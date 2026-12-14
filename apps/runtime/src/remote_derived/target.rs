@@ -3,16 +3,20 @@ use crate::{
     dispatch::{Failure, Invocation},
     locations::LocationServices,
 };
+use arc_swap::ArcSwapOption;
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 use ycoding_core::{
     exec::spawn_read_blocking,
+    platform::filesystem::collation::compare,
+    session::index::SessionEntry,
     ycoding_schema::{
         LosslessString, location, schema::AbsolutePath, session, workspace_id::WorkspaceId,
     },
+    ycoding_store::workspace_view::View,
 };
 use ycoding_protocol::v5;
 
@@ -94,36 +98,41 @@ pub(crate) async fn verify_recorded_async(
     core: &Core,
     id: &session::Id,
 ) -> Result<session::Info, Failure> {
-    let info = core
+    let entry = core
         .sessions
-        .get_async(id)
+        .get_cached_async(id)
         .await
         .map_err(|_| error(10, "Session lifecycle unavailable"))?
         .ok_or_else(|| error(5, "Session is deleted"))?;
-    recorded_project_async(core, info.project_id.as_lossless()).await?;
     let core = core.clone();
-    spawn_read_blocking(move || verify_recorded_directory(&core, info))
-        .await
-        .map_err(|_| error(10, "Session placement check failed"))?
+    spawn_read_blocking(move || {
+        verify_recorded_entry(&core, &entry)?;
+        Ok(entry.info.clone())
+    })
+    .await
+    .map_err(|_| error(10, "Session placement check failed"))?
 }
 
-fn verify_recorded_directory(core: &Core, info: session::Info) -> Result<session::Info, Failure> {
+pub(super) fn verify_recorded_entry(core: &Core, entry: &SessionEntry) -> Result<(), Failure> {
+    let info = &entry.info;
+    recorded_project(core, info.project_id.as_lossless())?;
+    if entry.normalized_directory.is_none() {
+        return Err(error(1, "Invalid recorded directory"));
+    }
     if let Some(services) = usage_loaded(
         core,
         info.location.directory.as_lossless(),
         info.location
             .workspace_id
             .as_ref()
-            .map(|id| id.as_lossless()),
+            .map(WorkspaceId::as_lossless),
     )? {
-        assert_session_placement(&info, &services)?;
-    } else {
-        normalized(info.location.directory.as_lossless())?;
-        if !directory_exists(info.location.directory.as_lossless()) {
-            return Err(error(5, "Session placement is unavailable"));
-        }
+        return assert_session_placement(info, &services);
     }
-    Ok(info)
+    if !directory_exists(info.location.directory.as_lossless()) {
+        return Err(error(5, "Session placement is unavailable"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn recorded_location_async(
@@ -207,7 +216,9 @@ async fn recorded_project_async(core: &Core, id: &LosslessString) -> Result<(), 
 }
 
 fn directory_exists(directory: &LosslessString) -> bool {
-    std::fs::metadata(convert::readable(directory)).is_ok_and(|metadata| metadata.is_dir())
+    directory
+        .as_str()
+        .is_some_and(|path| Path::new(path).is_dir())
 }
 
 fn usage_loaded(
@@ -259,8 +270,9 @@ fn assert_session_placement(
     services: &LocationServices,
 ) -> Result<(), Failure> {
     if info.project_id.as_lossless() != services.info.project.id.as_lossless()
-        || normalized(info.location.directory.as_lossless())?
-            != normalized(services.info.directory.as_lossless())?
+        || (info.location.directory != services.info.directory
+            && normalized(info.location.directory.as_lossless())?
+                != normalized(services.info.directory.as_lossless())?)
         || info.location.workspace_id != services.info.workspace_id
         || !directory_exists(info.location.directory.as_lossless())
     {
@@ -308,16 +320,14 @@ pub async fn session_recorded_async(invocation: &Invocation) -> Result<session::
     .await
 }
 
-pub async fn member_async(
-    core: &Core,
+pub(super) fn check_member(
     root: &session::Info,
-    id: &session::Id,
+    info: &session::Info,
     managed: bool,
-) -> Result<session::Info, Failure> {
+) -> Result<(), Failure> {
     if root.parent_id.is_some() {
         return Err(error(12, "Operation requires a root Session"));
     }
-    let info = verify_recorded_async(core, id).await?;
     if info.id != root.id
         && (info.parent_id.as_ref() != Some(&root.id)
             || managed
@@ -328,7 +338,7 @@ pub async fn member_async(
     {
         return Err(error(12, "Session is not a direct family member"));
     }
-    Ok(info)
+    Ok(())
 }
 
 pub fn reference(info: &location::Info) -> location::Ref {
@@ -339,7 +349,6 @@ pub fn reference(info: &location::Info) -> location::Ref {
 }
 
 pub struct Workspace {
-    pub wire: v5::ConnectorWorkspace,
     pub project: LosslessString,
     pub directory: LosslessString,
     pub workspace: Option<LosslessString>,
@@ -369,16 +378,19 @@ fn permitted_in(state: &Path, root: &Path, directory: &LosslessString) -> bool {
     if crate::session_placement::reserved(state, &candidate).is_err() {
         return false;
     }
+    if !candidate.is_dir() {
+        return false;
+    }
     let Ok(path) = std::fs::canonicalize(&candidate) else {
         return false;
     };
-    let Ok(raw) = directory.to_utf8() else {
+    let Some(raw) = directory.as_str() else {
         return false;
     };
-    if Path::new(&raw) != candidate && std::fs::canonicalize(raw).ok().as_ref() != Some(&path) {
+    if Path::new(raw) != candidate && std::fs::canonicalize(raw).ok().as_ref() != Some(&path) {
         return false;
     }
-    if path.starts_with(root) || !path.is_dir() {
+    if path.starts_with(root) {
         return false;
     }
     if path.starts_with(canonical_temp_dir())
@@ -388,32 +400,33 @@ fn permitted_in(state: &Path, root: &Path, directory: &LosslessString) -> bool {
     {
         return false;
     }
-    let parts = path
-        .to_string_lossy()
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(String::from)
-        .collect::<Vec<_>>();
-    let parts = if parts.first().is_some_and(|part| part == "private") {
-        &parts[1..]
-    } else {
-        &parts[..]
-    };
-    !(parts.len() >= 5 && parts[0] == "var" && parts[1] == "folders" && parts[4] == "T")
+    !path
+        .strip_prefix("/private/var/folders")
+        .or_else(|_| path.strip_prefix("/var/folders"))
+        .is_ok_and(|rest| rest.iter().nth(2).is_some_and(|part| part == "T"))
 }
 
-fn wire(view: ycoding_core::ycoding_store::workspace_view::View) -> Workspace {
+fn placement(view: View) -> Workspace {
     Workspace {
-        wire: v5::ConnectorWorkspace {
-            id: convert::text(&convert::readable(&view.id)),
-            project_id: convert::wire(&view.project_id),
-            directory: convert::wire(&view.directory),
-            workspace_id: view.workspace_id.as_ref().map(convert::wire),
-            name: view.name.as_ref().map(convert::wire),
-        },
         project: view.project_id,
         directory: view.directory,
         workspace: view.workspace_id,
+    }
+}
+
+fn wire(view: &View) -> v5::ConnectorWorkspace {
+    let encode = |value: &LosslessString| {
+        value
+            .as_str()
+            .map(convert::text)
+            .unwrap_or_else(|| convert::wire(value))
+    };
+    v5::ConnectorWorkspace {
+        id: encode(&view.id),
+        project_id: encode(&view.project_id),
+        directory: encode(&view.directory),
+        workspace_id: view.workspace_id.as_ref().map(encode),
+        name: view.name.as_ref().map(encode),
     }
 }
 
@@ -425,39 +438,89 @@ fn readiness_failure(readiness: ycoding_core::session::workspace_view::Readiness
     )
 }
 
-async fn inventory(core: &Core, sessions_only: bool) -> Result<Vec<Workspace>, Failure> {
+struct WorkspaceOrder {
+    ids: Vec<LosslessString>,
+    positions: Vec<usize>,
+}
+
+fn workspace_order(views: &[View], sessions_only: bool) -> Arc<WorkspaceOrder> {
+    static ORDERS: [ArcSwapOption<WorkspaceOrder>; 2] = [const { ArcSwapOption::const_empty() }; 2];
+    let slot = &ORDERS[usize::from(sessions_only)];
+    if let Some(previous) = slot.load_full()
+        && previous.ids.len() == views.len()
+        && previous
+            .ids
+            .iter()
+            .zip(views)
+            .all(|(id, view)| id.as_str().is_some_and(|id| Some(id) == view.id.as_str()))
+    {
+        return previous;
+    }
+    let units = |value: &LosslessString| value.code_units().collect::<Vec<_>>();
+    let keys = views
+        .iter()
+        .map(|view| {
+            (
+                units(&view.project_id),
+                units(&view.directory),
+                view.workspace_id.as_ref().map(units).unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut positions = (0..views.len()).collect::<Vec<_>>();
+    positions.sort_by(|&a, &b| {
+        compare(&keys[a].0, &keys[b].0)
+            .then_with(|| compare(&keys[a].1, &keys[b].1))
+            .then_with(|| compare(&keys[a].2, &keys[b].2))
+    });
+    const MAX_CACHED_WORKSPACES: usize = 8192;
+    let cacheable = views.len() <= MAX_CACHED_WORKSPACES;
+    let order = Arc::new(WorkspaceOrder {
+        ids: if cacheable {
+            views.iter().map(|view| view.id.clone()).collect()
+        } else {
+            Vec::new()
+        },
+        positions,
+    });
+    if cacheable {
+        slot.store(Some(order.clone()));
+    }
+    order
+}
+
+async fn inventory(
+    core: &Core,
+    sessions_only: bool,
+) -> Result<Vec<v5::ConnectorWorkspace>, Failure> {
     let views = core
         .sessions
         .workspaces_when_ready_staged_async(sessions_only)
         .await
         .map_err(|_| error(10, "Workspace view unavailable"))?
         .map_err(readiness_failure)?;
+    if views.is_empty() {
+        return Ok(Vec::new());
+    }
     let state = core.state.clone();
     spawn_read_blocking(move || {
         let Ok(root) = crate::session_placement::standalone_root(&state) else {
             return Vec::new();
         };
-        let mut allowed = BTreeMap::new();
-        let mut entries = views
-            .into_iter()
-            .filter(|view| {
-                *allowed
-                    .entry(view.directory.clone())
-                    .or_insert_with(|| permitted_in(&state, &root, &view.directory))
+        let order = workspace_order(&views, sessions_only);
+        let mut allowed = HashMap::new();
+        order
+            .positions
+            .iter()
+            .filter_map(|&position| {
+                let view = &views[position];
+                let directory = view.directory.as_str()?;
+                let permitted = *allowed
+                    .entry(directory)
+                    .or_insert_with(|| permitted_in(&state, &root, &view.directory));
+                permitted.then(|| wire(view))
             })
-            .map(wire)
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| {
-            compare(&a.project, &b.project)
-                .then_with(|| compare(&a.directory, &b.directory))
-                .then_with(|| {
-                    compare(
-                        a.workspace.as_ref().unwrap_or(&LosslessString::default()),
-                        b.workspace.as_ref().unwrap_or(&LosslessString::default()),
-                    )
-                })
-        });
-        entries
+            .collect()
     })
     .await
     .map_err(|_| error(10, "Workspace placement check failed"))
@@ -481,18 +544,9 @@ pub(crate) async fn workspace_lookup_async(
         return Ok(None);
     }
     let state = core.state.clone();
-    let directory = view.directory.clone();
-    let allowed = spawn_read_blocking(move || permitted(&state, &directory))
+    spawn_read_blocking(move || permitted(&state, &view.directory).then(|| placement(view)))
         .await
-        .map_err(|_| error(10, "Workspace placement check failed"))?;
-    Ok(allowed.then(|| wire(view)))
-}
-
-fn compare(a: &LosslessString, b: &LosslessString) -> std::cmp::Ordering {
-    ycoding_core::platform::filesystem::collation::compare(
-        &a.code_units().collect::<Vec<_>>(),
-        &b.code_units().collect::<Vec<_>>(),
-    )
+        .map_err(|_| error(10, "Workspace placement check failed"))
 }
 
 pub fn workspace(core: &Core, id: &LosslessString) -> Result<Arc<LocationServices>, Failure> {
@@ -555,7 +609,7 @@ fn workspace_reference(core: &Core, id: &LosslessString) -> Result<Workspace, Fa
         .map_err(|_| error(10, "Workspace view unavailable"))?
         .map_err(readiness_failure)?
         .filter(|view| permitted(&core.state, &view.directory))
-        .map(wire)
+        .map(placement)
         .ok_or_else(|| error(1, "Workspace is unavailable"))
 }
 
@@ -624,12 +678,9 @@ pub async fn list(
     invocation: Invocation,
     request: v5::WorkspaceListRequest,
 ) -> Result<v5::WorkspaceListResult, Failure> {
-    let core = invocation.core()?.clone();
     let sessions_only = request.payload.sessions_only.unwrap_or(false);
-    let entries = inventory(&core, sessions_only).await?;
+    let items = inventory(invocation.core()?, sessions_only).await?;
     Ok(v5::WorkspaceListResult {
-        data: v5::WorkspaceListResultData {
-            items: entries.into_iter().map(|entry| entry.wire).collect(),
-        },
+        data: v5::WorkspaceListResultData { items },
     })
 }

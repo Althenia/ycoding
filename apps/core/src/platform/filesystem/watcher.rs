@@ -39,18 +39,54 @@ struct Entry {
     subscribers: Arc<Mutex<Subscribers>>,
     _watcher: WatcherOwner,
 }
+
+const QUEUE_CAPACITY: usize = 1024;
+
+struct WatchSender<T>(async_channel::Sender<io::Result<T>>);
+
+impl<T> WatchSender<T> {
+    fn channel() -> (Self, async_channel::Receiver<io::Result<T>>) {
+        let (sender, receiver) = async_channel::bounded(QUEUE_CAPACITY + 1);
+        (Self(sender), receiver)
+    }
+
+    fn send(&mut self, event: io::Result<T>) -> Result<(), ()> {
+        if self.0.is_closed() {
+            return Err(());
+        }
+        if event.is_ok() && self.0.len() >= QUEUE_CAPACITY {
+            let error = io::Error::other("Watcher queue overflow; rescan and resubscribe");
+            if self.0.try_send(Err(error)).is_ok() {
+                tracing::warn!(
+                    component = "watcher",
+                    capacity = QUEUE_CAPACITY,
+                    "watcher queue overflow"
+                );
+            }
+            self.0.close();
+            return Err(());
+        }
+        let terminal = event.is_err();
+        self.0.try_send(event).map_err(|_| ())?;
+        if terminal {
+            self.0.close();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Subscribers {
-    senders: Vec<async_channel::Sender<io::Result<Update>>>,
+    senders: Vec<WatchSender<Update>>,
     failure: Option<Arc<io::Error>>,
     stopped: bool,
 }
 
 impl Subscribers {
     fn subscribe(&mut self) -> async_channel::Receiver<io::Result<Update>> {
-        let (sender, receiver) = async_channel::unbounded();
+        let (mut sender, receiver) = WatchSender::channel();
         if let Some(error) = &self.failure {
-            let _ = sender.try_send(Err(io::Error::new(error.kind(), error.clone())));
+            let _ = sender.send(Err(io::Error::new(error.kind(), error.clone())));
         } else if !self.stopped {
             self.senders.push(sender);
         }
@@ -59,7 +95,7 @@ impl Subscribers {
 
     fn publish(&mut self, update: Update) {
         self.senders
-            .retain(|sender| sender.try_send(Ok(update.clone())).is_ok());
+            .retain_mut(|sender| sender.send(Ok(update.clone())).is_ok());
     }
 
     fn fail(&mut self, error: io::Error) {
@@ -69,8 +105,8 @@ impl Subscribers {
         tracing::error!(component = "watcher", error_kind = ?error.kind(), "watcher terminated");
         let error = Arc::new(error);
         self.failure = Some(error.clone());
-        for sender in std::mem::take(&mut self.senders) {
-            let _ = sender.try_send(Err(io::Error::new(error.kind(), error.clone())));
+        for mut sender in std::mem::take(&mut self.senders) {
+            let _ = sender.send(Err(io::Error::new(error.kind(), error.clone())));
         }
     }
 }
@@ -144,32 +180,10 @@ struct WatcherOwner {
     _native: Option<Mutex<Box<dyn Watcher + Send>>>,
     _directory: Option<DirectoryWatcher>,
 }
-enum DirectoryEvent {
-    Notify(notify::Result<notify::Event>),
-    Disconnected,
-    Stop,
-}
-
-struct BackendSender(std::sync::mpsc::Sender<DirectoryEvent>);
-
-impl BackendSender {
-    fn send(
-        &self,
-        event: notify::Result<notify::Event>,
-    ) -> Result<(), std::sync::mpsc::SendError<DirectoryEvent>> {
-        self.0.send(DirectoryEvent::Notify(event))
-    }
-}
-
-impl Drop for BackendSender {
-    fn drop(&mut self) {
-        let _ = self.0.send(DirectoryEvent::Disconnected);
-    }
-}
 
 struct DirectoryWatcher {
-    stop: std::sync::mpsc::Sender<()>,
-    wake_stop: std::sync::mpsc::Sender<DirectoryEvent>,
+    stop: std::sync::mpsc::SyncSender<()>,
+    wake_stop: async_channel::WeakReceiver<io::Result<notify::Event>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 const KERNEL_RECURSIVE_WATCH: bool = cfg!(any(target_os = "macos", windows));
@@ -181,7 +195,7 @@ pub struct Service {
     entries: Mutex<HashMap<Input, Weak<Slot>>>,
 }
 pub struct Subscription {
-    _entry: Option<Arc<Entry>>,
+    entry: Option<Arc<Entry>>,
     _slot: Option<Arc<Slot>>,
     receiver: async_channel::Receiver<io::Result<Update>>,
 }
@@ -231,10 +245,10 @@ impl Service {
         input.ignore.sort();
         input.ignore.dedup();
         if !self.enabled {
-            let (sender, receiver) = async_channel::unbounded();
+            let (sender, receiver) = async_channel::bounded(1);
             drop(sender);
             return Ok(Subscription {
-                _entry: None,
+                entry: None,
                 _slot: None,
                 receiver,
             });
@@ -275,7 +289,7 @@ impl Service {
             .subscribe();
         drop(cached);
         Ok(Subscription {
-            _entry: Some(entry),
+            entry: Some(entry),
             _slot: Some(slot),
             receiver,
         })
@@ -344,8 +358,7 @@ fn initialize(input: &Input) -> io::Result<Arc<Entry>> {
 
 struct DirectorySetup {
     watcher: Box<dyn Watcher + Send>,
-    sender: std::sync::mpsc::Sender<DirectoryEvent>,
-    events: std::sync::mpsc::Receiver<DirectoryEvent>,
+    events: async_channel::Receiver<io::Result<notify::Event>>,
     known: HashSet<PathBuf>,
     watched: HashSet<PathBuf>,
     recursive: bool,
@@ -359,11 +372,10 @@ fn setup_directory<W: Watcher + Send + 'static>(
     config: Config,
     recursive: bool,
 ) -> io::Result<DirectorySetup> {
-    let (sender, events) = std::sync::mpsc::channel();
-    let backend = BackendSender(sender.clone());
+    let (mut backend, events) = WatchSender::channel();
     let mut watcher = W::new(
-        move |event| {
-            let _ = backend.send(event);
+        move |event: notify::Result<notify::Event>| {
+            let _ = backend.send(event.map_err(backend_error));
         },
         config,
     )
@@ -398,7 +410,6 @@ fn setup_directory<W: Watcher + Send + 'static>(
     };
     Ok(DirectorySetup {
         watcher: Box::new(watcher),
-        sender,
         events,
         known,
         watched,
@@ -442,8 +453,8 @@ fn spawn_directory_watcher(
     subscribers: Arc<Mutex<Subscribers>>,
     mut setup: DirectorySetup,
 ) -> DirectoryWatcher {
-    let (stop, stopping) = std::sync::mpsc::channel();
-    let wake_stop = setup.sender.clone();
+    let (stop, stopping) = std::sync::mpsc::sync_channel(1);
+    let wake_stop = setup.events.downgrade();
     let input = input.clone();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let worker = std::thread::spawn(move || {
@@ -475,21 +486,18 @@ fn spawn_directory_watcher(
                 if stop_requested(&stopping) {
                     break;
                 }
-                let error = match setup.events.recv() {
-                    Ok(DirectoryEvent::Stop) => break,
-                    Ok(DirectoryEvent::Notify(Ok(event))) => {
+                let error = match setup.events.recv_blocking() {
+                    Ok(Ok(event)) => {
                         match process_directory_event(&input, &mut setup, &subscribers, event) {
                             Ok(()) => continue,
                             Err(error) => error,
                         }
                     }
-                    Ok(DirectoryEvent::Notify(Err(error))) => backend_error(error),
-                    Ok(DirectoryEvent::Disconnected) | Err(std::sync::mpsc::RecvError) => {
-                        io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "Watcher backend event channel closed",
-                        )
-                    }
+                    Ok(Err(error)) => error,
+                    Err(_) => io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "Watcher backend event channel closed",
+                    ),
                 };
                 if !stop_requested(&stopping) {
                     subscribers
@@ -510,8 +518,10 @@ fn spawn_directory_watcher(
 
 impl Drop for DirectoryWatcher {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
-        let _ = self.wake_stop.send(DirectoryEvent::Stop);
+        let _ = self.stop.try_send(());
+        if let Some(events) = self.wake_stop.upgrade() {
+            events.close();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -865,6 +875,20 @@ fn status_changed(_path: &Path) -> Option<std::time::SystemTime> {
     None
 }
 
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Some(entry) = &self.entry {
+            entry
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .senders
+                .retain(|sender| !sender.0.is_closed());
+        }
+    }
+}
+
 impl Subscription {
     pub async fn recv(&mut self) -> io::Result<Update> {
         self.receiver.recv().await.map_err(|_| {
@@ -1011,36 +1035,14 @@ mod tests {
         }
     }
 
-    fn controlled_channel() -> (
-        super::BackendSender,
-        mpsc::Sender<super::DirectoryEvent>,
-        mpsc::Receiver<super::DirectoryEvent>,
-    ) {
-        let (sender, events) = mpsc::channel();
-        (super::BackendSender(sender.clone()), sender, events)
-    }
-
     fn controlled_directory(
         input: &Input,
         inventory_pending: bool,
         recursive: bool,
-        sender: mpsc::Sender<super::DirectoryEvent>,
-        events: mpsc::Receiver<super::DirectoryEvent>,
+        events: async_channel::Receiver<io::Result<notify::Event>>,
     ) -> Arc<super::Entry> {
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
-        let setup = super::DirectorySetup {
-            watcher: Box::new(
-                PollWatcher::new(|_: notify::Result<notify::Event>| {}, Config::default()).unwrap(),
-            ),
-            sender,
-            events,
-            known: Default::default(),
-            watched: Default::default(),
-            recursive,
-            matcher: super::IgnoreMatcher::compile(&input.ignore).unwrap(),
-            inventory_pending,
-            registered_at: Some(std::time::SystemTime::now()),
-        };
+        let setup = controlled_setup(input, inventory_pending, recursive, events);
         let directory = spawn_directory_watcher(input, subscribers.clone(), setup);
         Arc::new(super::Entry {
             subscribers,
@@ -1049,6 +1051,172 @@ mod tests {
                 _directory: Some(directory),
             },
         })
+    }
+
+    fn controlled_setup(
+        input: &Input,
+        inventory_pending: bool,
+        recursive: bool,
+        events: async_channel::Receiver<io::Result<notify::Event>>,
+    ) -> super::DirectorySetup {
+        super::DirectorySetup {
+            watcher: Box::new(
+                PollWatcher::new(|_: notify::Result<notify::Event>| {}, Config::default()).unwrap(),
+            ),
+            events,
+            known: Default::default(),
+            watched: Default::default(),
+            recursive,
+            matcher: super::IgnoreMatcher::compile(&input.ignore).unwrap(),
+            inventory_pending,
+            registered_at: Some(std::time::SystemTime::now()),
+        }
+    }
+
+    fn shared_file() -> (Service, Input, Arc<Mutex<Subscribers>>, super::Subscription) {
+        let service = Service::new(true);
+        let input = Input {
+            path: std::env::temp_dir().join("ycoding-watch-shared"),
+            kind: Kind::File,
+            ignore: vec![],
+        };
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let subscription = service
+            .subscribe_with(input.clone(), |_| {
+                Ok(Arc::new(super::Entry {
+                    subscribers: subscribers.clone(),
+                    _watcher: super::WatcherOwner {
+                        _native: None,
+                        _directory: None,
+                    },
+                }))
+            })
+            .unwrap();
+        (service, input, subscribers, subscription)
+    }
+
+    #[test]
+    fn queue_churn_deregisters_without_waiting_for_another_event() {
+        let (service, input, subscribers, keeper) = shared_file();
+        for _ in 0..4096 {
+            drop(service.subscribe(input.clone()).unwrap());
+        }
+        assert_eq!(subscribers.lock().unwrap().senders.len(), 1);
+        assert_eq!(service.active_count().unwrap(), 1);
+        drop(keeper);
+        assert_eq!(service.active_count().unwrap(), 0);
+        assert!(subscribers.lock().unwrap().stopped);
+    }
+
+    #[compio::test]
+    async fn queue_overflow_preserves_prefix_and_isolates_slow_subscriber() {
+        let (service, input, subscribers, mut slow) = shared_file();
+        let mut fast = service.subscribe(input).unwrap();
+        for i in 0..8 * super::QUEUE_CAPACITY {
+            let update = super::Update {
+                path: i.to_string().into(),
+                kind: UpdateKind::Create,
+            };
+            subscribers.lock().unwrap().publish(update.clone());
+            assert_eq!(fast.recv().await.unwrap(), update);
+        }
+        assert_eq!(slow.receiver.len(), super::QUEUE_CAPACITY + 1);
+        assert_eq!(subscribers.lock().unwrap().senders.len(), 1);
+        for i in 0..super::QUEUE_CAPACITY {
+            assert_eq!(
+                slow.recv().await.unwrap().path,
+                std::path::PathBuf::from(i.to_string())
+            );
+        }
+        assert!(
+            slow.recv()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        assert_eq!(
+            slow.recv().await.unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        drop(slow);
+        drop(fast);
+        assert_eq!(service.active_count().unwrap(), 0);
+    }
+
+    #[compio::test]
+    async fn queue_backend_overflow_reaches_receiver_after_admitted_events() {
+        let input = Input {
+            path: std::env::temp_dir().join("ycoding-watch-backlog"),
+            kind: Kind::Directory,
+            ignore: vec![],
+        };
+        let (mut backend, events) = super::WatchSender::channel();
+        for i in 0..super::QUEUE_CAPACITY {
+            let path = input.path.join(i.to_string());
+            backend
+                .send(Ok(notify::Event::default().add_path(path)))
+                .unwrap();
+        }
+        assert!(backend.send(Ok(notify::Event::default())).is_err());
+        assert_eq!(events.len(), super::QUEUE_CAPACITY + 1);
+        assert!(events.is_closed());
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let mut subscription = super::Subscription {
+            entry: None,
+            _slot: None,
+            receiver: subscribers.lock().unwrap().subscribe(),
+        };
+        let setup = controlled_setup(&input, false, true, events);
+        let _worker = spawn_directory_watcher(&input, subscribers, setup);
+        for i in 0..super::QUEUE_CAPACITY {
+            assert_eq!(
+                subscription.recv().await.unwrap().path,
+                input.path.join(i.to_string())
+            );
+        }
+        assert!(
+            subscription
+                .recv()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        assert_eq!(
+            subscription.recv().await.unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+    }
+
+    #[test]
+    fn queue_shutdown_wakes_idle_and_backlogged_workers_and_joins() {
+        for count in [0, super::QUEUE_CAPACITY] {
+            let input = Input {
+                path: std::env::temp_dir().join("ycoding-watch-shutdown"),
+                kind: Kind::Directory,
+                ignore: vec![],
+            };
+            let (mut backend, events) = super::WatchSender::channel();
+            for _ in 0..count {
+                backend.send(Ok(notify::Event::default())).unwrap();
+            }
+            let service = Service::new(true);
+            let subscription = service
+                .subscribe_with(input, |input| {
+                    Ok(controlled_directory(input, false, true, events))
+                })
+                .unwrap();
+            let (done, joined) = mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                drop(subscription);
+                done.send(()).unwrap();
+            });
+            joined.recv_timeout(Duration::from_secs(5)).unwrap();
+            worker.join().unwrap();
+            assert!(backend.send(Ok(notify::Event::default())).is_err());
+            assert_eq!(service.active_count().unwrap(), 0);
+        }
     }
 
     #[compio::test]
@@ -1070,11 +1238,11 @@ mod tests {
             ignore: vec![],
         };
         assert!(!input.path.exists());
-        let (backend, sender, events) = controlled_channel();
+        let (mut backend, events) = super::WatchSender::channel();
         let mut subscription = tracing::subscriber::with_default(subscriber, || {
             service
                 .subscribe_with(input.clone(), |input| {
-                    Ok(controlled_directory(input, true, true, sender, events))
+                    Ok(controlled_directory(input, true, true, events))
                 })
                 .unwrap()
         });
@@ -1178,10 +1346,10 @@ mod tests {
             ignore: vec![],
         };
         let service = Service::new(true);
-        let (backend, sender, events) = controlled_channel();
+        let (mut backend, events) = super::WatchSender::channel();
         let mut subscription = service
             .subscribe_with(input, |input| {
-                Ok(controlled_directory(input, false, false, sender, events))
+                Ok(controlled_directory(input, false, false, events))
             })
             .unwrap();
         let missing = root.join("missing");
@@ -1277,16 +1445,10 @@ mod tests {
                 ignore: vec![],
             };
             let service = Service::new(true);
-            let (backend, sender, events) = controlled_channel();
+            let (backend, events) = super::WatchSender::channel();
             let mut subscription = service
                 .subscribe_with(input, |input| {
-                    Ok(controlled_directory(
-                        input,
-                        inventory_pending,
-                        true,
-                        sender,
-                        events,
-                    ))
+                    Ok(controlled_directory(input, inventory_pending, true, events))
                 })
                 .unwrap();
             drop(backend);
@@ -1317,10 +1479,10 @@ mod tests {
             ignore: vec![],
         };
         let service = Service::new(true);
-        let (backend, sender, events) = controlled_channel();
+        let (mut backend, events) = super::WatchSender::channel();
         let mut first = service
             .subscribe_with(input.clone(), |input| {
-                Ok(controlled_directory(input, false, true, sender, events))
+                Ok(controlled_directory(input, false, true, events))
             })
             .unwrap();
         let mut second = service
@@ -1336,7 +1498,9 @@ mod tests {
             .add_path(visible.clone())))
             .unwrap();
         backend
-            .send(Err(notify::Error::generic("synthetic backend failure")))
+            .send(Err(super::backend_error(notify::Error::generic(
+                "synthetic backend failure",
+            ))))
             .unwrap();
         for subscription in [&mut first, &mut second] {
             let update = subscription.recv().await.unwrap();
@@ -1433,11 +1597,8 @@ mod tests {
             kind: Kind::Directory,
             ignore: vec!["ignored".into()],
         };
-        let (sender, receiver) = async_channel::unbounded();
-        let subscribers = Arc::new(Mutex::new(Subscribers {
-            senders: vec![sender],
-            ..Subscribers::default()
-        }));
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let receiver = subscribers.lock().unwrap().subscribe();
         let setup = setup_directory::<PollWatcher>(
             &input,
             Config::default()
@@ -1626,11 +1787,8 @@ mod tests {
             "recursive native readiness waited on a full inventory: {:?}",
             setup.known
         );
-        let (sender, receiver) = async_channel::unbounded();
-        let subscribers = Arc::new(Mutex::new(Subscribers {
-            senders: vec![sender],
-            ..Subscribers::default()
-        }));
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let receiver = subscribers.lock().unwrap().subscribe();
         let watcher = spawn_directory_watcher(&input, subscribers, setup);
         async fn next(
             receiver: &async_channel::Receiver<io::Result<super::Update>>,
@@ -1715,11 +1873,8 @@ mod tests {
             .unwrap()
             .completed
         );
-        let (sender, receiver) = async_channel::unbounded();
-        let subscribers = Arc::new(Mutex::new(Subscribers {
-            senders: vec![sender],
-            ..Subscribers::default()
-        }));
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let receiver = subscribers.lock().unwrap().subscribe();
         let mut classify = |path: &std::path::Path| {
             process_directory_event(
                 &input,

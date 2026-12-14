@@ -6,6 +6,8 @@ use connector_support::{Command, Opening, Relay};
 use prost::{Message, Name};
 use remote_derived_support::{Access, Fixture, Saved, activate, create, message, stop, world};
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     collections::BTreeSet,
     sync::{
         Arc,
@@ -28,7 +30,7 @@ use ycoding_core::{
 use ycoding_protocol::{connection::Budgets, decode_strict, v5};
 use ycoding_runtime::{
     Dispatcher, Environment, Settled,
-    connector::{Connector, Control, Settings},
+    connector::{Connector, Control, Credential, Enrolled, Peer, Settings},
     standard,
 };
 
@@ -2633,6 +2635,204 @@ async fn dots_computer_operations_are_served_to_relay_callers_and_reach_the_serv
     }
     harness.close().await;
     fixture.close().await;
+}
+
+#[compio::test]
+async fn workspace_order_preserves_collation_and_rechecks_directories() {
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let extra = fixture.path.join("Zulu");
+    std::fs::create_dir(&extra).unwrap();
+    create(
+        &format!("{}_extra", fixture.root),
+        &fixture.project,
+        extra.to_str().unwrap(),
+        None,
+        "build",
+    )
+    .await;
+    let mut list = async |sessions_only| {
+        let result: v5::WorkspaceListResult = harness
+            .ask(
+                NAMES[6],
+                machine(),
+                v5::WorkspaceListRequest {
+                    payload: v5::WorkspaceListRequestPayload {
+                        sessions_only: Some(sessions_only),
+                    },
+                },
+            )
+            .await;
+        result
+            .data
+            .items
+            .into_iter()
+            .filter(|entry| units(&entry.project_id) == fixture.project)
+            .map(|entry| units(&entry.directory))
+            .collect::<Vec<_>>()
+    };
+    let paths = [
+        fixture.directory.as_str(),
+        fixture.child_directory.as_str(),
+        extra.to_str().unwrap(),
+    ];
+    for sessions_only in [false, true] {
+        assert_eq!(list(sessions_only).await, paths);
+        std::fs::remove_dir(&extra).unwrap();
+        assert_eq!(list(sessions_only).await, paths[..2]);
+        std::fs::create_dir(&extra).unwrap();
+        assert_eq!(list(sessions_only).await, paths);
+    }
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn family_shell_list_rechecks_live_owners_after_platform_resolution() {
+    let fixture = Fixture::new().await;
+    let job = remote_derived_support::owned_shell(
+        &fixture.child_platform,
+        Some(&fixture.child),
+        "sleep 30",
+    )
+    .await;
+    let mut environment = fixture.environment(true);
+    let core = Arc::get_mut(&mut environment)
+        .unwrap()
+        .services
+        .core
+        .as_mut()
+        .unwrap();
+    let resolve = core.platform.take().unwrap();
+    let directory = fixture.child_directory.clone();
+    let child = fixture.child.clone();
+    core.platform = Some(Arc::new(move |location| {
+        if location.directory.as_lossless().as_str() == Some(directory.as_str()) {
+            let id = child.clone();
+            world()
+                .store
+                .submit(move |tx| {
+                    let mut row = tx
+                        .get::<tables::SessionTable>(&tuple_key(&[KeyPart::String(&id.into())]))?
+                        .unwrap();
+                    row.parent_id = None;
+                    tx.put::<tables::SessionTable>(&row)
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
+        resolve(location)
+    }));
+    let mut harness = Harness::new(environment).await;
+    let list: v5::SessionTeamShellListResult = harness
+        .ask(
+            NAMES[14],
+            session_scope(&fixture.root),
+            v5::SessionTeamShellListRequest {},
+        )
+        .await;
+    assert!(list.data.items.is_empty() && !list.truncated);
+    assert_eq!(
+        fixture
+            .child_platform
+            .shell
+            .get(&job.id)
+            .await
+            .unwrap()
+            .status,
+        shell::Status::Running
+    );
+    harness.close().await;
+    fixture.close().await;
+}
+
+struct DispatchAllocator;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for DispatchAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: DispatchAllocator = DispatchAllocator;
+
+#[compio::test]
+async fn family_shell_dispatch_work_scales_with_locations_not_siblings() {
+    let fixture = Fixture::new().await;
+    let environment = fixture.environment(true);
+    let dispatcher = standard().unwrap();
+    let now = remote_derived_support::now();
+    let peer = Peer::authenticate(
+        &Enrolled::new("https://relay.invalid", "device-a".into()).unwrap(),
+        &Credential::new(
+            "stand-in-token".into(),
+            now + 60_000,
+            "https://relay.invalid".into(),
+            "device-a".into(),
+        ),
+        now,
+    )
+    .unwrap();
+    let measure = || async {
+        let mut request = std::pin::pin!(dispatcher.invoke_remote(
+            environment.clone(),
+            "family".into(),
+            &peer,
+            v5::Request {
+                request_id: "list".into(),
+                operation_id: operation(NAMES[14]).operation_id,
+                scope: session_scope(&fixture.root),
+                payload: v5::SessionTeamShellListRequest {}.encode_to_vec(),
+            }
+        ));
+        let mut allocations = 0;
+        let result = std::future::poll_fn(|cx| {
+            let before = ALLOCATIONS.get();
+            let poll = request.as_mut().poll(cx);
+            allocations += ALLOCATIONS.get().wrapping_sub(before);
+            poll
+        })
+        .await;
+        let Some(Settled::Result(result)) = result else {
+            panic!("missing shell list");
+        };
+        let Some(v5::result::Outcome::Success(payload)) = result.outcome else {
+            panic!("shell list failed");
+        };
+        let list = decode_strict::<v5::SessionTeamShellListResult>(&payload.payload).unwrap();
+        assert!(list.data.items.is_empty() && !list.truncated);
+        allocations
+    };
+    measure().await;
+    let one = measure().await;
+    for n in 0..64 {
+        create(
+            &format!("{}_sibling{n}", fixture.root),
+            &fixture.project,
+            &fixture.child_directory,
+            Some(&fixture.root),
+            "build",
+        )
+        .await;
+    }
+    let many = measure().await;
+    fixture.close().await;
+    eprintln!("two Locations, shell dispatcher allocations: 1 child={one}, 65 children={many}");
+    assert!(
+        many <= one + 32,
+        "duplicate placements amplified dispatch work"
+    );
 }
 
 #[compio::test]

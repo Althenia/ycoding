@@ -19,7 +19,6 @@ pub(crate) mod projection;
 pub struct Service {
     pub(crate) client: Client,
     index: Arc<SessionIndex>,
-    pub(super) compactions: Arc<projection::Projection<super::compaction_list::Index>>,
     pub(super) pipeline: Arc<ReadPipeline>,
 }
 
@@ -28,7 +27,6 @@ impl Service {
         let index = SessionIndex::for_client(&client);
         let pipeline = ReadPipeline::for_client(&client);
         Self {
-            compactions: super::compaction_list::Index::attach(&client),
             client,
             index,
             pipeline,

@@ -1,5 +1,164 @@
 import { expect, test } from "bun:test"
+import { remotePayloadCodecs, WireLimit } from "@ycoding-ai/remote"
+import { writeWireMessage } from "../src/remote/wire"
 import { fixtureSnapshot, fixtureSourceEpoch, transportFixture } from "./wire-peer"
+
+function legacyFixture(maxInFlight = 32) {
+  return transportFixture({
+    mode: "legacy", maxInFlight,
+    handler(request, dispatch, socket) {
+      if (request.operation === "event.subscribe") socket.result(dispatch, { subscription_id: `live-${dispatch.requestID}` })
+    },
+  })
+}
+
+async function openStream(f: ReturnType<typeof legacyFixture>, sessionID = "ses_late") {
+  const result = await f.transport.request("event.subscribe", { sessionID })
+  expect(result.status).toBe("ok")
+  const subscription_id = `live-${f.sockets.at(-1)!.dispatches.at(-1)!.requestID}`
+  expect(result).toEqual({ status: "ok", value: { subscription_id } })
+  return { sessionID, input: { subscription_id } }
+}
+
+test("a 101 ms result before the overdue timer returns the final slot and a duplicate cannot disown the replacement", async () => {
+  const f = legacyFixture()
+  const socket = f.sockets[0]!
+  try {
+    for (let i = WireLimit.SUBSCRIPTIONS - 1; i > 0; i--) await openStream(f, `ses_${i}`)
+    const target = await openStream(f)
+    const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 100 })
+    const withdrawal = socket.dispatches.at(-1)!
+    f.clock.now += 101
+    socket.result(withdrawal, { data: {} })
+    expect(await pending).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    await openStream(f)
+    const codec = remotePayloadCodecs.get("event.unsubscribe")!.result
+    socket.malformedResult(withdrawal, codec.encode(writeWireMessage(codec.schema, { data: {} })))
+    expect(await f.transport.request("event.subscribe", { sessionID: "ses_extra" })).toEqual({ status: "unavailable", reason: "request-limit" })
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test.each(["deadline", "abort"] as const)("1000 withdrawal cycles with %s racing the acknowledgement restore full capacity", async (reason) => {
+  const f = legacyFixture()
+  const socket = f.sockets[0]!
+  try {
+    for (let i = 0; i < 1000; i++) {
+      const target = await openStream(f)
+      const controller = new AbortController()
+      const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 100, signal: controller.signal })
+      const dispatch = socket.dispatches.at(-1)!
+      expect(dispatch.operation.diagnosticName).toBe("event.unsubscribe")
+      socket.holdMessages = true
+      socket.result(dispatch, { data: {} })
+      const elapsed = [99, 100, 101, 102][i % 4]!
+      if (reason === "abort") controller.abort()
+      if (reason === "deadline" && elapsed === 102) f.advance(elapsed)
+      if (reason === "deadline" && elapsed !== 102) f.clock.now += elapsed
+      socket.releaseMessages()
+      if (reason === "abort") expect((await pending).status).toBe("unknown")
+      if (reason === "deadline" && elapsed < 100) expect((await pending).status).toBe("ok")
+      if (reason === "deadline" && elapsed >= 100) expect(await pending).toMatchObject({ status: "failed", error: { code: "timeout" } })
+      f.advance(Math.ceil(3 * WireLimit.RATE_WINDOW_MS / WireLimit.CLIENT_RATE))
+      expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(1)
+    }
+    expect(socket.dispatches).toHaveLength(2000)
+    f.advance(15_001)
+    for (let i = WireLimit.SUBSCRIPTIONS - 1; i >= 0; i--) await openStream(f, `ses_${i}`)
+    expect(await f.transport.request("event.subscribe", { sessionID: "ses_extra" })).toEqual({ status: "unavailable", reason: "request-limit" })
+    expect(f.sockets).toHaveLength(1)
+    expect(socket.closes).toEqual([])
+    expect(socket.failures).toEqual([])
+  } finally { f.transport.close() }
+  expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(0)
+}, 60_000)
+
+test("queued cancellation accepts a supervised not_found and never replays the withdrawal", async () => {
+  const f = legacyFixture(1)
+  const socket = f.sockets[0]!
+  try {
+    const target = await openStream(f)
+    const blocker = f.transport.request("session.list")
+    const controller = new AbortController()
+    const pending = f.transport.request("event.unsubscribe", { ...target, signal: controller.signal })
+    controller.abort()
+    expect(await pending).toEqual({ status: "unavailable", reason: "cancelled" })
+    socket.result(socket.dispatches[1]!, { data: { data: [], cursor: {} } })
+    expect((await blocker).status).toBe("ok")
+    expect(socket.requests().at(-1)).toMatchObject({ operation: "event.unsubscribe", ...target })
+    socket.connection.releaseSubscription(target.input.subscription_id, f.clock.now, "send")
+    socket.error(socket.dispatches[2]!, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "not_found", message: "already ended" })
+    f.advance(15_001)
+    expect(socket.closes).toEqual([])
+    expect(socket.dispatches).toHaveLength(3)
+    for (let i = WireLimit.SUBSCRIPTIONS - 1; i >= 0; i--) await openStream(f, `ses_${i}`)
+  } finally { f.transport.close() }
+})
+
+test("StreamEnd before hydration and a late ack retire only the withdrawing owner", async () => {
+  const f = legacyFixture()
+  const socket = f.sockets[0]!
+  try {
+    const target = await openStream(f)
+    const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 10 })
+    const withdrawal = socket.dispatches.at(-1)!
+    socket.endEvents(target.sessionID)
+    expect(socket.closes).toEqual([])
+    await openStream(f)
+    f.clock.now += 11
+    socket.result(withdrawal, { data: {} })
+    expect(await pending).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    f.advance(15_001)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test("StreamEnd retires queued cleanup before a request slot becomes available", async () => {
+  const f = legacyFixture(1)
+  const socket = f.sockets[0]!
+  try {
+    const target = await openStream(f)
+    const snapshot = f.transport.request("session.snapshot", { sessionID: target.sessionID })
+    socket.result(socket.dispatches[1]!, fixtureSnapshot(target.sessionID))
+    expect((await snapshot).status).toBe("ok")
+    const blocker = f.transport.request("session.list")
+    const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 10 })
+    f.advance(10)
+    expect(await pending).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    socket.endEvents(target.sessionID)
+    socket.result(socket.dispatches[2]!, { data: { data: [], cursor: {} } })
+    expect((await blocker).status).toBe("ok")
+    expect(socket.dispatches).toHaveLength(3)
+    f.advance(15_001)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test("a retired connection's cleanup cannot withdraw a reused subscription ID after reconnect or disposal", async () => {
+  const f = legacyFixture()
+  const prior = f.sockets[0]!
+  const target = await openStream(f)
+  const pending = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 10 })
+  f.advance(10)
+  expect(await pending).toMatchObject({ status: "failed", error: { code: "timeout" } })
+  const stale = f.tasks.find((task) => !task.cancelled && task.at === 15_010)!
+  prior.drop(1006, "restart")
+  f.transport.connect()
+  const current = f.sockets.at(-1)!
+  current.open()
+  try {
+    expect(await openStream(f)).toEqual(target)
+    stale.callback()
+    prior.callbacks.get("message")!(new MessageEvent("message", { data: "late" }))
+    f.advance(15_001)
+    expect(current.dispatches).toHaveLength(1)
+    expect(current.closes).toEqual([])
+    const release = f.transport.request("event.unsubscribe", { ...target, timeoutMs: 10 })
+    f.advance(10)
+    expect(await release).toMatchObject({ status: "failed", error: { code: "timeout" } })
+  } finally { f.transport.close() }
+  expect(f.tasks.filter((task) => !task.cancelled)).toHaveLength(0)
+})
 
 test("an event already in flight during unsubscribe preserves the socket and pending command", async () => {
   const sessionID = "ses_a"
