@@ -1728,6 +1728,7 @@ pub struct SessionIndex {
     degraded_observers: Mutex<Vec<Arc<DegradedObserver>>>,
     state: Mutex<()>,
     live: Mutex<LiveSources>,
+    projection_observation: OnceLock<ycoding_store::ProjectionObservation>,
 }
 
 impl SessionIndex {
@@ -1770,6 +1771,7 @@ impl SessionIndex {
             degraded_observers: Mutex::default(),
             state: Mutex::new(()),
             live: Mutex::default(),
+            projection_observation: OnceLock::new(),
         });
         let mut guard = index
             .state
@@ -1822,46 +1824,48 @@ impl SessionIndex {
 
     fn attach_projection_observer(self: &Arc<Self>, client: &Client) {
         let weak = Arc::downgrade(self);
-        client.observe_projections(move |_changed, changed_keys, events, _position| {
-            let Some(index) = weak.upgrade() else {
-                return false;
-            };
-            if index.needs_recovery.load(AtomicOrdering::Acquire) {
-                let mut backlog = index
-                    .backlog
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+        let observation =
+            client.observe_projections(move |_changed, changed_keys, events, _position| {
+                let Some(index) = weak.upgrade() else {
+                    return false;
+                };
                 if index.needs_recovery.load(AtomicOrdering::Acquire) {
-                    backlog.record(changed_keys, events);
+                    let mut backlog = index
+                        .backlog
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if index.needs_recovery.load(AtomicOrdering::Acquire) {
+                        backlog.record(changed_keys, events);
+                        return true;
+                    }
+                }
+                let has_indexed_key = changed_keys
+                    .iter()
+                    .any(|(table, _)| PROJECTED_TABLES.contains(table));
+                let has_indexed_event = events.iter().any(is_indexed_event);
+                if !has_indexed_key && !has_indexed_event {
                     return true;
                 }
-            }
-            let has_indexed_key = changed_keys
-                .iter()
-                .any(|(table, _)| PROJECTED_TABLES.contains(table));
-            let has_indexed_event = events.iter().any(is_indexed_event);
-            if !has_indexed_key && !has_indexed_event {
-                return true;
-            }
-            let Some(client) = index.client.upgrade() else {
-                return false;
-            };
-            let mut guard = index
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            // A panic here would unregister this observer and leave the index
-            // stale without marking it degraded, so it is caught and degrades.
-            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                index.apply_projection_locked(&mut guard, &client, changed_keys, events)
-            }))
-            .unwrap_or(Err(Error::Rejected("session index projection panicked")));
-            drop(guard);
-            if let Err(error) = applied {
-                index.degrade(&error);
-            }
-            true
-        });
+                let Some(client) = index.client.upgrade() else {
+                    return false;
+                };
+                let mut guard = index
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                // A panic here would unregister this observer and leave the index
+                // stale without marking it degraded, so it is caught and degrades.
+                let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    index.apply_projection_locked(&mut guard, &client, changed_keys, events)
+                }))
+                .unwrap_or(Err(Error::Rejected("session index projection panicked")));
+                drop(guard);
+                if let Err(error) = applied {
+                    index.degrade(&error);
+                }
+                true
+            });
+        let _ = self.projection_observation.set(observation);
     }
 
     /// Marks the published snapshot as behind committed state. Readers get

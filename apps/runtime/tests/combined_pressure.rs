@@ -62,6 +62,117 @@ fn peak_rss() -> u64 {
     unsafe { usage.assume_init() }.ru_maxrss as u64 * units
 }
 
+async fn soak(store: &Client, core: &Core, provider: &fixture::Provider, duration: Duration) {
+    let mut settings = support::services(LocalAuth::disabled(), false);
+    settings.core = Some(core.clone());
+    let server = support::start(settings, standard().unwrap()).await;
+    let address = server.address();
+    let start = Instant::now();
+    let sample = |stage: &str, rounds: usize| {
+        let stats = store.storage_metrics().unwrap();
+        eprintln!(
+            "soak pid={} stage={stage} elapsed={} rounds={rounds} subscribers={} snapshots={} physical={} logical={} writes={}",
+            std::process::id(),
+            start.elapsed().as_secs(),
+            core.events.subscribers(),
+            stats.active_snapshots,
+            stats.physical_bytes,
+            stats.logical_live_bytes,
+            stats.committed_writes
+        );
+        assert!(stats.active_snapshots < stats.max_snapshots);
+    };
+    let mut rounds = 0;
+    let mut baseline = None;
+    sample("baseline", rounds);
+    while start.elapsed() < duration {
+        let name = format!("ses_soak_{rounds}");
+        let mut row = support::record(&name);
+        row.directory = std::env::current_dir()
+            .unwrap()
+            .join("project")
+            .to_str()
+            .unwrap()
+            .into();
+        row.time_created = now();
+        row.time_updated = row.time_created;
+        store
+            .submit(move |tx| session::SessionTable::insert(tx, &row))
+            .unwrap()
+            .await
+            .unwrap();
+        checkpoint::admit(
+            &core.sessions,
+            &name,
+            &format!("msg_soak_{rounds}"),
+            &name,
+            now(),
+        )
+        .await;
+        let execution = core.execution;
+        let session = id(&name);
+        let run = exec::spawn(async move { execution.resume(&session).await });
+        let stream = provider.next(&name, &name).await;
+        let writes = async {
+            for part in 0..ROUNDS {
+                fixture::delta(&stream, part).await;
+                exec::sleep(Duration::from_millis(80)).await;
+            }
+            fixture::finish(stream).await;
+        };
+        let queries = async {
+            for _ in 0..2 {
+                let mut client = wire::open(address).await;
+                wire::snapshot(&mut client, &name).await;
+                wire::snapshot(&mut client, ARCHIVE).await;
+                wire::pulse(core, &mut client).await;
+            }
+            invalidate(core, rounds).await;
+        };
+        futures_util::join!(writes, queries);
+        run.await.unwrap().unwrap();
+        provider.prediction_for(&name).await;
+        let client = store.clone();
+        let count = exec::spawn_blocking(move || {
+            let rows = client
+                .analytics()
+                .unwrap()
+                .report(vec![analytics::Query {
+                    sql: "SELECT count(*) FROM usage_analytics_request",
+                    parameters: vec![],
+                    max_rows: 1,
+                }])
+                .unwrap();
+            analytics::reports::value_number(&rows[0][0][0]).unwrap() as usize
+        })
+        .await
+        .unwrap();
+        rounds += 1;
+        if rounds > 2 {
+            assert!(
+                count >= (rounds - 2) * 2,
+                "analytics fell behind at {count} requests"
+            );
+        }
+        let initial = *baseline.get_or_insert((core.events.subscribers(), store.observer_counts()));
+        assert!(core.events.subscribers() <= initial.0 + 4);
+        assert_eq!(store.observer_counts(), initial.1);
+        if rounds == 1 || rounds.is_multiple_of(8) {
+            sample("active", rounds);
+        }
+    }
+    sample("drained", rounds);
+    server.shutdown().await.unwrap();
+    exec::sleep(Duration::from_secs(15)).await;
+    sample("retired", rounds);
+    exec::sleep(Duration::from_secs(50)).await;
+    sample("settled", rounds);
+    assert!(core.events.subscribers() <= baseline.unwrap().0);
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(usage_cells::position(&snapshot).unwrap().behind(), 0);
+    assert_eq!(workspace_view::position(&snapshot).unwrap().behind(), 0);
+}
+
 async fn exercise(store: &Client, core: &Core, provider: fixture::Provider) -> ! {
     let mut settings = support::services(LocalAuth::disabled(), false);
     settings.core = Some(core.clone());

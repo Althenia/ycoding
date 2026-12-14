@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use ycoding_store::{Error, Options, Store, native, session};
@@ -27,7 +28,7 @@ fn event_observer_registration_during_publication_preserves_commit_order() {
     let handles = Arc::new(Mutex::new(Vec::new()));
     let registration_handles = handles.clone();
     let (completed, result) = mpsc::channel();
-    client.observe_events(move |events| {
+    let _first = client.observe_events(move |events| {
         first_observed.lock().unwrap().push((
             "first",
             events.iter().map(|event| event.seq).collect::<Vec<_>>(),
@@ -41,26 +42,30 @@ fn event_observer_registration_during_publication_preserves_commit_order() {
             let other_client = client.clone();
             let other_observed = first_observed.clone();
             let handle = std::thread::spawn(move || {
-                other_client.observe_events(move |events| {
-                    other_observed
-                        .lock()
-                        .unwrap()
-                        .push(("concurrent", events.iter().map(|event| event.seq).collect()));
-                    true
-                });
+                other_client
+                    .observe_events(move |events| {
+                        other_observed
+                            .lock()
+                            .unwrap()
+                            .push(("concurrent", events.iter().map(|event| event.seq).collect()));
+                        true
+                    })
+                    .detach();
                 let _ = registered.send(());
             });
             registration_handles.lock().unwrap().push(handle);
             let registered_in_callback = registration.recv_timeout(Duration::from_secs(2)).is_ok();
             if registered_in_callback {
                 let direct_observed = first_observed.clone();
-                client.observe_events(move |events| {
-                    direct_observed
-                        .lock()
-                        .unwrap()
-                        .push(("direct", events.iter().map(|event| event.seq).collect()));
-                    true
-                });
+                client
+                    .observe_events(move |events| {
+                        direct_observed
+                            .lock()
+                            .unwrap()
+                            .push(("direct", events.iter().map(|event| event.seq).collect()));
+                        true
+                    })
+                    .detach();
             }
             completed
                 .send((committed, reentrant, registered_in_callback))
@@ -144,7 +149,7 @@ fn commit_observer_registration_during_event_commit_does_not_block_publication()
     let handles = Arc::new(Mutex::new(Vec::new()));
     let registration_handles = handles.clone();
     let (completed, result) = mpsc::channel();
-    client.observe_commits(move |_| {
+    let _first = client.observe_commits(move |_| {
         let first = {
             let mut calls = commit_calls.lock().unwrap();
             let first = !calls.contains(&"first");
@@ -157,27 +162,31 @@ fn commit_observer_registration_during_event_commit_does_not_block_publication()
             let other_calls = commit_calls.clone();
             let other_client = client.clone();
             let handle = std::thread::spawn(move || {
-                other_client.observe_commits(move |_| {
-                    other_calls.lock().unwrap().push("concurrent");
-                    true
-                });
+                other_client
+                    .observe_commits(move |_| {
+                        other_calls.lock().unwrap().push("concurrent");
+                        true
+                    })
+                    .detach();
                 let _ = registered.send(());
             });
             registration_handles.lock().unwrap().push(handle);
             let registered_in_callback = registration.recv_timeout(Duration::from_secs(2)).is_ok();
             if registered_in_callback {
                 let direct_calls = commit_calls.clone();
-                client.observe_commits(move |_| {
-                    direct_calls.lock().unwrap().push("direct");
-                    true
-                });
+                client
+                    .observe_commits(move |_| {
+                        direct_calls.lock().unwrap().push("direct");
+                        true
+                    })
+                    .detach();
             }
             completed.send(registered_in_callback).unwrap();
         }
         true
     });
     let event_calls = calls.clone();
-    client.observe_events(move |_| {
+    let _events = client.observe_events(move |_| {
         event_calls.lock().unwrap().push("event");
         true
     });
@@ -222,7 +231,7 @@ fn idle_observer_destructor_does_not_own_shutdown() {
     .unwrap();
     let (release, held) = mpsc::channel();
     let capture = Capture(Mutex::new(held));
-    store.observe_events(move |_| {
+    let _observation = store.observe_events(move |_| {
         let _ = &capture;
         true
     });
@@ -243,7 +252,7 @@ fn late_observer_progresses_after_idle_workers_have_retired() {
     let (entered, waiting) = mpsc::sync_channel(1);
     let (release, held) = mpsc::sync_channel(1);
     let held = Mutex::new(held);
-    store.observe_events(move |_| {
+    let _early = store.observe_events(move |_| {
         entered.send(()).unwrap();
         let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(15));
         false
@@ -255,7 +264,7 @@ fn late_observer_progresses_after_idle_workers_have_retired() {
         .unwrap();
     waiting.recv_timeout(Duration::from_secs(2)).unwrap();
     let (send, seen) = mpsc::sync_channel(1);
-    store.observe_events(move |batch| send.send(batch[0].id.clone()).is_ok());
+    let _late = store.observe_events(move |batch| send.send(batch[0].id.clone()).is_ok());
     assert!(matches!(
         seen.recv_timeout(Duration::from_secs(6)),
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -288,13 +297,13 @@ fn stalled_observers_do_not_gate_receipts_or_other_observers() {
             let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
             false
         };
-        if stall_commit {
-            store.observe_commits(move |_| stall());
+        let _stall = if stall_commit {
+            store.observe_commits(move |_| stall())
         } else {
-            store.observe_events(move |_| stall());
-        }
+            store.observe_events(move |_| stall())
+        };
         let (send, seen) = mpsc::sync_channel(2);
-        store.observe_events(move |batch| send.send(batch[0].id.clone()).is_ok());
+        let _healthy = store.observe_events(move |batch| send.send(batch[0].id.clone()).is_ok());
         let first = store
             .submit(|tx| session::append(tx, &event("first"), None))
             .unwrap();
@@ -399,7 +408,7 @@ fn stalled_observer_does_not_own_store_shutdown() {
     let (entered, waiting) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    store.observe_events(move |_| {
+    let _stalled = store.observe_events(move |_| {
         entered.send(()).unwrap();
         let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
         false
@@ -456,5 +465,48 @@ fn observer_reuse_across_sequential_registration_churn() {
         threads.len() <= 2,
         "sequential work used {} threads",
         threads.len()
+    );
+}
+
+#[test]
+fn zero_commit_observer_churn_does_not_leak_registrations() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([9; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let observed = Arc::new(AtomicUsize::new(0));
+    for _ in 0..1000 {
+        let count = observed.clone();
+        let ev = client.observe_events(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        let count = observed.clone();
+        let proj = client.observe_projections(move |_, _, _, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        let count = observed.clone();
+        let shut = client.observe_shutdown(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        drop(ev);
+        drop(proj);
+        drop(shut);
+    }
+    client
+        .submit(|tx| session::append(tx, &event("after-churn"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(client.drain_observers(Duration::from_secs(2)));
+    store.shutdown().unwrap();
+    assert_eq!(
+        observed.load(Ordering::Relaxed),
+        0,
+        "dropped observers must be removed immediately even without intervening commits"
     );
 }

@@ -66,16 +66,17 @@ struct Pending {
 
 struct Inbox {
     writer: thread::ThreadId,
+    inboxes: std::sync::Weak<RwLock<Vec<Arc<Inbox>>>>,
     pool: std::sync::Weak<Pool>,
     pending: Mutex<Pending>,
     drained: Condvar,
 }
 
 impl Inbox {
-    fn offer(self: &Arc<Self>, notice: &Notice, pool: &Arc<Pool>) {
+    fn offer(self: &Arc<Self>, notice: &Notice, pool: &Arc<Pool>) -> bool {
         let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
-            return;
+            return false;
         }
         let now = Instant::now();
         match notice {
@@ -107,6 +108,7 @@ impl Inbox {
             }
         }
         self.schedule(state, pool);
+        true
     }
 
     fn schedule(self: &Arc<Self>, mut state: MutexGuard<'_, Pending>, pool: &Arc<Pool>) {
@@ -154,6 +156,7 @@ impl Inbox {
         if state.closed {
             drop(state);
             let _ = catch_unwind(AssertUnwindSafe(|| drop(callback)));
+            self.prune();
             state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         } else {
             state.callback = Some(callback);
@@ -166,14 +169,38 @@ impl Inbox {
         self.drained.notify_all();
     }
 
-    fn close(self: &Arc<Self>, discard: bool) {
+    fn prune(&self) {
+        let Some(inboxes) = self.inboxes.upgrade() else {
+            return;
+        };
+        let mut inboxes = inboxes.write().unwrap_or_else(PoisonError::into_inner);
+        inboxes.retain(|entry| !std::ptr::eq(Arc::as_ptr(entry), self));
+    }
+
+    fn close(self: &Arc<Self>, discard: bool, defer_idle_drop: bool) {
         let mut state = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
-        let discarded = discard.then(|| std::mem::take(&mut state.batches));
-        if let Some(pool) = self.pool.upgrade() {
-            self.schedule(state, &pool);
+        let discarded = discard.then(|| {
+            state.bytes = 0;
+            state.events = 0;
+            std::mem::take(&mut state.batches)
+        });
+        if !state.busy && !defer_idle_drop {
+            let callback = state.callback.take();
+            drop(state);
+            drop(discarded);
+            if let Some(callback) = callback {
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(callback)));
+            }
+            self.prune();
+        } else {
+            if let Some(pool) = self.pool.upgrade() {
+                self.schedule(state, &pool);
+            } else {
+                drop(state);
+            }
+            drop(discarded);
         }
-        drop(discarded);
     }
 
     fn drain(&self, deadline: Instant) -> bool {
@@ -190,10 +217,15 @@ impl Inbox {
     }
 }
 
+#[must_use = "dropping an observation unregisters the observer; call detach() to keep it until the callback returns false or the store shuts down"]
 pub struct Observation(Option<Arc<Inbox>>);
 
 impl Observation {
-    pub(super) fn detach(mut self) {
+    pub(crate) fn empty() -> Self {
+        Self(None)
+    }
+
+    pub fn detach(mut self) {
         self.0.take();
     }
 }
@@ -201,7 +233,7 @@ impl Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         if let Some(inbox) = self.0.take() {
-            inbox.close(true);
+            inbox.close(true, false);
         }
     }
 }
@@ -306,7 +338,7 @@ impl Pool {
 }
 
 pub(crate) struct Dispatch {
-    inboxes: RwLock<Vec<Arc<Inbox>>>,
+    inboxes: Arc<RwLock<Vec<Arc<Inbox>>>>,
     pool: Arc<Pool>,
 }
 
@@ -317,8 +349,15 @@ impl Dispatch {
                 writer: Arc::downgrade(queue),
                 ..Pool::default()
             }),
-            inboxes: RwLock::default(),
+            inboxes: Arc::default(),
         }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.inboxes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     pub(super) fn recover(&self) {
@@ -356,6 +395,7 @@ impl Dispatch {
         drop(work);
         let inbox = Arc::new(Inbox {
             writer,
+            inboxes: Arc::downgrade(&self.inboxes),
             pool: Arc::downgrade(&self.pool),
             pending: Mutex::new(Pending {
                 callback: Some(Box::new(deliver)),
@@ -368,13 +408,23 @@ impl Dispatch {
     }
 
     pub(super) fn offer(&self, notice: Notice) {
+        let mut stale = false;
         for inbox in self
             .inboxes
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
         {
-            inbox.offer(&notice, &self.pool);
+            if !inbox.offer(&notice, &self.pool) {
+                stale = true;
+            }
+        }
+        if stale {
+            let mut inboxes = self.inboxes.write().unwrap_or_else(PoisonError::into_inner);
+            inboxes.retain(|inbox| {
+                let state = inbox.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                !state.closed || state.busy
+            });
         }
     }
 
@@ -391,7 +441,7 @@ impl Dispatch {
         let inboxes = {
             let mut inboxes = self.inboxes.write().unwrap_or_else(PoisonError::into_inner);
             for inbox in inboxes.iter() {
-                inbox.close(false);
+                inbox.close(false, true);
             }
             self.pool
                 .state
@@ -405,7 +455,7 @@ impl Dispatch {
         let deadline = Instant::now() + Duration::from_millis(250);
         for inbox in inboxes {
             if !inbox.drain(deadline) {
-                inbox.close(true);
+                inbox.close(true, true);
                 tracing::warn!("observer did not drain before shutdown; replay required");
             }
         }
@@ -458,7 +508,7 @@ mod tests {
             .wait()
             .unwrap();
         let (send, received) = std::sync::mpsc::channel();
-        store.observe_events(move |events| {
+        let _observation = store.observe_events(move |events| {
             assert_ne!(thread::current().id(), writer);
             assert!(observing(writer));
             assert_eq!(events.len(), 1);

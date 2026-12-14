@@ -421,7 +421,7 @@ async fn production_flow(host: &production_owner::Host) {
     let backup_source = root.join("store.redb");
     let backed_up_before_deletion = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed_backup = backed_up_before_deletion.clone();
-    store.observe_projections(move |_, _, events, _| {
+    let _observation = store.observe_projections(move |_, _, events, _| {
         if events
             .iter()
             .any(|event| event.type_.as_str() == Some("session.deleted.2"))

@@ -43,7 +43,7 @@ fn retained_snapshot_during_reconnect_replay() {
         .collect::<Vec<_>>();
     let event_count = Arc::new(AtomicUsize::new(0));
     let observed = event_count.clone();
-    store.observe_events(move |batch| {
+    let _observation = store.observe_events(move |batch| {
         observed.fetch_add(batch.len(), Ordering::Relaxed);
         true
     });

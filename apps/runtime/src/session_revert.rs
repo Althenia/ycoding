@@ -22,7 +22,7 @@ pub async fn stage(
         let id = id.clone();
         ycoding_core::exec::spawn_blocking(move || {
             let snapshots = services.snapshots(&info);
-            let runtime = compio::runtime::Runtime::new()?;
+            let runtime = ycoding_core::exec::build_runtime()?;
             Ok::<_, std::io::Error>(runtime.block_on(revert::stage_idle(
                 &sessions,
                 execution,
@@ -58,7 +58,7 @@ pub async fn clear(
         let id = id.clone();
         ycoding_core::exec::spawn_blocking(move || {
             let snapshots = services.snapshots(&info);
-            let runtime = compio::runtime::Runtime::new()?;
+            let runtime = ycoding_core::exec::build_runtime()?;
             Ok::<_, std::io::Error>(runtime.block_on(revert::clear_idle(
                 &sessions,
                 execution,

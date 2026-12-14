@@ -548,11 +548,11 @@ impl GoalDecisions {
             let mut stopped = stopped.clone();
             crate::exec::spawn(async move {
                 let durable = this.ensure_durable_consumer().await;
-                if durable {
+                let _commit_observation = if durable {
                     let unmatched_fact_commits = AtomicU64::new(0);
                     let weak_notify = Arc::downgrade(&notify);
                     let observer_stopped = stopped.clone();
-                    this.0.client.observe_commits(move |tables| {
+                    let observation = this.0.client.observe_commits(move |tables| {
                         if *observer_stopped.borrow() {
                             return false;
                         }
@@ -568,7 +568,10 @@ impl GoalDecisions {
                         true
                     });
                     this.drain_durable_facts(&stopped).await;
-                }
+                    Some(observation)
+                } else {
+                    None
+                };
                 loop {
                     futures_util::select_biased! {
                         _ = stopped.wait_for(|stopped| *stopped).fuse() => return,

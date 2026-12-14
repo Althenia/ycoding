@@ -73,6 +73,7 @@ impl<T: 'static> JoinSet<T> {
 }
 
 const RECONNECT: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(16);
 const UPLOAD_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_LIMIT: usize = 1024;
 const APPROVAL_CATEGORIES: [&str; 3] = ["permissions", "guardrails", "answers"];
@@ -8848,6 +8849,28 @@ fn retry_initial_open(error: &io::Error) -> bool {
     )
 }
 
+fn reconnect_backoff_with(attempt: u32, entropy: u64) -> Duration {
+    let shift = attempt.min(4);
+    let millis = RECONNECT
+        .as_millis()
+        .saturating_mul(1u128 << shift)
+        .min(MAX_RECONNECT_BACKOFF.as_millis());
+    let base = Duration::from_millis(millis as u64);
+    let quarter = base.as_nanos() / 4;
+    let extra = (quarter.saturating_mul((entropy % 10_001) as u128)) / 10_000;
+    base.saturating_add(Duration::from_nanos(
+        u64::try_from(extra).unwrap_or(u64::MAX),
+    ))
+}
+
+fn reconnect_backoff(attempt: u32) -> Duration {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let entropy = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    reconnect_backoff_with(attempt, entropy)
+}
+
 pub(crate) async fn run(
     target: &mut Target,
     location: Location,
@@ -8862,6 +8885,7 @@ pub(crate) async fn run(
     app.reconnect_overlay_at = Some(Instant::now() + Duration::from_secs(5));
     app.actions.models = Some(crate::cycle::load());
     let mut connected_once = false;
+    let mut reconnect_attempt = 0u32;
     loop {
         let Some(client) = while_waiting(&mut terminal, &mut app, target.connect()).await? else {
             return Ok(());
@@ -8878,7 +8902,9 @@ pub(crate) async fn run(
                     return Err(error);
                 }
                 app.disconnected(&error.to_string());
-                if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
+                let delay = reconnect_backoff(reconnect_attempt);
+                reconnect_attempt = reconnect_attempt.saturating_add(1).min(4);
+                if while_waiting(&mut terminal, &mut app, sleep(delay))
                     .await?
                     .is_none()
                 {
@@ -8923,7 +8949,9 @@ pub(crate) async fn run(
                     .await
                     .map_err(io::Error::other)?;
                 app.disconnected(&error.to_string());
-                if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
+                let delay = reconnect_backoff(reconnect_attempt);
+                reconnect_attempt = reconnect_attempt.saturating_add(1).min(4);
+                if while_waiting(&mut terminal, &mut app, sleep(delay))
                     .await?
                     .is_none()
                 {
@@ -8939,6 +8967,7 @@ pub(crate) async fn run(
                 return Err(error);
             }
         };
+        reconnect_attempt = 0;
         app.bind_connection(location, client.source_epoch());
         if app.selection == Selection::Latest {
             if let Some(id) = id {
@@ -8988,7 +9017,9 @@ pub(crate) async fn run(
             }
             Flow::Lost(_) => {
                 app.disconnected("Connection lost · retaining this view and draft");
-                if while_waiting(&mut terminal, &mut app, sleep(RECONNECT))
+                let delay = reconnect_backoff(reconnect_attempt);
+                reconnect_attempt = reconnect_attempt.saturating_add(1).min(4);
+                if while_waiting(&mut terminal, &mut app, sleep(delay))
                     .await?
                     .is_none()
                 {
@@ -11187,6 +11218,8 @@ async fn connected(
             && state.loading_shell != Some(app.shell_serial)
             && app.id.is_some())
         .then_some(state.next_output);
+        let poll_remote = matches!(app.modal, Modal::Service(_))
+            || crate::services::remote_palette_status(app) != "● off";
         let maintenance = [
             Some(next_refresh),
             retry_at,
@@ -11797,7 +11830,14 @@ async fn connected(
                 crate::updates::settle(app, result);
                 terminal.request_paint(Instant::now());
             }
-            _ = remote_poll.tick().fuse() => {
+            _ = async {
+                if poll_remote {
+                    remote_poll.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+            .fuse() => {
                 let requests = app.services.remote.refresh();
                 service_jobs(&mut jobs, client, &app.location, requests);
             }
@@ -24122,5 +24162,22 @@ mod render_telemetry_tests {
         assert!(!telemetry.ready(true, now + Duration::from_secs(59)));
         assert!(telemetry.ready(true, now + Duration::from_secs(60)));
         assert!(!telemetry.ready(false, now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn reconnect_backoff_scales_and_jitters_within_bounds() {
+        assert_eq!(super::reconnect_backoff_with(0, 0), super::RECONNECT);
+        assert_eq!(
+            super::reconnect_backoff_with(0, 10_000),
+            super::RECONNECT + super::RECONNECT / 4
+        );
+        assert_eq!(
+            super::reconnect_backoff_with(10, 0),
+            super::MAX_RECONNECT_BACKOFF
+        );
+        assert_eq!(
+            super::reconnect_backoff_with(10, 10_000),
+            super::MAX_RECONNECT_BACKOFF + super::MAX_RECONNECT_BACKOFF / 4
+        );
     }
 }

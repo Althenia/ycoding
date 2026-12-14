@@ -34,6 +34,45 @@ const BATCH_BYTES: usize = 2 * 1024 * 1024;
 const INVALID: Error = Error::Incompatible("invalid session collection page");
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Payload(pub Vec<u8>);
+
+impl Field for Payload {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        i64::try_from(self.0.len())
+            .map_err(|_| Error::Rejected("collection payload too large"))?
+            .encode(out)?;
+        out.extend_from_slice(&self.0);
+        Ok(())
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self, Error> {
+        let len = usize::try_from(i64::decode(input)?).map_err(|_| INVALID)?;
+        let value = input.split_off(..len).ok_or(INVALID)?.to_vec();
+        Ok(Self(value))
+    }
+}
+
+table!(OverflowTable, Overflow, "session_collection_overflow", {
+    owner: LosslessString, kind: i64, position: i64, value: Payload
+}, r, overflow_key(&r.owner, r.kind, r.position), &[], index, {
+    let _ = (index, r);
+    Err(Error::UnregisteredIndex)
+}, {
+    if !matches!(r.kind, PENDING | TODOS) || r.value.0.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(())
+}, tx, { let _ = tx; });
+
+fn overflow_key(owner: &LosslessString, kind: i64, position: i64) -> Vec<u8> {
+    tuple_key(&[
+        KeyPart::String(owner),
+        KeyPart::I64(kind),
+        KeyPart::I64(position),
+    ])
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Todo {
     pub content: LosslessString,
     pub status: LosslessString,
@@ -127,10 +166,11 @@ impl Field for Summary {
 
 impl Summary {
     fn account(&mut self, item: &Item, delta: i64) -> Result<(), Error> {
+        let bytes = item_bytes(item)?;
         self.rows = self.rows.checked_add(delta).ok_or(INVALID)?;
         self.bytes = self
             .bytes
-            .checked_add(delta * item.value.len() as i64)
+            .checked_add(delta.checked_mul(bytes).ok_or(INVALID)?)
             .ok_or(INVALID)?;
         if item.value.first() == Some(&REFERENCE) {
             self.references += delta;
@@ -152,6 +192,28 @@ impl Summary {
             summary: Some(self),
         }
     }
+}
+
+fn item_bytes(item: &Item) -> Result<i64, Error> {
+    if item.value.first() == Some(&OVERFLOW) {
+        let mut rest = &item.value[1..];
+        let len = i64::decode(&mut rest)?;
+        if !rest.is_empty() || len <= 0 {
+            return Err(INVALID);
+        }
+        Ok(len)
+    } else {
+        Ok(item.value.len() as i64)
+    }
+}
+
+fn overflow_marker(len: usize) -> Result<Vec<u8>, Error> {
+    let mut marker = Vec::with_capacity(9);
+    marker.push(OVERFLOW);
+    i64::try_from(len)
+        .map_err(|_| INVALID)?
+        .encode(&mut marker)?;
+    Ok(marker)
 }
 
 fn page_key(owner: &LosslessString, kind: i64, bucket: i64) -> Vec<u8> {
@@ -188,10 +250,21 @@ impl PendingKind {
 const INLINE: u8 = 1;
 const REFERENCE: u8 = 2;
 const MALFORMED: u8 = 3;
+const OVERFLOW: u8 = 4;
 
-fn pending_value(row: &Pending) -> Result<Vec<u8>, Error> {
+struct Encoded {
+    page: Vec<u8>,
+    overflow: Option<Vec<u8>>,
+    fallback_reference: Vec<u8>,
+}
+
+fn pending_value(row: &Pending) -> Result<Encoded, Error> {
     if row.info().is_err() {
-        return Ok(vec![MALFORMED]);
+        return Ok(Encoded {
+            page: vec![MALFORMED],
+            overflow: None,
+            fallback_reference: Vec::new(),
+        });
     }
     let mut bytes = vec![INLINE];
     row.id.encode(&mut bytes)?;
@@ -199,30 +272,51 @@ fn pending_value(row: &Pending) -> Result<Vec<u8>, Error> {
     row.type_.encode(&mut bytes)?;
     row.delivery.encode(&mut bytes)?;
     row.time_created.encode(&mut bytes)?;
-    if row.data.heap_bytes() <= INLINE_BYTES {
-        row.data.encode(&mut bytes)?;
-        if bytes.len() <= INLINE_BYTES {
-            return Ok(bytes);
-        }
+    row.data.encode(&mut bytes)?;
+    if bytes.len() <= INLINE_BYTES {
+        return Ok(Encoded {
+            page: bytes,
+            overflow: None,
+            fallback_reference: Vec::new(),
+        });
     }
-    bytes.truncate(identity);
-    bytes[0] = REFERENCE;
-    bytes.shrink_to_fit();
-    Ok(bytes)
+    let mut fallback_reference = bytes[..identity].to_vec();
+    fallback_reference[0] = REFERENCE;
+    let marker = overflow_marker(bytes.len())?;
+    Ok(Encoded {
+        page: marker,
+        overflow: Some(bytes),
+        fallback_reference,
+    })
 }
 
-fn todo_value(row: &super::Todo) -> Result<Vec<u8>, Error> {
-    if row.content.len() + row.status.len() + row.priority.len() > INLINE_BYTES / 2 {
-        return Ok(vec![REFERENCE]);
-    }
+fn todo_value(row: &super::Todo) -> Result<Encoded, Error> {
     let mut bytes = vec![INLINE];
     row.content.encode(&mut bytes)?;
     row.status.encode(&mut bytes)?;
     row.priority.encode(&mut bytes)?;
-    Ok(bytes)
+    if bytes.len() <= INLINE_BYTES {
+        return Ok(Encoded {
+            page: bytes,
+            overflow: None,
+            fallback_reference: Vec::new(),
+        });
+    }
+    let marker = overflow_marker(bytes.len())?;
+    Ok(Encoded {
+        page: marker,
+        overflow: Some(bytes),
+        fallback_reference: vec![REFERENCE],
+    })
 }
 
-type Buckets = BTreeMap<i64, BTreeMap<i64, Option<Item>>>;
+struct Edit {
+    item: Item,
+    overflow: Option<Vec<u8>>,
+    fallback_reference: Vec<u8>,
+}
+
+type Buckets = BTreeMap<i64, BTreeMap<i64, Option<Edit>>>;
 
 #[derive(Default)]
 pub(crate) struct Changes {
@@ -232,38 +326,47 @@ pub(crate) struct Changes {
 
 impl Changes {
     pub(crate) fn observe(&mut self, row: &dyn Any, deleted: bool) -> Result<(), Error> {
-        let (owner, kind, position, flags, value) = if let Some(row) = row.downcast_ref::<Pending>()
-        {
-            (
-                &row.session_id,
-                PENDING,
-                row.admitted_seq,
-                PendingKind::of(row),
-                (!deleted).then(|| pending_value(row)).transpose()?,
-            )
-        } else if let Some(row) = row.downcast_ref::<super::Todo>() {
-            (
-                &row.session_id,
-                TODOS,
-                row.position,
-                PendingKind::Other,
-                (!deleted).then(|| todo_value(row)).transpose()?,
-            )
-        } else {
-            return Err(INVALID);
-        };
-        self.bytes += owner.heap_bytes() + 64 + value.as_ref().map_or(0, Vec::capacity);
-        let item = value.map(|value| Item {
-            position,
-            kind: flags,
-            value,
+        let (owner, kind, position, flags, encoded) =
+            if let Some(row) = row.downcast_ref::<Pending>() {
+                (
+                    &row.session_id,
+                    PENDING,
+                    row.admitted_seq,
+                    PendingKind::of(row),
+                    (!deleted).then(|| pending_value(row)).transpose()?,
+                )
+            } else if let Some(row) = row.downcast_ref::<super::Todo>() {
+                (
+                    &row.session_id,
+                    TODOS,
+                    row.position,
+                    PendingKind::Other,
+                    (!deleted).then(|| todo_value(row)).transpose()?,
+                )
+            } else {
+                return Err(INVALID);
+            };
+        let encoded_bytes = encoded.as_ref().map_or(0, |encoded| {
+            encoded.page.capacity()
+                + encoded.overflow.as_ref().map_or(0, Vec::capacity)
+                + encoded.fallback_reference.capacity()
+        });
+        self.bytes += owner.heap_bytes() + 64 + encoded_bytes;
+        let edit = encoded.map(|encoded| Edit {
+            item: Item {
+                position,
+                kind: flags,
+                value: encoded.page,
+            },
+            overflow: encoded.overflow,
+            fallback_reference: encoded.fallback_reference,
         });
         self.edits
             .entry((owner.clone(), kind))
             .or_default()
             .entry(position.div_euclid(WIDTH))
             .or_default()
-            .insert(position, item);
+            .insert(position, edit);
         Ok(())
     }
 
@@ -272,6 +375,7 @@ impl Changes {
     }
 
     pub(crate) fn flush(self, tx: &mut Write<'_>) -> Result<(), Error> {
+        let has_overflow = tx.registered::<OverflowTable>();
         for ((owner, kind), buckets) in self.edits {
             let header = page_key(&owner, kind, HEADER);
             let mut stats = tx
@@ -287,20 +391,41 @@ impl Changes {
                     items: Vec::new(),
                     summary: None,
                 });
-                for (position, item) in edits {
-                    let index = match page
+                for (position, edit) in edits {
+                    let (index, had_overflow) = match page
                         .items
                         .binary_search_by_key(&position, |item| item.position)
                     {
                         Ok(i) => {
-                            stats.account(&page.items.remove(i), -1)?;
-                            i
+                            let removed = page.items.remove(i);
+                            let was_overflow = removed.value.first() == Some(&OVERFLOW);
+                            stats.account(&removed, -1)?;
+                            (i, was_overflow)
                         }
-                        Err(i) => i,
+                        Err(i) => (i, false),
                     };
-                    if let Some(item) = item {
-                        stats.account(&item, 1)?;
-                        page.items.insert(index, item);
+                    if let Some(mut edit) = edit {
+                        if let Some(overflow_bytes) = edit.overflow {
+                            if has_overflow {
+                                OverflowTable::put(
+                                    tx,
+                                    &Overflow {
+                                        owner: owner.clone(),
+                                        kind,
+                                        position,
+                                        value: Payload(overflow_bytes),
+                                    },
+                                )?;
+                            } else {
+                                edit.item.value = edit.fallback_reference;
+                            }
+                        } else if has_overflow && had_overflow {
+                            tx.delete::<OverflowTable>(&overflow_key(&owner, kind, position))?;
+                        }
+                        stats.account(&edit.item, 1)?;
+                        page.items.insert(index, edit.item);
+                    } else if has_overflow && had_overflow {
+                        tx.delete::<OverflowTable>(&overflow_key(&owner, kind, position))?;
                     }
                 }
                 if page.items.is_empty() {
@@ -386,9 +511,32 @@ fn read<T>(
         for item in page.items {
             actual.account(&item, 1)?;
             let (&tag, mut input) = item.value.split_first().ok_or(INVALID)?;
-            result.push(decode(item.position, tag, &mut input)?);
-            if !input.is_empty() {
-                return Err(INVALID);
+            if tag == OVERFLOW {
+                let expected_len =
+                    usize::try_from(i64::decode(&mut input)?).map_err(|_| INVALID)?;
+                if !input.is_empty() || expected_len == 0 {
+                    return Err(INVALID);
+                }
+                let overflow = snapshot
+                    .get::<OverflowTable>(&overflow_key(owner, kind, item.position))?
+                    .ok_or(INVALID)?;
+                if overflow.value.0.len() != expected_len {
+                    return Err(INVALID);
+                }
+                let (&inner_tag, mut inner_input) =
+                    overflow.value.0.split_first().ok_or(INVALID)?;
+                if inner_tag != INLINE {
+                    return Err(INVALID);
+                }
+                result.push(decode(item.position, INLINE, &mut inner_input)?);
+                if !inner_input.is_empty() {
+                    return Err(INVALID);
+                }
+            } else {
+                result.push(decode(item.position, tag, &mut input)?);
+                if !input.is_empty() {
+                    return Err(INVALID);
+                }
             }
         }
     }
@@ -400,47 +548,72 @@ fn read<T>(
 
 pub(crate) fn replay<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
     open: impl Fn(&'static str) -> Result<T, redb::TableError>,
-    mut emit: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
-) -> Result<u64, Error> {
+    mut visit: impl FnMut(usize, &[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(u64, u64), Error> {
+    type ReplayVisit<'a> = &'a mut dyn FnMut(usize, &[u8], &[u8]) -> Result<(), Error>;
     let mut page: Option<Page> = None;
     let mut stats = Summary::default();
-    let mut count = 0;
-    let mut publish = |page: Page| -> Result<(), Error> {
-        count += 1;
-        emit(&PageTable::primary_key(&page), &PageTable::encode(&page)?)
+    let mut page_count = 0;
+    let mut overflow_count = 0;
+    let mut publish = |page: Page, visit: ReplayVisit<'_>| -> Result<(), Error> {
+        page_count += 1;
+        visit(
+            0,
+            &PageTable::primary_key(&page),
+            &PageTable::encode(&page)?,
+        )
     };
-    let mut append =
-        |owner: LosslessString, kind, position: i64, flags, value| -> Result<(), Error> {
-            let bucket = position.div_euclid(WIDTH);
-            if page
-                .as_ref()
-                .is_some_and(|p| p.owner != owner || p.kind != kind || p.bucket != bucket)
-            {
-                let completed = page.take().expect("completed collection page");
-                if completed.owner != owner || completed.kind != kind {
-                    publish(
-                        std::mem::take(&mut stats).header(completed.owner.clone(), completed.kind),
-                    )?;
-                }
-                publish(completed)?;
+    let mut append = |owner: LosslessString,
+                      kind,
+                      position: i64,
+                      flags,
+                      encoded: Encoded|
+     -> Result<(), Error> {
+        let bucket = position.div_euclid(WIDTH);
+        if page
+            .as_ref()
+            .is_some_and(|p| p.owner != owner || p.kind != kind || p.bucket != bucket)
+        {
+            let completed = page.take().expect("completed collection page");
+            if completed.owner != owner || completed.kind != kind {
+                publish(
+                    std::mem::take(&mut stats).header(completed.owner.clone(), completed.kind),
+                    &mut visit,
+                )?;
             }
-            let item = Item {
-                position,
-                kind: flags,
-                value,
-            };
-            stats.account(&item, 1)?;
-            page.get_or_insert_with(|| Page {
-                owner,
+            publish(completed, &mut visit)?;
+        }
+        if let Some(overflow_bytes) = encoded.overflow {
+            let overflow = Overflow {
+                owner: owner.clone(),
                 kind,
-                bucket,
-                items: Vec::new(),
-                summary: None,
-            })
-            .items
-            .push(item);
-            Ok(())
+                position,
+                value: Payload(overflow_bytes),
+            };
+            visit(
+                1,
+                &OverflowTable::primary_key(&overflow),
+                &OverflowTable::encode(&overflow)?,
+            )?;
+            overflow_count += 1;
+        }
+        let item = Item {
+            position,
+            kind: flags,
+            value: encoded.page,
         };
+        stats.account(&item, 1)?;
+        page.get_or_insert_with(|| Page {
+            owner,
+            kind,
+            bucket,
+            items: Vec::new(),
+            summary: None,
+        })
+        .items
+        .push(item);
+        Ok(())
+    };
     let pending = open(PendingTable::NAME)?;
     let order = PendingTable::INDEXES
         .iter()
@@ -478,10 +651,10 @@ pub(crate) fn replay<T: redb::ReadableTable<&'static [u8], &'static [u8]>>(
         )?;
     }
     if let Some(page) = page {
-        publish(stats.header(page.owner.clone(), page.kind))?;
-        publish(page)?;
+        publish(stats.header(page.owner.clone(), page.kind), &mut visit)?;
+        publish(page, &mut visit)?;
     }
-    Ok(count)
+    Ok((page_count, overflow_count))
 }
 
 pub fn pending(snapshot: &Snapshot, owner: &LosslessString) -> Result<Vec<Pending>, Error> {
@@ -527,4 +700,174 @@ pub fn todos(snapshot: &Snapshot, owner: &LosslessString) -> Result<Vec<Todo>, E
         }
         _ => Err(INVALID),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Metadata, Options, Store, native, project,
+        session::{Session, SessionTable},
+    };
+    use ycoding_schema::parse_json;
+
+    fn s(value: &str) -> LosslessString {
+        value.into()
+    }
+
+    fn seed_session(store: &Store, id: &str) {
+        let session_id = s(id);
+        store
+            .submit(move |tx| {
+                project::ProjectTable::insert(
+                    tx,
+                    &project::Project {
+                        id: s("prj_overflow"),
+                        worktree: s("/synthetic"),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        commands: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: Vec::new(),
+                    },
+                )?;
+                SessionTable::insert(
+                    tx,
+                    &Session {
+                        id: session_id.clone(),
+                        project_id: s("prj_overflow"),
+                        workspace_id: None,
+                        parent_id: None,
+                        fork_session_id: None,
+                        fork_message_id: None,
+                        fork_seq: None,
+                        directory: s("/synthetic"),
+                        path: None,
+                        title: session_id,
+                        cost: 0.0,
+                        tokens_input: 0,
+                        tokens_output: 0,
+                        tokens_reasoning: 0,
+                        tokens_cache_read: 0,
+                        tokens_cache_write: 0,
+                        revert: None,
+                        permission: None,
+                        autonomy: None,
+                        autonomy_revision: 0,
+                        orchestration_revision: 0,
+                        agent: Some(s("build")),
+                        model: None,
+                        profile_binding: None,
+                        daybreak: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_archived: None,
+                        time_active: None,
+                        time_pinned: None,
+                        time_suspended: None,
+                        usage_pruned_through: None,
+                        origin: None,
+                        scope: s("bound"),
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    #[test]
+    fn large_pending_and_todo_use_overflow_table_without_touching_source_tables() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([11; 16], 1),
+        )
+        .unwrap();
+        seed_session(&store, "ses_overflow");
+        let large_text = "x".repeat(INLINE_BYTES + 2_048);
+        let large_pending = Pending {
+            id: s("msg_large"),
+            session_id: s("ses_overflow"),
+            admitted_seq: 1,
+            type_: s("user"),
+            delivery: Some(s("steer")),
+            time_created: 10,
+            data: parse_json(&format!(r#"{{"text":"{large_text}"}}"#)).unwrap(),
+        };
+        let large_todo = super::super::Todo {
+            session_id: s("ses_overflow"),
+            content: s(&large_text),
+            status: s("pending"),
+            priority: s("high"),
+            position: 0,
+            time_created: 10,
+            time_updated: 10,
+        };
+        let p = large_pending.clone();
+        let t = large_todo.clone();
+        store
+            .submit(move |tx| {
+                PendingTable::insert(tx, &p)?;
+                TodoTable::insert(tx, &t)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let stmt = store.client().read_statement(64);
+        let snap = stmt.client().snapshot().unwrap();
+        let got_pending = pending(&snap, &s("ses_overflow")).unwrap();
+        let got_todos = todos(&snap, &s("ses_overflow")).unwrap();
+        assert_eq!(got_pending, vec![large_pending.clone()]);
+        assert_eq!(got_todos.len(), 1);
+        assert_eq!(got_todos[0].content, large_todo.content);
+        let usage = stmt.usage();
+        assert!(!usage.tables.contains_key(PendingTable::NAME));
+        assert!(!usage.tables.contains_key(TodoTable::NAME));
+        assert!(usage.tables.contains_key(PageTable::NAME));
+        assert!(usage.tables.contains_key(OverflowTable::NAME));
+        assert!(
+            !Collection::Pending
+                .warmable(&snap, &s("ses_overflow"), INLINE_BYTES)
+                .unwrap()
+        );
+        assert!(
+            Collection::Pending
+                .warmable(&snap, &s("ses_overflow"), INLINE_BYTES * 4)
+                .unwrap()
+        );
+        drop(snap);
+
+        let mut shrunk = large_pending;
+        shrunk.data = parse_json(r#"{"text":"small"}"#).unwrap();
+        let s_row = shrunk.clone();
+        store
+            .submit(move |tx| {
+                PendingTable::put(tx, &s_row)?;
+                tx.delete::<TodoTable>(&tuple_key(&[
+                    KeyPart::String(&s("ses_overflow")),
+                    KeyPart::I64(0),
+                ]))?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snap = store.snapshot().unwrap();
+        assert_eq!(pending(&snap, &s("ses_overflow")).unwrap(), vec![shrunk]);
+        assert!(todos(&snap, &s("ses_overflow")).unwrap().is_empty());
+        assert!(
+            snap.scan::<OverflowTable>(Bound::Unbounded, Bound::Unbounded, 10)
+                .unwrap()
+                .is_empty()
+        );
+        drop(snap);
+        store.shutdown().unwrap();
+    }
 }

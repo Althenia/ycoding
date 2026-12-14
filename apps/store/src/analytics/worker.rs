@@ -1796,7 +1796,7 @@ fn trigger_deadline(cancellation: &Cancellation) {
 }
 
 impl Watchdog {
-    fn start() -> Result<Arc<Self>, Error> {
+    pub(super) fn start() -> Result<Arc<Self>, Error> {
         let shared = Arc::new((
             Mutex::new(WatchdogState {
                 active: BTreeMap::new(),

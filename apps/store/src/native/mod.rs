@@ -29,7 +29,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
         return Catalog::new(1, BOOTSTRAP);
     }
     Catalog::new(
-        11,
+        12,
         CORE.get_or_init(|| {
             project::TABLES
                 .iter()
@@ -38,6 +38,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
                 .chain(session::DIAGNOSTIC_TABLES)
                 .chain([
                     &TableDeclaration::of::<session::collection::PageTable>(),
+                    &TableDeclaration::of::<session::collection::OverflowTable>(),
                     &TableDeclaration::of::<session::attachment::ReferenceTable>(),
                 ])
                 .chain(coordination::TABLES)
@@ -45,6 +46,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
                 .chain(database_format::TABLES)
                 .chain(resources::TABLES)
                 .chain(model_incident::TABLES)
+                .chain(model_incident::PROJECTION_TABLES)
                 .chain(mcp_events::TABLES)
                 .chain(crate::workspace_view::TABLES)
                 .copied()

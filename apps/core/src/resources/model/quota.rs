@@ -17,7 +17,7 @@ pub mod forecast;
 pub mod pace;
 pub mod pace_alerts;
 mod service;
-pub use service::{Endpoints, Service};
+pub use service::{Endpoints, QuotaObservation, Service};
 mod normalize;
 pub use normalize::{
     normalize_antigravity, normalize_claude, normalize_codex, normalize_organization,

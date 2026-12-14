@@ -2461,7 +2461,7 @@ mod tests {
 
         let wakes = Arc::new(AtomicUsize::new(0));
         let observed = wakes.clone();
-        engine.observe_presentations(move |change| {
+        let _observation = engine.observe_presentations(move |change| {
             if matches!(change, analytics::PresentationChange::Queued) {
                 observed.fetch_add(1, Ordering::SeqCst);
             }

@@ -266,7 +266,8 @@ impl History {
                         (
                             Metric::TranscriptExportWorkMicros
                             | Metric::TranscriptExportSerializeMicros
-                            | Metric::TranscriptExportBytes,
+                            | Metric::TranscriptExportBytes
+                            | Metric::CancelLatencyMicros,
                             workload,
                             _,
                         ) => super::TranscriptExportCohort::label(workload),

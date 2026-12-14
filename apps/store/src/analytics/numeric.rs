@@ -148,7 +148,8 @@ fn open_native(
         ("lock_configuration", "true"),
     ]
     .into_iter()
-    .chain(operations.then_some(("wal_autocheckpoint", "2MiB")))
+    .chain(filename.map(|_| ("wal_autocheckpoint", "2MiB")))
+    .chain((!operations && filename.is_some()).then_some(("default_block_size", "32768")))
     .map(|(key, value)| {
         Ok::<_, Error>((
             CString::new(key).map_err(|_| Error::Configuration)?,

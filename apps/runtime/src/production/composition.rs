@@ -139,6 +139,7 @@ pub(super) struct Composition {
     wake: Wake,
     consumers: Arc<Mutex<Option<ViewConsumers>>>,
     observation: Mutex<Option<ycoding_core::ycoding_store::Observation>>,
+    quota_observations: Mutex<Vec<ycoding_core::resources::model::quota::QuotaObservation>>,
     ready: Option<watch::Receiver<bool>>,
 }
 
@@ -351,7 +352,7 @@ impl Composition {
             move || {
                 ycoding_core::exec::bind_composition_thread();
                 let inbox = Inbox(jobs_rx);
-                let runtime = compio::runtime::Runtime::new();
+                let runtime = ycoding_core::exec::build_runtime();
                 match runtime {
                     Ok(runtime) => {
                         if let Some(reports) = reports {
@@ -406,6 +407,7 @@ impl Composition {
             wake,
             consumers: Arc::default(),
             observation: Mutex::new(None),
+            quota_observations: Mutex::new(Vec::new()),
             ready: consumer_ready,
         })
     }
@@ -450,9 +452,9 @@ impl Composition {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = observation;
         let wake = self.wake.clone();
-        quota.observe_changes(move || wake.notify_usage());
+        let change_observation = quota.observe_changes(move || wake.notify_usage());
         let usage_published = self.wake.usage_published.clone();
-        quota.observe_publications(move |location, generation| {
+        let publication_observation = quota.observe_publications(move |location, generation| {
             if locations
                 .get()
                 .and_then(|locations| locations.upgrade())
@@ -470,6 +472,13 @@ impl Composition {
                 usage_published.send_modify(|_| {});
             }
         });
+        let mut quota_observations = self
+            .quota_observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        quota_observations.clear();
+        quota_observations.push(change_observation);
+        quota_observations.push(publication_observation);
         self.wake.notify();
     }
 
@@ -509,6 +518,10 @@ impl Composition {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.quota_observations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let consumers = self.consumers.clone();
         if let Some(consumers) = consumers
             .lock()
@@ -739,7 +752,7 @@ fn maintain(
         usage_cells,
     };
     let signal = wake.clone();
-    handle.observe_presentations(move |change| match change {
+    let _presentation_observation = handle.observe_presentations(move |change| match change {
         PresentationChange::Queued => signal.notify_presentations(),
         PresentationChange::Settled { summary_ready } => {
             if summary_ready {

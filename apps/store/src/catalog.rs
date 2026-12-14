@@ -26,6 +26,9 @@ pub trait TableSpec: 'static {
     const INDEXES: &'static [IndexDefinition];
     fn primary_key(record: &Self::Record) -> Vec<u8>;
     fn encode(record: &Self::Record) -> Result<Vec<u8>, Error>;
+    fn logical_size(record: &Self::Record) -> Result<usize, Error> {
+        Ok(Self::encode(record)?.len())
+    }
     fn decode(bytes: &[u8]) -> Result<Self::Record, Error>;
     fn index_key(index: &IndexDefinition, record: &Self::Record) -> Result<Option<Vec<u8>>, Error>;
 }
@@ -61,7 +64,7 @@ impl Catalog {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if !matches!(self.version, 1..=11) {
+        if !matches!(self.version, 1..=12) {
             return Err(Error::InvalidConfiguration("unsupported catalog version"));
         }
         let mut names = BTreeSet::from(["storage_metadata"]);

@@ -3773,7 +3773,7 @@ fn projection_keys_include_message_owners_and_state_primary_keys() {
         .wait()
         .unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    store.observe_projections(move |_, keys, _, _| {
+    let _observation = store.observe_projections(move |_, keys, _, _| {
         sender.send(keys.to_vec()).unwrap();
         true
     });

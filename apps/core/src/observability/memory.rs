@@ -100,6 +100,11 @@ impl Telemetry {
         if let Some(threads) = sample.resources.threads {
             record(Metric::RuntimeThreads, threads, Outcome::Ok);
         }
+        record(
+            Metric::RetiringWorkers,
+            crate::exec::retiring_workers() as u64,
+            Outcome::Ok,
+        );
         if let Some((descriptors, sockets)) = sample.resources.descriptors {
             record(Metric::RuntimeDescriptors, descriptors, Outcome::Ok);
             record(Metric::RuntimeSockets, sockets, Outcome::Ok);
@@ -117,6 +122,35 @@ impl Telemetry {
                 Outcome::Ok,
             );
         }
+        if let Some(pool) = crate::exec::ReadPool::global() {
+            let state = pool.diagnostics();
+            record(
+                Metric::ReadActiveTasks,
+                state.active_tasks as u64,
+                Outcome::Ok,
+            );
+            record(
+                Metric::ReadQueuedJobs,
+                state.queue_depths.iter().sum::<usize>() as u64,
+                Outcome::Ok,
+            );
+        }
+        let blocking = crate::exec::blocking_diagnostics();
+        let read_blocking = crate::exec::read_blocking_diagnostics();
+        record(
+            Metric::BlockingActiveWorkers,
+            blocking
+                .active_workers
+                .saturating_add(read_blocking.active_workers) as u64,
+            Outcome::Ok,
+        );
+        record(
+            Metric::BlockingQueuedJobs,
+            blocking
+                .queued_jobs
+                .saturating_add(read_blocking.queued_jobs) as u64,
+            Outcome::Ok,
+        );
         if let Some(rss) = memory.rss_bytes {
             record_workload(Metric::RuntimeRssBytes, rss, Outcome::Ok, workload, 0);
             match self.last_transition_rss {

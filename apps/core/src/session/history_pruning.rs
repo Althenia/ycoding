@@ -442,6 +442,17 @@ impl Service {
                 now,
                 &mut backup_ready,
                 |tx, target, after, retain| {
+                    if after.is_none()
+                        && tx
+                            .get::<ycoding_store::session::TranscriptCheckpointTable>(&key(
+                                &target.session,
+                            ))?
+                            .is_none()
+                    {
+                        let id = session::Id::new(target.session.clone())
+                            .map_err(|_| Error::Incompatible("invalid checkpoint owner"))?;
+                        super::transcript::checkpoint(tx, &id)?;
+                    }
                     let candidates = RefCell::new(BTreeSet::new());
                     let batch = prune_messages(
                         tx,

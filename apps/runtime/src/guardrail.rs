@@ -13,9 +13,10 @@ pub async fn status(
 ) -> Result<v5::SessionGuardrailStatusResult, Failure> {
     let session = invocation.session(&request.params.session_id)?;
     let (_, services) = invocation.core()?.locations.session_async(&session).await?;
-    let status = services
-        .guardrails
-        .status(&session)
+    let guardrails = services.guardrails.clone();
+    let status = ycoding_core::exec::spawn_read_blocking(move || guardrails.status(&session))
+        .await
+        .map_err(|_| Failure::Unavailable("Guardrail status unavailable".into()))?
         .map_err(|error| failure(error, None))?;
     Ok(v5::SessionGuardrailStatusResult {
         data: status_wire(&status),

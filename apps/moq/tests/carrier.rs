@@ -1220,6 +1220,47 @@ async fn track_ended_drains_finishing_delta_subgroup_without_reset() {
     assert_eq!(saw_deltas, vec![frame(2, 64), frame(3, 64)]);
 }
 
+#[compio::test]
+async fn webtransport_control_backpressure_does_not_block_dynamic_tracks() {
+    let (mut initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
+    let requests = responder.take_track_requests().unwrap();
+
+    let mut live_rx = initiator.subscribe_track("session/ctrl-bp/live").unwrap();
+    let live_req = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let live_pub = live_req.accept(1);
+
+    let mut queued = 0u64;
+    while responder.send_capacity() > 0 {
+        assert!(responder.send(frame(queued, 64)));
+        queued += 1;
+    }
+    assert_eq!(responder.send_capacity(), 0);
+
+    for ordinal in 0..8u64 {
+        assert!(live_pub.send(frame(ordinal, 128)));
+    }
+    live_pub.end(PublishDoneCode::TrackEnded, "done");
+
+    for ordinal in 0..8u64 {
+        assert_eq!(
+            next_track_event(&mut live_rx).await,
+            TrackEvent::Frame {
+                subgroup: 0,
+                payload: frame(ordinal, 128).into(),
+            }
+        );
+    }
+    assert_eq!(
+        next_track_event(&mut live_rx).await,
+        TrackEvent::Done {
+            code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+            reason: "done".into(),
+        }
+    );
+
+    expect_frames(&mut initiator, 0..queued, 64).await;
+}
+
 async fn wt_write_all<S: TransportSendStream>(
     send: &mut S,
     mut data: &[u8],

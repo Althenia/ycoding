@@ -2724,7 +2724,7 @@ fn same_revision_republication_recovers_invalidated_custom_presentations() {
         engine.usage_data().unwrap().unwrap().revision.clone()
     };
     let (events, changes) = mpsc::channel();
-    engine.observe_presentations(move |change| events.send(change).unwrap());
+    let _observation = engine.observe_presentations(move |change| events.send(change).unwrap());
     let calls = Arc::new(AtomicU64::new(0));
     let first = publish("first");
     let count = calls.clone();

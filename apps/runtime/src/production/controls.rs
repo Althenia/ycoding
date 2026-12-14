@@ -21,6 +21,7 @@ pub(super) struct Owner {
     pub(super) hold_feed: Arc<std::sync::atomic::AtomicBool>,
     requests: async_channel::Sender<Request>,
     task: Option<ycoding_core::exec::TaskHandle<Result<(), Failure>>>,
+    _projection_observation: ycoding_core::ycoding_store::ProjectionObservation,
 }
 
 struct Request {
@@ -63,7 +64,7 @@ impl Owner {
         let pending = Arc::new(Mutex::new(Some(Pending::new())));
         let committed = Arc::downgrade(&pending);
         let wake = notify.clone();
-        client.observe_projections(move |_, _, events, _| {
+        let projection_observation = client.observe_projections(move |_, _, events, _| {
             let Some(committed) = committed.upgrade() else {
                 return false;
             };
@@ -177,6 +178,7 @@ impl Owner {
             hold_feed,
             requests,
             task: Some(task),
+            _projection_observation: projection_observation,
         })
     }
 

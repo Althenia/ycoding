@@ -1575,7 +1575,7 @@ async fn expired_quota_publication_wakes_preparation_once() {
         .unwrap();
     let wakes = Arc::new(AtomicUsize::new(0));
     let notified = wakes.clone();
-    usage.observe_changes(move || {
+    let _observation = usage.observe_changes(move || {
         notified.fetch_add(1, Ordering::SeqCst);
         true
     });

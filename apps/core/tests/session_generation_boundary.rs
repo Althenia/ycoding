@@ -301,7 +301,7 @@ fn final_review_provider_accounts_never_mix_atomic_request_deletions() {
     let (entered, observed) = mpsc::channel();
     let (release, held) = mpsc::channel();
     let held = Mutex::new(held);
-    store.observe_projections(move |_, keys, _, _| {
+    let _observation = store.observe_projections(move |_, keys, _, _| {
         if keys
             .iter()
             .filter(|(name, _)| *name == RequestTable::NAME)

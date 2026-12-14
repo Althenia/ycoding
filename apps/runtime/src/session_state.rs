@@ -226,7 +226,7 @@ pub async fn revert_commit(
     let committed = {
         let id = id.clone();
         ycoding_core::exec::spawn_blocking(move || {
-            let runtime = compio::runtime::Runtime::new()?;
+            let runtime = ycoding_core::exec::build_runtime()?;
             Ok::<_, std::io::Error>(runtime.block_on(revert::commit_idle(
                 &sessions,
                 execution,

@@ -1,24 +1,26 @@
 use super::{
     Message, MessageTable, Pending, PendingTable,
-    codec::{check, digest, key, table},
+    codec::{Document, check, digest, table},
 };
 use crate::{Error, KeyPart, Snapshot, TableSpec, Write, tuple_key};
-use std::{any::Any, collections::BTreeSet, ops::Bound};
-use ycoding_schema::{
-    DomainDecode, JsonValue, LosslessString, prompt::FileAttachment, session_message,
-    session_pending,
-};
+use std::{any::Any, collections::BTreeMap, ops::Bound};
+use ycoding_schema::{DomainDecode, JsonValue, LosslessString, prompt::FileAttachment};
 
 const MESSAGE: i64 = 0;
 const PENDING: i64 = 1;
 const INVALID: Error = Error::Incompatible("invalid attachment reference");
 
 table!(ReferenceTable, Reference, "session_attachment_reference", {
-    owner: LosslessString, hash: LosslessString, kind: i64, position: i64, input: LosslessString
+    owner: LosslessString, hash: LosslessString, kind: i64, position: i64, input: LosslessString, file: Document<FileAttachment>
 }, r, reference_key(&r.owner, &r.hash, r.kind, r.position), &[], index, {
     let _ = (index, r);
     Err(Error::UnregisteredIndex)
-}, check(matches!(r.kind, MESSAGE | PENDING) && digest(&r.hash), "session_attachment_reference_check"), tx, { let _ = tx; });
+}, check(
+    matches!(r.kind, MESSAGE | PENDING)
+        && digest(&r.hash)
+        && r.file.domain().is_ok_and(|file| file.content.digest.0 == r.hash),
+    "session_attachment_reference_check"
+), tx, { let _ = tx; });
 
 fn reference_key(
     owner: &LosslessString,
@@ -66,21 +68,25 @@ fn references(row: &dyn Any) -> Vec<Reference> {
     let Some(JsonValue::Array(files)) = data.get(&"files".into()) else {
         return Vec::new();
     };
-    files
-        .iter()
-        .filter_map(|file| {
-            FileAttachment::decode(file)
-                .ok()
-                .map(|file| file.content.digest.0)
-        })
-        .collect::<BTreeSet<_>>()
+    let mut by_hash = BTreeMap::new();
+    for file in files {
+        let Ok(parsed) = FileAttachment::decode(file) else {
+            continue;
+        };
+        let hash = parsed.content.digest.0.clone();
+        if let Ok(doc) = Document::new(file.clone()) {
+            by_hash.entry(hash).or_insert(doc);
+        }
+    }
+    by_hash
         .into_iter()
-        .map(|hash| Reference {
+        .map(|(hash, file)| Reference {
             owner: owner.clone(),
             hash,
             kind,
             position,
             input: input.clone(),
+            file,
         })
         .collect()
 }
@@ -148,30 +154,124 @@ pub fn find(
     else {
         return Ok(None);
     };
-    let id = key(&reference.input);
-    let files = if reference.kind == MESSAGE {
-        let row = snapshot.get::<MessageTable>(&id)?.ok_or(INVALID)?;
-        if row.session_id != *owner || row.seq != reference.position {
-            return Err(INVALID);
-        }
-        let session_message::Info::User(user) = row.info()? else {
-            return Err(INVALID);
-        };
-        user.files
-    } else {
-        let row = snapshot.get::<PendingTable>(&id)?.ok_or(INVALID)?;
-        if row.session_id != *owner || row.admitted_seq != reference.position {
-            return Err(INVALID);
-        }
-        let session_pending::LegacyInfo::User(user) = row.info()? else {
-            return Err(INVALID);
-        };
-        user.data.files
+    let file = reference.file.domain().map_err(|_| INVALID)?;
+    if file.content.digest.0 != *hash {
+        return Err(INVALID);
+    }
+    Ok(Some(file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Metadata, Options, Store, native, project,
+        session::{Session, SessionTable},
     };
-    files
-        .into_iter()
-        .flatten()
-        .find(|file| file.content.digest.0 == *hash)
-        .map(Some)
-        .ok_or(INVALID)
+    use ycoding_schema::parse_json;
+
+    fn s(value: &str) -> LosslessString {
+        value.into()
+    }
+
+    #[test]
+    fn find_reads_embedded_descriptor_without_touching_message_or_pending_tables() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([12; 16], 1),
+        )
+        .unwrap();
+        let digest = "b".repeat(64);
+        let data = parse_json(&format!(
+            r#"{{"text":"see file","files":[{{"mime":"text/plain","name":"note.txt","content":{{"type":"managed","digest":"{digest}","bytes":12,"path":"attachments/sha256/bb/{digest}"}}}}]}}"#
+        ))
+        .unwrap();
+        store
+            .submit(move |tx| {
+                project::ProjectTable::insert(
+                    tx,
+                    &project::Project {
+                        id: s("prj_att"),
+                        worktree: s("/synthetic"),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        commands: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: Vec::new(),
+                    },
+                )?;
+                SessionTable::insert(
+                    tx,
+                    &Session {
+                        id: s("ses_att"),
+                        project_id: s("prj_att"),
+                        workspace_id: None,
+                        parent_id: None,
+                        fork_session_id: None,
+                        fork_message_id: None,
+                        fork_seq: None,
+                        directory: s("/synthetic"),
+                        path: None,
+                        title: s("ses_att"),
+                        cost: 0.0,
+                        tokens_input: 0,
+                        tokens_output: 0,
+                        tokens_reasoning: 0,
+                        tokens_cache_read: 0,
+                        tokens_cache_write: 0,
+                        revert: None,
+                        permission: None,
+                        autonomy: None,
+                        autonomy_revision: 0,
+                        orchestration_revision: 0,
+                        agent: Some(s("build")),
+                        model: None,
+                        profile_binding: None,
+                        daybreak: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_archived: None,
+                        time_active: None,
+                        time_pinned: None,
+                        time_suspended: None,
+                        usage_pruned_through: None,
+                        origin: None,
+                        scope: s("bound"),
+                    },
+                )?;
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: s("msg_att"),
+                        session_id: s("ses_att"),
+                        seq: 1,
+                        type_: s("user"),
+                        time_created: 1,
+                        time_updated: 1,
+                        data,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let stmt = store.client().read_statement(16);
+        let snap = stmt.client().snapshot().unwrap();
+        let found = find(&snap, &s("ses_att"), &s(&digest)).unwrap().unwrap();
+        assert_eq!(found.mime, s("text/plain"));
+        assert_eq!(found.name, Some(s("note.txt")));
+        let usage = stmt.usage();
+        assert!(usage.tables.contains_key(ReferenceTable::NAME));
+        assert!(!usage.tables.contains_key(MessageTable::NAME));
+        assert!(!usage.tables.contains_key(PendingTable::NAME));
+        drop(snap);
+        store.shutdown().unwrap();
+    }
 }

@@ -580,7 +580,7 @@ fn durable_resume_merges_a_racing_commit_while_an_independent_observer_is_stalle
     let (entered, observed) = mpsc::channel();
     let (release, proceed) = mpsc::channel();
     let proceed = Mutex::new(proceed);
-    client.observe_events(move |_| {
+    let _observation = client.observe_events(move |_| {
         entered.send(()).unwrap();
         let _ = proceed.lock().unwrap().recv();
         false

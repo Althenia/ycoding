@@ -186,7 +186,7 @@ fn native_decimal_aggregates_keep_exact_typed_values_nulls_and_group_states_with
 #[test]
 fn the_native_catalog_declares_five_rebuildable_tables_and_mirror_sources() {
     let catalog = native::catalog(DatabaseKind::Core);
-    assert_eq!(catalog.version, 11);
+    assert_eq!(catalog.version, 12);
     for name in TABLES {
         assert!(
             catalog.tables().iter().any(|table| table.name == *name),
@@ -1500,7 +1500,7 @@ fn validation_notifies_once_without_commits_and_releases_cancelled_subscriptions
     let store = Store::open(&path, Options::core(), catalog).unwrap();
     let client = store.client();
     let (commit, commits) = mpsc::channel();
-    client.observe_commits(move |_| commit.send(()).is_ok());
+    let _observation = client.observe_commits(move |_| commit.send(()).is_ok());
     let (cancel, cancelled) = mpsc::channel();
     let discarded =
         ycoding_store::usage_cells::on_validated(&client, move || cancel.send(()).unwrap());

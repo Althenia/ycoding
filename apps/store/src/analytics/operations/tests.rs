@@ -881,7 +881,7 @@ fn stream_performance_receipt_sample_precedes_waker_and_observer_runs() {
     )
     .unwrap();
     let (delivered, received) = mpsc::channel();
-    store.observe_events(move |_| delivered.send(PHASES.take()).is_ok());
+    let _observation = store.observe_events(move |_| delivered.send(PHASES.take()).is_ok());
     let (release, blocked) = mpsc::channel();
     let mut receipt = store
         .submit(move |tx| {
@@ -919,4 +919,110 @@ fn stream_performance_receipt_sample_precedes_waker_and_observer_runs() {
         [Metric::StoreObserverLagMicros]
     );
     store.shutdown().unwrap();
+}
+
+#[test]
+fn remediation_metrics_have_expected_names_units_and_classes() {
+    let cases = [
+        (
+            Metric::RetiringWorkers,
+            "retiring_workers",
+            "count",
+            IncidentClass::Resource,
+        ),
+        (
+            Metric::BlockingActiveWorkers,
+            "blocking_active_workers",
+            "count",
+            IncidentClass::Resource,
+        ),
+        (
+            Metric::BlockingQueuedJobs,
+            "blocking_queued_jobs",
+            "count",
+            IncidentClass::Queue,
+        ),
+        (
+            Metric::ReadActiveTasks,
+            "read_active_tasks",
+            "count",
+            IncidentClass::Resource,
+        ),
+        (
+            Metric::ReadQueuedJobs,
+            "read_queued_jobs",
+            "count",
+            IncidentClass::Queue,
+        ),
+        (
+            Metric::MoqCreditExhausted,
+            "moq_credit_exhausted",
+            "count",
+            IncidentClass::Transport,
+        ),
+        (
+            Metric::RemoteReconnectDurationMicros,
+            "remote_reconnect_duration_micros",
+            "microseconds",
+            IncidentClass::Transport,
+        ),
+        (
+            Metric::CancelLatencyMicros,
+            "cancel_latency_micros",
+            "microseconds",
+            IncidentClass::Rpc,
+        ),
+    ];
+    for (metric, name, unit, class) in cases {
+        assert_eq!(metric.as_str(), name);
+        assert_eq!(metric.unit(), unit);
+        assert_eq!(metric.incident_class(), class);
+    }
+}
+
+#[test]
+fn idle_operations_worker_does_not_rewrite_report_without_new_samples() {
+    let root = Root::new();
+    let lease = Arc::new(std::fs::File::create(root.0.join("lease")).unwrap());
+    let worker = Worker::start(
+        root.0.clone(),
+        lease,
+        super::super::STORAGE_BYTES,
+        Identity::new("0.1.0", "test").unwrap(),
+        Watchdog::start().unwrap(),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let initial = loop {
+        if let Some(report) = worker
+            .stop
+            .capture
+            .report
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            break report;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial report did not publish"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let settled_at = initial.generated_at_ms;
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = worker
+        .stop
+        .capture
+        .report
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .unwrap();
+    assert_eq!(
+        after.generated_at_ms, settled_at,
+        "idle worker should not republish reports without incoming samples"
+    );
+    drop(worker);
 }

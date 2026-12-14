@@ -6,6 +6,7 @@ pub mod mcp_events_authorization;
 pub(crate) mod operations;
 mod quota;
 mod transport;
+mod wake;
 
 pub use credentials::{Credential, Credentials, Enrolled, Peer};
 pub use lifecycle::{Control, Intent, Preference, PreferenceFile, State, Status};

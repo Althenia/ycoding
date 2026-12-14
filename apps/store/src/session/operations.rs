@@ -270,7 +270,7 @@ fn prune_below<T: TableSpec>(
                 next: None,
             });
         };
-        let size = T::encode(&row.record)?.len();
+        let size = T::logical_size(&row.record)?;
         if count > 0 && bytes.saturating_add(size) > 2 * 1024 * 1024 {
             break;
         }

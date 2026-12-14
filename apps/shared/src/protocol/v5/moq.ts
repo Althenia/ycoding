@@ -120,6 +120,7 @@ const bidiWindow = 8
 const uniWindow = 64
 const legacyUniStreams = 4
 const requestWindow = 64
+const maxPendingDynamic = requestWindow * 4
 const deliveryParameter = 0x594302
 const partialRequests = 4
 const extensionBytes = 65_536
@@ -514,6 +515,7 @@ export class MoqCarrier {
     if (track.length === 0) throw new TypeError("MoQ track name cannot be empty")
     if (this.#mode !== "tracks") throw new Error("MoQ carrier is not in tracks mode")
     if (this.#state.ended) throw new Error("MoQ carrier has ended")
+    if (this.#pendingDynamic.size >= maxPendingDynamic) throw new RangeError("MoQ pending subscribe limit exceeded")
     const requestID = Math.max(this.#state.localRequestNext, this.#nextHandle)
     if (!Number.isSafeInteger(requestID + 2)) throw new RangeError("MoQ request handle exhausted")
     this.#nextHandle = requestID + 2
@@ -1910,33 +1912,52 @@ export class MoqCarrier {
     this.#replies.splice(0, this.#replies.length, ...this.#replies.filter((reply) => reply.offset < reply.data.length))
     if (state.accepted && (state.groupSent > 0 || state.peerUni > 0))
       state.groupSent += this.#drain(this.#groupOut, this.#groupId(), state.groupSent, state.groupLimit)
-    const activeStreams = [...this.#outUniById.values()]
-      .filter((stream) => !stream.closed && (stream.out.length > 0 || stream.fin))
-      .sort((a, b) => {
-        const last = this.#lastServed.get(a.priority) ?? -1
-        return a.priority - b.priority || Number(a.id <= last) - Number(b.id <= last) || a.id - b.id
-      })
-    for (const stream of activeStreams) {
-      const index = Math.floor(stream.id / 4)
-      if (stream.sent === 0 && index >= state.peerUni) {
-        if (this.#blockedUniLimit !== state.peerUni) {
-          this.#blockedUniLimit = state.peerUni
-          this.#emit(join(varint(0x17), varint(state.peerUni)))
+    const priorities = [
+      ...new Set(
+        [...this.#outUniById.values()]
+          .filter((stream) => !stream.closed && (stream.out.length > 0 || stream.fin))
+          .map((stream) => stream.priority),
+      ),
+    ].sort((a, b) => a - b)
+    for (const priority of priorities) {
+      for (;;) {
+        const last = this.#lastServed.get(priority) ?? -1
+        const band = [...this.#outUniById.values()]
+          .filter((stream) => !stream.closed && stream.priority === priority && (stream.out.length > 0 || stream.fin))
+          .sort((a, b) => Number(a.id <= last) - Number(b.id <= last) || a.id - b.id)
+        if (!band.length) break
+        let progressed = false
+        for (const stream of band) {
+          if (stream.closed) continue
+          const index = Math.floor(stream.id / 4)
+          if (stream.sent === 0 && index >= state.peerUni) {
+            if (this.#blockedUniLimit !== state.peerUni) {
+              this.#blockedUniLimit = state.peerUni
+              this.#emit(join(varint(0x17), varint(state.peerUni)))
+            }
+            continue
+          }
+          const hadBytes = stream.out.length > 0
+          if (hadBytes) {
+            const sent = this.#drain(stream.out, stream.id, stream.sent, stream.limit, stream.fin, MOQ_RECORD_BYTES)
+            if (sent > 0) {
+              this.#lastServed.set(stream.priority, stream.id)
+              stream.sent += sent
+              stream.queuedBytes -= sent
+              progressed = true
+            }
+          }
+          if (!hadBytes && stream.fin) {
+            this.#emit(join(varint(0x0f), varint(stream.id), varint(stream.sent), varint(0)))
+            progressed = true
+          }
+          if (stream.fin && stream.out.length === 0) {
+            stream.closed = true
+            this.#outUniById.delete(stream.id)
+            this.#outTracks.get(stream.requestID)?.subgroups.delete(stream.subgroup)
+          }
         }
-        continue
-      }
-      const hadBytes = stream.out.length > 0
-      if (hadBytes) {
-        const sent = this.#drain(stream.out, stream.id, stream.sent, stream.limit, stream.fin)
-        if (sent > 0) this.#lastServed.set(stream.priority, stream.id)
-        stream.sent += sent
-        stream.queuedBytes -= sent
-      }
-      if (!hadBytes && stream.fin) this.#emit(join(varint(0x0f), varint(stream.id), varint(stream.sent), varint(0)))
-      if (stream.fin && stream.out.length === 0) {
-        stream.closed = true
-        this.#outUniById.delete(stream.id)
-        this.#outTracks.get(stream.requestID)?.subgroups.delete(stream.subgroup)
+        if (!progressed) break
       }
     }
     for (const track of this.#outTracks.values()) {
@@ -1950,7 +1971,7 @@ export class MoqCarrier {
       state.controlSent += this.#drain(this.#controlOut, 0, state.controlSent, state.controlLimit)
   }
 
-  #drain(queue: Uint8Array[], id: number, offset: number, limit: number, fin = false) {
+  #drain(queue: Uint8Array[], id: number, offset: number, limit: number, fin = false, maxBytes = Infinity) {
     const state = this.#state
     const step = (at: number) => {
       const head = queue[0]
@@ -1968,7 +1989,10 @@ export class MoqCarrier {
       return at + count
     }
     let sent = offset
-    for (let at = step(offset); at !== undefined; at = step(at)) sent = at
+    for (let at = step(offset); at !== undefined; at = step(at)) {
+      sent = at
+      if (sent - offset >= maxBytes) break
+    }
     return sent - offset
   }
 }

@@ -228,7 +228,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
         .name("ycoding-diagnostics".into())
         .spawn(move || {
             tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-                let runtime = compio::runtime::Runtime::new().map_err(|_| Error::Worker)?;
+                let runtime = crate::exec::build_runtime().map_err(|_| Error::Worker)?;
                 let mut worker = Worker {
                     file,
                     print: persistent

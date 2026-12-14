@@ -16,7 +16,7 @@ use std::{
     future::pending,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -38,6 +38,7 @@ const COMMAND_QUEUE_CAP: usize = 256;
 const TRACK_REQUEST_QUEUE_CAP: usize = 256;
 const CONTROL_WRITE_CAP: usize = 512;
 const CONTROL_WRITE_HEADROOM: usize = 4;
+const PENDING_CTRL_WRITE_CAP: usize = CONTROL_WRITE_CAP * 4;
 const DECISION_QUEUE_CAP: usize = 256;
 const INTERNAL_EVENT_CAP: usize = 512;
 const UNI_EVENT_CAP: usize = 256;
@@ -510,6 +511,8 @@ struct Driver<S: TransportSession> {
     next_alias: u64,
     peer_requests: Arc<PeerRequests>,
     writes: async_channel::Sender<Bytes>,
+    pending_ctrl_writes: VecDeque<Bytes>,
+    has_pending_ctrl_writes: Arc<AtomicBool>,
     control_req: Option<u64>,
     peer_control_sub: Option<u64>,
     control_subscribed_tx: Option<oneshot::Sender<()>>,
@@ -538,8 +541,44 @@ impl<S: TransportSession> Driver<S> {
         self.tasks.reap();
     }
 
-    fn write(&self, message: Bytes) -> Result<(), Malformed> {
-        self.writes.try_send(message).map_err(|_| Malformed)
+    fn write(&mut self, message: Bytes) -> Result<(), Malformed> {
+        self.enqueue_write(message)
+    }
+
+    fn flush_ctrl_writes(&mut self) -> Result<(), Malformed> {
+        while let Some(front) = self.pending_ctrl_writes.front() {
+            match self.writes.try_send(front.clone()) {
+                Ok(()) => {
+                    self.pending_ctrl_writes.pop_front();
+                }
+                Err(async_channel::TrySendError::Full(_)) => break,
+                Err(async_channel::TrySendError::Closed(_)) => return Err(Malformed),
+            }
+        }
+        self.has_pending_ctrl_writes
+            .store(!self.pending_ctrl_writes.is_empty(), Ordering::Release);
+        Ok(())
+    }
+
+    fn enqueue_write(&mut self, message: Bytes) -> Result<(), Malformed> {
+        self.flush_ctrl_writes()?;
+        if self.pending_ctrl_writes.is_empty() {
+            match self.writes.try_send(message) {
+                Ok(()) => return Ok(()),
+                Err(async_channel::TrySendError::Full(message)) => {
+                    self.pending_ctrl_writes.push_back(message);
+                    self.has_pending_ctrl_writes.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                Err(async_channel::TrySendError::Closed(_)) => return Err(Malformed),
+            }
+        }
+        if self.pending_ctrl_writes.len() >= PENDING_CTRL_WRITE_CAP {
+            return Err(Malformed);
+        }
+        self.pending_ctrl_writes.push_back(message);
+        self.has_pending_ctrl_writes.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn record_closed_alias(&mut self, alias: u64) {
@@ -922,10 +961,11 @@ impl<S: TransportSession> Driver<S> {
     }
 
     fn control_ready(&self) -> bool {
-        self.writes.len() < CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM
+        self.pending_ctrl_writes.is_empty()
+            && self.writes.len() < CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM
     }
 
-    fn reap_receivers(&mut self) -> bool {
+    fn reap_receivers(&mut self) {
         self.queued_subscribes
             .retain(|queued| !queued.durable.is_closed());
         let dropped = self
@@ -934,12 +974,8 @@ impl<S: TransportSession> Driver<S> {
             .filter_map(|(&id, sub)| sub.durable.is_closed().then_some(id))
             .collect::<Vec<_>>();
         for id in dropped {
-            if !self.control_ready() {
-                return false;
-            }
             self.fault_dynamic_track(id);
         }
-        true
     }
 
     fn drain_queued_subscribes(&mut self) -> Result<(), Malformed> {
@@ -997,7 +1033,7 @@ impl<S: TransportSession> Driver<S> {
         }
         match decision {
             TrackDecision::Reject { code, reason } => {
-                self.write(wire::request_error(req_id, code, &reason))?;
+                self.enqueue_write(wire::request_error(req_id, code, &reason))?;
             }
             TrackDecision::Accept {
                 priority,
@@ -1007,7 +1043,7 @@ impl<S: TransportSession> Driver<S> {
             } => {
                 let alias = self.next_alias;
                 self.next_alias += 1;
-                self.write(wire::subscribe_ok(req_id, alias))?;
+                self.enqueue_write(wire::subscribe_ok(req_id, alias))?;
                 let (unsub_tx, unsub_rx) = oneshot::channel();
                 self.published_tracks.insert(req_id, unsub_tx);
                 self.reap_tasks();
@@ -1189,7 +1225,7 @@ impl<S: TransportSession> Driver<S> {
                 self.record_unsubscribed_req(req_id);
             }
             sub.abort_all();
-            let _ = self.write(wire::unsubscribe(req_id));
+            let _ = self.enqueue_write(wire::unsubscribe(req_id));
             let _ = sub.status.try_send(TrackEvent::Failed);
         }
     }
@@ -1249,7 +1285,7 @@ impl<S: TransportSession> Driver<S> {
             InternalEvent::PublishedEnded { req_id, done } => {
                 self.published_tracks.remove(&req_id);
                 if let Some((code, stream_count, reason)) = done {
-                    let _ = self.write(wire::publish_done(
+                    let _ = self.enqueue_write(wire::publish_done(
                         req_id,
                         code.as_u64(),
                         stream_count,
@@ -1323,6 +1359,7 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     let (internal_tx, internals) = async_channel::bounded(INTERNAL_EVENT_CAP);
     let (uni_tx, unis) = async_channel::bounded(UNI_EVENT_CAP);
     let peer_requests = Arc::new(PeerRequests::new(side, writes.clone()));
+    let has_pending_ctrl_writes = Arc::new(AtomicBool::new(false));
 
     let mut driver = Driver {
         session: session.clone(),
@@ -1335,6 +1372,8 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
         next_alias: 1,
         peer_requests: peer_requests.clone(),
         writes,
+        pending_ctrl_writes: VecDeque::new(),
+        has_pending_ctrl_writes: has_pending_ctrl_writes.clone(),
         control_req: None,
         peer_control_sub: None,
         control_subscribed_tx: Some(subscribed_tx),
@@ -1371,8 +1410,16 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     let (ctrl_tx, ctrl_rx) = async_channel::bounded(8);
     let mut ctrl_reader = Box::pin(read_control_messages(reader, ctrl_tx).fuse());
     let (resume_control, control_ready) = async_channel::bounded(1);
-    let mut writer =
-        Box::pin(write_control(send, pending_writes, peer_requests.clone(), resume_control).fuse());
+    let mut writer = Box::pin(
+        write_control(
+            send,
+            pending_writes,
+            peer_requests.clone(),
+            resume_control,
+            has_pending_ctrl_writes,
+        )
+        .fuse(),
+    );
     let mut publish = Box::pin(
         publish_control(
             session.clone(),
@@ -1399,8 +1446,12 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     let mut reap = false;
 
     let (stop, control_receive_done) = loop {
-        if reap && driver.control_ready() {
-            reap = !driver.reap_receivers();
+        if driver.flush_ctrl_writes().is_err() {
+            break (Stop::Transport, false);
+        }
+        if reap {
+            driver.reap_receivers();
+            reap = false;
         }
         if driver.drain_queued_subscribes().is_err() {
             break (Stop::Transport, false);
@@ -1411,7 +1462,7 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
         } else {
             Fuse::terminated()
         };
-        let uni_fut = if unis_open && ready {
+        let uni_fut = if unis_open {
             unis.recv().fuse()
         } else {
             Fuse::terminated()
@@ -1422,12 +1473,12 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
             } else {
                 Fuse::terminated()
             };
-        let decision_fut = if decisions_open && ready {
+        let decision_fut = if decisions_open {
             decisions.recv().fuse()
         } else {
             Fuse::terminated()
         };
-        let internal_fut = if internals_open && ready {
+        let internal_fut = if internals_open {
             internals.recv().fuse()
         } else {
             Fuse::terminated()
@@ -1563,10 +1614,13 @@ async fn write_control<W: TransportSendStream>(
     writes: async_channel::Receiver<Bytes>,
     requests: Arc<PeerRequests>,
     resume: async_channel::Sender<()>,
+    has_pending: Arc<AtomicBool>,
 ) -> Stop {
     send.set_priority(send_order(0));
     while let Ok(message) = writes.recv().await {
-        if writes.len() >= CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM - 1 {
+        if writes.len() >= CONTROL_WRITE_CAP - CONTROL_WRITE_HEADROOM - 1
+            || has_pending.load(Ordering::Acquire)
+        {
             let _ = resume.try_send(());
         }
         {
@@ -2699,5 +2753,73 @@ mod tests {
         assert_eq!(code, RESET_DELIVERY_TIMEOUT);
         task.await.unwrap();
         assert_eq!(stream_count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn saturated_control_writes_queue_and_flush_teardown_frames_without_dropping() {
+        let (writes, queued) = async_channel::bounded(CONTROL_WRITE_CAP);
+        for _ in 0..CONTROL_WRITE_CAP {
+            writes.try_send(Bytes::from_static(b"fill")).unwrap();
+        }
+        let peer_requests = Arc::new(PeerRequests::new(Side::Responder, writes.clone()));
+        let (deliver_tx, _) = async_channel::bounded(4);
+        let (track_tx, _) = async_channel::bounded(4);
+        let (decision_tx, _) = async_channel::bounded(4);
+        let (internal_tx, _) = async_channel::bounded(4);
+        let mut driver: Driver<StalledSession> = Driver {
+            session: StalledSession {
+                reset_tx: Arc::new(Mutex::new(None)),
+            },
+            side: Side::Responder,
+            options: Options::new(1024),
+            mapping: Some(Mapping::Tracks),
+            peer_max: wire::REQUEST_LIMIT,
+            blocked_sent_for: None,
+            next_request_id: 0,
+            next_alias: 1,
+            peer_requests,
+            writes,
+            pending_ctrl_writes: VecDeque::new(),
+            has_pending_ctrl_writes: Arc::new(AtomicBool::new(false)),
+            control_req: None,
+            peer_control_sub: None,
+            control_subscribed_tx: None,
+            control_accepted: false,
+            control_in_alias: None,
+            control_stream_started: false,
+            control_drain: None,
+            ready: None,
+            deliver: deliver_tx,
+            track_requests: track_tx,
+            decision_tx,
+            internal_tx,
+            tasks: TaskSet::default(),
+            queued_subscribes: VecDeque::new(),
+            outgoing_subs: HashMap::new(),
+            alias_to_req: HashMap::new(),
+            pending_aliases: VecDeque::new(),
+            closed_aliases: VecDeque::new(),
+            unsubscribed_reqs: VecDeque::new(),
+            pending_incoming: HashSet::new(),
+            published_tracks: HashMap::new(),
+        };
+        assert!(!driver.control_ready());
+        let (unsub_tx, _unsub_rx) = oneshot::channel();
+        driver.published_tracks.insert(7, unsub_tx);
+        driver
+            .handle_internal(InternalEvent::PublishedEnded {
+                req_id: 7,
+                done: Some((PublishDoneCode::TrackEnded, 1, "done".into())),
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(driver.pending_ctrl_writes.len(), 1);
+        assert!(driver.has_pending_ctrl_writes.load(Ordering::Acquire));
+        assert!(driver.published_tracks.is_empty());
+
+        let _ = queued.try_recv().unwrap();
+        driver.flush_ctrl_writes().unwrap();
+        assert!(driver.pending_ctrl_writes.is_empty());
+        assert!(!driver.has_pending_ctrl_writes.load(Ordering::Acquire));
     }
 }

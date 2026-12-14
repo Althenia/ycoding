@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T01:37:52Z'
+  at: '2026-12-14T04:49:04Z'
 verified: []
 ---
 
@@ -53,7 +53,7 @@ A private runtime started with `--standalone` takes its configuration and store 
 The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]
 Global `session_retention.days` (default `7`) controls both idle whole-family Session deletion and `Roots.data` housekeeping (`tasks/`, `tasks/decision-follow/`, `shell/`, `snapshot/`, `tool-output/`, and clean, merged, unreferenced `worktrees/`). Latency reports apply `analytics_retention.latency_days` to server receipt time without starting cleanup. Startup, accepted writes and hourly maintenance prune old samples.[^config-doc]
 
-A Core catalog 10 → 11 upgrade preserves `<database>.pre-upgrade-v11-backup`. Downgrading requires a closed store and a matching catalog 10 file family, including any pre-prune backup and marker. Preserve the upgraded family separately: restoring the backup loses subsequent writes in the restored store.[^config-doc]
+An upgrade from Core catalog 10 or 11 to catalog 12 preserves `<database>.pre-upgrade-v12-backup`. Downgrading requires a closed store and a matching file family from the original catalog, including any pre-prune backup and marker. Preserve the upgraded family separately: restoring the backup loses subsequent writes in the restored store.[^config-doc]
 
 Interrupting a Project Master pauses dispatch and tracked-work reviews across restarts until the next user message in the Master chat. A restart alone does not pause a Project.[^config-doc]
 

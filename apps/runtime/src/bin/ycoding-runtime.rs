@@ -71,7 +71,7 @@ fn main() -> ExitCode {
                     std::env::remove_var("YCODING_SERVER_PASSWORD");
                 }
             }
-            let runtime = match compio::runtime::Runtime::new() {
+            let runtime = match ycoding_core::exec::build_runtime() {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     record_startup_error(&config, &LaunchError::Io(error));

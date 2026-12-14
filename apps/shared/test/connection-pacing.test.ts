@@ -939,3 +939,87 @@ for (const tracks of [false, true]) {
     expect(pair.relay.state).toBe("established")
   })
 }
+
+test("flushCredits rotates track ledgers fairly under tiny rate pressure", () => {
+  const pair = makePair(0, true)
+  const tracks = ["delivery:10", "delivery:2", "delivery:4"]
+  for (const track of tracks) {
+    pair.client.admitDynamicEvent(track, 1n, 2048)
+    pair.client.consumeTrack(track, LedgerClass.EVENT, 1n, 1, 2048)
+  }
+  const rateCap = defaultBudgets.tinyRate
+  const emitted: string[] = []
+  for (let i = 0; i < rateCap * 3; i++) {
+    const now = 1 + defaultBudgets.creditDelayMs * (i + 1)
+    for (const track of tracks) {
+      const ord = BigInt(i + 2)
+      pair.client.admitDynamicEvent(track, ord, 65_536)
+      pair.client.consumeTrack(track, LedgerClass.EVENT, ord, now, 65_536)
+    }
+    const frames = drain(pair.client, pair.relay, now).sent
+    for (const frame of frames) {
+      if (frame.body.case === "control" && frame.body.value.kind.case === "credit" && frame.body.value.kind.value.trackId)
+        emitted.push(frame.body.value.kind.value.trackId)
+    }
+  }
+  for (const track of tracks) expect(emitted).toContain(track)
+})
+
+test("Connection.probeNow sends one immediate ping when idle", () => {
+  const { client } = makePair(0, true)
+  expect(client.probeNow(100)).toEqual([])
+  const ping = handoff(client, 100)
+  expect(ping?.body).toMatchObject({ case: "control", value: { kind: { case: "ping" } } })
+  expect(client.probeNow(101)).toEqual([])
+  expect(handoff(client, 101)).toBeUndefined()
+})
+
+test("MoqCarrier.#flush interleaves equal-priority dynamic streams fairly by record quantum", () => {
+  const pair = carrierPair()
+  const a = pair.client.subscribe("session/ses_a/live")
+  const b = pair.client.subscribe("session/ses_b/live")
+  const c = pair.client.subscribe("session/ses_c/live")
+  const d = pair.client.subscribe("session/ses_d/live")
+  pair.exchangeRecords(pair.client, pair.server, [...a.send, ...b.send, ...c.send, ...d.send])
+  pair.exchangeRecords(pair.server, pair.client, [
+    ...pair.server.acceptSubscribe(a.requestID, 1),
+    ...pair.server.acceptSubscribe(b.requestID, 1),
+    ...pair.server.acceptSubscribe(c.requestID, 1),
+    ...pair.server.acceptSubscribe(d.requestID, 1),
+  ])
+  // Saturate the 4 MiB connection window without hitting the 2 MiB per-stream limit on c or d.
+  pair.server.sendOnTrack(a.requestID, new Uint8Array(2 * 1024 * 1024 - 64), { subgroup: 0, priority: 1 })
+  pair.server.sendOnTrack(b.requestID, new Uint8Array(2 * 1024 * 1024 - 64), { subgroup: 0, priority: 1 })
+  expect(pair.server.trackQueuedBytes(a.requestID)).toBe(0)
+  expect(pair.server.trackQueuedBytes(b.requestID)).toBe(0)
+  pair.server.sendOnTrack(c.requestID, new Uint8Array(100_000), { subgroup: 0, priority: 1 })
+  pair.server.sendOnTrack(d.requestID, new Uint8Array(100_000), { subgroup: 0, priority: 1 })
+  const beforeC = pair.server.trackQueuedBytes(c.requestID)
+  const beforeD = pair.server.trackQueuedBytes(d.requestID)
+  expect(beforeC).toBeGreaterThan(90_000)
+  expect(beforeD).toBeGreaterThan(90_000)
+  // Grant 40 KiB of MAX_DATA: both c and d should make progress in one flush.
+  const grant = new Uint8Array([0x10, 0x80, 0x40, 0xa0, 0x00])
+  pair.server.receive(grant)
+  expect(pair.server.trackQueuedBytes(c.requestID)).toBeLessThan(beforeC)
+  expect(pair.server.trackQueuedBytes(d.requestID)).toBeLessThan(beforeD)
+})
+
+test("MoqCarrier.subscribe enforces a hard bound on pending dynamic subscriptions", () => {
+  const pair = carrierPair()
+  // Two startup requests (namespace + control) leave 30 slots in the initial requestWindow (64, step 2) before buffering.
+  for (let i = 0; i < 30 + 256; i++) pair.client.subscribe(`session/ses_${i}/live`)
+  expect(() => pair.client.subscribe("session/ses_overflow/live")).toThrow()
+})
+
+test("Connection.nextDeadline suppresses tiny deadlines when reservation headroom is exhausted", () => {
+  const { client } = makePair(0, true)
+  expect(client.admitDynamicEvent("delivery:1", 1n, 100)).toBe(true)
+  client.consumeTrack("delivery:1", LedgerClass.EVENT, 1n, 0, 100)
+  expect(client.nextDeadline()).toBe(defaultBudgets.creditDelayMs)
+  const held = client.reservation.limit - client.reservation.used - (defaultBudgets.tinyFrameBytes - 1)
+  expect(client.reservation.reserve(held)).toBe(true)
+  expect(client.nextDeadline()).toBeUndefined()
+  client.reservation.release(held)
+  expect(client.nextDeadline()).toBe(defaultBudgets.creditDelayMs)
+})

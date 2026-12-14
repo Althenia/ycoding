@@ -222,7 +222,7 @@ async fn workload(hold_snapshot: bool) {
     let service = Service::new(client.clone());
     let dispatch_start = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let start = dispatch_start.clone();
-    client.observe_projections(move |_, _, events, _| {
+    let _observation = client.observe_projections(move |_, _, events, _| {
         if let Some(last) = events.last() {
             start
                 .lock()

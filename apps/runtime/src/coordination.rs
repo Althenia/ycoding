@@ -506,6 +506,7 @@ const UNMATCHED_FACT_WAKE_THRESHOLD: u64 = 64;
 pub(crate) struct Worker {
     stop: watch::Sender<bool>,
     task: Mutex<Option<TaskHandle<()>>>,
+    commit_observation: Mutex<Option<ycoding_core::ycoding_store::Observation>>,
 }
 
 impl Worker {
@@ -527,12 +528,12 @@ impl Worker {
             .map_err(|_| failed("Project admitted input resumption"))?;
         crate::launch::startup_stage("project_admitted_inputs", admission_started);
         let (stop, stopped) = watch::channel(false);
-        if durable {
+        let commit_observation = if durable {
             use ycoding_core::ycoding_store::{TableSpec as _, analytics::facts::FactTable};
             let unmatched_fact_commits = AtomicU64::new(0);
             let weak_notify = Arc::downgrade(&notify);
             let observer_stopped = stopped.clone();
-            runtime.client().observe_commits(move |tables| {
+            Some(runtime.client().observe_commits(move |tables| {
                 if *observer_stopped.borrow() {
                     return false;
                 }
@@ -546,8 +547,10 @@ impl Worker {
                     notify.wake();
                 }
                 true
-            });
-        }
+            }))
+        } else {
+            None
+        };
         let retry = durable
             && drain_durable_facts(&runtime, &stopped, &notify, None)
                 .await
@@ -558,10 +561,16 @@ impl Worker {
         Ok(Self {
             stop,
             task: Mutex::new(Some(task)),
+            commit_observation: Mutex::new(commit_observation),
         })
     }
     pub(crate) async fn stop(&self) -> Result<(), Failure> {
         let _ = self.stop.send_replace(true);
+        let _ = self
+            .commit_observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let task = self
             .task
             .lock()

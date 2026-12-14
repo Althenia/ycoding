@@ -78,7 +78,7 @@ async fn simultaneous_expired_reads_issue_one_preparation_wake() {
     let observer_workers = workers.clone();
     let observer_service = service.clone();
     let observer_location = location.clone();
-    service.observe_changes(move || {
+    let _observation = service.observe_changes(move || {
         observed.fetch_add(1, Ordering::SeqCst);
         let (sent, received) = mpsc::sync_channel(1);
         let service = observer_service.clone();

@@ -23,6 +23,7 @@ const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
 const PERIOD: Duration = Duration::from_secs(1);
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+const IDLE_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
 const TICK_DEADLINE: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -46,6 +47,14 @@ macro_rules! labels {
 labels!(Metric {
     RuntimeFootprintBytes => "runtime_footprint_bytes",
     RuntimeThreads => "runtime_threads",
+    RetiringWorkers => "retiring_workers",
+    BlockingActiveWorkers => "blocking_active_workers",
+    BlockingQueuedJobs => "blocking_queued_jobs",
+    ReadActiveTasks => "read_active_tasks",
+    ReadQueuedJobs => "read_queued_jobs",
+    MoqCreditExhausted => "moq_credit_exhausted",
+    RemoteReconnectDurationMicros => "remote_reconnect_duration_micros",
+    CancelLatencyMicros => "cancel_latency_micros",
     RuntimeDescriptors => "runtime_descriptors",
     RuntimeSockets => "runtime_sockets",
     CoreActiveTasks => "core_active_tasks",
@@ -359,7 +368,9 @@ impl Metric {
             | Self::AnalyticsQueryMicros
             | Self::AnalyticsRebuild
             | Self::AnalyticsQueueLagMicros
-            | Self::AnalyticsExecutionMicros => "microseconds",
+            | Self::AnalyticsExecutionMicros
+            | Self::RemoteReconnectDurationMicros
+            | Self::CancelLatencyMicros => "microseconds",
             Self::RecallContextTokens
             | Self::ProviderInputTokens
             | Self::ProviderOutputTokens
@@ -372,6 +383,12 @@ impl Metric {
             Self::RecallTopBm25Milliscore => "bm25_x1000",
             Self::RecallTopCosineMilliscore => "cosine_plus_one_x1000",
             Self::RuntimeThreads
+            | Self::RetiringWorkers
+            | Self::BlockingActiveWorkers
+            | Self::BlockingQueuedJobs
+            | Self::ReadActiveTasks
+            | Self::ReadQueuedJobs
+            | Self::MoqCreditExhausted
             | Self::RuntimeDescriptors
             | Self::RuntimeSockets
             | Self::CoreActiveTasks
@@ -421,6 +438,9 @@ impl Metric {
         match self {
             Self::RuntimeFootprintBytes
             | Self::RuntimeThreads
+            | Self::RetiringWorkers
+            | Self::BlockingActiveWorkers
+            | Self::ReadActiveTasks
             | Self::RuntimeDescriptors
             | Self::RuntimeSockets
             | Self::CoreActiveTasks
@@ -444,11 +464,18 @@ impl Metric {
             | Self::QuotaModelFallback
             | Self::ProviderQuotaRefresh
             | Self::ModelFallback => IncidentClass::Provider,
-            Self::CoreQueueWaitMicros | Self::BlockingQueueWaitMicros => IncidentClass::Queue,
-            Self::RpcReadMicros | Self::RpcWriteMicros => IncidentClass::Rpc,
+            Self::CoreQueueWaitMicros
+            | Self::BlockingQueueWaitMicros
+            | Self::BlockingQueuedJobs
+            | Self::ReadQueuedJobs => IncidentClass::Queue,
+            Self::RpcReadMicros | Self::RpcWriteMicros | Self::CancelLatencyMicros => {
+                IncidentClass::Rpc
+            }
             Self::MoqEventFragmented
             | Self::MoqTrackBackpressure
+            | Self::MoqCreditExhausted
             | Self::RemoteReconciliation
+            | Self::RemoteReconnectDurationMicros
             | Self::MoqTransport
             | Self::RemoteConnection => IncidentClass::Transport,
             Self::TranscriptPrepareMicros
@@ -873,11 +900,16 @@ fn run(
     let mut previous_issue = None;
     let mut queue_lag = None::<u64>;
     let mut batch = Vec::with_capacity(BATCH_LIMIT);
+    let mut has_pending_activity = true;
     while !stop.requested.load(Ordering::Acquire) {
         let mut first = None;
         if diagnostic.is_empty() && capture.depth.load(Ordering::Relaxed) == 0 {
             let due = if history.is_some() {
-                next_prune.min(next_report)
+                if has_pending_activity {
+                    next_prune.min(next_report)
+                } else {
+                    next_prune
+                }
             } else {
                 next_open
             };
@@ -894,6 +926,7 @@ fn run(
         let depth = capture.depth.load(Ordering::Relaxed).min(QUEUE_LIMIT);
         batch.clear();
         let mut lost = 0;
+        let mut external_samples = false;
         for (sample, queued) in diagnostic
             .drain(..)
             .map(|sample| (sample, false))
@@ -906,6 +939,7 @@ fn run(
             .take(BATCH_LIMIT)
         {
             if queued {
+                external_samples = true;
                 capture.depth.fetch_sub(1, Ordering::Relaxed);
                 queue_lag = Some(
                     queue_lag
@@ -918,6 +952,14 @@ fn run(
                 continue;
             }
             batch.push(evidence.observe(sample));
+        }
+        if external_samples {
+            has_pending_activity = true;
+        }
+        let report_due = has_pending_activity && began >= next_report;
+        let prune_due = history.is_some() && began >= next_prune;
+        if history.is_some() && batch.is_empty() && !report_due && !prune_due {
+            continue;
         }
         let cancellation = Cancellation::default();
         {
@@ -932,36 +974,40 @@ fn run(
         }
         let deadline = began + TICK_DEADLINE;
         let guard = watchdog.arm(cancellation.clone(), deadline);
-        let report_due = began >= next_report;
         let mut recorded = false;
+        let mut published_report = false;
         let result = (|| -> Result<(), Error> {
             cancellation.enter(Phase::Operations, None, deadline)?;
             if history.is_none() && began >= next_open {
                 next_open = began + RETRY_INTERVAL;
                 history = Some(history::History::open(root, bytes, &identity, boot_ms)?);
                 next_report = began;
+                has_pending_activity = true;
             }
             let db = history.as_mut().ok_or(Error::Unavailable)?;
             cancellation.attach(&db.connection);
             cancellation.check(deadline)?;
             if began >= next_prune {
-                next_prune = began + REPORT_INTERVAL;
                 next_prune = began
                     + if db.prune(now)? {
                         PERIOD
                     } else {
-                        Duration::from_secs(60)
+                        IDLE_PRUNE_INTERVAL
                     };
             }
             cancellation.check(deadline)?;
-            let accepted = db.append(&batch)?;
-            recorded = true;
-            lost += (batch.len() - accepted) as u64;
-            if accepted < batch.len() {
-                evidence.0.clear();
+            if !batch.is_empty() {
+                let accepted = db.append(&batch)?;
+                recorded = true;
+                lost += (batch.len() - accepted) as u64;
+                if accepted < batch.len() {
+                    evidence.0.clear();
+                }
+            } else {
+                recorded = true;
             }
             cancellation.check(deadline)?;
-            if began >= next_report {
+            if has_pending_activity && began >= next_report {
                 let queue_dropped = capture.dropped.load(Ordering::Relaxed);
                 let dropped = queue_dropped
                     .saturating_add(history_drops)
@@ -972,6 +1018,8 @@ fn run(
                     .report
                     .write()
                     .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(report));
+                published_report = true;
+                has_pending_activity = false;
                 let mut observe = |metric, value| {
                     diagnostic.push(Sample {
                         at_ms: now,
@@ -1015,11 +1063,10 @@ fn run(
         {
             tracing::warn!(reason, "Operational analytics tick failed");
         }
-        let publication_due = report_due || began >= next_report;
-        if publication_due {
+        if published_report || report_due {
             next_report = began + REPORT_INTERVAL;
         }
-        if publication_due || issue != previous_issue {
+        if published_report || issue != previous_issue {
             diagnostic.push(Sample {
                 at_ms: now,
                 captured: began,
@@ -1048,7 +1095,8 @@ fn run(
             evidence.0.clear();
         }
         history_drops = history_drops.saturating_add(lost);
-        if !stop.requested.load(Ordering::Acquire) {
+        if !stop.requested.load(Ordering::Acquire) && (!batch.is_empty() || !diagnostic.is_empty())
+        {
             thread::park_timeout(PERIOD.saturating_sub(began.elapsed()));
         }
     }

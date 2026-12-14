@@ -51,7 +51,12 @@ const SESSIONS: usize = 1_200;
 const NOW: i64 = 1_000;
 const ADDED_SINCE_USAGE: &[&str] = &[
     "session_collection_page",
+    "session_collection_overflow",
     "session_attachment_reference",
+    "model_incident_rollup",
+    "model_incident_bucket",
+    "model_incident_point",
+    "model_incident_guidance_request",
     "usage_cell",
     "usage_cell_leaf",
     "usage_cell_sample",
@@ -590,11 +595,17 @@ fn strip_origin(path: &Path) {
 }
 
 fn v10_tables() -> impl Iterator<Item = TableDeclaration> {
-    target()
-        .tables()
-        .iter()
-        .copied()
-        .filter(|table| table.name != "coordination_work_archive")
+    target().tables().iter().copied().filter(|table| {
+        !matches!(
+            table.name,
+            "coordination_work_archive"
+                | "session_collection_overflow"
+                | "model_incident_rollup"
+                | "model_incident_bucket"
+                | "model_incident_point"
+                | "model_incident_guidance_request"
+        )
+    })
 }
 
 #[test]
@@ -630,7 +641,7 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     let after = dump(&path);
     assert_eq!(
         metadata_value(&after, "catalog_version"),
-        11u64.to_be_bytes()
+        12u64.to_be_bytes()
     );
     assert!(after["coordination_work_archive"].is_empty());
     assert!(after["coordination_work_archive_task_idx"].is_empty());
@@ -645,8 +656,8 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     ));
     assert_eq!(dump(&path), after);
     assert_eq!(run(&path).unwrap(), Outcome::Current);
-    let copy = versioned_copy(&path, 11);
-    let history_copy = versioned_copy(&history, 11);
+    let copy = versioned_copy(&path, 12);
+    let history_copy = versioned_copy(&history, 12);
     assert_eq!(dump(&copy), before);
     assert_eq!(dump(&history_copy), history_before);
     let history_after = dump(&history);
@@ -700,8 +711,8 @@ fn work_archive_upgrade_preserves_v10_rows_and_refuses_downgrade() {
     assert_eq!(dump(&restored), before);
     assert_eq!(dump(&restored_history), history_before);
     assert_eq!(std::fs::read(backup::marker(&restored)).unwrap(), marker);
-    assert!(!versioned_copy(&restored, 11).exists());
-    assert!(!versioned_copy(&restored_history, 11).exists());
+    assert!(!versioned_copy(&restored, 12).exists());
+    assert!(!versioned_copy(&restored_history, 12).exists());
     assert!(
         family() == upgraded,
         "restore changed the upgraded family or rollback copies"
@@ -1003,8 +1014,8 @@ fn transcript_catalog_upgrade_keeps_existing_sessions_tasks_and_messages() {
 #[test]
 fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 11);
-    assert_eq!(current.tables().len(), 73);
+    assert_eq!(current.version, 12);
+    assert_eq!(current.tables().len(), 78);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -1473,7 +1484,13 @@ fn transcript_predecessor(version: u64) -> Catalog {
                     !table.name.starts_with("session_diagnostic_")
                         && !matches!(
                             table.name,
-                            "session_collection_page" | "session_attachment_reference"
+                            "session_collection_page"
+                                | "session_collection_overflow"
+                                | "session_attachment_reference"
+                                | "model_incident_rollup"
+                                | "model_incident_bucket"
+                                | "model_incident_point"
+                                | "model_incident_guidance_request"
                         )
                         && (version == 8 || !table.name.starts_with("session_transcript_"))
                 })
@@ -2671,7 +2688,14 @@ fn v8_history_proof_recovers_stale_marker_from_verified_unversioned_original() {
                 | "coordination_work_archive"
                 | "coordination_work_archive_task_idx"
                 | "session_collection_page"
+                | "session_collection_overflow"
                 | "session_attachment_reference"
+                | "model_incident_rollup"
+                | "model_incident_bucket"
+                | "model_incident_point"
+                | "model_incident_point_group_time_idx"
+                | "model_incident_point_model_time_idx"
+                | "model_incident_guidance_request"
                 | "session_message_captured_idx"
                 | "credential_integration_created_idx"
         ) || name.starts_with("session_diagnostic_")
@@ -2918,7 +2942,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 73);
+    assert_eq!(names.len(), 78);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

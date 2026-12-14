@@ -83,6 +83,27 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_replacement_releases_observers_without_commits() {
+        let store = store();
+        let client = store.client();
+        let _index = SessionIndex::for_client(&client);
+        let baseline = client.observer_counts();
+        for _ in 0..1_000 {
+            let owner = ReadPipeline::for_client(&client);
+            let weak = Arc::downgrade(&owner);
+            assert_eq!(client.observer_counts().shutdown, baseline.shutdown + 1);
+            drop(owner);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(client.observer_counts().shutdown, baseline.shutdown);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while client.observer_counts() != baseline && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(client.observer_counts(), baseline);
+        }
+    }
+
+    #[test]
     fn pending_cache_charges_reserved_nested_slots() {
         let store = store();
         let service = Service::new(store.client());
@@ -356,7 +377,7 @@ mod tests {
         let queued = store.submit_background(|_| Ok(())).unwrap();
         let (settled, completion) = async_channel::bounded(1);
         let owner = store.client().downgrade();
-        store.observe_projections(move |tables, _, _, _| {
+        let _rebuild_observation = store.observe_projections(move |tables, _, _, _| {
             if tables.contains(&TranscriptRebuildTable::NAME)
                 && owner
                     .upgrade()
@@ -700,19 +721,23 @@ mod tests {
         let a = session::Id::new("ses_a").unwrap();
         let b = session::Id::new("ses_b").unwrap();
         let c = session::Id::new("ses_c").unwrap();
+        let d = session::Id::new("ses_d").unwrap();
+        let e = session::Id::new("ses_e").unwrap();
         let old = cache.slot(&a);
-        cache.admit(&a, &old, CACHE_BYTES);
+        cache.admit(&a, &old, MAX_ENTRY_BYTES);
         cache.invalidate(&HashSet::from(["ses_a".into()]), false);
         let current = cache.slot(&a);
-        cache.admit(&a, &current, CACHE_BYTES / 2);
+        cache.admit(&a, &current, MAX_ENTRY_BYTES);
         cache.admit(&a, &old, usize::MAX);
-        cache.admit(&b, &cache.slot(&b), CACHE_BYTES / 2);
+        cache.admit(&b, &cache.slot(&b), MAX_ENTRY_BYTES);
+        cache.admit(&d, &cache.slot(&d), MAX_ENTRY_BYTES);
+        cache.admit(&e, &cache.slot(&e), MAX_ENTRY_BYTES);
         assert!(Arc::ptr_eq(&current, &cache.slot(&a)));
         cache.admit(&c, &cache.slot(&c), 1);
         let entries = cache.entries.load_full();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 4);
         assert!(!entries.contains_key(&b));
-        assert_eq!(entries[&a].1, CACHE_BYTES / 2);
+        assert_eq!(entries[&a].1, MAX_ENTRY_BYTES);
         assert_eq!(entries[&c].1, 1);
         cache.admit(&b, &cache.slot(&b), usize::MAX);
         assert!(!cache.entries.load().contains_key(&b));
@@ -1345,6 +1370,232 @@ mod tests {
         assert!(!pipeline.state.dirty.lock().unwrap().active);
         assert!(matches!(pipeline.sync().await, Err(Error::Closed)));
     }
+
+    #[compio::test]
+    async fn fair_warming_resumes_across_budgeted_passes_without_starving_later_sessions() {
+        let store = store();
+        let ids = (0..12)
+            .map(|index| session::Id::new(format!("ses_{index:02}")).unwrap())
+            .collect::<Vec<_>>();
+        store
+            .submit({
+                let ids = ids.clone();
+                move |tx| {
+                    for id in &ids {
+                        SessionTable::insert(
+                            tx,
+                            &crate::test_support::record(id.as_lossless().as_str().unwrap()),
+                        )?;
+                        for position in 0..8 {
+                            TodoTable::insert(
+                                tx,
+                                &rows::Todo {
+                                    session_id: id.as_lossless().clone(),
+                                    content: format!("item-{position}").into(),
+                                    status: "pending".into(),
+                                    priority: "medium".into(),
+                                    position,
+                                    time_created: 1,
+                                    time_updated: 1,
+                                },
+                            )?;
+                        }
+                    }
+                    Ok(())
+                }
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
+        for id in &ids {
+            cache.slot(id);
+        }
+        let all_keys = ids
+            .iter()
+            .map(|id| id.as_lossless().clone())
+            .collect::<HashSet<_>>();
+        cache.invalidate(&all_keys, false);
+
+        let first = cache.warm_with_budget(&store.client(), Collection::Todos, 32);
+        assert!(
+            first.has_more,
+            "first pass should hit budget and request continuation"
+        );
+        assert!(
+            first.made_progress,
+            "first pass should warm at least one session"
+        );
+        let warmed_after_first = ids
+            .iter()
+            .filter(|id| cache.slot(id).value.is_initialized())
+            .count();
+        assert!(
+            warmed_after_first > 0 && warmed_after_first < ids.len(),
+            "expected partial progress on first pass, got {warmed_after_first}"
+        );
+
+        let mut passes = 1usize;
+        let mut status = first;
+        while status.has_more {
+            passes += 1;
+            assert!(
+                passes <= 20,
+                "warming did not converge across continuations"
+            );
+            status = cache.warm_with_budget(&store.client(), Collection::Todos, 32);
+        }
+        for id in &ids {
+            let slot = cache.slot(id);
+            assert!(
+                slot.value.is_initialized(),
+                "session {} was starved during warming",
+                id.as_lossless().as_str().unwrap()
+            );
+            assert_eq!(slot.value.get().unwrap().len(), 8);
+        }
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn invalidate_preserves_last_access_so_cold_entries_do_not_evict_hot_sessions() {
+        let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
+        let cold = session::Id::new("ses_cold").unwrap();
+        let hot = session::Id::new("ses_hot").unwrap();
+        let cold_slot = cache.slot(&cold);
+        let cold_ts = cold_slot.last_access.load(Ordering::Relaxed);
+        let hot_slot = cache.slot(&hot);
+        let hot_ts = hot_slot.last_access.load(Ordering::Relaxed);
+        assert!(hot_ts > cold_ts);
+
+        cache.invalidate(&HashSet::from(["ses_cold".into()]), false);
+        let invalidated_cold = &cache.entries.load_full()[&cold].0;
+        assert_eq!(
+            invalidated_cold.last_access.load(Ordering::Relaxed),
+            cold_ts
+        );
+        assert!(invalidated_cold.last_access.load(Ordering::Relaxed) < hot_ts);
+
+        // Fill remaining capacity up to CACHE_CAPACITY; the next insertion must evict `cold`, not `hot`.
+        for index in 0..(CACHE_CAPACITY - 2) {
+            let filler = session::Id::new(format!("ses_fill_{index:02}")).unwrap();
+            cache.slot(&filler);
+        }
+        let overflow = session::Id::new("ses_overflow").unwrap();
+        cache.slot(&overflow);
+        let entries = cache.entries.load_full();
+        assert!(
+            !entries.contains_key(&cold),
+            "cold invalidated entry should be evicted first"
+        );
+        assert!(
+            entries.contains_key(&hot),
+            "hot session should survive eviction"
+        );
+    }
+
+    #[test]
+    fn single_oversized_entry_cannot_evict_cached_sessions() {
+        let cache = Cache::new(Service::todos_in, |rows| rows.len() * size_of::<Todo>());
+        let a = session::Id::new("ses_a").unwrap();
+        let b = session::Id::new("ses_b").unwrap();
+        let giant = session::Id::new("ses_giant").unwrap();
+        cache.admit(&a, &cache.slot(&a), MAX_WARM_BYTES);
+        cache.admit(&b, &cache.slot(&b), MAX_WARM_BYTES);
+        cache.admit(&giant, &cache.slot(&giant), MAX_ENTRY_BYTES + 1);
+        let entries = cache.entries.load_full();
+        assert!(!entries.contains_key(&giant));
+        assert!(entries.contains_key(&a));
+        assert!(entries.contains_key(&b));
+    }
+
+    #[compio::test]
+    async fn diagnostic_table_writes_invalidate_only_their_owning_session() {
+        use ycoding_store::resources::DiagnosticRequest;
+        use ycoding_store::session::DiagnosticMessage;
+
+        let store = store();
+        store
+            .submit(|tx| SessionTable::insert(tx, &crate::test_support::record("ses_two")))
+            .unwrap()
+            .await
+            .unwrap();
+        let client = store.client();
+        let pipeline = ReadPipeline::for_client(&client);
+        let one = session::Id::new("ses_one").unwrap();
+        let two = session::Id::new("ses_two").unwrap();
+
+        let one_cur_before = pipeline.current_diagnostics(&client, &one).unwrap();
+        let one_step_before = pipeline.step_diagnostics(&client, &one).unwrap();
+        let two_cur_before = pipeline.current_diagnostics(&client, &two).unwrap();
+        let two_step_before = pipeline.step_diagnostics(&client, &two).unwrap();
+
+        let model_ref = Document::from_domain(
+            &model::Ref::decode(&parse_json(r#"{"id":"model","providerID":"test"}"#).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        store
+            .submit(move |tx| {
+                DiagnosticRequestTable::put(
+                    tx,
+                    &DiagnosticRequest {
+                        id: "req_diag_1".into(),
+                        session_id: "ses_one".into(),
+                        request: 1,
+                        step: 1,
+                        assistant_message_id: None,
+                        model: model_ref,
+                        timing: None,
+                        cost: None,
+                        invalidation: "none".into(),
+                        namespace: "ns".into(),
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let one_cur_after_req = pipeline.current_diagnostics(&client, &one).unwrap();
+        let one_step_after_req = pipeline.step_diagnostics(&client, &one).unwrap();
+        let two_cur_after_req = pipeline.current_diagnostics(&client, &two).unwrap();
+        let two_step_after_req = pipeline.step_diagnostics(&client, &two).unwrap();
+        assert!(!Arc::ptr_eq(&one_cur_before, &one_cur_after_req));
+        assert!(!Arc::ptr_eq(&one_step_before, &one_step_after_req));
+        assert!(Arc::ptr_eq(&two_cur_before, &two_cur_after_req));
+        assert!(Arc::ptr_eq(&two_step_before, &two_step_after_req));
+
+        store
+            .submit(|tx| {
+                DiagnosticMessageTable::put(
+                    tx,
+                    &DiagnosticMessage {
+                        id: "msg_diag_1".into(),
+                        session_id: "ses_one".into(),
+                        seq: 1,
+                        measured: None,
+                        compaction: None,
+                        completed: 0,
+                        legacy: 0,
+                        skill_status: 0,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let one_cur_after_msg = pipeline.current_diagnostics(&client, &one).unwrap();
+        let one_step_after_msg = pipeline.step_diagnostics(&client, &one).unwrap();
+        let two_cur_after_msg = pipeline.current_diagnostics(&client, &two).unwrap();
+        let two_step_after_msg = pipeline.step_diagnostics(&client, &two).unwrap();
+        assert!(!Arc::ptr_eq(&one_cur_after_req, &one_cur_after_msg));
+        assert!(!Arc::ptr_eq(&one_step_after_req, &one_step_after_msg));
+        assert!(Arc::ptr_eq(&two_cur_before, &two_cur_after_msg));
+        assert!(Arc::ptr_eq(&two_step_before, &two_step_after_msg));
+        store.shutdown().unwrap();
+    }
 }
 use super::{
     diagnostics::{self, StepDiagnostics},
@@ -1389,6 +1640,8 @@ type Cached<T> = HashMap<session::Id, (Arc<CacheEntry<T>>, usize)>;
 
 pub struct ReadPipeline {
     state: Arc<State>,
+    _projection_observation: ycoding_store::ProjectionObservation,
+    _shutdown_observation: ycoding_store::ShutdownObservation,
 }
 
 struct State {
@@ -1558,12 +1811,30 @@ impl Owners {
 
 const MAX_WARM_BYTES: usize = 256 * 1024;
 const CACHE_BYTES: usize = CACHE_CAPACITY * MAX_WARM_BYTES;
+const MAX_ENTRY_BYTES: usize = CACHE_BYTES / 4;
+const WARM_PASS_WORK_BUDGET: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WarmPass {
+    pub(super) has_more: bool,
+    pub(super) made_progress: bool,
+}
+
+impl WarmPass {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            has_more: self.has_more || other.has_more,
+            made_progress: self.made_progress || other.made_progress,
+        }
+    }
+}
 
 type Loader<T> = dyn Fn(&Snapshot, &session::Id) -> Result<T, Error> + Send + Sync;
 
 struct Cache<T> {
     entries: ArcSwap<Cached<T>>,
     clock: AtomicU64,
+    warm_cursor: Mutex<Option<session::Id>>,
     load: Box<Loader<T>>,
     weight: fn(&T) -> usize,
 }
@@ -1583,17 +1854,22 @@ impl<T: Send + Sync + 'static> Cache<T> {
         Arc::new(Self {
             entries: ArcSwap::default(),
             clock: AtomicU64::default(),
+            warm_cursor: Mutex::default(),
             load: Box::new(load),
             weight,
         })
     }
 
     fn vacant(&self, warm: bool) -> Arc<CacheEntry<T>> {
+        self.vacant_at(warm, self.clock.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn vacant_at(&self, warm: bool, last_access: u64) -> Arc<CacheEntry<T>> {
         Arc::new(CacheEntry {
             value: OnceCell::new(),
             dispatch: async_lock::Mutex::new(()),
             warm: AtomicBool::new(warm),
-            last_access: AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed)),
+            last_access: AtomicU64::new(last_access),
         })
     }
 
@@ -1638,12 +1914,13 @@ impl<T: Send + Sync + 'static> Cache<T> {
         }
         self.entries.rcu(|current| {
             let mut next = None;
-            for id in current
-                .keys()
-                .filter(|id| all || keys.contains(id.as_lossless()))
+            for (id, (entry, _)) in current
+                .iter()
+                .filter(|(id, _)| all || keys.contains(id.as_lossless()))
             {
+                let last_access = entry.last_access.load(Ordering::Relaxed);
                 next.get_or_insert_with(|| current.as_ref().clone())
-                    .insert(id.clone(), (self.vacant(true), 0));
+                    .insert(id.clone(), (self.vacant_at(true, last_access), 0));
             }
             next.map_or_else(|| current.clone(), Arc::new)
         });
@@ -1653,7 +1930,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
         operations::record(
             Metric::SessionViewCachedBytes,
             bytes as u64,
-            if bytes <= CACHE_BYTES {
+            if bytes <= MAX_ENTRY_BYTES {
                 Outcome::Ok
             } else {
                 Outcome::Busy
@@ -1667,7 +1944,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
                 return current.clone();
             }
             let mut next = current.as_ref().clone();
-            if bytes > CACHE_BYTES {
+            if bytes > MAX_ENTRY_BYTES {
                 next.remove(id);
                 return Arc::new(next);
             }
@@ -1695,39 +1972,126 @@ impl<T: Send + Sync + 'static> Cache<T> {
         });
     }
 
-    fn warm(&self, client: &Client, collection: Collection) {
+    fn warm(&self, client: &Client, collection: Collection) -> WarmPass {
+        self.warm_with_budget(client, collection, WARM_PASS_WORK_BUDGET)
+    }
+
+    fn warm_with_budget(&self, client: &Client, collection: Collection, budget: usize) -> WarmPass {
         let entries = self.entries.load_full();
-        if !entries
-            .values()
-            .any(|(entry, _)| entry.warm.load(Ordering::Relaxed))
-        {
-            return;
+        let mut candidates = entries
+            .iter()
+            .filter(|(_, (entry, _))| entry.warm.load(Ordering::Relaxed))
+            .map(|(id, (entry, _))| (id.clone(), entry.clone()))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            *self
+                .warm_cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            return WarmPass::default();
         }
-        let statement = client.read_statement(256);
-        for (id, (entry, _)) in entries.iter() {
-            if entry.warm.swap(false, Ordering::Relaxed)
-                && let Some(_guard) = entry.dispatch.try_lock()
-            {
-                let _ = entry
-                    .value
-                    .get_or_try_init(|| async {
-                        let snapshot = statement.client().snapshot().map_err(|_| ())?;
-                        if !collection
-                            .warmable(&snapshot, id.as_lossless(), MAX_WARM_BYTES)
-                            .map_err(|_| ())?
-                        {
-                            return Err(());
-                        }
-                        let rows = (self.load)(&snapshot, id).map_err(|_| ())?;
-                        let bytes = (self.weight)(&rows);
-                        if bytes > MAX_WARM_BYTES {
-                            return Err(());
-                        }
-                        self.admit(id, entry, bytes);
-                        Ok(Arc::new(rows))
-                    })
-                    .now_or_never();
+        candidates.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let start = {
+            let cursor = self
+                .warm_cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match cursor.as_ref() {
+                Some(last) => match candidates.binary_search_by(|(id, _)| id.cmp(last)) {
+                    Ok(index) => (index + 1) % candidates.len(),
+                    Err(index) => index % candidates.len(),
+                },
+                None => 0,
             }
+        };
+        candidates.rotate_left(start);
+        let statement = client.read_statement(budget);
+        let mut last_processed = None;
+        let mut has_more = false;
+        let mut made_progress = false;
+        for (index, (id, entry)) in candidates.iter().enumerate() {
+            if statement.usage().work >= budget {
+                has_more = true;
+                break;
+            }
+            let Some(_guard) = entry.dispatch.try_lock() else {
+                has_more = true;
+                continue;
+            };
+            if !entry.warm.load(Ordering::Relaxed) {
+                continue;
+            }
+            if entry.value.is_initialized() {
+                entry.warm.store(false, Ordering::Relaxed);
+                last_processed = Some(id.clone());
+                made_progress = true;
+                continue;
+            }
+            let work_before = statement.usage().work;
+            let outcome = entry
+                .value
+                .get_or_try_init(|| async {
+                    let snapshot = statement.client().snapshot()?;
+                    if !collection.warmable(&snapshot, id.as_lossless(), MAX_WARM_BYTES)? {
+                        return Err(Error::Domain {
+                            kind: "warm_skipped",
+                            message: "not warmable",
+                        });
+                    }
+                    let rows = (self.load)(&snapshot, id)?;
+                    let bytes = (self.weight)(&rows);
+                    if bytes > MAX_WARM_BYTES {
+                        return Err(Error::Domain {
+                            kind: "warm_skipped",
+                            message: "exceeds warm byte cap",
+                        });
+                    }
+                    self.admit(id, entry, bytes);
+                    Ok(Arc::new(rows))
+                })
+                .now_or_never();
+            match outcome {
+                Some(Ok(_))
+                | Some(Err(Error::Domain {
+                    kind: "warm_skipped",
+                    ..
+                })) => {
+                    entry.warm.store(false, Ordering::Relaxed);
+                    last_processed = Some(id.clone());
+                    made_progress = true;
+                }
+                Some(Err(Error::Rejected(_))) => {
+                    let spent = statement.usage().work.saturating_sub(work_before);
+                    if !made_progress && spent >= budget {
+                        entry.warm.store(false, Ordering::Relaxed);
+                        last_processed = Some(id.clone());
+                        made_progress = true;
+                        has_more = index + 1 < candidates.len();
+                    } else {
+                        has_more = true;
+                    }
+                    break;
+                }
+                Some(Err(Error::SnapshotLimit)) => {
+                    has_more = true;
+                    break;
+                }
+                Some(Err(_)) | None => {
+                    entry.warm.store(false, Ordering::Relaxed);
+                    last_processed = Some(id.clone());
+                    made_progress = true;
+                }
+            }
+        }
+        if let Some(last) = last_processed {
+            *self
+                .warm_cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(last);
+        }
+        WarmPass {
+            has_more,
+            made_progress,
         }
     }
 
@@ -1828,6 +2192,7 @@ pub(super) async fn read_rows<T: Send + 'static>(
 
 impl ReadPipeline {
     pub fn for_client(client: &Client) -> Arc<Self> {
+        let skills = super::skill_status::Prepared::loader(client);
         static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
         let mut registry = REGISTRY
             .get_or_init(Mutex::default)
@@ -1903,100 +2268,103 @@ impl ReadPipeline {
                 |snapshot, id| diagnostics::read(snapshot, id, None),
                 diagnostics::weight,
             ),
-            skills: Cache::new(
-                super::skill_status::Prepared::loader(client),
-                super::skill_status::Prepared::weight,
-            ),
+            skills: Cache::new(skills, super::skill_status::Prepared::weight),
             accounts: Cache::new(Accounts::load, Accounts::weight),
             accounts_observed: AtomicU64::new(client.projection_position()),
             transcript_cache: super::transcript::Cache::default(),
         });
         let observer = Arc::downgrade(&state);
-        client.observe_projections(move |tables, keys, _, position| {
-            let Some(state) = observer.upgrade() else {
-                return false;
-            };
-            state.transcript_cache.observe(position, tables, keys);
-            if tables.iter().any(|table| {
-                matches!(
-                    *table,
-                    SessionTable::NAME
-                        | ycoding_store::project::ProjectTable::NAME
-                        | ycoding_store::project::DirectoryTable::NAME
-                )
-            }) {
-                let revision = state
-                    .index
-                    .snapshot()
-                    .map_or(u64::MAX, |snapshot| snapshot.projects.paths_revision);
-                if state.paths_revision.swap(revision, Ordering::AcqRel) != revision {
-                    state.request_directories();
-                }
-            }
-            state.invalidate_queries(tables, keys);
-            state.accounts_observed.store(position, Ordering::Release);
-            if tables.iter().any(|name| {
-                matches!(
-                    *name,
-                    TranscriptRebuildTable::NAME | TranscriptRetirementTable::NAME
-                )
-            }) {
-                state.schedule_transcript_maintenance();
-            }
-            let readiness = tables.contains(&ViewTable::NAME)
-                || tables.contains(&FactTable::NAME)
-                || tables.contains(&BackfillTable::NAME)
-                || keys.iter().any(|(table, primary)| {
-                    *table == CursorTable::NAME
-                        && first_string(primary)
-                            .and_then(|name| name.to_utf8().ok())
-                            .is_none_or(|name| {
-                                matches!(
-                                    name.as_str(),
-                                    ycoding_store::workspace_view::CONSUMER | "usage_fact.retired"
-                                )
-                            })
-                });
-            if readiness
-                || tables
-                    .iter()
-                    .any(|name| matches!(*name, PendingTable::NAME | TodoTable::NAME))
-            {
-                let mut changes = Changes {
-                    readiness,
-                    views: Keys::default(),
+        let projection_observation =
+            client.observe_projections(move |tables, keys, _, position| {
+                let Some(state) = observer.upgrade() else {
+                    return false;
                 };
-                changes.views.observe(ViewTable::NAME, tables, keys);
-                if tables.contains(&TodoTable::NAME) {
-                    let mut owners = Owners::default();
-                    owners.observe(TodoTable::NAME, keys);
-                    state.todos.invalidate(&owners.ids, owners.all);
-                }
-                if tables.contains(&PendingTable::NAME) {
-                    let mut owners = Owners::default();
-                    owners.observe(ycoding_store::session::collection::PENDING_ORDER, keys);
-                    state.pending.invalidate(&owners.ids, owners.all);
-                }
-                state.enqueue(|batch, generation| {
-                    if readiness {
-                        state.workspace_gen.store(generation, Ordering::Release);
+                state.transcript_cache.observe(position, tables, keys);
+                if tables.iter().any(|table| {
+                    matches!(
+                        *table,
+                        SessionTable::NAME
+                            | ycoding_store::project::ProjectTable::NAME
+                            | ycoding_store::project::DirectoryTable::NAME
+                    )
+                }) {
+                    let revision = state
+                        .index
+                        .snapshot()
+                        .map_or(u64::MAX, |snapshot| snapshot.projects.paths_revision);
+                    if state.paths_revision.swap(revision, Ordering::AcqRel) != revision {
+                        state.request_directories();
                     }
-                    changes.merge_into(batch);
-                });
-            }
-            true
-        });
+                }
+                state.invalidate_queries(tables, keys);
+                state.accounts_observed.store(position, Ordering::Release);
+                if tables.iter().any(|name| {
+                    matches!(
+                        *name,
+                        TranscriptRebuildTable::NAME | TranscriptRetirementTable::NAME
+                    )
+                }) {
+                    state.schedule_transcript_maintenance();
+                }
+                let readiness = tables.contains(&ViewTable::NAME)
+                    || tables.contains(&FactTable::NAME)
+                    || tables.contains(&BackfillTable::NAME)
+                    || keys.iter().any(|(table, primary)| {
+                        *table == CursorTable::NAME
+                            && first_string(primary)
+                                .and_then(|name| name.to_utf8().ok())
+                                .is_none_or(|name| {
+                                    matches!(
+                                        name.as_str(),
+                                        ycoding_store::workspace_view::CONSUMER
+                                            | "usage_fact.retired"
+                                    )
+                                })
+                    });
+                if readiness
+                    || tables
+                        .iter()
+                        .any(|name| matches!(*name, PendingTable::NAME | TodoTable::NAME))
+                {
+                    let mut changes = Changes {
+                        readiness,
+                        views: Keys::default(),
+                    };
+                    changes.views.observe(ViewTable::NAME, tables, keys);
+                    if tables.contains(&TodoTable::NAME) {
+                        let mut owners = Owners::default();
+                        owners.observe(TodoTable::NAME, keys);
+                        state.todos.invalidate(&owners.ids, owners.all);
+                    }
+                    if tables.contains(&PendingTable::NAME) {
+                        let mut owners = Owners::default();
+                        owners.observe(ycoding_store::session::collection::PENDING_ORDER, keys);
+                        state.pending.invalidate(&owners.ids, owners.all);
+                    }
+                    state.enqueue(|batch, generation| {
+                        if readiness {
+                            state.workspace_gen.store(generation, Ordering::Release);
+                        }
+                        changes.merge_into(batch);
+                    });
+                }
+                true
+            });
         state
             .transcript_cache
             .observe(client.projection_position(), &[], &[]);
         let observer = Arc::downgrade(&state);
-        client.observe_shutdown(move || {
+        let shutdown_observation = client.observe_shutdown(move || {
             if let Some(state) = observer.upgrade() {
                 state.stop();
             }
         });
         state.dispatch();
-        let pipeline = Arc::new(Self { state });
+        let pipeline = Arc::new(Self {
+            state,
+            _projection_observation: projection_observation,
+            _shutdown_observation: shutdown_observation,
+        });
         registry.push((client.downgrade(), Arc::downgrade(&pipeline)));
         pipeline
     }
@@ -2203,12 +2571,12 @@ impl State {
                 self.accounts.invalidate(&reset, false);
             }
         } else if tables.contains(&DiagnosticRequestTable::NAME) {
-            owners.all = true;
+            owners.observe("session_diagnostic_request_step_idx", keys);
         }
         if tables.contains(&MessageTable::NAME) {
             owners.observe("session_message_session_seq_idx", keys);
         } else if tables.contains(&DiagnosticMessageTable::NAME) {
-            owners.all = true;
+            owners.observe(ycoding_store::DIAGNOSTIC_MESSAGE_OWNER_KEY, keys);
         }
         for table in [SessionTable::NAME, UsageTable::NAME] {
             if tables.contains(&table) {
@@ -2280,7 +2648,7 @@ impl State {
         }
     }
 
-    fn stage_generation(&self, changes: Changes, generation: u64) {
+    fn stage_generation(&self, changes: Changes, generation: u64) -> WarmPass {
         #[cfg(test)]
         if let Some(hook) = self.before_read.lock().unwrap().take() {
             hook();
@@ -2288,20 +2656,20 @@ impl State {
         let recovery = self.index.staging_during_recovery();
         let Some(client) = self.client.upgrade() else {
             self.stop();
-            return;
+            return WarmPass::default();
         };
         let snapshot = match client.snapshot() {
             Ok(snapshot) => snapshot,
             Err(Error::Closed | Error::WriterFenced) => {
                 self.stop();
-                return;
+                return WarmPass::default();
             }
             Err(error) => {
                 let mut dirty = self.dirty.lock().unwrap_or_else(PoisonError::into_inner);
                 changes.merge_into(&mut dirty.changes);
                 drop(dirty);
                 self.fail(generation, error);
-                return;
+                return WarmPass::default();
             }
         };
         if let Some(workspaces) = self.stage(&snapshot, changes, generation) {
@@ -2309,12 +2677,29 @@ impl State {
         }
         drop(snapshot);
         drop(recovery);
-        if !self.index.is_degraded() {
-            self.pending.warm(&client, Collection::Pending);
-            self.todos.warm(&client, Collection::Todos);
-        }
+        let warm = if !self.index.is_degraded() {
+            self.pending
+                .warm(&client, Collection::Pending)
+                .merge(self.todos.warm(&client, Collection::Todos))
+        } else {
+            WarmPass::default()
+        };
         self.staged_gen.store(generation, Ordering::Release);
         self.ready_wait.wake_all();
+        warm
+    }
+
+    fn warm_continuation(&self) -> WarmPass {
+        let Some(client) = self.client.upgrade() else {
+            self.stop();
+            return WarmPass::default();
+        };
+        if self.index.is_degraded() {
+            return WarmPass::default();
+        }
+        self.pending
+            .warm(&client, Collection::Pending)
+            .merge(self.todos.warm(&client, Collection::Todos))
     }
 
     fn fail(&self, generation: u64, error: Error) {

@@ -2197,7 +2197,8 @@ fn queue_counter(store: &ReportStore) -> Arc<AtomicUsize> {
             if matches!(change, PresentationChange::Queued) {
                 observed.fetch_add(1, Ordering::SeqCst);
             }
-        });
+        })
+        .detach();
     queued
 }
 

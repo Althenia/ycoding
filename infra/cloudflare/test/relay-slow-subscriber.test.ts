@@ -272,3 +272,27 @@ test("a tracks browser that stalls past half the delivery timeout receives TOO_F
     expect(d.closed).toEqual([])
   })
 })
+
+test("slow legacy recipient isolation closes with retryable 1013 instead of terminal 1002", async () => {
+  const h = await harness({ start: 0 })
+  const receive = crediting(h)
+  const agent = await h.attach("agent", "agent")
+  const slow = await h.attach("slow")
+  h.request(slow)
+  await h.send("slow")
+  const dispatch = receive(agent, "agent").flatMap((entry) => entry.decisions).find((entry) => entry.type === "dispatch")
+  if (dispatch?.type !== "dispatch") throw new Error("Missing dispatch")
+  agent.enqueue(h.result(dispatch), 512, h.now())
+  await h.send("agent")
+  h.receive("slow")
+
+  for (let time = 5; time <= defaultBudgets.deliveryTimeoutMs * 2; time += 5) {
+    h.at(time)
+    agent.advance(time)
+    await h.send("agent")
+    h.relay.sweep()
+    receive(agent, "agent")
+  }
+
+  expect(h.close).toEqual([{ id: "slow", code: 1013, reason: "LIMIT:slow-recipient" }])
+})

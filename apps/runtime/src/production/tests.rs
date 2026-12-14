@@ -4554,7 +4554,7 @@ mod shell_retry {
                 .finish(),
         );
         let (settled, done) = async_channel::bounded(1);
-        f.store.observe_projections(move |tables, _, _, _| {
+        let _observation = f.store.observe_projections(move |tables, _, _, _| {
             if tables.contains(&ShellTable::NAME) {
                 let _ = settled.try_send(());
             }
@@ -4591,7 +4591,7 @@ mod shell_retry {
         let (started, first) = async_channel::bounded(1);
         let (release, gate) = std::sync::mpsc::channel();
         let gate = Mutex::new(gate);
-        f.store.observe_projections(move |tables, _, _, _| {
+        let _observation = f.store.observe_projections(move |tables, _, _, _| {
             if !tables.contains(&ShellTable::NAME) {
                 return true;
             }

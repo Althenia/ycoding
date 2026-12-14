@@ -1079,13 +1079,23 @@ fn run_bootstrap(
     let (body, cleanup) = match attached {
         Ok(()) => {
             let joined = crate::ProductionOwner::scope_with_parent(runtime, parent, |owner| {
-                let body = runtime.block_on(run_hosted(
-                    &owner,
-                    config,
-                    store.client(),
-                    managed.as_mut(),
-                    started,
-                ));
+                let heartbeat = managed
+                    .as_ref()
+                    .and_then(|managed| managed.reactor.as_ref())
+                    .map(|(heartbeat, _)| heartbeat.clone());
+                let hosted = run_hosted(&owner, config, store.client(), managed.as_mut(), started);
+                let body = if let Some(heartbeat) = heartbeat {
+                    let active = heartbeat.clone();
+                    let idle = heartbeat;
+                    ycoding_core::exec::drive_runtime_with_heartbeat(
+                        runtime,
+                        hosted,
+                        move || active.beat(),
+                        move || idle.idle(),
+                    )
+                } else {
+                    runtime.block_on(hosted)
+                };
                 // The owner scope joins its thread outside `block_on`, where the main
                 // reactor cannot beat; shutdown is already under the deadline.
                 if let Some(managed) = managed.as_mut() {
@@ -1248,36 +1258,30 @@ struct ManagedLaunch {
     control: Option<Arc<crate::health::Control>>,
     stop: Arc<WaitQueue>,
     stopped: see::sync::Receiver<bool>,
-    signals: Option<TaskHandle<io::Result<()>>>,
+    signals: Option<TaskHandle<(io::Result<()>, Option<Signals>)>>,
     watcher: Option<TaskHandle<()>>,
     liveness: Option<crate::liveness::Supervisor>,
-    reactor: Option<(TaskHandle<()>, crate::liveness::ProbeGuard)>,
+    reactor: Option<(Arc<crate::liveness::Heartbeat>, crate::liveness::ProbeGuard)>,
     _election: std::fs::File,
 }
 
-const REACTOR_HEARTBEAT: Duration = Duration::from_millis(500);
 /// A retiring owner may take its whole shutdown deadline before the OS releases its election
 /// lease, so admission waits past that deadline instead of failing while it still retires.
 const RETIRING_OWNER_WAIT: Duration =
     Duration::from_secs(crate::liveness::SHUTDOWN_DEADLINE.as_secs() + 15);
 const CONNECTOR_STOP: Duration = Duration::from_secs(10);
 
-/// Beats from the main runtime, which serves health, stop and every connection, so a wedged
-/// main reactor is visible to the liveness supervisor.
-fn reactor_heartbeat() -> (TaskHandle<()>, crate::liveness::ProbeGuard) {
+/// Tracks main runtime poll progress without a periodic wake timer: the reactor marks itself
+/// active on poll entry and idle before parking, so a wedged poll stalls while idle parks quietly.
+fn reactor_heartbeat() -> (Arc<crate::liveness::Heartbeat>, crate::liveness::ProbeGuard) {
     let heartbeat = crate::liveness::Heartbeat::new();
-    let beating = heartbeat.clone();
-    let task = ycoding_core::exec::spawn_local(async move {
-        loop {
-            beating.beat();
-            ycoding_core::exec::sleep_local(REACTOR_HEARTBEAT).await;
-        }
-    });
+    heartbeat.idle();
+    let probed = heartbeat.clone();
     let probe = crate::liveness::register_probe(
         "main_reactor",
-        Arc::new(move |bound| heartbeat.stalled(bound).then_some("reactor_stalled")),
+        Arc::new(move |bound| probed.stalled(bound).then_some("reactor_stalled")),
     );
-    (task, probe)
+    (heartbeat, probe)
 }
 
 fn service_lease_path(config: &LaunchConfig) -> PathBuf {
@@ -1415,11 +1419,11 @@ impl ManagedLaunch {
         let signal_stop = stop.clone();
         let signal_deadline = deadline.clone();
         let signals = ycoding_core::exec::spawn(async move {
-            wait_for_shutdown(Mode::Service, signal_stop, signals).await;
+            let pending = wait_for_shutdown(Mode::Service, signal_stop, signals).await;
             signal_deadline.arm();
             let result = signal_state.stopping();
             let _ = halted.send_replace(true);
-            result
+            (result, pending)
         });
         Ok(Some(Self {
             identity,
@@ -1546,7 +1550,7 @@ impl ManagedLaunch {
         self.stop.wake();
         let signals = match self.signals.take() {
             Some(signals) => match signals.await {
-                Ok(result) => result.map_err(LaunchError::from),
+                Ok((result, _pending)) => result.map_err(LaunchError::from),
                 Err(error) => Err(io::Error::other(error).into()),
             },
             None => Ok(()),
@@ -1658,7 +1662,7 @@ async fn serve_until_stopped(
         }
     };
 
-    shutdown.await;
+    let _pending = shutdown.await;
     crate::liveness::Deadline::process().arm();
     drop(control);
     let remote = stop_connector(connector).await;
@@ -1770,7 +1774,11 @@ fn shutdown_signals() -> io::Result<Signals> {
     })
 }
 
-async fn wait_for_shutdown(mode: Mode, stop: Arc<WaitQueue>, signals: Signals) {
+async fn wait_for_shutdown(
+    mode: Mode,
+    stop: Arc<WaitQueue>,
+    mut signals: Signals,
+) -> Option<Signals> {
     let stdin_closed = async {
         if mode != Mode::Stdio {
             std::future::pending::<()>().await;
@@ -1792,13 +1800,13 @@ async fn wait_for_shutdown(mode: Mode, stop: Arc<WaitQueue>, signals: Signals) {
         });
         let _ = receiver.await;
     };
-    let mut signal = std::pin::pin!(signals.triggered.fuse());
+    let mut signal = std::pin::pin!((&mut signals.triggered).fuse());
     let mut stop_wait = std::pin::pin!(stop.wait().fuse());
     let mut stdin_wait = std::pin::pin!(stdin_closed.fuse());
     futures_util::select! {
-        _ = signal => {}
-        _ = stop_wait => {}
-        _ = stdin_wait => {}
+        _ = signal => None,
+        _ = stop_wait => Some(signals),
+        _ = stdin_wait => Some(signals),
     }
 }
 
@@ -1902,8 +1910,51 @@ impl Registration {
 
 fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) -> TaskHandle<()> {
     ycoding_core::exec::spawn(async move {
+        let source = registration.clone();
+        let mut subscription = ycoding_core::exec::spawn_blocking(move || {
+            let watch_path = source
+                .file
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .and_then(|parent| source.file.file_name().map(|name| parent.join(name)))
+                .unwrap_or_else(|| source.file.clone());
+            let watcher = ycoding_core::platform::filesystem::watcher::Service::new(true);
+            watcher
+                .subscribe(ycoding_core::platform::filesystem::watcher::Input {
+                    path: watch_path,
+                    kind: ycoding_core::platform::filesystem::watcher::Kind::File,
+                    ignore: Vec::new(),
+                })
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        let initial = registration.clone();
+        if matches!(
+            ycoding_core::exec::spawn_blocking(move || initial.owns()).await,
+            Ok(false)
+        ) {
+            stop.wake();
+            return;
+        }
         loop {
-            ycoding_core::exec::sleep(Duration::from_secs(5)).await;
+            if let Some(sub) = subscription.as_mut() {
+                let drop_sub = {
+                    let mut event = std::pin::pin!(sub.recv().fuse());
+                    let mut fallback =
+                        std::pin::pin!(ycoding_core::exec::sleep(Duration::from_secs(60)).fuse());
+                    futures_util::select_biased! {
+                        update = event => update.is_err(),
+                        _ = fallback => false,
+                    }
+                };
+                if drop_sub {
+                    subscription = None;
+                }
+            } else {
+                ycoding_core::exec::sleep(Duration::from_secs(30)).await;
+            }
             let check = registration.clone();
             match ycoding_core::exec::spawn_blocking(move || check.owns()).await {
                 Ok(true) => {}

@@ -152,7 +152,9 @@ fn test_065_coupled_domain_commit_at_65536_work_units_is_atomic() {
                 let explicit = 7;
                 let journal = 2 * 4;
                 let transcript = 2 + 2;
-                let cost = explicit + journal + transcript;
+                let diagnostic = 1;
+                let collection = 2 + 2;
+                let cost = explicit + journal + transcript + diagnostic + collection;
                 for _ in 0..(65_536_usize - cost).checked_add_signed(delta).unwrap() {
                     tx.get::<session::PendingTable>(&tuple_key(&[KeyPart::String(
                         &"absent".into(),
@@ -394,7 +396,7 @@ fn test_002_009_065_held_promotion_failure_retry_and_uncertain_receipt_reconcile
         Store::initialize(root.file(), Options::core(), flow_catalog(), metadata()).unwrap();
     store.submit(flow_seed).unwrap().wait().unwrap();
     let (sent, observed) = mpsc::channel();
-    store.observe_events(move |events| {
+    let _observation = store.observe_events(move |events| {
         sent.send(events.to_vec()).unwrap();
         true
     });
@@ -462,7 +464,7 @@ fn test_004_065_history_watermark_catchup_live_overlap_and_page_boundaries() {
         Store::initialize(root.file(), Options::core(), flow_catalog(), metadata()).unwrap();
     store.submit(flow_seed).unwrap().wait().unwrap();
     let (sent, live) = mpsc::channel();
-    store.observe_events(move |events| {
+    let _observation = store.observe_events(move |events| {
         sent.send(events.to_vec()).unwrap();
         true
     });
@@ -1735,7 +1737,18 @@ fn missing_corrupt_empty_existing_and_incompatible_fail_closed() {
 fn empty_catalog_and_configuration_have_no_placeholder_domain_tables() {
     let store = Store::disposable(Options::core(), Catalog::EMPTY, metadata()).unwrap();
     assert_eq!(store.catalog().tables(), &[]);
-    assert_eq!(Options::core().cache_bytes, 128 * 1024 * 1024);
+    assert_eq!(Options::core().cache_bytes, 32 * 1024 * 1024);
+    Store::disposable(
+        Options {
+            cache_bytes: 128 * 1024 * 1024,
+            ..Options::core()
+        },
+        Catalog::EMPTY,
+        metadata(),
+    )
+    .unwrap()
+    .shutdown()
+    .unwrap();
     assert_eq!(Options::meeting().cache_bytes, 64 * 1024 * 1024);
     store.shutdown().unwrap();
     for options in [

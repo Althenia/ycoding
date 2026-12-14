@@ -37,6 +37,8 @@ const INDEX_BUDGET_BYTES: usize = 512 * 1024;
 const SESSION_BUDGET_BYTES: usize = 1024 * 1024;
 const MIN_STREAM_BUDGET_BYTES: usize = 256 * 1024;
 const DELTA_BUDGET_BYTES: usize = 256 * 1024;
+const RETIRED_STREAM_CAP: usize = 256;
+const MAX_FLUSH_BATCH: usize = 32;
 
 const REQUESTS: usize = limits::PENDING_REQUESTS as usize;
 const SESSION_SHARE: usize = REQUESTS / 4;
@@ -500,6 +502,7 @@ struct Driver {
     read_streak: u8,
     wake: Arc<WaitQueue>,
     streams: HashMap<String, Stream>,
+    retired_streams: VecDeque<String>,
     tracks: HashMap<u64, TrackEntry>,
     next_track: u64,
     budgets: Arc<BudgetPool>,
@@ -604,6 +607,7 @@ async fn run(
         read_streak: 0,
         wake: wake.clone(),
         streams: HashMap::new(),
+        retired_streams: VecDeque::new(),
         tracks: HashMap::new(),
         next_track: 0,
         budgets: BudgetPool::new(),
@@ -664,7 +668,7 @@ impl Driver {
             .start(0)
             .map_err(Error::Protocol)?;
         loop {
-            loop {
+            let has_more = loop {
                 for commands in [read_commands, write_commands] {
                     for command in std::iter::from_fn(|| commands.try_recv().ok()).take(REQUESTS) {
                         match command {
@@ -675,16 +679,19 @@ impl Driver {
                         }
                     }
                 }
-                self.cancel_abandoned()?;
+                let deferred_cleanup = self.cancel_abandoned()?;
                 let _ = self.drain_backlog();
-                self.flush(carrier, stop)?;
+                let (flushed_any, has_more) = self.flush(carrier, stop)?;
                 if *stop.lock() {
                     return Ok(());
                 }
-                if !self.drain_backlog() {
-                    break;
+                if has_more {
+                    break true;
                 }
-            }
+                if !(deferred_cleanup && flushed_any) && !self.drain_backlog() {
+                    break false;
+                }
+            };
             if self.connection_epoch.is_some()
                 && let Some(ready) = self.ready.take()
             {
@@ -708,7 +715,7 @@ impl Driver {
                 Wake,
                 Timer,
             }
-            let event = {
+            let wait_event = async {
                 let read_command = read_commands.recv().fuse();
                 let write_command = write_commands.recv().fuse();
                 let resumed = carrier.send_resumed().fuse();
@@ -738,6 +745,19 @@ impl Driver {
                     _ = resumed => Event::Wake,
                     _ = deadline => Event::Timer,
                 }
+            };
+            let event = if has_more {
+                match futures_util::future::select(
+                    std::pin::pin!(wait_event),
+                    std::pin::pin!(yield_now()),
+                )
+                .await
+                {
+                    futures_util::future::Either::Left((event, _)) => event,
+                    futures_util::future::Either::Right(_) => continue,
+                }
+            } else {
+                wait_event.await
             };
             match event {
                 Event::Command(Ok(DriverCommand::Request(command))) => self.admit(command),
@@ -978,8 +998,9 @@ impl Driver {
         .detach();
     }
 
-    fn cancel_abandoned(&mut self) -> Result<(), Error> {
+    fn cancel_abandoned(&mut self) -> Result<bool, Error> {
         let now = self.now();
+        let mut deferred = false;
         let mut retired = Vec::new();
         self.tracks.retain(|_, entry| {
             if entry.cancel.is_canceled() {
@@ -1031,12 +1052,34 @@ impl Driver {
             let cancelled = self.connection.borrow_mut().cancel_request(&id, now);
             let decisions = match cancelled {
                 Ok(decisions) => decisions,
-                Err(ProtocolError::Limit) if !self.connection.borrow().is_closed() => break,
+                Err(ProtocolError::Limit) if !self.connection.borrow().is_closed() => {
+                    deferred = true;
+                    break;
+                }
                 Err(error) => return Err(Error::Protocol(error)),
             };
             self.apply(decisions, 0)?;
         }
         let now = self.now();
+        let expired = self
+            .streams
+            .iter()
+            .filter_map(|(id, stream)| {
+                stream
+                    .cleanup_at
+                    .filter(|at| now.saturating_sub(*at) >= limits::DELIVERY_TIMEOUT_MS)
+                    .map(|_| id.clone())
+            })
+            .collect::<Vec<_>>();
+        for id in expired {
+            self.streams.remove(&id);
+            if !self.retired_streams.iter().any(|retired| retired == &id) {
+                if self.retired_streams.len() >= RETIRED_STREAM_CAP {
+                    self.retired_streams.pop_front();
+                }
+                self.retired_streams.push_back(id);
+            }
+        }
         let cleanup = self
             .streams
             .iter_mut()
@@ -1056,14 +1099,6 @@ impl Driver {
                 }
             })
             .collect::<Vec<_>>();
-        if self
-            .streams
-            .values()
-            .filter_map(|stream| stream.cleanup_at)
-            .any(|at| now.saturating_sub(at) >= limits::DELIVERY_TIMEOUT_MS)
-        {
-            return Err(Error::Protocol(ProtocolError::Limit));
-        }
         for (id, is_index) in cleanup {
             let request = if is_index {
                 Request::new(
@@ -1096,25 +1131,31 @@ impl Driver {
                         stream.cleanup_at = Some(now);
                     }
                 }
-                Err(ProtocolError::Limit) => break,
+                Err(ProtocolError::Limit) => {
+                    deferred = true;
+                    break;
+                }
                 Err(error) => return Err(Error::Protocol(error)),
             }
         }
-        Ok(())
+        Ok(deferred)
     }
 
-    fn flush(&mut self, carrier: &Carrier, stop: &Stop) -> Result<(), Error> {
-        loop {
+    fn flush(&mut self, carrier: &Carrier, stop: &Stop) -> Result<(bool, bool), Error> {
+        let mut pumped = 0usize;
+        let mut flushed_any = false;
+        while pumped < MAX_FLUSH_BATCH {
             let now = self.now();
             if carrier.send_capacity() == 0 {
                 let decisions = self.connection.borrow_mut().advance(now);
-                return self.apply(decisions, 0);
+                self.apply(decisions, 0)?;
+                return Ok((flushed_any, false));
             }
             let prepared = self.connection.borrow_mut().prepare_handoff(now);
             let notifications = self.connection.borrow_mut().take_decisions();
             self.apply(notifications, 0)?;
             let Some(prepared) = prepared else {
-                return Ok(());
+                return Ok((flushed_any, false));
             };
             if let Some(v5::frame::Body::Request(request)) = &prepared.frame().body
                 && self
@@ -1126,14 +1167,14 @@ impl Driver {
                     .borrow_mut()
                     .abort_prepared(prepared)
                     .map_err(Error::Protocol)?;
-                self.cancel_abandoned()?;
+                let _ = self.cancel_abandoned()?;
                 continue;
             }
             let bytes = prepared.frame().encode_to_vec();
             let now = self.now();
             let stopped = stop.lock();
             if *stopped {
-                return Ok(());
+                return Ok((flushed_any, false));
             }
             let decisions = self
                 .connection
@@ -1150,11 +1191,14 @@ impl Driver {
                     {
                         work.sent.store(true, Ordering::Release);
                     }
+                    flushed_any = true;
+                    pumped += 1;
                     break;
                 }
                 self.apply(vec![decision], 0)?;
             }
         }
+        Ok((flushed_any, true))
     }
 
     fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -1298,6 +1342,9 @@ impl Driver {
                     }
                 }
                 Decision::StreamComplete(id) => {
+                    if let Some(pos) = self.retired_streams.iter().position(|r| r == &id) {
+                        self.retired_streams.remove(pos);
+                    }
                     if let Some(stream) = self.streams.remove(&id)
                         && let Some(delivery) = stream.delivery
                     {
@@ -1499,6 +1546,9 @@ impl Driver {
     fn events(&mut self, batch: v5::EventBatch, frame_bytes: usize) -> Result<(), Error> {
         let id = batch.subscription_id.clone();
         let Some(stream) = self.streams.get_mut(&id) else {
+            if self.retired_streams.iter().any(|retired| retired == &id) {
+                return Ok(());
+            }
             return Err(Error::Protocol(ProtocolError::Unknown));
         };
         let (Some(delivery), Some(budget_slice)) = (&stream.delivery, &stream.budget) else {
@@ -2040,6 +2090,18 @@ fn send_disposition(sent: &AtomicBool) -> Error {
     }
 }
 
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
@@ -2106,6 +2168,7 @@ mod budget_tests {
             read_streak: 0,
             wake: Arc::new(WaitQueue::new()),
             streams: HashMap::new(),
+            retired_streams: VecDeque::new(),
             tracks: HashMap::new(),
             next_track: 0,
             budgets: BudgetPool::new(),
@@ -2551,5 +2614,62 @@ mod budget_tests {
             publish_done_reason(PublishDoneStatus::Unknown(99), "custom"),
             "track ended with unknown status and peer reason"
         );
+    }
+
+    #[test]
+    fn abandoned_stream_cleanup_timeout_retires_only_expired_stream_without_closing_connection() {
+        let mut driver = test_driver();
+        driver.streams.insert(
+            "sub-expired".into(),
+            Stream {
+                plan: StreamPlan::Index,
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Machine(v5::Empty {})),
+                },
+                delivery: None,
+                budget: None,
+                synced: true,
+                cleanup_at: Some(0),
+            },
+        );
+        let (end_tx, _end_rx) = oneshot::channel();
+        let (batches_tx, _batches_rx) = async_channel::bounded(4);
+        driver.streams.insert(
+            "sub-live".into(),
+            Stream {
+                plan: StreamPlan::Index,
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Machine(v5::Empty {})),
+                },
+                delivery: Some(Delivery {
+                    end: end_tx,
+                    batches: batches_tx,
+                }),
+                budget: driver.budgets.allocate(INDEX_BUDGET_BYTES),
+                synced: true,
+                cleanup_at: None,
+            },
+        );
+        driver.start = Instant::now() - Duration::from_millis(limits::DELIVERY_TIMEOUT_MS + 100);
+
+        driver.cancel_abandoned().unwrap();
+        assert!(!driver.streams.contains_key("sub-expired"));
+        assert!(driver.streams.contains_key("sub-live"));
+        assert!(driver.retired_streams.iter().any(|id| id == "sub-expired"));
+        assert!(!driver.connection.borrow().is_closed());
+
+        driver
+            .events(
+                v5::EventBatch {
+                    subscription_id: "sub-expired".into(),
+                    scope: v5::Scope {
+                        target: Some(v5::scope::Target::Machine(v5::Empty {})),
+                    },
+                    source_epoch: "source".into(),
+                    events: Vec::new(),
+                },
+                64,
+            )
+            .unwrap();
     }
 }

@@ -7,8 +7,8 @@ use std::{
 };
 use ycoding_schema::{DomainDecode, JsonValue, LosslessString, instruction};
 use ycoding_store::{
-    Client, IndexOrder, IndexQuery, KeyPart, Snapshot,
-    model_incident::{GUIDANCE_INDEX, GuidanceClearTable, IncidentTable},
+    Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    model_incident::{GUIDANCE_INDEX, GuidanceClearTable, GuidanceRequestTable, IncidentTable},
     tuple_key,
 };
 
@@ -71,29 +71,54 @@ pub fn text(
     let lower = (now - WINDOW_MILLIS).max(cleared.saturating_add(1));
     let bound = |time: i64| tuple_key(&[prefix[0], prefix[1], KeyPart::I64(time)]);
     let (lower, upper) = (bound(lower), bound(now.saturating_add(1)));
-    let rows = snapshot.index_range::<IncidentTable>(
-        GUIDANCE_INDEX,
-        IndexQuery {
-            lower: Bound::Included(&lower),
-            upper: Bound::Excluded(&upper),
-            prefix: Some(&tuple_key(&prefix)),
-            order: IndexOrder::Descending,
-            after: None,
-            limit: MAX_ROWS,
-        },
-    )?;
     let mut requests = BTreeMap::<&str, BTreeSet<LosslessString>>::new();
-    for row in &rows {
-        let Some(request) = &row.record.request_id else {
-            continue;
-        };
-        for rule in row.record.rule_ids.domain()? {
-            let key = LINES
-                .iter()
-                .find(|(id, _)| rule.as_str() == Some(*id))
-                .map_or(CUSTOM, |(id, _)| *id);
-            requests.entry(key).or_default().insert(request.clone());
+    match snapshot.scan_ordered::<GuidanceRequestTable>(
+        Bound::Included(&lower),
+        Bound::Excluded(&upper),
+        IndexOrder::Descending,
+        MAX_ROWS,
+    ) {
+        Ok(rows) => {
+            for row in rows {
+                let mut mask = row.rule_mask;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if let Some((id, _)) = LINES.get(bit) {
+                        requests
+                            .entry(*id)
+                            .or_default()
+                            .insert(row.request_id.clone());
+                    }
+                }
+            }
         }
+        Err(Error::UnregisteredTable(_)) => {
+            let rows = snapshot.index_range::<IncidentTable>(
+                GUIDANCE_INDEX,
+                IndexQuery {
+                    lower: Bound::Included(&lower),
+                    upper: Bound::Excluded(&upper),
+                    prefix: Some(&tuple_key(&prefix)),
+                    order: IndexOrder::Descending,
+                    after: None,
+                    limit: MAX_ROWS,
+                },
+            )?;
+            for row in &rows {
+                let Some(request) = &row.record.request_id else {
+                    continue;
+                };
+                for rule in row.record.rule_ids.domain()? {
+                    let key = LINES
+                        .iter()
+                        .find(|(id, _)| rule.as_str() == Some(*id))
+                        .map_or(CUSTOM, |(id, _)| *id);
+                    requests.entry(key).or_default().insert(request.clone());
+                }
+            }
+        }
+        Err(error) => return Err(error),
     }
     Ok(render(requests))
 }

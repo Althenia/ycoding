@@ -958,19 +958,38 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
         )
         .await;
     live.subscribe_events(&subscription, global).await;
-    let result: v5::SessionAutonomySetResult = support::success(
-        client
-            .call(
-                "session.autonomy.set",
-                support::session_scope("ses_goal"),
-                change(" \u{feff}Fix the migration\u{a0} "),
-            )
-            .await,
+    {
+        let activate = async {
+            let result: v5::SessionAutonomySetResult = support::success(
+                client
+                    .call(
+                        "session.autonomy.set",
+                        support::session_scope("ses_goal"),
+                        change(" \u{feff}Fix the migration\u{a0} "),
+                    )
+                    .await,
+            );
+            let accepted = result.data.goal_request.unwrap();
+            assert_eq!((accepted.status, accepted.generation), (1, 1));
+            wait_status(&core, &id, 1, RequestStatus::Active).await;
+        };
+        let receive = async {
+            while live.close.is_none() {
+                live.step().await;
+            }
+        };
+        assert!(matches!(
+            futures_util::future::select(std::pin::pin!(activate), std::pin::pin!(receive)).await,
+            futures_util::future::Either::Left(_)
+        ));
+    }
+    let statuses = observed(&mut live, 1).await;
+    assert!(
+        statuses.starts_with(&[1, 2, 3]),
+        "live goal transitions: {statuses:?}; batches: {}; closed: {}",
+        live.batches.len(),
+        live.close.is_some()
     );
-    let accepted = result.data.goal_request.unwrap();
-    assert_eq!((accepted.status, accepted.generation), (1, 1));
-    wait_status(&core, &id, 1, RequestStatus::Active).await;
-    assert!(observed(&mut live, 1).await.starts_with(&[1, 2, 3]));
     drop(live);
     let state = core.autonomy.get(&id).unwrap();
     let goal = state.goal.unwrap();

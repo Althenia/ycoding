@@ -157,7 +157,11 @@ export class BinaryRelayAdapter {
     const saved = this.ctx
       .getWebSockets(binaryRelaySocketTag)
       .map((socket) => ({ socket, attachment: readAttachment(socket) }))
-    const latest = saved.find((entry) => entry.attachment?.device)?.attachment
+    const latest = saved.reduce<Attachment | undefined>((best, { attachment }) => {
+      if (!attachment?.device) return best
+      if (!best) return attachment
+      return (attachment.generation ?? -1) > (best.generation ?? -1) ? attachment : best
+    }, undefined)
     const device = latest?.device
     if (!device) return new Map()
     const restored = saved.flatMap(({ socket, attachment }) =>
@@ -165,6 +169,7 @@ export class BinaryRelayAdapter {
         ? [{ socket, identity: attachment.identity, peer: attachment.peer, carrier: attachment.carrier }]
         : [],
     )
+    if (restored.length !== device.peers.length) return new Map()
     try {
       this.#relay.resume(device, restored)
     } catch (error) {
@@ -473,12 +478,16 @@ export class BinaryRelayAdapter {
   }
 
   #failSocket(socket: WebSocket, connectionID: string, stage: string): void {
-    this.#close(socket, connectionID, 1012, `EPOCH:${stage}`)
+    this.#evictSocket(socket, connectionID, 1012, `EPOCH:${stage}`)
+  }
+
+  #evictSocket(socket: WebSocket, connectionID: string, code: number, reason: string, detachCode?: number): void {
+    this.#close(socket, connectionID, code, reason)
     this.#attached.delete(connectionID)
     this.#carriers.delete(connectionID)
     this.#saved.delete(connectionID)
     this.#dirty.delete(connectionID)
-    this.#relay.detach(connectionID)
+    this.#relay.detach(connectionID, detachCode)
   }
 
   /** Sends the carrier's QMux close for a v5 close code, then closes the WebSocket with that code. */
@@ -494,7 +503,14 @@ export class BinaryRelayAdapter {
       this.#transmit(socket, connectionID, carrier.close(code, reason))
     } finally {
       this.#carriers.delete(connectionID)
-      setTimeout(() => closeSocket(socket, code, reason), closeDelayMs)
+      this.ctx.waitUntil(
+        new Promise<void>((resolve) => {
+          setTimeout(() => {
+            closeSocket(socket, code, reason)
+            resolve()
+          }, closeDelayMs)
+        }),
+      )
     }
   }
 
@@ -561,8 +577,7 @@ export class BinaryRelayAdapter {
       return saved === state
     }
     console.error("v5 carrier state exceeds the WebSocket attachment limit")
-    this.#carriers.delete(connectionID)
-    closeSocket(socket, 1012, "LIMIT:carrier-state")
+    this.#evictSocket(socket, connectionID, 1012, "LIMIT:carrier-state", 1012)
     return false
   }
 
@@ -649,10 +664,53 @@ function readAttachment(socket: WebSocket): Attachment | undefined {
   return value as Attachment
 }
 
+function safeCloseCode(code: number): number {
+  if (
+    !Number.isInteger(code) ||
+    code < 1000 ||
+    code > 4999 ||
+    code === 1004 ||
+    code === 1005 ||
+    code === 1006 ||
+    code === 1015
+  )
+    return 1000
+  return code
+}
+
+function clampCloseReason(reason: string): string {
+  const bytes = new TextEncoder().encode(reason)
+  if (bytes.byteLength <= 123) return reason
+  let end = 123
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--
+  return new TextDecoder().decode(bytes.subarray(0, end))
+}
+
 function closeSocket(socket: WebSocket, code: number | undefined, reason: string): void {
   if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CLOSING) return
-  if (code === undefined) socket.close()
-  else socket.close(code, reason)
+  if (code === undefined) {
+    try {
+      socket.close()
+    } catch {
+      return
+    }
+    return
+  }
+  const normalized = safeCloseCode(code)
+  const clamped = clampCloseReason(reason)
+  try {
+    socket.close(normalized, clamped)
+  } catch {
+    try {
+      socket.close(1000, clamped)
+    } catch {
+      try {
+        socket.close()
+      } catch {
+        return
+      }
+    }
+  }
 }
 
 function incomingFrameBytes(role: RelayConnection["role"]): number {

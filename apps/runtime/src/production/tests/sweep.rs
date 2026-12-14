@@ -841,7 +841,7 @@ fn move_during_housekeeping(cleanup_first: bool) {
                 let (committed, receipt) = async_channel::bounded(1);
                 let (release, wait) = std::sync::mpsc::channel();
                 let wait = Mutex::new(wait);
-                f.store.observe_projections(move |_, _, events, _| {
+                let _observation = f.store.observe_projections(move |_, _, events, _| {
                     if !events
                         .iter()
                         .any(|event| event.type_.as_str() == Some("session.moved.1"))

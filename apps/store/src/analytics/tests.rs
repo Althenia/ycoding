@@ -577,7 +577,16 @@ fn native_configuration_locks_selected_bounds_and_rejects_one_past() {
         )
         .unwrap();
     let connection = worker.connection.as_ref().unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT block_size FROM pragma_database_size()", [], |row| {
+                row.get::<_, u64>(0)
+            })
+            .unwrap(),
+        32 * 1024
+    );
     for (setting, selected, overflow) in [
+        ("wal_autocheckpoint", "2.0 MiB", "2097153B"),
         ("threads", "1", "2"),
         ("memory_limit", "256.0 MiB", "268435457B"),
         ("max_temp_directory_size", "256.0 MiB", "268435457B"),

@@ -774,11 +774,11 @@ impl Service {
                 let weak = weak.clone();
                 let stop = stop.clone();
                 async move {
-                    if durable && let Some(service) = weak.upgrade() {
+                    let _commit_observation = if durable && let Some(service) = weak.upgrade() {
                         let unmatched_fact_commits = AtomicU64::new(0);
                         let weak_notify = Arc::downgrade(&notify);
                         let observer_stop = stop.clone();
-                        service.deps.store.observe_commits(move |tables| {
+                        let observation = service.deps.store.observe_commits(move |tables| {
                             if observer_stop.is_cancelled() {
                                 return false;
                             }
@@ -798,7 +798,10 @@ impl Service {
                             tracing::error!("MCP Events capture is unavailable");
                             return Err(error);
                         }
-                    }
+                        Some(observation)
+                    } else {
+                        None
+                    };
                     loop {
                         let cancelled = stop.cancelled().fuse();
                         let notified = notify.wait().fuse();

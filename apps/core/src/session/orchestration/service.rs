@@ -73,7 +73,7 @@ fn reconciliation_state(client: &ycoding_store::Client) -> Arc<ReconciliationSta
     let state = Arc::new(maitake_sync::Mutex::new(None));
     states.insert(key, Arc::downgrade(&state));
     let retained = state.clone();
-    client.observe_shutdown(move || drop(retained));
+    client.observe_shutdown(move || drop(retained)).detach();
     state
 }
 

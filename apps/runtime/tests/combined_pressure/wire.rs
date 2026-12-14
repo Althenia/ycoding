@@ -474,6 +474,47 @@ pub async fn team(client: &mut Client, children: &[session::Id], active: u64) {
     }
 }
 
+pub async fn pulse(core: &Core, client: &mut Client) {
+    let mut track = client
+        .socket
+        .carrier
+        .subscribe_receipted_track(format!("session/{PULSE}/live"))
+        .unwrap();
+    track.take_accepted().unwrap().await.unwrap();
+    checkpoint::publish(
+        &core.sessions,
+        PULSE,
+        "session.synthetic.1",
+        now(),
+        r#","text":"soak""#,
+    )
+    .await;
+    let Some(TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    }) = next_track_event(client, &mut track).await
+    else {
+        panic!("missing durable pulse")
+    };
+    let frame = decode_strict::<v5::Frame>(&payload).unwrap();
+    let Some(v5::frame::Body::EventBatch(batch)) = frame.body else {
+        panic!("missing pulse batch")
+    };
+    assert_eq!(batch.scope, session_scope(PULSE));
+    assert!(batch.events[0].durable.is_some());
+    client
+        .connection
+        .consume_dynamic_events(
+            &batch.subscription_id,
+            frame.delivery_ordinal.unwrap(),
+            payload.len() as u64,
+            client.now(),
+        )
+        .unwrap();
+    track.unsubscribe();
+    client.pump().await;
+}
+
 pub async fn tracks(core: &Core, mut client: Client, ready: futures_channel::oneshot::Sender<()>) {
     let mut slow = client
         .socket

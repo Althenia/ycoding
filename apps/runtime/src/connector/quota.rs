@@ -58,6 +58,10 @@ impl Quota {
         self.pass = true;
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(super) fn begin(&mut self) {
         self.pass = true;
     }

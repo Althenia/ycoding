@@ -318,10 +318,7 @@ pub(crate) async fn run(
     };
     loop {
         let capacity = carrier.send_capacity().min(32);
-        let frames = driver.pump_up_to(capacity);
-        if frames.len() == 32 {
-            wake.wake();
-        }
+        let (frames, has_more) = driver.pump_up_to(capacity, 32);
         for frame in frames {
             let stopped = if stop.pending() {
                 v5::Frame::decode(frame.as_slice())
@@ -373,7 +370,7 @@ pub(crate) async fn run(
             Timer,
             Shutdown,
         }
-        let event = {
+        let wait_event = async {
             let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
             let mut incoming = std::pin::pin!(carrier.recv().fuse());
             let pending = driver.pending_completions.len();
@@ -422,6 +419,19 @@ pub(crate) async fn run(
                 _ = timer => Event::Timer,
                 _ = halted => Event::Shutdown,
             }
+        };
+        let event = if has_more {
+            match futures_util::future::select(
+                std::pin::pin!(wait_event),
+                std::pin::pin!(ycoding_core::exec::yield_now()),
+            )
+            .await
+            {
+                futures_util::future::Either::Left((event, _)) => event,
+                futures_util::future::Either::Right(_) => continue,
+            }
+        } else {
+            wait_event.await
         };
         match event {
             Event::Incoming(incoming) => {
@@ -491,16 +501,18 @@ impl Driver {
 
     #[cfg(test)]
     fn pump(&mut self) -> Vec<Vec<u8>> {
-        self.pump_up_to(usize::MAX)
+        self.pump_up_to(usize::MAX, usize::MAX).0
     }
 
-    fn pump_up_to(&mut self, capacity: usize) -> Vec<Vec<u8>> {
+    fn pump_up_to(&mut self, capacity: usize, max_frames: usize) -> (Vec<Vec<u8>>, bool) {
         let mut frames = Vec::new();
         if capacity == 0 {
             let decisions = self.connection.advance(self.now());
             self.apply(decisions, None);
         }
-        while self.close.is_none() && frames.len() < capacity {
+        let mut pumped = 0usize;
+        let mut has_more = false;
+        while self.close.is_none() && pumped < max_frames {
             self.feed_completions();
             self.feed_transfers();
             self.feed_subs();
@@ -509,6 +521,15 @@ impl Driver {
             let Some(prepared) = self.connection.prepare_handoff(now) else {
                 break;
             };
+            let is_bound = prepared
+                .track_id()
+                .is_some_and(|tid| self.bound_tracks.contains_key(tid));
+            if !is_bound && frames.len() >= capacity {
+                if let Err(error) = self.connection.abort_prepared(prepared) {
+                    self.fail(error);
+                }
+                break;
+            }
             let track_id = prepared.track_id().map(str::to_owned);
             let end_track = matches!(
                 prepared.frame().body,
@@ -547,14 +568,20 @@ impl Driver {
                         } else {
                             frames.push(bytes);
                         }
+                        pumped += 1;
+                    } else {
+                        break;
                     }
                 }
                 Err(error) => self.fail(error),
             }
         }
+        if pumped >= max_frames {
+            has_more = true;
+        }
         let notifications = self.connection.take_decisions();
         self.apply(notifications, None);
-        frames
+        (frames, has_more)
     }
 
     fn receive(&mut self, bytes: &[u8]) {
@@ -637,7 +664,17 @@ impl Driver {
                     self.dispatch(request);
                 }
                 Decision::Control(_) => self.consume(ordinal),
-                Decision::CancelWork { target, mutation } => self.cancel(&target, mutation),
+                Decision::CancelWork { target, mutation } => {
+                    let started = Instant::now();
+                    self.cancel(&target, mutation);
+                    operations::record_workload(
+                        Metric::CancelLatencyMicros,
+                        started.elapsed().as_micros() as u64,
+                        Outcome::Ok,
+                        1,
+                        0,
+                    );
+                }
                 Decision::Closed(close) => self.fail_with(close),
                 _ => self.fail(ProtocolError::Direction),
             }
@@ -2768,5 +2805,33 @@ mod tests {
             && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))));
         assert!(harness.driver.pending_completions.is_empty());
         assert!(harness.driver.close.is_none());
+    }
+
+    #[compio::test]
+    async fn zero_control_capacity_preserves_control_results_without_dropping() {
+        let budgets = Budgets::default();
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+        let id = harness.send_request("server.get", machine_scope(), Vec::new());
+        let _ = harness.results.recv().await.unwrap();
+        harness
+            .driver
+            .complete(id.clone(), Some(inline_server_get_result(&id, op, 16)));
+        let (frames, has_more) = harness.driver.pump_up_to(0, 32);
+        assert!(frames.is_empty());
+        assert!(!has_more);
+        assert!(harness.driver.close.is_none());
+
+        let (frames, has_more) = harness.driver.pump_up_to(32, 32);
+        assert!(!has_more);
+        assert_eq!(
+            harness.deliver_server_get_results(&frames, 16, false),
+            vec![id]
+        );
     }
 }

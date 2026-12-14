@@ -219,11 +219,13 @@ pub(super) fn pending(row: &Pending) -> Option<Change<Pending>> {
 
 fn rewrite<T: TableSpec>(
     write: &WriteTransaction,
+    previous: &BTreeSet<&'static str>,
     change: impl Fn(&T::Record) -> Option<Change<T::Record>>,
 ) -> Result<(), Error> {
     let mut table = write.open_table(definition(T::NAME))?;
     let mut indexes = T::INDEXES
         .iter()
+        .filter(|index| previous.contains(index.name))
         .map(|index| Ok((index, write.open_table(definition(index.name))?)))
         .collect::<Result<Vec<_>, Error>>()?;
     let mut after: Option<Vec<u8>> = None;
@@ -273,9 +275,10 @@ pub(super) fn apply(write: &WriteTransaction, previous: Catalog) -> Result<(), E
     if !present(previous) {
         return Ok(());
     }
-    rewrite::<EventTable>(write, event)?;
-    rewrite::<MessageTable>(write, message)?;
-    rewrite::<PendingTable>(write, pending)
+    let previous_names = previous.names();
+    rewrite::<EventTable>(write, &previous_names, event)?;
+    rewrite::<MessageTable>(write, &previous_names, message)?;
+    rewrite::<PendingTable>(write, &previous_names, pending)
 }
 
 pub(super) struct Expected {

@@ -1,10 +1,7 @@
 use super::store::Service;
 use crate::resources::attachment_store;
 use ycoding_schema::{LosslessString, session};
-use ycoding_store::{
-    Error,
-    session::{SessionTable, attachment},
-};
+use ycoding_store::{Error, session::attachment};
 
 pub const MAX_READ_BYTES: i64 = 10 * 1024 * 1024;
 
@@ -37,11 +34,10 @@ impl Service {
         }) {
             return Err(ReadError::InvalidDigest);
         }
-        let snapshot = self.client.snapshot().map_err(ReadError::Store)?;
-        snapshot
-            .get::<SessionTable>(&super::key(id.as_lossless()))
+        self.get_cached(id)
             .map_err(ReadError::Store)?
             .ok_or(ReadError::SessionNotFound)?;
+        let snapshot = self.client.snapshot().map_err(ReadError::Store)?;
         let file = attachment::find(&snapshot, id.as_lossless(), digest)
             .map_err(ReadError::Store)?
             .ok_or(ReadError::NotFound)?;

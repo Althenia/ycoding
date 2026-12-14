@@ -708,7 +708,7 @@ impl Core {
                             .await
                             .map_err(|_| "Model discovery refresh failed".to_owned())?;
                     }
-                    ycoding_core::exec::spawn_blocking(move || locations.reload(&info))
+                    ycoding_core::exec::spawn_outside_composition(move || locations.reload(&info))
                         .await
                         .map_err(|_| "Location reload worker failed".to_owned())?
                         .map_err(|_| "Location reload failed".to_owned())
@@ -3088,7 +3088,7 @@ impl Factory {
                         let Some(locations) = locations.upgrade() else {
                             return true;
                         };
-                        match ycoding_core::exec::spawn_blocking(move || {
+                        match ycoding_core::exec::spawn_outside_composition(move || {
                             locations.reload_generation(&info, generation)
                         })
                         .await
@@ -3221,29 +3221,13 @@ async fn run_watch_loop<F, Fut>(
             }
             WatchWake::Update(Ok(())) => {}
         }
-        loop {
-            let open = updates_open;
+        {
             let mut stop = std::pin::pin!(stopped.changed().fuse());
             let mut debounce =
                 std::pin::pin!(ycoding_core::exec::sleep(Duration::from_millis(100)).fuse());
-            let mut update_wait = std::pin::pin!(
-                async {
-                    if open {
-                        updates.recv().await
-                    } else {
-                        std::future::pending().await
-                    }
-                }
-                .fuse()
-            );
             futures_util::select! {
                 _ = stop => break,
-                _ = debounce => break,
-                result = update_wait => {
-                    if result.is_err() {
-                        updates_open = false;
-                    }
-                }
+                _ = debounce => {}
             }
         }
         if *stopped.borrow() {
@@ -3857,7 +3841,7 @@ impl Maintenance {
         let (deadlines, mut due) = watch::channel(Deadlines::default());
         let deadlines = Arc::new(deadlines);
         let updates = Arc::downgrade(&deadlines);
-        factory.client.observe_events(move |events| {
+        let event_observation = factory.client.observe_events(move |events| {
             let Some(updates) = updates.upgrade() else {
                 return false;
             };
@@ -4165,6 +4149,7 @@ impl Maintenance {
                 }
             };
             futures_util::join!(retention, eviction, memory, settled, retry_shells);
+            drop(event_observation);
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }

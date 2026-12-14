@@ -31,7 +31,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |
 | `src/remote_derived/` | Operations derived from a Session or the workspace inventory (`workspace.list`, `catalog.get`, `session.status`, family and team reads) and `target::verify`, the placement check for remote callers |
 | `src/dots.rs`, `src/dots/` | Dots host, executor carrier and conversation socket |
-| `tests/combined_pressure.rs`, `tests/combined_pressure/` | Synthetic provider, loopback tracks, browser projection, pressure and crash/reopen fixture. |
+| `tests/combined_pressure.rs`, `tests/combined_pressure/` | Synthetic provider, loopback tracks, browser projection, crash/reopen and single-runtime sustained pressure fixtures. |
 | `tests/track_churn.rs`, `tests/support/native_link.rs` | Local native transport with controlled latency, loss, pacing and interruption. |
 | `tests/*.rs`, `tests/support/` | One Cargo target per file; shared harness in `support/`; TypeScript helpers run through Bun |
 

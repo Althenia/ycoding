@@ -1,8 +1,9 @@
 use crate::wire;
 use compio::time::{sleep, timeout};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, hash_map::RandomState},
     future::Future,
+    hash::{BuildHasher as _, Hasher as _},
     io,
     pin::Pin,
     task::Poll,
@@ -76,12 +77,22 @@ enum PollOutcome {
     RetryDue,
 }
 
-fn resubscribe_backoff(attempt: u32) -> Duration {
+fn resubscribe_backoff_with(attempt: u32, entropy: u64) -> Duration {
     let shift = attempt.saturating_sub(1).min(6);
     let millis = INITIAL_RESUBSCRIBE_BACKOFF
         .as_millis()
         .saturating_mul(1u128 << shift);
-    Duration::from_millis(millis.min(MAX_RESUBSCRIBE_BACKOFF.as_millis()) as u64)
+    let base = Duration::from_millis(millis.min(MAX_RESUBSCRIBE_BACKOFF.as_millis()) as u64);
+    let quarter = base.as_nanos() / 4;
+    let extra = (quarter.saturating_mul((entropy % 10_001) as u128)) / 10_000;
+    base.saturating_add(Duration::from_nanos(
+        u64::try_from(extra).unwrap_or(u64::MAX),
+    ))
+}
+
+fn resubscribe_backoff(attempt: u32) -> Duration {
+    let entropy = RandomState::new().build_hasher().finish();
+    resubscribe_backoff_with(attempt, entropy)
 }
 
 impl EventFeed {
@@ -1317,6 +1328,24 @@ mod tests {
                 "{error:?} retires the connection"
             );
         }
+    }
+
+    #[test]
+    fn resubscribe_backoff_adds_bounded_jitter() {
+        let min = resubscribe_backoff_with(1, 0);
+        let max = resubscribe_backoff_with(1, 10_000);
+        assert_eq!(min, INITIAL_RESUBSCRIBE_BACKOFF);
+        assert_eq!(
+            max,
+            INITIAL_RESUBSCRIBE_BACKOFF + INITIAL_RESUBSCRIBE_BACKOFF / 4
+        );
+        let capped_min = resubscribe_backoff_with(20, 0);
+        let capped_max = resubscribe_backoff_with(20, 10_000);
+        assert_eq!(capped_min, MAX_RESUBSCRIBE_BACKOFF);
+        assert_eq!(
+            capped_max,
+            MAX_RESUBSCRIBE_BACKOFF + MAX_RESUBSCRIBE_BACKOFF / 4
+        );
     }
 
     #[compio::test]

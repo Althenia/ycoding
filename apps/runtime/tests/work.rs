@@ -603,7 +603,7 @@ async fn todo_update_does_not_require_a_location_read_after_commit() {
     let client = store.downgrade();
     let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let pins = held.clone();
-    store.observe_projections(move |tables, _, _, _| {
+    let _observation = store.observe_projections(move |tables, _, _, _| {
         if !tables.contains(&"session_todo_state") {
             return true;
         }

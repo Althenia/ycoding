@@ -15,6 +15,7 @@ pub(crate) const CRITICAL_STALL: Duration = Duration::from_secs(60);
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
 const EXIT_SOFTWARE: i32 = 70;
 const SAMPLE: Duration = Duration::from_secs(1);
+const IDLE_SAMPLE: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 static TEST_STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -336,10 +337,29 @@ impl Supervisor {
                 let mut reported = Vec::new();
                 let mut sampled = Instant::now();
                 let mut suspected = false;
-                while matches!(
-                    stopped.recv_timeout(bounds.sample),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
+                loop {
+                    let has_active_reactor = pool
+                        .as_deref()
+                        .and_then(CorePool::active_heartbeat_age)
+                        .is_some()
+                        || ReadPool::global()
+                            .and_then(|pool| pool.active_heartbeat_age())
+                            .is_some();
+                    let wait = if bounds.sample == SAMPLE
+                        && reported.is_empty()
+                        && !suspected
+                        && !has_active_reactor
+                    {
+                        IDLE_SAMPLE.min(bounds.stall / 3).max(bounds.sample)
+                    } else {
+                        bounds.sample
+                    };
+                    if !matches!(
+                        stopped.recv_timeout(wait),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
                     // Measured before the probes run: a slow probe is not a paused process.
                     let wake_elapsed = sampled.elapsed();
                     let probing = Instant::now();

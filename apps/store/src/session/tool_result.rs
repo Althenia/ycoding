@@ -297,10 +297,14 @@ mod tests {
                 TableDeclaration::of::<KvTable>(),
             ],
         );
-        for catalog in [LEGACY, CURRENT] {
+        let varied = (0..6000).map(|i| i.to_string()).collect::<String>();
+        for (catalog, text, compact) in [
+            (LEGACY, varied.clone(), false),
+            (CURRENT, varied, true),
+            (CURRENT, "long output".repeat(400), false),
+        ] {
             let store =
                 Store::disposable(Options::core(), catalog, Metadata::new([1; 16], 1)).unwrap();
-            let text = "long output".repeat(400);
             let event=NewEvent{id:"evt_replay".into(),aggregate_id:"ses_one".into(),created:1,type_:"session.tool.success.1".into(),data:parse_json(&format!(r#"{{"structured":{{}},"content":[{{"type":"text","text":"{text}"}}],"result":"{text}"}}"#)).unwrap()};
             let expected = event.data.clone();
             let stored = store
@@ -364,6 +368,16 @@ mod tests {
                 .unwrap();
             let raw = raw_table.get(pk.as_slice()).unwrap().unwrap();
             if catalog.require::<KvTable>().is_ok() {
+                let key = super::receipt_key::<EventTable>(&pk);
+                assert_eq!(
+                    snapshot
+                        .get::<KvTable>(&super::super::codec::key(&key))
+                        .unwrap()
+                        .is_some(),
+                    compact
+                );
+            }
+            if compact {
                 assert!(raw.value().len() < EventTable::encode(&stored).unwrap().len());
             } else {
                 assert_eq!(raw.value(), EventTable::encode(&stored).unwrap());

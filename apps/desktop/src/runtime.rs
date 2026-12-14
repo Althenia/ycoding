@@ -219,7 +219,11 @@ impl CompioHandle {
         let (tx, rx) = async_channel::bounded::<CompioJob>(MAX_REMOTE_TASKS);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
-            let runtime = match compio::runtime::Runtime::new() {
+            let mut proactor = compio::driver::ProactorBuilder::new();
+            proactor.thread_pool_limit(16);
+            let mut builder = compio::runtime::RuntimeBuilder::new();
+            builder.with_proactor(proactor);
+            let runtime = match builder.build() {
                 Ok(runtime) => {
                     let _ = ready_tx.send(Ok(()));
                     runtime

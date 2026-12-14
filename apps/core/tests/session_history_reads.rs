@@ -177,7 +177,7 @@ async fn warm_window_skips_descriptors_and_bodies_but_reads_current_commit() {
     let (committed, observed) = async_channel::bounded(1);
     let (release, resume) = std::sync::mpsc::channel();
     let resume = std::sync::Mutex::new(resume);
-    store.observe_projections(move |tables, _, _, _| {
+    let _observation = store.observe_projections(move |tables, _, _, _| {
         if tables.contains(&TranscriptRowTable::NAME) {
             committed.try_send(()).unwrap();
             resume
@@ -1313,7 +1313,7 @@ async fn completed_checkpoint_retires_prepared_bodies_but_preserves_canonical_ro
     let client = store.client();
     let service = Service::new(client.clone());
     let (changed, changes) = async_channel::bounded(1);
-    client.observe_commits(move |tables| {
+    let _observation = client.observe_commits(move |tables| {
         if tables.contains(&TranscriptRetirementTable::NAME) {
             let _ = changed.try_send(());
         }

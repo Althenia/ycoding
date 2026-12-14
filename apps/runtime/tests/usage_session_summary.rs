@@ -101,7 +101,8 @@ impl Fixture {
                 if matches!(change, PresentationChange::Queued) {
                     observed.fetch_add(1, Ordering::SeqCst);
                 }
-            });
+            })
+            .detach();
         Self {
             _reports: reports,
             store,

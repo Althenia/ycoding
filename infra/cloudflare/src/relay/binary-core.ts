@@ -233,6 +233,7 @@ type TrackPublisher = {
   receiptID?: string
   received?: bigint
   fragmentOpen?: boolean
+  fragmentOrdinal?: bigint
 }
 type LiveTrackUpstream =
   | TrackPublisher
@@ -361,6 +362,7 @@ export function createRelay(deps: RelayDeps) {
   const heldInputs = new Set<string>()
   const lanes = new Map<string, Promise<void>>()
   const deliveries = new Set<Promise<void>>()
+  const trackFanouts = new Set<Promise<void>>()
   const backendEpochs = new Map<string, { epoch: string; bytes: number }>()
   const acceptedInterests = new Map<string, Scope>()
   const httpReads = new Map<Admission, HttpRead>()
@@ -467,7 +469,9 @@ export function createRelay(deps: RelayDeps) {
   async function resumeDeliveries(browser: Peer) {
     if (!alive(browser) || ![...browser.trackDeliveries.values()].some((ledger) => ledger.queued.length)) return
     const source = agent
-    if (!source || !(await authorize(source)) || !(await authorize(browser)) || source !== agent || !alive(source)) return
+    if (!source) return
+    const [sourceOk, browserOk] = await Promise.all([authorize(source), authorize(browser)])
+    if (!sourceOk || !browserOk || source !== agent || !alive(source)) return
     const connectionID = browser.identity.connectionID
     const ready = [...liveTracks.values()].flatMap((track) => {
       const downstream = track.browsers.get(connectionID)
@@ -913,7 +917,7 @@ export function createRelay(deps: RelayDeps) {
         continue
       const transfer = forward.httpIndex === undefined ? undefined : forward.to.requests.get(forward.requestID ?? "")
       if (transfer) cancelHttp(transfer)
-      else decisions(forward.to, forward.to.connection.close(FailureCategory.LIMIT))
+      else decisions(forward.to, forward.to.connection.close(FailureCategory.LIMIT, tryAgainLaterCloseCode), "slow-recipient")
     }
     const now = deps.monotonic()
     const timeout = trackStallTimeoutMs()
@@ -1021,7 +1025,7 @@ export function createRelay(deps: RelayDeps) {
     )
     const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
     if (sessionIds.length > maxSubscriptions || union.size > maxSubscriptions) {
-      drop(peer, 1009, "LIMIT", "interest-limit")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "interest-limit")
       return
     }
     queued(current, {
@@ -1144,11 +1148,16 @@ export function createRelay(deps: RelayDeps) {
   function authorize(peer: Peer) {
     return authorizeRelayPeer(peer, authority)
   }
+  async function authorizeBatch(candidates: Iterable<Peer>): Promise<Map<Peer, boolean>> {
+    const unique = [...new Set(candidates)]
+    const results = await Promise.all(unique.map(async (peer) => [peer, await authorize(peer)] as const))
+    return new Map(results)
+  }
   function queued(peer: Peer, body: Frame["body"]) {
     if (!alive(peer)) return false
     const copyReservation = WireLimit.SERVER_FRAME_BYTES + 256
     if (!budget.reserve(copyReservation)) {
-      drop(peer, 1009, "LIMIT", "budget-copy")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-copy")
       return false
     }
     try {
@@ -1167,7 +1176,7 @@ export function createRelay(deps: RelayDeps) {
     fromTrackID = incomingFrameTrackID(from, frame),
   ) {
     if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-      drop(to, 1009, "LIMIT", "budget-forward")
+      drop(to, tryAgainLaterCloseCode, "LIMIT", "budget-forward")
       if (
         !heldInputs.has(inputKey(from, frame.ledger, frame.deliveryOrdinal, fromTrackID)) &&
         ![...forwards].some(
@@ -1308,7 +1317,7 @@ export function createRelay(deps: RelayDeps) {
   }
   async function answerNotice(admission: Admission) {
     if (!budget.reserve(32 * 1024)) {
-      drop(admission.peer, 1009, "LIMIT", "budget-notice")
+      drop(admission.peer, tryAgainLaterCloseCode, "LIMIT", "budget-notice")
       return
     }
     try {
@@ -1451,7 +1460,7 @@ export function createRelay(deps: RelayDeps) {
       if (!alive(peer)) return true
     }
     if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-      drop(peer, 1009, "LIMIT", "budget-forward")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-forward")
       return true
     }
     const request = admission.dispatch.request
@@ -1468,7 +1477,7 @@ export function createRelay(deps: RelayDeps) {
     const copyReservation = WireLimit.CLIENT_FRAME_BYTES + 256
     if (!budget.reserve(copyReservation)) {
       releaseForward(record)
-      drop(peer, 1009, "LIMIT", "budget-copy")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-copy")
       return true
     }
     const reserved = frameReservation({ case: "request", value: { ...request, requestId: "18446744073709551615" } })
@@ -1531,7 +1540,7 @@ export function createRelay(deps: RelayDeps) {
       const reservation = 32 * 1024
       if (!budget.reserve(reservation)) {
         for (const peer of peers.values())
-          if (peer.notices && peer.identity.ownerID === ownerID) drop(peer, 1009, "LIMIT", "budget-notice")
+          if (peer.notices && peer.identity.ownerID === ownerID) drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-notice")
         continue
       }
       const delivery = Promise.resolve()
@@ -1539,16 +1548,16 @@ export function createRelay(deps: RelayDeps) {
           const outcomes =
             deps.notifyPush && (bounded || overflow) ? await deps.notifyPush(ownerID, event).catch(() => []) : []
           const presented = new Set<string>()
-          for (const peer of peers.values()) {
-            if (
-              !peer.notices ||
-              presented.has(peer.identity.browserSessionID) ||
-              outcomes.some(
+          const noticeCandidates = [...peers.values()].filter(
+            (peer) =>
+              peer.notices &&
+              !outcomes.some(
                 (outcome) => outcome.owner === peer.identity.browserSessionID && outcome.outcome === "accepted",
-              )
-            )
-              continue
-            if (!(await authorize(peer))) continue
+              ),
+          )
+          const noticeAuth = await authorizeBatch(noticeCandidates)
+          for (const peer of noticeCandidates) {
+            if (presented.has(peer.identity.browserSessionID) || !noticeAuth.get(peer)) continue
             presented.add(peer.identity.browserSessionID)
             queued(peer, {
               case: "control",
@@ -1616,7 +1625,7 @@ export function createRelay(deps: RelayDeps) {
             : 0) * 1024
     if (!budget.reserve(materializationBytes)) {
       heldInputs.delete(key)
-      drop(peer, 1009, "LIMIT", "budget-materialize")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-materialize")
       return
     }
     try {
@@ -1624,7 +1633,7 @@ export function createRelay(deps: RelayDeps) {
         const status = control.value
         if (!budget.reserve(byteLength)) {
           heldInputs.delete(key)
-          drop(peer, 1009, "LIMIT", "budget-status")
+          drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-status")
           return
         }
         const prior = statusBytes ? decodeCompatible(ControlSchema, statusBytes).kind : undefined
@@ -1679,7 +1688,7 @@ export function createRelay(deps: RelayDeps) {
           )
         ) {
           heldInputs.delete(key)
-          drop(peer, 1009, "LIMIT", "budget-materialize")
+          drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-materialize")
           return
         }
         const recorded = deps.notices.complete(
@@ -1819,7 +1828,7 @@ export function createRelay(deps: RelayDeps) {
             return
           }
           if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-            drop(admission.peer, 1009, "LIMIT", "budget-subscription")
+            drop(admission.peer, tryAgainLaterCloseCode, "LIMIT", "budget-subscription")
             consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
             return
           }
@@ -1922,7 +1931,7 @@ export function createRelay(deps: RelayDeps) {
       const charge = acceptedInterests.has(id) ? 0 : RelayLimits.forwardingMetadataBytes
       if (!budget.reserve(charge)) {
         peer.connection.abandonSubscription(admission.agentID!, id)
-        drop(admission.peer, 1009, "LIMIT", "budget-subscription")
+        drop(admission.peer, tryAgainLaterCloseCode, "LIMIT", "budget-subscription")
         return
       }
       decisions(
@@ -1952,7 +1961,7 @@ export function createRelay(deps: RelayDeps) {
     const subscription = admission.subscription
     if (subscription) {
       if (!admission.peer.subscriptions.has(subscription.id) && !budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-        drop(admission.peer, 1009, "LIMIT", "budget-subscription")
+        drop(admission.peer, tryAgainLaterCloseCode, "LIMIT", "budget-subscription")
         consume(peer, frame.ledger, frame.deliveryOrdinal)
         return
       }
@@ -1985,7 +1994,7 @@ export function createRelay(deps: RelayDeps) {
       budget.release(previous.bytes)
       if (!budget.reserve(bytes)) {
         backendEpochs.delete(sessionID)
-        drop(peer, 1009, "LIMIT", "budget-epoch")
+        drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-epoch")
         return false
       }
       backendEpochs.set(sessionID, { epoch, bytes })
@@ -2009,7 +2018,7 @@ export function createRelay(deps: RelayDeps) {
     if (previous) return true
     const bytes = epoch.length * 3 + RelayLimits.forwardingMetadataBytes
     if (!budget.reserve(bytes)) {
-      drop(peer, 1009, "LIMIT", "budget-epoch")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-epoch")
       return false
     }
     backendEpochs.set(scope.target.value, { epoch, bytes })
@@ -2019,55 +2028,67 @@ export function createRelay(deps: RelayDeps) {
     liveTrack: LiveTrack, subgroup: number, bytes: Uint8Array, frame: Frame | undefined, receipt?: FanoutReceipt,
   ) {
     const priority = subgroup === 0 ? 1 : 2
+    const targets: { readonly browserID: string; readonly downstream: LiveTrackBrowser; readonly browser: Peer }[] = []
     for (const [browserID, downstream] of [...liveTrack.browsers]) {
       const browser = peers.get(browserID)
       if (!browser || !alive(browser)) {
         removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
         continue
       }
-      if (!(await authorize(browser))) continue
-      if (liveTrack.browsers.get(browserID) !== downstream) continue
-      if (subgroup > 0 && (downstream.resetDeltas?.includes(subgroup) ||
-          (downstream.resetDeltas?.length ?? 0) >= maxResetDeltasPerBrowserTrack)) continue
-      const pendingBefore = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
-      const receiptID = downstream.receiptID
-      if (subgroup > 0) {
-        const outgoing = receiptID ? deliveryFrame(frame, browser.connection.connectionEpoch, receiptID) : bytes
-        if (pendingBefore === 0 && outgoing) {
-          deps.sendTrack?.(browserID, downstream.requestID, outgoing, { subgroup, priority })
-          if (!deps.trackPendingBytes?.(browserID, downstream.requestID)) continue
-        }
-        deps.resetSubgroup?.(browserID, downstream.requestID, subgroup, MOQ_RESET_DELIVERY_TIMEOUT)
-        downstream.resetDeltas ??= []
-        downstream.resetDeltas.push(subgroup)
-        continue
-      }
-      if (receiptID && (!frame || !receipt)) {
-        deps.publishDone?.(browserID, downstream.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "invalid event batch")
-        removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
-        continue
-      }
-      if (!receiptID && pendingBefore + bytes.byteLength > maxPendingBytes) {
-        evictSlowTrackBrowser(liveTrack, browserID, downstream)
-        continue
-      }
-      if (receiptID && frame && receipt) {
-        if (!queueDelivery(browser, receiptID, frame, receipt)) {
-          evictSlowTrackBrowser(liveTrack, browserID, downstream)
-          continue
-        }
-        while (drainDelivery(browser, liveTrack, downstream)) continue
-      } else if (!deps.sendTrack?.(browserID, downstream.requestID, bytes, { subgroup, priority })) {
-        continue
-      }
-      const pendingAfter = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
-      if (pendingAfter > maxPendingBytes) {
-        evictSlowTrackBrowser(liveTrack, browserID, downstream)
-        continue
-      }
-      if (pendingAfter > 0) downstream.stalledSince ??= deps.monotonic()
-      else downstream.stalledSince = undefined
+      targets.push({ browserID, downstream, browser })
     }
+    await Promise.all(
+      targets.map(async ({ browserID, downstream, browser }) => {
+        if (!(await authorize(browser))) return
+        if (liveTracks.get(liveTrack.track) !== liveTrack) return
+        if (liveTrack.browsers.get(browserID) !== downstream || !alive(browser)) return
+        if (subgroup > 0 && (downstream.resetDeltas?.includes(subgroup) ||
+            (downstream.resetDeltas?.length ?? 0) >= maxResetDeltasPerBrowserTrack)) return
+        const pendingBefore = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
+        const receiptID = downstream.receiptID
+        if (subgroup > 0) {
+          const outgoing = receiptID ? deliveryFrame(frame, browser.connection.connectionEpoch, receiptID) : bytes
+          if (pendingBefore === 0 && outgoing) {
+            deps.sendTrack?.(browserID, downstream.requestID, outgoing, { subgroup, priority })
+            if (!deps.trackPendingBytes?.(browserID, downstream.requestID)) {
+              flush(browser)
+              return
+            }
+          }
+          deps.resetSubgroup?.(browserID, downstream.requestID, subgroup, MOQ_RESET_DELIVERY_TIMEOUT)
+          downstream.resetDeltas ??= []
+          downstream.resetDeltas.push(subgroup)
+          flush(browser)
+          return
+        }
+        if (receiptID && (!frame || !receipt)) {
+          deps.publishDone?.(browserID, downstream.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "invalid event batch")
+          removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
+          return
+        }
+        if (!receiptID && pendingBefore + bytes.byteLength > maxPendingBytes) {
+          evictSlowTrackBrowser(liveTrack, browserID, downstream)
+          return
+        }
+        if (receiptID && frame && receipt) {
+          if (!queueDelivery(browser, receiptID, frame, receipt)) {
+            evictSlowTrackBrowser(liveTrack, browserID, downstream)
+            return
+          }
+          while (drainDelivery(browser, liveTrack, downstream)) continue
+        } else if (!deps.sendTrack?.(browserID, downstream.requestID, bytes, { subgroup, priority })) {
+          return
+        }
+        const pendingAfter = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
+        if (pendingAfter > maxPendingBytes) {
+          evictSlowTrackBrowser(liveTrack, browserID, downstream)
+          return
+        }
+        if (pendingAfter > 0) downstream.stalledSince ??= deps.monotonic()
+        else downstream.stalledSince = undefined
+        flush(browser)
+      }),
+    )
     pruneLiveTrackIfEmpty(liveTrack)
   }
   function settleLegacyTrackResult(peer: Peer, frame: Frame, requestID: string, trackKey: string) {
@@ -2141,11 +2162,15 @@ export function createRelay(deps: RelayDeps) {
     if (!(await authorize(peer)) || entry.ordinal === undefined) return
     const key = inputKey(peer, LedgerClass.EVENT, entry.ordinal, fromTrackID)
     heldInputs.add(key)
-    for (const client of peers.values()) {
+    const candidates = [...peers.values()].filter((client) => {
       const accepted = client.subscriptions.get(entry.subscriptionID)
-      if (!accepted || accepted.epoch !== entry.batch.sourceEpoch || !(await authorize(client))) continue
+      return accepted !== undefined && accepted.epoch === entry.batch.sourceEpoch
+    })
+    const authorized = await authorizeBatch(candidates)
+    for (const client of candidates) {
+      if (!authorized.get(client)) continue
       if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-        drop(client, 1009, "LIMIT", "budget-subscription")
+        drop(client, tryAgainLaterCloseCode, "LIMIT", "budget-subscription")
         continue
       }
       const record: Forward = {
@@ -2214,7 +2239,7 @@ export function createRelay(deps: RelayDeps) {
     }
     const quotaReservation = 32 * 1024
     if (!budget.reserve(quotaReservation)) {
-      drop(peer, 1009, "LIMIT", "budget-quota")
+      drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-quota")
       return
     }
     try {
@@ -2280,12 +2305,19 @@ export function createRelay(deps: RelayDeps) {
     const noticed = new Set(subscribed.filter((browserSessionID) => granted.has(noticeMember(browserSessionID))))
     const presented = new Set(viewers.filter((browserSessionID) => granted.has(browserMember(browserSessionID))))
     const shown = new Set<string>()
-    for (const client of Array.from(peers.values())) {
+    const quotaClients = Array.from(peers.values()).filter((client) => {
+      if (!client.notices) return false
+      const browserSessionID = client.identity.browserSessionID
+      const present = presented.has(browserSessionID) && !shown.has(browserSessionID)
+      return noticed.has(browserSessionID) || present
+    })
+    const quotaAuth = await authorizeBatch(quotaClients)
+    for (const client of quotaClients) {
       if (!client.notices) continue
       const browserSessionID = client.identity.browserSessionID
       const present = presented.has(browserSessionID) && !shown.has(browserSessionID)
       if (!noticed.has(browserSessionID) && !present) continue
-      if (!(await authorize(client))) continue
+      if (!quotaAuth.get(client)) continue
       if (noticed.has(browserSessionID))
         queued(client, {
           case: "control",
@@ -2378,16 +2410,20 @@ export function createRelay(deps: RelayDeps) {
       if (credit.ledger === LedgerClass.EVENT && (ledger
         ? creditDelivery(peer, ledger, credit.consumedThrough)
         : released.length || received.decisions.some((entry) => entry.type === "eventBatchReleased" && entry.consumed)))
-        await resumeDeliveries(peer)
+        tasks.push(resumeDeliveries(peer))
     }
     if (
       !established &&
       peer.identity.role === "client" &&
       peer.connection.state === "established" &&
-      statusBytes &&
-      (await authorize(peer))
+      statusBytes
     ) {
-      queued(peer, { case: "control", value: decodeCompatible(ControlSchema, statusBytes) })
+      tasks.push(
+        (async () => {
+          if (statusBytes && (await authorize(peer)))
+            queued(peer, { case: "control", value: decodeCompatible(ControlSchema, statusBytes) })
+        })(),
+      )
     }
     if (!established && agent === peer && peer.connection.state === "established") tasks.push(resumeHeld())
     receipts()
@@ -2395,7 +2431,7 @@ export function createRelay(deps: RelayDeps) {
       if (!alive(peer)) break
       if (entry.type === "dispatch") {
         if (peer.identity.role !== "client" || !budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-          drop(peer, 1009, "LIMIT", "dispatch-refused")
+          drop(peer, tryAgainLaterCloseCode, "LIMIT", "dispatch-refused")
           break
         }
         const scope = entry.request.scope?.target
@@ -2526,17 +2562,18 @@ export function createRelay(deps: RelayDeps) {
                 peer.connection.beginHydration(id)
                 decisions(peer, peer.connection.completeHydration(id, entry.sourceEpoch, deps.monotonic()))
               }
-              for (const client of peers.values()) {
-                if (
-                  client.identity.role !== "client" ||
-                  client.connection.state !== "established" ||
-                  !subscriptions.some((id) => {
+              const resyncClients = [...peers.values()].filter(
+                (client) =>
+                  client.identity.role === "client" &&
+                  client.connection.state === "established" &&
+                  subscriptions.some((id) => {
                     const held = client.subscriptions.get(id)
                     return held !== undefined && !held.orphaned
-                  }) ||
-                  !(await authorize(client))
-                )
-                  continue
+                  }),
+              )
+              const resyncAuth = await authorizeBatch(resyncClients)
+              for (const client of resyncClients) {
+                if (!resyncAuth.get(client)) continue
                 queued(client, received.frame!.body)
               }
             }),
@@ -2574,9 +2611,14 @@ export function createRelay(deps: RelayDeps) {
               if (browser && alive(browser)) sendInterestSnapshot(browser)
             }
           }
-          for (const client of peers.values()) {
+          const batchResyncClients = [...peers.values()].filter((client) => {
             const held = client.subscriptions.get(subscriptionID)
-            if (!held || held.orphaned || held.resyncNotified || !(await authorize(client))) continue
+            return held !== undefined && !held.orphaned && !held.resyncNotified
+          })
+          const batchResyncAuth = await authorizeBatch(batchResyncClients)
+          for (const client of batchResyncClients) {
+            const held = client.subscriptions.get(subscriptionID)
+            if (!held || held.orphaned || held.resyncNotified || !batchResyncAuth.get(client)) continue
             if (client.subscriptions.get(subscriptionID) !== held) continue
             held.resyncNotified = true
             queued(client, body)
@@ -2597,8 +2639,10 @@ export function createRelay(deps: RelayDeps) {
               if (!(await authorize(peer))) return
               const key = inputKey(peer, LedgerClass.EVENT, frame.deliveryOrdinal, fromTrackID)
               heldInputs.add(key)
-              for (const client of peers.values()) {
-                if (!client.subscriptions.has(entry.subscriptionID) || !(await authorize(client))) continue
+              const streamEndClients = [...peers.values()].filter((client) => client.subscriptions.has(entry.subscriptionID))
+              const streamEndAuth = await authorizeBatch(streamEndClients)
+              for (const client of streamEndClients) {
+                if (!streamEndAuth.get(client)) continue
                 forward(peer, frame, client, frame.body, undefined, fromTrackID)
                 client.subscriptions.delete(entry.subscriptionID)
                 budget.release(RelayLimits.forwardingMetadataBytes)
@@ -2666,7 +2710,7 @@ export function createRelay(deps: RelayDeps) {
             continue
           }
           if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
-            drop(peer, 1009, "LIMIT", "budget-forward")
+            drop(peer, tryAgainLaterCloseCode, "LIMIT", "budget-forward")
             continue
           }
           const byteLength = typeof data === "string" ? 0 : data.byteLength
@@ -2677,8 +2721,12 @@ export function createRelay(deps: RelayDeps) {
             ).finally(() => budget.release(RelayLimits.forwardingMetadataBytes)),
           )
         } else {
-          if (!(await authorize(peer))) continue
-          consume(peer, received.frame.ledger, received.frame.deliveryOrdinal)
+          const clientFrame = received.frame
+          tasks.push(
+            (async () => {
+              if (await authorize(peer)) consume(peer, clientFrame.ledger, clientFrame.deliveryOrdinal)
+            })(),
+          )
         }
       }
     }
@@ -2990,19 +3038,25 @@ export function createRelay(deps: RelayDeps) {
       flushAll()
     }
   }
-  async function receiveTrackFrame(connectionID: string, trackFrame: MoqTrackFrame) {
+  async function receiveTrackFrame(
+    connectionID: string,
+    trackFrame: MoqTrackFrame,
+  ): Promise<{ readonly delivery: Promise<void> } | undefined> {
     const peer = peers.get(connectionID)
-    if (!peer || peer !== agent || !alive(peer)) return
+    if (!peer || peer !== agent || !alive(peer)) return undefined
     peer.seenAt = deps.monotonic()
-    if (!(await authorize(peer))) return
+    if (!(await authorize(peer))) return undefined
     const trackKey = agentTrackByRequestID.get(trackFrame.requestID)
     const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
-    if (!liveTrack || liveTrack.state !== "active" || liveTrack.upstream?.mode !== "tracks") return
+    if (!liveTrack || liveTrack.state !== "active" || liveTrack.upstream?.mode !== "tracks") return undefined
     const upstream = liveTrack.upstream
-    const fail = () => receiveTrackEvent(connectionID, { type: "trackFailed", requestID: trackFrame.requestID, track: liveTrack.track })
+    const fail = async () => {
+      await receiveTrackEvent(connectionID, { type: "trackFailed", requestID: trackFrame.requestID, track: liveTrack.track })
+      return undefined
+    }
     if (trackFrame.bytes.byteLength > maxTrackFrameBytes) {
-      if (trackFrame.subgroup === 0) await fail()
-      return
+      if (trackFrame.subgroup === 0) return fail()
+      return undefined
     }
     const reliable = trackFrame.subgroup === 0
     const decoded = reliable || [...liveTrack.browsers.values()].some((item) => item.receiptID)
@@ -3023,29 +3077,47 @@ export function createRelay(deps: RelayDeps) {
       ) return fail()
     }
     const receipt = reliable && frame && frame.deliveryOrdinal > 0n
-      ? { ordinal: frame.deliveryOrdinal, bytes: trackFrame.bytes.byteLength, waiting: 0, consumed: false }
+      ? { ordinal: frame.deliveryOrdinal, bytes: trackFrame.bytes.byteLength, waiting: 1, consumed: false }
       : undefined
     if (receipt) {
       if ((liveTrack.receipts?.length ?? 0) >= peer.connection.budgets.eventQueueCount) return fail()
       upstream.receiptID = keyed ? key : liveTrack.track
       if (keyed && !peer.connection.admitDynamicEvent(key, receipt.ordinal, receipt.bytes)) return fail()
       upstream.received = receipt.ordinal
-    }
-    const legacyBytes = keyed && frame && batch && [...liveTrack.browsers.values()].some((browser) => !browser.receiptID)
-      ? encodeStrict(FrameSchema, { ...frame, body: { case: "eventBatch", value: { ...batch, subscriptionId: `track:${liveTrack.track}` } } })
-      : trackFrame.bytes
-    if (reliable && decoded?.fragmentOpen) upstream.fragmentOpen = true
-    await fanOutTrackBytes(liveTrack, trackFrame.subgroup, legacyBytes, frame, receipt)
-    if (receipt && peer === agent && alive(peer) && liveTracks.get(liveTrack.track) === liveTrack) {
-      if (upstream.fragmentOpen && !decoded?.fragmentOpen) {
-        upstream.fragmentOpen = undefined
-        acceptPendingBrowsers(liveTrack)
-      }
       if (!reserveTrackSlot(1)) return fail()
       liveTrack.receipts ??= []
       liveTrack.receipts.push(receipt)
     }
-    flushAll()
+    const legacyBytes = keyed && frame && batch && [...liveTrack.browsers.values()].some((browser) => !browser.receiptID)
+      ? encodeStrict(FrameSchema, { ...frame, body: { case: "eventBatch", value: { ...batch, subscriptionId: `track:${liveTrack.track}` } } })
+      : trackFrame.bytes
+    if (reliable && decoded?.fragmentOpen) {
+      upstream.fragmentOpen = true
+      upstream.fragmentOrdinal = receipt?.ordinal ?? frame?.deliveryOrdinal
+    }
+    const closingFragment = Boolean(receipt && upstream.fragmentOpen && !decoded?.fragmentOpen)
+    const delivery = inLane(`${connectionID}:track:${liveTrack.track}`, async () => {
+      try {
+        if (liveTracks.get(liveTrack.track) === liveTrack && peer === agent && alive(peer)) {
+          await fanOutTrackBytes(liveTrack, trackFrame.subgroup, legacyBytes, frame, receipt)
+          if (
+            closingFragment &&
+            peer === agent &&
+            alive(peer) &&
+            liveTracks.get(liveTrack.track) === liveTrack &&
+            (upstream.fragmentOrdinal ?? 0n) < receipt!.ordinal
+          ) {
+            upstream.fragmentOpen = undefined
+            acceptPendingBrowsers(liveTrack)
+          }
+        }
+      } finally {
+        if (receipt) settleDelivery(receipt, false)
+      }
+    })
+    trackFanouts.add(delivery)
+    void delivery.finally(() => trackFanouts.delete(delivery))
+    return { delivery }
   }
 
   return {
@@ -3058,8 +3130,11 @@ export function createRelay(deps: RelayDeps) {
     },
     handleTrackEvent: (connectionID: string, event: MoqTrackEvent) =>
       inLane(ingressLane(connectionID), () => receiveTrackEvent(connectionID, event)),
-    handleTrackFrame: (connectionID: string, frame: MoqTrackFrame) =>
-      inLane(ingressLane(connectionID), () => receiveTrackFrame(connectionID, frame)),
+    handleTrackFrame: async (connectionID: string, frame: MoqTrackFrame) => {
+      const queued = await inLane(ingressLane(connectionID), () => receiveTrackFrame(connectionID, frame))
+      if (queued) await queued.delivery
+      flushAll()
+    },
     snapshot(): RelaySnapshot | undefined {
       if (
         agentRequests.size ||
@@ -3068,7 +3143,8 @@ export function createRelay(deps: RelayDeps) {
         forwards.size ||
         heldInputs.size ||
         httpReads.size ||
-        deliveries.size
+        deliveries.size ||
+        trackFanouts.size
       )
         return undefined
       const savedLiveTracks: LiveTrackSnapshot[] = []
@@ -3297,7 +3373,7 @@ export function createRelay(deps: RelayDeps) {
           [...peers.values()].filter((peer) => peer.identity.role === "client").length >= RelayLimits.browserPeers) ||
         !budget.reserve(RelayLimits.peerMetadataBytes)
       ) {
-        refuse(1009, "LIMIT", "attach-limit")
+        refuse(tryAgainLaterCloseCode, "LIMIT", "attach-limit")
         return
       }
       identity ??= { ownerID: connection.ownerID, deviceID: connection.deviceID }
@@ -3429,6 +3505,7 @@ export function createRelay(deps: RelayDeps) {
 }
 
 const quotaClaimGraceMs = 120_000
+const tryAgainLaterCloseCode = 1013
 function browserMember(browserSessionID: string) {
   return `browser:${browserSessionID}`
 }

@@ -90,7 +90,7 @@ impl Connector {
         let task = std::thread::Builder::new()
             .name("ycoding-v5-connector".into())
             .spawn(move || {
-                let runtime = compio::runtime::Runtime::new().map_err(|_| Error::Setup)?;
+                let runtime = ycoding_core::exec::build_runtime().map_err(|_| Error::Setup)?;
                 runtime.block_on(supervise(
                     control,
                     settings,
@@ -121,12 +121,13 @@ async fn supervise(
     settings: Settings,
     environment: Arc<Environment>,
     dispatcher: Arc<Dispatcher>,
-    stopped: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let mut intent = control.subscribe();
     let mut attempt = 0u32;
     let mut lost = None;
     let mut lease = None;
+    let mut wake_monitor = super::wake::WakeMonitor::new();
     let mut tasks = DispatchTasks {
         jobs: Vec::new(),
         read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
@@ -170,8 +171,8 @@ async fn supervise(
                         State::Connecting,
                         Some("Another local server owns the Remote connection; retrying."),
                     );
-                    let mut sleep =
-                        std::pin::pin!(ycoding_core::exec::sleep(settings.conflict_delay).fuse());
+                    let delay = super::wake::jittered_delay(settings.conflict_delay);
+                    let mut sleep = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
                     let mut changed = std::pin::pin!(intent.changed().fuse());
                     let mut stop = std::pin::pin!(stopped.changed().fuse());
                     futures_util::select! {
@@ -201,6 +202,8 @@ async fn supervise(
             }
         }
         control.publish(current.generation, State::Connecting, None);
+        wake_monitor.drain_pending();
+        wake_monitor.reset_clock();
         let lifetime = ConnectionLifetime::new(attempt, lost);
         let result = {
             let mut connecting = std::pin::pin!(
@@ -212,6 +215,7 @@ async fn supervise(
                     dispatcher.clone(),
                     &mut tasks,
                     &lifetime,
+                    &mut wake_monitor,
                 )
                 .fuse()
             );
@@ -306,7 +310,12 @@ async fn supervise(
             }
             continue;
         }
-        let (delay, message) = if result == Err(Error::Conflict) {
+        let is_conflict = result == Err(Error::Conflict);
+        let sleep_jumped = !is_conflict && wake_monitor.check_sleep_jump().is_some();
+        if sleep_jumped {
+            attempt = 0;
+        }
+        let (base_delay, message) = if is_conflict {
             (
                 settings.conflict_delay,
                 "Another connector is online for this device. Close that connection or wait for it to expire; retrying.",
@@ -325,22 +334,44 @@ async fn supervise(
                 },
             )
         };
+        let delay = if sleep_jumped {
+            Duration::ZERO
+        } else if is_conflict {
+            super::wake::jittered_delay(base_delay)
+        } else {
+            let ceiling = if established_ms.is_some() {
+                settings
+                    .reconnect_max
+                    .min(settings.reconnect_initial.saturating_mul(2))
+            } else {
+                settings.reconnect_max
+            };
+            super::wake::jittered_delay(base_delay.min(ceiling)).min(settings.reconnect_max)
+        };
         tracing::info!(
             attempt,
             cause = cause(&result),
             delay_ms = delay.as_millis() as u64,
+            sleep_jumped,
             "remote reconnect scheduled"
         );
-        attempt = attempt.saturating_add(1).min(30);
+        if !sleep_jumped {
+            attempt = attempt.saturating_add(1).min(30);
+        }
         control.publish(current.generation, State::Connecting, Some(message));
-        {
-            let mut sleep = std::pin::pin!(ycoding_core::exec::sleep(delay).fuse());
-            let mut changed = std::pin::pin!(intent.changed().fuse());
-            let mut stop = std::pin::pin!(stopped.changed().fuse());
-            futures_util::select! {
-                _ = sleep => {}
-                _ = changed => { attempt = 0; }
-                _ = stop => break,
+        if !delay.is_zero() {
+            match wait_reconnect_backoff(
+                delay,
+                !is_conflict,
+                &mut wake_monitor,
+                &mut intent,
+                &mut stopped,
+            )
+            .await
+            {
+                BackoffOutcome::Retry => {}
+                BackoffOutcome::ResetAndRetry => attempt = 0,
+                BackoffOutcome::Stop => break,
             }
         }
     }
@@ -368,6 +399,67 @@ async fn supervise(
         }
     }
     result.map_err(|_| Error::Shutdown)?
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffOutcome {
+    Retry,
+    ResetAndRetry,
+    Stop,
+}
+
+async fn wait_reconnect_backoff(
+    delay: Duration,
+    allow_network_wake: bool,
+    wake_monitor: &mut super::wake::WakeMonitor,
+    intent: &mut watch::Receiver<Intent>,
+    stopped: &mut watch::Receiver<bool>,
+) -> BackoffOutcome {
+    const SLEEP_CHECK_STEP: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + delay;
+    loop {
+        if allow_network_wake && wake_monitor.check_sleep_jump().is_some() {
+            return BackoffOutcome::ResetAndRetry;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return BackoffOutcome::Retry;
+        }
+        let step = if allow_network_wake {
+            (deadline - now).min(SLEEP_CHECK_STEP)
+        } else {
+            deadline - now
+        };
+        let woke = {
+            let mut sleep = std::pin::pin!(ycoding_core::exec::sleep(step).fuse());
+            let mut wake = std::pin::pin!(
+                async {
+                    if allow_network_wake {
+                        wake_monitor.wait().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            let mut changed = std::pin::pin!(intent.changed().fuse());
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            futures_util::select! {
+                _ = sleep => false,
+                _ = wake => true,
+                _ = changed => return BackoffOutcome::ResetAndRetry,
+                _ = stop => return BackoffOutcome::Stop,
+            }
+        };
+        if woke {
+            wake_monitor.drain_pending();
+            return if wake_monitor.check_sleep_jump().is_some() {
+                BackoffOutcome::ResetAndRetry
+            } else {
+                BackoffOutcome::Retry
+            };
+        }
+    }
 }
 
 async fn reap(jobs: &mut Vec<TaskHandle<()>>) -> Result<(), Error> {
@@ -498,6 +590,14 @@ impl ConnectionLifetime {
             return;
         }
         *opened = Some((Instant::now(), connection.to_owned()));
+        if let Some(lost) = self.lost {
+            operations::record_keyed(
+                Metric::RemoteReconnectDurationMicros,
+                lost.elapsed().as_micros() as u64,
+                Outcome::Ok,
+                crate::wire_trace::connection_key(connection),
+            );
+        }
         tracing::info!(
             attempt = self.attempt,
             %connection,
@@ -633,6 +733,7 @@ fn startup_failure(error: Error, stage: StartupStage) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect(
     settings: &Settings,
     control: &Control,
@@ -641,6 +742,7 @@ async fn connect(
     dispatcher: Arc<Dispatcher>,
     tasks: &mut DispatchTasks,
     lifetime: &ConnectionLifetime,
+    wake_monitor: &mut super::wake::WakeMonitor,
 ) -> Result<(), Error> {
     tasks.pacing.serial = tasks.pacing.serial.wrapping_add(1);
     tasks.pacing.quota.begin();
@@ -796,7 +898,7 @@ async fn connect(
     let (write_completions, writes) =
         async_channel::bounded::<(Done, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
     let mut results = CompletionReceivers::new(reads, writes);
-    let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
+    let mut next_quota_refresh: Option<Instant> = None;
     let mut invalidation_pending = false;
     let mut shell_invalidation = None;
     let mut woken = false;
@@ -871,10 +973,16 @@ async fn connect(
             driver.notifications.start_reads(core);
         }
         tasks.pacing.drain(&environment);
+        if tasks.pacing.quota.is_empty() {
+            next_quota_refresh = None;
+        } else if next_quota_refresh.is_none() {
+            next_quota_refresh = Some(Instant::now() + QUOTA_REFRESH);
+        }
         if driver.established {
-            if Instant::now() >= next_quota_refresh {
+            if next_quota_refresh.is_some_and(|due| Instant::now() >= due) {
                 tasks.pacing.quota.refresh();
-                next_quota_refresh = Instant::now() + QUOTA_REFRESH;
+                next_quota_refresh =
+                    (!tasks.pacing.quota.is_empty()).then(|| Instant::now() + QUOTA_REFRESH);
             }
             let now = ids::now_millis().max(0) as u64;
             while let Some(quota) = tasks.pacing.quota.next(serial, now) {
@@ -891,6 +999,9 @@ async fn connect(
                     Err(error) => return Err(protocol_error(error)),
                 }
             }
+            if tasks.pacing.quota.is_empty() {
+                next_quota_refresh = None;
+            }
         }
         if !control.current(intent.generation) {
             return Err(Error::Transport);
@@ -898,75 +1009,7 @@ async fn connect(
         driver.feed_events()?;
         driver.feed_responses(&dispatcher)?;
         driver.feed_transfers()?;
-        let mut sent = false;
-        if carrier.send_capacity() == 0 {
-            for decision in driver.machine.advance(driver.now()) {
-                match decision {
-                    Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
-                    Decision::Closed(close) => return Err(driver.protocol_close(close.category)),
-                    _ => {}
-                }
-            }
-        } else if let Some(prepared) = driver.machine.prepare_handoff(driver.now()) {
-            let track_id = prepared.track_id().map(str::to_owned);
-            let end_track = matches!(
-                prepared.frame().body,
-                Some(v5::frame::Body::BulkEnd(_) | v5::frame::Body::StreamEnd(_))
-            );
-            let ended_transfer = match &prepared.frame().body {
-                Some(v5::frame::Body::BulkEnd(end)) => Some(end.transfer_id.clone()),
-                _ => None,
-            };
-            let bytes = prepared.frame().encode_to_vec();
-            let association = match &prepared.frame().body {
-                Some(v5::frame::Body::Result(result)) => Some(result.request_id.clone()),
-                _ => None,
-            };
-            let length = bytes.len() as u64;
-            if !control.current(intent.generation) {
-                return Err(Error::Transport);
-            }
-            let decisions = driver
-                .machine
-                .handoff(prepared, length, driver.now())
-                .map_err(protocol_error)?;
-            let mut handed = false;
-            for decision in decisions {
-                match decision {
-                    Decision::Send(_) => handed = true,
-                    Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
-                    Decision::Closed(close) => {
-                        tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, length, "remote connection closed at handoff");
-                        return Err(driver.protocol_close(close.category));
-                    }
-                    _ => {}
-                }
-            }
-            if handed {
-                if let Some(transfer_id) = ended_transfer {
-                    driver.active_transfers.remove(&transfer_id);
-                }
-                if let Some(tid) = track_id.as_deref()
-                    && driver.bound_tracks.contains_key(tid)
-                {
-                    let delivered = driver
-                        .bound_tracks
-                        .get(tid)
-                        .is_some_and(|publisher| publisher.send(bytes));
-                    if !delivered {
-                        driver.stall_track(tid)?;
-                    } else if end_track && let Some(publisher) = driver.bound_tracks.remove(tid) {
-                        publisher.end(PublishDoneCode::TrackEnded, "complete");
-                    }
-                } else if !carrier.send(bytes) {
-                    return Err(ConnectionFailure::Write.into());
-                }
-                if let Some(id) = association {
-                    driver.settle_subscription(&id)?;
-                }
-                sent = true;
-            }
-        }
+        let has_more = pump_outgoing(&mut driver, &mut carrier, control, intent.generation)?;
         for decision in driver.machine.take_decisions() {
             match decision {
                 Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
@@ -978,12 +1021,11 @@ async fn connect(
             }
         }
         let mut deadline = if driver.established {
-            Some(
-                driver
-                    .notifications
-                    .next_deadline()
-                    .map_or(next_quota_refresh, |due| due.min(next_quota_refresh)),
-            )
+            match (driver.notifications.next_deadline(), next_quota_refresh) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            }
         } else {
             None
         };
@@ -998,6 +1040,7 @@ async fn connect(
             Expired,
             StartRenew,
             Renewed(Result<super::Credential, Error>),
+            SystemWake,
             Woken,
             Track(Result<TrackRequest, async_channel::RecvError>),
             UsageChanged(bool),
@@ -1023,6 +1066,7 @@ async fn connect(
                 }
                 .fuse()
             );
+            let mut sys_wake = std::pin::pin!(wake_monitor.wait().fuse());
             let mut wake_wait = std::pin::pin!(wake.wait().fuse());
             let mut track_wait = std::pin::pin!(
                 async {
@@ -1067,6 +1111,7 @@ async fn connect(
                 _ = expiry => Event::Expired,
                 _ = renew_at => Event::StartRenew,
                 renewed = renewed => Event::Renewed(renewed),
+                _ = sys_wake => Event::SystemWake,
                 _ = wake_wait => Event::Woken,
                 _ = resumed => Event::Woken,
                 request = track_wait => Event::Track(request),
@@ -1078,7 +1123,7 @@ async fn connect(
                 incoming = incoming_wait => Event::Incoming(incoming),
             }
         };
-        let event = if sent {
+        let event = if has_more {
             match futures_util::future::select(
                 std::pin::pin!(wait_event),
                 std::pin::pin!(ycoding_core::exec::yield_now()),
@@ -1092,7 +1137,26 @@ async fn connect(
             wait_event.await
         };
         match event {
-            Event::Expired => return Err(ConnectionFailure::CredentialRenewal.into()),
+            Event::Expired => {
+                let now_ms = ids::now_millis();
+                if now_ms < credential_expires_at {
+                    let remaining = Duration::from_millis((credential_expires_at - now_ms) as u64);
+                    expiry_at = Instant::now() + remaining;
+                    continue;
+                }
+                return Err(ConnectionFailure::CredentialRenewal.into());
+            }
+            Event::SystemWake => {
+                wake_monitor.drain_pending();
+                let _ = wake_monitor.check_sleep_jump();
+                let now_ms = ids::now_millis();
+                if now_ms >= credential_expires_at {
+                    return Err(ConnectionFailure::CredentialRenewal.into());
+                }
+                let remaining = Duration::from_millis((credential_expires_at - now_ms) as u64);
+                expiry_at = Instant::now() + remaining;
+                renew_due = Instant::now() + renewal_delay(credential_expires_at, now_ms);
+            }
             Event::StartRenew => {
                 let credentials = settings.credentials.clone();
                 renewal = Some(Box::pin(async move {
@@ -1351,15 +1415,10 @@ async fn connect(
                                 let control = control.clone();
                                 let lane = if mutation
                                     && descriptor.diagnostic_name != "native.mcp.call"
+                                    && let Some(key) =
+                                        mutation_lane_key(&request.scope, request.operation_id)
                                 {
                                     tasks.lanes.retain(|_, lane| lane.strong_count() > 0);
-                                    let key = match &request.scope.target {
-                                        Some(
-                                            v5::scope::Target::Session(id)
-                                            | v5::scope::Target::Form(id),
-                                        ) => id.clone(),
-                                        _ => String::new(),
-                                    };
                                     let lock = tasks
                                         .lanes
                                         .get(&key)
@@ -1549,7 +1608,17 @@ async fn connect(
                             Decision::CancelWork {
                                 target,
                                 mutation: _,
-                            } => driver.cancel(&target),
+                            } => {
+                                let started = Instant::now();
+                                driver.cancel(&target);
+                                operations::record_workload(
+                                    Metric::CancelLatencyMicros,
+                                    started.elapsed().as_micros() as u64,
+                                    Outcome::Ok,
+                                    2,
+                                    0,
+                                );
+                            }
                             Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
                             Decision::EventBatchReleased { .. } => {}
                             Decision::Closed(close) => {
@@ -1577,6 +1646,115 @@ async fn connect(
             }
         }
     }
+}
+
+fn mutation_lane_key(scope: &v5::Scope, operation: u32) -> Option<String> {
+    match &scope.target {
+        Some(v5::scope::Target::Session(id)) => Some(format!("session:{id}")),
+        Some(v5::scope::Target::Form(id)) => Some(format!("form:{id}")),
+        Some(v5::scope::Target::Workspace(id)) => Some(format!("workspace:{id}")),
+        Some(v5::scope::Target::Machine(_)) => Some(format!("machine:{operation}")),
+        Some(v5::scope::Target::Global(_)) => Some(format!("global:{operation}")),
+        _ => None,
+    }
+}
+
+fn pump_outgoing(
+    driver: &mut Driver,
+    carrier: &mut ycoding_moq::Carrier,
+    control: &Control,
+    generation: u64,
+) -> Result<bool, Error> {
+    const MAX_BATCH: usize = 32;
+    let mut control_cap = carrier.send_capacity();
+    if control_cap == 0 {
+        for decision in driver.machine.advance(driver.now()) {
+            match decision {
+                Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
+                Decision::Closed(close) => return Err(driver.protocol_close(close.category)),
+                _ => {}
+            }
+        }
+    }
+    let mut pumped = 0usize;
+    while pumped < MAX_BATCH {
+        let Some(prepared) = driver.machine.prepare_handoff(driver.now()) else {
+            return Ok(false);
+        };
+        let is_bound = prepared
+            .track_id()
+            .is_some_and(|tid| driver.bound_tracks.contains_key(tid));
+        if !is_bound && control_cap == 0 {
+            driver
+                .machine
+                .abort_prepared(prepared)
+                .map_err(protocol_error)?;
+            return Ok(false);
+        }
+        let track_id = prepared.track_id().map(str::to_owned);
+        let end_track = matches!(
+            prepared.frame().body,
+            Some(v5::frame::Body::BulkEnd(_) | v5::frame::Body::StreamEnd(_))
+        );
+        let ended_transfer = match &prepared.frame().body {
+            Some(v5::frame::Body::BulkEnd(end)) => Some(end.transfer_id.clone()),
+            _ => None,
+        };
+        let bytes = prepared.frame().encode_to_vec();
+        let association = match &prepared.frame().body {
+            Some(v5::frame::Body::Result(result)) => Some(result.request_id.clone()),
+            _ => None,
+        };
+        let length = bytes.len() as u64;
+        if !control.current(generation) {
+            return Err(Error::Transport);
+        }
+        let decisions = driver
+            .machine
+            .handoff(prepared, length, driver.now())
+            .map_err(protocol_error)?;
+        let mut handed = false;
+        for decision in decisions {
+            match decision {
+                Decision::Send(_) => handed = true,
+                Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
+                Decision::Closed(close) => {
+                    tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, length, "remote connection closed at handoff");
+                    return Err(driver.protocol_close(close.category));
+                }
+                _ => {}
+            }
+        }
+        if !handed {
+            return Ok(false);
+        }
+        if let Some(transfer_id) = ended_transfer {
+            driver.active_transfers.remove(&transfer_id);
+        }
+        if let Some(tid) = track_id.as_deref()
+            && driver.bound_tracks.contains_key(tid)
+        {
+            let delivered = driver
+                .bound_tracks
+                .get(tid)
+                .is_some_and(|publisher| publisher.send(bytes));
+            if !delivered {
+                driver.stall_track(tid)?;
+            } else if end_track && let Some(publisher) = driver.bound_tracks.remove(tid) {
+                publisher.end(PublishDoneCode::TrackEnded, "complete");
+            }
+        } else {
+            if !carrier.send(bytes) {
+                return Err(ConnectionFailure::Write.into());
+            }
+            control_cap = control_cap.saturating_sub(1);
+        }
+        if let Some(id) = association {
+            driver.settle_subscription(&id)?;
+        }
+        pumped += 1;
+    }
+    Ok(true)
 }
 
 fn try_spawn_work<F>(future: F) -> Result<TaskHandle<F::Output>, DispatchError>
@@ -2139,5 +2317,76 @@ mod tests {
         ] {
             assert_eq!(protocol_error(peer), Error::Incompatible, "{peer:?}");
         }
+    }
+
+    #[test]
+    fn mutation_lane_key_isolates_sessions_without_collapsing_global_or_location() {
+        let session = v5::Scope {
+            target: Some(v5::scope::Target::Session("ses_1".into())),
+        };
+        let form = v5::Scope {
+            target: Some(v5::scope::Target::Form("frm_1".into())),
+        };
+        let workspace = v5::Scope {
+            target: Some(v5::scope::Target::Workspace("ws_1".into())),
+        };
+        let global = v5::Scope {
+            target: Some(v5::scope::Target::Global(v5::Empty {})),
+        };
+        let machine = v5::Scope {
+            target: Some(v5::scope::Target::Machine(v5::Empty {})),
+        };
+        assert_eq!(
+            mutation_lane_key(&session, 1).as_deref(),
+            Some("session:ses_1")
+        );
+        assert_eq!(mutation_lane_key(&form, 1).as_deref(), Some("form:frm_1"));
+        assert_eq!(
+            mutation_lane_key(&workspace, 1).as_deref(),
+            Some("workspace:ws_1")
+        );
+        assert_eq!(mutation_lane_key(&global, 1).as_deref(), Some("global:1"));
+        assert_ne!(mutation_lane_key(&global, 1), mutation_lane_key(&global, 2));
+        assert_eq!(mutation_lane_key(&machine, 1).as_deref(), Some("machine:1"));
+        assert_ne!(
+            mutation_lane_key(&machine, 1),
+            mutation_lane_key(&machine, 2)
+        );
+    }
+
+    #[compio::test]
+    async fn wait_reconnect_backoff_wakes_on_network_restoration_and_preserves_conflict() {
+        let (_intent_tx, mut intent) = watch::channel(super::super::Intent {
+            enabled: true,
+            generation: 1,
+        });
+        let (_stop, mut stopped) = watch::channel(false);
+        let (mut wake_monitor, tx) = super::super::wake::WakeMonitor::for_test();
+
+        tx.try_send(()).unwrap();
+        let started = Instant::now();
+        let outcome = wait_reconnect_backoff(
+            Duration::from_secs(30),
+            true,
+            &mut wake_monitor,
+            &mut intent,
+            &mut stopped,
+        )
+        .await;
+        assert_eq!(outcome, BackoffOutcome::Retry);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        tx.try_send(()).unwrap();
+        let conflict_started = Instant::now();
+        let conflict_outcome = wait_reconnect_backoff(
+            Duration::from_millis(40),
+            false,
+            &mut wake_monitor,
+            &mut intent,
+            &mut stopped,
+        )
+        .await;
+        assert_eq!(conflict_outcome, BackoffOutcome::Retry);
+        assert!(conflict_started.elapsed() >= Duration::from_millis(40));
     }
 }

@@ -357,7 +357,7 @@ fn source_writes_commit_without_touching_the_view_and_report_behind() {
     let store = create(&root);
     let touched = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let observed = touched.clone();
-    store.client().observe_commits(move |tables| {
+    let _observation = store.client().observe_commits(move |tables| {
         observed.lock().unwrap().extend_from_slice(tables);
         true
     });

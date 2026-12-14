@@ -264,6 +264,13 @@ macro_rules! table {
                 $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
                 Ok(crate::compression::encode_framed($version, &bytes))
             }
+            fn logical_size($r: &Self::Record) -> Result<usize, crate::Error> {
+                Self::validate($r)?;
+                let mut bytes = Vec::new();
+                $(crate::session::codec::Field::encode(&$r.$field, &mut bytes)?;)*
+                $(crate::session::codec::Field::encode(&$r.$added, &mut bytes)?;)*
+                Ok(1 + bytes.len())
+            }
             fn decode(input: &[u8]) -> Result<Self::Record, crate::Error> {
                 let (version, body) = crate::compression::decode_framed(input)
                     .map_err(|_| crate::Error::Incompatible("domain record version"))?;

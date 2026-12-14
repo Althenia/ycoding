@@ -35,6 +35,7 @@ pub(super) struct Globals {
     pub semantic: Arc<ycoding_core::resources::recall::semantic::Semantic>,
     pub browser: Arc<browser::service::Service>,
     pub interaction: Arc<ycoding_core::platform::interaction::Authority>,
+    _interaction_observation: ycoding_core::ycoding_store::ProjectionObservation,
     pub isolated_executor: Arc<dyn browser::isolated::Executor>,
     pub admission: Arc<browser::admission::Admission>,
     pub sessions: browser::bridge::SessionCheck,
@@ -159,7 +160,7 @@ impl Globals {
             .map_err(|_| unavailable("wellknown source"))?,
         ));
         let roots = &production.configuration.roots;
-        let interaction = interaction(
+        let (interaction, interaction_observation) = interaction(
             &client,
             &events,
             production
@@ -278,6 +279,7 @@ impl Globals {
             semantic,
             browser,
             interaction,
+            _interaction_observation: interaction_observation,
             isolated_executor,
             admission,
             sessions,
@@ -618,7 +620,13 @@ fn interaction(
     frontend: Option<&str>,
     roots: &ycoding_core::resources::config::Roots,
     composition: &Composition,
-) -> Result<Arc<ycoding_core::platform::interaction::Authority>, Failure> {
+) -> Result<
+    (
+        Arc<ycoding_core::platform::interaction::Authority>,
+        ycoding_core::ycoding_store::ProjectionObservation,
+    ),
+    Failure,
+> {
     use ycoding_core::{
         platform::interaction::{self, Authority, Error, Options},
         ycoding_schema::session,
@@ -707,13 +715,13 @@ fn interaction(
             .map_err(|_| unavailable("Interaction platforms"))
     })?;
     let weak = Arc::downgrade(&authority);
-    client.observe_projections(move |_, _, events, _| {
-        if events.is_empty() {
-            return true;
-        }
+    let observation = client.observe_projections(move |_, _, events, _| {
         let Some(authority) = weak.upgrade() else {
             return false;
         };
+        if events.is_empty() {
+            return true;
+        }
         for event in events {
             if matches!(
                 event.type_.as_str(),
@@ -725,7 +733,7 @@ fn interaction(
         }
         true
     });
-    Ok(authority)
+    Ok((authority, observation))
 }
 fn capture_request(
     attachments: &ycoding_core::resources::attachment_store::Store,

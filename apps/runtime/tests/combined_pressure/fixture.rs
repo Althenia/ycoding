@@ -18,6 +18,10 @@ pub const CRASH: i32 = 81;
 pub const SUGGESTION: &str = "Review the pressure results";
 
 pub fn run() {
+    let soak = std::env::var("YCODING_PRESSURE_SECONDS")
+        .ok()
+        .map(|value| value.parse::<u64>().unwrap())
+        .unwrap_or(0);
     if let Ok(phase) = std::env::var(PHASE) {
         let path = std::env::current_dir().unwrap();
         assert!(
@@ -33,7 +37,7 @@ pub fn run() {
         let (retire, retired) = std::sync::mpsc::sync_channel(1);
         production_owner::run(move |host| {
             Box::pin(async move {
-                exec::timeout(Duration::from_secs(90), async {
+                exec::timeout(Duration::from_secs(soak + 90), async {
                     let provider = Provider::start(phase == "recover").await;
                     let (store, core) =
                         boot(host, &path, &provider.endpoint, phase == "recover").await;
@@ -41,8 +45,14 @@ pub fn run() {
                         "pressure" => {
                             super::exercise(&store, &core, provider).await;
                         }
-                        "recover" => {
-                            super::recover(&store, &core).await;
+                        "recover" | "soak" => {
+                            if phase == "soak" {
+                                super::soak(&store, &core, &provider, Duration::from_secs(soak))
+                                    .await;
+                                core.shutdown().await.unwrap();
+                            } else {
+                                super::recover(&store, &core).await;
+                            }
                             assert!(provider.started.is_empty(), "provider replay on restart");
                             provider.stop.send(()).unwrap();
                             provider.server.await.unwrap();
@@ -76,7 +86,12 @@ pub fn run() {
     for dir in ["home", "config", "data", "state", "cache", "tmp", "project"] {
         std::fs::create_dir(path.join(dir)).unwrap();
     }
-    for (phase, code) in [("pressure", CRASH), ("recover", 0)] {
+    let phases: &[(&str, i32)] = if soak > 0 {
+        &[("soak", 0)]
+    } else {
+        &[("pressure", CRASH), ("recover", 0)]
+    };
+    for &(phase, code) in phases {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.env_clear();
         for key in [
@@ -106,6 +121,7 @@ pub fn run() {
             .env("TMPDIR", path.join("tmp"))
             .env("OPENAI_API_KEY", KEY)
             .env(PHASE, phase)
+            .env("YCODING_PRESSURE_SECONDS", soak.to_string())
             .args([
                 "combined_pressure",
                 "--exact",
@@ -313,7 +329,11 @@ impl Provider {
     }
 
     pub async fn predict(&self) {
-        let (body, sender) = self.request(ROOT, ROOT).await;
+        self.prediction_for(ROOT).await;
+    }
+
+    pub async fn prediction_for(&self, name: &str) {
+        let (body, sender) = self.request(name, name).await;
         assert!(body.get(&"tools".into()).is_none());
         let Some(JsonValue::Array(messages)) = body.get(&"messages".into()) else {
             panic!("missing prediction messages")
@@ -346,7 +366,7 @@ impl Provider {
         assert_eq!(context.len(), 3);
         assert_eq!(
             context.get(&"user".into()),
-            Some(&JsonValue::String(ROOT.into()))
+            Some(&JsonValue::String(name.into()))
         );
         assert_eq!(
             context.get(&"assistant".into()),

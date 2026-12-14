@@ -110,7 +110,12 @@ pub fn with_removed(tables: &[TableDeclaration]) -> Vec<TableDeclaration> {
             !matches!(
                 table.name,
                 "session_collection_page"
+                    | "session_collection_overflow"
                     | "session_attachment_reference"
+                    | "model_incident_rollup"
+                    | "model_incident_bucket"
+                    | "model_incident_point"
+                    | "model_incident_guidance_request"
                     | "coordination_work_archive"
             )
         })
@@ -149,7 +154,12 @@ pub fn v5_tables(target: &[TableDeclaration]) -> Vec<TableDeclaration> {
             !matches!(
                 table.name,
                 "session_collection_page"
+                    | "session_collection_overflow"
                     | "session_attachment_reference"
+                    | "model_incident_rollup"
+                    | "model_incident_bucket"
+                    | "model_incident_point"
+                    | "model_incident_guidance_request"
                     | "coordination_work_archive"
             ) && !USAGE_VIEWS.contains(&table.name)
                 && !table.name.starts_with("session_transcript_")

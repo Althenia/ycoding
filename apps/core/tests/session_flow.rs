@@ -644,7 +644,7 @@ fn flow_worker() {
 // The process dies right after the tool result commits and before the next provider
 // request: the committed mutation must stay the only one.
 async fn mutation_arm(world: &flow::World, endpoint: &str, marker: &std::path::Path) -> i32 {
-    world.client.observe_projections(|_, _, events, _| {
+    let _observation = world.client.observe_projections(|_, _, events, _| {
         if events
             .iter()
             .any(|event| event.type_.as_str() == Some("session.tool.success.1"))
@@ -781,7 +781,7 @@ async fn blocker_restart(world: &flow::World, endpoint: &str) -> i32 {
         "the restart settles the child as {state}"
     );
     let (ended, steps) = async_channel::unbounded();
-    world.client.observe_projections(move |_, _, events, _| {
+    let _observation = world.client.observe_projections(move |_, _, events, _| {
         for event in events {
             if event.type_.as_str() == Some("session.step.ended.1") {
                 let _ = ended.try_send(());

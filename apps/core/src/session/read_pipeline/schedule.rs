@@ -55,6 +55,9 @@ impl Timer {
             .deadlines
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        deadlines
+            .pending
+            .retain(|(_, weak)| weak.strong_count() > 0);
         if let Some((deadline, _)) = deadlines
             .pending
             .iter_mut()
@@ -143,6 +146,9 @@ pub(super) struct Work {
     request: u64,
     next: Option<LosslessString>,
     reconcile: Option<Instant>,
+    warm_pending: bool,
+    warm_retry: Option<Instant>,
+    warm_failures: u32,
 }
 
 fn backoff(failures: &mut u32) -> Instant {
@@ -270,7 +276,9 @@ impl State {
             work.poll_directories(&self, &mut context);
             if let Some(changes) = changes {
                 work.processed = generation;
-                self.stage_generation(changes, generation);
+                work.update_warm(self.stage_generation(changes, generation));
+            } else if work.warm_pending && work.warm_retry.is_none_or(|at| at <= Instant::now()) {
+                work.update_warm(self.warm_continuation());
             }
         }));
         if result.is_err() {
@@ -280,8 +288,15 @@ impl State {
         if self.finish(&mut dirty) {
             return;
         }
-        let deadline = work.retry.into_iter().chain(work.reconcile).min();
-        let again = dirty.notified || deadline.is_some_and(|at| at <= Instant::now());
+        let deadline = work
+            .retry
+            .into_iter()
+            .chain(work.reconcile)
+            .chain(work.warm_retry)
+            .min();
+        let again = dirty.notified
+            || (work.warm_pending && work.warm_retry.is_none())
+            || deadline.is_some_and(|at| at <= Instant::now());
         dirty.backlog = Some(work);
         let error = if !again && let Some(at) = deadline {
             TIMER.arm(&self, at).err()
@@ -299,6 +314,21 @@ impl State {
 }
 
 impl Work {
+    fn update_warm(&mut self, status: super::WarmPass) {
+        if !status.has_more {
+            self.warm_pending = false;
+            self.warm_retry = None;
+            self.warm_failures = 0;
+        } else if status.made_progress {
+            self.warm_pending = true;
+            self.warm_retry = None;
+            self.warm_failures = 0;
+        } else {
+            self.warm_pending = true;
+            self.warm_retry = Some(backoff(&mut self.warm_failures));
+        }
+    }
+
     fn poll_maintenance(&mut self, state: &Arc<State>, context: &mut Context<'_>) {
         let Some(task) = &mut self.maintenance else {
             return;

@@ -27,7 +27,7 @@ async fn repeated_refresh_requests_coalesce_until_publication() {
     service.request_preparation(&location, 2).unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
-    service.observe_changes(move || {
+    let _observation = service.observe_changes(move || {
         observed.fetch_add(1, Ordering::SeqCst);
         true
     });
@@ -69,7 +69,7 @@ async fn first_refresh_requests_one_preparation_wake() {
         location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
-    service.observe_changes(move || {
+    let _observation = service.observe_changes(move || {
         observed.fetch_add(1, Ordering::SeqCst);
         true
     });

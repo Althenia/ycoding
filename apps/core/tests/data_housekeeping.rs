@@ -1121,7 +1121,7 @@ async fn housekeeping_reconciles_a_removed_checkout_when_git_cannot_finish_metad
         .unwrap();
     let leases = DirectoryLeases::default();
     let (record, held) = std::sync::mpsc::channel();
-    f.client().observe_projections({
+    let _observation = f.client().observe_projections({
         let leases = leases.clone();
         let root = wt.worktree.clone();
         let copy = key.clone();

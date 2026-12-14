@@ -318,6 +318,42 @@ def exercise_session(profile, sessions, requests, positions):
         profile.run("api", "usage.get")
 
 
+def sustained_pressure(binary, seconds):
+    import psutil
+    import re
+
+    stages = {}
+    pid = None
+    env = dict(os.environ, YCODING_PRESSURE_SECONDS=str(seconds))
+    command = [binary, "--exact", "combined_pressure", "--nocapture"]
+    with subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as child:
+        for line in child.stdout:
+            print(line.rstrip(), flush=True)
+            match = re.search(r"soak pid=(\d+) stage=(\w+) elapsed=(\d+) rounds=(\d+)", line)
+            if not match:
+                continue
+            current, stage, elapsed, rounds = match.groups()
+            if pid is None:
+                pid = int(current)
+            assert int(current) == pid
+            process = psutil.Process(pid)
+            assert process.ppid() == child.pid and Path(process.exe()).samefile(binary)
+            sample = process_sample(process, stage in ("baseline", "drained", "retired"))
+            print(json.dumps(dict(stage=stage, pid=pid, elapsed=int(elapsed), rounds=int(rounds), **sample)), flush=True)
+            stages.setdefault(stage, []).append(sample)
+            if stage == "drained":
+                assert int(elapsed) >= seconds and int(rounds) > 0
+        if child.wait():
+            raise subprocess.CalledProcessError(child.returncode, command)
+    assert list(stages) == ["baseline", "active", "drained", "retired", "settled"]
+    warm = stages["active"][0]
+    settled = stages["settled"][0]
+    for metric, headroom in (("descriptors", 8), ("sockets", 0), ("threads", 4), ("children", 0)):
+        assert settled[metric] <= warm[metric] + headroom, (metric, warm, settled)
+    assert settled["rss"] <= warm["rss"] + 128 * 1024 * 1024, (warm, settled)
+
+
 def mixed_soak(cli, root, minutes, pressure, relay):
     import psutil
 
@@ -364,9 +400,12 @@ def mixed_soak(cli, root, minutes, pressure, relay):
         deadline = time.monotonic() + minutes * 60
         next_sample = started + 30
         next_heap = started + 600
-        with ThreadPoolExecutor(max_workers=len(tests)) as pool:
+        with ThreadPoolExecutor(max_workers=len(tests) + 1) as pool:
+            sustained = pool.submit(sustained_pressure, pressure, minutes * 60)
             jobs = {pool.submit(workload, *test): test for test in tests}
             while jobs:
+                if sustained.done():
+                    sustained.result()
                 exercise_session(profile, sessions, requests, positions)
                 requests += 1
                 if time.monotonic() >= next_sample:
@@ -383,6 +422,7 @@ def mixed_soak(cli, root, minutes, pressure, relay):
                         if time.monotonic() < deadline:
                             jobs[pool.submit(workload, *test)] = test
                 time.sleep(0.25)
+            sustained.result()
         assert all(completed.values())
         measure("drained", True)
         time.sleep(65)

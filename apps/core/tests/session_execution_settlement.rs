@@ -179,22 +179,24 @@ static WORLD: LazyLock<World> = LazyLock::new(|| {
     let terminal_goals = Arc::new(Mutex::new(HashMap::<session::Id, Vec<u64>>::new()));
     let observed = terminal_goals.clone();
     let autonomy = autonomy::Service::new(client.clone());
-    client.observe_projections(move |_, _, events, _| {
-        for event in events {
-            if event.type_.as_str() == Some("session.execution.succeeded.1") {
-                let id = session::Id::new(event.aggregate_id.clone()).unwrap();
-                if let Some(goal) = autonomy.get(&id).unwrap().goal {
-                    observed
-                        .lock()
-                        .unwrap()
-                        .entry(id)
-                        .or_default()
-                        .push(goal.iteration);
+    client
+        .observe_projections(move |_, _, events, _| {
+            for event in events {
+                if event.type_.as_str() == Some("session.execution.succeeded.1") {
+                    let id = session::Id::new(event.aggregate_id.clone()).unwrap();
+                    if let Some(goal) = autonomy.get(&id).unwrap().goal {
+                        observed
+                            .lock()
+                            .unwrap()
+                            .entry(id)
+                            .or_default()
+                            .push(goal.iteration);
+                    }
                 }
             }
-        }
-        true
-    });
+            true
+        })
+        .detach();
     World {
         execution: Execution::install(
             sessions.clone(),

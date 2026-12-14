@@ -278,7 +278,7 @@ impl Worker {
         let Some(mut ready) = ready else {
             return Ok(true);
         };
-        let Ok(runtime) = compio::runtime::Runtime::new() else {
+        let Ok(runtime) = ycoding_core::exec::build_runtime() else {
             return Err("readiness_runtime_unavailable");
         };
         Ok(runtime.block_on(async {
@@ -506,7 +506,7 @@ mod tests {
             let _ = gate.recv_timeout(Duration::from_secs(15));
         });
         let (published, observed) = mpsc::sync_channel(1);
-        store.observe_commits(move |tables| {
+        let _commit_observation = store.observe_commits(move |tables| {
             if tables.contains(&workspace_view::ViewTable::NAME) {
                 let _ = published.try_send(());
                 return false;

@@ -33,12 +33,13 @@ use ycoding_schema::{
     session_review, stringify_json,
 };
 use ycoding_store::{
-    IndexOrder, IndexQuery, KeyPart, Receipt,
-    session::{EventTable, NewEvent},
+    IndexOrder, IndexQuery, KeyPart, Receipt, TableSpec,
+    session::{Event, EventTable, NewEvent},
     tuple_key,
 };
 
 const APPROVED: &str = "session.guardrail.approved.1";
+const HISTORY_CACHE_LIMIT: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct Input {
@@ -234,11 +235,112 @@ struct State {
     pools: BTreeMap<(SessionId, Kind), Pool>,
     next_slot: u64,
 }
+#[derive(Clone, Default)]
+struct RootHistory {
+    members: BTreeSet<LosslessString>,
+    seen_events: BTreeSet<LosslessString>,
+    dismissals: Vec<guardrail::Dismissal>,
+    decisions: Vec<guardrail::StatusDecision>,
+}
+
+#[derive(Default)]
+struct HistoryCache {
+    epoch: u64,
+    tick: u64,
+    roots: BTreeMap<LosslessString, (u64, Arc<RootHistory>)>,
+    member_to_root: BTreeMap<LosslessString, LosslessString>,
+}
+
+impl HistoryCache {
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.roots.clear();
+        self.member_to_root.clear();
+    }
+
+    fn remove_root(&mut self, root: &LosslessString) {
+        if let Some((_, old)) = self.roots.remove(root) {
+            for member in &old.members {
+                self.member_to_root.remove(member);
+            }
+        }
+    }
+
+    fn insert_root(&mut self, root: LosslessString, history: Arc<RootHistory>) {
+        self.remove_root(&root);
+        for member in &history.members {
+            self.member_to_root.insert(member.clone(), root.clone());
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.roots.insert(root, (tick, history));
+        if self.roots.len() > HISTORY_CACHE_LIMIT
+            && let Some(oldest) = self
+                .roots
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(root, _)| root.clone())
+        {
+            self.remove_root(&oldest);
+        }
+    }
+}
+
+enum HistoryItem {
+    Dismissal(guardrail::Dismissal),
+    Decision(guardrail::StatusDecision),
+}
+
+fn parse_history_event(event: &Event) -> Result<Option<HistoryItem>, ycoding_schema::DecodeError> {
+    let type_ = event.type_.as_str();
+    if !matches!(
+        type_,
+        Some("session.guardrail.dismissed.1" | "session.guardrail.decided.1")
+    ) {
+        return Ok(None);
+    }
+    let path = JsonPath::default();
+    let object = ObjectDecoder::new(&event.data, &path)?;
+    let session_id = object
+        .optional("reviewSessionID")?
+        .unwrap_or(SessionId::decode(&JsonValue::String(
+            event.aggregate_id.clone(),
+        ))?);
+    let created = NonNegativeInt::decode(&JsonValue::Number(event.created as f64))?;
+    if type_ == Some("session.guardrail.dismissed.1") {
+        let confidence: guardrail::Confidence = object.field("confidence")?;
+        Ok(Some(HistoryItem::Dismissal(guardrail::Dismissal {
+            session_id,
+            created,
+            event_id: event.id.clone(),
+            rule_id: object.field("ruleID")?,
+            confidence: confidence.get(),
+            source: object.optional("source")?,
+        })))
+    } else {
+        Ok(Some(HistoryItem::Decision(guardrail::StatusDecision {
+            session_id,
+            created,
+            request_id: object.field("requestID")?,
+            reply: object.field("reply")?,
+            authority: object.optional("authority")?,
+            choice: object.optional("choice")?,
+            confidence: object.optional("confidence")?,
+            grades: object.optional("grades")?,
+            rule_ids: object.optional("ruleIDs")?,
+            source: object.optional("source")?,
+            reason: object.optional("reason")?,
+        })))
+    }
+}
+
 struct Inner {
     authority: Authority,
     settings: Settings,
     publish: Publisher,
     state: Tracked<State>,
+    history: Mutex<HistoryCache>,
+    _observation: OnceLock<ycoding_store::ProjectionObservation>,
     reconsidering: Arc<Mutex<BTreeSet<guardrail::RequestId>>>,
     context: OnceLock<Arc<crate::coordination::decision_context::Service>>,
     reviews: OnceLock<Reviews>,
@@ -457,16 +559,110 @@ impl Guardrails {
         published.map_err(Error::Publish)
     }
     pub fn new(authority: Authority, settings: Settings, publish: Publisher) -> Self {
-        Self(Arc::new(Inner {
+        let inner = Arc::new(Inner {
             authority,
             settings,
             publish,
             state: Tracked::default(),
+            history: Mutex::new(HistoryCache::default()),
+            _observation: OnceLock::new(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
             context: OnceLock::new(),
             reviews: OnceLock::new(),
             reviewer: OnceLock::new(),
-        }))
+        });
+        let weak = Arc::downgrade(&inner);
+        let observation =
+            inner
+                .authority
+                .store
+                .observe_projections(move |tables, _keys, events, _position| {
+                    let Some(inner) = weak.upgrade() else {
+                        return false;
+                    };
+                    if !tables.contains(&EventTable::NAME) && events.is_empty() {
+                        return true;
+                    }
+                    if tables.contains(&EventTable::NAME) && events.is_empty() {
+                        let mut cache = inner
+                            .history
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        cache.clear();
+                        return true;
+                    }
+                    let mut relevant = false;
+                    let mut invalidate = false;
+                    for event in events {
+                        match event.type_.as_str() {
+                            Some(
+                                "session.guardrail.dismissed.1" | "session.guardrail.decided.1",
+                            ) => {
+                                relevant = true;
+                            }
+                            Some("session.deleted.1") => {
+                                invalidate = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !relevant && !invalidate {
+                        return true;
+                    }
+                    let mut cache = inner
+                        .history
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if invalidate {
+                        cache.clear();
+                        return true;
+                    }
+                    for event in events {
+                        if !matches!(
+                            event.type_.as_str(),
+                            Some("session.guardrail.dismissed.1" | "session.guardrail.decided.1")
+                        ) {
+                            continue;
+                        }
+                        let Some(root) = cache.member_to_root.get(&event.aggregate_id).cloned()
+                        else {
+                            cache.clear();
+                            return true;
+                        };
+                        let Ok(Some(item)) = parse_history_event(event) else {
+                            cache.clear();
+                            return true;
+                        };
+                        cache.epoch = cache.epoch.wrapping_add(1);
+                        if let Some((_, entry)) = cache.roots.get_mut(&root) {
+                            if entry.seen_events.contains(&event.id) {
+                                continue;
+                            }
+                            let mut next = (**entry).clone();
+                            next.seen_events.insert(event.id.clone());
+                            match item {
+                                HistoryItem::Dismissal(dismissal) => {
+                                    next.dismissals.push(dismissal);
+                                    next.dismissals.sort_by(|left, right| {
+                                        (left.created.get(), &left.event_id)
+                                            .cmp(&(right.created.get(), &right.event_id))
+                                    });
+                                }
+                                HistoryItem::Decision(decision) => {
+                                    next.decisions.push(decision);
+                                    next.decisions.sort_by(|left, right| {
+                                        (left.created.get(), &left.request_id)
+                                            .cmp(&(right.created.get(), &right.request_id))
+                                    });
+                                }
+                            }
+                            *entry = Arc::new(next);
+                        }
+                    }
+                    true
+                });
+        let _ = inner._observation.set(observation);
+        Self(inner)
     }
 
     pub fn set_reviewer(&self, reviewer: Arc<crate::resources::decision::Service>) {
@@ -2363,15 +2559,39 @@ impl Guardrails {
     }
 
     fn history_status(&self, status: &mut guardrail::Status) -> Result<(), Error> {
+        let root = status.root_session_id.as_lossless();
+        let start_epoch = {
+            let mut cache = self
+                .0
+                .history
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            if let Some((used, history)) = cache.roots.get_mut(root) {
+                *used = tick;
+                let history = Arc::clone(history);
+                drop(cache);
+                status.dismissals =
+                    (!history.dismissals.is_empty()).then(|| history.dismissals.clone());
+                status.decisions =
+                    (!history.decisions.is_empty()).then(|| history.decisions.clone());
+                return Ok(());
+            }
+            cache.epoch
+        };
         let snapshot = self.0.authority.store.snapshot().map_err(Error::Store)?;
         let members = crate::session::family::members(
             &mut crate::session::family::Reader::Snapshot(&snapshot),
-            status.root_session_id.as_lossless(),
+            root,
         )
         .map_err(Error::Store)?;
         let mut dismissals = vec![];
         let mut decisions = vec![];
+        let mut member_set = BTreeSet::new();
+        let mut seen_events = BTreeSet::new();
         for member in members {
+            member_set.insert(member.clone());
             for type_ in [
                 "session.guardrail.dismissed.1",
                 "session.guardrail.decided.1",
@@ -2397,46 +2617,20 @@ impl Guardrails {
                     }
                     after = rows.last().map(|row| row.cursor.clone());
                     for row in rows {
-                        let path = JsonPath::default();
-                        let parsed = (|| {
-                            let object = ObjectDecoder::new(&row.record.data, &path)?;
-                            let session_id = object
-                                .optional("reviewSessionID")?
-                                .unwrap_or(SessionId::decode(&JsonValue::String(member.clone()))?);
-                            let created = NonNegativeInt::decode(&JsonValue::Number(
-                                row.record.created as f64,
-                            ))?;
-                            if type_ == "session.guardrail.dismissed.1" {
-                                let confidence: guardrail::Confidence =
-                                    object.field("confidence")?;
-                                dismissals.push(guardrail::Dismissal {
-                                    session_id,
-                                    created,
-                                    event_id: row.record.id.clone(),
-                                    rule_id: object.field("ruleID")?,
-                                    confidence: confidence.get(),
-                                    source: object.optional("source")?,
-                                });
-                            } else {
-                                decisions.push(guardrail::StatusDecision {
-                                    session_id,
-                                    created,
-                                    request_id: object.field("requestID")?,
-                                    reply: object.field("reply")?,
-                                    authority: object.optional("authority")?,
-                                    choice: object.optional("choice")?,
-                                    confidence: object.optional("confidence")?,
-                                    grades: object.optional("grades")?,
-                                    rule_ids: object.optional("ruleIDs")?,
-                                    source: object.optional("source")?,
-                                    reason: object.optional("reason")?,
-                                });
-                            }
-                            Ok::<_, ycoding_schema::DecodeError>(())
-                        })();
-                        parsed.map_err(|error| {
+                        let parsed = parse_history_event(&row.record).map_err(|error| {
                             Error::Store(ycoding_store::Error::Record(Box::new(error)))
                         })?;
+                        match parsed {
+                            Some(HistoryItem::Dismissal(dismissal)) => {
+                                seen_events.insert(row.record.id.clone());
+                                dismissals.push(dismissal);
+                            }
+                            Some(HistoryItem::Decision(decision)) => {
+                                seen_events.insert(row.record.id.clone());
+                                decisions.push(decision);
+                            }
+                            None => {}
+                        }
                     }
                 }
             }
@@ -2447,8 +2641,24 @@ impl Guardrails {
         decisions.sort_by(|left, right| {
             (left.created.get(), &left.request_id).cmp(&(right.created.get(), &right.request_id))
         });
-        status.dismissals = (!dismissals.is_empty()).then_some(dismissals);
-        status.decisions = (!decisions.is_empty()).then_some(decisions);
+        let history = Arc::new(RootHistory {
+            members: member_set,
+            seen_events,
+            dismissals,
+            decisions,
+        });
+        {
+            let mut cache = self
+                .0
+                .history
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if cache.epoch == start_epoch {
+                cache.insert_root(root.clone(), Arc::clone(&history));
+            }
+        }
+        status.dismissals = (!history.dismissals.is_empty()).then(|| history.dismissals.clone());
+        status.decisions = (!history.decisions.is_empty()).then(|| history.decisions.clone());
         Ok(())
     }
     fn status_unlocked(&self, state: &State, root: &SessionId) -> guardrail::Status {

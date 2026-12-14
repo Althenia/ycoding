@@ -2043,12 +2043,20 @@ fn key_of(digest: &LosslessString) -> Vec<u8> {
 }
 
 fn sized_blob(digit: char, payload_bytes: usize) -> resources::StateBlob {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let payload = (0..payload_bytes.div_ceil(8))
+        .map(|block| {
+            let mut hash = DefaultHasher::new();
+            (digit, block).hash(&mut hash);
+            format!("{:016x}", hash.finish())
+        })
+        .collect::<String>();
     resources::StateBlob {
         digest: digit.to_string().repeat(64).into(),
         provider: "p".into(),
         model_id: "m".into(),
         item_type: "opaque".into(),
-        content: doc(&format!(r#"{{"payload":"{}"}}"#, "x".repeat(payload_bytes))),
+        content: doc(&format!(r#"{{"payload":"{payload}"}}"#)),
         time_created: 0,
     }
 }
@@ -2352,7 +2360,7 @@ fn an_aborted_cascade_leaves_every_link_and_payload_unchanged() {
 fn projection_reports_request_owners_and_usage_keys_even_on_in_place_updates() {
     let store = store();
     let (sender, receiver) = std::sync::mpsc::channel();
-    store.observe_projections(move |_, keys, _, _| {
+    let _observation = store.observe_projections(move |_, keys, _, _| {
         sender.send(keys.to_vec()).unwrap();
         true
     });

@@ -10,7 +10,7 @@ use crate::{event_feed::Data, resources::credential::Info, tools::builtin::antig
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -61,10 +61,53 @@ pub struct Service {
 type Observer = Arc<dyn Fn() -> bool + Send + Sync>;
 type PublicationObserver = Arc<dyn Fn(&location::Ref, u64) + Send + Sync>;
 
+#[derive(Clone, Copy)]
+enum ObserverKind {
+    Changes,
+    Publications,
+}
+
+#[must_use = "dropping a quota observation unregisters the observer; call detach() to keep it until retirement"]
+pub struct QuotaObservation {
+    publication: Option<Weak<Mutex<PublicationState>>>,
+    kind: ObserverKind,
+    id: u64,
+}
+
+impl QuotaObservation {
+    pub fn detach(mut self) {
+        self.publication = None;
+    }
+}
+
+impl Drop for QuotaObservation {
+    fn drop(&mut self) {
+        let Some(publication) = self.publication.take().and_then(|weak| weak.upgrade()) else {
+            return;
+        };
+        let mut state = publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match self.kind {
+            ObserverKind::Changes => {
+                let removed = state.observers.remove(&self.id);
+                drop(state);
+                drop(removed);
+            }
+            ObserverKind::Publications => {
+                let removed = state.publication_observers.remove(&self.id);
+                drop(state);
+                drop(removed);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct PublicationState {
-    observers: Vec<Observer>,
-    publication_observers: Vec<PublicationObserver>,
+    next_observer: u64,
+    observers: BTreeMap<u64, Observer>,
+    publication_observers: BTreeMap<u64, PublicationObserver>,
     revision: u64,
     closed: bool,
     values: BTreeMap<(LosslessString, Option<LosslessString>), Published>,
@@ -310,13 +353,28 @@ impl Service {
         })
     }
 
-    pub fn observe_changes(&self, observer: impl Fn() -> bool + Send + Sync + 'static) {
+    pub fn observe_changes(
+        &self,
+        observer: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> QuotaObservation {
         let mut state = self
             .publication
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !state.closed {
-            state.observers.push(Arc::new(observer));
+        if state.closed {
+            return QuotaObservation {
+                publication: None,
+                kind: ObserverKind::Changes,
+                id: 0,
+            };
+        }
+        state.next_observer = state.next_observer.wrapping_add(1);
+        let id = state.next_observer;
+        state.observers.insert(id, Arc::new(observer));
+        QuotaObservation {
+            publication: Some(Arc::downgrade(&self.publication)),
+            kind: ObserverKind::Changes,
+            id,
         }
     }
 
@@ -326,29 +384,61 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .observers
-            .clone();
-        for observer in observers {
+            .iter()
+            .map(|(id, observer)| (*id, Arc::clone(observer)))
+            .collect::<Vec<_>>();
+        let mut expired = Vec::new();
+        for (id, observer) in observers {
             if !observer() {
-                self.publication
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .observers
-                    .retain(|active| !Arc::ptr_eq(active, &observer));
+                expired.push(id);
             }
+        }
+        if !expired.is_empty() {
+            let removed = {
+                let mut state = self
+                    .publication
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                expired
+                    .into_iter()
+                    .filter_map(|id| state.observers.remove(&id))
+                    .collect::<Vec<_>>()
+            };
+            drop(removed);
         }
     }
 
     pub fn observe_publications(
         &self,
         observer: impl Fn(&location::Ref, u64) + Send + Sync + 'static,
-    ) {
+    ) -> QuotaObservation {
         let mut state = self
             .publication
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !state.closed {
-            state.publication_observers.push(Arc::new(observer));
+        if state.closed {
+            return QuotaObservation {
+                publication: None,
+                kind: ObserverKind::Publications,
+                id: 0,
+            };
         }
+        state.next_observer = state.next_observer.wrapping_add(1);
+        let id = state.next_observer;
+        state.publication_observers.insert(id, Arc::new(observer));
+        QuotaObservation {
+            publication: Some(Arc::downgrade(&self.publication)),
+            kind: ObserverKind::Publications,
+            id,
+        }
+    }
+
+    pub fn observer_counts(&self) -> (usize, usize) {
+        let state = self
+            .publication
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (state.observers.len(), state.publication_observers.len())
     }
 
     fn accept(&self, snapshot: &Snapshot, account: Option<&LosslessString>) -> Result<(), Error> {
@@ -1280,7 +1370,11 @@ impl Service {
             },
         );
         if notify {
-            let observers = state.publication_observers.clone();
+            let observers = state
+                .publication_observers
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
             drop(state);
             for observer in observers {
                 observer(location, generation);
@@ -3304,16 +3398,17 @@ mod pure_read_tests {
         let seen = Arc::new(AtomicUsize::new(0));
         let observe = || {
             let changed = seen.clone();
-            service.observe_changes(move || {
+            let change_obs = service.observe_changes(move || {
                 changed.fetch_add(1, Ordering::SeqCst);
                 true
             });
             let published = seen.clone();
-            service.observe_publications(move |_, _| {
+            let publication_obs = service.observe_publications(move |_, _| {
                 published.fetch_add(1, Ordering::SeqCst);
             });
+            (change_obs, publication_obs)
         };
-        observe();
+        let _first = observe();
         service.notify_changes();
         assert_eq!(Arc::strong_count(&seen), 3);
         service.clone().retire_publications();
@@ -3322,10 +3417,45 @@ mod pure_read_tests {
             1,
             "terminal quota observers retained"
         );
-        observe();
+        let _second = observe();
         service.notify_changes();
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         assert_eq!(Arc::strong_count(&seen), 1);
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn dropping_quota_observations_unregisters_without_retirement() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([74; 16], 1),
+        )
+        .unwrap();
+        let service = Service::new(
+            crate::resources::credential::Service::new(store.client()),
+            Endpoints::default(),
+        )
+        .unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        for _ in 0..80 {
+            let changed = seen.clone();
+            let change_obs = service.observe_changes(move || {
+                changed.fetch_add(1, Ordering::SeqCst);
+                true
+            });
+            let published = seen.clone();
+            let publication_obs = service.observe_publications(move |_, _| {
+                published.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(service.observer_counts(), (1, 1));
+            drop((change_obs, publication_obs));
+            assert_eq!(service.observer_counts(), (0, 0));
+            assert_eq!(Arc::strong_count(&seen), 1);
+        }
+        service.notify_changes();
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
         service.shutdown().await.unwrap();
         store.shutdown().unwrap();
     }
@@ -3351,7 +3481,7 @@ mod pure_read_tests {
 
         let wakes = Arc::new(AtomicUsize::new(0));
         let observed = wakes.clone();
-        service.observe_changes(move || {
+        let _change_obs = service.observe_changes(move || {
             observed.fetch_add(1, Ordering::SeqCst);
             true
         });

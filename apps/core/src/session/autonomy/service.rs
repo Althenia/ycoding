@@ -174,7 +174,7 @@ fn hub(client: &Client) -> Arc<Hub> {
     let hub = Arc::new(Hub::default());
     registry.insert(identity, Arc::downgrade(&hub));
     let retained = hub.clone();
-    client.observe_shutdown(move || drop(retained));
+    client.observe_shutdown(move || drop(retained)).detach();
     hub
 }
 

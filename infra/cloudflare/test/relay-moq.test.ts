@@ -2096,6 +2096,42 @@ function sampleEventRecord(id: string) {
   })
 }
 
+test("hibernation resume selects the highest generation attachment instead of the first socket", async () => {
+  await withDevice(async (d) => {
+    const stale = d.peer("client", "stale")
+    await stale.open(60_000)
+    await d.agent.open(60_000)
+    await d.client.open(60_000)
+    await d.agent.settle(2)
+    await d.client.settle(2)
+    await stale.settle(2)
+
+    const staleAttachment = stale.attachment() as { generation?: number }
+    const agentAttachment = d.agent.attachment() as { generation?: number; device?: { peers: string[] }; peer?: { connectionID: string } }
+    const clientAttachment = d.client.attachment() as { generation?: number; device?: { peers: string[] }; peer?: { connectionID: string } }
+    const highGen = (agentAttachment.generation ?? 1) + 5
+    const nextPeers = [agentAttachment.peer!.connectionID, clientAttachment.peer!.connectionID]
+
+    // `stale` is first in socket order with generation 1; `agent` and `client` have generation `highGen`.
+    stale.socket.serializeAttachment({ ...staleAttachment, generation: 1 })
+    d.agent.socket.serializeAttachment({
+      ...agentAttachment,
+      generation: highGen,
+      device: { ...agentAttachment.device!, peers: nextPeers },
+    })
+    d.client.socket.serializeAttachment({
+      ...clientAttachment,
+      generation: highGen,
+      device: { ...clientAttachment.device!, peers: nextPeers },
+    })
+
+    d.hibernate()
+    expect(stale.closes).toEqual([{ code: 1012, reason: "EPOCH:relay-restarted" }])
+    expect(d.agent.closes).toEqual([])
+    expect(d.client.closes).toEqual([])
+  })
+})
+
 function sampleEventFrame(sessionID: string, subscriptionID: string, sourceEpoch: string, eventID: string, ordinal: bigint, record = sampleEventRecord(eventID)) {
   const scope = create(ScopeSchema, { target: { case: "session", value: sessionID } })
   return encodeStrict(

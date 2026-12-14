@@ -487,7 +487,7 @@ async fn publishes_session_deleted_for_every_member_children_first() {
     let store = store();
     let published = Arc::new(Mutex::new(Vec::new()));
     let observed = published.clone();
-    store.observe_events(move |events| {
+    let _observation = store.observe_events(move |events| {
         observed.lock().unwrap().extend(
             events
                 .iter()

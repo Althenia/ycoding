@@ -19,32 +19,32 @@ fn failed_observers_are_removed_without_interrupting_publication() {
     let failed_commit = Arc::new(AtomicUsize::new(0));
     let active_commit = Arc::new(AtomicUsize::new(0));
     let count = retired_commit.clone();
-    store.observe_commits(move |_| {
+    let _obs1 = store.observe_commits(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         false
     });
     let count = failed_commit.clone();
-    store.observe_commits(move |_| {
+    let _obs2 = store.observe_commits(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         panic!("commit observer failure");
     });
     let count = active_commit.clone();
-    store.observe_commits(move |_| {
+    let _obs3 = store.observe_commits(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         true
     });
     let count = retired.clone();
-    store.observe_events(move |_| {
+    let _obs4 = store.observe_events(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         false
     });
     let count = failed.clone();
-    store.observe_events(move |_| {
+    let _obs5 = store.observe_events(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         panic!("observer failure");
     });
     let count = active.clone();
-    store.observe_events(move |_| {
+    let _obs6 = store.observe_events(move |_| {
         count.fetch_add(1, Ordering::SeqCst);
         true
     });

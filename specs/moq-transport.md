@@ -120,6 +120,8 @@ The relay distinguishes expired deadlines from terminal protocol faults. On a br
 
 ## Limits
 
+Browser withdrawal deadlines start at admission, including time spent waiting for a request slot. An expired queued caller cannot send later. A connection that still owns the subscription supervises its cleanup separately for at most 15 seconds. Closing the connection settles its waiters and cancels cleanup timers. Notification title reads are scoped to retained entries, capped at eight concurrent lookups and cancelled on owner replacement.
+
 - Call the v5 `admit_incoming(byte_length)` / `admitIncoming` before buffering a complete object beyond the directional frame cap (`CLIENT_FRAME_BYTES`, `SERVER_FRAME_BYTES`). A carrier reads the object length prefix first and rejects oversized objects without allocating the payload (closing the connection on the base track or reporting an oversized subgroup on a dynamic track).
 - QMux records are at most 16,382 bytes; an object may span records and stream frames may span WebSocket messages. Native receivers advertise a 4 MiB connection window and 512 KiB per stream so two unread streams cannot exhaust the connection. Consuming a prefix advances transport flow control independently of v5 credit. No priority permits a sender to exceed a peer's stream or connection grant.
 - Discarding unread bytes on a QMux receive stream returns their connection-level flow-control credit, including when the stream already received FIN. The receiver sends STOP_SENDING only when the stream still needs to stop.

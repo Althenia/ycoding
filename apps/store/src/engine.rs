@@ -33,7 +33,7 @@ pub struct Options {
 impl Options {
     pub const fn core() -> Self {
         Self {
-            cache_bytes: 128 * 1024 * 1024,
+            cache_bytes: 32 * 1024 * 1024,
             queue_capacity: 256,
             max_snapshots: 64,
         }
@@ -260,6 +260,7 @@ impl Drop for WriterExit {
 }
 const TRANSACTION_WORK: usize = 65_536;
 const COMPACTION_CACHE_BYTES: usize = 512 * 1024 * 1024;
+pub const DIAGNOSTIC_MESSAGE_OWNER_KEY: &str = "session_diagnostic_message_owner";
 const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::project::ProjectTable::NAME,
     crate::project::DirectoryTable::NAME,
@@ -276,6 +277,7 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::RevisionTable::NAME,
     crate::session::ManifestTable::NAME,
     crate::model_incident::IncidentTable::NAME,
+    crate::model_incident::RollupTable::NAME,
     crate::session::TranscriptRowTable::NAME,
     crate::session::TranscriptCheckpointTable::NAME,
     crate::session::TranscriptEpochTable::NAME,
@@ -286,6 +288,7 @@ const PROJECTION_KEY_TABLES: &[&str] = &[
     crate::session::JobTable::NAME,
     crate::resources::ShellTable::NAME,
     crate::resources::RequestTable::NAME,
+    crate::resources::DiagnosticRequestTable::NAME,
     crate::resources::UsageTable::NAME,
 ];
 
@@ -403,39 +406,147 @@ impl WeakClient {
 type ProjectionObserver =
     Arc<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event], u64) -> bool + Send + Sync>;
 
-struct ObserverList<O>(RwLock<Arc<Vec<O>>>);
+struct ObserverList<O> {
+    next_id: AtomicU64,
+    entries: RwLock<Arc<Vec<(u64, O)>>>,
+}
 
 impl<O> Default for ObserverList<O> {
     fn default() -> Self {
-        Self(RwLock::default())
+        Self {
+            next_id: AtomicU64::new(0),
+            entries: RwLock::default(),
+        }
     }
 }
 
 impl<O: Clone> ObserverList<O> {
-    fn register(&self, observer: O) {
-        let mut registered = self.0.write().unwrap_or_else(|error| error.into_inner());
-        Arc::make_mut(&mut registered).push(observer);
+    fn register(&self, observer: O) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut registered = self
+            .entries
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::make_mut(&mut registered).push((id, observer));
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        let removed = {
+            let mut registered = self
+                .entries
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            registered
+                .iter()
+                .position(|(entry_id, _)| *entry_id == id)
+                .map(|pos| Arc::make_mut(&mut registered).remove(pos))
+        };
+        drop(removed);
+    }
+
+    fn clear(&self) {
+        let cleared = {
+            let mut registered = self
+                .entries
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        drop(cleared);
+    }
+
+    fn len(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     fn publish(&self, call: impl Fn(&O) -> bool) {
-        let registered = Arc::clone(&self.0.read().unwrap_or_else(|error| error.into_inner()));
+        let registered = Arc::clone(
+            &self
+                .entries
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
         let mut expired = Vec::new();
-        for (index, observer) in registered.iter().enumerate() {
+        for (id, observer) in registered.iter() {
             if !catch_unwind(AssertUnwindSafe(|| call(observer))).unwrap_or(false) {
-                expired.push(index);
+                expired.push(*id);
             }
         }
+        drop(registered);
         if !expired.is_empty() {
-            let mut current = self.0.write().unwrap_or_else(|error| error.into_inner());
-            let mut expired = expired.into_iter().peekable();
-            let mut position = 0;
-            Arc::make_mut(&mut current).retain(|_| {
-                let keep = expired.next_if_eq(&position).is_none();
-                position += 1;
-                keep
-            });
+            let mut removed = Vec::with_capacity(expired.len());
+            {
+                let mut current = self
+                    .entries
+                    .write()
+                    .unwrap_or_else(|error| error.into_inner());
+                if current.iter().any(|(id, _)| expired.contains(id)) {
+                    let entries = Arc::make_mut(&mut current);
+                    let mut index = 0;
+                    while index < entries.len() {
+                        if expired.contains(&entries[index].0) {
+                            removed.push(entries.remove(index));
+                        } else {
+                            index += 1;
+                        }
+                    }
+                }
+            }
+            drop(removed);
         }
     }
+}
+
+#[must_use = "dropping a projection observation unregisters the observer; call detach() to keep it until the callback returns false or the store shuts down"]
+pub struct ProjectionObservation {
+    state: Option<Weak<WriteState>>,
+    id: u64,
+}
+
+impl ProjectionObservation {
+    pub fn detach(mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for ProjectionObservation {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take().and_then(|weak| weak.upgrade()) {
+            state.observers.projections.remove(self.id);
+        }
+    }
+}
+
+#[must_use = "dropping a shutdown observation unregisters the observer; call detach() to keep it until store shutdown"]
+pub struct ShutdownObservation {
+    state: Option<Weak<WriteState>>,
+    id: u64,
+}
+
+impl ShutdownObservation {
+    pub fn detach(mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for ShutdownObservation {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take().and_then(|weak| weak.upgrade()) {
+            state.shutdown.remove(self.id);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObserverCounts {
+    pub events: usize,
+    pub commits: usize,
+    pub projections: usize,
+    pub shutdown: usize,
 }
 
 struct Observers {
@@ -446,22 +557,52 @@ struct Observers {
 
 type ShutdownObserver = Box<dyn FnOnce() + Send>;
 
-struct ShutdownObservers(Mutex<Option<Vec<ShutdownObserver>>>);
+struct ShutdownObservers {
+    next_id: AtomicU64,
+    entries: Mutex<Option<Vec<(u64, ShutdownObserver)>>>,
+}
 
 impl Default for ShutdownObservers {
     fn default() -> Self {
-        Self(Mutex::new(Some(Vec::new())))
+        Self {
+            next_id: AtomicU64::new(0),
+            entries: Mutex::new(Some(Vec::new())),
+        }
     }
 }
 
 impl ShutdownObservers {
+    fn remove(&self, id: u64) {
+        let removed = {
+            let mut registered = self
+                .entries
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            registered.as_mut().and_then(|observers| {
+                observers
+                    .iter()
+                    .position(|(entry_id, _)| *entry_id == id)
+                    .map(|pos| observers.remove(pos))
+            })
+        };
+        drop(removed);
+    }
+
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map_or(0, Vec::len)
+    }
+
     fn fire(&self) {
         let registered = self
-            .0
+            .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        for observer in registered.into_iter().flatten() {
+        for (_, observer) in registered.into_iter().flatten() {
             let _ = catch_unwind(AssertUnwindSafe(observer));
         }
     }
@@ -804,6 +945,7 @@ impl Client {
     fn close_database(&self) -> Result<(), Error> {
         self.0.write.observers.commits.stop();
         self.0.write.observers.events.stop();
+        self.0.write.observers.projections.clear();
         let database = self
             .0
             .database
@@ -1149,12 +1291,18 @@ impl Client {
         )
     }
 
-    pub fn observe_events(&self, observer: impl Fn(&[Event]) -> bool + Send + Sync + 'static) {
+    pub fn observe_events(
+        &self,
+        observer: impl Fn(&[Event]) -> bool + Send + Sync + 'static,
+    ) -> crate::Observation {
         match self.observe_event_batches(observer, || {
             tracing::error!("event observer exceeded its delivery budget; replay required");
         }) {
-            Ok(lease) => lease.detach(),
-            Err(error) => tracing::error!(%error, "store event observer registration refused"),
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::error!(%error, "store event observer registration refused");
+                crate::Observation::empty()
+            }
         }
     }
 
@@ -1180,10 +1328,13 @@ impl Client {
     pub fn observe_commits(
         &self,
         observer: impl Fn(&[&'static str]) -> bool + Send + Sync + 'static,
-    ) {
+    ) -> crate::Observation {
         match self.observe_commit_batches(observer) {
-            Ok(lease) => lease.detach(),
-            Err(error) => tracing::error!(%error, "store commit observer registration refused"),
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::error!(%error, "store commit observer registration refused");
+                crate::Observation::empty()
+            }
         }
     }
 
@@ -1222,31 +1373,59 @@ impl Client {
         + Send
         + Sync
         + 'static,
-    ) {
-        self.0
+    ) -> ProjectionObservation {
+        let id = self
+            .0
             .write
             .observers
             .projections
             .register(Arc::new(observer));
+        ProjectionObservation {
+            state: Some(Arc::downgrade(&self.0.write)),
+            id,
+        }
     }
 
-    pub fn observe_shutdown(&self, observer: impl FnOnce() + Send + 'static) {
+    pub fn observe_shutdown(
+        &self,
+        observer: impl FnOnce() + Send + 'static,
+    ) -> ShutdownObservation {
         {
             let mut registered = self
                 .0
                 .write
                 .shutdown
-                .0
+                .entries
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if let Some(observers) = registered.as_mut()
                 && self.0.ensure_open().is_ok()
             {
-                observers.push(Box::new(observer));
-                return;
+                let id = self
+                    .0
+                    .write
+                    .shutdown
+                    .next_id
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                observers.push((id, Box::new(observer)));
+                return ShutdownObservation {
+                    state: Some(Arc::downgrade(&self.0.write)),
+                    id,
+                };
             }
         }
         let _ = catch_unwind(AssertUnwindSafe(observer));
+        ShutdownObservation { state: None, id: 0 }
+    }
+
+    pub fn observer_counts(&self) -> ObserverCounts {
+        ObserverCounts {
+            events: self.0.write.observers.events.len(),
+            commits: self.0.write.observers.commits.len(),
+            projections: self.0.write.observers.projections.len(),
+            shutdown: self.0.write.shutdown.len(),
+        }
     }
 
     fn submit_operation<R: Send + 'static, V: Send + 'static>(
@@ -2214,9 +2393,29 @@ impl Write<'_> {
             crate::session::transcript::job_changed::<T>(self, record, false)?;
         } else if T::NAME == crate::resources::RequestTable::NAME {
             crate::resources::request_changed::<T>(self, old.as_ref(), Some(record))?;
+        } else if T::NAME == crate::model_incident::IncidentTable::NAME {
+            crate::model_incident::changed::<T>(self, old.as_ref(), Some(record))?;
         }
         if PROJECTION_KEY_TABLES.contains(&T::NAME) {
             self.changed_keys.push((T::NAME, key));
+        }
+        if T::NAME == crate::session::DiagnosticMessageTable::NAME {
+            if let Some(row) = old.as_ref().and_then(|row| {
+                (row as &dyn std::any::Any).downcast_ref::<crate::session::DiagnosticMessage>()
+            }) {
+                self.changed_keys.push((
+                    DIAGNOSTIC_MESSAGE_OWNER_KEY,
+                    tuple_key(&[KeyPart::String(&row.session_id)]),
+                ));
+            }
+            if let Some(row) =
+                (record as &dyn std::any::Any).downcast_ref::<crate::session::DiagnosticMessage>()
+            {
+                self.changed_keys.push((
+                    DIAGNOSTIC_MESSAGE_OWNER_KEY,
+                    tuple_key(&[KeyPart::String(&row.session_id)]),
+                ));
+            }
         }
         Ok(())
     }
@@ -2256,6 +2455,16 @@ impl Write<'_> {
                 crate::session::transcript::job_changed::<T>(self, &old, true)?;
             } else if T::NAME == crate::resources::RequestTable::NAME {
                 crate::resources::request_changed::<T>(self, Some(&old), None)?;
+            } else if T::NAME == crate::model_incident::IncidentTable::NAME {
+                crate::model_incident::changed::<T>(self, Some(&old), None)?;
+            } else if T::NAME == crate::session::DiagnosticMessageTable::NAME
+                && let Some(row) =
+                    (&old as &dyn std::any::Any).downcast_ref::<crate::session::DiagnosticMessage>()
+            {
+                self.changed_keys.push((
+                    DIAGNOSTIC_MESSAGE_OWNER_KEY,
+                    tuple_key(&[KeyPart::String(&row.session_id)]),
+                ));
             }
             crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
             Ok(true)
@@ -2349,6 +2558,9 @@ impl Write<'_> {
                 ) | (
                     crate::resources::RequestTable::NAME,
                     "session_provider_request_session_request_idx"
+                ) | (
+                    crate::resources::DiagnosticRequestTable::NAME,
+                    "session_diagnostic_request_step_idx"
                 )
             ) {
                 if let Some(key) = previous {
@@ -3323,7 +3535,7 @@ mod tests {
         let (notified, calls) = mpsc::channel();
         let join_thread = std::thread::current().id();
         let early = notified.clone();
-        client.observe_shutdown(move || {
+        let _early_shutdown = client.observe_shutdown(move || {
             release.send(()).unwrap();
             early.send(std::thread::current().id()).unwrap();
         });
@@ -3331,7 +3543,8 @@ mod tests {
         store.join().unwrap();
         blocker.wait().unwrap();
         assert_eq!(calls.try_recv().unwrap(), join_thread);
-        client.observe_shutdown(move || notified.send(std::thread::current().id()).unwrap());
+        let _late_shutdown =
+            client.observe_shutdown(move || notified.send(std::thread::current().id()).unwrap());
         assert_eq!(calls.try_recv().unwrap(), join_thread);
         drop(store);
         assert!(calls.try_recv().is_err());
@@ -3423,7 +3636,7 @@ mod tests {
         )
         .unwrap();
         let (send, receive) = mpsc::channel();
-        store
+        let _projection = store
             .client()
             .observe_projections(move |_, keys, _, _| send.send(keys.to_vec()).is_ok());
         store
@@ -3487,12 +3700,13 @@ mod tests {
         let store = disposable_store();
         let observed = Arc::new(AtomicBool::new(false));
         let commits = Arc::clone(&observed);
-        store.observe_commits(move |_| {
+        let _commits = store.observe_commits(move |_| {
             commits.store(true, Ordering::Release);
             true
         });
         let (fenced, notification) = mpsc::channel();
-        store.observe_shutdown(move || fenced.send(std::thread::current().id()).unwrap());
+        let _shutdown =
+            store.observe_shutdown(move || fenced.send(std::thread::current().id()).unwrap());
         let (entered, release, blocker) = hold_writer(&store);
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         let first = store.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
@@ -3573,7 +3787,7 @@ mod tests {
         let observed_positions = Arc::clone(&positions);
         let observed_client = store.client().downgrade();
         let baseline_position = store.snapshot().unwrap().projection_position().unwrap();
-        store.observe_projections(move |changed, _, _, position| {
+        let _projection = store.observe_projections(move |changed, _, _, position| {
             observed_positions.lock().unwrap().push((
                 position,
                 observed_client
@@ -4777,21 +4991,23 @@ mod tests {
 
         let order_proj = Arc::clone(&order);
         let keys_proj = Arc::clone(&observed_keys);
-        store.observe_projections(move |changed, changed_keys, events, _position| {
-            order_proj.lock().unwrap().push("project");
-            keys_proj
-                .lock()
-                .unwrap()
-                .push((changed.to_vec(), changed_keys.to_vec(), events.len()));
-            true
-        });
+        let _projection =
+            store.observe_projections(move |changed, changed_keys, events, _position| {
+                order_proj.lock().unwrap().push("project");
+                keys_proj.lock().unwrap().push((
+                    changed.to_vec(),
+                    changed_keys.to_vec(),
+                    events.len(),
+                ));
+                true
+            });
         let order_commit = Arc::clone(&order);
-        store.observe_commits(move |_| {
+        let _commits = store.observe_commits(move |_| {
             order_commit.lock().unwrap().push("committed");
             true
         });
         let order_event = Arc::clone(&order);
-        store.observe_events(move |_| {
+        let _events = store.observe_events(move |_| {
             order_event.lock().unwrap().push("notify");
             true
         });

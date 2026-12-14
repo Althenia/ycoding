@@ -200,6 +200,8 @@ export type ConnectionSnapshot = {
   rates: Rate[]
   lastEvent: string
   lastBulk: string
+  lastCreditClass?: LedgerClass
+  lastCreditTrack?: string
   eventRun: number
   lastPing: number
   pingID: bigint
@@ -247,6 +249,8 @@ export class Connection {
   private rates: Rate[] = []
   private lastEvent = ""
   private lastBulk = ""
+  private lastCreditClass?: LedgerClass
+  private lastCreditTrack?: string
   private eventRun = 0
   private lastPing = -Infinity
   private pingID = 0n
@@ -1529,6 +1533,19 @@ export class Connection {
     return decisions
   }
 
+  probeNow(now: number): Decision[] {
+    const decisions = this.check(now)
+    if (this.phase !== "established" || this.outstandingPing !== undefined || !this.hasTinyRoom(tinyPingHeadroom))
+      return decisions
+    const isPing = (frame: Frame) => frame.body.case === "control" && frame.body.value.kind.case === "ping"
+    if (
+      (this.prepared && isPing(this.prepared.record.frame)) ||
+      this.queue.some((record) => isPing(record.frame))
+    )
+      return decisions
+    return [...decisions, ...this.ping(now)]
+  }
+
   nextDeadline(): number | undefined {
     if (this.phase === "closed") return undefined
     let deadline = this.deadline
@@ -1560,32 +1577,39 @@ export class Connection {
       for (const record of this.queue) {
         if (record.available > this.now) deadline = Math.min(deadline, record.available)
       }
-      const probe = this.pongDeadline() ?? this.pingDue()
-      if (probe !== undefined) deadline = Math.min(deadline, Math.max(probe, this.now))
-      if (this.pendingPong !== undefined && this.hasTinyRoom(tinyPongHeadroom)) deadline = Math.min(deadline, this.now)
-      if (this.hasTinyRoom(tinyDataHeadroom)) {
-        if (this.deferredCancels.length) deadline = Math.min(deadline, this.now)
-        const credit = this.creditDeferred(this.now)
-        const eventThreshold = this.trackEventCreditThreshold()
-        const considerCredit = (ledger: Ledger, track: boolean) => {
-          if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) return
-          const threshold = track && ledger.kind === LedgerClass.EVENT ? eventThreshold : this.creditThreshold(ledger.kind, track)
-          if (ledger.grantBytes >= threshold) {
+      const pong = this.pongDeadline()
+      if (pong !== undefined) deadline = Math.min(deadline, Math.max(pong, this.now))
+      const canReserveTiny =
+        this.reservation.limit - this.reservation.used >= this.budgets.tinyFrameBytes &&
+        this.sendWindows.get(LedgerClass.TINY)! >= this.budgets.tinyFrameBytes
+      if (canReserveTiny) {
+        const ping = this.pingDue()
+        if (ping !== undefined) deadline = Math.min(deadline, Math.max(ping, this.now))
+        if (this.pendingPong !== undefined && this.hasTinyRoom(tinyPongHeadroom)) deadline = Math.min(deadline, this.now)
+        if (this.hasTinyRoom(tinyDataHeadroom)) {
+          if (this.deferredCancels.length) deadline = Math.min(deadline, this.now)
+          const credit = this.creditDeferred(this.now)
+          const eventThreshold = this.trackEventCreditThreshold()
+          const considerCredit = (ledger: Ledger, track: boolean) => {
+            if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) return
+            const threshold = track && ledger.kind === LedgerClass.EVENT ? eventThreshold : this.creditThreshold(ledger.kind, track)
+            if (ledger.grantBytes >= threshold) {
+              if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
+              else if (!credit.deferred) deadline = Math.min(deadline, this.now)
+            } else {
+              const due = ledger.grantTime! + this.budgets.creditDelayMs
+              if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(due, credit.at, this.now))
+              else if (!credit.deferred) deadline = Math.min(deadline, Math.max(due, this.now))
+            }
+          }
+          for (const ledger of this.ledgers.values()) considerCredit(ledger, false)
+          for (const track of this.trackLedgers.values()) {
+            for (const ledger of track.ledgers.values()) considerCredit(ledger, true)
+          }
+          if (this.httpCredits.size > 0) {
             if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
             else if (!credit.deferred) deadline = Math.min(deadline, this.now)
-          } else {
-            const due = ledger.grantTime! + this.budgets.creditDelayMs
-            if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(due, credit.at, this.now))
-            else if (!credit.deferred) deadline = Math.min(deadline, Math.max(due, this.now))
           }
-        }
-        for (const ledger of this.ledgers.values()) considerCredit(ledger, false)
-        for (const track of this.trackLedgers.values()) {
-          for (const ledger of track.ledgers.values()) considerCredit(ledger, true)
-        }
-        if (this.httpCredits.size > 0) {
-          if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
-          else if (!credit.deferred) deadline = Math.min(deadline, this.now)
         }
       }
     }
@@ -1661,6 +1685,8 @@ export class Connection {
       rates: this.rates.map((rate) => ({ ...rate })),
       lastEvent: this.lastEvent,
       lastBulk: this.lastBulk,
+      ...(this.lastCreditClass !== undefined ? { lastCreditClass: this.lastCreditClass } : {}),
+      ...(this.lastCreditTrack !== undefined ? { lastCreditTrack: this.lastCreditTrack } : {}),
       eventRun: this.eventRun,
       lastPing: this.lastPing,
       pingID: this.pingID,
@@ -1737,6 +1763,8 @@ export class Connection {
     this.rates = snapshot.rates.map((rate) => ({ ...rate }))
     this.lastEvent = snapshot.lastEvent
     this.lastBulk = snapshot.lastBulk
+    this.lastCreditClass = snapshot.lastCreditClass
+    this.lastCreditTrack = snapshot.lastCreditTrack
     this.eventRun = snapshot.eventRun
     this.lastPing = snapshot.lastPing
     this.pingID = snapshot.pingID
@@ -1848,6 +1876,8 @@ export class Connection {
     })
     this.trackLedgers.clear()
     this.trackRotations = [undefined, undefined, undefined, undefined]
+    this.lastCreditClass = undefined
+    this.lastCreditTrack = undefined
     const settled = [...this.pending].map(
       (entry): Decision => ({
         type: "settled",
@@ -2821,16 +2851,22 @@ export class Connection {
 
   private flushCredits(now: number): Decision[] {
     const decisions: Decision[] = []
-    for (const ledger of this.ledgers.values()) {
+    const baseOrder = [LedgerClass.NORMAL, LedgerClass.EVENT, LedgerClass.BULK] as const
+    const startClass =
+      this.lastCreditClass !== undefined
+        ? (baseOrder.findIndex((kind) => kind === this.lastCreditClass) + 1) % baseOrder.length
+        : 0
+    for (const kind of [...baseOrder.slice(startClass), ...baseOrder.slice(0, startClass)]) {
+      const ledger = this.ledgers.get(kind)
+      if (!ledger) continue
       const threshold = this.creditThreshold(ledger.kind, false)
       if (
-        ledger.kind === LedgerClass.TINY ||
         ledger.consumed === ledger.grantSent ||
         !ledger.grantBytes ||
         (ledger.grantBytes < threshold && now - ledger.grantTime! < this.budgets.creditDelayMs)
       )
         continue
-      if (this.creditDeferred(now).deferred) break
+      if (this.creditDeferred(now).deferred) return decisions
       const before = this.queue.length
       decisions.push(
         ...this.queueFrame(
@@ -2849,16 +2885,20 @@ export class Connection {
           true,
         ),
       )
-      if (this.state === "closed") return decisions
-      if (this.queue.length === before) continue
+      if (this.phase === "closed") return decisions
+      if (this.queue.length === before) return decisions
       ledger.grantSent = ledger.consumed
       ledger.grantBytes = 0
       ledger.grantTime = undefined
+      this.lastCreditClass = kind
     }
     if (this.tracksEnabled) {
       const eventThreshold = this.trackEventCreditThreshold()
       const trackIDs = [...this.trackLedgers.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
-      for (const trackID of trackIDs) {
+      const startTrack =
+        this.lastCreditTrack !== undefined ? trackIDs.findIndex((trackID) => trackID > this.lastCreditTrack!) : 0
+      const offset = startTrack === -1 ? 0 : startTrack
+      for (const trackID of [...trackIDs.slice(offset), ...trackIDs.slice(0, offset)]) {
         const track = this.trackLedgers.get(trackID)
         if (!track) continue
         for (const ledger of track.ledgers.values()) {
@@ -2893,11 +2933,12 @@ export class Connection {
               true,
             ),
           )
-          if (this.state === "closed") return decisions
-          if (this.queue.length === before) continue
+          if (this.phase === "closed") return decisions
+          if (this.queue.length === before) return decisions
           ledger.grantSent = ledger.consumed
           ledger.grantBytes = 0
           ledger.grantTime = undefined
+          this.lastCreditTrack = trackID
         }
       }
     }

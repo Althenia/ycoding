@@ -63,6 +63,7 @@ struct Shared {
     frames: async_channel::Sender<Seen>,
     openings: async_channel::Sender<Opening>,
     generation: AtomicUsize,
+    unavailable: std::sync::atomic::AtomicBool,
     upgrades: AtomicUsize,
     bulk_credits: AtomicUsize,
     tasks: Mutex<Vec<TaskHandle<()>>>,
@@ -98,6 +99,7 @@ impl Relay {
             frames,
             openings,
             generation: AtomicUsize::new(0),
+            unavailable: Default::default(),
             upgrades: AtomicUsize::new(0),
             bulk_credits: AtomicUsize::new(0),
             tasks: Mutex::new(Vec::new()),
@@ -132,6 +134,12 @@ impl Relay {
 
     pub fn origin(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    pub fn interrupt(&self, unavailable: bool) {
+        self.shared
+            .unavailable
+            .store(unavailable, Ordering::Release);
     }
 
     pub fn upgrades(&self) -> usize {
@@ -230,7 +238,9 @@ async fn upgrade(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if attempt == 0 && matches!(shared.first, FirstConnection::RefuseUpgrade) {
+    if shared.unavailable.load(Ordering::Acquire)
+        || (attempt == 0 && matches!(shared.first, FirstConnection::RefuseUpgrade))
+    {
         return (StatusCode::SERVICE_UNAVAILABLE, "fixture upgrade body").into_response();
     }
     if !ycoding_moq::offers_subprotocol(&headers) {

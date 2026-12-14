@@ -3697,7 +3697,7 @@ async fn profile_creation_commits_binding_with_creation_and_dispatches_the_selec
         .unwrap();
     let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = batches.clone();
-    store.client().observe_events(move |events| {
+    let _observation = store.client().observe_events(move |events| {
         let created = events
             .iter()
             .filter(|event| event.aggregate_id.as_str() == Some("ses_created"))

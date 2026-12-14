@@ -281,7 +281,11 @@ async fn snapshots_share_one_observer_order_bounded_events_and_release_only_the_
     let directory = std::env::temp_dir().join(format!("connector-events-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     support::insert_session("ses_connector_events", directory.to_str().unwrap(), None).await;
-    let feed = Feed::attach(&world().store);
+    let feed = Feed::attach_with(
+        &world().store,
+        ycoding_core::event_feed::RETAINED_ITEMS,
+        ycoding_core::event_feed::SUBSCRIBER_CAPACITY,
+    );
     let budgets = Budgets {
         event_window_bytes: 8192,
         event_queue_bytes: 16384,
@@ -420,7 +424,11 @@ async fn an_oversized_event_resyncs_its_session_after_earlier_event_credits_with
         std::env::temp_dir().join(format!("connector-oversized-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     support::insert_session(session, directory.to_str().unwrap(), None).await;
-    let feed = Feed::attach(&world().store);
+    let feed = Feed::attach_with(
+        &world().store,
+        ycoding_core::event_feed::RETAINED_ITEMS,
+        ycoding_core::event_feed::SUBSCRIBER_CAPACITY,
+    );
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let control = Control::open(&directory).await.unwrap();
     let mut services = services(LocalAuth::disabled(), true);
@@ -664,4 +672,138 @@ async fn a_remote_session_log_waits_for_its_session_interest_and_is_unavailable_
     assert_eq!(control.status().state, State::On);
     connector.shutdown().await.unwrap();
     relay.shutdown().await;
+}
+
+#[compio::test]
+async fn automatic_recovery_after_repeated_relay_interruptions() {
+    let session = "ses_auto_recovery";
+    let directory = std::env::temp_dir().join(format!("{session}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    support::insert_session(session, directory.to_str().unwrap(), None).await;
+    let feed = Feed::attach_with(
+        &world().store,
+        ycoding_core::event_feed::RETAINED_ITEMS,
+        ycoding_core::event_feed::SUBSCRIBER_CAPACITY,
+    );
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let control = Control::open(&directory).await.unwrap();
+    let mut services = services(LocalAuth::disabled(), true);
+    services.core.as_mut().unwrap().events = feed.clone();
+    let environment = Arc::new(Environment {
+        services,
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Default::default(),
+    });
+    let mut settings = Settings::new(Arc::new(Access(relay.origin())));
+    let cycles = if cfg!(debug_assertions) {
+        settings.reconnect_initial = Duration::from_millis(10);
+        settings.reconnect_max = Duration::from_millis(40);
+        3
+    } else {
+        100
+    };
+    let connector = Connector::start(
+        control.clone(),
+        settings,
+        environment,
+        Arc::new(standard().unwrap()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+    let mut opening = relay.opening().await;
+    let wait_ready = || async {
+        let mut status = control.observe();
+        ycoding_core::exec::timeout(
+            connector_support::WAIT,
+            status.wait_for(|(_, status)| status.state == State::On),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    wait_ready().await;
+    snapshot(&opening, "browser", &[session]).await;
+    subscribe(&mut relay, &opening, session).await;
+    let baseline = feed.subscribers();
+    for index in 0..cycles {
+        relay.interrupt(true);
+        let generation = opening.generation;
+        let attempts = relay.upgrades();
+        opening.commands.send(Command::Close(1012)).await.unwrap();
+        relay.closed(generation).await;
+        if index == 0 {
+            ycoding_core::exec::timeout(connector_support::WAIT, async {
+                while relay.upgrades() == attempts {
+                    ycoding_core::exec::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let restored = std::time::Instant::now();
+        relay.interrupt(false);
+        opening = ycoding_core::exec::timeout(Duration::from_secs(45), relay.openings.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opening.generation, generation + 1);
+        wait_ready().await;
+        let ready = restored.elapsed().as_micros();
+        let request = opening
+            .request(
+                operation("session.get").operation_id,
+                session_scope(session),
+                v5::SessionGetRequest {
+                    params: v5::SessionGetRequestParams {
+                        session_id: text(session),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await;
+        let frame=relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id==request)).await;
+        let Some(v5::frame::Body::Result(v5::Result {
+            outcome: Some(v5::result::Outcome::Success(payload)),
+            ..
+        })) = frame.body
+        else {
+            panic!("session.get did not succeed: {:?}", frame.body)
+        };
+        let result = decode_strict::<v5::SessionGetResult>(&payload.payload).unwrap();
+        assert_eq!(support::units(&result.data.id), session);
+        let read = restored.elapsed().as_micros();
+        snapshot(&opening, "browser", &[session]).await;
+        let subscription = subscribe(&mut relay, &opening, session).await;
+        let subscribed = restored.elapsed().as_micros();
+        emit(&feed, session, index, 0);
+        let frame = relay
+            .matching(opening.generation, |frame| {
+                matches!(frame.body, Some(v5::frame::Body::EventBatch(_)))
+            })
+            .await;
+        let Some(v5::frame::Body::EventBatch(batch)) = frame.body else {
+            unreachable!()
+        };
+        assert_eq!(batch.subscription_id, subscription);
+        let public = decode_strict::<v5::PublicEvent>(&batch.events[0].event.payload).unwrap();
+        let Some(v5::public_event::Kind::SessionTextDelta(delta)) = public.kind else {
+            panic!("missing live delta")
+        };
+        assert_eq!(delta.data.ordinal, index as u64);
+        eprintln!(
+            "automatic_recovery_us cycle={index} ready={ready} read={read} subscribed={subscribed} live={}",
+            restored.elapsed().as_micros()
+        );
+        opening
+            .commands
+            .send(Command::ConsumeEvent(frame.delivery_ordinal.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(control.status().state, State::On);
+        assert_eq!(feed.subscribers(), baseline);
+    }
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+    assert_eq!(feed.subscribers(), 0);
 }

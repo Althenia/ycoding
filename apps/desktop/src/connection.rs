@@ -1,4 +1,7 @@
+use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
 use std::future::{Future, pending};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +29,20 @@ const RECONNECT_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 const RENDER_EVENT_BYTES: usize = 16_384;
 const RENDER_EVENT_SLOTS: usize = 64;
+
+fn reconnect_delay_with(step: usize, entropy: u64) -> Duration {
+    let base = Duration::from_millis(RECONNECT_DELAYS_MS[step.min(RECONNECT_DELAYS_MS.len() - 1)]);
+    let quarter = base.as_nanos() / 4;
+    let extra = (quarter.saturating_mul((entropy % 10_001) as u128)) / 10_000;
+    base.saturating_add(Duration::from_nanos(
+        u64::try_from(extra).unwrap_or(u64::MAX),
+    ))
+}
+
+fn reconnect_delay(step: usize) -> Duration {
+    let entropy = RandomState::new().build_hasher().finish();
+    reconnect_delay_with(step, entropy)
+}
 
 pub type Revision = u64;
 
@@ -509,7 +526,7 @@ where
         reconnecting: Option<usize>,
     ) -> End {
         if let Some(step) = reconnecting {
-            let delay = Duration::from_millis(RECONNECT_DELAYS_MS[step]);
+            let delay = reconnect_delay(step);
             if let Err(end) =
                 during(&self.commands, &mut attempt.process, runtime::sleep(delay)).await
             {
@@ -559,25 +576,64 @@ where
         if let Some(reply) = reply.take() {
             let _ = reply.send(Ok(()));
         }
+        let mut staged = VecDeque::with_capacity(RENDER_EVENT_SLOTS);
         loop {
-            let (event, permit) = match during(&self.commands, &mut attempt.process, async {
-                // Holding a renderer slot across delivery keeps a slow UI behind the
-                // native driver's bounded subscription. Lifecycle commands stay live.
-                let permit = self
-                    .event_slots
-                    .acquire_owned(1)
-                    .await
-                    .expect("event slots stay open");
-                (client.next_event(attempt.lifetime.clone()).await, permit)
+            enum Step {
+                Permit(OwnedPermit),
+                Client(Result<Option<ClientEvent>, ClientError>),
+            }
+            let step = match during(&self.commands, &mut attempt.process, async {
+                let mut next = std::pin::pin!(
+                    async {
+                        if staged.len() == RENDER_EVENT_SLOTS
+                            && staged
+                                .iter()
+                                .filter(|event| matches!(event, Event::Native(_)))
+                                .take(2)
+                                .count()
+                                < 2
+                        {
+                            return pending().await;
+                        }
+                        client.next_event(attempt.lifetime.clone()).await
+                    }
+                    .fuse()
+                );
+                let mut slot = std::pin::pin!(
+                    async {
+                        if staged.is_empty() {
+                            pending::<OwnedPermit>().await
+                        } else {
+                            self.event_slots
+                                .acquire_owned(1)
+                                .await
+                                .expect("event slots stay open")
+                        }
+                    }
+                    .fuse()
+                );
+                futures_util::select_biased! {
+                    permit = slot => Step::Permit(permit),
+                    event = next => Step::Client(event),
+                }
             })
             .await
             {
-                Ok(event) => event,
+                Ok(step) => step,
                 Err(end) => return end,
             };
             if let Err(end) = current(&self.commands, attempt) {
                 return end;
             }
+            let event = match step {
+                Step::Permit(permit) => {
+                    if let Some(event) = staged.pop_front() {
+                        (self.publish)(Notice::Event { revision, event }, Some(permit));
+                    }
+                    continue;
+                }
+                Step::Client(event) => event,
+            };
             let event = match event {
                 Ok(Some(ClientEvent::Event(event))) if event.len() <= RENDER_EVENT_BYTES => {
                     Event::Native(event)
@@ -594,7 +650,13 @@ where
                 }
                 _ => return End::Interrupted(LifecycleError::Stream),
             };
-            (self.publish)(Notice::Event { revision, event }, Some(permit));
+            if staged.is_empty()
+                && let Ok(permit) = self.event_slots.clone().try_acquire_owned(1)
+            {
+                (self.publish)(Notice::Event { revision, event }, Some(permit));
+            } else {
+                stage_overflow_event(&mut staged, event);
+            }
         }
     }
 
@@ -780,6 +842,35 @@ where
 #[cfg(test)]
 #[path = "../tests/lifecycle_support/mod.rs"]
 mod tests;
+
+fn stage_overflow_event(staged: &mut VecDeque<Event>, event: Event) {
+    if staged.len() < RENDER_EVENT_SLOTS {
+        staged.push_back(event);
+        return;
+    }
+    let native = matches!(event, Event::Native(_));
+    if !native && staged.back() == Some(&event) {
+        return;
+    }
+    if !matches!(staged.back(), Some(Event::Resync)) || !native {
+        let slots = if native || event == Event::Resync {
+            1
+        } else {
+            2
+        };
+        for _ in 0..slots {
+            let pos = staged
+                .iter()
+                .rposition(|entry| matches!(entry, Event::Native(_)))
+                .expect("intake reserves room for resync");
+            staged.remove(pos);
+        }
+        staged.push_back(Event::Resync);
+        if slots == 2 {
+            staged.push_back(event);
+        }
+    }
+}
 
 /// Failures an automatic reconnect retries with backoff. Authentication, identity,
 /// version, protocol and ownership failures cannot heal by retrying, so they end
@@ -1003,5 +1094,184 @@ mod startup_tests {
         assert_eq!(ready.pid, 77);
         assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
         assert_eq!(lifecycle.shutdown().await, Ok(()));
+    }
+
+    #[test]
+    fn scoped_signal_on_full_queue_resyncs_dropped_native_events() {
+        let mut staged = VecDeque::from(vec![Event::Native("event".into()); RENDER_EVENT_SLOTS]);
+        let ended = Event::SessionEnded("ses_other".into());
+        stage_overflow_event(&mut staged, ended.clone());
+        assert!(staged.contains(&Event::Resync));
+        assert!(staged.contains(&ended));
+        assert!(staged.len() <= RENDER_EVENT_SLOTS);
+    }
+
+    #[test]
+    fn reconnect_delay_adds_bounded_jitter() {
+        for (step, base_ms) in RECONNECT_DELAYS_MS.iter().enumerate() {
+            let base = Duration::from_millis(*base_ms);
+            assert_eq!(reconnect_delay_with(step, 0), base);
+            assert_eq!(reconnect_delay_with(step, 10_000), base + base / 4);
+        }
+    }
+
+    #[compio::test]
+    async fn stalled_renderer_keeps_draining_client_events_when_slots_are_held() {
+        struct BurstClient {
+            events: async_channel::Receiver<ClientEvent>,
+        }
+
+        impl Client for BurstClient {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                panic!("unused")
+            }
+
+            fn request(
+                &self,
+                _: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                panic!("unused")
+            }
+
+            fn next_event(
+                &self,
+                cancellation: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                Box::pin(async move {
+                    let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+                    let mut next = std::pin::pin!(self.events.recv().fuse());
+                    futures_util::select_biased! {
+                        _ = cancelled => Err(ClientError::Cancelled),
+                        item = next => Ok(item.ok()),
+                    }
+                })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct BurstFactory {
+            events: async_channel::Receiver<ClientEvent>,
+        }
+
+        impl ClientFactory for BurstFactory {
+            fn acquire<'a>(
+                &'a self,
+                _endpoint: &'a Endpoint,
+                _cancellation: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                let events = self.events.clone();
+                Box::pin(async move {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: VERSION.into(),
+                            pid: 88,
+                            source_epoch: "burst".into(),
+                        },
+                        client: Arc::new(BurstClient { events }),
+                    })
+                })
+            }
+
+            fn discover_managed<'a>(
+                &'a self,
+                _runtime: &'a VerifiedRuntime,
+                _cancellation: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                Box::pin(async {
+                    Ok(ManagedRegistration {
+                        path: PathBuf::from("/synthetic/service.json"),
+                        present: true,
+                    })
+                })
+            }
+
+            fn ensure_managed<'a>(
+                &'a self,
+                _runtime: &'a VerifiedRuntime,
+                _registration: &'a Path,
+                _cancellation: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let (tx, rx) = async_channel::bounded(1);
+        tx.send(ClientEvent::Connected {
+            connection_epoch: "conn-1".into(),
+            source_epoch: "burst".into(),
+        })
+        .await
+        .unwrap();
+        let (notice_tx, notice_rx) = async_channel::unbounded();
+        let lifecycle = Lifecycle::start(
+            Arc::new(StubBackend),
+            Arc::new(BurstFactory { events: rx }),
+            || None,
+            move |notice, permit| {
+                let _ = notice_tx.try_send((notice, permit));
+            },
+        );
+        lifecycle.connect(Selection::default()).await.unwrap();
+
+        let mut held = Vec::new();
+        for i in 0..RENDER_EVENT_SLOTS {
+            tx.send(ClientEvent::Event(format!("init-{i}")))
+                .await
+                .unwrap();
+            loop {
+                let (notice, permit) = runtime::timeout(Duration::from_secs(2), notice_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(notice, Notice::Event { .. }) {
+                    held.push(permit.unwrap());
+                    break;
+                }
+            }
+        }
+
+        // Send more than RENDER_EVENT_SLOTS additional events through a 1-slot channel:
+        // this succeeds only if Owner keeps draining client.next_event() while all 64 slots are held.
+        for i in 0..(RENDER_EVENT_SLOTS * 2) {
+            runtime::timeout(
+                Duration::from_secs(2),
+                tx.send(ClientEvent::Event(format!("burst-{i}"))),
+            )
+            .await
+            .expect("client.next_event must keep draining even while renderer slots are full")
+            .unwrap();
+        }
+        assert!(notice_rx.try_recv().is_err());
+
+        held.clear();
+        let mut saw_resync = false;
+        for _ in 0..RENDER_EVENT_SLOTS {
+            let (notice, permit) = runtime::timeout(Duration::from_secs(2), notice_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(
+                notice,
+                Notice::Event {
+                    event: Event::Resync,
+                    ..
+                }
+            ) {
+                saw_resync = true;
+            }
+            drop(permit);
+        }
+        assert!(saw_resync);
+        lifecycle.disconnect().await.unwrap();
+        lifecycle.shutdown().await.unwrap();
     }
 }

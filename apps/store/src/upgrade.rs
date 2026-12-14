@@ -54,6 +54,7 @@ pub enum Predecessor {
     SessionDiagnostics,
     ReadProjections,
     WorkArchive,
+    DurableProjections,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +159,7 @@ fn upgrade_open(
             | Predecessor::SessionDiagnostics
             | Predecessor::ReadProjections
             | Predecessor::WorkArchive
+            | Predecessor::DurableProjections
     ) && decimal::current_layout(&read)?
     {
         None
@@ -173,6 +175,7 @@ fn upgrade_open(
             | Predecessor::SessionDiagnostics
             | Predecessor::ReadProjections
             | Predecessor::WorkArchive
+            | Predecessor::DurableProjections
             | Predecessor::BeforeUsageFacts
     ) && (decimals.is_some()
         || (current
@@ -181,7 +184,8 @@ fn upgrade_open(
                 Pruned::Predecessor {
                     predecessor: Predecessor::SessionDiagnostics
                         | Predecessor::ReadProjections
-                        | Predecessor::WorkArchive,
+                        | Predecessor::WorkArchive
+                        | Predecessor::DurableProjections,
                     decimals: Some(_)
                 }
             ))) {
@@ -282,6 +286,7 @@ fn repair_prune_migration(
                 Predecessor::ActiveTranscript
                     | Predecessor::SessionDiagnostics
                     | Predecessor::ReadProjections
+                    | Predecessor::WorkArchive
             ) && (recovered != predecessor
                 || (plan.is_none()
                     && copy == backup::catalog_upgrade_path(path, recovered_catalog.version)))
@@ -400,6 +405,7 @@ impl Pruned {
             Predecessor::ActiveTranscript
                 | Predecessor::SessionDiagnostics
                 | Predecessor::ReadProjections
+                | Predecessor::WorkArchive
         );
         let prior = if intermediate {
             prune_upgrade_copy(&backup, catalog.version)?
@@ -516,7 +522,8 @@ impl Predecessor {
             | Self::ActiveTranscript
             | Self::SessionDiagnostics
             | Self::ReadProjections
-            | Self::WorkArchive => backup::catalog_upgrade_path(database, target_version),
+            | Self::WorkArchive
+            | Self::DurableProjections => backup::catalog_upgrade_path(database, target_version),
             Self::BeforeAnalytics
             | Self::BeforeIncidents
             | Self::BeforeMcpEvents
@@ -537,6 +544,9 @@ impl Predecessor {
     fn pinned(manifest: &[u8]) -> Option<Self> {
         let target = native::catalog(DatabaseKind::Core);
         if manifest == target.manifest() {
+            return Some(Self::DurableProjections);
+        }
+        if manifest == Catalog::new(11, work_archive_tables()).manifest() {
             return Some(Self::WorkArchive);
         }
         if manifest == Catalog::new(10, read_projections_tables()).manifest() {
@@ -626,7 +636,8 @@ impl Predecessor {
             Self::ActiveTranscript => return Ok(Catalog::new(8, active_transcript_tables())),
             Self::SessionDiagnostics => return Ok(Catalog::new(9, session_diagnostics_tables())),
             Self::ReadProjections => return Ok(Catalog::new(10, read_projections_tables())),
-            Self::WorkArchive => return Ok(native::catalog(DatabaseKind::Core)),
+            Self::WorkArchive => return Ok(Catalog::new(11, work_archive_tables())),
+            Self::DurableProjections => return Ok(native::catalog(DatabaseKind::Core)),
         };
         let artifacts = !matches!(
             self,
@@ -669,7 +680,8 @@ impl Predecessor {
 
     fn converter(self, table: &str) -> Option<Convert> {
         match self {
-            Self::WorkArchive
+            Self::DurableProjections
+            | Self::WorkArchive
             | Self::ReadProjections
             | Self::SessionDiagnostics
             | Self::ActiveTranscript
@@ -724,7 +736,8 @@ impl Predecessor {
             | Self::ActiveTranscript
             | Self::SessionDiagnostics
             | Self::ReadProjections
-            | Self::WorkArchive => false,
+            | Self::WorkArchive
+            | Self::DurableProjections => false,
         }
     }
 }
@@ -742,11 +755,22 @@ pub fn before_read_projections(mut table: TableDeclaration) -> TableDeclaration 
     table
 }
 
-fn read_projections_tables() -> &'static [TableDeclaration] {
+fn work_archive_tables() -> &'static [TableDeclaration] {
     static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
     TABLES.get_or_init(|| {
         native::catalog(DatabaseKind::Core)
             .tables()
+            .iter()
+            .copied()
+            .filter(|table| !projections::V12_ADDED.contains(&table.name))
+            .collect()
+    })
+}
+
+fn read_projections_tables() -> &'static [TableDeclaration] {
+    static TABLES: OnceLock<Vec<TableDeclaration>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        work_archive_tables()
             .iter()
             .copied()
             .filter(|table| table.name != crate::coordination::WorkArchiveTable::NAME)
@@ -760,7 +784,7 @@ fn session_diagnostics_tables() -> &'static [TableDeclaration] {
         read_projections_tables()
             .iter()
             .copied()
-            .filter(|table| !projections::ADDED.contains(&table.name))
+            .filter(|table| !projections::V10_TABLES.contains(&table.name))
             .map(before_read_projections)
             .collect()
     })
@@ -887,8 +911,12 @@ fn migrate(
         diagnostics::verify(|name| write.open_table(definition(name)))?;
     }
     if !previous.contains(crate::session::collection::PageTable::NAME) {
-        projections::backfill(&write)?;
-        projections::verify(|name| write.open_table(definition(name)))?;
+        projections::backfill_v10_indexes(&write)?;
+        projections::verify_v10_indexes(|name| write.open_table(definition(name)))?;
+    }
+    if !previous.contains(crate::session::collection::OverflowTable::NAME) {
+        projections::backfill_v12(&write)?;
+        projections::verify_v12(|name| write.open_table(definition(name)))?;
     }
     if !previous.contains(facts::BackfillTable::NAME) {
         write
@@ -1203,13 +1231,27 @@ fn migrated_rows(
     if derived {
         diagnostics::verify(|name| upgraded.open_table(definition(name)))?;
     }
-    let projected = names.contains(crate::session::collection::PageTable::NAME)
-        && !previous.contains(crate::session::collection::PageTable::NAME);
-    if projected {
-        projections::verify(|name| upgraded.open_table(definition(name)))?;
+    let v10_indexes =
+        names.contains(projections::CAPTURED) && !previous.contains(projections::CAPTURED);
+    if v10_indexes {
+        projections::verify_v10_indexes(|name| upgraded.open_table(definition(name)))?;
     }
+    let v12_projections = names.contains(crate::session::collection::OverflowTable::NAME)
+        && !previous.contains(crate::session::collection::OverflowTable::NAME);
+    if v12_projections {
+        projections::verify_v12(|name| upgraded.open_table(definition(name)))?;
+    }
+    let v10_only_tables = names.contains(crate::session::collection::PageTable::NAME)
+        && !names.contains(crate::session::collection::OverflowTable::NAME)
+        && !previous.contains(crate::session::collection::PageTable::NAME);
     for name in names {
-        if projected && projections::ADDED.contains(&name) {
+        if v10_indexes && projections::V10_INDEXES.contains(&name) {
+            continue;
+        }
+        if v12_projections && projections::V12_PROJECTIONS.contains(&name) {
+            continue;
+        }
+        if v10_only_tables && projections::V10_TABLES.contains(&name) {
             continue;
         }
         if derived
@@ -1822,7 +1864,8 @@ mod mcp_events_tests {
             .iter()
             .copied()
             .chain(added_since_usage())
-            .chain(super::projections::ADDED)
+            .chain(super::projections::V10_INDEXES)
+            .chain(super::projections::V12_PROJECTIONS)
             .chain([
                 "coordination_work_archive",
                 "coordination_work_archive_task_idx",
@@ -2146,6 +2189,7 @@ mod mcp_events_tests {
             Predecessor::SessionDiagnostics,
             Predecessor::ReadProjections,
             Predecessor::WorkArchive,
+            Predecessor::DurableProjections,
         ] {
             for table in target().tables() {
                 assert!(
@@ -2156,6 +2200,238 @@ mod mcp_events_tests {
             }
             assert!(!predecessor.backfills_origins());
         }
+    }
+
+    #[test]
+    fn v10_read_projections_upgrades_cleanly_with_populated_rows_and_projections() {
+        populated_upgrade(Predecessor::ReadProjections, 10);
+    }
+
+    #[test]
+    fn v11_work_archive_upgrades_cleanly_with_populated_rows_and_projections() {
+        populated_upgrade(Predecessor::WorkArchive, 11);
+    }
+
+    fn populated_upgrade(source: Predecessor, version: u64) {
+        let fixture = Fixture::new();
+        let path = fixture.path();
+        let previous = source.catalog().unwrap();
+        assert_eq!(previous.version, version);
+        let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+        let task = super::Task {
+            session_id: s("ses_child"),
+            parent_id: s("ses_parent"),
+            parent_assistant_message_id: Some(s("msg_parent")),
+            tool_call_id: Some(s("call_child")),
+            source: Some(
+                Document::from_domain(&ycoding_schema::tool_invocation::Source::Assistant(
+                    ycoding_schema::tool_invocation::AssistantSource {
+                        message_id: ycoding_schema::session_message::Id::new("msg_parent").unwrap(),
+                        call_id: s("call_child"),
+                    },
+                ))
+                .unwrap(),
+            ),
+            invocation_id: Some(s("call_child")),
+            input_id: s("input_child"),
+            description: s("Child task"),
+            agent: s("build"),
+            model: Document::new(
+                ycoding_schema::parse_json(r#"{"providerID":"openai","id":"gpt-5"}"#).unwrap(),
+            )
+            .unwrap(),
+            prompt_digest: s("digest"),
+            background: 1,
+            delivery: s("steer"),
+            state: s("running"),
+            progress: None,
+            progress_time: None,
+            question_id: None,
+            question: None,
+            question_data: None,
+            question_time: None,
+            attempt_started: 1,
+            owner_pid: None,
+            owner_started: None,
+            revision: 1,
+            time_created: 1,
+            time_updated: 1,
+            usage_anchor: None,
+        };
+        let large_text = "x".repeat(120 * 1024);
+        let pending = crate::session::Pending {
+            id: s("msg_large"),
+            session_id: s("ses_parent"),
+            admitted_seq: 1,
+            type_: s("user"),
+            delivery: Some(s("steer")),
+            time_created: 10,
+            data: ycoding_schema::parse_json(&format!(r#"{{"text":"{large_text}"}}"#)).unwrap(),
+        };
+        let todo = crate::session::Todo {
+            session_id: s("ses_parent"),
+            position: 0,
+            content: s(&large_text),
+            status: s("pending"),
+            priority: s("high"),
+            time_created: 10,
+            time_updated: 10,
+        };
+        let digest = "a".repeat(64);
+        let attachment_json = format!(
+            r#"{{"text":"see file","files":[{{"mime":"text/plain","name":"note.txt","content":{{"type":"managed","digest":"{digest}","bytes":12,"path":"attachments/sha256/aa/{digest}"}}}}]}}"#
+        );
+        let message = crate::session::Message {
+            id: s("msg_attach"),
+            session_id: s("ses_parent"),
+            type_: s("user"),
+            seq: 1,
+            time_created: 11,
+            time_updated: 11,
+            data: ycoding_schema::parse_json(&attachment_json).unwrap(),
+        };
+        let incident = crate::model_incident::Incident {
+            id: s("inc_0001"),
+            time_created: 7_200_123,
+            kind: s("guardrail-rejected"),
+            provider_id: s("openai"),
+            model_id: s("gpt-5"),
+            variant: None,
+            profile: None,
+            agent: s("build"),
+            project_id: s("prj_synthetic"),
+            session_id: s("ses_parent"),
+            request_id: Some(s("grq_001")),
+            category: s("ordinary"),
+            rule_ids: Document::new(
+                ycoding_schema::parse_json(r#"["standard.review.force-push"]"#).unwrap(),
+            )
+            .unwrap(),
+            target: None,
+            decided_by: Some(s("client")),
+        };
+        let seeded_task = task.clone();
+        let seeded_pending = pending.clone();
+        let seeded_todo = todo.clone();
+        let seeded_message = message.clone();
+        let seeded_incident = incident.clone();
+        store
+            .submit(move |tx| {
+                crate::project::ProjectTable::insert(
+                    tx,
+                    &crate::project::Project {
+                        id: s("prj_synthetic"),
+                        worktree: s("/synthetic-project"),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        commands: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: Vec::new(),
+                    },
+                )?;
+                let make_session = |id: &str, parent_id: Option<&str>| Session {
+                    id: s(id),
+                    project_id: s("prj_synthetic"),
+                    workspace_id: None,
+                    parent_id: parent_id.map(s),
+                    fork_session_id: None,
+                    fork_message_id: None,
+                    fork_seq: None,
+                    directory: s("/synthetic-project"),
+                    path: None,
+                    title: s(id),
+                    cost: 0.0,
+                    tokens_input: 0,
+                    tokens_output: 0,
+                    tokens_reasoning: 0,
+                    tokens_cache_read: 0,
+                    tokens_cache_write: 0,
+                    revert: None,
+                    permission: None,
+                    autonomy: None,
+                    autonomy_revision: 0,
+                    orchestration_revision: 0,
+                    agent: Some(s("build")),
+                    model: None,
+                    profile_binding: None,
+                    daybreak: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_archived: None,
+                    time_active: None,
+                    time_pinned: None,
+                    time_suspended: None,
+                    usage_pruned_through: None,
+                    origin: None,
+                    scope: super::bound(),
+                };
+                SessionTable::insert(tx, &make_session("ses_parent", None))?;
+                SessionTable::insert(tx, &make_session("ses_child", Some("ses_parent")))?;
+                TaskTable::insert(tx, &seeded_task)?;
+                crate::session::PendingTable::insert(tx, &seeded_pending)?;
+                crate::session::TodoTable::insert(tx, &seeded_todo)?;
+                crate::session::MessageTable::insert(tx, &seeded_message)?;
+                crate::model_incident::IncidentTable::insert(tx, &seeded_incident)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store.shutdown().unwrap();
+        assert!(Store::open(&path, Options::core(), target()).is_err());
+        assert_eq!(run(&path).unwrap(), Outcome::Upgraded(source));
+        let store = Store::open(&path, Options::core(), target()).unwrap();
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .get::<TaskTable>(&TaskTable::primary_key(&task))
+                .unwrap(),
+            Some(task)
+        );
+        let pending_rows =
+            crate::session::collection::pending(&snapshot, &s("ses_parent")).unwrap();
+        assert_eq!(pending_rows, vec![pending]);
+        let todo_rows = crate::session::collection::todos(&snapshot, &s("ses_parent")).unwrap();
+        assert_eq!(todo_rows.len(), 1);
+        assert_eq!(todo_rows[0].content, todo.content);
+        let overflows = snapshot
+            .scan::<crate::session::collection::OverflowTable>(
+                Bound::Unbounded,
+                Bound::Unbounded,
+                10,
+            )
+            .unwrap();
+        assert_eq!(overflows.len(), 2);
+        let found_attachment =
+            crate::session::attachment::find(&snapshot, &s("ses_parent"), &s(&digest))
+                .unwrap()
+                .unwrap();
+        assert_eq!(found_attachment.mime, s("text/plain"));
+        let rollups = snapshot
+            .scan::<crate::model_incident::RollupTable>(Bound::Unbounded, Bound::Unbounded, 10)
+            .unwrap();
+        assert_eq!(rollups.len(), 2);
+        let buckets = snapshot
+            .scan::<crate::model_incident::BucketTable>(Bound::Unbounded, Bound::Unbounded, 10)
+            .unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].rejected, 1);
+        let guidance_rows = snapshot
+            .scan::<crate::model_incident::GuidanceRequestTable>(
+                Bound::Unbounded,
+                Bound::Unbounded,
+                10,
+            )
+            .unwrap();
+        assert_eq!(guidance_rows.len(), 1);
+        assert_eq!(guidance_rows[0].rule_mask, 1 << 2);
+        drop(snapshot);
+        store.shutdown().unwrap();
+        assert_eq!(run(&path).unwrap(), Outcome::Current);
     }
 
     #[test]

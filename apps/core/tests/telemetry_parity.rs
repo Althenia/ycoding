@@ -813,7 +813,7 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
     let (purged, settled) = futures_channel::oneshot::channel();
     let purged = std::sync::Mutex::new(Some(purged));
     let snapshot_client = client.clone();
-    client.observe_commits(move |tables| {
+    let _observation = client.observe_commits(move |tables| {
         if tables.contains(&analytics::DeliveryTable::NAME)
             && snapshot_client
                 .snapshot()

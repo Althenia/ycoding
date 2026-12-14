@@ -646,7 +646,7 @@ async fn projections_release_snapshots_before_backup_and_between_batches() {
     });
     let commit_count = Arc::new(AtomicUsize::new(0));
     let max_commit_snapshots = Arc::new(AtomicUsize::new(0));
-    {
+    let _observation = {
         let observed = client.clone();
         let commit_count = commit_count.clone();
         let max_commit_snapshots = max_commit_snapshots.clone();
@@ -654,8 +654,8 @@ async fn projections_release_snapshots_before_backup_and_between_batches() {
             commit_count.fetch_add(1, Ordering::SeqCst);
             max_commit_snapshots.fetch_max(observed.active_snapshots(), Ordering::SeqCst);
             true
-        });
-    }
+        })
+    };
     let fixture = Fixture::new();
     let cleanup = Cleanups::new(
         client.clone(),

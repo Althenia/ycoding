@@ -217,3 +217,82 @@ test("fresh recipient authority leaves independent same-Session reads concurrent
   h.relay.closeDevice()
   expect(h.relay.reservation.used).toBe(0)
 })
+
+test("slow browser authorization on one track does not stall sibling track, sibling browser, or agent RPCs", async () => {
+  const { withDevice } = await import("./support/device-relay")
+  const { ScopeSchema, create, encodeStrict, operations, session_list_RequestSchema, session_list_ResultSchema } =
+    await import("../../../apps/shared/src/protocol/v5")
+  await withDevice(async (d) => {
+    const agent = d.peer("agent", "device", operations, "tracks")
+    const slow = d.peer("client", "slow", operations, "tracks")
+    const fast = d.peer("client", "fast", operations, "tracks")
+    await agent.open(60_000)
+    await slow.open(60_000)
+    await fast.open(60_000)
+
+    const slowReq = await slow.subscribeTrack("session/ses_shared/live")
+    const fastSharedReq = await fast.subscribeTrack("session/ses_shared/live")
+    const fastOtherReq = await fast.subscribeTrack("session/ses_other/live")
+    await agent.exchange()
+    const subs = agent.trackEvents.filter((e) => e.type === "subscribe")
+    const sharedUp = subs.find((e) => e.track === "session/ses_shared/live")!
+    const otherUp = subs.find((e) => e.track === "session/ses_other/live")!
+    await agent.acceptTrack(sharedUp.requestID)
+    await agent.acceptTrack(otherUp.requestID)
+    await slow.exchange()
+    await fast.exchange()
+    expect(slow.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: slowReq }))
+    expect(fast.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: fastSharedReq }))
+    expect(fast.trackEvents).toContainEqual(expect.objectContaining({ type: "subscribeOk", requestID: fastOtherReq }))
+
+    const gate = d.holdNextBrowserRead("slow")
+    const sharedBytes = new Uint8Array([1, 2, 3])
+    const otherBytes = new Uint8Array([4, 5, 6])
+    const sharedDelivery = agent.sendOnTrack(sharedUp.requestID, sharedBytes, { subgroup: 0, priority: 1 })
+    await gate.entered
+    // While slow's D1 auth is blocked on ses_shared, sibling track ses_other AND fast on ses_shared must NOT stall!
+    await agent.sendOnTrack(otherUp.requestID, otherBytes, { subgroup: 0, priority: 1 })
+    await fast.exchange()
+    expect(fast.trackFrames.filter((f) => f.track === "session/ses_other/live").map((f) => f.bytes)).toEqual([otherBytes])
+    expect(fast.trackFrames.filter((f) => f.track === "session/ses_shared/live").map((f) => f.bytes)).toEqual([sharedBytes])
+
+    // Agent RPCs also must not block behind slow's D1 auth.
+    const listReq = fast.connection.request(
+      operations.find((o) => o.diagnosticName === "session.list")!.operationId,
+      create(ScopeSchema, { target: { case: "machine", value: {} } }),
+      encodeStrict(session_list_RequestSchema, create(session_list_RequestSchema, { query: {} })),
+      512,
+      performance.now(),
+    ).requestID!
+    await fast.exchange()
+    await agent.exchange()
+    const dispatch = agent.decisions.find((entry) => entry.type === "dispatch")
+    expect(dispatch?.type).toBe("dispatch")
+    if (dispatch?.type === "dispatch") {
+      await agent.send({
+        case: "result",
+        value: {
+          $typeName: "ycoding.v5.Result",
+          requestId: dispatch.requestID,
+          operationId: dispatch.operation.operationId,
+          settlement: dispatch.operation.settlement,
+          outcome: {
+            case: "success",
+            value: {
+              $typeName: "ycoding.v5.TypedPayload",
+              typeName: dispatch.operation.resultType,
+              payload: encodeStrict(session_list_ResultSchema, create(session_list_ResultSchema, { data: { data: { items: [] }, cursor: {} } })),
+            },
+          },
+        },
+      })
+      await fast.settle(2)
+      expect(fast.decisions).toContainEqual(expect.objectContaining({ type: "settled", requestID: listReq, status: "success" }))
+    }
+
+    gate.release()
+    await sharedDelivery
+    await slow.exchange()
+    expect(slow.trackFrames.map((f) => f.bytes)).toEqual([sharedBytes])
+  })
+})

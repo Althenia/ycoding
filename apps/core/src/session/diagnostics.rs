@@ -2,9 +2,8 @@ use super::{key, store::Service};
 use std::ops::Bound;
 use ycoding_ai::cache;
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonPath, LosslessString, ObjectDecoder, model, money,
-    schema::NonNegativeInt, session, session_cache_diagnostics as cache_diagnostics,
-    session_message, token_usage,
+    DomainDecode, JsonPath, LosslessString, ObjectDecoder, model, money, schema::NonNegativeInt,
+    session, session_cache_diagnostics as cache_diagnostics, session_message, token_usage,
 };
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Snapshot,
@@ -120,9 +119,63 @@ impl Service {
 
 pub(super) fn weight(step: &Option<StepDiagnostics>) -> usize {
     size_of::<Option<StepDiagnostics>>()
-        + step
+        + step.as_ref().map_or(0, |step| info_heap_bytes(&step.info))
+}
+
+fn model_ref_bytes(model: &model::Ref) -> usize {
+    model.id.heap_bytes()
+        + model.provider_id.0.heap_bytes()
+        + model.variant.as_ref().map_or(0, LosslessString::heap_bytes)
+        + model
+            .profile
             .as_ref()
-            .map_or(0, |step| step.info.encode().heap_bytes())
+            .map_or(0, |profile| profile.0.heap_bytes())
+}
+
+fn info_heap_bytes(info: &cache_diagnostics::Info) -> usize {
+    let mut bytes = model_ref_bytes(&info.model);
+    if let Some(requests) = &info.requests {
+        bytes += requests
+            .latest_namespace
+            .as_ref()
+            .map_or(0, LosslessString::heap_bytes);
+        if let Some(models) = &requests.models {
+            bytes += models.capacity() * size_of::<ycoding_schema::provider_request::ModelSpend>()
+                + models
+                    .iter()
+                    .map(|spend| model_ref_bytes(&spend.model))
+                    .sum::<usize>();
+        }
+    }
+    if let Some(speed) = &info.generation_speed {
+        if let Some(live) = &speed.live {
+            bytes += live.request_id.as_lossless().heap_bytes()
+                + live
+                    .sample
+                    .as_ref()
+                    .map_or(0, |sample| model_ref_bytes(&sample.model))
+                + live
+                    .final_sample
+                    .as_ref()
+                    .map_or(0, |sample| model_ref_bytes(&sample.model));
+        }
+        bytes += speed.model.as_ref().map_or(0, model_ref_bytes)
+            + speed
+                .unreported_reason
+                .as_ref()
+                .map_or(0, LosslessString::heap_bytes)
+            + speed
+                .latest
+                .as_ref()
+                .map_or(0, |sample| model_ref_bytes(&sample.model))
+            + speed.recent.capacity() * size_of::<cache_diagnostics::GenerationSpeed>()
+            + speed
+                .recent
+                .iter()
+                .map(|sample| model_ref_bytes(&sample.model))
+                .sum::<usize>();
+    }
+    bytes
 }
 
 impl Current {

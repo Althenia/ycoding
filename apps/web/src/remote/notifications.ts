@@ -60,6 +60,7 @@ export type DesktopAlert = { readonly title: string; readonly body: string; read
 
 export type DesktopNotifier = {
   readonly show: (alert: DesktopAlert) => void
+  readonly close?: (tags: readonly string[]) => void
   readonly dispose: (retainMachineOffline?: boolean) => void
 }
 
@@ -75,7 +76,8 @@ export type DesktopRegistration = {
  * browser or a page without a registered worker stays silent.
  */
 export function createDesktopNotifier(registration: () => Promise<DesktopRegistration | undefined> = workerRegistration): DesktopNotifier {
-  const raised = new Set<string>()
+  const raised = new Map<string, number>()
+  let showSequence = 0
   return {
     show: (alert) => {
       if (typeof Notification === "undefined" || Notification.permission !== "granted") return
@@ -86,18 +88,44 @@ export function createDesktopNotifier(registration: () => Promise<DesktopRegistr
           : alert.usageDeviceID !== undefined ? { quota: true, deviceID: alert.usageDeviceID } : {}),
         ...(relayProtocol === undefined ? {} : { relayProtocol }),
       }
-      raised.add(tag)
-      void registration().then((worker) => worker?.showNotification(alert.title, {
-        body: alert.body, tag, ...(alert.renotify ? { renotify: true } : {}), icon: "/icons/icon-256.png", badge: "/icons/icon-256.png",
-        ...(Object.keys(data).length === 0 ? {} : { data }),
-      })).catch(() => undefined)
+      const sequence = ++showSequence
+      raised.delete(tag)
+      raised.set(tag, sequence)
+      for (const oldest of raised.keys()) {
+        if (raised.size <= NOTICE_WINDOW) break
+        raised.delete(oldest)
+      }
+      void registration().then((worker) => {
+        if (worker === undefined) {
+          if (raised.get(tag) === sequence) raised.delete(tag)
+          return
+        }
+        return worker.showNotification(alert.title, {
+          body: alert.body, tag, ...(alert.renotify ? { renotify: true } : {}), icon: "/icons/icon-256.png", badge: "/icons/icon-256.png",
+          ...(Object.keys(data).length === 0 ? {} : { data }),
+        })
+      }).catch(() => {
+        if (raised.get(tag) === sequence) raised.delete(tag)
+      })
+    },
+    close: (rawTags) => {
+      const targets = new Set(rawTags.map((raw) => raw.startsWith("v5-") ? raw : alertTag(raw, 5)))
+      const matched = new Set([...targets].filter((tag) => raised.delete(tag)))
+      if (matched.size === 0) return
+      void registration().then((worker) => worker?.getNotifications()).then((open) => {
+        for (const notification of open ?? []) if (matched.has(notification.tag)) notification.close()
+      }).catch(() => undefined)
     },
     dispose: (retainMachineOffline = false) => {
-      const tags = new Set([...raised].filter((tag) => !retainMachineOffline || !/-offline-\d+$/.test(tag)))
+      const tags = new Set([...raised.keys()].filter((tag) => !retainMachineOffline || !/-offline-\d+$/.test(tag)))
       for (const tag of tags) raised.delete(tag)
-      if (tags.size === 0) return
+      if (tags.size === 0 && (!retainMachineOffline || raised.size === 0)) return
       void registration().then((worker) => worker?.getNotifications()).then((open) => {
         for (const notification of open ?? []) if (tags.has(notification.tag)) notification.close()
+        if (retainMachineOffline && open !== undefined) {
+          const remaining = new Set(open.map((notification) => notification.tag))
+          for (const tag of raised.keys()) if (!remaining.has(tag)) raised.delete(tag)
+        }
       }).catch(() => undefined)
     },
   }
@@ -131,6 +159,7 @@ export type NotificationDelivery = {
   readonly syncedHidden: () => number
   readonly oldestSynced: () => string | undefined
   readonly setSessionTitle: (sessionID: string, title: string) => boolean
+  readonly updateSessionTitle: (sessionID: string, title: string | undefined) => boolean
   readonly remove: (ids: readonly string[]) => void
   readonly clearSynced: () => void
   readonly dispose: (retainMachineOffline?: boolean, closeSystemAlerts?: boolean) => void
@@ -145,6 +174,16 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
   let hidden = new Set<string>()
   let nextID = 0
   const quotaSeen = new Set<string>()
+  const presentedTags = new Map<string, string>()
+
+  const rememberPresentedTag = (noticeID: string, tag: string) => {
+    presentedTags.delete(noticeID)
+    presentedTags.set(noticeID, tag)
+    for (const oldest of presentedTags.keys()) {
+      if (presentedTags.size <= NOTICE_WINDOW) break
+      presentedTags.delete(oldest)
+    }
+  }
 
   const alert = (category: NotificationCategory, sessionID?: string, tag = sessionID === undefined ? `ycoding-remote-${category}` : `ycoding-${sessionID}-${category}`) => {
     if (!preferences()[category].desktop) return
@@ -199,10 +238,18 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
         if (item.kind === "quota") {
           if (preferences()["quota-pace"].desktop)
             desktop.show({ ...quotaCopy(item.milestone), tag: `ycoding-${deviceID}-quota-${quotaKey(item)}`, usageDeviceID: deviceID })
-        } else if (item.kind === "offline") alert("machine-offline", undefined, `ycoding-${deviceID}-offline-${item.at}`)
-        else if (preferences()[item.notice.category].desktop && externalAllowed(item.notice.sessionID, externalKind(item.notice.category, item.detail?.need)))
-          desktop.show({ ...alertCopy(item.notice.category, item.detail), tag: `ycoding-${deviceID}-${item.notice.id}`,
+          continue
+        }
+        if (item.kind === "offline") {
+          alert("machine-offline", undefined, `ycoding-${deviceID}-offline-${item.at}`)
+          continue
+        }
+        if (preferences()[item.notice.category].desktop && externalAllowed(item.notice.sessionID, externalKind(item.notice.category, item.detail?.need))) {
+          const tag = `ycoding-${deviceID}-${item.notice.id}`
+          rememberPresentedTag(item.notice.id, tag)
+          desktop.show({ ...alertCopy(item.notice.category, item.detail), tag,
             sessionID: item.notice.sessionID, notice: { deviceID, noticeID: item.notice.id }, ...(item.detail?.repeat ? { renotify: true } : {}) })
+        }
       }
     },
     receive: (notice, deviceID) => {
@@ -231,16 +278,47 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
       entries = entries.map((entry) => entry.sessionID === sessionID && entry.sessionTitle === undefined ? { ...entry, sessionTitle: title } : entry)
       return true
     },
+    updateSessionTitle: (sessionID, title) => {
+      if (title === undefined) {
+        if (!entries.some((entry) => entry.sessionID === sessionID && entry.sessionTitle !== undefined)) return false
+        entries = entries.map((entry) => entry.sessionID !== sessionID || entry.sessionTitle === undefined ? entry : {
+          id: entry.id,
+          category: entry.category,
+          title: entry.title,
+          body: entry.body,
+          at: entry.at,
+          ...(entry.sessionID === undefined ? {} : { sessionID: entry.sessionID }),
+          ...(entry.deviceID === undefined ? {} : { deviceID: entry.deviceID }),
+          synced: entry.synced,
+          live: entry.live,
+        })
+        return true
+      }
+      if (!entries.some((entry) => entry.sessionID === sessionID && entry.sessionTitle !== title)) return false
+      entries = entries.map((entry) => entry.sessionID === sessionID && entry.sessionTitle !== title ? { ...entry, sessionTitle: title } : entry)
+      return true
+    },
     remove: (ids) => {
+      const closedTags = ids.flatMap((id) => {
+        const tag = presentedTags.get(id)
+        if (tag === undefined) return []
+        presentedTags.delete(id)
+        return [tag]
+      })
+      if (closedTags.length > 0) desktop.close?.(closedTags)
       entries = entries.filter((entry) => !ids.includes(entry.id))
       hidden = new Set([...hidden].filter((id) => !ids.includes(id)))
     },
     clearSynced: () => {
+      const closedTags = [...presentedTags.values()]
+      presentedTags.clear()
+      if (closedTags.length > 0) desktop.close?.(closedTags)
       entries = entries.filter((entry) => !entry.synced)
       hidden = new Set()
     },
     dispose: (retainMachineOffline = false, closeSystemAlerts = true) => {
       quotaSeen.clear()
+      presentedTags.clear()
       if (closeSystemAlerts) desktop.dispose(retainMachineOffline)
       entries = retainMachineOffline ? entries.filter((entry) => entry.category === "machine-offline") : []
       hidden = new Set()

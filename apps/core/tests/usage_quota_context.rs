@@ -554,7 +554,7 @@ async fn scheduled_provider_fetches_follow_the_configured_clock_not_view_demand(
         let interval = seconds * 1_000;
         let publications = Arc::new(AtomicUsize::new(0));
         let observed = publications.clone();
-        fixture
+        let _observation = fixture
             .quota
             .observe_publications(move |place, generation| {
                 assert_eq!(place, &location());

@@ -84,7 +84,7 @@ fn shared(client: &Client) -> Arc<Shared> {
     });
     registry.insert(identity, Arc::downgrade(&shared));
     let retained = shared.clone();
-    client.observe_shutdown(move || drop(retained));
+    client.observe_shutdown(move || drop(retained)).detach();
     shared
 }
 

@@ -74,6 +74,15 @@ export function MiniComposer(props: {
   const [forcedModelSwitches, setForcedModelSwitches] = createSignal<Record<string, { readonly revision: number }>>({})
   const [recentModels, setRecentModels] = createSignal(readRecentModels())
   const rememberedVariants = new Map<string, string>()
+  const rememberedVariantLimit = 64
+  const rememberVariant = (key: string, variant: string) => {
+    rememberedVariants.delete(key)
+    rememberedVariants.set(key, variant)
+    for (const oldest of rememberedVariants.keys()) {
+      if (rememberedVariants.size <= rememberedVariantLimit) break
+      rememberedVariants.delete(oldest)
+    }
+  }
   const [delivery, setDelivery] = createSignal<"steer" | "queue">("steer")
   const attachments = () => draft()?.attachments ?? emptyAttachments
   const setAttachments = (value: readonly ComposerAttachment[] | ((current: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => updateDraft((current) => ({ ...current, attachments: typeof value === "function" ? value(current.attachments) : value }))
@@ -218,9 +227,16 @@ export function MiniComposer(props: {
   })
   const selectedModel = () => modelChoice().model
   const variantKey = (chosen: { readonly providerID: string; readonly id: string }, profile?: string) => JSON.stringify([chosen.providerID, chosen.id, profile])
-  const rememberedVariant = (chosen: { readonly providerID: string; readonly id: string }, profile?: string) => rememberedVariants.get(variantKey(chosen, profile))
+  const rememberedVariant = (chosen: { readonly providerID: string; readonly id: string }, profile?: string) => {
+    const key = variantKey(chosen, profile)
+    const value = rememberedVariants.get(key)
+    if (value === undefined) return undefined
+    rememberedVariants.delete(key)
+    rememberedVariants.set(key, value)
+    return value
+  }
   const chooseModel = (chosen: ModelRefView) => {
-    if (chosen.variant !== undefined) rememberedVariants.set(variantKey(chosen, chosen.profile), chosen.variant)
+    if (chosen.variant !== undefined) rememberVariant(variantKey(chosen, chosen.profile), chosen.variant)
     if (chosen.variant === undefined) rememberedVariants.delete(variantKey(chosen, chosen.profile))
     const key = modelKey()
     if (key) setForcedModelSwitches((values) => {
@@ -376,7 +392,7 @@ export function MiniComposer(props: {
   createEffect(() => {
     const chosen = selectedModel()
     if (catalog()?.status === "ready" && !modelChoice().blocked && chosen?.variant !== undefined && rememberedVariant(chosen, chosen.profile) === undefined)
-      rememberedVariants.set(variantKey(chosen, chosen.profile), chosen.variant)
+      rememberVariant(variantKey(chosen, chosen.profile), chosen.variant)
     if (model() !== undefined && !modelChoice().blocked && forcedModelSwitches()[modelKey() ?? ""] === undefined && sameModel(chosen, currentModel())) setModel(undefined)
   })
   onMount(() => {

@@ -9,7 +9,7 @@ use futures_util::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, PoisonError, Weak},
+    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::Duration,
 };
 use ycoding_core::{
@@ -36,11 +36,20 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 type ReadFuture = BoxFuture<'static, Result<Arc<Captured>, Failure>>;
 type Flight = Shared<ReadFuture>;
 
-#[derive(Default)]
 pub(crate) struct Cache {
     state: Mutex<State>,
-    observed: Mutex<u64>,
-    published: Condvar,
+    observed: see::sync::Sender<u64>,
+    projection_observation: OnceLock<ycoding_core::ycoding_store::ProjectionObservation>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            observed: see::sync::Sender::new(0),
+            projection_observation: OnceLock::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,9 +102,14 @@ impl State {
 
 impl Cache {
     pub(crate) fn attach(client: &ycoding_core::ycoding_store::Client) -> Arc<Self> {
-        let cache = Arc::new(Self::default());
+        let initial_position = client.projection_position();
+        let cache = Arc::new(Self {
+            state: Mutex::default(),
+            observed: see::sync::Sender::new(initial_position),
+            projection_observation: OnceLock::new(),
+        });
         let weak = Arc::downgrade(&cache);
-        client.observe_projections(move |tables, keys, _, position| {
+        let observation = client.observe_projections(move |tables, keys, _, position| {
             let Some(cache) = weak.upgrade() else {
                 return false;
             };
@@ -146,24 +160,35 @@ impl Cache {
             cache.observed(position);
             true
         });
+        let _ = cache.projection_observation.set(observation);
         cache
     }
 
     fn observed(&self, position: u64) {
-        *self.observed.lock().unwrap_or_else(PoisonError::into_inner) = position;
-        self.published.notify_all();
+        let _ = self.observed.send_if_modified(|seen| {
+            if position > *seen {
+                *seen = position;
+                true
+            } else {
+                false
+            }
+        });
     }
 
-    fn await_observed(&self, position: u64) -> Result<(), Failure> {
-        let seen = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-        let (seen, _) = self
-            .published
-            .wait_timeout_while(seen, Duration::from_secs(2), |seen| *seen < position)
-            .unwrap_or_else(PoisonError::into_inner);
-        if *seen < position {
-            return Err(target::error(10, "Captured projection unavailable"));
+    async fn await_observed(&self, position: u64) -> Result<(), Failure> {
+        let mut receiver = self.observed.subscribe();
+        if *receiver.borrow() >= position {
+            return Ok(());
         }
-        Ok(())
+        match ycoding_core::exec::timeout(
+            Duration::from_secs(2),
+            receiver.wait_for(|seen| *seen >= position),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(target::error(10, "Captured projection unavailable")),
+        }
     }
 
     fn watch(&self, entry: &Arc<Captured>, environment: &Arc<Environment>) {
@@ -724,10 +749,9 @@ async fn read(
     } else {
         None
     };
-    let cache = core.captured.clone();
     let sessions = core.sessions.clone();
     let session_id = id.clone();
-    project(move || {
+    let (position, inputs) = project(move || {
         tracing::debug!(session = %convert::readable(session_id.as_lossless()), "captured input page read");
         let projection = sessions
             .captured_attribution(
@@ -741,13 +765,11 @@ async fn read(
                 }
                 _ => target::error(10, "Captured change inputs unavailable"),
             })?;
-        if let Some((prior, _)) = delta {
-            if let Some(position) = projection.position {
-                cache.await_observed(position)?;
-            }
-            if projection.same_inputs(&prior.projection) {
-                return Ok(prior);
-            }
+        let position = delta.as_ref().and(projection.position);
+        if let Some((prior, _)) = delta
+            && projection.same_inputs(&prior.projection)
+        {
+            return Ok((position, prior));
         }
         let items = projection.items().cloned().collect::<Vec<_>>();
         let mut children = items.iter()
@@ -760,9 +782,13 @@ async fn read(
             + items.capacity() * size_of::<Arc<Input>>()
             + children.capacity() * size_of::<session::Id>()
             + children.iter().map(|id| id.as_lossless().heap_bytes()).sum::<usize>();
-        Ok(Arc::new(Inputs { projection, items, children, bytes }))
+        Ok((position, Arc::new(Inputs { projection, items, children, bytes })))
     })
-    .await
+    .await?;
+    if let Some(position) = position {
+        core.captured.await_observed(position).await?;
+    }
+    Ok(inputs)
 }
 
 struct Dispatch {

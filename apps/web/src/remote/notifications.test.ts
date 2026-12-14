@@ -187,6 +187,20 @@ describe("createNotificationDelivery", () => {
     expect(test.recorder.alerts.every((alert) => !alert.body.includes("Named work"))).toBe(true)
   })
 
+  test("updates or clears retained notice titles explicitly on rename or deletion", () => {
+    const test = deliveryWith({})
+    test.delivery.deliver("agent-completed", { sessionID: "ses_a", sessionTitle: "Initial" })
+    test.delivery.receive({ id: "ntc_1", category: "approval-requested", at: 2_000, sessionID: "ses_a", sessionTitle: "Initial" }, "dev_1")
+    test.delivery.deliver("approval-requested", { sessionID: "ses_b", sessionTitle: "Other" })
+    expect(test.delivery.updateSessionTitle("ses_a", "Initial")).toBe(false)
+    expect(test.delivery.updateSessionTitle("ses_a", "Renamed")).toBe(true)
+    expect(test.delivery.entries().filter((entry) => entry.sessionID === "ses_a").map((entry) => entry.sessionTitle)).toEqual(["Renamed", "Renamed"])
+    expect(test.delivery.entries().find((entry) => entry.sessionID === "ses_b")?.sessionTitle).toBe("Other")
+    expect(test.delivery.updateSessionTitle("ses_a", undefined)).toBe(true)
+    expect(test.delivery.entries().filter((entry) => entry.sessionID === "ses_a").map((entry) => entry.sessionTitle)).toEqual([undefined, undefined])
+    expect(test.delivery.updateSessionTitle("ses_a", undefined)).toBe(false)
+  })
+
   test("raises one in-app notice and leaves the System alert to the relay for one local event", () => {
     const test = deliveryWith({})
     test.delivery.deliver("agent-completed")
@@ -713,6 +727,53 @@ describe("createDesktopNotifier", () => {
     } finally {
       if (original !== undefined) scope.Notification = original
     }
+  })
+
+  test("bounds tracked desktop alert tags to NOTICE_WINDOW with LRU eviction", async () => {
+    await withFakeNotificationAsync("granted", async () => {
+      const worker = fakeWorkerRegistration()
+      const notifier = createDesktopNotifier(async () => worker.registration)
+      const total = NOTICE_WINDOW + 25
+      for (let index = 0; index < total; index += 1) {
+        notifier.show({ title: "Work", body: `body ${index}`, tag: `ycoding-dev_1-ntc_${index}`, sessionID: `ses_${index}` })
+      }
+      notifier.show({ title: "Refreshed", body: "refresh", tag: "ycoding-dev_1-ntc_24", sessionID: "ses_24" })
+      await Bun.sleep(0)
+      expect(worker.open.size).toBe(total)
+      notifier.dispose()
+      await Bun.sleep(0)
+      expect(worker.open.size).toBe(25)
+      expect(worker.open.has("v5-ycoding-dev_1-ntc_0")).toBe(true)
+      expect(worker.open.has("v5-ycoding-dev_1-ntc_24")).toBe(false)
+      expect(worker.open.has(`v5-ycoding-dev_1-ntc_${total - 1}`)).toBe(false)
+    })
+  })
+
+  test("deletes tracked desktop alert tags when notices close or are removed", async () => {
+    await withFakeNotificationAsync("granted", async () => {
+      const worker = fakeWorkerRegistration()
+      const notifier = createDesktopNotifier(async () => worker.registration)
+      const delivery = createNotificationDelivery({
+        preferences: () => normalizeNotificationPreferences(undefined),
+        desktop: notifier,
+      })
+      delivery.present([
+        { kind: "notice", notice: { id: "ntc_1", category: "agent-completed", sessionID: "ses_a", createdAt: 1 } },
+        { kind: "notice", notice: { id: "ntc_2", category: "approval-requested", sessionID: "ses_b", createdAt: 2 } },
+      ], "dev_1")
+      await Bun.sleep(0)
+      expect([...worker.open.keys()].sort()).toEqual(["v5-ycoding-dev_1-ntc_1", "v5-ycoding-dev_1-ntc_2"])
+      delivery.remove(["ntc_1"])
+      await Bun.sleep(0)
+      expect([...worker.open.keys()]).toEqual(["v5-ycoding-dev_1-ntc_2"])
+      await worker.registration.showNotification("reopened", { tag: "v5-ycoding-dev_1-ntc_1" })
+      delivery.clearSynced()
+      await Bun.sleep(0)
+      expect([...worker.open.keys()]).toEqual(["v5-ycoding-dev_1-ntc_1"])
+      notifier.dispose()
+      await Bun.sleep(0)
+      expect([...worker.open.keys()]).toEqual(["v5-ycoding-dev_1-ntc_1"])
+    })
   })
 })
 

@@ -16,8 +16,6 @@ use std::{
 };
 use ycoding_core::{cca::error::ExecutorError, ycoding_store::Client};
 
-const HEARTBEAT: Duration = Duration::from_millis(500);
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum OwnerFailure {
     Runtime(Failure),
@@ -117,20 +115,17 @@ impl ProductionOwner {
         let driver = ycoding_core::exec::WorkerThread::spawn(
             std::thread::Builder::new().name("ycoding-production-owner".into()),
             move || {
-                let driven = Runtime::new().map(|runtime| {
-                    let heartbeat = driver_shared.health.heartbeat.clone();
+                let driven = ycoding_core::exec::build_runtime().map(|runtime| {
+                    let active = driver_shared.health.heartbeat.clone();
+                    let idle = driver_shared.health.heartbeat.clone();
                     let shared = driver_shared.clone();
                     catch_unwind(AssertUnwindSafe(|| {
-                        runtime.block_on(async move {
-                            let beating = ycoding_core::exec::spawn_local(async move {
-                                loop {
-                                    heartbeat.beat();
-                                    ycoding_core::exec::sleep_local(HEARTBEAT).await;
-                                }
-                            });
-                            drive(shared).await;
-                            drop(beating);
-                        })
+                        ycoding_core::exec::drive_runtime_with_heartbeat(
+                            &runtime,
+                            drive(shared),
+                            move || active.beat(),
+                            move || idle.idle(),
+                        )
                     }))
                 });
                 match driven {

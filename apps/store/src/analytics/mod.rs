@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -122,7 +122,8 @@ struct Presentations {
     ready: std::collections::BTreeMap<String, PresentationEntry>,
     pending: std::collections::BTreeMap<String, PresentationJob>,
     standard_keys: std::collections::BTreeSet<String>,
-    observers: Vec<PresentationObserver>,
+    next_observer: u64,
+    observers: std::collections::BTreeMap<u64, PresentationObserver>,
     sequence: u64,
     closed: bool,
     failed: bool,
@@ -290,13 +291,13 @@ impl Presentations {
             .count()
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> std::collections::BTreeMap<u64, PresentationObserver> {
         self.closed = true;
         self.publication = None;
         self.ready.clear();
         self.pending.clear();
         self.standard_keys.clear();
-        self.observers.clear();
+        std::mem::take(&mut self.observers)
     }
 }
 
@@ -706,12 +707,14 @@ impl Engine {
             return Ok(());
         }
         self.handle.0.shutdown.stop();
-        self.handle
+        let observers = self
+            .handle
             .0
             .presentations
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .close();
+        drop(observers);
         *self
             .handle
             .0
@@ -839,6 +842,33 @@ struct Command {
     cancellation: Cancellation,
     deadline: Instant,
 }
+#[must_use = "dropping a presentation observation unregisters the observer; call detach() to keep it until analytics shuts down"]
+pub struct PresentationObservation {
+    shared: Option<Weak<Shared>>,
+    id: u64,
+}
+
+impl PresentationObservation {
+    pub fn detach(mut self) {
+        self.shared = None;
+    }
+}
+
+impl Drop for PresentationObservation {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.take().and_then(|weak| weak.upgrade()) else {
+            return;
+        };
+        let removed = shared
+            .presentations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observers
+            .remove(&self.id);
+        drop(removed);
+    }
+}
+
 impl Handle {
     pub fn usage_data(&self) -> Result<Option<Arc<UsageData>>, Error> {
         worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
@@ -916,13 +946,34 @@ impl Handle {
     pub fn observe_presentations(
         &self,
         observer: impl Fn(PresentationChange) + Send + Sync + 'static,
-    ) {
+    ) -> PresentationObservation {
+        let mut state = self
+            .0
+            .presentations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            return PresentationObservation {
+                shared: None,
+                id: 0,
+            };
+        }
+        state.next_observer = state.next_observer.wrapping_add(1);
+        let id = state.next_observer;
+        state.observers.insert(id, Arc::new(observer));
+        PresentationObservation {
+            shared: Some(Arc::downgrade(&self.0)),
+            id,
+        }
+    }
+
+    pub fn presentation_observer_count(&self) -> usize {
         self.0
             .presentations
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .observers
-            .push(Arc::new(observer));
+            .len()
     }
 
     pub fn prepared_revision(&self) -> Result<Option<ycoding_schema::LosslessString>, Error> {
@@ -1336,7 +1387,7 @@ impl Handle {
                 producer: Some(Arc::new(producer)),
             },
         );
-        let observers = state.observers.clone();
+        let observers = state.observers.values().cloned().collect::<Vec<_>>();
         drop(state);
         for observer in observers {
             observer(PresentationChange::Queued);
@@ -1527,7 +1578,7 @@ impl Handle {
                     producer,
                 },
             );
-            let observers = state.observers.clone();
+            let observers = state.observers.values().cloned().collect::<Vec<_>>();
             drop(state);
             for observer in observers {
                 observer(PresentationChange::Settled { summary_ready });
@@ -1628,7 +1679,7 @@ impl Handle {
         if !state.replace(publication.ok().cloned()) {
             return Ok(());
         }
-        let observers = state.observers.clone();
+        let observers = state.observers.values().cloned().collect::<Vec<_>>();
         drop(state);
         for observer in observers {
             observer(PresentationChange::Queued);

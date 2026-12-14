@@ -99,20 +99,31 @@ impl Service {
             ));
         }
         let by_agent = input.group.0.as_str() == Some("agent");
-        let reports = self.reports.clone();
-        let (total, rows) = crate::exec::spawn_read_blocking(move || {
-            reports.read(|index| {
-                Ok(index.page(
-                    by_agent,
-                    from,
-                    input.to,
-                    usize::try_from(offset).unwrap_or(usize::MAX),
-                    limit as usize,
-                ))
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        let limit = limit as usize;
+        let (total, rows) = if from == 0 && input.to.is_none() {
+            let reports = self.reports.clone();
+            let client = self.client.clone();
+            crate::exec::spawn_read_blocking(move || {
+                match reports.read(|index| Ok(index.page(by_agent, offset, limit))) {
+                    Err(error) if crate::session::index::is_recovering(&error) => {
+                        report::query_range(&client.snapshot()?, by_agent, 0, None, offset, limit)
+                    }
+                    result => result,
+                }
             })
-        })
-        .await
-        .map_err(Error::Worker)??;
+            .await
+            .map_err(Error::Worker)??
+        } else {
+            let client = self.client.clone();
+            let to = input.to;
+            crate::exec::spawn_read_blocking(move || {
+                let snapshot = client.snapshot()?;
+                report::query_range(&snapshot, by_agent, from, to, offset, limit)
+            })
+            .await
+            .map_err(Error::Worker)??
+        };
         let groups = number(total as i64)?;
         let rows = rows
             .into_iter()

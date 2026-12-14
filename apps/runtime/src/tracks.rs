@@ -1309,6 +1309,7 @@ impl Delivery {
         if entry.enforced
             && (!eligible || bytes > available || turn.is_some_and(|id| id != self.id))
         {
+            let credit_exhausted = entry.waiting.is_none() && (!eligible || bytes > free);
             let admission = entry.waiting.get_or_insert(Admission {
                 since: now,
                 eligible: None,
@@ -1324,6 +1325,10 @@ impl Delivery {
                     admission.collected = free;
                     admission.accumulating = Some(now);
                 }
+            }
+            drop(charges);
+            if credit_exhausted {
+                operations::record(Metric::MoqCreditExhausted, 1, Outcome::Busy);
             }
             return false;
         }
