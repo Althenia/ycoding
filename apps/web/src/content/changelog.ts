@@ -22,6 +22,38 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.2.1",
+    date: "2026-12-14",
+    title: "More reliable Session switching and remote recovery",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Changed",
+        text: "YCoding reads recent compaction history and active skills from saved indexes instead of rebuilding them from the full conversation.",
+      },
+      {
+        tag: "Changed",
+        text: "On first open, YCoding backs up and upgrades your local store. To return to v0.2.0, stop the runtime and restore the pre-upgrade backup. Restoring it rolls back later writes.",
+      },
+      {
+        tag: "Fixed",
+        text: "Switching Sessions in Web no longer exhausts subscription slots when the previous Session closes late or a log is still streaming.",
+      },
+      {
+        tag: "Fixed",
+        text: "Web waits for a free slot before retrying a notification title lookup, avoiding repeated work when all lookups are busy.",
+      },
+      {
+        tag: "Fixed",
+        text: "Remote connections detect silent interruptions sooner and retry when the network changes, including on Windows.",
+      },
+      {
+        tag: "Fixed",
+        text: "Removing a Session with many children no longer risks a stack overflow.",
+      },
+    ],
+  },
+  {
     version: "0.2.0",
     date: "2026-12-14",
     title: "Ongoing Project work and more reliable connections",
