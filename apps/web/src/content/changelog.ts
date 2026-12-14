@@ -22,6 +22,42 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.2.0",
+    date: "2026-12-14",
+    title: "Ongoing Project work and more reliable connections",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Ask a Project’s Master to track an assignment, schedule a recurring check or follow up after Board work. Ask what’s due or blocked, or look up the evidence for a closed item by its work ID.",
+      },
+      {
+        tag: "Changed",
+        text: "Web and Desktop show the full conversation and let you collapse Project views.",
+      },
+      {
+        tag: "Changed",
+        text: "The runtime keeps large pending inputs and to-do lists out of the shared read cache so smaller Sessions can stay ready.",
+      },
+      {
+        tag: "Changed",
+        text: "When you first open an older local store, YCoding backs it up before upgrading it. Older versions cannot open the upgraded store. To downgrade, stop the runtime and restore a matching pre-upgrade backup. Restoring it rolls back later writes.",
+      },
+      {
+        tag: "Fixed",
+        text: "Remote connections can retry when the network returns instead of waiting for the next scheduled attempt.",
+      },
+      {
+        tag: "Fixed",
+        text: "Switching Sessions in Web no longer leaves an unsubscribe request waiting indefinitely behind other requests. Clearing notifications also cancels pending title lookups.",
+      },
+      {
+        tag: "Fixed",
+        text: "Reloading configuration across several workspaces no longer ties up the workers needed to finish the reload.",
+      },
+    ],
+  },
+  {
     version: "0.1.4",
     date: "2026-12-14",
     title: "Interactive tool results, file previews and workspace browsing",
