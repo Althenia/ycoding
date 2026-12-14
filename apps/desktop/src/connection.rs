@@ -22,7 +22,7 @@ const STARTUP: Duration = Duration::from_secs(300);
 const HEALTH: Duration = Duration::from_secs(5);
 const FIRST_EVENT: Duration = Duration::from_secs(2);
 const NATIVE_RETIREMENT: Duration = Duration::from_secs(10);
-const RECONNECT_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
+const RECONNECT_DELAYS_MS: [u64; 3] = [100, 550, 600];
 // A connection that drops sooner than this after Ready keeps the reconnect backoff
 // growing instead of restarting it, so a runtime that accepts and drops cannot
 // drive a reconnect storm.
@@ -1104,6 +1104,17 @@ mod startup_tests {
         assert!(staged.contains(&Event::Resync));
         assert!(staged.contains(&ended));
         assert!(staged.len() <= RENDER_EVENT_SLOTS);
+    }
+
+    #[test]
+    fn recovery_local_retry_leaves_time_for_rediscovery_and_handshake() {
+        for step in [0, 1, 4, usize::MAX] {
+            let delay = reconnect_delay_with(step, 10_000);
+            assert!(
+                delay < Duration::from_secs(1),
+                "local retry {step} consumes the entire recovery budget: {delay:?}"
+            );
+        }
     }
 
     #[test]

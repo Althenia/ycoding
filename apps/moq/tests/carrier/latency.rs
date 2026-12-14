@@ -112,11 +112,12 @@ async fn measure(tx: Carrier, mut rx: Carrier) {
         values.sort_unstable();
         let percentile = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
         println!(
-            "carrier_latency_us kind={label} count={} p50={} p95={} p99={}",
+            "carrier_latency_us kind={label} count={} p50={} p95={} p99={} max={}",
             values.len(),
             percentile(50),
             percentile(95),
-            percentile(99)
+            percentile(99),
+            percentile(100)
         );
     }
 }

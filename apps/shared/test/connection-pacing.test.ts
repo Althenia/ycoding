@@ -918,6 +918,43 @@ for (const tracks of [false, true]) {
   })
 }
 
+test("recovery: sustained reliable traffic leaves a turn for a bulk declaration", () => {
+  const pair = makePair(0, true)
+  const operation = operations.find((item) => item.diagnosticName === "event.subscribe")!
+  const streams = Array.from({ length: 16 }, (_, index) => {
+    const scope = create(ScopeSchema, { target: { case: "session", value: `ses_${index}` } })
+    const id = `stream-${index}`
+    const input = encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope }))
+    const request = pair.client.request(operation.operationId, scope, input, 1024, 1).requestID!
+    const sent = handoff(pair.client, 1)!
+    receive(pair.relay, sent, 1)
+    pair.relay.consume(LedgerClass.NORMAL, sent.deliveryOrdinal, 1)
+    const payload = encodeStrict(event_subscribe_ResultSchema, create(event_subscribe_ResultSchema, { subscriptionId: encodeLossless(id) }))
+    pair.relay.enqueue({ case: "result", value: create(ResultSchema, {
+      requestId: request, operationId: operation.operationId, settlement: operation.settlement,
+      outcome: { case: "success", value: { typeName: operation.resultType, payload } },
+    }) }, 1024, 1)
+    receive(pair.client, handoff(pair.relay, 1)!, 1)
+    pair.relay.acceptSubscription(request, id, scope, 1, "send", "source-epoch")
+    pair.client.acceptSubscription(request, id, scope, 1)
+    return id
+  })
+  const requestId = pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!
+  const request = handoff(pair.client, 1)!
+  receive(pair.relay, request, 1)
+  pair.relay.consume(LedgerClass.NORMAL, request.deliveryOrdinal, 1)
+  for (const subscriptionId of streams)
+    expect(pair.relay.enqueue({ case: "streamEnd", value: create(StreamEndSchema, { subscriptionId }) }, 512, 1)).toEqual([])
+  const start = create(BulkStartSchema, {
+    requestId, transferId: "recovery", operationId: transportRead.operationId, typeName: transportRead.resultType,
+    contentKind: ContentKind.TYPED_MESSAGE, byteCount: 64n, chunkCount: 1,
+  })
+  expect(pair.relay.enqueue({ case: "bulkStart", value: start }, 512, 1)).toEqual([])
+  const turns = Array.from({ length: 14 }, () => handoff(pair.relay, 1)!.body.case)
+  expect(turns[0]).toBe("streamEnd")
+  expect(turns).toContain("bulkStart")
+})
+
 test("transport audit: resetting a partial bulk track settles its request and releases both owners", () => {
   const pair = makePair(0, true)
   const id = pair.client.request(transportRead.operationId, transportScope, transportQuery, 512, 1).requestID!

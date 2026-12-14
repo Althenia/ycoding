@@ -314,6 +314,161 @@ async fn native_session_recovers_pending_rpc_and_ordered_history_after_link_inte
 }
 
 #[compio::test]
+async fn recovery_native_silent_udp_loss_retires_one_generation_without_a_route_signal() {
+    let _serial = SERIAL.lock().await;
+    let session = "ses_silent_native";
+    insert_session(session, "/project", None).await;
+    let feed = Feed::attach(&world().store);
+    let (server, direct) = serve(&feed).await;
+    let baseline = feed.subscribers();
+    let retired = Cell::new(false);
+    timeout(
+        WAIT,
+        Link::run(&direct, async |link, client| {
+            let mut live = client.subscribe_session(session).await.unwrap();
+            publish(session, 0, "prior").await;
+            expect_message(&mut live, session, 0, "prior").await;
+            health(client).await;
+            link.set(Condition::Interrupted);
+            let failed = Instant::now();
+            let result = timeout(Duration::from_secs(1), async {
+                let (reply, event) = futures_util::join!(
+                    client.call(
+                        "health.get",
+                        Scope::Machine,
+                        from_json(parse_json("{}").unwrap())
+                    ),
+                    live.next(),
+                );
+                assert!(matches!(reply, Err(ycoding_client::Error::Unknown)));
+                assert!(matches!(
+                    event,
+                    Err(ycoding_client::Error::StreamInterrupted)
+                ));
+                assert!(live.next().await.unwrap().is_none());
+                assert!(matches!(
+                    client
+                        .call(
+                            "health.get",
+                            Scope::Machine,
+                            from_json(parse_json("{}").unwrap())
+                        )
+                        .await,
+                    Err(ycoding_client::Error::Unsent)
+                ));
+            })
+            .await;
+            let detection = failed.elapsed();
+            let traffic = link.set(Condition::Clear);
+            let restored = Instant::now();
+            assert!(traffic.upstream > 0);
+            assert_eq!(traffic.dropped, traffic.upstream + traffic.downstream);
+            retired.set(result.is_ok());
+            if retired.get() {
+                let endpoint = Endpoint::explicit(
+                    direct.origin().as_str(),
+                    direct.password().map(str::to_owned),
+                )
+                .unwrap();
+                let next = Client::connect(endpoint).await.unwrap();
+                assert!(next.supports_tracks());
+                let handshake = restored.elapsed();
+                let mut events = next.subscribe_session(session).await.unwrap();
+                expect_snapshot(&next, session, &["prior"]).await;
+                let read = restored.elapsed();
+                publish(session, 1, "restored").await;
+                expect_message(&mut events, session, 1, "restored").await;
+                let live = restored.elapsed();
+                let start = Instant::now();
+                health(&next).await;
+                eprintln!(
+                    "native_recovery_us detection={} handshake={} read={} live={} health_rpc={}",
+                    detection.as_micros(),
+                    handshake.as_micros(),
+                    read.as_micros(),
+                    live.as_micros(),
+                    start.elapsed().as_micros()
+                );
+                assert!(live < Duration::from_secs(1));
+                next.shutdown().await.unwrap();
+            }
+        }),
+    )
+    .await
+    .expect("native link watchdog");
+    health(&direct).await;
+    if retired.get() {
+        expect_snapshot(&direct, session, &["prior", "restored"]).await;
+        quiesce(&feed, baseline).await;
+    }
+    direct.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    assert!(
+        retired.get(),
+        "silent local link retained the active request and live owner past one second"
+    );
+}
+
+#[compio::test]
+async fn abrupt_client_exit_releases_the_live_owner_and_preserves_the_server() {
+    const SESSION: &str = "ses_abrupt_native";
+    const PORT: &str = "YCODING_TEST_ABRUPT_PORT";
+    if let Ok(port) = std::env::var(PORT) {
+        let port = port.parse::<u16>().unwrap();
+        timeout(WAIT, async {
+            let endpoint =
+                Endpoint::explicit(&format!("http://127.0.0.1:{port}"), Some("secret".into()))
+                    .unwrap();
+            let client = Client::connect(endpoint).await.unwrap();
+            let mut events = client.subscribe_session(SESSION).await.unwrap();
+            let payload = format!(
+                r#"{{"params":{{"sessionID":"{SESSION}"}},"payload":{{"title":"before-exit"}}}}"#
+            );
+            client
+                .call(
+                    "session.rename",
+                    Scope::Session(SESSION.into()),
+                    from_json(parse_json(&payload).unwrap()),
+                )
+                .await
+                .unwrap();
+            receive(&mut events, "before-exit").await;
+            std::process::exit(42);
+        })
+        .await
+        .unwrap();
+    }
+    let _serial = SERIAL.lock().await;
+    insert_session(SESSION, "/project", None).await;
+    let feed = Feed::attach_with(
+        &world().store,
+        ycoding_core::event_feed::RETAINED_ITEMS,
+        ycoding_core::event_feed::SUBSCRIBER_CAPACITY,
+    );
+    let (server, direct) = serve(&feed).await;
+    let baseline = feed.subscribers();
+    let status = timeout(
+        WAIT * 2,
+        compio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "abrupt_client_exit_releases_the_live_owner_and_preserves_the_server",
+            ])
+            .env(PORT, server.address().port().to_string())
+            .status(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let drained = quiesce(&feed, baseline).await;
+    eprintln!("native_abrupt_exit_retirement_us={}", drained.as_micros());
+    health(&direct).await;
+    direct.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn session_live_track_churn_releases_tasks_subscribers_and_budgets() {
     let _serial = SERIAL.lock().await;
     let session = "ses_track_churn";

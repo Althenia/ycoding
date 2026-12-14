@@ -437,6 +437,65 @@ async fn webtransport_refuses_a_foreign_certificate_or_path() {
 }
 
 #[compio::test]
+async fn recovery_qmux_preserves_relay_refusal_before_settings() {
+    for code in [4409u16, 4401, 4403] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            ycoding_moq::AGENT_PATH,
+            get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade
+                    .protocols([SUBPROTOCOL])
+                    .on_upgrade(move |mut socket| async move {
+                        assert!(matches!(
+                            socket.recv().await,
+                            Some(Ok(cyper_axum::ws::Message::Binary(_)))
+                        ));
+                        socket
+                            .send(cyper_axum::ws::Message::Close(Some(
+                                cyper_axum::ws::CloseFrame {
+                                    code: code.into(),
+                                    reason: "DIRECTION".into(),
+                                },
+                            )))
+                            .await
+                            .unwrap();
+                    })
+            }),
+        );
+        let (stop, stopped) = futures_channel::oneshot::channel();
+        let request = format!("ws://{address}{}", ycoding_moq::AGENT_PATH)
+            .into_client_request()
+            .unwrap();
+        let (error, ()) = timeout(WAIT, async {
+            join(
+                async {
+                    let error = dial_websocket(request, limits::CLIENT_FRAME_BYTES)
+                        .await
+                        .err();
+                    stop.send(()).unwrap();
+                    error
+                },
+                async {
+                    cyper_axum::serve(NoDelayListener(listener), router)
+                        .with_graceful_shutdown(async { stopped.await.unwrap() })
+                        .await
+                        .unwrap();
+                },
+            )
+            .await
+        })
+        .await
+        .expect("relay refusal did not finish the dial");
+        assert_eq!(
+            error,
+            Some(Error::Closed(Some(code))),
+            "lost relay close {code}"
+        );
+    }
+}
+
+#[compio::test]
 async fn qmux_upgrades_require_the_exact_subprotocol() {
     let relay = relay(1 << 20, true).await;
     for offered in ["qmux-01.moqt-15", "qmux-01.moqt-16, qmux-01", "qmux-01"] {

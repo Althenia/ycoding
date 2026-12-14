@@ -810,7 +810,7 @@ async fn connect(
             ycoding_moq::Error::Status(status) => {
                 tracing::debug!(status, "remote relay declined websocket upgrade");
                 match status {
-                    401 => Error::Unauthorized,
+                    401 | 410 => Error::Unauthorized,
                     403 => Error::Forbidden,
                     status => ConnectionFailure::UpgradeRefused(status).into(),
                 }
@@ -840,7 +840,7 @@ async fn connect(
             source_epoch: environment.services.identity.source_epoch.clone(),
             connection_epoch: String::new(),
             budgets: ycoding_protocol::connection::Budgets {
-                ping_interval_ms: environment.services.budgets.ping_interval_ms.min(2_000),
+                ping_interval_ms: environment.services.budgets.ping_interval_ms.min(1_000),
                 ..environment.services.budgets.clone()
             },
             authorized_sessions: BTreeSet::new(),
@@ -857,7 +857,7 @@ async fn connect(
         0,
     )
     .map_err(|_| Error::Setup)?;
-    machine.set_pong_timeout_ms(2_000);
+    machine.set_pong_timeout_ms(1_000);
     let (track_stop, _) = watch::channel(false);
     let dynamic_tracks = crate::tracks::DynamicTracks::new(tasks.pacing.wake.clone());
     dynamic_tracks.bind(&mut machine);

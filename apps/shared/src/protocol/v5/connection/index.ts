@@ -196,6 +196,7 @@ export type ConnectionSnapshot = {
   ledgers: LedgerState[]
   trackLedgers?: TrackLedgerState[]
   trackRotations?: (string | undefined)[]
+  dataTurn?: number
   sendWindows: [LedgerClass, number][]
   rates: Rate[]
   lastEvent: string
@@ -226,6 +227,8 @@ export type EventMetadata = {
   background?: boolean
 }
 
+const dataTurns = [1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3] as const
+
 export class Connection {
   readonly budgets: Readonly<Budgets>
   readonly reservation: ReservationBudget
@@ -245,6 +248,7 @@ export class Connection {
   private trackLedgers = new Map<string, TrackState>()
   private dynamicSendBytes = 0
   private trackRotations: (string | undefined)[] = [undefined, undefined, undefined, undefined]
+  private dataTurn = 0
   private sendWindows: Map<LedgerClass, number>
   private rates: Rate[] = []
   private lastEvent = ""
@@ -1464,7 +1468,10 @@ export class Connection {
         trackLedger.sentOrdinal++
         delivery.ordinal = trackLedger.sentOrdinal
         trackLedger.sent.push(delivery)
-        if (priority >= 1 && priority <= 3) this.trackRotations[priority] = trackID
+        if (priority >= 1 && priority <= 3) {
+          this.trackRotations[priority] = trackID
+          this.dataTurn = (this.dataTurn + 1) % dataTurns.length
+        }
       }
       if (trackID === undefined || kind === LedgerClass.TINY) {
         if (
@@ -1690,7 +1697,7 @@ export class Connection {
       })),
       ...(this.tracksEnabled && trackLedgers.length ? { trackLedgers } : {}),
       ...(this.tracksEnabled && this.trackRotations.some((item) => item !== undefined)
-        ? { trackRotations: [...this.trackRotations] }
+        ? { trackRotations: [...this.trackRotations], dataTurn: this.dataTurn }
         : {}),
       sendWindows: [...this.sendWindows],
       rates: this.rates.map((rate) => ({ ...rate })),
@@ -1764,6 +1771,7 @@ export class Connection {
       }
       this.trackLedgers.set(track.trackID, { ledgers, stalled: Boolean(track.stalled) })
     }
+    this.dataTurn = snapshot.dataTurn ?? 0
     this.trackRotations = [
       snapshot.trackRotations?.[0],
       snapshot.trackRotations?.[1],
@@ -1887,6 +1895,7 @@ export class Connection {
     })
     this.trackLedgers.clear()
     this.trackRotations = [undefined, undefined, undefined, undefined]
+    this.dataTurn = 0
     this.lastCreditClass = undefined
     this.lastCreditTrack = undefined
     const settled = [...this.pending].map(
@@ -3091,7 +3100,9 @@ export class Connection {
   }
 
   private selectTracks(eligible: (record: Queued) => boolean) {
-    for (const priority of [1, 2, 3] as const) {
+    const preferred = dataTurns[this.dataTurn]
+    const order = preferred === 3 ? [3, 1, 2] : preferred === 2 ? [2, 1, 3] : [1, 2, 3]
+    for (const priority of order) {
       const heads = new Map<string, { order: bigint; index: number }>()
       for (let index = 0; index < this.queue.length; index++) {
         const record = this.queue[index]!

@@ -70,6 +70,14 @@ impl StreamPlan {
         epoch: &str,
         synced: &mut bool,
     ) -> Result<Events, Error> {
+        let Self::Log {
+            session,
+            after,
+            follow,
+        } = self
+        else {
+            return decode_track_batch(batch, epoch);
+        };
         if !batch.source_epoch.is_empty() && batch.source_epoch != epoch {
             return Err(Error::ResyncRequired(crate::SOURCE_CHANGED));
         }
@@ -80,55 +88,56 @@ impl StreamPlan {
             if source.is_some_and(|source| !is_text(source, epoch)) {
                 return Err(Error::ResyncRequired(crate::SOURCE_CHANGED));
             }
-            let cursor = match self {
-                Self::Public(_) | Self::Index => None,
-                Self::Log { session, after, .. } => {
-                    let durable = record
-                        .durable
-                        .ok_or(Error::ResyncRequired("missing log position"))?;
-                    if durable.aggregate_id != *session
-                        || !source.is_some_and(|source| is_text(source, epoch))
+            let cursor = {
+                if *synced && !*follow {
+                    return Err(Error::ResyncRequired("event after finite log watermark"));
+                }
+                let durable = record
+                    .durable
+                    .ok_or(Error::ResyncRequired("missing log position"))?;
+                if durable.aggregate_id != *session
+                    || !source.is_some_and(|source| is_text(source, epoch))
+                {
+                    return Err(Error::ResyncRequired("log owner changed"));
+                }
+                if field(&event, "type").is_some_and(|value| is_text(value, "log.synced")) {
+                    let seq = field(&event, "seq").and_then(sequence);
+                    if *synced
+                        || !field(&event, "aggregateID").is_some_and(|id| is_text(id, session))
+                        || seq.unwrap_or(0) != durable.sequence
+                        || after.is_some_and(|after| seq.is_none_or(|seq| seq < after))
                     {
-                        return Err(Error::ResyncRequired("log owner changed"));
+                        return Err(Error::ResyncRequired("log watermark changed"));
                     }
-                    if field(&event, "type").is_some_and(|value| is_text(value, "log.synced")) {
-                        let seq = field(&event, "seq").and_then(sequence);
-                        if !field(&event, "aggregateID").is_some_and(|id| is_text(id, session))
-                            || seq.unwrap_or(0) != durable.sequence
-                            || after.is_some_and(|after| seq.is_none_or(|seq| seq < after))
-                        {
-                            return Err(Error::ResyncRequired("log watermark changed"));
-                        }
-                        *synced = true;
-                        if let Some(seq) = seq {
-                            *after = Some(seq);
-                        }
-                        seq
-                    } else {
-                        let payload_position = field(&event, "durable");
-                        if !payload_position
-                            .and_then(|position| field(position, "aggregateID"))
-                            .is_some_and(|id| is_text(id, session))
-                            || payload_position
-                                .and_then(|position| field(position, "seq"))
-                                .and_then(sequence)
-                                != Some(durable.sequence)
-                            || payload_position
-                                .and_then(|position| field(position, "version"))
-                                .and_then(sequence)
-                                != Some(u64::from(durable.version))
-                            || !field(&event, "id").is_some_and(|id| is_text(id, &record.event_id))
-                        {
-                            return Err(Error::ResyncRequired(
-                                "log position disagrees with the event",
-                            ));
-                        }
-                        if after.is_some_and(|after| durable.sequence <= after) {
-                            continue;
-                        }
-                        *after = Some(durable.sequence);
-                        Some(durable.sequence)
+                    *synced = true;
+                    if let Some(seq) = seq {
+                        *after = Some(seq);
                     }
+                    seq
+                } else {
+                    let payload_position = field(&event, "durable");
+                    if !payload_position
+                        .and_then(|position| field(position, "aggregateID"))
+                        .is_some_and(|id| is_text(id, session))
+                        || payload_position
+                            .and_then(|position| field(position, "seq"))
+                            .and_then(sequence)
+                            != Some(durable.sequence)
+                        || payload_position
+                            .and_then(|position| field(position, "version"))
+                            .and_then(sequence)
+                            != Some(u64::from(durable.version))
+                        || !field(&event, "id").is_some_and(|id| is_text(id, &record.event_id))
+                    {
+                        return Err(Error::ResyncRequired(
+                            "log position disagrees with the event",
+                        ));
+                    }
+                    if after.is_some_and(|after| durable.sequence <= after) {
+                        continue;
+                    }
+                    *after = Some(durable.sequence);
+                    Some(durable.sequence)
                 }
             };
             events.push_back((event, cursor));
@@ -354,6 +363,17 @@ pub(crate) fn decode_track_batch(batch: v5::EventBatch, epoch: &str) -> Result<E
     let mut events = Events::new();
     for record in batch.events {
         let event = decode(&record.event)?;
+        if let Some(v5::scope::Target::Session(session)) = &batch.scope.target
+            && (record
+                .durable
+                .as_ref()
+                .is_some_and(|position| position.aggregate_id != *session)
+                || field(&event, "durable")
+                    .and_then(|position| field(position, "aggregateID"))
+                    .is_some_and(|id| !is_text(id, session)))
+        {
+            return Err(Error::ResyncRequired("event owner changed"));
+        }
         if let Some(source) = field(&event, "sourceEpoch")
             && !is_text(source, epoch)
         {

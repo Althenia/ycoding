@@ -35,6 +35,7 @@ pub enum Command {
     Request(v5::Request, oneshot::Sender<String>),
     Cancel(String, oneshot::Sender<u64>),
     Close(u16),
+    Probe(oneshot::Sender<(Instant, u64)>),
     Raw(v5::Frame),
     Body(v5::frame::Body),
     ConsumeEvent(u64),
@@ -55,6 +56,7 @@ pub enum FirstConnection {
     Normal,
     CloseBeforeReady(u16),
     RefuseUpgrade,
+    Gone,
     WithholdInventoryCredit,
     WithholdReady,
 }
@@ -64,7 +66,7 @@ struct Shared {
     openings: async_channel::Sender<Opening>,
     generation: AtomicUsize,
     unavailable: std::sync::atomic::AtomicBool,
-    upgrades: AtomicUsize,
+    upgrades: watch::Sender<usize>,
     bulk_credits: AtomicUsize,
     tasks: Mutex<Vec<TaskHandle<()>>>,
     ready_revision: u32,
@@ -100,7 +102,7 @@ impl Relay {
             openings,
             generation: AtomicUsize::new(0),
             unavailable: Default::default(),
-            upgrades: AtomicUsize::new(0),
+            upgrades: watch::channel(0).0,
             bulk_credits: AtomicUsize::new(0),
             tasks: Mutex::new(Vec::new()),
             ready_revision: revision,
@@ -143,7 +145,15 @@ impl Relay {
     }
 
     pub fn upgrades(&self) -> usize {
-        self.shared.upgrades.load(Ordering::Acquire)
+        *self.shared.upgrades.borrow()
+    }
+
+    pub async fn wait_upgrades(&self, count: usize) {
+        let mut attempts = self.shared.upgrades.subscribe();
+        timeout(WAIT, attempts.wait_for(|n| *n >= count))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     pub fn bulk_credits(&self) -> usize {
@@ -230,7 +240,12 @@ async fn upgrade(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let attempt = shared.upgrades.fetch_add(1, Ordering::Release);
+    let unavailable = shared.unavailable.load(Ordering::Acquire);
+    let mut attempt = 0;
+    shared.upgrades.send_modify(|n| {
+        attempt = *n;
+        *n += 1;
+    });
     if headers
         .get("Authorization")
         .and_then(|header| header.to_str().ok())
@@ -238,9 +253,10 @@ async fn upgrade(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if shared.unavailable.load(Ordering::Acquire)
-        || (attempt == 0 && matches!(shared.first, FirstConnection::RefuseUpgrade))
-    {
+    if attempt == 0 && matches!(shared.first, FirstConnection::Gone) {
+        return StatusCode::GONE.into_response();
+    }
+    if unavailable || (attempt == 0 && matches!(shared.first, FirstConnection::RefuseUpgrade)) {
         return (StatusCode::SERVICE_UNAVAILABLE, "fixture upgrade body").into_response();
     }
     if !ycoding_moq::offers_subprotocol(&headers) {
@@ -313,6 +329,7 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
     let mut scopes = BTreeMap::new();
     let mut epochs: BTreeMap<String, String> = BTreeMap::new();
     let mut cancels = BTreeMap::new();
+    let mut probe: Option<oneshot::Sender<(Instant, u64)>> = None;
     loop {
         let now = started.elapsed().as_millis() as u64;
         while let Some(prepared) = machine.prepare_handoff(now) {
@@ -326,6 +343,13 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
             let bytes = frame.encode_to_vec();
             if !socket.send(bytes.clone()) {
                 break;
+            }
+            if let Some(v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Ping(ping)),
+            })) = &frame.body
+                && let Some(reply) = probe.take()
+            {
+                let _ = reply.send((Instant::now(), ping.id));
             }
             if matches!(&frame.body, Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Credit(credit)) })) if credit.ledger == v5::LedgerClass::Bulk as i32)
             {
@@ -369,6 +393,10 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
                     let _ = machine.cancel_request(&id, started.elapsed().as_millis() as u64).unwrap();
                     cancels.insert(id, reply);
                 },
+                Ok(Command::Probe(reply)) => {
+                    assert!(probe.replace(reply).is_none());
+                    machine.probe().unwrap();
+                }
                 Ok(Command::Close(code)) => {
                     socket.close(code, "stand-in close").await;
                     return shared.frames.send(Seen { generation, frame: None }).await.unwrap_or(());

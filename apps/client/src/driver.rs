@@ -580,20 +580,24 @@ async fn run(
         peer_role: v5::PeerRole::Server,
         source_epoch: String::new(),
         connection_epoch: String::new(),
-        budgets: Budgets::default(),
+        budgets: Budgets {
+            ping_interval_ms: 300,
+            ..Budgets::default()
+        },
         authorized_sessions: BTreeSet::new(),
         authorized_workspaces: BTreeSet::new(),
         reservation: None,
         event_types,
         tracks: tracks_enabled,
     };
-    let connection = match Connection::new(config, OPERATIONS.clone(), 0) {
+    let mut connection = match Connection::new(config, OPERATIONS.clone(), 0) {
         Ok(connection) => connection,
         Err(error) => {
             let _ = ready.send(Err(Error::Protocol(error)));
             return;
         }
     };
+    connection.set_pong_timeout_ms(500);
     let mut driver = Driver {
         connection: Rc::new(RefCell::new(connection)),
         tracks_enabled,

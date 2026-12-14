@@ -496,8 +496,6 @@ async fn log_read_returns_only_selected_views_in_seq_order_with_bulk_pages_and_w
     ycoding_core::exec::timeout(Duration::from_secs(60), async {
         const READ: &str = "ses_log_read";
         seed(READ).await;
-        let server = start(support::services(LocalAuth::disabled(), true), standard().unwrap()).await;
-        let mut client = Client::open(server.address(), &[]).await.unwrap();
         let subject = "s".repeat(500);
         let mut expected = Vec::new();
         for index in 0..300u64 {
@@ -506,6 +504,8 @@ async fn log_read_returns_only_selected_views_in_seq_order_with_bulk_pages_and_w
             append(NewEvent { id: format!("evt_read_usage_{index}").as_str().into(), aggregate_id: READ.into(), created: 5, type_: "session.usage.recorded.1".into(), data: parse_json(&format!(r#"{{"sessionID":"{READ}","source":"title","cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}"#)).unwrap() }).await;
             append(NewEvent { id: format!("evt_read_execution_{index}").as_str().into(), aggregate_id: READ.into(), created: 5, type_: "session.execution.started.1".into(), data: parse_json(&format!(r#"{{"sessionID":"{READ}","appServerTurnID":"msg_turn_{index}"}}"#)).unwrap() }).await;
         }
+        let server = start(support::services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
         let read = |after: Option<u64>, limit: Option<u64>, recall: bool, execution: bool| {
             let request = v5::SessionLogReadRequest {
                 params: v5::SessionLogReadRequestParams { session_id: text(READ) },

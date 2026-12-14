@@ -1870,9 +1870,16 @@ where
                             }
                         }
                         Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
-                        Message::Close(_) => {
+                        Message::Close(frame) => {
                             let mut state = inner.state.lock().unwrap();
-                            state.fail(QmuxError::Closed);
+                            let failure = match frame.map(|frame| u16::from(frame.code)) {
+                                Some(code @ (4401 | 4403 | 4409)) => QmuxError::Session {
+                                    code: u32::from(code) + 64,
+                                    reason: String::new(),
+                                },
+                                _ => QmuxError::Closed,
+                            };
+                            state.fail(failure);
                             return Poll::Ready(DriverExit::PeerClosed);
                         }
                         Message::Text(_) => {

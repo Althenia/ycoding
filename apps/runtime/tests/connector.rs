@@ -1073,6 +1073,143 @@ async fn relay_upgrade_refusal_reports_unavailable_and_reconnects() {
 }
 
 #[compio::test]
+async fn recovery_default_connector_detects_a_silent_leg_while_local_reads_continue() {
+    use compio::net::{TcpListener, TcpStream};
+    use futures_channel::oneshot;
+    use ycoding_client::{Client, Endpoint, Scope, from_json};
+    use ycoding_core::{exec::timeout, ycoding_schema::parse_json};
+
+    const SESSION: &str = "ses_silent_connector";
+    async fn read(relay: &mut Relay, opening: &connector_support::Opening) {
+        relay
+            .matching(opening.generation, |frame| {
+                matches!(
+                    frame.body,
+                    Some(v5::frame::Body::Control(v5::Control {
+                        kind: Some(v5::control::Kind::Ping(_))
+                    }))
+                )
+            })
+            .await;
+        let request = opening
+            .request(
+                operation("session.get").operation_id,
+                session_scope(SESSION),
+                v5::SessionGetRequest {
+                    params: v5::SessionGetRequestParams {
+                        session_id: text(SESSION),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await;
+        let frame = relay.matching(opening.generation, |frame| {
+            matches!(&frame.body, Some(v5::frame::Body::Result(result)) if result.request_id == request)
+        }).await;
+        let Some(v5::frame::Body::Result(result)) = frame.body else {
+            unreachable!()
+        };
+        assert_eq!(result.operation_id, operation("session.get").operation_id);
+        let Some(v5::result::Outcome::Success(payload)) = result.outcome else {
+            panic!("session.get was not successful")
+        };
+        let result = decode_strict::<v5::SessionGetResult>(&payload.payload).unwrap();
+        assert_eq!(units(&result.data.id), SESSION);
+    }
+
+    let directory = world().global_config.join("silent-connector");
+    std::fs::create_dir_all(&directory).unwrap();
+    support::insert_session(SESSION, directory.to_str().unwrap(), None).await;
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let target = relay.address;
+    let (cut, pause) = oneshot::channel();
+    let (restored, reachability) = oneshot::channel();
+    let proxy = ycoding_core::exec::spawn_local(async move {
+        let (agent, _) = listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(target).await.unwrap();
+        {
+            let traffic = compio::io::util::copy_bidirectional(&agent, &upstream);
+            assert!(matches!(
+                futures_util::future::select(pause, std::pin::pin!(traffic)).await,
+                futures_util::future::Either::Left((Ok(()), _))
+            ));
+        }
+        restored.send(Instant::now()).unwrap();
+        let (next, _) = listener.accept().await.unwrap();
+        drop((agent, upstream));
+        let replacement = TcpStream::connect(target).await.unwrap();
+        let _ = compio::io::util::copy_bidirectional(next, replacement).await;
+    });
+    let mut access = minted(&relay, &origin, "device-a", None);
+    Arc::get_mut(&mut access).unwrap().enrolled = origin;
+    let control = Control::open(&directory).await.unwrap();
+    let environment = environment(Some(control.clone()));
+    let server = support::start(environment.services.clone(), standard().unwrap()).await;
+    let local =
+        Client::connect(Endpoint::explicit(&format!("http://{}", server.address()), None).unwrap())
+            .await
+            .unwrap();
+    let connector = Connector::start(
+        control.clone(),
+        Settings::new(access.clone()),
+        environment,
+        Arc::new(standard().unwrap()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+    let first = relay.opening().await;
+    wait_state(&control, State::On).await;
+    read(&mut relay, &first).await;
+    let mut status = control.observe();
+    cut.send(()).unwrap();
+    let restored = timeout(connector_support::WAIT, reachability)
+        .await
+        .unwrap()
+        .unwrap();
+    let local_read = timeout(
+        Duration::from_secs(1),
+        local.call(
+            "health.get",
+            Scope::Machine,
+            from_json(parse_json("{}").unwrap()),
+        ),
+    )
+    .await;
+    timeout(
+        connector_support::WAIT,
+        status.wait_for(|(_, value)| value.state == State::Connecting),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let detected = restored.elapsed();
+    let second = relay.opening().await;
+    assert_eq!(second.generation, first.generation + 1);
+    wait_state(&control, State::On).await;
+    read(&mut relay, &second).await;
+    let recovered = restored.elapsed();
+    assert_eq!(relay.upgrades(), 2);
+    assert_eq!(access.calls.load(Ordering::Acquire), 2);
+    connector.shutdown().await.unwrap();
+    timeout(connector_support::WAIT, proxy)
+        .await
+        .unwrap()
+        .unwrap();
+    relay.shutdown().await;
+    local.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    local_read
+        .expect("local health stalled during remote silence")
+        .unwrap();
+    assert!(
+        recovered <= Duration::from_secs(3),
+        "silent QMux leg: detected after {detected:?}, first correct read after {recovered:?}"
+    );
+}
+
+#[compio::test]
 async fn short_established_connections_keep_exponential_backoff() {
     let mut relay = Relay::start(5, false, Budgets::default()).await;
     let saved = Arc::new(AtomicBool::new(false));
@@ -1140,6 +1277,16 @@ async fn relay_retry_message(first: FirstConnection) -> &'static str {
     connector.shutdown().await.unwrap();
     relay.shutdown().await;
     message.unwrap()
+}
+
+#[compio::test]
+async fn revoked_device_upgrade_stops_without_a_second_dial() {
+    let relay = Relay::spawn(5, false, Budgets::default(), FirstConnection::Gone).await;
+    let (control, connector, _) = setup(test_dispatcher(), access(&relay, None)).await;
+    wait_state(&control, State::Error).await;
+    connector.shutdown().await.unwrap();
+    assert_eq!(relay.upgrades(), 1);
+    relay.shutdown().await;
 }
 
 #[compio::test]
@@ -1554,6 +1701,7 @@ async fn bulk_bytes_cross_credit_windows_without_truncation_and_small_results_ma
         unreachable!()
     };
     assert_eq!(start.byte_count as usize, encoded.len());
+    let small_started = Instant::now();
     let small = opening
         .request(
             operation("workspace.list").operation_id,
@@ -1584,6 +1732,12 @@ async fn bulk_bytes_cross_credit_windows_without_truncation_and_small_results_ma
         match frame.body.unwrap() {
             v5::frame::Body::Result(result) => {
                 assert_eq!(result.request_id, small);
+                eprintln!(
+                    "qmux_small_during_bulk_us={} bulk_received={} bulk_total={}",
+                    small_started.elapsed().as_micros(),
+                    bytes.len(),
+                    encoded.len()
+                );
                 small_before_end = true;
             }
             v5::frame::Body::BulkPiece(piece) => {

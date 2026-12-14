@@ -460,13 +460,19 @@ async fn full_live_window_cancellation_admits_only_the_waiting_sibling() {
     .await
     .expect("live credit or cancellation waited for expiry");
     for rx in &mut owners {
-        assert!(matches!(
-            next_track_done(rx).await,
-            TrackEvent::Done {
-                code: PublishDoneStatus::Known(PublishDoneCode::TooFarBehind),
-                ..
+        let done = next_track_done(rx).fuse();
+        futures_util::pin_mut!(done);
+        loop {
+            futures_util::select! {
+                event = done => {
+                    assert!(matches!(event, TrackEvent::Done {
+                        code: PublishDoneStatus::Known(PublishDoneCode::TooFarBehind), ..
+                    }));
+                    break;
+                }
+                _ = client.step().fuse() => assert!(client.close.is_none()),
             }
-        ));
+        }
     }
     let health: v5::HealthGetResult = success(client.call("health.get", machine(), vec![]).await);
     assert!(health.data.healthy);

@@ -291,7 +291,15 @@ pub(crate) async fn run(
         peer_role: v5::PeerRole::LocalClient,
         source_epoch: shared.environment.services.identity.source_epoch.clone(),
         connection_epoch: epoch.clone(),
-        budgets: shared.environment.services.budgets.clone(),
+        budgets: ycoding_protocol::connection::Budgets {
+            ping_interval_ms: shared
+                .environment
+                .services
+                .budgets
+                .ping_interval_ms
+                .min(1_000),
+            ..shared.environment.services.budgets.clone()
+        },
         authorized_sessions: BTreeSet::new(),
         authorized_workspaces: BTreeSet::new(),
         reservation: None,
@@ -305,6 +313,7 @@ pub(crate) async fn run(
     let Ok(mut connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
         return;
     };
+    connection.set_pong_timeout_ms(2_000);
     let (read_completions, reads) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
     let (write_completions, writes) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
     let mut results = CompletionReceivers::new(reads, writes);

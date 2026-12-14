@@ -1276,6 +1276,95 @@ fn transport_audit_reset_of_partial_bulk_settles_once_and_refunds_assembly() {
 }
 
 #[test]
+fn recovery_sustained_durable_traffic_leaves_delta_and_bulk_turns() {
+    let budgets = Budgets {
+        interactive_coalesce_ms: 0,
+        ..Budgets::default()
+    };
+    let (mut client, mut server) = establish_pair(budgets, true);
+    let payload = v5::ServerGetResult {
+        urls: v5::ServerGetResultUrls {
+            items: vec![text("fixture")],
+        },
+    }
+    .encode_to_vec();
+    let length = payload.len() as u64;
+    let start = declared_bulk(&mut client, &mut server, "recovery", length);
+    let request = start.request_id.clone();
+    subscribe_session(&mut client, &mut server, "ses_a", "sub-a", 10);
+    subscribe_session(&mut client, &mut server, "ses_b", "sub-b", 11);
+    drain_controls(&mut client, &mut server, 45);
+    for body in [
+        v5::frame::Body::BulkStart(start),
+        v5::frame::Body::BulkPiece(v5::BulkPiece {
+            transfer_id: "recovery".into(),
+            index: 0,
+            offset: 0,
+            data: payload.clone(),
+        }),
+        v5::frame::Body::BulkEnd(v5::BulkEnd {
+            transfer_id: "recovery".into(),
+            byte_count: length,
+            outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+        }),
+    ] {
+        server.enqueue(body, 256, 50).unwrap();
+    }
+    for seq in 1..=64 {
+        for (event, session, sub) in [
+            (durable_event(&format!("d-{seq}"), seq), "ses_a", "sub-a"),
+            (delta_event(&format!("x-{seq}")), "ses_b", "sub-b"),
+        ] {
+            server
+                .enqueue_event(
+                    event,
+                    EventMetadata {
+                        subscription_id: sub.into(),
+                        scope: session_scope(session),
+                        source_epoch: "source".into(),
+                        message_id: None,
+                        priority: v5::PriorityMode::Interactive,
+                    },
+                    50,
+                )
+                .unwrap();
+        }
+    }
+    let mut turns = [0; 4];
+    let mut settled = 0;
+    for slot in 0..32 {
+        if slot == 8 {
+            server.probe().unwrap();
+        }
+        let (frame, _, priority) = handoff_one(&mut server, 50).unwrap();
+        if slot == 8 {
+            assert_eq!(priority, 0, "probe queued behind sustained data");
+        }
+        turns[priority as usize] += 1;
+        for decision in deliver(&mut client, frame, 50) {
+            match decision {
+                Decision::Closed(close) => panic!("closed during pressure: {close:?}"),
+                Decision::Settled {
+                    request_id,
+                    outcome: Outcome::BulkSuccess { bytes, .. },
+                } => {
+                    assert_eq!(request_id, request);
+                    assert_eq!(bytes.as_slice(), payload.as_slice());
+                    settled += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        turns[1] > turns[2] && turns[2] > 0,
+        "starved delta: {turns:?}"
+    );
+    assert_eq!(settled, 1, "bulk did not settle in one pump: {turns:?}");
+    assert!(!server.is_closed() && !client.is_closed());
+}
+
+#[test]
 fn priority_and_round_robin_scheduling() {
     let budgets = Budgets {
         interactive_coalesce_ms: 0,

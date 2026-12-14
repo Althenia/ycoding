@@ -634,13 +634,13 @@ connection after 1 second, doubling up to 30 seconds; a successful read resets
 the delay, and disconnect or connection replacement cancels the pending retry.
 The connector logs relay close codes and reasons for diagnosing policy closures.
 
-The browser probes the relay after 30 seconds without an incoming frame and allows
-10 seconds for a response, starting when its rate-paced ping is transmitted. Any
-received frame establishes liveness. A silent connection is retired immediately
+A visible browser probes the relay every second and expects a matching Pong
+within one second of handing off the Ping. Other traffic can extend that window
+by at most 500 ms. A hidden page uses a 20-second cadence. A silent connection is retired immediately
 with close code `4000` and reason `Relay heartbeat timed out`, then reconnects with
 backoff without waiting for the old socket's close event. Hidden pages suspend
 the liveness watchdog; returning to the foreground or receiving a network-online
-event probes an open connection or immediately retries a connection in backoff.
+event probes an open connection or wakes an ordinary retry. Offline pages park retries. A conflict still requires a 60-second wait.
 Authentication and ownership closures (`4401` and `4403`) remain terminal. Sent
 requests whose responses were not received have unknown outcomes and are never
 replayed. A request the transport proves was never written is sent once more after

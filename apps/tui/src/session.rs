@@ -72,8 +72,8 @@ impl<T: 'static> JoinSet<T> {
     }
 }
 
-const RECONNECT: Duration = Duration::from_secs(1);
-const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(16);
+const RECONNECT: Duration = Duration::from_millis(100);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_millis(600);
 const UPLOAD_RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_LIMIT: usize = 1024;
 const APPROVAL_CATEGORIES: [&str; 3] = ["permissions", "guardrails", "answers"];
@@ -3321,7 +3321,7 @@ impl App {
         self.autonomy_defaults = Value::Null;
         self.autonomy_defaults_revision = self.autonomy_defaults_revision.wrapping_add(1);
         self.online = false;
-        let retry_deadline = Instant::now() + RECONNECT;
+        let retry_deadline = Instant::now() + Duration::from_secs(1);
         self.reconnect_overlay_at = Some(
             self.reconnect_overlay_at
                 .map_or(retry_deadline, |pending| pending.min(retry_deadline)),
@@ -8967,7 +8967,7 @@ pub(crate) async fn run(
                 return Err(error);
             }
         };
-        reconnect_attempt = 0;
+        let ready_at = Instant::now();
         app.bind_connection(location, client.source_epoch());
         if app.selection == Selection::Latest {
             if let Some(id) = id {
@@ -9017,6 +9017,9 @@ pub(crate) async fn run(
             }
             Flow::Lost(_) => {
                 app.disconnected("Connection lost · retaining this view and draft");
+                if ready_at.elapsed() >= Duration::from_secs(30) {
+                    reconnect_attempt = 0;
+                }
                 let delay = reconnect_backoff(reconnect_attempt);
                 reconnect_attempt = reconnect_attempt.saturating_add(1).min(4);
                 if while_waiting(&mut terminal, &mut app, sleep(delay))
@@ -12948,6 +12951,17 @@ mod tests {
         );
         app.transcript.running = false;
         assert_eq!(next_visual(&app, size, now), None);
+    }
+
+    #[test]
+    fn recovery_local_retry_leaves_time_for_rediscovery_and_handshake() {
+        for attempt in [0, 1, 4, u32::MAX] {
+            let delay = reconnect_backoff_with(attempt, 10_000);
+            assert!(
+                delay < Duration::from_secs(1),
+                "local retry {attempt} consumes the entire recovery budget: {delay:?}"
+            );
+        }
     }
 
     #[test]

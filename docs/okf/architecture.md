@@ -32,10 +32,9 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T20:11:26Z'
+  at: '2026-12-14T21:19:59Z'
 verified: []
 ---
-
 
 ## Components
 
@@ -63,7 +62,7 @@ In the YCoding workspace `ycoding-schema`, `ycoding-protocol`, `ycoding-crash` a
 
 YCoding stacks three transport layers: v5 is the application protocol of protobuf Frames and operations, MoQ draft-16 is the carrier, and WebTransport over QUIC (`apps/moq/src/compio_webtransport.rs` using `compio-quic` with `feature = "sync"` and `web-transport-proto` synchronous HTTP/3 codecs, mapping close codes `c <-> c + 64`) or QMux over one WebSocket (`apps/moq/src/compio_qmux.rs` using `compio-ws` and `cyper-axum`, matching `apps/shared/src/protocol/v5/moq.ts`) is the byte transport.[^arch-doc] Outbound HTTP uses thread-local per-core `cyper` clients (`HttpClient` in `apps/core/src/exec.rs`, `Executor::default_http()` in `apps/ai/src/route.rs`), inbound HTTP/WebSocket routes serve `axum` routers through `cyper-axum`, TLS uses `compio-tls`, and MCP (`apps/core/src/resources/mcp/`) implements JSON-RPC, sessions, Streamable HTTP/SSE, stdio and OAuth directly in-repo.[^arch-doc] A local YCoding client reads an authenticated health reply, pins the certificate digest it reports, and dials WebTransport to the runtime.[^arch-doc] The YCoding runtime's connector dials the relay outbound, the relay admits only operations whose descriptor lists the `REMOTE_CLIENT` role, the relay and the runtime each refuse a request payload carrying a reserved field number (such as a forged relay context) with `unknown_operation` before forwarding or dispatch, and a remote request cannot name a Location.[^arch-doc] The YCoding relay Worker terminates MoQ on each leg and forwards decoded v5 Frames through its own connection state machines, and it never forwards MoQ objects opaquely.[^arch-doc] The YCoding runtime serves eight HTTP routes, and every other operation is a v5 operation.[^arch-doc]
 
-Ordinary connector retries start at 250 ms and cap at two seconds. The browser also caps ordinary reconnect delays at two seconds. It parks reconnects while offline and uses a one-second visible heartbeat with a slower hidden cadence. QMux schedules eligible control traffic first, then rotates data priorities in a 4:2:1 ratio without bypassing credit. Conflict delays are separate. On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
+Native clients probe every 300 ms with a 500 ms Pong deadline. The local server uses one and two seconds respectively. The remote agent uses one second for each. Ordinary connector retries start at 250 ms and cap at two seconds. The browser also caps ordinary reconnect delays at two seconds. It parks reconnects while offline and uses a one-second visible heartbeat with a slower hidden cadence. The v5 data handoff and QMux stream schedulers each rotate reliable, delta and bulk priorities in a 4:2:1 ratio without bypassing credit. Control traffic does not reset the rotation. Conflict delays are separate. On an agent reconnect, the relay continues processing results while it admits parked requests to the replacement leg. Failed downstream sends retire only their socket, and an unexpected live source-epoch change resynchronizes only the affected Session.[^arch-doc]
 
 ## Events and Storage
 

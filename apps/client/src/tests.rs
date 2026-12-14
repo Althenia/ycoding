@@ -2379,6 +2379,131 @@ async fn yield_now() {
 }
 
 #[compio::test]
+async fn recovery_live_replacement_rejects_foreign_durable_owners_without_losing_siblings() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    assert_eq!(peer.receive().await, vec![Decision::Established]);
+    peer.flush().await;
+    let requests = peer.socket.take_track_requests().unwrap();
+    let sibling_id = "ses_sibling";
+    let (mut sibling, _, other) = accepted(client.subscribe_session(sibling_id), &requests).await;
+    for ordinal in 1..=3 {
+        let (mut live, _, publisher) = accepted(client.subscribe_session(SESSION), &requests).await;
+        let mut foreign = durable_text_ended_record(sibling_id, ordinal, 16);
+        match ordinal {
+            1 => {}
+            2 => foreign.durable.as_mut().unwrap().aggregate_id = SESSION.into(),
+            _ => foreign.event = durable_text_ended_record(SESSION, ordinal, 16).event,
+        }
+        assert!(publisher.send(track_event_frame(
+            "live",
+            session_scope(),
+            Some(1),
+            vec![foreign],
+        )));
+        let result = timeout(GUARD, live.next()).await.unwrap();
+        assert!(
+            matches!(result, Err(Error::ResyncRequired(_))),
+            "wrong durable owner reached the active subscription at replacement {ordinal}"
+        );
+        assert_eq!(live.cursor(), None);
+        assert!(live.next().await.unwrap().is_none());
+        assert!(other.send(track_event_frame(
+            "other",
+            wire::scope(v5::scope::Target::Session(sibling_id.into())),
+            Some(ordinal),
+            vec![durable_text_ended_record(sibling_id, ordinal, 16)],
+        )));
+        let event = timeout(GUARD, sibling.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wire::field(&event, "id"),
+            Some(&wire::text(&format!("evt-{sibling_id}-{ordinal}")))
+        );
+    }
+    let (mut live, _, publisher) = accepted(client.subscribe_session(SESSION), &requests).await;
+    assert!(publisher.send(track_event_frame(
+        "live",
+        session_scope(),
+        Some(1),
+        vec![durable_text_ended_record(SESSION, 17, 16)],
+    )));
+    let event = timeout(GUARD, live.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        wire::field(&event, "id"),
+        Some(&wire::text("evt-ses_fixture-17"))
+    );
+    client.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn recovery_finite_log_cannot_advance_past_its_sync_watermark() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    assert_eq!(peer.receive().await, vec![Decision::Established]);
+    peer.flush().await;
+    let requests = peer.socket.take_track_requests().unwrap();
+    let (mut log, track, publisher) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
+    let id = track.rsplit_once('/').unwrap().1;
+    assert!(publisher.send(track_event_frame(
+        id,
+        session_scope(),
+        Some(1),
+        vec![log_track_record(3, false), log_track_record(9, true)],
+    )));
+    for seq in [3, 9] {
+        assert!(timeout(GUARD, log.next()).await.unwrap().unwrap().is_some());
+        assert_eq!(log.cursor(), Some(seq));
+    }
+    assert!(publisher.send(track_event_frame(
+        id,
+        session_scope(),
+        Some(2),
+        vec![log_track_record(10, false)],
+    )));
+    publisher.end(PublishDoneCode::TrackEnded, "complete");
+    assert!(
+        matches!(
+            timeout(GUARD, log.next()).await.unwrap(),
+            Err(Error::ResyncRequired(_))
+        ),
+        "finite log delivered a record beyond log.synced"
+    );
+    assert_eq!(log.cursor(), Some(9));
+    assert!(log.next().await.unwrap().is_none());
+    let (mut fresh, track, publisher) =
+        accepted(client.subscribe_session_log(SESSION), &requests).await;
+    assert!(publisher.send(track_event_frame(
+        track.rsplit_once('/').unwrap().1,
+        session_scope(),
+        Some(1),
+        vec![log_track_record(10, false), log_track_record(10, true)],
+    )));
+    publisher.end(PublishDoneCode::TrackEnded, "complete");
+    for kind in ["session.agent.selected", "log.synced"] {
+        let event = timeout(GUARD, fresh.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire::field(&event, "type"), Some(&wire::text(kind)));
+        assert_eq!(fresh.cursor(), Some(10));
+    }
+    assert!(
+        timeout(GUARD, fresh.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    client.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn slow_log_track_consumer_backpressures_without_resync_while_siblings_and_rpc_deliver() {
     let (client, mut peer) = boot(SOURCE, SOURCE).await;
     let client = client.unwrap();

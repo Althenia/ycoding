@@ -3,7 +3,10 @@ mod support;
 
 use connector_support::{Command, Opening, Relay};
 use prost::Message;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use support::{machine, operation, services, session_scope, text, world};
 use ycoding_core::{
     event_feed::{Data, Feed, ephemeral::Fragment},
@@ -20,7 +23,13 @@ use ycoding_runtime::{
     standard,
 };
 
-struct Access(String);
+struct Access(String, std::sync::Mutex<Option<Instant>>);
+
+impl Access {
+    fn new(origin: String) -> Self {
+        Self(origin, Default::default())
+    }
+}
 
 impl Credentials for Access {
     fn enrolled(&self) -> ycoding_runtime::Boxed<Result<Enrolled, Error>> {
@@ -28,6 +37,7 @@ impl Credentials for Access {
         Box::pin(async move { enrolled })
     }
     fn access(&self) -> ycoding_runtime::Boxed<Result<Credential, Error>> {
+        *self.1.lock().unwrap() = Some(Instant::now());
         let origin = self.0.clone();
         Box::pin(async move {
             Ok(Credential::new(
@@ -227,7 +237,7 @@ async fn connected(session: &str, dispatcher: Dispatcher) -> (Relay, Opening, Co
         subscriptions: Subscriptions::default(),
         uploads: Default::default(),
     });
-    let mut settings = Settings::new(Arc::new(Access(relay.origin())));
+    let mut settings = Settings::new(Arc::new(Access::new(relay.origin())));
     settings.reconnect_initial = Duration::from_secs(60);
     settings.reconnect_max = Duration::from_secs(60);
     let connector =
@@ -303,7 +313,7 @@ async fn snapshots_share_one_observer_order_bounded_events_and_release_only_the_
         subscriptions: Subscriptions::default(),
         uploads: Default::default(),
     });
-    let mut settings = Settings::new(Arc::new(Access(relay.origin())));
+    let mut settings = Settings::new(Arc::new(Access::new(relay.origin())));
     settings.reconnect_initial = Duration::from_secs(60);
     settings.reconnect_max = Duration::from_secs(60);
     let connector = Connector::start(
@@ -439,7 +449,7 @@ async fn an_oversized_event_resyncs_its_session_after_earlier_event_credits_with
         subscriptions: Subscriptions::default(),
         uploads: Default::default(),
     });
-    let mut settings = Settings::new(Arc::new(Access(relay.origin())));
+    let mut settings = Settings::new(Arc::new(Access::new(relay.origin())));
     settings.reconnect_initial = Duration::from_secs(60);
     settings.reconnect_max = Duration::from_secs(60);
     let connector = Connector::start(
@@ -676,17 +686,30 @@ async fn a_remote_session_log_waits_for_its_session_interest_and_is_unavailable_
 
 #[compio::test]
 async fn automatic_recovery_after_repeated_relay_interruptions() {
-    exercise_recovery("ses_auto_recovery", false).await;
+    exercise_recovery(
+        "ses_auto_recovery",
+        false,
+        if cfg!(debug_assertions) { 3 } else { 100 },
+    )
+    .await;
 }
 
 #[compio::test]
 async fn automatic_recovery_after_silent_break() {
-    exercise_recovery("ses_silent_break", true).await;
+    exercise_recovery("ses_silent_break", true, 1).await;
 }
 
-async fn exercise_recovery(session: &str, silent: bool) {
+#[compio::test]
+#[ignore = "bounded release recovery across a sustained outage and two replacements"]
+async fn bounded_relay_outage_recovery() {
+    exercise_recovery("ses_bounded_recovery", false, 3).await;
+}
+
+async fn exercise_recovery(session: &str, silent: bool, cycles: i64) {
     let directory = std::env::temp_dir().join(format!("{session}-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    ycoding_core::exec::fs::create_dir(&directory)
+        .await
+        .unwrap();
     support::insert_session(session, directory.to_str().unwrap(), None).await;
     let feed = Feed::attach_with(
         &world().store,
@@ -704,6 +727,7 @@ async fn exercise_recovery(session: &str, silent: bool) {
         uploads: Default::default(),
     });
     let (cut, pause) = async_channel::bounded(1);
+    let (available, restored_link) = async_channel::bounded(1);
     let (origin, proxy) = if silent {
         let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -722,6 +746,7 @@ async fn exercise_recovery(session: &str, silent: bool) {
                     futures_util::future::Either::Left((Ok(()), _))
                 ));
             }
+            available.send(Instant::now()).await.unwrap();
             let (next, _) = listener.accept().await.unwrap();
             drop((agent, upstream));
             let replacement = compio::net::TcpStream::connect(target).await.unwrap();
@@ -731,14 +756,8 @@ async fn exercise_recovery(session: &str, silent: bool) {
     } else {
         (relay.origin(), None)
     };
-    let settings = Settings::new(Arc::new(Access(origin)));
-    let cycles = if silent {
-        1
-    } else if cfg!(debug_assertions) {
-        3
-    } else {
-        100
-    };
+    let access = Arc::new(Access::new(origin));
+    let settings = Settings::new(access.clone());
     let connector = Connector::start(
         control.clone(),
         settings,
@@ -766,30 +785,53 @@ async fn exercise_recovery(session: &str, silent: bool) {
     let mut live_times = Vec::new();
     for index in 0..cycles {
         let generation = opening.generation;
-        if silent {
+        let attempts = relay.upgrades();
+        let mut status = control.observe();
+        let failed = Instant::now();
+        let reachable = if silent {
             cut.send(()).await.unwrap();
+            Some(
+                ycoding_core::exec::timeout(connector_support::WAIT, restored_link.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
         } else {
             relay.interrupt(true);
-            let attempts = relay.upgrades();
             opening.commands.send(Command::Close(1012)).await.unwrap();
+            None
+        };
+        ycoding_core::exec::timeout(
+            connector_support::WAIT,
+            status.wait_for(|(_, value)| value.state == State::Connecting),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let detected = Instant::now();
+        let restored = if let Some(at) = reachable {
+            at
+        } else {
             relay.closed(generation).await;
             if index == 0 {
-                ycoding_core::exec::timeout(connector_support::WAIT, async {
-                    while relay.upgrades() < attempts + 4 {
-                        ycoding_core::exec::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("four unsuccessful attempts should fit in ten seconds");
+                relay.wait_upgrades(attempts + 4).await;
             }
-        }
-        let restored = std::time::Instant::now();
-        relay.interrupt(false);
+            let at = Instant::now();
+            relay.interrupt(false);
+            at
+        };
         let verify = async {
             let opening = relay.opening().await;
             assert_eq!(opening.generation, generation + 1);
+            assert_eq!(
+                relay.upgrades() - attempts,
+                if !silent && index == 0 { 5 } else { 1 }
+            );
             wait_ready().await;
-            let ready = restored.elapsed().as_micros();
+            let ready_at = Instant::now();
+            let dial = access.1.lock().unwrap().unwrap();
+            assert!(dial >= detected && dial >= restored);
+            let ready = ready_at.duration_since(restored).as_micros();
             let request = opening
                 .request(
                     operation("session.get").operation_id,
@@ -839,21 +881,35 @@ async fn exercise_recovery(session: &str, silent: bool) {
             };
             assert_eq!(delta.data.ordinal, index as u64);
             let live = restored.elapsed().as_micros();
-            eprintln!(
-                "automatic_recovery_us cycle={index} ready={ready} read={read} subscribed={subscribed} live={live}"
-            );
+            assert_eq!(support::units(&delta.data.session_id), session);
+            assert_eq!(support::units(&delta.data.delta), format!("{index}:"));
             opening
                 .commands
                 .send(Command::ConsumeEvent(frame.delivery_ordinal.unwrap()))
                 .await
                 .unwrap();
+            let (send, sent) = futures_channel::oneshot::channel();
+            opening.commands.send(Command::Probe(send)).await.unwrap();
+            let (ping, id) = sent.await.unwrap();
+            relay.matching(opening.generation, |frame| matches!(&frame.body,
+                Some(v5::frame::Body::Control(v5::Control { kind: Some(v5::control::Kind::Pong(pong)) })) if pong.id == id)).await;
+            eprintln!(
+                "automatic_recovery_us cycle={index} silent={silent} attempts={} unavailable={} detection={} retry_to_dial={} handshake={} ready={ready} read={read} subscribed={subscribed} live={live} rtt={}",
+                relay.upgrades() - attempts,
+                restored.duration_since(failed).as_micros(),
+                detected.duration_since(failed).as_micros(),
+                dial.duration_since(detected).as_micros(),
+                ready_at.duration_since(dial).as_micros(),
+                ping.elapsed().as_micros()
+            );
             (opening, read, live)
         };
-        let (next, read, live) = ycoding_core::exec::timeout(Duration::from_secs(5), verify)
-            .await
-            .expect(
-                "automatic recovery must reach a verified read and live event within five seconds",
-            );
+        let (next, read, live) = ycoding_core::exec::timeout_at(
+            restored + Duration::from_secs(5),
+            verify,
+        )
+        .await
+        .expect("automatic recovery must reach a verified read and live event within five seconds");
         opening = next;
         read_times.push(read);
         live_times.push(live);
@@ -869,18 +925,20 @@ async fn exercise_recovery(session: &str, silent: bool) {
     }
     relay.shutdown().await;
     assert_eq!(feed.subscribers(), 0);
-    if !silent {
-        for (name, mut samples) in [("read", read_times), ("live", live_times)] {
-            samples.sort_unstable();
-            let percentile = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1];
-            eprintln!(
-                "automatic_recovery_us {name} p50={} p95={} p99={}",
-                percentile(50),
-                percentile(95),
-                percentile(99)
-            );
-            assert!(percentile(95) <= 3_000_000, "{name} p95 exceeds 3s");
-            assert!(percentile(99) <= 5_000_000, "{name} p99 exceeds 5s");
-        }
+    ycoding_core::exec::fs::remove_dir_all(&directory)
+        .await
+        .unwrap();
+    for (name, mut samples) in [("read", read_times), ("live", live_times)] {
+        samples.sort_unstable();
+        let percentile = |p: usize| samples[(p * samples.len()).div_ceil(100) - 1];
+        eprintln!(
+            "automatic_recovery_us {name} n={cycles} p50={} p95={} p99={} max={}",
+            percentile(50),
+            percentile(95),
+            percentile(99),
+            percentile(100)
+        );
+        assert!(percentile(95) <= 3_000_000, "{name} p95 exceeds 3s");
+        assert!(percentile(99) <= 5_000_000, "{name} p99 exceeds 5s");
     }
 }

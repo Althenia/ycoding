@@ -1847,6 +1847,151 @@ mod store_path {
         assert_eq!(support::units(&missing.session_id), id);
     }
 
+    fn data(
+        value: &ycoding_core::ycoding_schema::JsonValue,
+    ) -> &ycoding_core::ycoding_schema::JsonValue {
+        let ycoding_core::ycoding_schema::JsonValue::Object(fields) = value else {
+            panic!("expected an object");
+        };
+        fields.get(&"data".into()).expect("expected data")
+    }
+
+    fn check_rename(value: &ycoding_core::ycoding_schema::JsonValue, id: &str, title: &str) {
+        assert_eq!(string(value, "type"), "session.renamed");
+        assert_eq!(string(data(value), "sessionID"), id);
+        assert_eq!(string(data(value), "title"), title);
+    }
+
+    async fn held_readers(history: usize, rounds: usize) -> (u32, [Vec<u128>; 4]) {
+        use ycoding_client::{Client, Endpoint, Scope, from_json, to_json};
+        use ycoding_core::ycoding_schema::parse_json;
+
+        let directory = Directory::new();
+        let project = directory.0.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let (runtime, url, password, _) = service(&directory, "local");
+        let id = create_session(&url, &password, &project).await;
+        let endpoint = Endpoint::registered(&directory.registration("local")).unwrap();
+        let client = Client::connect(endpoint).await.unwrap();
+        assert!(client.supports_tracks());
+        assert_eq!(client.pid(), runtime.child.id());
+        let scope = || Scope::Session(id.clone());
+        let params =
+            from_json(parse_json(&format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#)).unwrap());
+        let rename = |n: usize| {
+            let input = format!(
+                r#"{{"params":{{"sessionID":"{id}"}},"payload":{{"title":"pressure-{n:03}"}}}}"#
+            );
+            client.call(
+                "session.rename",
+                scope(),
+                from_json(parse_json(&input).unwrap()),
+            )
+        };
+        let samples = ycoding_core::exec::timeout(Duration::from_secs(60), async {
+            let mut slow = client.subscribe_session(&id).await.unwrap();
+            for n in 0..history {
+                rename(n).await.unwrap();
+            }
+            let mut replay = client.subscribe_session_log(&id).await.unwrap();
+            let mut samples: [Vec<u128>; 4] = Default::default();
+            for n in history..history + rounds {
+                let started = Instant::now();
+                let (health, read, write, dashboard) = futures_util::join!(
+                    async {
+                        client
+                            .call(
+                                "health.get",
+                                Scope::Machine,
+                                from_json(parse_json("{}").unwrap()),
+                            )
+                            .await
+                            .unwrap();
+                        started.elapsed()
+                    },
+                    async {
+                        let result = client
+                            .call("session.get", scope(), params.clone())
+                            .await
+                            .unwrap();
+                        let elapsed = started.elapsed();
+                        assert_eq!(string(data(&to_json(result).unwrap()), "id"), id);
+                        elapsed
+                    },
+                    async {
+                        rename(n).await.unwrap();
+                        started.elapsed()
+                    },
+                    async {
+                        client
+                            .call(
+                                "usage.dashboard",
+                                Scope::Machine,
+                                from_json(parse_json(r#"{"payload":{}}"#).unwrap()),
+                            )
+                            .await
+                            .unwrap();
+                        started.elapsed()
+                    },
+                );
+                for (times, elapsed) in samples.iter_mut().zip([health, read, write, dashboard]) {
+                    times.push(elapsed.as_micros());
+                }
+            }
+            let mut count = 0;
+            while let Some(item) = replay.next().await.unwrap() {
+                let value = to_json(item).unwrap();
+                if string(&value, "type") == "session.renamed" {
+                    check_rename(&value, &id, &format!("pressure-{count:03}"));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, history);
+            assert!(replay.cursor().is_some());
+            for n in 0..history + rounds {
+                let item = slow.next().await.unwrap().unwrap();
+                check_rename(&to_json(item).unwrap(), &id, &format!("pressure-{n:03}"));
+            }
+            samples
+        })
+        .await
+        .expect("managed pressure stalled");
+        client.shutdown().await.unwrap();
+        stop(runtime);
+        (client.pid(), samples)
+    }
+
+    #[compio::test]
+    async fn held_live_and_replay_consumers_preserve_order_during_concurrent_calls() {
+        let (_, samples) = held_readers(65, 2).await;
+        assert!(samples.iter().all(|values| values.len() == 2));
+    }
+
+    #[compio::test]
+    #[ignore = "release latency during unconsumed replay, live delivery, writes and analytics"]
+    async fn managed_recovery_pressure() {
+        let (pid, samples) = held_readers(96, 32).await;
+        for (kind, mut times) in ["health", "get", "rename", "dashboard"]
+            .into_iter()
+            .zip(samples)
+        {
+            times.sort_unstable();
+            let p = |pct: usize| times[(pct * times.len()).div_ceil(100) - 1];
+            eprintln!(
+                "managed_pressure_us pid={} kind={kind} count={} p50={} p95={} p99={} max={}",
+                pid,
+                times.len(),
+                p(50),
+                p(95),
+                p(99),
+                p(100)
+            );
+            if kind == "rename" {
+                assert!(p(95) <= 50_000);
+            }
+        }
+    }
+
     #[compio::test]
     async fn restarted_runtime_recovers_session_events_after_the_saved_cursor() {
         use prost::Message;
@@ -1854,6 +1999,8 @@ mod store_path {
         let project = directory.0.join("project");
         std::fs::create_dir_all(&project).unwrap();
         let (runtime, url, password, _) = service(&directory, "local");
+        let registration = directory.registration("local");
+        let stale = ycoding_client::Endpoint::registered(&registration).unwrap();
         let session = create_session(&url, &password, &project).await;
         let scope = support::session_scope(&session);
         let mut live = client(&url, &password).await;
@@ -1913,6 +2060,20 @@ mod store_path {
         stop(runtime);
 
         let (runtime, url, password, _) = service(&directory, "local");
+        let reachable = std::time::Instant::now();
+        assert!(matches!(
+            ycoding_client::Client::connect(stale).await,
+            Err(ycoding_client::Error::IdentityMismatch)
+        ));
+        let replacement = ycoding_client::Client::connect(
+            ycoding_client::Endpoint::registered(&registration).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replacement.pid(), runtime.child.id());
+        assert!(replacement.supports_tracks());
+        let handshake = reachable.elapsed();
+        let mut current = replacement.subscribe_session(&session).await.unwrap();
         let mut restored = client(&url, &password).await;
         let cursor = positions[0].1;
         let request = restored
@@ -1958,6 +2119,40 @@ mod store_path {
                 .count(),
             1
         );
+        let replayed = reachable.elapsed();
+        let _: v5::SessionRenameResult = support::wire::ask(
+            &mut restored,
+            "session.rename",
+            support::session_scope(&session),
+            v5::SessionRenameRequest {
+                params: v5::SessionRenameRequestParams {
+                    session_id: support::text(&session),
+                },
+                payload: v5::SessionRenameRequestPayload {
+                    title: support::text("after-restart"),
+                },
+            },
+        )
+        .await;
+        let event = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), current.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let delivered = reachable.elapsed();
+        check_rename(
+            &ycoding_client::to_json(event).unwrap(),
+            &session,
+            "after-restart",
+        );
+        eprintln!(
+            "managed_restart_us pid={} handshake={} replay={} live={}",
+            runtime.child.id(),
+            handshake.as_micros(),
+            replayed.as_micros(),
+            delivered.as_micros()
+        );
+        replacement.shutdown().await.unwrap();
         stop(runtime);
     }
 

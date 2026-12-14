@@ -13,6 +13,7 @@ pub use boundary::{Direction, Incoming, Prepared};
 const TINY_PONG_HEADROOM: usize = 0;
 const TINY_PING_HEADROOM: usize = 1;
 const TINY_DATA_HEADROOM: usize = 2;
+const DATA_TURNS: [u8; 14] = [1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -216,6 +217,7 @@ pub struct Connection {
     bulk_rotation: Option<String>,
     event_weight: u8,
     track_rotations: [Option<String>; 4],
+    data_turn: usize,
     transfer_abort_enabled: bool,
     transfer_abort: bool,
 }
@@ -1562,6 +1564,7 @@ impl Connection {
             bulk_rotation: None,
             event_weight: 0,
             track_rotations: [None, None, None, None],
+            data_turn: 0,
             transfer_abort_enabled: false,
             transfer_abort: false,
         })
@@ -1994,6 +1997,7 @@ impl Connection {
             && (1..=3).contains(&priority)
         {
             self.track_rotations[priority as usize] = Some(tid.to_owned());
+            self.data_turn = (self.data_turn + 1) % DATA_TURNS.len();
         }
         if let Some(v5::frame::Body::StreamEnd(end)) = &frame.body
             && let Some(subscription) = self.sending_subscriptions.remove(&end.subscription_id)
@@ -3969,7 +3973,8 @@ impl Connection {
     }
 
     fn select_tracks(&self) -> Option<(usize, usize)> {
-        for priority in 1u8..=3u8 {
+        let preferred = DATA_TURNS[self.data_turn];
+        for priority in std::iter::once(preferred).chain((1..=3).filter(|p| *p != preferred)) {
             let classes: &[usize] = if priority == 3 { &[0, 2] } else { &[1] };
             let mut heads: BTreeMap<&str, (u64, usize, usize)> = BTreeMap::new();
             for &class in classes {
@@ -4631,6 +4636,7 @@ impl Connection {
         self.track_send.clear();
         self.track_receive.clear();
         self.track_rotations = [None, None, None, None];
+        self.data_turn = 0;
         decisions.push(Decision::Closed(Close {
             code,
             category: error,
