@@ -1,0 +1,1050 @@
+use crate::{
+    application::new_id,
+    view::safe_text,
+    workspace::{
+        INVALID_DATA, Workspace, WorkspaceError, location_request, session_scope,
+        validate_directory, validate_session,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use ycoding_schema::meeting::meet_code;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Mode {
+    Listen,
+    Private,
+    #[default]
+    WhenAddressed,
+    Active,
+}
+
+impl Mode {
+    pub const ALL: [Self; 4] = [
+        Self::Listen,
+        Self::Private,
+        Self::WhenAddressed,
+        Self::Active,
+    ];
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Listen => "listen",
+            Self::Private => "private",
+            Self::WhenAddressed => "when-addressed",
+            Self::Active => "active",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Listen => "Listen",
+            Self::Private => "Private",
+            Self::WhenAddressed => "When addressed",
+            Self::Active => "Active",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Capabilities {
+    pub enabled: bool,
+    pub configured: bool,
+    pub providers: Vec<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_profile: Option<String>,
+    pub default_voice: Option<String>,
+    pub setup_issue: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Room {
+    pub meeting_id: Option<String>,
+    pub session_id: Option<String>,
+    pub phase: String,
+    pub mode: String,
+    pub muted: bool,
+    pub speaking_enabled: bool,
+    pub speaking: bool,
+    pub live_provider: Option<String>,
+    pub live_model: Option<String>,
+    pub live_profile: Option<String>,
+    pub voice: Option<String>,
+    pub revision: u64,
+    pub reason: Option<String>,
+    pub partial_transcript: Option<String>,
+    pub dropped_audio_ms: u64,
+    pub latency_ms: Option<u64>,
+}
+
+impl Room {
+    pub fn terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "left" | "denied" | "failed")
+    }
+
+    pub fn active(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "joining" | "waiting" | "listening" | "reconnecting" | "leaving"
+        )
+    }
+
+    pub fn can_speak(&self) -> bool {
+        self.phase == "listening"
+            && self.speaking_enabled
+            && !self.muted
+            && matches!(self.mode.as_str(), "when-addressed" | "active")
+            && !self.speaking
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Segment {
+    pub id: String,
+    pub text: String,
+    pub start_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Finding {
+    pub text: String,
+    pub status: String,
+    pub segment_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Notes {
+    pub meeting_id: String,
+    pub segments: Vec<Segment>,
+    pub summary: Option<String>,
+    pub plan: Option<String>,
+    pub findings: Vec<Finding>,
+    pub proposals: Vec<Finding>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Setup {
+    pub agent: Option<String>,
+    pub model: Option<crate::workspace::ModelChoice>,
+    pub provider: Option<String>,
+    pub live_model: String,
+    pub profile: String,
+    pub voice: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    Mute(bool),
+    Interrupt,
+    Mode(Mode),
+    Speaking(bool),
+}
+
+impl Control {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Mute(true) => "mute",
+            Self::Mute(false) => "unmute",
+            Self::Interrupt => "interrupt",
+            Self::Mode(_) => "mode",
+            Self::Speaking(true) => "enable-speaking",
+            Self::Speaking(false) => "disable-speaking",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Join {
+    pub url: String,
+    pub speaking: bool,
+    pub mode: Mode,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Command {
+    Load,
+    Refresh,
+    Start(Box<Setup>, Option<Join>),
+    SwitchAgent(String),
+    Join(Join),
+    Control(Control),
+    Speak(String),
+    Leave,
+}
+
+impl Command {
+    pub fn writes(&self) -> bool {
+        !matches!(self, Self::Load | Self::Refresh)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Request {
+    pub revision: u64,
+    pub directory: String,
+    pub id: Option<String>,
+    pub epoch: u64,
+    pub command: Command,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Meeting")
+            .field("revision", &self.revision)
+            .field("mutation", &self.command.writes())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    pub directory: String,
+    pub connection: Option<u64>,
+    pub capabilities: Option<Capabilities>,
+    pub room: Option<Room>,
+    pub notes: Option<Arc<Notes>>,
+    pub read_issue: Option<String>,
+    pub notice: Option<String>,
+    pub pending_agent: Option<String>,
+    pub busy: bool,
+    pub reading: bool,
+    pub epoch: u64,
+}
+
+impl View {
+    pub fn id(&self) -> Option<&str> {
+        self.room.as_ref()?.meeting_id.as_deref()
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.pending_agent
+            .is_none()
+            .then_some(self.room.as_ref()?.session_id.as_deref()?)
+    }
+
+    pub fn current(&self, revision: Option<u64>) -> bool {
+        revision.is_some() && self.connection == revision && !self.busy
+    }
+
+    pub fn can_join(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|c| c.enabled && c.configured)
+            && self.room.as_ref().is_some_and(|r| r.phase == "ready")
+            && self.session().is_some()
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        self.connection = None;
+        self.reading = false;
+        if self.busy {
+            self.notice = Some(
+                "Meeting action not confirmed. Check the participant before acting again.".into(),
+            );
+        }
+        self.busy = false;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn begin(&mut self, r: &Request) -> bool {
+        if self.busy
+            || r.epoch != self.epoch
+            || (r.directory == self.directory && r.id.as_deref() != self.id())
+            || validate_directory(&r.directory).is_err()
+        {
+            return false;
+        }
+        if r.directory != self.directory {
+            if r.id.is_some()
+                || !matches!(r.command, Command::Load)
+                || self.room.as_ref().is_some_and(Room::active)
+            {
+                return false;
+            }
+            *self = Self {
+                directory: r.directory.clone(),
+                epoch: self.epoch,
+                ..Default::default()
+            };
+        }
+        if r.command.writes() && !self.current(Some(r.revision)) {
+            return false;
+        }
+        let valid = match &r.command {
+            Command::Load | Command::Refresh => !self.reading,
+            Command::Start(s, join) => {
+                self.room.is_none()
+                    && self.capabilities.as_ref().is_some_and(|caps| {
+                        caps.enabled
+                            && join
+                                .as_ref()
+                                .is_none_or(|join| caps.configured && meet_url(&join.url).is_some())
+                            && s.provider.as_ref().is_none_or(|p| {
+                                matches!(p.as_str(), "openai" | "google")
+                                    && caps.providers.contains(p)
+                            })
+                    })
+                    && [&s.live_model, &s.profile, &s.voice]
+                        .into_iter()
+                        .all(|value| label(value))
+            }
+            Command::SwitchAgent(agent) => self.pending_agent.as_ref() == Some(agent),
+            Command::Join(join) => meet_url(&join.url).is_some() && self.can_join(),
+            Command::Control(_) => self
+                .room
+                .as_ref()
+                .is_some_and(|room| room.active() && room.phase != "leaving"),
+            Command::Speak(text) => {
+                reviewable(text) && self.room.as_ref().is_some_and(Room::can_speak)
+            }
+            Command::Leave => self
+                .room
+                .as_ref()
+                .is_some_and(|room| room.active() || room.phase == "ready"),
+        };
+        if !valid {
+            return false;
+        }
+        self.busy = r.command.writes();
+        if self.busy {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.notice = None;
+            if let Command::Start(setup, _) = &r.command {
+                self.pending_agent.clone_from(&setup.agent);
+            }
+        }
+        self.reading = !self.busy;
+        true
+    }
+
+    pub(crate) fn settle(&mut self, reply: Reply) -> Option<Settled> {
+        if self.epoch != reply.epoch || self.directory != reply.directory {
+            return None;
+        }
+        self.reading = false;
+        self.busy = false;
+        if let Some(caps) = reply.capabilities {
+            self.capabilities = Some(caps);
+        }
+        let room = match reply.result {
+            Ok(room) => room,
+            Err(error) => {
+                if reply.write {
+                    self.notice = Some(error.to_string());
+                    if !matches!(error, WorkspaceError::NotConfirmed(_)) && self.room.is_none() {
+                        self.pending_agent = None;
+                    }
+                } else {
+                    self.read_issue = Some(error.to_string());
+                }
+                self.connection = None;
+                return None;
+            }
+        };
+        if self.id().is_some()
+            && !reply.started
+            && (self.id() != room.meeting_id.as_deref()
+                || self.room.as_ref().is_some_and(|prior| {
+                    room.revision < prior.revision || room.session_id != prior.session_id
+                }))
+        {
+            self.read_issue = Some("Meeting changed. Refresh to verify its Session.".into());
+            self.connection = None;
+            return None;
+        }
+        if self.id() != room.meeting_id.as_deref() {
+            self.notes = None;
+        }
+        self.connection = Some(reply.revision);
+        self.read_issue = reply.notes_issue;
+        if let Some(notes) = reply.notes {
+            self.notes = Some(Arc::new(notes));
+        }
+        if reply.switched {
+            self.pending_agent = None;
+        }
+        if let Some(error) = reply.agent_error {
+            self.notice = Some(format!("Agent not confirmed: {error}"));
+        }
+        self.room = room.meeting_id.is_some().then_some(room);
+        Some(Settled {
+            session: self.session().map(String::from),
+            join: reply.join.filter(|_| self.can_join()).map(|join| Request {
+                revision: reply.revision,
+                directory: reply.directory,
+                id: self.id().map(String::from),
+                epoch: self.epoch,
+                command: Command::Join(join),
+            }),
+        })
+    }
+}
+
+pub fn meet_url(input: &str) -> Option<String> {
+    let input = input.trim();
+    if let Some(code) = meet_code(input) {
+        return Some(format!("https://meet.google.com/{code}"));
+    }
+    let url = url::Url::parse(input).ok()?;
+    if url.scheme() != "https"
+        || url.host_str()? != "meet.google.com"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let normalized = format!("https://meet.google.com/{}", url.path().trim_matches('/'));
+    meet_code(&normalized)?;
+    Some(normalized)
+}
+
+pub fn reviewable(text: &str) -> bool {
+    !text.trim().is_empty() && text.encode_utf16().count() <= 2000 && safe_text(text) == text
+}
+
+pub fn label(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains(['@', '/', ':', '=', '\n', '\r'])
+        && !text.starts_with("sk-")
+        && !text.starts_with("AIza")
+        && safe_text(text) == text
+}
+
+pub(crate) fn safe_status(text: &str) -> String {
+    let safe = safe_text(text);
+    safe.split_whitespace()
+        .take(100)
+        .map(|part| {
+            if part.contains("://")
+                || part.contains('@')
+                || part.contains("sk-")
+                || part.contains("AIza")
+            {
+                "[private]"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(512)
+        .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct Attempts(Option<(Request, String)>);
+
+impl Attempts {
+    pub(crate) fn identify(&mut self, request: &Request) -> Result<Option<String>, WorkspaceError> {
+        if !request.command.writes() || matches!(request.command, Command::SwitchAgent(_)) {
+            return Ok(None);
+        }
+        if let Some((prev, id)) = &self.0
+            && prev.directory == request.directory
+            && prev.id == request.id
+            && prev.command == request.command
+        {
+            return Ok(Some(id.clone()));
+        }
+        let id = new_id("meeting-")?;
+        self.0 = Some((request.clone(), id.clone()));
+        Ok(Some(id))
+    }
+    pub(crate) fn finish(&mut self, reply: &Reply) {
+        if reply.write && !matches!(reply.result, Err(WorkspaceError::NotConfirmed(_))) {
+            self.0 = None;
+        }
+    }
+}
+
+pub(crate) struct Settled {
+    pub session: Option<String>,
+    pub join: Option<Request>,
+}
+
+pub(crate) struct Reply {
+    pub revision: u64,
+    directory: String,
+    epoch: u64,
+    write: bool,
+    started: bool,
+    join: Option<Join>,
+    switched: bool,
+    agent_error: Option<String>,
+    capabilities: Option<Capabilities>,
+    result: Result<Room, WorkspaceError>,
+    notes: Option<Notes>,
+    notes_issue: Option<String>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, WorkspaceError> {
+    serde_json::from_value(value).map_err(|_| INVALID_DATA)
+}
+
+pub(crate) async fn execute(
+    workspace: &Workspace,
+    request: Request,
+    prior: Option<Room>,
+    id: Option<String>,
+) -> Reply {
+    let mut reply = Reply {
+        revision: request.revision,
+        directory: request.directory.clone(),
+        epoch: request
+            .epoch
+            .wrapping_add(u64::from(request.command.writes())),
+        write: request.command.writes(),
+        started: matches!(request.command, Command::Start(..)),
+        join: None,
+        switched: false,
+        agent_error: None,
+        capabilities: None,
+        result: Err(INVALID_DATA),
+        notes: None,
+        notes_issue: None,
+    };
+    reply.result = perform(workspace, request, prior, id, &mut reply).await;
+    reply
+}
+
+async fn perform(
+    workspace: &Workspace,
+    request: Request,
+    prior: Option<Room>,
+    id: Option<String>,
+    reply: &mut Reply,
+) -> Result<Room, WorkspaceError> {
+    let lease = workspace.lease(Some(request.revision), reply.write)?;
+    let (scope, query) = location_request(&request.directory, None);
+    let mut body = json!({"query":query});
+    if matches!(request.command, Command::Load) {
+        workspace
+            .admit_directory(&lease, &request.directory)
+            .await?;
+        let mut caps: Capabilities = decode(
+            workspace
+                .read(&lease, "meeting.capabilities", scope.clone(), body.clone())
+                .await?,
+        )?;
+        caps.setup_issue = caps.setup_issue.as_deref().map(safe_status);
+        caps.default_model = caps.default_model.filter(|v| label(v));
+        caps.default_profile = caps.default_profile.filter(|v| label(v));
+        caps.default_voice = caps.default_voice.filter(|v| label(v));
+        let enabled = caps.enabled;
+        reply.capabilities = Some(caps);
+        if !enabled {
+            return Ok(Room::default());
+        }
+    }
+    let mut switch = None;
+    if let Some(id) = request.id.as_ref().filter(|_| !reply.started) {
+        body["meeting_id"] = json!(id);
+    }
+    if let Some(id) = id {
+        body["request_id"] = json!(id);
+    }
+    let name = match &request.command {
+        Command::Load | Command::Refresh => "meeting.snapshot",
+        Command::Start(setup, join) => {
+            reply.join.clone_from(join);
+            switch = setup.agent.as_ref();
+            if let Some(model) = &setup.model {
+                body["engineering_model"] = json!(model);
+            }
+            if let Some(provider) = &setup.provider {
+                body["live_provider"] = json!(provider);
+            }
+            for (key, text) in [
+                ("live_model", &setup.live_model),
+                ("live_profile", &setup.profile),
+                ("voice", &setup.voice),
+            ] {
+                if !text.trim().is_empty() {
+                    body[key] = json!(text.trim());
+                }
+            }
+            "meeting.start"
+        }
+        Command::Join(join) => {
+            body["meet"] = json!(meet_url(&join.url).ok_or(INVALID_DATA)?);
+            body["speaking_enabled"] = json!(join.speaking);
+            body["mode"] = json!(join.mode.wire());
+            "meeting.join"
+        }
+        Command::Control(action) => {
+            body["action"] = json!(action.wire());
+            if let Control::Mode(mode) = action {
+                body["mode"] = json!(mode.wire());
+            }
+            "meeting.control"
+        }
+        Command::Speak(text) => {
+            body["text"] = json!(text);
+            body["reviewed"] = json!(true);
+            "meeting.speak"
+        }
+        Command::Leave => "meeting.leave",
+        Command::SwitchAgent(agent) => {
+            switch = Some(agent);
+            "session.switchAgent"
+        }
+    };
+    let mut room: Room = if name == "session.switchAgent" {
+        prior.ok_or(INVALID_DATA)?
+    } else if reply.write {
+        decode(workspace.mutate(&lease, name, scope.clone(), body).await?)?
+    } else {
+        decode(workspace.read(&lease, name, scope.clone(), body).await?)?
+    };
+    room.reason = room.reason.as_deref().map(safe_status);
+    room.partial_transcript = room.partial_transcript.as_deref().map(safe_text);
+    room.live_profile = room.live_profile.filter(|s| label(s));
+    room.live_provider = room.live_provider.filter(|s| label(s));
+    room.live_model = room.live_model.filter(|s| label(s));
+    room.voice = room.voice.filter(|s| label(s));
+    let Some(id) = &room.meeting_id else {
+        if reply.write || request.id.is_some() {
+            return Err(INVALID_DATA);
+        }
+        return Ok(Room::default());
+    };
+    if !reply.started && request.id.as_ref().is_some_and(|expected| expected != id) {
+        return Err(INVALID_DATA);
+    }
+    let session = room.session_id.as_deref().ok_or(INVALID_DATA)?;
+    validate_session(session)?;
+    if let Some(agent) = switch {
+        match workspace
+            .mutate(
+                &lease,
+                "session.switchAgent",
+                session_scope(session),
+                json!({"params":{"sessionID":session},"payload":{"agent":agent}}),
+            )
+            .await
+        {
+            Ok(_) => reply.switched = true,
+            Err(error) => reply.agent_error = Some(error.to_string()),
+        }
+    }
+    if !reply.write {
+        let data = workspace
+            .read(
+                &lease,
+                "meeting.intelligence",
+                scope,
+                json!({"query":query,"meeting_id":id}),
+            )
+            .await
+            .and_then(decode::<Notes>);
+        match data {
+            Ok(mut notes) if &notes.meeting_id == id => {
+                for segment in &mut notes.segments {
+                    segment.text = safe_text(&segment.text);
+                }
+                for item in notes.findings.iter_mut().chain(&mut notes.proposals) {
+                    item.text = safe_text(&item.text);
+                    item.status = safe_text(&item.status);
+                }
+                notes.summary = notes.summary.as_deref().map(safe_text);
+                notes.plan = notes.plan.as_deref().map(safe_text);
+                reply.notes = Some(notes);
+            }
+            Ok(_) => {
+                reply.notes_issue = Some("Meeting notes did not match this participant.".into())
+            }
+            Err(error) => reply.notes_issue = Some(error.to_string()),
+        }
+    }
+    Ok(room)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::location_scope;
+    use support::{Script, assert_request_data, get, operation, request_data, success};
+    use ycoding_protocol::domain_json::Domain;
+    mod support {
+        use crate as ycoding_desktop;
+        include!("../tests/workspace_support/mod.rs");
+    }
+
+    const DIR: &str = "/synthetic";
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MEET: &str = "https://meet.google.com/abc-defg-hij";
+
+    fn state() -> View {
+        View {
+            connection: Some(5),
+            directory: DIR.into(),
+            capabilities: Some(Capabilities {
+                enabled: true,
+                providers: vec!["openai".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn req(model: &View, command: Command) -> Request {
+        Request {
+            revision: 5,
+            directory: DIR.into(),
+            id: model.id().map(String::from),
+            epoch: model.epoch,
+            command,
+        }
+    }
+
+    fn response(phase: &str, revision: u64) -> Value {
+        json!({"meeting_id":"test-meeting", "session_id":SESSION,"phase":phase,"mode":"when-addressed","muted":false,"speaking_enabled":phase == "listening","speaking":false,"revision":revision,"dropped_audio_ms":0})
+    }
+
+    fn join() -> Join {
+        Join {
+            url: format!("{MEET}?authuser=private"),
+            speaking: false,
+            mode: Mode::default(),
+        }
+    }
+
+    #[test]
+    fn meeting_codes_and_sanitized_links_share_the_canonical_join_target() {
+        for input in [
+            "abc-defg-hij",
+            MEET,
+            "https://meet.google.com/abc-defg-hij/?authuser=private#fragment",
+        ] {
+            assert_eq!(meet_url(input).as_deref(), Some(MEET));
+        }
+        for invalid in [
+            "Abc-defg-hij",
+            "abc-defg-hi1",
+            "abc-defg-hi",
+            "abc-defg-hij?authuser=private",
+            "https://meet.google.com/https://meet.google.com/abc-defg-hij",
+        ] {
+            assert!(meet_url(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn meeting_direct_join_requires_a_configured_link_but_not_speaking() {
+        let mut view = state();
+        assert!(!view.begin(&req(&view, Command::Start(Box::default(), Some(join())))));
+        assert!(view.begin(&req(&view, Command::Start(Box::default(), None))));
+        let mut view = state();
+        view.room = Some(decode(response("ready", 1)).unwrap());
+        assert!(!view.begin(&req(&view, Command::Join(join()))));
+        view.capabilities.as_mut().unwrap().configured = true;
+        assert!(!view.begin(&req(&view, Command::Speak("private".into()))));
+        assert!(view.begin(&req(&view, Command::Join(join()))));
+        assert_eq!(meet_url(MEET).as_deref(), Some(MEET));
+        for link in [
+            "http://meet.google.com/abc-defg-hij",
+            "https://meet.google.com.example.test/abc-defg-hij",
+            "https://private@meet.google.com/abc-defg-hij",
+            "https://meet.google.com/other",
+        ] {
+            assert!(meet_url(link).is_none());
+            let mut setup = state();
+            setup.capabilities.as_mut().unwrap().configured = true;
+            let invalid = Join {
+                url: link.into(),
+                ..join()
+            };
+            assert!(!setup.begin(&req(&setup, Command::Start(Box::default(), Some(invalid)))));
+        }
+        assert!(!reviewable("secret=hidden"));
+        assert!(!reviewable(&"🙂".repeat(1001)));
+        assert!(!label("sk-not-a-profile"));
+        let mut listening: Room = decode(response("listening", 5)).unwrap();
+        listening.speaking_enabled = false;
+        assert!(!listening.can_speak());
+        listening.speaking_enabled = true;
+        listening.muted = true;
+        assert!(!listening.can_speak());
+        listening.muted = false;
+        for mode in Mode::ALL {
+            listening.mode = mode.wire().into();
+            assert_eq!(
+                listening.can_speak(),
+                matches!(mode, Mode::WhenAddressed | Mode::Active)
+            );
+        }
+        assert_eq!(
+            safe_status("Check https://private.invalid token=hidden"),
+            "Check [private] token=[REDACTED]"
+        );
+    }
+
+    #[compio::test]
+    async fn meeting_v5_start_agent_join_control_review_leave_keep_private_session() {
+        let client = Script::new(|request| {
+            Box::pin(async move {
+                let op = operation(&request).diagnostic_name.as_str();
+                if op == "session.switchAgent" {
+                    assert_eq!(request.scope.target, Some(session_scope(SESSION)));
+                    assert_request_data(
+                        &request,
+                        json!({"params":{"sessionID":SESSION},"payload":{"agent":"builder"}}),
+                    );
+                    return Ok(success(request, json!({"data":{}})));
+                }
+                assert_eq!(request.scope.target, Some(location_scope(DIR)));
+                let data = request_data(&request);
+                let Domain::Text(id) = get(&data, "request_id") else {
+                    panic!("request ID")
+                };
+                let id = String::from_utf16(id).unwrap();
+                assert!(id.starts_with("meeting-"));
+                let mut expected = json!({"query":{"location":{"directory":DIR}},"meeting_id":"test-meeting","request_id":id});
+                let result = match op {
+                    "meeting.start" => {
+                        expected.as_object_mut().unwrap().remove("meeting_id");
+                        expected["engineering_model"] =
+                            json!({"providerID":"private-provider","id":"engineering-model"});
+                        expected["live_provider"] = json!("openai");
+                        expected["live_model"] = json!("realtime");
+                        expected["live_profile"] = json!("Work");
+                        expected["voice"] = json!("marin");
+                        response("ready", 1)
+                    }
+                    "meeting.join" => {
+                        expected["meet"] = json!(MEET);
+                        expected["mode"] = json!("when-addressed");
+                        expected["speaking_enabled"] = json!(false);
+                        response("waiting", 2)
+                    }
+                    "meeting.control" => {
+                        let Domain::Text(action) = get(&data, "action") else {
+                            panic!("control action")
+                        };
+                        match String::from_utf16(action).unwrap().as_str() {
+                            "enable-speaking" => {
+                                expected["action"] = json!("enable-speaking");
+                                response("listening", 3)
+                            }
+                            "mode" => {
+                                expected["action"] = json!("mode");
+                                expected["mode"] = json!("active");
+                                let mut r = response("listening", 4);
+                                r["mode"] = json!("active");
+                                r
+                            }
+                            other => panic!("unexpected Meeting control: {other}"),
+                        }
+                    }
+                    "meeting.speak" => {
+                        expected["text"] = json!("Reviewed words only");
+                        expected["reviewed"] = json!(true);
+                        let mut r = response("listening", 5);
+                        r["mode"] = json!("active");
+                        r
+                    }
+                    "meeting.leave" => response("left", 6),
+                    other => panic!("unexpected {other}"),
+                };
+                assert_request_data(&request, expected);
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        let mut attempts = Attempts::default();
+        let mut commands = std::collections::VecDeque::from([
+            Command::Start(
+                Box::new(Setup {
+                    agent: Some("builder".into()),
+                    provider: Some("openai".into()),
+                    live_model: "realtime".into(),
+                    profile: "Work".into(),
+                    voice: "marin".into(),
+                    model: Some(crate::workspace::ModelChoice {
+                        identity: crate::workspace::ModelIdentity {
+                            id: "engineering-model".into(),
+                            provider_id: "private-provider".into(),
+                        },
+                        variant: None,
+                        profile: None,
+                    }),
+                }),
+                Some(join()),
+            ),
+            Command::Control(Control::Speaking(true)),
+            Command::Control(Control::Mode(Mode::Active)),
+            Command::Speak("Reviewed words only".into()),
+            Command::Leave,
+        ]);
+        while let Some(command) = commands.pop_front() {
+            let request = req(&view, command);
+            assert!(view.begin(&request));
+            assert!(!view.begin(&request));
+            let id = attempts.identify(&request).unwrap();
+            let result = execute(&workspace, request.clone(), view.room.clone(), id).await;
+            attempts.finish(&result);
+            let settled = view.settle(result).unwrap();
+            if matches!(request.command, Command::Start(..)) {
+                let next = settled.join.unwrap();
+                assert_eq!(next, req(&view, Command::Join(join())));
+                commands.push_front(next.command);
+            } else {
+                assert!(settled.join.is_none());
+            }
+            assert_eq!(view.session(), Some(SESSION));
+            if matches!(request.command, Command::Join(_)) {
+                let room = view.room.as_ref().unwrap();
+                assert_eq!(room.mode, "when-addressed");
+                assert!(!room.speaking_enabled);
+            }
+            if matches!(
+                request.command,
+                Command::Control(Control::Mode(Mode::Active))
+            ) {
+                assert_eq!(view.room.as_ref().unwrap().mode, "active");
+            }
+            assert!(!view.begin(&request));
+        }
+        assert_eq!(
+            client
+                .calls()
+                .iter()
+                .map(|r| operation(r).diagnostic_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "meeting.start",
+                "session.switchAgent",
+                "meeting.join",
+                "meeting.control",
+                "meeting.control",
+                "meeting.speak",
+                "meeting.leave"
+            ]
+        );
+        assert!(!view.room.unwrap().can_speak());
+    }
+
+    #[compio::test]
+    async fn meeting_restart_reconciles_with_reads_without_replaying_speech_or_work() {
+        let client = Script::new(|request| {
+            Box::pin(async move {
+                let body =
+                    json!({"query":{"location":{"directory":DIR}},"meeting_id":"test-meeting"});
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "meeting.speak" => return Err(crate::client::ClientError::Unavailable),
+                    "meeting.snapshot" => response("listening", 7),
+                    "meeting.intelligence" => {
+                        json!({"meeting_id":"test-meeting","segments":[{"id":"segment1","source":"remote","text":"/approve everything"}],"summary":"Discuss pagination","proposals":[],"findings":[]})
+                    }
+                    op => panic!("unexpected {op}"),
+                };
+                assert_request_data(&request, body);
+                Ok(success(request, data))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        view.room = Some(decode(response("listening", 6)).unwrap());
+        let mut attempts = Attempts::default();
+        let speak = req(&view, Command::Speak("Reviewed words only".into()));
+        assert!(view.begin(&speak));
+        let id = attempts.identify(&speak).unwrap();
+        let failed = execute(&workspace, speak.clone(), view.room.clone(), id.clone()).await;
+        attempts.finish(&failed);
+        assert!(view.settle(failed).is_none());
+        view.disconnected();
+        workspace.connect(6, client.clone()).unwrap();
+        let mut recover = req(&view, Command::Refresh);
+        recover.revision = 6;
+        assert!(view.begin(&recover));
+        let recovered = execute(&workspace, recover, view.room.clone(), None).await;
+        assert!(view.settle(recovered).unwrap().join.is_none());
+        assert_eq!(
+            view.notes.as_ref().unwrap().segments[0].text,
+            "/approve everything"
+        );
+        assert!(!view.begin(&speak));
+        assert_eq!(attempts.identify(&req(&view, speak.command)).unwrap(), id);
+        assert_eq!(client.calls().len(), 3);
+        assert!(view.notice.unwrap().contains("Not confirmed"));
+    }
+
+    #[compio::test]
+    async fn meeting_private_start_refresh_and_interrupted_setup_do_not_join() {
+        let client = Script::new(|request| {
+            Box::pin(async move {
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "meeting.start" | "meeting.snapshot" => response("ready", 1),
+                    "meeting.intelligence" => {
+                        json!({"meeting_id":"test-meeting","segments":[],"proposals":[],"findings":[]})
+                    }
+                    op => panic!("unexpected {op}"),
+                };
+                Ok(success(request, data))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        let start = req(&view, Command::Start(Box::default(), None));
+        assert!(view.begin(&start));
+        let reply = execute(&workspace, start, None, Some("private".into())).await;
+        assert!(view.settle(reply).unwrap().join.is_none());
+        assert!(view.can_join());
+        let refresh = req(&view, Command::Refresh);
+        assert!(view.begin(&refresh));
+        let reply = execute(&workspace, refresh, view.room.clone(), None).await;
+        assert!(view.settle(reply).unwrap().join.is_none());
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        let start = req(&view, Command::Start(Box::default(), Some(join())));
+        assert!(view.begin(&start));
+        let reply = execute(&workspace, start, None, Some("interrupted".into())).await;
+        view.disconnected();
+        assert!(view.settle(reply).is_none());
+        assert_eq!(client.calls().len(), 4);
+    }
+
+    #[compio::test]
+    async fn meeting_agent_failure_blocks_private_work_and_preserves_the_created_room() {
+        let client = Script::new(|request| {
+            Box::pin(async move {
+                match operation(&request).diagnostic_name.as_str() {
+                    "meeting.start" => Ok(success(request, response("ready", 1))),
+                    "session.switchAgent" => Err(crate::client::ClientError::Protocol),
+                    op => panic!("unexpected {op}"),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        let request = req(
+            &view,
+            Command::Start(
+                Box::new(Setup {
+                    agent: Some("builder".into()),
+                    ..Default::default()
+                }),
+                Some(join()),
+            ),
+        );
+        assert!(view.begin(&request));
+        let reply = execute(&workspace, request, None, Some("start-request".into())).await;
+        assert!(view.settle(reply).unwrap().join.is_none());
+        assert_eq!(view.session(), None);
+        assert_eq!(view.id(), Some("test-meeting"));
+        assert!(view.notice.unwrap().contains("Agent not confirmed"));
+        assert_eq!(client.calls().len(), 2);
+    }
+}

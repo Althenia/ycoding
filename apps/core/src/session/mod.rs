@@ -96,6 +96,7 @@ pub mod usage_accounting;
 pub mod usage_activity;
 pub mod usage_attribution;
 pub mod usage_read;
+pub mod voice;
 pub mod workspace_view;
 
 use ycoding_schema::LosslessString;

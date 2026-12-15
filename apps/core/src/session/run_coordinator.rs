@@ -75,8 +75,21 @@ pub type Outcome = Result<(), Error>;
 pub type RunFuture = Pin<Box<dyn Future<Output = Outcome> + Send + 'static>>;
 
 #[derive(Clone)]
-pub struct Cancellation(watch::Receiver<Option<InterruptReason>>);
+pub struct Cancellation(watch::Receiver<Option<InterruptReason>>, Admission);
+
+type Admission = Arc<maitake_sync::Mutex<Option<super::voice::Turn>>>;
+pub(super) type AdmissionGuard =
+    maitake_sync::OwnedMutexGuard<Option<super::voice::Turn>, maitake_sync::blocking::DefaultMutex>;
+pub(super) struct VoiceAdmission {
+    generation: u64,
+    pub(super) turn: AdmissionGuard,
+}
+
 impl Cancellation {
+    pub(super) async fn voice_turn(&self) -> AdmissionGuard {
+        self.1.clone().lock_owned().await
+    }
+
     pub async fn cancelled(&mut self) -> InterruptReason {
         loop {
             if let Some(reason) = *self.0.borrow_and_update() {
@@ -121,10 +134,10 @@ struct Entry {
     settling: bool,
     pending_wake: bool,
     turn: Option<Turn>,
+    admission: Admission,
 }
 struct Turn {
     id: session_message::Id,
-    admission: Arc<maitake_sync::Mutex<()>>,
     wake: bool,
 }
 struct Transition {
@@ -531,8 +544,7 @@ impl Coordinator {
         &self,
         id: &session::Id,
         turn: &session_message::Id,
-    ) -> Result<maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex>, Error>
-    {
+    ) -> Result<AdmissionGuard, Error> {
         let lock = {
             let state = self
                 .0
@@ -540,12 +552,95 @@ impl Coordinator {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             exact_turn(&state, id, turn)
-                .and_then(|entry| entry.turn.as_ref())
                 .ok_or(stale_turn())?
                 .admission
                 .clone()
         };
         Ok(lock.lock_owned().await)
+    }
+
+    pub(super) async fn voice_admission(
+        &self,
+        id: &session::Id,
+    ) -> Result<(TransitionGuard, Option<VoiceAdmission>), Error> {
+        let transition = self.transition(id).await?;
+        let (generation, admission) = {
+            let state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(entry) = state.entries.get(id) else {
+                return Ok((transition, None));
+            };
+            (entry.generation, entry.admission.clone())
+        };
+        let guard = admission.lock_owned().await;
+        let state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.closed
+            || !state.entries.get(id).is_some_and(|entry| {
+                entry.generation == generation
+                    && entry.turn.is_none()
+                    && !entry.stopping
+                    && !entry.settling
+            })
+        {
+            return Err(stale_turn());
+        }
+        Ok((
+            transition,
+            Some(VoiceAdmission {
+                generation,
+                turn: guard,
+            }),
+        ))
+    }
+
+    pub(super) fn interrupt_voice_turn(
+        &self,
+        transition: &TransitionGuard,
+        admission: &VoiceAdmission,
+        target: &super::voice::Receipt,
+        on_stop: impl FnOnce(&session::Id),
+    ) -> Result<RunFuture, Error> {
+        let id = &transition._reservation.id;
+        let receiver = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.closed
+                || !state.entries.get(id).is_some_and(|entry| {
+                    entry.generation == admission.generation
+                        && entry.turn.is_none()
+                        && !entry.stopping
+                        && !entry.settling
+                })
+                || !admission
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.matches(target))
+            {
+                return Err(stale_turn());
+            }
+            on_stop(id);
+            stop(&mut state, id, InterruptReason::Superseded)
+                .ok_or(stale_turn())?
+                .done
+                .subscribe()
+        };
+        Ok(Box::pin(async move {
+            match wait(receiver).await {
+                Err(Error::Interrupted(InterruptReason::Superseded)) => Ok(()),
+                Ok(()) => Err(stale_turn()),
+                Err(error) => Err(error),
+            }
+        }))
     }
 
     pub async fn interrupt(&self, id: &session::Id, reason: InterruptReason) -> Outcome {
@@ -806,9 +901,7 @@ fn start(
     let done = waiters.pop().unwrap_or_else(|| watch::channel(None).0);
     let (cancel, cancellation) = watch::channel(None);
     let cancel_observer = cancel.subscribe();
-    let admission = turn
-        .as_ref()
-        .map(|_| Arc::new(maitake_sync::Mutex::new(())));
+    let admission: Admission = Arc::new(maitake_sync::Mutex::new(None));
     state.entries.insert(
         id.clone(),
         Entry {
@@ -819,14 +912,8 @@ fn start(
             stopping: false,
             settling: false,
             pending_wake: false,
-            turn: turn
-                .clone()
-                .zip(admission.clone())
-                .map(|(id, admission)| Turn {
-                    id,
-                    admission,
-                    wake: false,
-                }),
+            turn: turn.clone().map(|id| Turn { id, wake: false }),
+            admission: admission.clone(),
         },
     );
     inner.publish_active(state);
@@ -843,7 +930,7 @@ fn start(
     let future = async move {
         let mut owner = owner;
         owner.armed.store(true, Ordering::Release);
-        let mut cancellation = Cancellation(cancellation);
+        let mut cancellation = Cancellation(cancellation, admission.clone());
         let started = protect(async { drain.started(id.clone()).await }).await;
         let outcome = match started {
             Err(error) => Err(error),
@@ -859,10 +946,8 @@ fn start(
                         reason = cancellation.cancelled().fuse() => Err(Error::Interrupted(reason)),
                         outcome = protect(async { drain.drain(request).await }).fuse() => outcome,
                     };
-                    let guard = match &admission {
-                        Some(admission) => Some(admission.lock().await),
-                        None => None,
-                    };
+                    let mut guard = admission.lock().await;
+                    *guard = None;
                     let again = owner.inner.upgrade().is_some_and(|inner| {
                         let mut state = inner
                             .state
@@ -893,10 +978,8 @@ fn start(
                 }
             }
         };
-        let guard = match &admission {
-            Some(admission) => Some(admission.lock().await),
-            None => None,
-        };
+        let mut guard = admission.lock().await;
+        *guard = None;
         if let Some(inner) = owner.inner.upgrade()
             && let Some(entry) = inner
                 .state

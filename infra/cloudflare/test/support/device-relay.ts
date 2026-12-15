@@ -87,9 +87,7 @@ async function device(db: Database) {
       getAlarm: async () => alarm ?? null,
     },
   }
-  const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])
-  const { kty, crv, x, y } = await crypto.subtle.exportKey("jwk", key.publicKey)
-  const publicKey = JSON.stringify({ kty, crv, x, y })
+  const publicKey = JSON.stringify({ kty: "EC", crv: "P-256", x: "A".repeat(43), y: "A".repeat(43) })
   const env = {
     DEVICE_RELAY: {
       idFromName: () => id,
@@ -291,13 +289,13 @@ async function device(db: Database) {
         sockets.delete(socket)
         socket.readyState = WebSocket.CLOSED
       },
-      async disconnect(options: { readonly deviceStaysActive?: boolean } = {}) {
+      async disconnect(options: { readonly deviceStaysActive?: boolean; readonly wake?: boolean } = {}) {
         sockets.delete(socket)
         disconnected = true
         deviceActive = options.deviceStaysActive === true
         socket.readyState = WebSocket.CLOSED
         await adapter.webSocketClose(socket)
-        adapter = createRelay()
+        if (options.wake !== false) adapter = createRelay()
       },
     }
   }

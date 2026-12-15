@@ -88,6 +88,7 @@ impl Answer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Run {
     NewChat,
+    NewMeeting,
     Refresh,
     Show(Page),
     OpenSession(String),
@@ -552,6 +553,13 @@ pub fn actions(context: &Context<'_>) -> Vec<Action> {
     if let Some(owner) = owner {
         list.extend(owner.interactions.iter().cloned());
     }
+    list.push(action(
+        "new-meeting",
+        Group::Session,
+        "New Meeting",
+        "Google Meet participant window live private session",
+        Run::NewMeeting,
+    ));
     list.push(detailed(
         action(
             "toggle-animations",
@@ -813,6 +821,7 @@ pub enum SessionTool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    NewMeeting,
     Documentation,
     Intent(Box<crate::ui::Intent>),
     Palette,
@@ -859,6 +868,7 @@ impl Effect {
 pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
     use crate::ui::Intent;
     match run {
+        Run::NewMeeting => Some(Effect::NewMeeting),
         Run::NewChat => Some(Effect::Intent(Box::new(Intent::NewChat))),
         Run::Refresh => Some(Effect::Intent(Box::new(Intent::Refresh))),
         Run::Show(page) => Some(Effect::Intent(Box::new(Intent::Show(*page)))),

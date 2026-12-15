@@ -25,6 +25,7 @@ pub mod interaction;
 pub mod keyboard;
 pub(crate) mod live_overlay;
 pub mod management;
+pub mod meeting;
 pub mod members;
 mod model_picker;
 pub mod palette;
@@ -54,6 +55,8 @@ mod ui_state_tests;
 mod updates;
 pub mod usage;
 mod view;
+#[cfg(target_os = "macos")]
+pub mod voice;
 pub mod workspace;
 
 pub use application::{ApplicationError, DesktopApplication};

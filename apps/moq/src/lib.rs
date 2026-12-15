@@ -350,8 +350,12 @@ impl TrackRequest {
         &self.track
     }
 
-    pub fn accept(mut self, priority: u8) -> TrackPublisher {
-        let (cmds_tx, cmds_rx) = async_channel::bounded(TRACK_CMDS_CAP);
+    pub fn accept(self, priority: u8) -> TrackPublisher {
+        self.accept_bounded(priority, TRACK_CMDS_CAP)
+    }
+
+    pub fn accept_bounded(mut self, priority: u8, capacity: usize) -> TrackPublisher {
+        let (cmds_tx, cmds_rx) = async_channel::bounded(capacity.clamp(1, TRACK_CMDS_CAP));
         let (abort_tx, abort_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = see::sync::channel(false);
         let sent = self.decision.take().is_some_and(|decision| {

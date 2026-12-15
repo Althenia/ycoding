@@ -19,6 +19,7 @@ It does not own the wire types or parsers (`apps/shared/src/remote`, `apps/share
 | `src/env.ts` | The `WorkerEnv` bindings and secrets the code reads. |
 | `src/auth/` | Google OIDC, JWKS, allowlist, crypto, auth service and its D1 store. |
 | `src/relay/core.ts`, `src/relay/binary-core.ts` | Transport-free state machines for v4 and v5. No Cloudflare imports. |
+| `src/relay/voice-tracks.ts` | Authenticated, ephemeral one-to-one v5 voice pairs. |
 | `src/relay/durable-object.ts`, `binary-adapter.ts`, `moq-attachment-wire.ts` | `DeviceRelay` adapter: sockets, storage, MoQ carrier. |
 | `src/relay/notice-store.ts`, `quota-claims.ts`, `read-admission.ts`, `mcp-events.ts`, `preview.ts` | Notification rows, quota-pace claims, read admission, MCP authorization types, preview relay. |
 | `src/push/`, `src/invite/` | Web Push (VAPID) and one-use invites with D1 stores. |
@@ -33,6 +34,7 @@ It does not own the wire types or parsers (`apps/shared/src/remote`, `apps/share
 - Forward frames; never interpret them. The relay stores no message text, tool output or transcript. D1 and Durable Object storage hold only the metadata [Stored metadata and retention](../../docs/remote-deployment.md#stored-metadata-and-retention) lists. A new column or key that could carry Session content is a defect.
 - Check authenticated user and device ownership before any forward. No route accepts a URL, path or method from a client for proxying. A remote request never names a Location.
 - Prune a live track only if it still owns its name after asynchronous authorization. Subgroup 0 retains the reliable queue and stall limits. A browser that cannot immediately accept a delta gets a reset for that subgroup only. Remember up to 16 reset subgroup IDs per browser track across hibernation; at capacity, skip deltas until a recorded subgroup ends.
+- Mirror `voice/v1/<clientEpoch>/out` and its reverse `in` only between the original Ready tracks-mode peers. Never fan out, translate to RPC, or issue event receipts. Bound pending authorization to eight packets per direction and end the pair on carrier backpressure. Voice pairs keep the relay awake; never include packets in attachments, snapshots, diagnostics or storage. Run `bun test --cwd infra/cloudflare ./test/relay-voice.test.ts` for negotiation, ownership, bounds, faults and wake behavior.
 - Keep `core.ts` and `binary-core.ts` free of Cloudflare imports so role separation, ownership, limits and revocation stay testable without a Worker. Put sockets and storage in the adapters.
 - Sign-in fails closed: a missing or empty `GOOGLE_ALLOWED_EMAILS` denies everyone. `/api/admin/*` answers `404` unless `ADMIN_API_KEY` is set and at least 32 characters. Never log or return secrets, tickets, cookies or the allowlist.
 - Every `/ws`, `/moq`, `/api`, `/health`, `/remote`, `/docs`, `/changelog` and `/` request reaches the Worker through `assets.run_worker_first`. Add a Worker route to `worker.assets.runWorkerFirst` in `cloudflare.config.ts` in the same change, or the asset layer masks it; `test/config.test.ts` pins the list.

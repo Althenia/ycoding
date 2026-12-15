@@ -19,6 +19,13 @@ const runtimeBytes = "synthetic signed Rust runtime\n"
 const runtimePath = "backend/ycoding-runtime"
 const sha256 = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex")
 
+test("native Desktop packaging declares why it accesses the microphone", async () => {
+  const producer = await Bun.file(path.join(import.meta.dir, "build-desktop-release.sh")).text()
+  const plist = producer.match(/<plist version="1\.0">[\s\S]*?<\/plist>/)?.[0]
+  expect(plist).toBeDefined()
+  expect(plist).toContain("<key>NSMicrophoneUsageDescription</key><string>YCoding uses your microphone only when you start a voice conversation.</string>")
+})
+
 async function nativeDesktopFixture(root: string, release: string, runtime = runtimeBytes) {
   const source = path.join(root, "desktop", desktop)
   const contents = path.join(source, "Contents")
@@ -28,6 +35,7 @@ async function nativeDesktopFixture(root: string, release: string, runtime = run
 <key>CFBundleIdentifier</key><string>app.ycoding.desktop</string>
 <key>CFBundleExecutable</key><string>ycoding-desktop</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>NSMicrophoneUsageDescription</key><string>YCoding uses your microphone only when you start a voice conversation.</string>
 <key>CFBundleShortVersionString</key><string>${release.split(/[-+]/)[0]}</string>
 <key>CFBundleVersion</key><string>${release.split(/[-+]/)[0]}</string>
 <key>YCodingReleaseVersion</key><string>${release}</string>

@@ -163,7 +163,7 @@ fn subclass(parent: &CStr, title: &CStr, methods: &[(&CStr, *const (), &CStr)]) 
     Some(result)
 }
 
-fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 3] {
+fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 4] {
     fn entry(menu: Id, title: &str, action: Sel, key: &str) -> Id {
         let item = msg!(class(c"NSMenuItem"), c"alloc"; Id);
         let item = msg!(item, c"initWithTitle:action:keyEquivalent:", ns(title) => Id, action => Sel, ns(key) => Id; Id);
@@ -211,6 +211,8 @@ fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 3] {
     let file = submenu(main, "File");
     let new_chat = entry(file, "New Chat", sel(c"performAction:"), "n");
     msg!(new_chat, c"setTarget:", handler => Id);
+    let meeting = entry(file, "New Meeting", sel(c"performAction:"), "");
+    msg!(meeting, c"setTarget:", handler => Id);
     divider(file);
     entry(file, "Close", sel(c"performClose:"), "w");
     let edit = submenu(main, "Edit");
@@ -246,6 +248,7 @@ fn menu(app: Id, handler: Id) -> [(Id, MenuAction); 3] {
         (find, MenuAction::Find),
         (settings, MenuAction::Settings),
         (new_chat, MenuAction::NewChat),
+        (meeting, MenuAction::NewMeeting),
     ]
 }
 
@@ -444,11 +447,12 @@ pub(crate) enum MenuAction {
     Find,
     Settings,
     NewChat,
+    NewMeeting,
 }
 
 type MenuHandler = Box<dyn Fn(MenuAction)>;
 struct MenuTarget {
-    items: [(Id, MenuAction); 3],
+    items: [(Id, MenuAction); 4],
     handler: MenuHandler,
 }
 
@@ -472,26 +476,29 @@ pub(crate) struct WindowServices {
 impl WindowServices {
     pub fn install(
         window: Id,
-        handler: MenuHandler,
+        handler: Option<MenuHandler>,
         keys: Rc<dyn Fn(keyboard::KeyInput, bool, bool) -> bool>,
     ) -> Result<Self, &'static str> {
         if window.is_null() {
             return Err("Could not attach macOS window services.");
         }
         let app = msg!(class(c"NSApplication"), c"sharedApplication"; Id);
-        let handler_class = subclass(
-            c"NSObject",
-            c"YCodingDesktopMenuTarget",
-            &[(c"performAction:", perform_menu_action as *const (), c"v@:@")],
-        )
-        .ok_or("Could not initialize the Desktop menu.")?;
-        let menu_target = msg!(handler_class, c"new"; Id);
-        MENU.with_borrow_mut(|target| {
-            *target = Some(MenuTarget {
-                items: menu(app, menu_target),
-                handler,
-            })
-        });
+        let mut menu_target = NIL;
+        if let Some(handler) = handler {
+            let handler_class = subclass(
+                c"NSObject",
+                c"YCodingDesktopMenuTarget",
+                &[(c"performAction:", perform_menu_action as *const (), c"v@:@")],
+            )
+            .ok_or("Could not initialize the Desktop menu.")?;
+            menu_target = msg!(handler_class, c"new"; Id);
+            MENU.with_borrow_mut(|target| {
+                *target = Some(MenuTarget {
+                    items: menu(app, menu_target),
+                    handler,
+                })
+            });
+        }
         let block = block2::RcBlock::new(move |event: Id| {
             if msg!(event, c"window"; Id) != window {
                 return event;
@@ -526,6 +533,9 @@ impl Drop for WindowServices {
             msg!(class(c"NSEvent"), c"removeMonitor:", self.monitor => Id);
         }
         let app = msg!(class(c"NSApplication"), c"sharedApplication"; Id);
+        if self.menu_target.is_null() {
+            return;
+        }
         msg!(app, c"setWindowsMenu:", NIL => Id);
         msg!(app, c"setMainMenu:", NIL => Id);
         MENU.with_borrow_mut(|target| *target = None);

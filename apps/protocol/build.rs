@@ -97,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut config = prost_build::Config::new();
     config.enable_type_names();
+    config.skip_debug([".ycoding.v5.VoiceAudio"]);
     let contract_path = out.join("contract.bin");
     config.file_descriptor_set_path(&contract_path);
     println!("cargo:rerun-if-env-changed=PROTOC");

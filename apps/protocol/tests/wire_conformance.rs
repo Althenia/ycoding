@@ -1078,3 +1078,58 @@ fn test_026_bulk_frames_in_order_and_truncated_final_is_premature_eof() {
         "premature EOF at codec level"
     );
 }
+
+#[test]
+fn voice_stop_is_a_dedicated_sequenced_packet() {
+    let stop = [10, 1, b'e', 16, 2, 26, 1, b'c', 66, 0];
+    assert!(validate_binary("ycoding.v5.VoicePacket", &stop).is_ok());
+    assert!(validate_binary("ycoding.v5.VoicePacket", &stop[3..]).is_err());
+}
+
+#[test]
+fn voice_packets_validate_direction_pcm_ids_and_redact_audio() {
+    use v5::voice_packet::Body;
+    use ycoding_protocol::voice::{Direction, PACKET_BYTES, decode, encode};
+    let mut packet = v5::VoicePacket {
+        client_epoch: "fresh".into(),
+        conversation_id: "conv".into(),
+        sequence: 2,
+        body: None,
+    };
+    for size in [0, 1, 2, 959, 960, 962, PACKET_BYTES] {
+        packet.body = Some(Body::Audio(v5::VoiceAudio {
+            pcm: vec![123; size],
+            output_id: None,
+        }));
+        let bytes = packet.encode_to_vec();
+        assert_eq!(
+            decode(&bytes, Direction::In).is_some(),
+            matches!(size, 2 | 960)
+        );
+        assert_eq!(
+            encode(&packet, Direction::In).is_some(),
+            matches!(size, 2 | 960)
+        );
+        assert!(!format!("{packet:?}").contains("123"));
+        assert!(decode(&bytes, Direction::Out).is_none());
+    }
+    for id in ["", "ok", "bad\n", &"x".repeat(129)] {
+        packet.body = Some(Body::Audio(v5::VoiceAudio {
+            pcm: vec![0; 960],
+            output_id: Some(id.into()),
+        }));
+        let bytes = packet.encode_to_vec();
+        assert!(decode(&bytes, Direction::In).is_none());
+        assert_eq!(decode(&bytes, Direction::Out).is_some(), id == "ok");
+    }
+    packet.body = Some(Body::Muted(false));
+    for epoch in ["", "../", &"e".repeat(65), "a-b_C"] {
+        packet.client_epoch = epoch.into();
+        assert_eq!(
+            decode(&packet.encode_to_vec(), Direction::In).is_some(),
+            epoch == "a-b_C"
+        );
+    }
+    packet.sequence = 0;
+    assert!(decode(&packet.encode_to_vec(), Direction::In).is_none());
+}

@@ -32,6 +32,7 @@ mod footer;
 mod glow;
 pub(crate) mod icons;
 mod interaction;
+mod meeting;
 pub(crate) mod motion;
 #[cfg(feature = "visual-fixture")]
 mod offscreen;
@@ -43,6 +44,7 @@ mod session_tools;
 pub(crate) mod shell;
 #[cfg(feature = "visual-fixture")]
 pub mod visual_fixture;
+mod voice;
 
 pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<(), String> {
     let application: Rc<dyn Application> = application.into();
@@ -50,11 +52,6 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
     let startup = outcome.clone();
     gpui_platform::application().run(move |cx| {
         let shutdown = application.clone();
-        cx.on_app_quit(move |_| {
-            shutdown.shutdown();
-            std::future::ready(())
-        })
-        .detach();
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
         let init = startup.clone();
@@ -80,9 +77,25 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
                 })
             },
         );
-        if let Err(error) = window {
-            *startup.borrow_mut() = Err(format!("Could not open the Desktop window: {error}"));
-        }
+        let window = match window {
+            Ok(window) => Some(window),
+            Err(error) => {
+                *startup.borrow_mut() = Err(format!("Could not open the Desktop window: {error}"));
+                None
+            }
+        };
+        cx.on_app_quit(move |cx| {
+            if let Some(window) = window {
+                let _ = window.update(cx, |root, _, _| {
+                    if let Some(desktop) = &mut root.0 {
+                        desktop.voice.close();
+                    }
+                });
+            }
+            shutdown.shutdown();
+            std::future::ready(())
+        })
+        .detach();
         if startup.borrow().is_err() {
             if let Err(error) = &*startup.borrow() {
                 eprintln!("YCoding Desktop: {error}");
@@ -139,6 +152,8 @@ enum Pane {
 enum Action {
     Board(atelier::board::Action),
     Evidence(evidence::Action),
+    OpenMeeting,
+    Meeting(meeting::Action),
     AtelierView(crate::atelier::View),
     AtelierSheet(String, String),
     AtelierBack,
@@ -147,6 +162,7 @@ enum Action {
     TimelineLatest,
     ToggleLatencyLog,
     ToggleMonitoring,
+    Voice(voice::Action),
     AtelierZoom(u8),
     AtelierCycle(bool),
     AtelierTab(usize),
@@ -255,6 +271,8 @@ const SUGGESTION_HINTS: f32 = 24.;
 
 struct Desktop {
     _window_services: WindowServices,
+    meeting: Option<meeting::Panel>,
+    meeting_window: Option<gpui::WindowHandle<Root>>,
     _events: gpui::Task<()>,
     _snapshots: gpui::Task<()>,
     application: Rc<dyn Application>,
@@ -363,6 +381,7 @@ struct Desktop {
     focus_updates_on_settings_entry: bool,
     companion: companion::Panel,
     companion_window: Option<gpui::WindowHandle<companion_window::CompanionWindow>>,
+    voice: voice::Voice,
     attention: attention::Attention,
     attention_output: AttentionOutput,
     attention_scope: (u64, Option<u64>),
@@ -429,6 +448,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Result<Self, String> {
+        Self::new_window(application, layout_path, None, window, cx)
+    }
+
+    fn new_window(
+        application: Rc<dyn Application>,
+        layout_path: PathBuf,
+        meeting: Option<meeting::Panel>,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) -> Result<Self, String> {
         cx.text_system()
             .add_fonts(vec![std::borrow::Cow::Borrowed(gpui_input::PIXEL)])
             .map_err(|error| error.to_string())?;
@@ -476,14 +505,15 @@ impl Desktop {
         let menu = sender.clone();
         let window_services = WindowServices::install(
             composer.native_window(),
-            Box::new(move |action| {
+            meeting.is_none().then_some(Box::new(move |action| {
                 let action = match action {
+                    MenuAction::NewMeeting => Action::OpenMeeting,
                     MenuAction::Find => Action::Find(None),
                     MenuAction::Settings => Action::Intent(Intent::Show(Page::Settings)),
                     MenuAction::NewChat => Action::Intent(Intent::NewChat),
                 };
                 let _ = menu.try_send(action);
-            }),
+            })),
             Rc::new(move |input, editable, modal| {
                 let state = key_state.borrow();
                 let modal = modal || state.tools;
@@ -520,6 +550,15 @@ impl Desktop {
             .detach();
         cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
             .detach();
+        let closing = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = closing.update(cx, |root, _| {
+                if let Some(desktop) = &mut root.0 {
+                    desktop.voice.close();
+                }
+            });
+            true
+        });
         let tick = wake.clone();
         let events = cx.spawn_in(window, async move |root, cx| {
             while let Ok(action) = receiver.recv().await {
@@ -528,6 +567,7 @@ impl Desktop {
                         if let Some(root) = &mut root.0 {
                             root.refresh(window, cx);
                             root.handle(action, window, cx);
+                            root.sync_voice_scope(window, cx);
                             root.page_find();
                             root.update_inputs();
                             if root.next_tick(watching).is_some() {
@@ -567,6 +607,7 @@ impl Desktop {
                     }
                     root.page_find();
                     root.poll_remote();
+                    root.poll_meeting();
                     root.service_tick();
                     if root
                         .pairing_identity()
@@ -596,6 +637,8 @@ impl Desktop {
         };
         let mut root = Self {
             _window_services: window_services,
+            meeting,
+            meeting_window: None,
             _events: events,
             _snapshots: snapshots,
             application,
@@ -712,6 +755,7 @@ impl Desktop {
             focus_updates_on_settings_entry: false,
             companion,
             companion_window: None,
+            voice: voice::Voice::new(cx),
             attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
             attention_scope: (0, None),
@@ -728,7 +772,24 @@ impl Desktop {
         root.transcript_ui.inspect = Some(Rc::new(move |key| {
             let _ = inspect.try_send(Action::Evidence(evidence::Action::Inspect(key)));
         }));
-        root.apply_theme(cx);
+        if root.meeting.is_some() {
+            root.atelier_view = crate::atelier::View::Focus;
+            root.draft.directory = root
+                .meeting
+                .as_ref()
+                .and_then(|panel| panel.directory.clone());
+            if root.state.meeting.room.is_none() {
+                root.focus_field("meeting-url", window, cx);
+            }
+            root.write(Intent::MeetingWindow(true));
+            let application = root.application.clone();
+            cx.on_release(move |_, _| {
+                let _ = application.submit(Intent::MeetingWindow(false));
+            })
+            .detach();
+        } else {
+            root.apply_theme(cx);
+        }
         root.sync_decision_dock(window, cx);
         root.update_inputs();
         Ok(root)
@@ -818,6 +879,9 @@ impl Desktop {
         let navigating =
             opening.is_some() || matches!(intent, Intent::NewChat | Intent::OpenDotThread(_));
         if self.write(intent) && navigating {
+            if opening.as_ref().map(|(_, id)| id) != self.state.chat.selected_session.as_ref() {
+                self.voice.close();
+            }
             self.opening_session = opening;
         }
     }
@@ -997,7 +1061,9 @@ impl Desktop {
             .then(|| snapshot.review_answer_result.clone())
             .flatten();
         let outbox_grew = snapshot.chat.outbox.len() > self.state.chat.outbox.len();
+        self.sync_meeting(&snapshot, window, cx);
         self.state = snapshot;
+        self.sync_voice_scope(window, cx);
         if outbox_grew {
             self.scroll.scroll_to_bottom();
         }
@@ -1311,7 +1377,7 @@ impl Desktop {
         *self.completion_keys.borrow_mut() = CompletionKeys {
             open: shown,
             has_items: shown && !items.is_empty(),
-            dismissible: self.request.is_some() || self.find,
+            dismissible: self.request.is_some() || self.find || self.voice.open(),
             pasted_labels: self
                 .draft
                 .pastes()
@@ -1628,6 +1694,10 @@ impl Desktop {
                         "service-provider-search" => "Search providers…",
                         "palette" => "Search commands…",
                         "find" => "Find in conversation…",
+                        "meeting-url" => "https://meet.google.com/abc-defg-hij",
+                        "meeting-speech" => "Type only what everyone should hear…",
+                        "meeting-profile" => "Stored profile label · not a key",
+                        "meeting-model" | "meeting-voice" => "Runtime default",
                         _ => "",
                     };
                     self.inputs.insert(id, input.with_placeholder(hint));
@@ -1693,6 +1763,7 @@ impl Desktop {
                 "find" => ("Find in conversation", String::new(), None),
                 "palette" => ("Search commands", String::new(), None),
                 "model-search" => ("Search models", String::new(), None),
+                "meeting-url" => ("Google Meet link or code", String::new(), None),
                 "service-provider-search" => ("Search providers", String::new(), None),
                 _ => return,
             };
@@ -1727,13 +1798,16 @@ impl Desktop {
         }
         if !matches!(
             action,
-            Action::Input(_) | Action::Changed(_) | Action::Traverse(_)
+            Action::Input(_) | Action::Changed(_) | Action::Traverse(_) | Action::Voice(_)
         ) {
             self.notice = None;
         }
         match action {
             Action::Board(action) => self.board_action(action),
             Action::Evidence(action) => self.evidence_action(action, window, cx),
+            Action::OpenMeeting => self.open_meeting(window, cx),
+            Action::Meeting(action) => self.meeting_action(action, window, cx),
+            Action::Voice(action) => self.voice_action(action, window, cx),
             Action::AtelierView(view) => {
                 self.set_atelier_view(view);
                 self.sync_evidence_tab();
@@ -2183,6 +2257,9 @@ impl Desktop {
                                 self.send(window, cx)
                             }
                             InputCommand::Tab => window.focus_next(cx),
+                            InputCommand::Escape if self.voice.open() => {
+                                self.voice_action(voice::Action::Close, window, cx);
+                            }
                             InputCommand::Escape if self.request.is_some() => {
                                 self.collapse_or_dismiss_request(window, cx, true);
                             }
@@ -3238,6 +3315,7 @@ impl Desktop {
             palette::Effect::ToggleCompanion => {
                 self.handle_companion(companion::Action::Toggle, window, cx)
             }
+            palette::Effect::NewMeeting => self.open_meeting(window, cx),
             palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
             palette::Effect::Goal(objective) => self.goal_command(objective, window, cx),
             palette::Effect::ManageSession(change) => {
@@ -3358,7 +3436,7 @@ impl Desktop {
             self.remote_poll
                 .saturating_duration_since(std::time::Instant::now())
         });
-        [expires, remote, self.service_delay()]
+        [expires, remote, self.service_delay(), self.meeting_delay()]
             .into_iter()
             .flatten()
             .min()
@@ -3642,7 +3720,12 @@ impl Desktop {
         } else {
             width
         };
-        let top_bar = self.top_bar(&state, palette, bar_width, animate);
+        let top_bar = if self.meeting.is_some() {
+            self.meeting_header(palette, animate).into_any_element()
+        } else {
+            self.top_bar(&state, palette, bar_width, animate)
+                .into_any_element()
+        };
         let anchor = CompletionAnchor::default();
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
@@ -3662,6 +3745,9 @@ impl Desktop {
                 .into_any_element()
         } else {
             match state.page {
+                Page::Chat if self.meeting.is_some() => {
+                    self.meeting_body(window, cx, submit.clone(), palette, &anchor)
+                }
                 Page::Chat => self.chat(window, cx, submit.clone(), palette, &anchor),
                 Page::Settings => self.settings_panel(window, cx, palette).into_any_element(),
                 Page::Sessions => scroll_panel(
@@ -3789,10 +3875,18 @@ impl Desktop {
             Some(Action::Interaction(interaction::Action::Cancel))
         } else if self.palette.is_open() {
             Some(Action::PaletteKey(InputCommand::Escape))
+        } else if self
+            .meeting
+            .as_ref()
+            .is_some_and(|panel| panel.review.is_some())
+        {
+            Some(Action::Meeting(meeting::Action::Cancel))
         } else if self.reading.menu {
             Some(Action::Reading(reading::Action::Menu))
         } else if self.atelier_switcher {
             Some(Action::CloseSwitcher)
+        } else if self.voice.open() {
+            Some(Action::Voice(voice::Action::Close))
         } else if self.request.is_some() {
             Some(Action::CloseRequest)
         } else if self.find {
@@ -3900,6 +3994,7 @@ impl Desktop {
                     .child(div().flex().flex_col().flex_1().min_h_0().child(content))
                     .child(self.status_footer(palette, width)),
             )
+            .children(self.voice_panel(palette, width - bar_width + 16.))
             .children(switcher)
             .children(models)
             .children(commands)

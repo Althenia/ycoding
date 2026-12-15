@@ -28,6 +28,7 @@ YCoding is for developers who want an agent that works in their own checkout wit
 - Authority is explicit. Permissions, guardrails and automatic answers are three separate settings, and a configured permission deny wins in every permission mode.
 - Work can be delegated. Subagents run as background child Sessions, and Projects coordinate several root Sessions under one Master.
 - Knowledge is kept apart from transcripts. Repository memory is linked Markdown that the agent writes on purpose and the runtime recalls with a receipt.
+- [Meeting](./docs/meeting-intelligence.md) supports local tab capture or an optional self-hosted Google Meet participant. Private Session work stays separate from room speech.
 - Customization lives next to your code: agents, commands, skills, guardrail rules, process extensions and MCP servers.
 
 ## Quick start
@@ -72,6 +73,10 @@ In Web or Desktop, choose a failed check on the Board. Inspect its output and li
 Open **Projects**, choose a Project and tell its Master what you want and how to check it. For example: “Every hour, check the documentation links and report any broken targets with their source files.” For a one-time result, leave out the interval. For a standing responsibility, ask for a recheck after successful Board work.
 
 Ask in the same chat what’s due or blocked. To revisit a closed item, give the Master its work ID and ask what evidence it checked. You can change priorities or stop tracking an item. If you also want running work stopped, say so explicitly. The runtime must be running to follow up. Missed intervals count as one check. Interrupting the Master pauses the Project across restarts until you message it again.
+
+### Talk to a Session
+
+Choose Gemini Live or OpenAI Realtime in a Session’s voice controls and start explicitly. On macOS use `/voice` in the terminal or open Voice in Desktop. In Remote, allow microphone access when prompted. [Configure the provider API key on the runtime](./docs/configuration.md#conversational-voice-providers), not in the browser. The selected provider receives microphone audio. You can keep talking while the Session works; interrupting playback or ending voice leaves admitted work alone.
 
 ## How it fits together
 

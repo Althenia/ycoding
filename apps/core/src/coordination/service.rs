@@ -160,6 +160,60 @@ impl Service {
         }
         Ok(())
     }
+    pub(crate) fn active_root(
+        &self,
+        snapshot: &ycoding_store::Snapshot,
+        session: &session::Id,
+    ) -> Result<Option<c::GroupId>, ycoding_store::Error> {
+        self.root_project(&mut Reader::Snapshot(snapshot), session)
+    }
+
+    pub(crate) fn active_root_in(
+        &self,
+        tx: &mut Write<'_>,
+        session: &session::Id,
+    ) -> Result<Option<c::GroupId>, ycoding_store::Error> {
+        self.root_project(&mut Reader::Transaction(tx), session)
+    }
+
+    fn root_project(
+        &self,
+        reader: &mut Reader<'_, '_>,
+        session: &session::Id,
+    ) -> Result<Option<c::GroupId>, ycoding_store::Error> {
+        let prefix = key(session.as_lossless());
+        if !reader
+            .index::<MemberTable>("coordination_member_session_idx", &prefix, 1)?
+            .is_empty()
+        {
+            return Err(error::ineligible(
+                "Project members are not independent roots",
+            ));
+        }
+        let Some(row) = reader
+            .index::<GroupTable>("coordination_group_master_idx", &prefix, 1)?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let id = c::GroupId::new(row.id).map_err(record)?;
+        let paused = reader.get::<KvTable>(&pause_key(&id))?.is_some();
+        let live = self
+            .shared
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)
+            .copied();
+        if row.master_session_id != *session.as_lossless()
+            || paused
+            || live.is_some_and(|value| value != Live::Active)
+        {
+            return Err(error::ineligible("Project requires its active Master"));
+        }
+        Ok(Some(id))
+    }
+
     pub fn get(&self, id: &c::GroupId) -> Result<Group, Error> {
         let snapshot = self.client.snapshot()?;
         let row = snapshot

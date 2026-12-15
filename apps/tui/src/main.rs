@@ -47,6 +47,7 @@ mod live;
 mod mcp;
 #[cfg(unix)]
 mod mcp_stdio;
+mod meeting;
 mod message;
 mod message_menu;
 mod model;
@@ -89,6 +90,7 @@ mod ui;
 mod updates;
 mod usage;
 mod view;
+mod voice;
 mod wire;
 mod wires;
 mod workspaces;

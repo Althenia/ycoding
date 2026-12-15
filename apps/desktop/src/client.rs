@@ -172,6 +172,15 @@ pub trait Client: Send + Sync {
         self.snapshot_head_source()
     }
 
+    #[cfg(target_os = "macos")]
+    fn start_voice(
+        &self,
+        _session: &str,
+        _provider: crate::voice::Provider,
+    ) -> Result<Box<dyn crate::voice::Conversation>, String> {
+        Err("Voice is unavailable for this connection.".into())
+    }
+
     fn read_attachment<'a>(
         &'a self,
         session: &'a str,
@@ -1233,6 +1242,17 @@ impl Client for NativeClient {
         Some((self.client.origin(), self.client.source_epoch()))
     }
 
+    #[cfg(target_os = "macos")]
+    fn start_voice(
+        &self,
+        session: &str,
+        provider: crate::voice::Provider,
+    ) -> Result<Box<dyn crate::voice::Conversation>, String> {
+        let conversation =
+            ycoding_client::voice_device::Conversation::start(&self.client, session, provider)?;
+        Ok(Box::new(conversation))
+    }
+
     fn transcript_events<'a>(
         &'a self,
         session: &'a str,
@@ -1423,7 +1443,9 @@ fn workspace_outcome(
             }))
         }
         Err(SharedError::Server { type_name, payload })
-            if operation.diagnostic_name == "session.snapshot" =>
+            if operation.diagnostic_name == "session.snapshot"
+                || operation.diagnostic_name.starts_with("meeting.")
+                || operation.diagnostic_name == "session.switchAgent" =>
         {
             let payload =
                 domain_json::encode(&type_name, &payload, limits::BULK_MESSAGE_BYTES as usize)

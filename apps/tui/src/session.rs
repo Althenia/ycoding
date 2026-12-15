@@ -298,6 +298,8 @@ pub(crate) struct App {
     inline_project_epoch: u64,
     pub switcher: crate::switcher::State,
     pub dot_thread: Option<crate::dot_thread::State>,
+    pub meeting: crate::meeting::State,
+    pub voice: crate::voice::Voice,
     pub(crate) sheets: crate::sheet::State,
     hot_press: Option<crate::atelier::Intent>,
     hot_dragged: bool,
@@ -355,8 +357,10 @@ pub(crate) enum Modal {
     AttachmentLoading(u64),
     Image(crate::pictures::Preview),
     Chrome(usize),
+    Voice,
     Projects(Box<crate::projects::Projects>),
     Swarm(crate::swarm::Page),
+    Meeting,
     Workspaces(Box<crate::workspaces::Workspaces>),
     Usage(Box<crate::usage::Usage>),
     Service(Box<crate::services::Dialog>),
@@ -1007,6 +1011,7 @@ enum Reply {
     Skills(u64, crate::skills::Outcome),
     Switcher(u64, crate::switcher::Outcome),
     DotThread(crate::dot_thread::Outcome),
+    Meeting(crate::meeting::Outcome),
     Integrations(u64, io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
     Picture(String, String, io::Result<Vec<u8>>),
@@ -1322,6 +1327,7 @@ enum Action {
     Manage(crate::switcher::Op),
     DotThread(crate::dot_thread::Op),
     Integrations,
+    StartVoice,
     Suspend,
 }
 
@@ -2262,6 +2268,7 @@ impl App {
             Action::Suspend => "suspend",
             Action::Projects => "projects",
             Action::AntigravityLogin => "antigravity login",
+            Action::StartVoice => "voice start",
             _ => "other",
         }
     }
@@ -2494,6 +2501,8 @@ impl App {
             inline_project_epoch: 0,
             switcher: crate::switcher::State::default(),
             dot_thread: None,
+            meeting: crate::meeting::State::default(),
+            voice: crate::voice::Voice::default(),
             sheets: crate::sheet::State::default(),
             hot_press: None,
             hot_dragged: false,
@@ -2897,6 +2906,7 @@ impl App {
             }
             return;
         }
+        self.voice.reset();
         let carry_landing = self.id.is_none()
             && self.has_local_submissions()
             && (self.pending_create_id.as_deref() == Some(id.as_str())
@@ -2974,7 +2984,9 @@ impl App {
         if self.location == location {
             return;
         }
+        self.voice.reset();
         self.retire_location_forms();
+        crate::meeting::reset(self);
         self.location = location;
         self.branch = None;
         self.list.clear();
@@ -2998,6 +3010,7 @@ impl App {
 
     fn landing(&mut self) {
         self.dot_thread = None;
+        self.voice.reset();
         self.park_outbox();
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.take() {
@@ -3400,10 +3413,12 @@ impl App {
                 "{reason}. Member execution outcome unknown; not retried."
             )]);
         }
+        self.voice.disconnect();
         crate::actions::goal_disconnected(self);
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
         crate::dot_thread::disconnected(self);
+        self.meeting.disconnected();
         crate::switcher::disconnected(self);
         self.drafting.creating = false;
         self.frontend_manifests.clear();
@@ -3634,6 +3649,7 @@ impl App {
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
         match key {
+            Key::PasteEvent if matches!(self.modal, Modal::Voice) => return Action::None,
             Key::PasteEvent if self.draft_focused() => return self.read_clipboard(),
             Key::PasteEvent => return Action::ClipboardText,
             Key::Paste(ref text) if !text.is_empty() && self.clipboard_pending => {
@@ -3657,6 +3673,16 @@ impl App {
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
         let key = match key {
+            Key::Repeat(_) if matches!(self.modal, Modal::Voice) => return Action::None,
+            Key::Repeat(key)
+                if matches!(self.modal, Modal::Meeting)
+                    && matches!(
+                        self.keymap.select_in_scope(false, &key),
+                        Some(crate::keymap::SelectAction::Submit)
+                    ) =>
+            {
+                return Action::None;
+            }
             Key::Repeat(key)
                 if *key == Key::Enter
                     && (self.suppress_decision_enter_repeat
@@ -4261,6 +4287,14 @@ impl App {
             && let Some(action) = self.message_menu_key(&key, dimensions)
         {
             return action;
+        }
+        if matches!(self.modal, Modal::Meeting) && !matches!(key, Key::Focus(_) | Key::ThemeMode(_))
+        {
+            return match crate::meeting::key(self, key, dimensions) {
+                crate::meeting::Next::None => Action::None,
+                crate::meeting::Next::Chat(id) => Action::Switch(id),
+                crate::meeting::Next::Workspaces => self.run(Command::Workspaces),
+            };
         }
         if let Key::MouseMove { row, col }
         | Key::MouseDown { row, col }
@@ -4894,6 +4928,14 @@ impl App {
         if self.exits(&key) {
             return Action::Quit;
         }
+        if matches!(self.modal, Modal::Voice) {
+            if key == Key::Escape {
+                self.modal = Modal::None;
+            } else if self.voice.key(key, self.online && self.id.is_some()) {
+                return Action::StartVoice;
+            }
+            return Action::None;
+        }
         if crate::find::engaged(self)
             && matches!(self.modal, Modal::None)
             && self.leader.is_none()
@@ -5274,6 +5316,7 @@ impl App {
             | Modal::Mcp(_)
             | Modal::Service(_)
             | Modal::Projects(_)
+            | Modal::Meeting
             | Modal::Swarm(_)
             | Modal::Workspaces(_) => {
                 unreachable!()
@@ -5848,7 +5891,7 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Scrap => return Action::None,
+            Modal::Scrap | Modal::Voice => return Action::None,
             Modal::None => {}
         }
         match key {
@@ -6534,6 +6577,10 @@ impl App {
                 Action::List
             }
             Command::DotThreads => Action::DotThread(crate::dot_thread::open_list(self)),
+            Command::NewMeeting | Command::Meetings => {
+                crate::meeting::open(self, command == Command::NewMeeting);
+                Action::None
+            }
             Command::New => Action::Landing,
             Command::Reviews => {
                 self.modal = Modal::Decisions(0);
@@ -6693,6 +6740,10 @@ impl App {
                 self.modal = Modal::Chrome(0);
                 Action::None
             }
+            Command::Voice => {
+                self.modal = Modal::Voice;
+                Action::None
+            }
             Command::FrontendRoute(package, route) => {
                 if self.decisions.is_empty()
                     && self
@@ -6703,11 +6754,13 @@ impl App {
                 {
                     self.modal = Modal::None;
                     self.text_selection = None;
+                    self.voice.reset();
                     self.frontend_route = Some((package, route));
                 }
                 Action::None
             }
             Command::Scrap => {
+                self.voice.reset();
                 self.modal = Modal::Scrap;
                 Action::None
             }
@@ -8777,6 +8830,8 @@ impl App {
 
     pub(crate) fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
+            crate::meeting::reset(self);
+            self.voice.reset();
             self.retire_location_forms();
             self.views.clear();
             self.inline_projects = None;
@@ -9176,6 +9231,11 @@ pub(crate) async fn run(
             app.status(refused, true);
         }
         let flow = connected(&mut terminal, &mut app, &client, feed).await;
+        if matches!(&flow, Ok(Flow::Lost(_))) {
+            app.voice.disconnect();
+        } else {
+            app.voice.stop();
+        }
         match &flow {
             Ok(Flow::Lost(reason)) => client.close(&format!("link lost: {reason}")).await,
             _ => client.shutdown().await,
@@ -9222,6 +9282,10 @@ async fn while_waiting<F: Future>(
     loop {
         select! {
             output = future.as_mut() => return Ok(Some(output)),
+            event = app.voice.next().fuse() => {
+                app.voice.update(event);
+                terminal.request_paint(Instant::now());
+            }
             event = terminal.event(None).fuse() => {
                 let event=event?;
                 app.expire_upload_reconnect(Instant::now());
@@ -9755,7 +9819,7 @@ async fn session_controls(client: &Client, id: &str) -> io::Result<SessionContro
     Ok(SessionControls { pending, running })
 }
 
-fn session_call(operation: &'static str, id: &str, payload: Value) -> Call {
+pub(crate) fn session_call(operation: &'static str, id: &str, payload: Value) -> Call {
     Call {
         operation,
         scope: Scope::Session(id.into()),
@@ -11304,6 +11368,10 @@ async fn connected(
             app.fresh = false;
         }
         let dispatch_at = Instant::now();
+        if let Some(job) = crate::meeting::due(app, dispatch_at) {
+            let client = client.clone();
+            jobs.spawn(async move { Reply::Meeting(job.perform(&client).await) });
+        }
         if let Some(op) = crate::dot_thread::due(app, dispatch_at) {
             let client = client.clone();
             let location = app.location.clone();
@@ -11428,11 +11496,16 @@ async fn connected(
             crate::services::dots_refresh_at(app),
             crate::connect::poll_at(app),
             crate::dot_thread::retry_at(app),
+            crate::meeting::refresh_at(app),
         ]
         .into_iter()
         .flatten()
         .min();
         select! {
+            event = app.voice.next().fuse() => {
+                app.voice.update(event);
+                terminal.request_paint(Instant::now());
+            }
             event = async {
                 match editor_rx.recv().await {
                     Ok(event) => event,
@@ -11781,6 +11854,11 @@ async fn connected(
                         let action=app.edit(key,dimensions);
                         match action {
                             Action::Quit=>return Ok(Flow::Quit),
+                            Action::StartVoice=>{
+                                if app.online && let Some(id) = &app.id {
+                                    app.voice.start(client, id);
+                                }
+                            }
                             Action::Switch(id) if app.id.as_ref()!=Some(&id)=>{
                                 transition=Some(Transition::Switch(id));
                                 break;
@@ -12014,7 +12092,10 @@ async fn connected(
                                 let location_gen=state.location_gen;
                                 jobs.spawn(async move {Reply::Skills(location_gen,crate::skills::perform(&client,op).await)});
                             }
-                            Action::Suspend=>terminal.background()?,
+                            Action::Suspend=>{
+                                app.voice.stop();
+                                terminal.background()?;
+                            }
                             Action::WorkspaceWrite(write,project,directory)=>{
                                 let client=client.clone();let location=app.location.clone();
                                 jobs.spawn(async move {
@@ -12463,6 +12544,11 @@ async fn connected(
                             refresh_switcher(&mut state,&mut jobs,client,app,true);
                         }
                     },
+                    Reply::Meeting(outcome)=>{
+                        if let Some(id)=crate::meeting::apply(app,outcome) {
+                            transition=Some(Transition::Created(id));
+                        }
+                    }
                     Reply::DotThread(outcome)=>{
                         if let Some(op)=crate::dot_thread::apply(app,outcome) {
                             let client=client.clone(); let location=app.location.clone();
@@ -16611,6 +16697,51 @@ mod tests {
         app.landing();
         assert!(app.id.is_none());
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn meeting_entry() {
+        for selection in [Selection::Home, Selection::Exact("ses_current".into())] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                selection,
+            );
+            let id = app.id.clone();
+            let (options, commands) = crate::palette::options(&app);
+            for (title, slash) in [("New Meeting", "new-meeting"), ("Meetings", "meetings")] {
+                let index = options.iter().position(|row| row.title == title);
+                assert!(index.is_some(), "missing palette item: {title}");
+                assert_eq!(
+                    crate::palette::slash(&app, slash),
+                    Some(commands[index.unwrap()])
+                );
+            }
+            app.draft.insert("private draft");
+            app.run(crate::palette::slash(&app, "new-meeting").unwrap());
+            let size = (80, 24);
+            let text = view::frame(&app, size)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in [
+                "Meet URL",
+                "When addressed",
+                "Speak enabled",
+                "Start private Session",
+                "Join Google Meet",
+            ] {
+                assert!(text.contains(expected), "{expected}: {text}");
+            }
+            assert!(matches!(app.edit(Key::Escape, size), Action::None));
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(id, app.id);
+            assert_eq!(app.draft.text(), "private draft");
+        }
     }
 
     #[test]

@@ -892,13 +892,14 @@ impl Desktop {
             .child(
                 side()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(if compact { 4. } else { 8. }))
                     .child(bell)
                     .children(cost)
                     .children(execution)
                     .when(session.is_some() && self.atelier_workspace(), |side| {
                         side.child(self.panel_controls(width, palette))
-                    }),
+                    })
+                    .children(self.voice_entry(palette, compact)),
             )
     }
 
@@ -1325,6 +1326,13 @@ impl Desktop {
             .gap_3()
             .px_4()
             .py_2()
+            .child(self.switcher_link(
+                "new-meeting",
+                "New Meeting",
+                palette,
+                Action::OpenMeeting,
+                true,
+            ))
             .child(self.switcher_link(
                 "dots-access",
                 "Dots access",

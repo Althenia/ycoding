@@ -1,0 +1,51 @@
+syntax = "proto2";
+package ycoding.v5;
+
+import "ycoding/v5/foundation.proto";
+import "ycoding/v5/operations.proto";
+
+enum VoiceProvider {
+  VOICE_PROVIDER_GEMINI_LIVE = 1;
+  VOICE_PROVIDER_OPEN_AI_REALTIME = 2;
+}
+enum VoiceStatus {
+  VOICE_STATUS_LISTENING = 1;
+  VOICE_STATUS_SPEAKING = 2;
+  VOICE_STATUS_THINKING = 3;
+  VOICE_STATUS_INTERRUPTED = 4;
+}
+enum VoiceError {
+  VOICE_ERROR_UNAVAILABLE = 1;
+  VOICE_ERROR_DENIED = 2;
+  VOICE_ERROR_INVALID = 3;
+  VOICE_ERROR_OVERLOADED = 4;
+  VOICE_ERROR_PROVIDER = 5;
+}
+message VoiceStart {
+  required string session_id = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+  required VoiceProvider provider = 2;
+}
+message VoiceAudio {
+  required bytes pcm = 1;
+  optional string output_id = 2 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+}
+message VoiceInterrupt {
+  required string output_id = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+  required uint64 played_samples = 2;
+}
+message VoicePacket {
+  required string client_epoch = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 64 }];
+  required uint64 sequence = 2 [(ycoding.v5.constraints) = { integer_min: "1" }];
+  required string conversation_id = 3 [(ycoding.v5.constraints) = { utf8_bytes_max: 128 }];
+  oneof body {
+    VoiceStart start = 4;
+    Empty ready = 5;
+    VoiceAudio audio = 6;
+    bool muted = 7;
+    Empty stop = 8;
+    VoiceInterrupt interrupt = 9;
+    VoiceStatus status = 10;
+    VoiceError error = 11;
+    Empty end = 12;
+  }
+}

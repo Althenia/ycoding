@@ -18,6 +18,7 @@ import {
   testIssuer,
 } from "./support/google"
 import { base64UrlEncode } from "../src/auth/crypto"
+import { remoteDocumentRedirect } from "../../../apps/web/src/routes"
 
 const origin = "https://relay.test"
 const moqProtocol = "qmux-01.moqt-16"
@@ -1078,6 +1079,11 @@ describe("router: expired metadata cleanup", () => {
 })
 
 describe("router: static asset delegation", () => {
+  const documentHeaders = { "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" }
+  const directDocumentHeaders = { ...documentHeaders, "sec-fetch-site": "none" }
+  const deniedPolicy = "camera=(), microphone=(), geolocation=()"
+  const remotePolicy = "camera=(), microphone=(self), geolocation=()"
+
   test("delegates landing and SPA routes to the asset binding but never relay routes", async () => {
     const seen: string[] = []
     const h = await harness({
@@ -1156,9 +1162,10 @@ describe("router: static asset delegation", () => {
         },
       },
     })
-    const unavailable = await h.router(new Request(`${origin}/remote/session`, { headers: { "sec-fetch-mode": "navigate" } }))
+    const unavailable = await h.router(new Request(`${origin}/remote/session`, { headers: documentHeaders }))
     expect(unavailable.status).toBe(503)
     expect(unavailable.headers.get("cache-control")).toBe("no-store")
+    expect(unavailable.headers.get("permissions-policy")).toBe(deniedPolicy)
     const head = await h.router(new Request(`${origin}/remote/session`, { method: "HEAD" }))
     expect(head.status).toBe(503)
     expect(await head.text()).toBe("")
@@ -1183,7 +1190,7 @@ describe("router: static asset delegation", () => {
     expect(seen).toEqual([])
   })
 
-  test("adds baseline security headers to delegated assets without dropping theirs", async () => {
+  test("allows only self for the microphone on a same-origin Remote deep link without dropping other headers", async () => {
     const h = await harness({
       assets: {
         fetch: async () =>
@@ -1193,7 +1200,7 @@ describe("router: static asset delegation", () => {
           }),
       },
     })
-    const response = await h.router(new Request(`${origin}/remote/deep/link`))
+    const response = await h.router(new Request(`${origin}/remote/deep/link`, { headers: documentHeaders }))
     expect(response.status).toBe(200)
     expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8")
     expect(response.headers.get("cache-control")).toBe("public, max-age=60")
@@ -1201,8 +1208,129 @@ describe("router: static asset delegation", () => {
     expect(response.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin")
     expect(response.headers.get("x-frame-options")).toBe("DENY")
     expect(response.headers.get("cross-origin-opener-policy")).toBe("same-origin")
-    expect(response.headers.get("permissions-policy")).toBe("camera=(), microphone=(), geolocation=()")
+    expect(response.headers.get("permissions-policy")).toBe(remotePolicy)
     expect(response.headers.get("strict-transport-security")).toBe("max-age=31536000; includeSubDomains")
+  })
+
+  test("sets the microphone policy at the Remote document boundary and varies cached responses", async () => {
+    const h = await harness({
+      assets: {
+        fetch: async (request) => new Response(request.method === "HEAD" ? null : "shell", {
+          headers: { "content-type": "text/html", vary: "Accept-Encoding" },
+        }),
+      },
+    })
+    for (const path of ["/remote", "/remote/", "/remote/chat?session=ses_1"]) {
+      const response = await h.router(new Request(`${origin}${path}`, { headers: documentHeaders }))
+      expect(response.headers.get("permissions-policy"), path).toBe(remotePolicy)
+      expect(response.headers.get("vary")?.toLowerCase().split(/\s*,\s*/), path).toEqual([
+        "accept-encoding", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
+      ])
+    }
+    for (const path of ["/", "/docs/remote", "/remote-control", "/remote%2Fchat", "/remote/../public"]) {
+      const response = await h.router(new Request(`${origin}${path}`, { headers: documentHeaders }))
+      expect(response.headers.get("permissions-policy"), path).toBe(deniedPolicy)
+    }
+    for (const headers of [
+      {},
+      { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" },
+      { ...directDocumentHeaders, "sec-fetch-dest": "iframe" },
+      { ...documentHeaders, "sec-fetch-site": "same-site" },
+      { ...documentHeaders, "sec-fetch-site": "cross-site" },
+      { ...documentHeaders, "sec-fetch-mode": "same-origin" },
+      { ...documentHeaders, "sec-fetch-dest": "iframe" },
+      { ...documentHeaders, origin: "https://other.test" },
+    ]) {
+      const response = await h.router(new Request(`${origin}/remote/chat`, { headers }))
+      expect(response.headers.get("permissions-policy"), JSON.stringify(headers)).toBe(deniedPolicy)
+      expect(response.headers.get("vary")?.toLowerCase()).toContain("sec-fetch-site")
+    }
+    const head = await h.router(new Request(`${origin}/remote`, { method: "HEAD", headers: documentHeaders }))
+    expect(head.headers.get("permissions-policy")).toBe(deniedPolicy)
+    const legacy = await h.router(new Request(`${origin}/remote/rust/chat`, { headers: documentHeaders }))
+    expect(legacy.status).toBe(308)
+    expect(legacy.headers.get("permissions-policy")).toBe(deniedPolicy)
+  })
+
+  test("allows direct Remote document entry only after any legacy redirect", async () => {
+    const h = await harness({
+      assets: { fetch: async () => new Response("shell", { headers: { "content-type": "text/html" } }) },
+    })
+    const direct = await h.router(new Request(`${origin}/remote`, { headers: directDocumentHeaders }))
+    expect(direct.status).toBe(200)
+    expect(direct.headers.get("permissions-policy")).toBe(remotePolicy)
+    expect(direct.headers.get("vary")?.toLowerCase()).toContain("sec-fetch-site")
+
+    const redirect = await h.router(new Request(`${origin}/remote/rust/chat`, { headers: directDocumentHeaders }))
+    expect(redirect.status).toBe(308)
+    expect(redirect.headers.get("location")).toBe("/remote/chat")
+    expect(redirect.headers.get("permissions-policy")).toBe(deniedPolicy)
+    const canonical = await h.router(new Request(`${origin}${redirect.headers.get("location")}`, { headers: directDocumentHeaders }))
+    expect(canonical.status).toBe(200)
+    expect(canonical.headers.get("permissions-policy")).toBe(remotePolicy)
+    const publicPage = await h.router(new Request(`${origin}/remote-control`, { headers: directDocumentHeaders }))
+    expect(publicPage.headers.get("permissions-policy")).toBe(deniedPolicy)
+  })
+
+  test("Web SPA entry and exit select the matching document policy without opening public pages", async () => {
+    const h = await harness({
+      assets: { fetch: async () => new Response("synthetic shell", { headers: { "content-type": "text/html" } }) },
+    })
+    const policy = async (path: string, headers: Record<string, string>) => {
+      const response = await h.router(new Request(new URL(path, origin), { headers }))
+      expect(response.status, path).toBe(200)
+      return response.headers.get("permissions-policy")
+    }
+    for (const hop of [
+      { from: "/docs", to: "/remote/session?session_id=ses_fixture#voice", before: deniedPolicy, after: remotePolicy },
+      { from: "/remote/session?session_id=ses_fixture", to: "/docs/usage/remote#voice-chat", before: remotePolicy, after: deniedPolicy },
+      { from: "/remote/usage", to: "/remote-control", before: remotePolicy, after: deniedPolicy },
+    ]) {
+      expect(await policy(hop.from, directDocumentHeaders)).toBe(hop.before)
+      const documentPath = new URL(hop.from, origin).pathname
+      expect(remoteDocumentRedirect(documentPath, hop.to, true)).toBeUndefined()
+      const result = remoteDocumentRedirect(documentPath, hop.to, false)
+      expect(result, `${hop.from} -> ${hop.to}`).toEqual({ href: hop.to, reloadDocument: true, replace: true })
+      expect(await policy(result!.href, documentHeaders)).toBe(hop.after)
+    }
+    expect(await policy("/remote/session?session_id=ses_fixture", directDocumentHeaders)).toBe(remotePolicy)
+    expect(remoteDocumentRedirect("/remote/usage", "/remote/session?session_id=ses_fixture", false)).toBeUndefined()
+    expect(remoteDocumentRedirect("/remote-other", "/docs", false)).toBeUndefined()
+  })
+
+  test("denies microphone access when the Remote shell is not HTML", async () => {
+    const h = await harness({ assets: { fetch: async () => Response.json({ asset: true }) } })
+    const response = await h.router(new Request(`${origin}/remote/chat`, { headers: documentHeaders }))
+    expect(response.status).toBe(200)
+    expect(response.headers.get("permissions-policy")).toBe(deniedPolicy)
+  })
+
+  test("does not replace a cached Remote document policy on a headerless asset revalidation", async () => {
+    const h = await harness({ assets: { fetch: async () => new Response(null, { status: 304 }) } })
+    const response = await h.router(new Request(`${origin}/remote/chat`, { headers: documentHeaders }))
+    expect(response.status).toBe(304)
+    expect(response.headers.get("permissions-policy")).toBeNull()
+    expect(response.headers.get("vary")?.toLowerCase()).toContain("sec-fetch-site")
+    const unqualified = await h.router(new Request(`${origin}/remote/chat`))
+    expect(unqualified.headers.get("permissions-policy")).toBe(deniedPolicy)
+  })
+
+  test.each([
+    ["camera=(), microphone=(), geolocation=(), payment=()", `${deniedPolicy}, payment=()`],
+    ["microphone=(\"https://other.test\"), payment=()", `${deniedPolicy}, payment=()`],
+    ["microphone=(\"https://relay.test\" \"https://other.test\"), payment=()", `${remotePolicy}, payment=()`],
+    ["camera=*, microphone=*, geolocation=*, payment=()", `${remotePolicy}, payment=()`],
+    ["payment=()", `${remotePolicy}, payment=()`],
+  ])("retains upstream restrictions without widening the document policy: %s", async (upstream, expected) => {
+    const h = await harness({
+      assets: {
+        fetch: async () => new Response("shell", { headers: { "content-type": "text/html", "permissions-policy": upstream } }),
+      },
+    })
+    const remote = await h.router(new Request(`${origin}/remote`, { headers: documentHeaders }))
+    expect(remote.headers.get("permissions-policy")).toBe(expected)
+    const publicPage = await h.router(new Request(`${origin}/docs`, { headers: documentHeaders }))
+    expect(publicPage.headers.get("permissions-policy")).toBe(`${deniedPolicy}, payment=()`)
   })
 
   test("adds security headers to worker JSON, redirect, and 404 responses", async () => {
@@ -1210,11 +1338,14 @@ describe("router: static asset delegation", () => {
     const unauthorized = await h.router(new Request(`${origin}/api/me`))
     expect(unauthorized.headers.get("x-content-type-options")).toBe("nosniff")
     expect(unauthorized.headers.get("x-frame-options")).toBe("DENY")
+    expect(unauthorized.headers.get("permissions-policy")).toBe(deniedPolicy)
     const started = await h.router(new Request(`${origin}/api/auth/google/start`))
     expect(started.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin")
+    expect(started.headers.get("permissions-policy")).toBe(deniedPolicy)
     const missing = await h.router(new Request(`${origin}/nope`))
     expect(missing.status).toBe(404)
     expect(missing.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(missing.headers.get("permissions-policy")).toBe(deniedPolicy)
   })
 
   test("returns the relay upgrade response untouched", async () => {

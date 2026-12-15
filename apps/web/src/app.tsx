@@ -1,4 +1,4 @@
-import { Outlet, RouterProvider, createRootRoute, createRoute, createRouter, lazyRouteComponent, useChildMatches, useLocation, useParams, type RouterHistory } from "@tanstack/solid-router"
+import { Outlet, RouterProvider, createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, useChildMatches, useLocation, useParams, type RouterHistory } from "@tanstack/solid-router"
 import { Show, createEffect, onCleanup, type JSX } from "solid-js"
 import { useRouteMetadata } from "./seo/metadata"
 import { LandingPage, MarketingLayout, NotFoundPage } from "./ui/site"
@@ -8,7 +8,7 @@ import { preloadCoordination, preloadKeepAwake, preloadWorkspaces } from "./remo
 import type { RemoteStore } from "./remote/store"
 import { RemoteShell } from "./remote/ui/shell"
 import { InvitePage } from "./remote/ui/invite"
-import { REMOTE_INVITE_PATH, REMOTE_ROOT, REMOTE_VIEWS, canonicalRemotePath, remoteRouteRewrite } from "./routes"
+import { REMOTE_INVITE_PATH, REMOTE_ROOT, REMOTE_VIEWS, canonicalRemotePath, remoteDocumentRedirect, remoteRouteRewrite } from "./routes"
 import { Tooltips } from "./ui/tooltip"
 import { UpdateNotice } from "./pwa/update-notice"
 
@@ -16,6 +16,7 @@ const remoteUnknownPath = "/remote/$"
 const ChangelogPage = lazyRouteComponent(() => import("./ui/changelog"), "ChangelogPage")
 
 export function createAppRouter(options: { readonly createRemoteStore?: () => RemoteStore; readonly history?: RouterHistory } = {}) {
+  const documentPath = options.history === undefined && typeof window !== "undefined" ? window.location.pathname : undefined
   if (options.history) {
     const location = options.history.location
     const path = canonicalRemotePath(location.pathname)
@@ -25,6 +26,10 @@ export function createAppRouter(options: { readonly createRemoteStore?: () => Re
     if (path !== window.location.pathname) window.history.replaceState(window.history.state, "", `${path}${window.location.search}${window.location.hash}`)
   }
   const rootRoute = createRootRoute({
+    beforeLoad: ({ location, preload }) => {
+      const documentRedirect = remoteDocumentRedirect(documentPath, location.publicHref, preload)
+      if (documentRedirect) throw redirect(documentRedirect)
+    },
     component: RootShell,
     notFoundComponent: () => (
       <MarketingLayout>

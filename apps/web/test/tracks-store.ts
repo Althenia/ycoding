@@ -5,6 +5,7 @@ import { createRemoteTransport } from "../src/remote/transport"
 import type { RelayRequestView } from "../src/remote/wire-views"
 import { BinarySocket, fixtureSession, fixtureSnapshot, fixtureSourceEpoch } from "./wire-peer"
 import { logReadResult } from "./relay-double"
+import type { MoqTrackFrame } from "../../shared/src/protocol/v5/moq"
 
 export class VisibilitySignals extends EventTarget {
   hidden = false
@@ -43,6 +44,7 @@ export type TracksStoreOptions = {
   readonly respond?: (request: RelayRequestView, dispatch: Dispatch, peer: BinarySocket) => boolean
   /** Replaces the default acceptance of a track SUBSCRIBE. */
   readonly trackSubscribe?: (requestID: number, track: string, socket: BinarySocket) => void
+  readonly trackFrame?: (frame: MoqTrackFrame, socket: BinarySocket) => void
   /** Backend source epoch announced by the socket at this index. */
   readonly sourceEpoch?: (index: number) => string
   /** A shared clock lets two stores run against one schedule. */
@@ -189,7 +191,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
             },
             options.sourceEpoch?.(sockets.length) ?? fixtureSourceEpoch,
             undefined,
-            { mode: "tracks", trackSubscribe: options.trackSubscribe },
+            { mode: "tracks", trackSubscribe: options.trackSubscribe, trackFrame: options.trackFrame },
           )
           sockets.push(socket)
           return socket as unknown as WebSocket

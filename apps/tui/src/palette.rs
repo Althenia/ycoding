@@ -4,6 +4,8 @@ use crate::{dialog::SelectOption, session::App, wire};
 pub(crate) enum Command {
     Sessions,
     New,
+    NewMeeting,
+    Meetings,
     Refresh,
     Share,
     Rename,
@@ -120,6 +122,7 @@ pub(crate) enum Command {
     HalfPageDown,
     Chrome,
     IsolatedBrowser,
+    Voice,
     Board,
     FocusSheet,
     UnitTimeline,
@@ -138,6 +141,7 @@ enum Scope {
     Reverted,
     SessionPalette,
     SessionSlash,
+    Voice,
     SideChat,
     Running,
     Interruptible,
@@ -294,6 +298,22 @@ const ENTRIES: &[Entry] = &[
         "Session",
         &["new", "clear"],
         "⌃x n",
+        Scope::Always,
+    ),
+    entry(
+        Command::NewMeeting,
+        "New Meeting",
+        "Session",
+        &["new-meeting"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Meetings,
+        "Meetings",
+        "Session",
+        &["meetings"],
+        "",
         Scope::Always,
     ),
     entry(
@@ -1088,6 +1108,14 @@ const ENTRIES: &[Entry] = &[
         Scope::SessionPalette,
     ),
     entry(
+        Command::Voice,
+        "Voice conversation",
+        "Session",
+        &["voice"],
+        "",
+        Scope::Voice,
+    ),
+    entry(
         Command::Context,
         "Open context breakdown",
         "Session",
@@ -1228,6 +1256,7 @@ pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
         Command::Update => !matches!(app.updates, crate::updates::Updates::Unavailable),
         Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
         Command::Diff => app.settings.builtin_enabled("diff-viewer"),
+        Command::Voice => app.id.is_some() && app.dot_thread.is_none(),
         _ => true,
     }
 }
@@ -1247,7 +1276,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always => route_enabled(app, entry.command),
+        Scope::Always | Scope::Voice => route_enabled(app, entry.command),
         Scope::Older => older,
         Scope::HistoryError => failed,
         Scope::SendRetry => retry,
@@ -1277,7 +1306,7 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
     let side = session && crate::drafting::side_chat(app);
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always | Scope::SessionPalette => route_enabled(app, entry.command),
+        Scope::Always | Scope::SessionPalette | Scope::Voice => route_enabled(app, entry.command),
         Scope::Project => project,
         Scope::Session | Scope::SessionSlash => session,
         Scope::Reverted => reverted,
@@ -1528,6 +1557,59 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn voice_conversation_opens_from_palette_and_slash_without_starting() {
+        for size in [(110, 50), (80, 24)] {
+            let screen = |app: &App| {
+                crate::view::frame(app, size)
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut app = home();
+            assert!(slash(&app, "voice").is_none());
+            app.switch("ses_palette_voice".into());
+            app.fresh = true;
+            assert!(slash(&app, "voice").is_some(), "missing Session /voice");
+            app.draft.insert("draft β");
+            app.press(Key::Ctrl('p'), size);
+            for ch in "voice conversation".chars() {
+                app.press(Key::Char(ch), size);
+            }
+            app.press(Key::Enter, size);
+            let assert_dialog = |app: &App| {
+                assert!(matches!(app.modal, Modal::Voice));
+                let text = screen(app);
+                for expected in [
+                    "Voice conversation",
+                    "Gemini Live",
+                    "OpenAI Realtime",
+                    "Stopped",
+                ] {
+                    assert!(
+                        text.contains(expected),
+                        "missing {expected} at {size:?}\n{text}"
+                    );
+                }
+                assert!(!text.contains("Voice: Connecting"));
+            };
+            assert_dialog(&app);
+            app.press(Key::Escape, size);
+            assert_eq!(app.draft.text(), "draft β");
+            app.draft.clear();
+            app.switch_view(crate::sheet::View::Focus);
+            for ch in "/voice".chars() {
+                app.press(Key::Char(ch), size);
+            }
+            app.press(Key::Enter, size);
+            assert_dialog(&app);
+            app.press(Key::Escape, size);
+            assert!(app.draft.text().is_empty());
+        }
     }
 
     #[test]

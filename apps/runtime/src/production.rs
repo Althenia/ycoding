@@ -61,6 +61,7 @@ pub struct Production {
 }
 
 pub struct Composed {
+    pub(crate) participant: Option<Arc<ycoding_core::meeting::participant::Coordinator>>,
     pub configuration: Arc<config::Configuration>,
     pub models: Arc<model::Resolver>,
     pub credentials: credential::Service,
@@ -1158,9 +1159,15 @@ impl Core {
             incidents,
             maintenance: Some(maintenance),
             goal_workers: Default::default(),
+            voice_media: Default::default(),
             shutdown: Arc::new(Shutdown::with_parent(context.parent_owner())),
             lifetime: None,
         };
+        snapshot
+            .register_voice_handler(Arc::new(crate::voice::Coordinator::new(
+                &factory.options.env,
+            )))
+            .map_err(|_| unavailable("voice handler"))?;
         let mut core = snapshot.clone();
         snapshot.shutdown = Arc::new(Shutdown::with_parent(context.parent_owner()));
         core.lifetime = Some(context.retain(
@@ -2381,7 +2388,7 @@ impl Factory {
                 tools: registry.clone(),
                 attachments,
                 instructions,
-                analysis: meeting.map(|meeting| meeting.analysis),
+                analysis: meeting.as_ref().map(|meeting| meeting.analysis.clone()),
                 configuration: Some(prepared.disk.clone()),
                 image_analyzer: Some(image_analyzer),
                 extensions,
@@ -2502,6 +2509,7 @@ impl Factory {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let (reload, reload_tasks) = start_reload();
             let mut composed = Composed {
+                participant: meeting.map(|meeting| meeting.participant),
                 configuration: prepared.disk,
                 models: prepared.models,
                 credentials: self.credentials.clone(),

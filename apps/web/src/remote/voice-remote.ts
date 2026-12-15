@@ -1,0 +1,39 @@
+import { VoiceStartError, type VoiceError, type VoiceOptions, type VoiceStream } from "@ycoding-ai/remote"
+import type { VoiceSessionEvent } from "./voice-session"
+
+const errors: Record<VoiceError, string> = {
+  unavailable: "Voice is unavailable on this machine. Check the connection and try again.",
+  denied: "The machine did not allow voice for this Session.",
+  invalid: "The machine rejected the voice request. Update the clients and try again.",
+  overloaded: "Voice is busy. Wait briefly, then start again.",
+  provider: "The provider could not connect. Check its setup on the machine and try again.",
+}
+
+async function receiveVoice(stream: VoiceStream, signal: AbortSignal, receive: (event: VoiceSessionEvent) => void) {
+  for await (const event of stream) {
+    if (signal.aborted) return
+    if (event.type === "audio") receive({ kind: "audio", pcm: event.pcm, outputID: event.outputID })
+    if (event.type === "error") receive({ kind: "error", message: errors[event.error] })
+    if (event.type === "status") {
+      if (event.status === "thinking" || event.status === "listening") receive({ kind: event.status })
+      if (event.status === "interrupted") receive({ kind: "speechStarted" })
+    }
+    if (event.type === "end") break
+  }
+  if (!signal.aborted) receive({ kind: "end" })
+}
+
+export function remoteVoiceError(cause: unknown) {
+  return cause instanceof VoiceStartError ? errors[cause.code] : undefined
+}
+
+export async function openRemoteVoice(start: (input: VoiceOptions) => Promise<VoiceStream>, input: VoiceOptions, receive: (event: VoiceSessionEvent) => void, signal: AbortSignal) {
+  const stream = await start({ ...input, signal })
+  return {
+    listen: () => { void receiveVoice(stream, signal, receive).catch(() => { if (!signal.aborted) receive({ kind: "end" }) }) },
+    sendAudio: (pcm: Uint8Array) => { stream.sendAudio(pcm); return !signal.aborted },
+    setMuted: (muted: boolean) => { stream.mute(muted); return !signal.aborted },
+    interrupt: (outputID: string, played: number) => { stream.interrupt(outputID, played); return !signal.aborted },
+    stop: () => stream.stop(),
+  }
+}

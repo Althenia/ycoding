@@ -14,23 +14,50 @@ import type { RemoteErrorCode } from "../../../apps/shared/src/remote/index"
 
 /**
  * Security headers applied to every response this worker generates or delegates.
- * HTML, JSON, and redirect responses get the same baseline; connect-src/frame
- * policy for the SPA itself belongs to the web lane's own asset headers.
+ * Connect-src/frame policy for the SPA belongs to the web lane's asset headers.
  */
 const securityHeaders: ReadonlyArray<readonly [string, string]> = [
   ["x-content-type-options", "nosniff"],
   ["referrer-policy", "strict-origin-when-cross-origin"],
   ["x-frame-options", "DENY"],
   ["cross-origin-opener-policy", "same-origin"],
-  ["permissions-policy", "camera=(), microphone=(), geolocation=()"],
   ["strict-transport-security", "max-age=31536000; includeSubDomains"],
 ]
 
-/** Adds the baseline headers without overwriting anything the origin set. */
-export function withSecurityHeaders(response: Response): Response {
+const documentVary = ["origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+
+/** Fills missing security headers and caps permissions to the worker's policy. */
+export function withSecurityHeaders(
+  response: Response,
+  context: { readonly remoteShell?: boolean; readonly microphoneOrigin?: string } = {},
+): Response {
   const headers = new Headers(response.headers)
   for (const [name, value] of securityHeaders) if (!headers.has(name)) headers.set(name, value)
+  if (context.remoteShell) {
+    const existing = headers.get("vary")?.toLowerCase().split(/\s*,\s*/) ?? []
+    if (!existing.includes("*")) {
+      for (const name of documentVary) if (!existing.includes(name)) headers.append("vary", name)
+    }
+  }
+  const upstream = headers.get("permissions-policy")
+  if (response.status !== 304 || context.microphoneOrigin === undefined || upstream !== null) {
+    const microphoneOrigin = response.status === 200 ? context.microphoneOrigin : undefined
+    headers.set("permissions-policy", permissionsPolicy(upstream, microphoneOrigin))
+  }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
+
+function permissionsPolicy(upstream: string | null, microphoneOrigin: string | undefined): string {
+  const directives = (upstream?.match(/(?:[^,"]|"(?:[^"\\]|\\.)*")+/g) ?? []).map((directive) => directive.trim())
+  const microphone = directives.filter((directive) => /^microphone\b\s*(?:[=;]|$)/.test(directive))
+  const allowMicrophone = microphoneOrigin !== undefined && microphone.every((directive) => {
+    const allowlist = /^microphone\s*=\s*(\*|\(((?:[^)"]|"(?:[^"\\]|\\.)*")*)\))/.exec(directive)
+    if (allowlist?.[1] === "*") return true
+    const origins: readonly string[] = allowlist?.[2]?.match(/"(?:[^"\\]|\\.)*"|[^ "]+/g) ?? []
+    return origins.includes("self") || origins.includes(JSON.stringify(microphoneOrigin))
+  })
+  const other = directives.filter((directive) => !/^(?:camera|microphone|geolocation)\b\s*(?:[=;]|$)/.test(directive))
+  return ["camera=()", allowMicrophone ? "microphone=(self)" : "microphone=()", "geolocation=()", ...other].join(", ")
 }
 
 export function readCookie(header: string | null, name: string): string | undefined {

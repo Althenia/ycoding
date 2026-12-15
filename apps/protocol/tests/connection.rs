@@ -2420,6 +2420,49 @@ fn generated_relay_operation() -> v5::OperationDescriptor {
 }
 
 #[test]
+fn meeting_scope_requires_authorized_workspace_remotely_and_location_locally() {
+    use v5::PeerRole::{Agent, Relay, RemoteClient};
+    use v5::scope::Target;
+    let location = Target::Location(ycoding_protocol::encode_lossless(
+        &"/project".encode_utf16().collect::<Vec<_>>(),
+    ));
+    let workspace = Target::Workspace("workspace".into());
+    let request = |binding: &mut Binding, target| {
+        binding.request(
+            7000,
+            v5::Scope {
+                target: Some(target),
+            },
+            v5::MeetingCapabilitiesRequest::default().encode_to_vec(),
+            4,
+        )
+    };
+    let (mut local, _) = pair();
+    let (mut remote, _) = role_pair(RemoteClient, Relay, OPERATIONS.clone());
+    let (_, mut relay) = role_pair(Agent, Relay, OPERATIONS.clone());
+    assert_eq!(
+        request(&mut local, workspace.clone()),
+        Err(ProtocolError::Direction)
+    );
+    request(&mut local, location.clone()).unwrap();
+    assert_eq!(
+        request(&mut remote, workspace.clone()),
+        Err(ProtocolError::Direction)
+    );
+    remote.replace_authority(
+        BTreeSet::from(["session".into()]),
+        BTreeSet::from(["workspace".into()]),
+    );
+    for binding in [&mut remote, &mut relay] {
+        for target in [location.clone(), Target::Session("session".into())] {
+            assert_eq!(request(binding, target), Err(ProtocolError::Direction));
+        }
+        assert_eq!(binding.machine.stats().pending_requests, 0);
+        request(binding, workspace.clone()).unwrap();
+    }
+}
+
+#[test]
 fn canonical_remote_scopes_allow_session_events_and_deny_global_or_location_feeds() {
     for target in [
         v5::scope::Target::Session("session".into()),

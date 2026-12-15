@@ -319,10 +319,22 @@ pub(crate) fn requires_repair(snapshot: &Snapshot, id: &LosslessString) -> Resul
             limit: 1,
         },
     )?;
-    Ok(failures.first().is_some_and(|row| {
-        let JsonValue::Object(data) = &row.record.data else { return false; };
-        matches!(data.get(&"error".into()), Some(JsonValue::Object(error)) if matches!(error.get(&"type".into()), Some(JsonValue::String(kind)) if kind.as_str() == Some("recovery_invalid")))
-    }))
+    Ok(failures
+        .first()
+        .is_some_and(|row| invalid_recovery(&row.record)))
+}
+
+pub(crate) fn requires_repair_in(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
+    Ok(latest(tx, id, &["session.execution.failed.1"])?
+        .as_ref()
+        .is_some_and(invalid_recovery))
+}
+
+fn invalid_recovery(event: &Event) -> bool {
+    let JsonValue::Object(data) = &event.data else {
+        return false;
+    };
+    matches!(data.get(&"error".into()), Some(JsonValue::Object(error)) if matches!(error.get(&"type".into()), Some(JsonValue::String(kind)) if kind.as_str() == Some("recovery_invalid")))
 }
 
 #[cfg(test)]

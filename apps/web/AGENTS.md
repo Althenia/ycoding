@@ -28,9 +28,13 @@ Run `bun test --cwd apps/web ./src/remote/ui/evidence-model.test.ts ./src/remote
 
 For Activity counts and compact footer continuity, run `bun test --cwd apps/web ./src/remote/ui/status-footer-model.test.ts ./src/remote/ui/team-model.test.ts ./test/remote-team.test.ts` and, with the same headless browser, `bun test --cwd apps/web verify/guardrail-family.integration.test.ts verify/remote-shell-layout.integration.test.ts -t 'Session activity order|replaces the phone Team bar'`.
 
-### Local browser setup
+### Meeting
+
+`src/remote/meeting.ts` sends workspace-scoped participant operations. Never pass a Location, key or connector URL. Use the returned Session for private work. Reconnect reads snapshots, never replays a participant action. Check `bun test --cwd apps/web src/remote/wire.test.ts src/remote/ui/meeting.test.tsx` and the named `New Meeting` cases in `verify/new-session.integration.test.ts` with the browser below.
 
 `src/remote/decision-dock.ts` selects automatic cards for Board, Focus and Timeline, not the Review inventory. Check `bun test --cwd apps/web ./src/remote/decision-dock.test.ts` and the local `Defer preserves` cases in `verify/reading-room.integration.test.ts` for explicit Review, composer focus and reconnect.
+
+### Local browser setup
 
 `bun test` loads `test/solid-preload.ts` through `bunfig.toml` to compile JSX with the installed `vite-plugin-solid` compiler in SSR mode. Keep DOM rendering checks in the real-browser integration suites; the Bun source suites have no browser DOM.
 
@@ -62,6 +66,10 @@ Bound resolved managed-image reuse to 32 sources and 8 MiB of data-URL text, evi
 Run `bun test test/remote-image.test.ts src/remote/image-cache.test.ts` and the configured-Chrome `bun test verify/image-cache.integration.test.ts` after changing this cache or its ownership.
 
 ## Prompt delivery and reconnect stability
+
+Session voice uses `src/remote/voice-session.ts` to own one explicit start through stop and `src/remote/voice-remote.ts` to consume the shared authenticated voice stream. `src/remote/voice-audio.ts` and `voice-audio-worklet.js` own browser capture and playback; do not retain or log PCM. Voice playback interruption never calls the Session work interrupt. A hidden or switched Session releases both the browser audio resources and the stream. The voice document policy belongs to the Worker, and navigation across the Remote boundary loads a new document; an offline shell does not replay a microphone grant.
+
+Exercise `bun test --cwd apps/web ./src/remote/voice-audio.test.ts ./src/remote/voice-session.test.ts ./src/remote/ui/voice-control.test.tsx ./test/remote-voice.test.ts ./src/routes.test.ts ./src/pwa/offline.test.ts`. The [Worker route tests](../../infra/cloudflare/test/router.test.ts) exercise the document boundary with synthetic requests. With the configured Chrome, also run `bun test --cwd apps/web verify/voice-chat.integration.test.ts verify/voice-document.integration.test.ts`; the voice render uses a synthetic AudioContext media source, never a microphone.
 
 Use `productionTimers: true` with `transportFixture` to exercise the Web factory's actual cadence and backoff. Run `bun test --cwd apps/web ./src/remote/transport-lifecycle.test.ts ./src/remote/transport-liveness.test.ts ./test/remote-unsubscribe.test.ts ./test/remote-track-fragments.test.ts ./src/remote/store-notifications.test.ts` from the root. For real sockets use the [local recovery driver](../../infra/cloudflare/AGENTS.md#browser-recovery). Its Chrome launch guard is tested separately with `bun test --cwd apps/web ./verify/recovery-chrome.test.ts`.
 

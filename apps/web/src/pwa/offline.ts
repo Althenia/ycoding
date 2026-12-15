@@ -1,11 +1,21 @@
-import { REMOTE_ROOT } from "../routes"
+import { isRemoteDocumentPath } from "../routes"
 
 export const CACHE_PREFIX = "ycoding-web-shell-"
 export const CACHE_NAME = "ycoding-web-shell-v5"
 export const OFFLINE_FALLBACK_URL = "/offline.html"
 
 export function isRemotePath(pathname: string) {
-  return pathname === REMOTE_ROOT || pathname.startsWith(`${REMOTE_ROOT}/`)
+  return isRemoteDocumentPath(pathname)
+}
+
+export function offlineDocument(cached: Response): Response {
+  const headers = new Headers(cached.headers)
+  const policy = headers.get("Permissions-Policy") ?? "camera=(), geolocation=()"
+  const directives = policy.split(",").map((directive) => directive.trim())
+  const deniesMic = directives.map((directive) => /^microphone\s*=/.test(directive) ? "microphone=()" : directive)
+  if (!deniesMic.includes("microphone=()")) deniesMic.unshift("microphone=()")
+  headers.set("Permissions-Policy", deniesMic.join(", "))
+  return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers })
 }
 
 /**

@@ -15,6 +15,30 @@ import {
 } from "@ycoding-ai/remote"
 import { readWireMessage, writeWireMessage, prepareRemoteRequest } from "./wire"
 
+test("Meeting requests use the advertised workspace only, never a caller-selected Location", () => {
+  const identity = { meeting_id: "meeting_a", request_id: "request_a" }
+  for (const [operation, input] of [
+    ["meeting.capabilities", {}],
+    ["meeting.start", { request_id: "request_a", engineering_model: { providerID: "openai", id: "engineering" }, live_provider: "google" }],
+    ["meeting.join", { ...identity, meet: "https://meet.google.com/abc-defg-hij", mode: "when-addressed", speaking_enabled: false }],
+    ["meeting.snapshot", { meeting_id: "meeting_a" }],
+    ["meeting.control", { ...identity, action: "mute" }],
+    ["meeting.prompt", { ...identity, text: "Private question" }],
+    ["meeting.speak", { ...identity, text: "Reviewed text", reviewed: true }],
+    ["meeting.leave", identity],
+    ["meeting.intelligence", { meeting_id: "meeting_a" }],
+  ] as const) {
+    const request = prepareRemoteRequest(operation, { workspaceID: "wsp_browser", input })
+    expect(request.scope.target).toEqual({ case: "workspace", value: "wsp_browser" })
+    expect(readWireMessage(request.codec.request.schema, request.codec.request.decode(request.payload))).toEqual({ query: {}, ...input })
+    expect(() => { prepareRemoteRequest(operation, { input }) }).toThrow("advertised workspace")
+    expect(() => { prepareRemoteRequest(operation, { sessionID: "ses_browser", workspaceID: "wsp_browser", input }) }).toThrow("advertised workspace")
+    const location = { directory: "/synthetic" }
+    expect(() => { prepareRemoteRequest(operation, { workspaceID: "wsp_browser", input: { ...input, location } }) }).toThrow("accepts no Location")
+    expect(() => { prepareRemoteRequest(operation, { workspaceID: "wsp_browser", input: { ...input, query: { location } } }) }).toThrow("accepts no Location")
+  }
+})
+
 test("staged prompt text passes relay validation and v5 request encoding", () => {
   const textUpload = "ycoding-upload://00000000-0000-4000-8000-000000000000"
   const frame = { type: "request" as const, id: "req_1", operation: "session.prompt" as const, sessionID: "ses_browser", input: { id: "msg_1", text: "", textUpload } }

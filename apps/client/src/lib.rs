@@ -14,6 +14,8 @@ pub mod recall;
 pub mod terminal;
 pub mod transcript;
 pub mod usage;
+pub mod voice;
+pub mod voice_device;
 mod wire;
 
 use futures_channel::oneshot;

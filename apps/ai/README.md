@@ -14,9 +14,13 @@ Provider-native request lowering and incremental response settlement. This AGPL-
 | OpenRouter                                    | `providers::openrouter`, stateless Responses                      |
 | Custom OpenAI-compatible endpoints            | `providers::compatible`, Chat/Responses with an explicit base URL |
 | Google Gemini                                 | `google::route`, `gemini` streamGenerateContent                   |
+| Meeting audio                                 | `live::run`, Gemini Live or OpenAI Realtime WebSocket             |
+| Conversational voice                          | `voice::connect`, Gemini Live and OpenAI Realtime WebSockets      |
 | Standalone images                             | `image_providers::{openai, google}`                               |
 
 Core selects the supported providers and custom OpenAI- or Anthropic-compatible endpoints through these native wire families. A compatible route does not register another built-in provider. Localhost and remote custom endpoints use the same explicit endpoint and authentication contracts.
+
+`live::run` takes a resolved API key and the public instructions only. It uses the `voice` transport and provider state machines, removes work tools, and streams bounded PCM and input transcripts. Core owns the explicit Join action, host admission, playback, interruption and reconnect. See [Meeting setup](../../docs/meeting-intelligence.md#google-meet-participant).
 
 ## Inputs and execution
 
@@ -50,6 +54,23 @@ Codex binds resolved subscription credentials and optional account identity to i
 
 `image::Request` supports OpenAI generation/edits and Google Gemini image generation/edits independently from Session LLM execution. Explicit model/request HTTP options share authentication precedence and redacted failures. OpenAI supports ordered URL/file-ID JSON references and byte-preserving multipart uploads with protected model/prompt/image/mask fields. Absent usage is not zero. Invalid JSON, base64 and response shapes fail visibly.
 
+## Conversational voice
+
+`voice::connect(VoiceConfig, auth::Credential)` opens one full-duplex provider session, independent of the LLM Step executor. Run it on Compio. Supply the provider, trusted endpoint, speech-to-speech model, and its API key explicitly; instructions and voice are optional. Do not use a URL, model, or credential supplied by the remote voice client. AI reads no environment variables. WebSocket paths are provider-specific, `wss` is required except for literal loopback addresses, and credentials go in headers. Do not place credentials in URL fields. There is no redirect, provider fallback, reconnect, resumption, or command replay.
+
+| Provider | Endpoint and credential | Setup and audio |
+| --- | --- | --- |
+| Gemini Live | `GEMINI_LIVE_ENDPOINT`: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`; Gemini Developer API key in `x-goog-api-key`. Example model/voice: `gemini-4-live` / `Kore`. | Send `setup` with the `models/` resource, wait for `setupComplete`, send `realtimeInput.audio` with 16 kHz PCM; receive 24 kHz `serverContent.modelTurn` PCM. Stop or mute capture via `realtimeInput.audioStreamEnd` when input has been streaming. Enable non-blocking tools explicitly only on supported models via `gemini_async_tools`; the default is blocking. |
+| OpenAI Realtime | `OPENAI_REALTIME_ENDPOINT`: `wss://api.openai.com/v1/realtime`; adapter appends the selected `model` query parameter, with an OpenAI API key in `Authorization: Bearer`. Example model/voice: `gpt-realtime-2.1` / `marin`. | Wait for `session.created`, send `session.update` with GA Realtime audio configuration, wait for `session.updated`. Send `input_audio_buffer.append` and receive `response.output_audio.delta`. Both directions use 24 kHz PCM. This is not GPT-Live, a transcription session, or a Codex credential route. |
+
+Input is mono PCM16 little-endian, exactly 480 samples (960 bytes, 20 ms) per `VoiceCommand::Audio`. Each `VoiceEvent::Audio` carries an output ID and bytes in the same encoding, in full frames plus a possible short final frame at a clean output boundary. A consumer tracks the cumulative samples actually played for the output, not bytes received or queued. An interrupt identifies that output and cursor. OpenAI can cancel generation and truncate unplayed audio using `conversation.item.truncate` with the cursor converted to whole milliseconds. Gemini Live uses automatic activity detection for upstream barge-in; its public WebSocket contract has no operation to truncate provider history at a client playback sample. A valid local interrupt immediately drops that output and prevents late fragments from playing. Never reuse an output ID, input, or cursor across provider connections.
+
+`submit`, `steer`, `status`, and `cancel_specific` are typed proposals, not authorizations. They contain no shell, approval, target Session, or global cancel capability. The caller resolves work IDs against its authorized conversation and sends a bounded typed result on the original provider call ID. OpenAI proposals are held until a completed response confirms the completed function item. Gemini emits complete `toolCall` envelopes and can revoke individual calls via `toolCallCancellation`. The caller must honor cancellation and treat terminal events as revoking unused proposals. The adapter never executes tools. `VoiceUsage` carries only reported token counts; missing counters stay absent and abrupt loss does not invent final usage.
+
+`send` and `recv` can run concurrently on the same connection; read `recv` from one consumer. `Close` writes a normal WebSocket close, while a provider `GoAway` is surfaced as `Closed(ProviderGoingAway)` without resuming. Abrupt loss is an `Error`, followed by end of stream. On termination, queued audio and proposals are discarded. Bounded queues fail explicitly instead of indefinitely buffering; neither audio, credentials, provider bodies, transcripts, nor tool content should be recorded by the caller. Do not enable raw WebSocket frame logging.
+
+Official references: [Gemini Live WebSocket reference](https://aistudio.google.com/api-reference/live), [Gemini Live capabilities](https://aistudio.google.com/docs/live-api/capabilities), [Gemini SDK WebSocket authentication](https://github.com/googleapis/go-genai/blob/main/live.go), [Gemini Live tools](https://aistudio.google.com/docs/live-api/tools), [OpenAI Realtime WebSockets](https://developers.openai.com/api/docs/guides/voice-websockets.md?api=realtime), [Realtime conversation and playback lifecycle](https://developers.openai.com/api/docs/guides/realtime-conversations.md), [Realtime client events](https://developers.openai.com/api/reference/resources/realtime/client-events), and [Realtime server events](https://developers.openai.com/api/reference/resources/realtime/server-events).
+
 ## Framing, cache and tools
 
 SSE retains fragments across byte boundaries, rejects invalid UTF-8, supports LF, CRLF and CR, joins multiline data, and ignores empty data, comments and retry directives. Chat stops reading at `[DONE]` but still requires a finish reason; Responses requires a terminal response object. The executor gates local tool calls on a successful terminal result across protocols. WebSocket actors own connections and heartbeats; abnormal close or delayed heartbeat fails visibly.
@@ -59,3 +80,5 @@ Cache policy is independent of quota reads and diagnostics. Tool schemas are nor
 ## Checks
 
 Run checks from the repository root through the Cargo gate. `tests/openai_providers.rs` covers native/compatible defaults and OpenRouter stateless/cache/reasoning contracts. `tests/anthropic_system_placement.rs` covers Anthropic mid-conversation system placement on the public and Claude Code wire. `tests/images.rs`, `image_options.rs` and `media_transport.rs` cover image rules and actual loopback HTTP/recorded request bytes. Dedicated OpenAI, Claude Code, Gemini, AI SDK and transport suites cover streaming, cache, quota, native wire, tool continuation and cancellation against loopback stand-ins. Fixtures are offline; these tests do not certify live subscription access.
+
+`cargo test --locked -p ycoding-ai --test voice_contract --test voice_gemini --test voice_openai` exercises the actual voice transports against strict local WebSocket peers with synthetic PCM and keys. No account or audio device is needed.

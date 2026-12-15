@@ -1215,6 +1215,350 @@ async fn stalled_consumer_overflows_only_its_subscription() {
     assert_eq!(fast.cursor(), Some(42));
 }
 
+#[compio::test]
+async fn voice_client_rejects_invalid_epoch_before_opening_tracks() {
+    use crate::voice::{VoiceProvider, VoiceStart};
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let requests = peer.socket.take_track_requests().unwrap();
+    let result = client
+        .unwrap()
+        .start_voice(VoiceStart {
+            session_id: SESSION.into(),
+            provider: VoiceProvider::GeminiLive,
+            client_epoch: "a/b".into(),
+        })
+        .await;
+    assert!(matches!(result, Err(Error::Domain(_))));
+    assert!(requests.is_empty());
+}
+
+fn voice_start(epoch: &str) -> crate::voice::VoiceStart {
+    crate::voice::VoiceStart {
+        session_id: SESSION.into(),
+        provider: crate::voice::VoiceProvider::OpenAIRealtime,
+        client_epoch: epoch.into(),
+    }
+}
+
+fn voice_packet(epoch: &str, sequence: u64, body: v5::voice_packet::Body) -> Vec<u8> {
+    v5::VoicePacket {
+        client_epoch: epoch.into(),
+        sequence,
+        conversation_id: "conversation".into(),
+        body: Some(body),
+    }
+    .encode_to_vec()
+}
+
+async fn voice_input(
+    input: &mut ycoding_moq::TrackReceiver,
+    epoch: &str,
+    sequence: u64,
+) -> v5::voice_packet::Body {
+    let Some(ycoding_moq::TrackEvent::Frame {
+        subgroup: 0,
+        payload,
+    }) = timeout(GUARD, input.recv()).await.unwrap()
+    else {
+        panic!("expected input on subgroup zero");
+    };
+    let packet =
+        ycoding_protocol::voice::decode(&payload, ycoding_protocol::voice::Direction::In).unwrap();
+    assert_eq!(packet.client_epoch, epoch);
+    assert_eq!(packet.sequence, sequence);
+    assert_eq!(
+        packet.conversation_id,
+        if sequence == 1 { "" } else { "conversation" }
+    );
+    packet.body.unwrap()
+}
+
+async fn voice_tracks(
+    peer: &mut Peer,
+    epoch: &str,
+) -> (ycoding_moq::TrackReceiver, ycoding_moq::TrackPublisher) {
+    use v5::voice_packet::Body;
+    let request = timeout(GUARD, peer.socket.accept_track())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.track(), format!("voice/v1/{epoch}/out"));
+    let output = request.accept_bounded(1, 16);
+    let mut wrong = peer.socket.subscribe_track("voice/v1/other/in").unwrap();
+    assert!(matches!(
+        timeout(GUARD, wrong.recv()).await.unwrap(),
+        Some(ycoding_moq::TrackEvent::Rejected { .. })
+    ));
+    let mut input = peer
+        .socket
+        .subscribe_track(format!("voice/v1/{epoch}/in"))
+        .unwrap();
+    timeout(GUARD, input.take_accepted().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(voice_input(&mut input, epoch, 1).await, Body::Start(start) if start.session_id == SESSION && start.provider == v5::VoiceProvider::OpenAiRealtime as i32)
+    );
+    (input, output)
+}
+
+async fn voice_pair(
+    client: &Client,
+    peer: &mut Peer,
+    epoch: &str,
+) -> (
+    crate::voice::VoiceStream,
+    ycoding_moq::TrackReceiver,
+    ycoding_moq::TrackPublisher,
+) {
+    use v5::voice_packet::Body;
+    let (stream, (input, output)) = futures_util::join!(
+        timeout(GUARD, client.start_voice(voice_start(epoch))),
+        async {
+            let (input, output) = voice_tracks(peer, epoch).await;
+            assert!(output.send(voice_packet(epoch, 1, Body::Ready(v5::Empty {}))));
+            (input, output)
+        }
+    );
+    (stream.unwrap().unwrap(), input, output)
+}
+
+#[compio::test]
+async fn voice_pairs_tracks_filters_stale_audio_and_orders_input() {
+    use crate::voice::{VoiceEvent, VoiceStatus};
+    use v5::voice_packet::Body;
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    let (stream, mut input, output) = voice_pair(&client, &mut peer, "test").await;
+    assert_eq!(stream.conversation_id(), "conversation");
+    assert!(stream.send_audio(&[0]).is_err());
+    assert!(stream.send_audio(&[0; 962]).is_err());
+    stream.send_audio(&[1, 2]).unwrap();
+    stream.mute(true).unwrap();
+    stream.send_audio(&[3, 4]).unwrap();
+    assert!(
+        matches!(voice_input(&mut input, "test", 2).await, Body::Audio(audio) if audio.output_id.is_none() && audio.pcm == [1, 2])
+    );
+    assert!(matches!(
+        voice_input(&mut input, "test", 3).await,
+        Body::Muted(true)
+    ));
+    let audio = |id: &str| {
+        Body::Audio(v5::VoiceAudio {
+            output_id: Some(id.into()),
+            pcm: vec![3, 4],
+        })
+    };
+    assert!(output.send(voice_packet("stale", 2, audio("old"))));
+    assert!(output.send(voice_packet(
+        "test",
+        2,
+        Body::Status(v5::VoiceStatus::Speaking as i32)
+    )));
+    assert!(output.send(voice_packet("test", 2, audio("duplicate"))));
+    assert!(output.send(voice_packet("test", 3, voice_frame("item"))));
+    assert!(matches!(
+        timeout(GUARD, stream.recv()).await.unwrap(),
+        Some(VoiceEvent::Status(VoiceStatus::Speaking))
+    ));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "item" && pcm == [7; 960])
+    );
+    stream.interrupt("item", 37).unwrap();
+    assert!(
+        matches!(voice_input(&mut input, "test", 4).await, Body::Interrupt(i) if i.output_id == "item" && i.played_samples == 37)
+    );
+    assert!(output.send(voice_packet("test", 4, audio("item"))));
+    assert!(output.send(voice_packet("test", 5, audio("next"))));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "next" && pcm == [3, 4])
+    );
+    stream.stop().unwrap();
+    assert!(stream.send_audio(&[0, 0]).is_err());
+    assert!(matches!(
+        voice_input(&mut input, "test", 5).await,
+        Body::Stop(_)
+    ));
+    timeout(GUARD, output.closed()).await.unwrap();
+}
+
+#[compio::test]
+async fn voice_server_interrupt_preserves_fifo_and_allows_one_playout_cursor() {
+    use crate::voice::{VoiceEvent, VoiceStatus};
+    use v5::voice_packet::Body;
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    let (stream, mut input, output) = voice_pair(&client, &mut peer, "active").await;
+    let interrupted = || Body::Status(v5::VoiceStatus::Interrupted as i32);
+    assert!(output.send(voice_packet("active", 2, interrupted())));
+    assert!(output.send(voice_packet("active", 3, voice_frame("item"))));
+    assert!(output.send(voice_packet("old", 80, interrupted())));
+    assert!(output.send(voice_packet("active", 4, voice_frame("item"))));
+    assert!(output.send(voice_packet("active", 5, interrupted())));
+    assert!(output.send(voice_packet("active", 6, interrupted())));
+    assert!(output.send(voice_packet("active", 7, voice_frame("item"))));
+    for _ in 0..2 {
+        assert!(
+            matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "item" && pcm == [7; 960])
+        );
+    }
+    assert!(matches!(
+        timeout(GUARD, stream.recv()).await.unwrap(),
+        Some(VoiceEvent::Status(VoiceStatus::Interrupted))
+    ));
+    stream.interrupt("item", 961).unwrap();
+    stream.interrupt("item", 713).unwrap();
+    stream.interrupt("item", 713).unwrap();
+    stream.interrupt("item", 960).unwrap();
+    stream.mute(false).unwrap();
+    assert!(
+        matches!(voice_input(&mut input, "active", 2).await, Body::Interrupt(i) if i.output_id == "item" && i.played_samples == 713)
+    );
+    assert!(matches!(
+        voice_input(&mut input, "active", 3).await,
+        Body::Muted(false)
+    ));
+    assert!(output.send(voice_packet("active", 8, voice_frame("next"))));
+    assert!(output.send(voice_packet("active", 9, voice_frame("item"))));
+    assert!(output.send(voice_packet("active", 10, voice_frame("next"))));
+    for _ in 0..2 {
+        assert!(
+            matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, .. }) if output_id == "next")
+        );
+    }
+}
+
+fn voice_frame(id: &str) -> v5::voice_packet::Body {
+    v5::voice_packet::Body::Audio(v5::VoiceAudio {
+        output_id: Some(id.into()),
+        pcm: vec![7; 960],
+    })
+}
+
+#[compio::test]
+async fn voice_local_interrupt_ignores_absent_future_stale_and_impossible_cursors() {
+    use crate::voice::VoiceEvent;
+    use v5::voice_packet::Body;
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    let (stream, mut input, output) = voice_pair(&client, &mut peer, "local").await;
+    stream.interrupt("item", 0).unwrap();
+    assert!(output.send(voice_packet("local", 2, voice_frame("item"))));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, .. }) if output_id == "item")
+    );
+    stream.interrupt("item", 481).unwrap();
+    stream.interrupt("next", 0).unwrap();
+    assert!(output.send(voice_packet("local", 3, voice_frame("item"))));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, .. }) if output_id == "item")
+    );
+    stream.interrupt("item", 713).unwrap();
+    stream.interrupt("item", 713).unwrap();
+    assert!(
+        matches!(voice_input(&mut input, "local", 2).await, Body::Interrupt(i) if i.output_id == "item" && i.played_samples == 713)
+    );
+    assert!(output.send(voice_packet("local", 4, voice_frame("next"))));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, .. }) if output_id == "next")
+    );
+    stream.interrupt("item", 37).unwrap();
+    stream.interrupt("next", 480).unwrap();
+    assert!(
+        matches!(voice_input(&mut input, "local", 3).await, Body::Interrupt(i) if i.output_id == "next" && i.played_samples == 480)
+    );
+    assert!(output.send(voice_packet("local", 5, voice_frame("item"))));
+    assert!(output.send(voice_packet("local", 6, voice_frame("new"))));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, .. }) if output_id == "new")
+    );
+}
+
+#[compio::test]
+async fn voice_cancel_pending_start_releases_pair_and_stop_is_idempotent() {
+    use crate::voice::VoiceEvent;
+    use v5::voice_packet::Body;
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    let (mut old_input, old_output) = futures_util::select_biased! {
+        _ = client.start_voice(voice_start("pending")).fuse() => panic!("voice start settled before Ready"),
+        tracks = voice_tracks(&mut peer, "pending").fuse() => tracks,
+    };
+    let (stream, mut input, output) = voice_pair(&client, &mut peer, "fresh").await;
+    timeout(GUARD, old_output.closed()).await.unwrap();
+    assert!(matches!(
+        timeout(GUARD, old_input.recv()).await.unwrap(),
+        Some(ycoding_moq::TrackEvent::Done { .. })
+    ));
+    assert!(output.send(voice_packet("pending", 2, voice_frame("old"))));
+    assert!(output.send(voice_packet("fresh", 2, voice_frame("new"))));
+    assert!(
+        matches!(timeout(GUARD, stream.recv()).await.unwrap(), Some(VoiceEvent::Audio { output_id, .. }) if output_id == "new")
+    );
+    stream.stop().unwrap();
+    stream.stop().unwrap();
+    assert!(matches!(
+        voice_input(&mut input, "fresh", 2).await,
+        Body::Stop(_)
+    ));
+    assert!(matches!(
+        timeout(GUARD, stream.recv()).await.unwrap(),
+        Some(VoiceEvent::End)
+    ));
+    assert!(timeout(GUARD, stream.recv()).await.unwrap().is_none());
+    timeout(GUARD, output.closed()).await.unwrap();
+}
+
+#[compio::test]
+async fn voice_faults_and_restarts_leave_sibling_live() {
+    use crate::voice::{VoiceError, VoiceEvent};
+    use v5::voice_packet::Body;
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    assert_eq!(peer.receive().await, vec![Decision::Established]);
+    peer.flush().await;
+    let (live, sibling) = futures_util::join!(client.subscribe_session(SESSION), async {
+        timeout(GUARD, peer.socket.accept_track())
+            .await
+            .unwrap()
+            .unwrap()
+            .accept(1)
+    });
+    let mut live = live.unwrap();
+    for index in 1..=3 {
+        let epoch = format!("retry-{index}");
+        let (stream, _input, output) = voice_pair(&client, &mut peer, &epoch).await;
+        assert!(output.send(vec![0; 1537]));
+        assert!(matches!(
+            timeout(GUARD, stream.recv()).await.unwrap(),
+            Some(VoiceEvent::Error(VoiceError::Invalid))
+        ));
+        assert!(stream.recv().await.is_none());
+        timeout(GUARD, output.closed()).await.unwrap();
+        assert!(sibling.send(track_event_frame(
+            &format!("track:session/{SESSION}/live"),
+            session_scope(),
+            Some(index),
+            vec![durable_text_ended_record(SESSION, index, 16)]
+        )));
+        assert!(
+            timeout(GUARD, live.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_some()
+        );
+    }
+    let (stream, _input, output) = voice_pair(&client, &mut peer, "final").await;
+    assert!(output.send(voice_packet("final", 2, Body::End(v5::Empty {}))));
+    assert!(matches!(
+        timeout(GUARD, stream.recv()).await.unwrap(),
+        Some(VoiceEvent::End)
+    ));
+    assert!(stream.recv().await.is_none());
+}
+
 async fn accepted<T>(
     subscribe: impl Future<Output = Result<T, Error>>,
     requests: &async_channel::Receiver<ycoding_moq::TrackRequest>,
@@ -1623,6 +1967,10 @@ async fn legacy_peer_falls_back_from_subscribe_index_and_session() {
     .await;
     let client = client.unwrap();
     assert!(!client.supports_tracks());
+    assert!(matches!(
+        client.start_voice(voice_start("legacy")).await,
+        Err(Error::Transport(crate::TRACK_NOT_SUPPORTED))
+    ));
 
     let global = wire::scope(v5::scope::Target::Global(v5::Empty {}));
     let (index, ()) = futures_util::join!(client.subscribe_index(), async {

@@ -15,6 +15,7 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 | Path | Responsibility |
 | --- | --- |
 | `pending.rs` | One-transaction admission (`admit_in`), pending rows, steer and queue delivery. |
+| `voice.rs` | Bound root or active Project Master eligibility, transactional role and pause checks, synthetic voice work admission by trusted utterance identity, exact-turn steering and interruption, pending withdrawal and wake-failure reconciliation. |
 | `run_coordinator.rs`, `execution.rs`, `execution/interrupted.rs` | One drain per Session, wakes, the process-global `Execution`, settlement of interrupted runs. |
 | `runner/` | The only prompt loop ([guide](./runner/AGENTS.md)). |
 | `projector.rs`, `store.rs`, `index.rs`, `history.rs`, `live_state.rs` | Event to row projection, the store `Service`, lock-free `SessionIndex` (`ArcSwapOption<SessionIndexSnapshot>`), history reads. |
@@ -51,6 +52,7 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 
 ```sh
 cargo test --locked -p ycoding-core --test session_admission --test session_execution --test session_step_lifecycle --test session_restart
+cargo test --locked -p ycoding-core --test session_voice --test session_coordinator --test session_app_turn
 cargo test --locked -p ycoding-core --test session_projector --test session_retention --test prompt_prefix_stability
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-core --all-targets -- -D warnings

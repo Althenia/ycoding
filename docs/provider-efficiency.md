@@ -27,6 +27,8 @@ HTTP response-body read failures and normalized streams missing a terminal event
 
 A safe reconnect reuses the logical provider request and increments the physical-attempt count. An unsettled stream does not release local tool calls, and an attempt with possible unresolved provider-side effects is not replayed. Each physical attempt contributes only its last reported usage and is priced at its own route and context tier. The Step totals and provider-request records retain those amounts even when retry discards the draft.
 
+The [Google Meet participant](./meeting-intelligence.md#google-meet-participant) has a separate live audio connection. It does not use Session continuation, tools or prompt caches. Each reconnect starts with fresh public instructions, never the private engineering history, previous audio or pending speech.
+
 ## Defaults
 
 The default efficiency policy is:

@@ -22,6 +22,7 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 | `src/field_constraints.rs`, `src/domain_json.rs` | Field constraint model; typed domain values and their wire codec |
 | `src/contract_hash.rs` | The SHA-256 used for `CONTRACT_DIGEST` |
 | `src/transcript.rs` | Reusable typed-message byte segmentation and SHA-256 revisions for conditional snapshots |
+| `src/voice.rs` | Directional `VoicePacket` codec, envelope limits and redacted audio diagnostics |
 | `src/asset.rs` | `Asset` and `AssetMetadata` for raw asset transfers |
 | `src/connection/state.rs` | The `Connection` machine (`events.rs`, `ledger.rs`, `reservation.rs` hold its parts, `state/boundary.rs` its checks) |
 | `tests/*.rs` | One Cargo target per file; wire vectors read `protocol/ycoding/v5/testdata` |
@@ -51,6 +52,7 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 
 ```sh
 cargo test --locked -p ycoding-protocol --test contract_digest --test descriptor_goldens --test operation_generation --test wire_conformance
+cargo test --locked -p ycoding-protocol --test frontend_boundary --test connection meeting_
 cargo test --locked -p ycoding-protocol --test connection --test connection_budgets --test connection_ledger --test connection_reservation --test connection_boundary --test connection_tracks
 cargo test --locked -p ycoding-runtime --test coverage_manifest
 cargo fmt --all -- --check

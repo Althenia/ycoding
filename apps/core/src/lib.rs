@@ -28,6 +28,7 @@ pub mod telemetry;
 pub mod tools;
 pub mod usage_dashboard;
 pub mod usage_view;
+pub mod voice_usage;
 
 #[cfg(test)]
 #[path = "../tests/session_support/mod.rs"]

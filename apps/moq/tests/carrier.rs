@@ -1649,3 +1649,21 @@ async fn webtransport_compio_session_round_trip() {
         assert_eq!(got_reason, reason);
     }
 }
+
+#[compio::test]
+async fn a_short_publisher_queue_refuses_only_excess_objects() {
+    let (client, mut server) = websocket_pair(limits::SERVER_FRAME_BYTES).await;
+    let mut rx = client.subscribe_track("short").unwrap();
+    let request = timeout(WAIT, server.accept_track()).await.unwrap().unwrap();
+    let publisher = request.accept_bounded(1, 16);
+    for _ in 0..16 {
+        assert!(publisher.send(vec![1]));
+    }
+    assert!(!publisher.send(vec![2]));
+    assert!(server.send(vec![3]));
+    for _ in 0..16 {
+        assert!(
+            matches!(next_track_event(&mut rx).await, TrackEvent::Frame { subgroup: 0, payload } if payload.as_ref() == [1])
+        );
+    }
+}

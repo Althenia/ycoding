@@ -22,7 +22,9 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 | `src/event.rs` | Event envelope, definitions, `latest` and `durable_map` helpers |
 | `src/session_event.rs` | Session event inventories, including `durable_definitions` and `public_durable_definitions` |
 | `src/event_manifest.rs`, `src/durable_event_manifest.rs` | Complete event type manifest and the versioned durable Session manifest |
+| `src/meeting.rs` | Google Meet codes, participation modes, the default Join mode and lifecycle phases. |
 | `src/session*.rs`, `src/session_message.rs` | Session, message, pending input, orchestration, review and scope shapes |
+| `src/voice.rs` | Ephemeral conversational voice types shared by native clients and the runtime; no durable events |
 | `src/permission.rs`, `src/guardrail.rs`, `src/question.rs`, `src/form.rs` | Decision request and reply shapes |
 | `tests/*.rs` | Typed round trips and contract checks; one Cargo target per file |
 | `tests/fixtures/`, `tests/generate-*.ts` | Parity vectors and their Bun generators |

@@ -8,12 +8,23 @@ pub use crate::dot_thread::{
 pub(crate) const STREAM_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
 pub trait Application {
+    fn meeting_window(&self) -> Option<std::rc::Rc<dyn Application>> {
+        None
+    }
     fn submit(&self, intent: Intent) -> Result<(), &'static str>;
     fn snapshot(&self) -> Arc<State>;
     fn watch(&self, _wake: async_channel::Sender<()>) -> bool {
         false
     }
     fn drain_attention(&self) -> (Connection, Vec<serde_json::Value>);
+    #[cfg(target_os = "macos")]
+    fn start_voice(
+        &self,
+        _scope: &crate::voice::Scope,
+        _provider: crate::voice::Provider,
+    ) -> Result<Box<dyn crate::voice::Conversation>, String> {
+        Err("Voice is unavailable for this connection.".into())
+    }
     fn shutdown(&self);
 }
 
@@ -99,6 +110,7 @@ pub struct AtRevision<T> {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
+    pub meeting: crate::meeting::View,
     pub connection: Connection,
     pub settings: Settings,
     pub desktop_update: DesktopUpdates,
@@ -1855,6 +1867,8 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    MeetingWindow(bool),
+    Meeting(Box<crate::meeting::Request>),
     WatchEditor(Option<crate::editor_context::Owner>),
     ToggleEditor(crate::editor_context::Owner),
     ReadCompanion(crate::companion::Request),

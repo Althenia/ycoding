@@ -5,6 +5,8 @@ use std::{collections::BTreeMap, fs};
 mod usage_journey;
 pub(crate) use usage_journey::UsageControls;
 pub use usage_journey::usage_journey;
+mod voice_journey;
+pub use voice_journey::voice_journey;
 
 mod plugins;
 pub use plugins::plugins_recovery;
@@ -153,6 +155,11 @@ enum Scene {
     AtelierProcessing,
     AtelierProcessingBoard,
     AtelierCompanionWindow,
+    MeetingSetup,
+    MeetingReady,
+    MeetingReview,
+    MeetingLive,
+    MeetingWaiting,
     AtelierTimeline,
     TimelineContext,
     TimelineLag,
@@ -248,6 +255,10 @@ impl Scene {
             | Self::AtelierDeferred
             | Self::AtelierFocusDetails
             | Self::AtelierProcessing
+            | Self::MeetingLive
+            | Self::MeetingReady
+            | Self::MeetingReview
+            | Self::MeetingWaiting
             | Self::AtelierCompanionWindow
             | Self::AtelierPalette
             | Self::AtelierPaletteCalm
@@ -302,6 +313,11 @@ impl Scene {
             "atelier-focus-details" => Ok(Self::AtelierFocusDetails),
             "atelier-processing" => Ok(Self::AtelierProcessing),
             "atelier-processing-board" => Ok(Self::AtelierProcessingBoard),
+            "meeting-setup" => Ok(Self::MeetingSetup),
+            "meeting-ready" => Ok(Self::MeetingReady),
+            "meeting-review" => Ok(Self::MeetingReview),
+            "meeting-live" => Ok(Self::MeetingLive),
+            "meeting-waiting" => Ok(Self::MeetingWaiting),
             "atelier-companion-window" => Ok(Self::AtelierCompanionWindow),
             "atelier-timeline" => Ok(Self::AtelierTimeline),
             "atelier-timeline-context" => Ok(Self::TimelineContext),
@@ -358,6 +374,77 @@ impl Scene {
             | Self::EvidenceCode
             | Self::EvidenceCompare
             | Self::EvidenceTimeline => return evidence::recorded(),
+            Self::MeetingSetup
+            | Self::MeetingLive
+            | Self::MeetingWaiting
+            | Self::MeetingReady
+            | Self::MeetingReview => {
+                use crate::meeting::{Capabilities, Notes, Room, Segment};
+                let mut state = if self == Self::MeetingSetup {
+                    pages::connected(Page::Chat)
+                } else {
+                    Self::AtelierFocus.state()
+                };
+                state.meeting.directory = "/workspace/ycoding".into();
+                state.meeting.connection = state.connection.revision();
+                state.meeting.capabilities = Some(Capabilities {
+                    enabled: true,
+                    configured: true,
+                    providers: vec!["openai".into(), "google".into()],
+                    default_provider: Some("google".into()),
+                    default_voice: Some("Kore".into()),
+                    ..Default::default()
+                });
+                if self == Self::MeetingSetup {
+                    state.composer = Read::Ready(ui::AtRevision {
+                        revision: 1,
+                        value: crate::slash::ComposerCatalog {
+                            agents: vec![crate::slash::CatalogAgent {
+                                id: "engineer".into(),
+                                name: "Engineer".into(),
+                                mode: "primary".into(),
+                                description: None,
+                            }],
+                            ..Default::default()
+                        },
+                    });
+                } else {
+                    let live = matches!(self, Self::MeetingLive | Self::MeetingReview);
+                    let joined = self != Self::MeetingReady;
+                    state.meeting.room = Some(Room {
+                        meeting_id: Some("meeting-example".into()),
+                        session_id: state.chat.selected_session.clone(),
+                        phase: if live {
+                            "listening"
+                        } else if joined {
+                            "waiting"
+                        } else {
+                            "ready"
+                        }
+                        .into(),
+                        mode: "when-addressed".into(),
+                        live_provider: Some("google".into()),
+                        voice: Some("Kore".into()),
+                        speaking_enabled: joined,
+                        ..Default::default()
+                    });
+                    state.meeting.notes = Some(Arc::new(Notes {
+                        meeting_id: "meeting-example".into(),
+                        segments: if live {
+                            vec![Segment {
+                                id: "first".into(),
+                                text: "Can we check the pagination boundary before the review?"
+                                    .into(),
+                                start_ms: Some(32000),
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    }));
+                }
+                return state;
+            }
             Self::TimelineContext | Self::TimelineLag | Self::TimelineGoal | Self::GoalPalette => {
                 let mut state = timeline_state();
                 focus::timeline_context(&mut state, self == Self::TimelineLag);
@@ -1414,7 +1501,11 @@ pub fn capture_frames(
                     if large {
                         window.set_rem_size(px(20.));
                     }
-                    match Desktop::new(app.clone(), layout, window, cx) {
+                    let snapshot = app.snapshot();
+                    let directory = &snapshot.meeting.directory;
+                    let meeting = (!directory.is_empty())
+                        .then(|| meeting::Panel::new(Some(directory.clone())));
+                    match Desktop::new_window(app.clone(), layout, meeting, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
                                 theme: if light { "light" } else { "dark" },
@@ -1424,6 +1515,35 @@ pub fn capture_frames(
                             desktop.companion.state.open = false;
                             desktop.companion.owner = model::Owner::current(&desktop.state);
                             desktop.apply_theme(cx);
+                            if matches!(scene, Scene::MeetingSetup | Scene::MeetingReady) {
+                                desktop.field(
+                                    "meeting-url",
+                                    "Google Meet link or code",
+                                    "",
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                desktop.inputs["meeting-url"].set_text(
+                                    if scene == Scene::MeetingSetup {
+                                        "abc-defg-hij"
+                                    } else {
+                                        "https://meet.google.com/abc-defg-hij"
+                                    },
+                                );
+                            }
+                            if scene == Scene::MeetingReview {
+                                desktop.meeting_action(meeting::Action::Voice, window, cx);
+                                desktop.field(
+                                    "meeting-speech",
+                                    "Public speech draft",
+                                    "Could you repeat the last question?",
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                desktop.meeting_action(meeting::Action::Review, window, cx);
+                            }
                             if let Some(Some(view)) = scene.atelier() {
                                 desktop.atelier_view = view;
                             }

@@ -315,6 +315,7 @@ pub(crate) fn open(app: &mut App, summary: DotThreadSummary) -> Op {
         .as_ref()
         .map_or(1, |state| state.serial.wrapping_add(1));
     let thread_id = summary.thread_id.clone();
+    app.voice.reset();
     app.dot_thread = Some(State::new(summary, serial));
     Op::Load { thread_id, serial }
 }

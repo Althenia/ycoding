@@ -123,6 +123,12 @@ impl Execution {
         EXECUTION.get()
     }
 
+    pub(super) fn for_store(store: &Service) -> Option<&'static Self> {
+        Self::global().filter(|execution| {
+            std::ptr::eq(execution.store.client.metadata(), store.client.metadata())
+        })
+    }
+
     pub fn bind_status(&self, feed: event_feed::Feed) -> Result<(), String> {
         self.status
             .set(feed)
@@ -260,6 +266,22 @@ impl Execution {
             .await
     }
 
+    pub async fn prompt_meeting(
+        &self,
+        request: Request,
+        location: location::Ref,
+    ) -> Result<AdmissionReceipt, Error> {
+        self.prompt_checked(
+            request,
+            None,
+            autonomy::Origin::User,
+            Some(super::pending::CheckedAdmission::Meeting(location)),
+            None,
+            None,
+        )
+        .await
+    }
+
     pub async fn admit_app_turn(
         &self,
         request: Request,
@@ -299,6 +321,21 @@ impl Execution {
         } else {
             self.coordinator.steer_turn(&id, &turn, admission).await
         }
+    }
+
+    pub(super) fn interrupt_voice_turn(
+        &self,
+        transition: &TransitionGuard,
+        admission: &super::run_coordinator::VoiceAdmission,
+        target: &super::voice::Receipt,
+    ) -> Result<RunFuture, Error> {
+        self.coordinator
+            .interrupt_voice_turn(transition, admission, target, |id| {
+                self.successors
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .request_stop(id);
+            })
     }
 
     pub async fn interrupt_app_turn(

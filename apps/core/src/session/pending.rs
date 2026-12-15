@@ -390,7 +390,10 @@ impl Service {
         let user = matches!(request.input, session_pending::Message::User(_));
         if session.revert.is_some()
             && user
-            && !matches!(&admission, Some(CheckedAdmission::AppTurn { .. }))
+            && !matches!(
+                &admission,
+                Some(CheckedAdmission::AppTurn { .. } | CheckedAdmission::Meeting(_))
+            )
             && !self.has_existing_admission(&request.session_id, &request.id, "user")?
         {
             super::revert::commit(self, &session, request.created).await?;
@@ -459,6 +462,23 @@ impl Service {
     ) -> Result<(Pending, bool), Error> {
         self.client
             .submit(move |tx| match admission {
+                Some(CheckedAdmission::Meeting(location)) => {
+                    let row = tx.get::<SessionTable>(&key(request.session_id.as_lossless()))?;
+                    if !row.is_some_and(|row| {
+                        row.directory == *location.directory.as_lossless()
+                            && row.workspace_id.as_ref()
+                                == location.workspace_id.as_ref().map(|id| id.as_lossless())
+                            && row.scope.as_str() == Some("bound")
+                            && row.parent_id.is_none()
+                            && row.time_archived.is_none()
+                            && row.revert.is_none()
+                    }) {
+                        return Err(tx.reject(Error::Rejected(
+                            "Meeting engineering Session placement changed",
+                        )));
+                    }
+                    admit_in(tx, &request, &caused_by)
+                }
                 Some(CheckedAdmission::GoalDecision(check)) => {
                     if !check(tx)? {
                         return Err(Error::Rejected("goal decision authority changed"));
@@ -706,6 +726,7 @@ pub(crate) fn receipt(
 }
 
 pub(crate) enum CheckedAdmission {
+    Meeting(ycoding_schema::location::Ref),
     GoalDecision(super::orchestration::Atomic),
     Native(Box<crate::dots::Admission>),
     Coordination(Box<crate::coordination::Admission>),

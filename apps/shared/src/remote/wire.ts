@@ -60,6 +60,10 @@ export function prepareRemoteRequest(
   const codec = remotePayloadCodecs.get(operation)
   if (!codec) throw new Error("Unknown remote operation")
   const input = request.input ?? {}
+  const meeting = operation.startsWith("meeting.")
+  if (meeting && (!request.workspaceID || request.sessionID !== undefined || Object.keys(input).some((key) =>
+    key === "query" || !codec.request.schema.fields.some((field) => field.name === key))))
+    throw new Error("Meeting requires an advertised workspace and accepts no Location")
   const scope = create(ScopeSchema, {
     target:
       request.sessionID !== undefined
@@ -83,6 +87,7 @@ export function prepareRemoteRequest(
             ]),
           ),
         ]
+      if (meeting && field.name === "query") return [field.name, {}]
       if (field.name === "query" || field.name === "payload") return [field.name, input]
       return [field.name, input[field.name]]
     }),

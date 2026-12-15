@@ -127,6 +127,7 @@ struct Script {
 
 struct FakeClient {
     events: maitake_sync::Mutex<async_channel::Receiver<Script>>,
+    requests: Option<Arc<dyn Client>>,
     closes: Arc<AtomicUsize>,
     close_gate: Mutex<Option<oneshot::Receiver<()>>>,
     close_error: Option<ClientError>,
@@ -138,6 +139,7 @@ impl FakeClient {
         (
             Arc::new(Self {
                 events: maitake_sync::Mutex::new(recv),
+                requests: None,
                 closes: Arc::default(),
                 close_gate: Mutex::default(),
                 close_error,
@@ -158,10 +160,13 @@ impl Client for FakeClient {
     }
     fn request(
         &self,
-        _request: v5::Request,
-        _cancellation: Cancellation,
+        request: v5::Request,
+        cancellation: Cancellation,
     ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
-        panic!("lifecycle must not send workspace writes or reads")
+        self.requests
+            .as_ref()
+            .expect("lifecycle must not send workspace writes or reads")
+            .request(request, cancellation)
     }
 
     fn next_event(
@@ -415,6 +420,454 @@ async fn saved_local_startup_recovers_through_the_managed_registration() {
             state.connection.phase,
             ConnectionPhase::Failed(ClientError::ManagedStartup.to_string())
         );
+    }
+}
+
+mod workspace_support {
+    use crate as ycoding_desktop;
+    include!("../workspace_support/mod.rs");
+}
+
+#[compio::test]
+async fn meeting_composer_reconciles_lost_admission_and_fences_sends_until_revalidated() {
+    meeting_composer(AdmissionLoss::BeforeDisconnect).await;
+}
+
+#[compio::test]
+async fn meeting_composer_reconciles_unresolved_admission_across_leases_without_replaying() {
+    meeting_composer(AdmissionLoss::ThroughDisconnect).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionLoss {
+    BeforeDisconnect,
+    ThroughDisconnect,
+}
+
+async fn meeting_composer(loss: AdmissionLoss) {
+    use crate::meeting::{Command, Request};
+    use crate::ui::{self, Application, Intent};
+    use crate::workspace::{location_scope, session_scope};
+    use serde_json::{Value, json};
+    use workspace_support::{
+        assert_request_data, get, json_domain, operation, request_data, success,
+    };
+
+    const MAIN: &str = "ses_main";
+    const PRIVATE: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const FIRST: &str = "msg_11111111-1111-4111-8111-111111111111";
+    const SECOND: &str = "msg_22222222-2222-4222-8222-222222222222";
+    const STALE: &str = "msg_33333333-3333-4333-8333-333333333333";
+    const TEXT: &str = "Review the change privately.";
+    const FOLLOW_UP: &str = "Run the tests privately.";
+    const DIR: &str = "/synthetic";
+
+    fn session(id: &str) -> Value {
+        json!({"id":id,"projectID":"prj_test","scope":"bound","cost":0,
+            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+            "time":{"created":1,"updated":2},"title":id,"location":{"directory":DIR}})
+    }
+
+    async fn wait(
+        window: &dyn Application,
+        changes: &async_channel::Receiver<()>,
+        ready: impl Fn(&ui::State) -> bool,
+    ) -> Arc<ui::State> {
+        runtime::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = window.snapshot();
+                if ready(&state) {
+                    return state;
+                }
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let (sent, dispatched) = async_channel::bounded(1);
+    let (lose, response) = async_channel::bounded(1);
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let observed = admitted.clone();
+    type Reply = ClientFuture<'static, Result<v5::Result, ClientError>>;
+    let respond = move |request: v5::Request| -> Reply {
+        let sent = sent.clone();
+        let response = response.clone();
+        let admitted = admitted.clone();
+        Box::pin(async move {
+            let name = operation(&request).diagnostic_name.as_str();
+            let value = match name {
+                "project.inventory" => {
+                    json!({"data":{"data":[{"projectID":"prj_test","directory":DIR,"projectWorktree":DIR,"sessions":2,"timeActive":1,"available":true}],"cursor":{}}})
+                }
+                "meeting.capabilities" => {
+                    json!({"enabled":true,"configured":true,"providers":["google"]})
+                }
+                "meeting.snapshot" => {
+                    json!({"meeting_id":"meet_1","session_id":PRIVATE,"phase":"listening","mode":"when-addressed","muted":false,"revision":7,"speaking":false,"speaking_enabled":true,"dropped_audio_ms":0})
+                }
+                "meeting.intelligence" => {
+                    json!({"meeting_id":"meet_1","segments":[{"id":"seg_1","text":"Words from the room"}],"findings":[],"proposals":[]})
+                }
+                "session.list" => {
+                    json!({"data":{"data":[session(MAIN),session(PRIVATE)],"cursor":{}}})
+                }
+                "session.outstanding" => json!({"data":[],"running":[],"failed":[],"lost":[]}),
+                "session.get" | "session.snapshot" => {
+                    let Some(v5::scope::Target::Session(id)) = &request.scope.target else {
+                        panic!("missing Session scope")
+                    };
+                    assert!(matches!(id.as_str(), MAIN | PRIVATE));
+                    assert_eq!(
+                        get(&request_data(&request), "params"),
+                        &json_domain(json!({"sessionID":id}))
+                    );
+                    if name == "session.get" {
+                        let data = json!({"data":session(id)});
+                        return Ok(success(request, data));
+                    }
+                    let count = if id == PRIVATE {
+                        admitted.load(Ordering::SeqCst)
+                    } else {
+                        0
+                    };
+                    let messages = [
+                        json!({"id":FIRST,"type":"user","text":TEXT,"time":{"created":2}}),
+                        json!({"id":SECOND,"type":"user","text":FOLLOW_UP,"time":{"created":3}}),
+                    ];
+                    json!({"data":{"sourceEpoch":"source","session":session(id),"watermark":{"type":"log.synced","aggregateID":id,"seq":count+1},"messages":&messages[..count]}})
+                }
+                "session.prompt" => {
+                    let data = request_data(&request);
+                    let id = get(get(&data, "payload"), "id");
+                    if id == &json_domain(json!(FIRST)) && admitted.load(Ordering::SeqCst) == 0 {
+                        sent.try_send(()).unwrap();
+                        response.recv().await.unwrap();
+                        return Err(ClientError::Unavailable);
+                    }
+                    if id != &json_domain(json!(SECOND)) {
+                        return Err(ClientError::Unavailable);
+                    }
+                    admitted.store(2, Ordering::SeqCst);
+                    json!({"data":{"id":SECOND,"sessionID":PRIVATE,"admittedSeq":3,"timeCreated":3,"type":"user","delivery":"steer"}})
+                }
+                "session.pending.list"
+                | "session.permission.list"
+                | "session.form.list"
+                | "session.question.list"
+                | "session.guardrail.request.list"
+                | "session.review.list"
+                | "session.fileChange.list"
+                | "decision.list" => json!({"data":[]}),
+                "session.subagent.list" => {
+                    json!({"data":{"data":[],"summary":{"total":0,"active":0,"waiting":0,"running":0},"cursor":{}}})
+                }
+                "session.capturedChanges.list"
+                | "session.interaction.status"
+                | "session.usage"
+                | "session.active"
+                | "dots.threads" => return Err(ClientError::Unavailable),
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, value))
+        })
+    };
+    let first_lease = workspace_support::Script::new(respond.clone());
+    let next_lease = workspace_support::Script::new(respond);
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    let connect = |script: Arc<workspace_support::Script>, gate| {
+        let (mut client, events) = FakeClient::new(None);
+        Arc::get_mut(&mut client).unwrap().requests = Some(script);
+        factory.discovery.lock().unwrap().push_back(Some(49790));
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(PID, "source"), "synthetic-registered"));
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client, gate));
+        send_event(&events, Some(first("source")));
+        events
+    };
+    let events = connect(first_lease.clone(), None);
+    let (acquiring, acquired) = oneshot::channel();
+    let (reopen, gate) = oneshot::channel();
+    let replacement = connect(next_lease.clone(), Some((acquiring, gate)));
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let directory =
+        std::env::temp_dir().join(crate::application::new_id("desktop-meeting-").unwrap());
+    std::fs::create_dir(&directory).unwrap();
+    let fixture = Fixture(directory);
+    let path = fixture.0.join("preferences.json");
+    crate::preferences::Preferences::save(&path, &Selection::Shared(None)).unwrap();
+    let app =
+        crate::DesktopApplication::start(backend.clone(), factory.clone(), path, Some(DIR.into()))
+            .unwrap();
+    let meeting = app.meeting_window().unwrap();
+    let (notify, main_changes) = async_channel::bounded(1);
+    assert!(app.watch(notify));
+    let (notify, changes) = async_channel::bounded(1);
+    assert!(meeting.watch(notify));
+    let window = meeting.as_ref();
+    let ready = wait(&app, &main_changes, |s| s.connection.revision().is_some()).await;
+    let revision = ready.connection.revision().unwrap();
+    app.submit(Intent::SelectSession {
+        revision,
+        session_id: MAIN.into(),
+    })
+    .unwrap();
+    wait(&app, &main_changes, |s| {
+        s.chat.session.as_ref().is_some_and(|row| row.id == MAIN)
+    })
+    .await;
+    wait(window, &changes, |s| {
+        s.connection.revision() == Some(revision)
+    })
+    .await;
+    window.submit(Intent::MeetingWindow(true)).unwrap();
+    let read = |revision, command| {
+        let state = window.snapshot();
+        window
+            .submit(Intent::Meeting(Box::new(Request {
+                revision,
+                directory: DIR.into(),
+                id: state.meeting.id().map(String::from),
+                epoch: state.meeting.epoch,
+                command,
+            })))
+            .unwrap();
+    };
+    read(revision, Command::Load);
+    let bound = wait(window, &changes, |s| {
+        s.chat.selected_session.as_deref() == Some(PRIVATE)
+            && matches!(&s.chat.transcript, ui::Read::Ready(rows) if rows.value.is_empty())
+    })
+    .await;
+    assert_eq!(bound.meeting.connection, Some(revision));
+    assert_eq!(bound.meeting.session(), Some(PRIVATE));
+    assert!(bound.meeting.room.as_ref().unwrap().can_speak());
+    assert_eq!(
+        bound.meeting.notes.as_ref().unwrap().segments[0].text,
+        "Words from the room"
+    );
+
+    let draft = |revision, message: &str, text: &str| ui::Draft {
+        revision,
+        attempt: 1,
+        ids: ui::DraftIds {
+            session_id: PRIVATE.into(),
+            message_id: message.into(),
+        },
+        target: ui::DraftTarget::Existing,
+        text: text.into(),
+        picks: Vec::new(),
+        images: Default::default(),
+        pastes: Default::default(),
+        restored: None,
+        editor: None,
+        revert: None,
+    };
+    let original = draft(revision, FIRST, TEXT);
+    window.submit(Intent::Send(original.clone())).unwrap();
+    runtime::timeout(Duration::from_secs(5), dispatched.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = window.snapshot();
+    assert_eq!(pending.send.as_ref().unwrap().ids, original.ids);
+    assert_eq!(
+        pending.chat.outbox,
+        [ui::OutboxMessage {
+            id: FIRST.into(),
+            session_id: PRIVATE.into(),
+            text: TEXT.into(),
+            status: ui::DeliveryStatus::Sending
+        }]
+    );
+    let reconciled = |s: &ui::State| {
+        let ui::Read::Ready(rows) = &s.chat.transcript else {
+            return false;
+        };
+        s.chat.selected_session.as_deref() == Some(PRIVATE)
+            && s.chat.outbox.is_empty()
+            && Some(rows.revision) == s.connection.revision()
+            && matches!(rows.value.as_slice(), [row] if row.from_user && row.id == FIRST && row.text == TEXT)
+    };
+    if loss == AdmissionLoss::BeforeDisconnect {
+        observed.store(1, Ordering::SeqCst);
+        lose.try_send(()).unwrap();
+        wait(window, &changes, reconciled).await;
+    }
+    send_event(&events, None);
+    runtime::timeout(Duration::from_secs(5), acquired)
+        .await
+        .unwrap()
+        .unwrap();
+    let reconnecting = wait(window, &changes, |s| {
+        matches!(s.connection.phase, ui::ConnectionPhase::Reconnecting)
+            && s.meeting.connection.is_none()
+    })
+    .await;
+    let refused = |s: &ui::State| {
+        s.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Verify the Meeting connection"))
+    };
+    let stale = if loss == AdmissionLoss::ThroughDisconnect {
+        assert_eq!(reconnecting.chat.outbox, pending.chat.outbox);
+        assert_eq!(reconnecting.meeting.session(), Some(PRIVATE));
+        observed.store(1, Ordering::SeqCst);
+        lose.try_send(()).unwrap();
+        window
+            .submit(Intent::Send(draft(revision, STALE, "Stale draft")))
+            .unwrap();
+        let rejected = wait(window, &changes, |s| {
+            refused(s) || s.chat.outbox.iter().any(|entry| entry.id == STALE)
+        })
+        .await;
+        Some(rejected)
+    } else {
+        None
+    };
+    reopen.send(()).unwrap();
+    let reconnected = wait(window, &changes, |s| {
+        s.connection.revision().is_some_and(|r| r > revision)
+            && matches!(&s.chat.transcript, ui::Read::Ready(rows) if Some(rows.revision) == s.connection.revision() && !rows.value.is_empty())
+    })
+    .await;
+    let next = reconnected.connection.revision().unwrap();
+    assert_eq!(reconnected.meeting.session(), Some(PRIVATE));
+    assert_eq!(reconnected.meeting.connection, None);
+    let early_writes = next_lease
+        .calls()
+        .iter()
+        .filter(|call| operation(call).mutation != v5::MutationClass::Read as i32)
+        .count();
+    if let Some(rejected) = stale {
+        assert_eq!(rejected.chat.outbox, pending.chat.outbox);
+        assert_eq!(rejected.send, pending.send);
+        assert!(refused(&rejected));
+    }
+    assert_eq!(early_writes, 0);
+    wait(window, &changes, reconciled).await;
+    let follow_up = draft(next, SECOND, FOLLOW_UP);
+    if loss == AdmissionLoss::BeforeDisconnect {
+        assert!(reconnected.notice.is_none());
+        window.submit(Intent::Send(follow_up.clone())).unwrap();
+        let fenced = wait(window, &changes, refused).await;
+        assert_eq!(fenced.send, reconnected.send);
+        assert!(fenced.chat.outbox.is_empty());
+    }
+    read(next, Command::Refresh);
+    wait(window, &changes, |s| s.meeting.current(Some(next))).await;
+
+    window
+        .submit(Intent::Send(draft(revision, STALE, "Stale draft")))
+        .unwrap();
+    let mut other = follow_up.clone();
+    other.ids.session_id = MAIN.into();
+    window.submit(Intent::Send(other)).unwrap();
+    let mut create = follow_up.clone();
+    create.target = ui::DraftTarget::New {
+        directory: None,
+        model: None,
+        autonomy: None,
+    };
+    window.submit(Intent::Send(create)).unwrap();
+    window.submit(Intent::Show(ui::Page::Sessions)).unwrap();
+    let rejected = wait(window, &changes, |s| s.page == ui::Page::Sessions).await;
+    assert_eq!(rejected.send, reconnected.send);
+    assert!(rejected.chat.outbox.is_empty());
+    window.submit(Intent::Show(ui::Page::Chat)).unwrap();
+    window.submit(Intent::Send(follow_up.clone())).unwrap();
+    let final_state = wait(window, &changes, |s| {
+        s.chat.outbox.is_empty()
+            && matches!(&s.chat.transcript, ui::Read::Ready(rows) if rows.value.len() == 2)
+    })
+    .await;
+    assert_eq!(final_state.send.as_ref().unwrap().ids, follow_up.ids);
+    assert!(matches!(&final_state.chat.transcript, ui::Read::Ready(rows)
+        if rows.revision == next && matches!(rows.value.as_slice(), [first, second]
+            if first.id == FIRST && first.text == TEXT && second.id == SECOND && second.text == FOLLOW_UP)));
+    assert_eq!(
+        final_state.send.as_ref().unwrap().outcome,
+        ui::SendOutcome::Confirmed
+    );
+    let main = wait(&app, &main_changes, |s| {
+        s.connection.revision() == Some(next)
+    })
+    .await;
+    assert_eq!(main.chat.selected_session.as_deref(), Some(MAIN));
+    assert!(main.send.is_none() && main.chat.outbox.is_empty());
+    app.shutdown();
+    assert!(replacement.is_closed());
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+
+    let first_calls = first_lease.calls();
+    let next_calls = next_lease.calls();
+    for (calls, id, text) in [
+        (&first_calls, FIRST, TEXT),
+        (&next_calls, SECOND, FOLLOW_UP),
+    ] {
+        let writes = calls
+            .iter()
+            .filter(|call| operation(call).mutation != v5::MutationClass::Read as i32)
+            .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 1);
+        let call = writes[0];
+        assert_eq!(operation(call).diagnostic_name, "session.prompt");
+        assert_eq!(call.scope.target, Some(session_scope(PRIVATE)));
+        assert_request_data(
+            call,
+            json!({"params":{"sessionID":PRIVATE},"payload":{"id":id,"text":text}}),
+        );
+    }
+    let actions: Vec<_> = first_calls
+        .iter()
+        .chain(&next_calls)
+        .filter(|call| {
+            let op = operation(call);
+            op.mutation != v5::MutationClass::Read as i32
+                || op.diagnostic_name.starts_with("meeting.")
+        })
+        .collect();
+    assert_eq!(
+        actions
+            .iter()
+            .map(|call| operation(call).diagnostic_name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "meeting.capabilities",
+            "meeting.snapshot",
+            "meeting.intelligence",
+            "session.prompt",
+            "meeting.snapshot",
+            "meeting.intelligence",
+            "session.prompt"
+        ]
+    );
+    for (i, call) in actions
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| operation(call).diagnostic_name.starts_with("meeting."))
+    {
+        assert_eq!(call.scope.target, Some(location_scope(DIR)));
+        let mut expected = json!({"query":{"location":{"directory":DIR}}});
+        if i >= 2 {
+            expected["meeting_id"] = json!("meet_1");
+        }
+        assert_request_data(call, expected);
     }
 }
 

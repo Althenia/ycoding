@@ -19,9 +19,10 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T22:51:03Z'
+  at: '2026-12-15T06:59:21Z'
 verified: []
 ---
+
 
 ## Product Identity
 
@@ -59,7 +60,7 @@ A change that affects Sessions, prompts, tools, permissions, subagents, skills, 
 
 The `ycoding` executable has no `remote` subcommand, and the TUI command palette toggle or `ycoding api remote.set` changes the remote connection.[^product-dir]
 
-Opt-in local meeting capture starts with `ycoding-runtime serve --meeting`.[^product-dir] The `ycoding` executable has no `mcp serve` command, and `ycoding mcp` bridges a stdio MCP client to the runtime's local MCP endpoint.[^product-dir]
+Opt-in Meeting starts with `ycoding-runtime serve --meeting`. It supports local tab capture or a visible self-hosted Google Meet participant with private Session work.[^product-dir] The `ycoding` executable has no `mcp serve` command, and `ycoding mcp` bridges a stdio MCP client to the runtime's local MCP endpoint.[^product-dir]
 
 ## Autonomy and Orchestration
 
@@ -86,6 +87,10 @@ Answers Auto reconsiders live waits, not questions already deferred to Review.[^
 YCoding supports only its current paths for sessions, configuration, plugins, clients, events, and the TUI, and changing stored data requires an explicit, tested migration.[^product-dir]
 
 Provider integration optimizes cost and cache reuse without changing semantic behavior, and a cache optimization is incomplete if it lowers correctness or hides provider errors.[^product-dir]
+
+## Conversational Voice
+
+A Session can keep working during a Gemini Live or OpenAI Realtime conversation. Speech selection is independent of the coding model and cannot settle approvals.[^product-dir]
 
 ## Related Concepts
 

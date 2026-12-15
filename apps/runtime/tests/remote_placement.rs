@@ -125,6 +125,59 @@ async fn advertised(fixture: &Fixture) -> v5::LosslessString {
 }
 
 #[compio::test]
+async fn remote_meeting_accepts_only_an_advertised_workspace_without_location_input() {
+    let fixture = Fixture::new().await;
+    let scope = workspace(&advertised(&fixture).await);
+    let name = "meeting.capabilities";
+    let query = v5::MeetingCapabilitiesRequest::default();
+    let state: v5::MeetingCapabilities = success(
+        request(
+            fixture.environment(true),
+            name,
+            scope.clone(),
+            query.clone(),
+            true,
+        )
+        .await,
+    );
+    assert!(!state.enabled);
+    for wrong in [
+        machine(),
+        session_scope(&fixture.root),
+        workspace(&text("wsp_unknown")),
+        location_scope(&fixture.directory),
+    ] {
+        denied(
+            name,
+            request(fixture.environment(true), name, wrong, query.clone(), true).await,
+        );
+    }
+    for location in [
+        v5::LocationQueryLocation::default(),
+        v5::LocationQueryLocation {
+            directory: Some(text(&fixture.directory)),
+            workspace: None,
+        },
+    ] {
+        denied(
+            name,
+            request(
+                fixture.environment(true),
+                name,
+                scope.clone(),
+                v5::MeetingCapabilitiesRequest {
+                    query: v5::LocationQuery {
+                        location: Some(location),
+                    },
+                },
+                true,
+            )
+            .await,
+        );
+    }
+}
+
+#[compio::test]
 async fn remote_find_resolves_session_and_advertised_workspace_without_local_location() {
     let mut fixture = Fixture::new().await;
     std::fs::write(fixture.path.join("needle.txt"), "root").unwrap();

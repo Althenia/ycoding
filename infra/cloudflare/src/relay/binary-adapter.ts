@@ -100,7 +100,7 @@ export class BinaryRelayAdapter {
         const socket = this.#socketFor(connectionID)
         const carrier = this.#carriers.get(connectionID)
         if (socket?.readyState !== WebSocket.OPEN || !carrier || carrier.ended) return undefined
-        const subscribed = carrier.subscribe(track, true)
+        const subscribed = carrier.subscribe(track, !track.startsWith("voice/"))
         return this.#transmit(socket, connectionID, subscribed.send) ? subscribed.requestID : undefined
       },
       unsubscribeTrack: (connectionID, requestID) => {

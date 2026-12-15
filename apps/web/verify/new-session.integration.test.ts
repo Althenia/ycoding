@@ -8,6 +8,81 @@ if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromi
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
+test("New Meeting preserves the private draft and joins only on request with speech off", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1`)
+    await pickLandingRepository(page, "YCoding")
+    await type(page, ".new-session-composer textarea", "private engineering draft")
+    const trigger = '.new-session-composer [aria-label="New Meeting"]'
+    expect(await page.evaluate(`document.querySelector('${trigger}')?.innerText.trim()`)).toBe("New Meeting")
+    await page.evaluate(`document.querySelector('${trigger}').click()`)
+    const dialog = 'dialog[aria-label="New Meeting"]'
+    await wait(page, `!!document.querySelector('${dialog}[open] [aria-label="Participation"]')`)
+    expect(await page.evaluate(`document.querySelector('${dialog} [aria-label="Participation"]').selectedOptions[0].textContent`)).toBe("When addressed")
+    expect(await page.evaluate(`[...document.querySelectorAll('${dialog} [role=switch]')].map(control => control.checked)`)).toEqual([false])
+    expect(await page.evaluate(`document.querySelector('${dialog} [aria-label="Join meeting"]').disabled`)).toBe(true)
+    await page.pressEscape()
+    await wait(page, `!document.querySelector('${dialog}')`)
+    expect(await page.evaluate(`document.activeElement === document.querySelector('${trigger}')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer textarea').value`)).toBe("private engineering draft")
+    expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.create' || item.operation === 'session.prompt')`)).toEqual([])
+    await page.evaluate(`document.querySelector('${trigger}').click()`)
+    await wait(page, `[...document.querySelectorAll('${dialog}[open] button')].some(button => button.textContent === 'Start private Session' && !button.disabled)`)
+    await page.evaluate(`[...document.querySelectorAll('${dialog}[open] button')].find(button => button.textContent === 'Start private Session').click()`)
+    await wait(page, `document.querySelector('.meeting-phase')?.textContent === 'ready'`)
+    await page.evaluate(`document.querySelector('[aria-label="Meeting details"]').click()`)
+    await wait(page, `!!document.querySelector('.meeting [aria-label="Google Meet link or code"]:enabled')`)
+    await type(page, '.meeting [aria-label="Google Meet link or code"]', 'abc-defg-hij')
+    expect(await page.evaluate(`document.querySelector('.meeting [aria-label="Join meeting"]').disabled`)).toBe(false)
+    expect(await page.evaluate(`remoteMutationReport().map(item => item.operation).filter(op => op.startsWith('meeting.'))`)).toEqual(["meeting.start"])
+    await page.evaluate(`document.querySelector('.meeting [aria-label="Join meeting"]').click()`)
+    await wait(page, `document.querySelector('.meeting-phase')?.textContent === 'waiting'`)
+    expect(await page.evaluate(`remoteMutationReport().filter(item => item.operation === 'meeting.join').map(item => item.input)`)).toEqual([
+      { meeting_id: "meeting_fixture", request_id: expect.any(String), meet: "abc-defg-hij", mode: "when-addressed", speaking_enabled: false },
+    ])
+  } finally { await page.close() }
+}, 30_000)
+
+test("New Meeting keeps private Focus work separate from reviewed speech on reconnect and leave", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setReducedMotion(true)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1&theme=dark`)
+    await pickLandingRepository(page, "YCoding")
+    await page.evaluate(`document.querySelector('[aria-label="New Meeting"]').click()`)
+    await wait(page, `!!document.querySelector('.meeting [aria-label="Participation"]')`)
+    await type(page, '.meeting [aria-label="Google Meet link or code"]', "https://meet.google.com/abc-defg-hij")
+    expect(await page.evaluate(`document.querySelector('.meeting [aria-label="Join meeting"]').disabled`)).toBe(false)
+    expect(await page.evaluate(`remoteMutationReport().filter(item => item.operation.startsWith('meeting.'))`)).toEqual([])
+    await page.evaluate(`document.querySelector('.meeting [role=switch]').click(); document.querySelector('.meeting [aria-label="Join meeting"]').click()`)
+    await wait(page, `document.querySelector('.meeting-phase')?.textContent === 'waiting' && !!document.querySelector('#atelier-tab-focus[aria-selected=true]')`)
+    await page.evaluate(`admitParticipant(); document.querySelector('[aria-label="Meeting details"]').click()`)
+    await wait(page, `document.querySelector('.meeting-phase')?.textContent === 'Live' && !!document.querySelector('[data-segment]')`)
+    expect(await page.evaluate(`document.querySelector('.meeting-notes').innerText`)).toContain("Keep retries bounded.")
+    await type(page, '.meeting-speech textarea', 'Please repeat the question.')
+    await page.evaluate(`document.querySelector('.meeting-speech button').click()`)
+    expect(await page.evaluate(`remoteMutationReport().map(item => item.operation).filter(op => op.startsWith('meeting.'))`)).toEqual(["meeting.start", "meeting.join"])
+    await page.evaluate(`document.querySelector('.meeting-speech button').click()`)
+    await wait(page, `remoteMutationReport().some(item => item.operation === 'meeting.speak')`)
+    await wait(page, `document.querySelector('.meeting-speech textarea').value === ''`)
+    await type(page, '.meeting-speech textarea', 'Draft a second statement.')
+    await page.evaluate(`document.querySelector('.meeting-speech button').click()`)
+    await page.evaluate(`window.field = document.querySelector('.meeting-speech textarea'); field.focus(); const reader = document.querySelector('.meeting-scroll'); reader.scrollTop=120; window.anchor = reader.children[6].getBoundingClientRect().top - reader.getBoundingClientRect().top; remoteDisconnect()`)
+    await wait(page, `document.querySelector('.meeting-phase')?.textContent === 'Live' && !document.querySelector('.meeting [aria-label="Participation"]').disabled`)
+    expect(await page.evaluate(`document.activeElement === field && field.isConnected`)).toBe(true)
+    expect(await page.evaluate(`field.value`)).toBe("Draft a second statement.")
+    expect(await page.evaluate(`document.querySelector('.meeting-speech button').textContent`)).toBe("Review speech")
+    expect(await page.evaluate(`(() => {const reader = document.querySelector('.meeting-scroll');return Math.abs(reader.children[6].getBoundingClientRect().top - reader.getBoundingClientRect().top - anchor)})()`, decodeNumber)).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(`remoteMutationReport().filter(item => item.operation === 'meeting.speak').map(item => item.input.text)`)).toEqual(["Please repeat the question."])
+    await page.pressEscape()
+    await page.evaluate(`[...document.querySelectorAll('.meeting-bar button')].find(button => button.textContent === 'Leave').click()`)
+    await wait(page, `document.querySelector('.meeting-phase')?.textContent === 'left'`)
+    expect(await page.evaluate(`!!document.querySelector('.composer-resident .composer__input:not(:disabled)') && !!document.querySelector('.conversation-pane .transcript-message')`)).toBe(true)
+    expect(await page.evaluate(`remoteMutationReport().filter(item => ['session.prompt','meeting.prompt'].includes(item.operation))`)).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
 test("landing model is selectable before a repository without inheriting the previous Session footer", async () => {
   const page = await browser!.openPage()
   try {

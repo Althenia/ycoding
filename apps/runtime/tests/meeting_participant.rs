@@ -1,0 +1,607 @@
+#[test]
+fn participant_controls_are_location_bound_locally_and_workspace_only_remotely() {
+    let dispatcher = ycoding_runtime::standard().unwrap();
+    let wired = dispatcher.wired();
+    for name in [
+        "meeting.capabilities",
+        "meeting.start",
+        "meeting.join",
+        "meeting.snapshot",
+        "meeting.control",
+        "meeting.prompt",
+        "meeting.speak",
+        "meeting.leave",
+        "meeting.intelligence",
+    ] {
+        assert!(wired.contains(&name), "{name} must reach the runtime");
+        let operation = dispatcher
+            .descriptor(dispatcher.operation_id(name).unwrap())
+            .unwrap();
+        assert_eq!(operation.scope, v5::ScopeKind::Location as i32);
+        assert!(
+            operation
+                .roles
+                .contains(&(v5::PeerRole::LocalClient as i32))
+        );
+        for role in [v5::PeerRole::RemoteClient, v5::PeerRole::Relay] {
+            assert!(operation.roles.contains(&(role as i32)));
+            assert_eq!(
+                operation
+                    .role_scopes
+                    .iter()
+                    .find(|v| v.role == role as i32)
+                    .unwrap()
+                    .scopes,
+                [v5::ScopeKind::Workspace as i32]
+            );
+        }
+    }
+}
+
+#[path = "support/production_owner.rs"]
+mod production_owner;
+mod support;
+
+use prost::{Message, Name};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use support::{text, units, wire::location_scope};
+use ycoding_core::{
+    exec,
+    resources::{catalog::models_dev, config},
+    ycoding_schema::{JsonValue, parse_json, session, session_message, stringify_json},
+    ycoding_store::{Metadata, Options, Store},
+};
+use ycoding_protocol::{connection::Budgets, decode_strict, v5};
+use ycoding_runtime::{
+    Core, Environment, Identity, LocalAuth, Production, Services, Settled, Subscriptions,
+    connector::{Credential, Enrolled, Peer},
+    standard,
+};
+
+async fn invoke<Q: Message, R: Message + Name + Default>(
+    env: &Arc<Environment>,
+    name: &str,
+    scope: v5::Scope,
+    input: Q,
+) -> R {
+    let dispatcher = standard().unwrap();
+    let remote =
+        name == "workspace.list" || matches!(scope.target, Some(v5::scope::Target::Workspace(_)));
+    let request = v5::Request {
+        scope,
+        request_id: "fixture".into(),
+        operation_id: dispatcher.operation_id(name).unwrap(),
+        payload: input.encode_to_vec(),
+    };
+    let settled = if remote {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let peer = Peer::authenticate(
+            &Enrolled::new("https://relay.invalid", "test-device".into()).unwrap(),
+            &Credential::new(
+                "fixture".into(),
+                now + 60000,
+                "https://relay.invalid".into(),
+                "test-device".into(),
+            ),
+            now,
+        )
+        .unwrap();
+        dispatcher
+            .invoke_remote(env.clone(), "web".into(), &peer, request)
+            .await
+    } else {
+        dispatcher
+            .invoke(env.clone(), "native".into(), request)
+            .await
+    };
+    let Some(Settled::Result(result)) = settled else {
+        panic!("missing settlement for {name}")
+    };
+    let payload = match result.outcome.unwrap() {
+        v5::result::Outcome::Success(value) | v5::result::Outcome::Error(value) => value,
+        _ => panic!("unexpected settlement"),
+    };
+    assert_eq!(
+        payload.type_name,
+        R::full_name(),
+        "{name}: {:?}",
+        v5::InvalidRequestError::decode(payload.payload.as_slice())
+    );
+    decode_strict(&payload.payload).unwrap()
+}
+
+#[test]
+fn owner_prompt_is_admitted_once_at_its_location_and_stays_private_after_leave() {
+    production_owner::run(|host| {
+        Box::pin(async move {
+            exec::timeout(Duration::from_secs(60), flow(host))
+                .await
+                .unwrap()
+        })
+    });
+}
+
+fn tool_result<'a>(request: &'a JsonValue, id: &str) -> &'a str {
+    let JsonValue::Object(request) = request else {
+        panic!("expected chat request")
+    };
+    let Some(JsonValue::Array(messages)) = request.get(&"messages".into()) else {
+        panic!("expected chat messages")
+    };
+    let mut results = messages.iter().filter_map(|message| {
+        let JsonValue::Object(message) = message else {
+            return None;
+        };
+        if message.get(&"role".into()) != Some(&JsonValue::String("tool".into()))
+            || message.get(&"tool_call_id".into()) != Some(&JsonValue::String(id.into()))
+        {
+            return None;
+        }
+        let Some(JsonValue::String(content)) = message.get(&"content".into()) else {
+            panic!("expected a text result for {id}")
+        };
+        content.as_str()
+    });
+    let value = results.next().expect("missing tool result");
+    assert!(results.next().is_none(), "duplicate tool result for {id}");
+    value
+}
+
+async fn flow(host: &production_owner::Host) {
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (seen, requests) = async_channel::bounded(4);
+    let (resume, gate) = async_channel::bounded(1);
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let router=axum::Router::new().route("/chat/completions",axum::routing::post(move |uri: axum::http::Uri,headers:axum::http::HeaderMap,body:axum::body::Bytes|{
+        let seen=seen.clone();
+        let gate=gate.clone();
+        let n=count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        async move{
+            assert!(uri.query().is_none());
+            assert_eq!(headers.get("authorization").unwrap(),"Bearer synthetic-engineering");
+            let body=std::str::from_utf8(&body).unwrap();
+            let value=parse_json(body).unwrap();
+            let body=stringify_json(&value);
+            assert!(body.contains("\"model\":\"engineering-test\"") && body.contains("Inspect the permitted file"));
+            assert!(!body.contains("synthetic-voice"));
+            seen.try_send(value).unwrap();
+            let response=match n {
+                0=>{gate.recv().await.unwrap();r#"{"id":"r1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read1","type":"function","function":{"name":"read","arguments":"{\"path\":\"allowed.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#},
+                1=>r#"{"id":"r2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"deny1","type":"function","function":{"name":"write","arguments":"{\"path\":\"denied.txt\",\"content\":\"not authorized\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+                2=>r#"{"id":"r3","choices":[{"index":0,"delta":{"content":"Private engineering result"},"finish_reason":"stop"}]}"#,
+                _=>panic!("unexpected model call"),
+            };
+            axum::http::Response::builder().header("content-type","text/event-stream").body(axum::body::Body::from(format!("data: {response}\n\ndata: [DONE]\n\n"))).unwrap()
+        }
+    }));
+    let (attempt, attempts) = async_channel::bounded(4);
+    let lookup = attempt.clone();
+    let bots = axum::routing::get(move |uri: http::Uri, headers: http::HeaderMap| {
+        let lookup = lookup.clone();
+        async move {
+            assert!(headers["authorization"] == "Token synthetic-bot");
+            let key = uri
+                .query()
+                .unwrap()
+                .strip_prefix("deduplication_key=")
+                .unwrap();
+            lookup.try_send(("lookup", key.to_owned())).unwrap();
+            r#"{"next":null,"results":[]}"#
+        }
+    });
+    let bots = bots.post(move |uri: http::Uri, headers: http::HeaderMap, body: axum::body::Bytes| {
+        let attempt = attempt.clone();
+        async move {
+            assert!(uri.query().is_none() && headers["authorization"] == "Token synthetic-bot");
+            let JsonValue::Object(bot) = parse_json(std::str::from_utf8(&body).unwrap()).unwrap() else {
+                panic!("expected bot")
+            };
+            assert_eq!(bot.get(&"bot_name".into()),Some(&JsonValue::String("YCoding AI (bot)".into())));
+            assert_eq!(bot.get(&"meeting_url".into()),Some(&JsonValue::String("https://meet.google.com/abc-defg-hij".into())));
+            let JsonValue::String(id) = bot.get(&"deduplication_key".into()).unwrap() else {
+                panic!("expected key")
+            };
+            let id = id.as_str().unwrap();
+            attempt.try_send(("create", id.to_owned())).unwrap();
+            let denied = format!(r#"{{"id":"bot_fixture","state":"fatal_error","events":[{{"type":"could_not_join","sub_type":"meeting_join_request_denied"}}],"meeting_url":"https://meet.google.com/abc-defg-hij","deduplication_key":"{id}"}}"#);
+            (http::StatusCode::CREATED,denied)
+        }
+    });
+    let router = router.route("/api/v1/bots", bots);
+    let server = exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap()
+    });
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "meeting-owner-{}",
+        ycoding_core::meeting::store::uuid().unwrap()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let roots = config::Roots::development(&root).unwrap();
+    roots.initialize().unwrap();
+    let directory = root.join("project");
+    std::fs::create_dir_all(&directory).unwrap();
+    let directory = directory.canonicalize().unwrap();
+    let configured_path = root.join("configured");
+    std::fs::create_dir(&configured_path).unwrap();
+    {
+        let home = ycoding_core::meeting::discovery::directory(
+            &configured_path,
+            Some(&roots.data),
+            &roots.os_home,
+        )
+        .unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let settings = format!(
+            r#"{{"attendeeUrl":"{endpoint}","callbackUrl":"wss://audio.example.test/meet","callbackPort":{port},"liveProvider":"google","liveModel":"synthetic-voice","liveProfile":"test","voice":"Kore"}}"#
+        );
+        for (name, data) in [
+            ("participant.json", settings.as_str()),
+            ("attendee.token", "synthetic-bot"),
+        ] {
+            let path = home.join(name);
+            std::fs::write(&path, data).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    }
+    std::fs::write(directory.join("allowed.txt"), "permitted-evidence-2026").unwrap();
+    std::fs::write(roots.config.join("ycoding.json"),format!(r#"{{"efficiency":{{"prediction":"off"}},"model":{{"providerID":"openai","model":"engineering-test"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"agents":{{"god":{{"permissions":[{{"action":"read","resource":"*","effect":"allow"}},{{"action":"edit","resource":"*","effect":"deny"}}]}}}}}}"#)).unwrap();
+    let client = host.retain(
+        Store::initialize(
+            root.join("store.redb"),
+            Options::core(),
+            ycoding_core::ycoding_store::native::catalog(
+                ycoding_core::ycoding_store::native::DatabaseKind::Core,
+            ),
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap(),
+        Some(&root),
+    );
+    let core=Core::production(&host.owner,client,Production{analytics:roots.data.join("analytics"),configuration:config::LoadOptions{directory:directory.clone(),roots:roots.clone(),project:true,file:None,content:None,env:BTreeMap::from([("OPENAI_API_KEY".into(),"synthetic-engineering".into()),("XDG_DATA_HOME".into(),roots.data.to_str().unwrap().into())])},catalog:models_dev::Options{source:"https://models.invalid".into(),cache:roots.cache.join("models.json"),file:None,bundled:Some(parse_json(r#"{"openai":{"id":"openai","name":"Fixture","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai-compatible","models":{"engineering-test":{"id":"engineering-test","name":"Engineering","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap()),fetch:false,user_agent:"meeting-test".into()},steer:None,ripgrep:"rg".into(),meeting:true}).await.unwrap();
+    let env = Arc::new(Environment {
+        services: Services {
+            identity: Identity {
+                version: "test".into(),
+                pid: std::process::id() as u64,
+                source_epoch: "fixture".into(),
+            },
+            auth: LocalAuth::disabled(),
+            cors: vec![],
+            budgets: Budgets::default(),
+            core: Some(core.clone()),
+        },
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Default::default(),
+    });
+    let path = directory.to_str().unwrap();
+    let scope = location_scope(path);
+    let query = support::wire::query(path, None);
+    let caps: v5::MeetingCapabilities = invoke(
+        &env,
+        "meeting.capabilities",
+        scope.clone(),
+        v5::MeetingCapabilitiesRequest {
+            query: query.clone(),
+        },
+    )
+    .await;
+    assert!(caps.enabled && !caps.configured);
+    let start = v5::MeetingStartRequest {
+        query: query.clone(),
+        request_id: text("one"),
+        title: Some(text("Private design")),
+        live_provider: Some(text("google")),
+        live_model: Some(text("synthetic-voice")),
+        engineering_model: Some(v5::ModelRef {
+            id: text("engineering-test"),
+            provider_id: text("openai"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let created: v5::MeetingSnapshot =
+        invoke(&env, "meeting.start", scope.clone(), start.clone()).await;
+    let again: v5::MeetingSnapshot = invoke(&env, "meeting.start", scope.clone(), start).await;
+    assert_eq!(created, again);
+    assert_eq!(units(&created.phase), "ready");
+    assert_eq!(units(&created.mode), "when-addressed");
+    assert!(!created.speaking_enabled);
+    let meeting = created.meeting_id.unwrap();
+    let session = created.session_id.unwrap();
+    let id = session::Id::new(units(&session)).unwrap();
+    let info = core.sessions.get_async(&id).await.unwrap().unwrap();
+    assert_eq!(info.location.directory.as_lossless().as_str(), Some(path));
+    assert!(info.parent_id.is_none());
+    assert_ne!(
+        info.agent.as_ref().and_then(|s| s.as_str()),
+        Some("meeting-intelligence")
+    );
+    let _: v5::SessionSwitchAgentResult = invoke(
+        &env,
+        "session.switchAgent",
+        support::session_scope(&units(&session)),
+        v5::SessionSwitchAgentRequest {
+            params: v5::SessionSwitchAgentRequestParams {
+                session_id: session.clone(),
+            },
+            payload: v5::SessionSwitchAgentRequestPayload { agent: text("god") },
+        },
+    )
+    .await;
+    let selected = core.sessions.get_async(&id).await.unwrap().unwrap();
+    assert_eq!(
+        selected.agent.as_ref().and_then(|agent| agent.as_str()),
+        Some("god")
+    );
+    let join = v5::MeetingJoinRequest {
+        query: query.clone(),
+        meeting_id: meeting.clone(),
+        request_id: text("join"),
+        meet: text("abc-defg-hij"),
+        speaking_enabled: false,
+        mode: None,
+    };
+    let _: v5::InvalidRequestError = invoke(
+        &env,
+        "meeting.join",
+        scope.clone(),
+        v5::MeetingJoinRequest {
+            meet: text("https://invalid.test/abc-defg-hij"),
+            ..join.clone()
+        },
+    )
+    .await;
+    let _: v5::ServiceUnavailableError =
+        invoke(&env, "meeting.join", scope.clone(), join.clone()).await;
+    assert!(attempts.is_empty());
+    assert!(requests.is_empty());
+    let workspace = exec::timeout(Duration::from_secs(5), async {
+        loop {
+            let workspaces: v5::WorkspaceListResult = invoke(
+                &env,
+                "workspace.list",
+                support::machine(),
+                v5::WorkspaceListRequest::default(),
+            )
+            .await;
+            if let Some(workspace) = workspaces
+                .data
+                .items
+                .into_iter()
+                .find(|w| units(&w.directory) == path)
+            {
+                break workspace.id;
+            }
+            exec::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let remote = v5::Scope {
+        target: Some(v5::scope::Target::Workspace(units(&workspace))),
+    };
+    let connected: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.snapshot",
+        remote.clone(),
+        v5::MeetingSnapshotRequest {
+            query: Default::default(),
+            meeting_id: Some(meeting.clone()),
+        },
+    )
+    .await;
+    assert_eq!(connected.session_id, Some(session));
+    let _: v5::UnauthorizedError = invoke(
+        &env,
+        "meeting.start",
+        remote.clone(),
+        v5::MeetingStartRequest {
+            query: query.clone(),
+            request_id: text("attempted-placement"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let _: v5::InvalidRequestError = invoke(
+        &env,
+        "meeting.control",
+        remote.clone(),
+        v5::MeetingControlRequest {
+            query: Default::default(),
+            meeting_id: meeting.clone(),
+            request_id: text("bad-mode"),
+            action: text("mode"),
+            mode: Some(text("always-on")),
+        },
+    )
+    .await;
+    let _: v5::ConflictError = invoke(
+        &env,
+        "meeting.speak",
+        remote.clone(),
+        v5::MeetingSpeakRequest {
+            query: Default::default(),
+            meeting_id: meeting.clone(),
+            request_id: text("unreviewed"),
+            text: text("Not reviewed"),
+            reviewed: false,
+        },
+    )
+    .await;
+    assert!(requests.is_empty());
+    let prompt = v5::MeetingPromptRequest {
+        query: Default::default(),
+        meeting_id: meeting.clone(),
+        request_id: text("task"),
+        text: text("Inspect the permitted file"),
+        include_transcript: Some(false),
+    };
+    let _: v5::MeetingSnapshot =
+        invoke(&env, "meeting.prompt", remote.clone(), prompt.clone()).await;
+    let JsonValue::Object(first) = requests.recv().await.unwrap() else {
+        panic!("expected chat request")
+    };
+    let first = stringify_json(first.get(&"tools".into()).unwrap());
+    for tool in ["read", "skill", "subagent"] {
+        assert!(
+            first.contains(&format!("\"name\":\"{tool}\"")),
+            "missing {tool}"
+        )
+    }
+    assert!(!first.contains("\"name\":\"write\""));
+    let left: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.leave",
+        remote.clone(),
+        v5::MeetingLeaveRequest {
+            query: Default::default(),
+            meeting_id: meeting.clone(),
+            request_id: text("leave"),
+        },
+    )
+    .await;
+    assert_eq!(units(&left.phase), "left");
+    resume.send(()).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert!(tool_result(&second, "read1").contains("permitted-evidence-2026"));
+    let third = requests.recv().await.unwrap();
+    assert_eq!(
+        parse_json(tool_result(&third, "deny1")).unwrap(),
+        parse_json(r#"{"error":{"type":"tool.unknown","message":"Unknown tool: write"},"structured":{},"content":[]}"#).unwrap()
+    );
+    core.execution.await_idle(&id).await;
+    let _: v5::MeetingSnapshot = invoke(&env, "meeting.prompt", remote.clone(), prompt).await;
+    core.execution.await_idle(&id).await;
+    let notes: v5::MeetingIntelligence = invoke(
+        &env,
+        "meeting.intelligence",
+        remote,
+        v5::MeetingIntelligenceRequest {
+            query: Default::default(),
+            meeting_id: meeting,
+        },
+    )
+    .await;
+    assert!(notes.segments.is_empty() && notes.summary.is_none());
+    assert!(!directory.join("denied.txt").exists());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let messages = core.sessions.context(&id).unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| matches!(message, session_message::Info::User(_)))
+            .count(),
+        1
+    );
+    assert!(messages.iter().any(|message|matches!(message,session_message::Info::Assistant(a) if a.content.iter().any(|part| matches!(part,session_message::AssistantContent::Text(t) if t.text.as_str()==Some("Private engineering result"))))));
+    use ycoding_core::ycoding_schema::{
+        DomainEncode,
+        credential::{Key, Value},
+    };
+    let key = ycoding_core::ycoding_store::resources::Secret::new(
+        Value::Key(Key {
+            key: "synthetic-live".into(),
+            metadata: None,
+        })
+        .encode(),
+    )
+    .unwrap();
+    core.credentials
+        .create(
+            "cred_voice".into(),
+            "google".into(),
+            Some("test".into()),
+            key,
+            1,
+        )
+        .await
+        .unwrap();
+    let path = configured_path.to_str().unwrap();
+    let query = support::wire::query(path, None);
+    let scope = location_scope(path);
+    let ready: v5::MeetingSnapshot = invoke(
+        &env,
+        "meeting.start",
+        scope.clone(),
+        v5::MeetingStartRequest {
+            query: query.clone(),
+            request_id: text("configured"),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(units(&ready.phase), "ready");
+    assert!(!ready.speaking_enabled && attempts.is_empty());
+    let meeting = ready.meeting_id.unwrap();
+    let join = v5::MeetingJoinRequest {
+        query: query.clone(),
+        meeting_id: meeting.clone(),
+        ..join
+    };
+    let joining: v5::MeetingSnapshot =
+        invoke(&env, "meeting.join", scope.clone(), join.clone()).await;
+    assert_eq!(units(&joining.phase), "joining");
+    assert_eq!(units(&joining.mode), "when-addressed");
+    assert!(!joining.speaking_enabled && !joining.speaking);
+    let repeated: v5::MeetingSnapshot =
+        invoke(&env, "meeting.join", scope.clone(), join.clone()).await;
+    assert_eq!(repeated.meeting_id, Some(meeting.clone()));
+    loop {
+        let state: v5::MeetingSnapshot = invoke(
+            &env,
+            "meeting.snapshot",
+            scope.clone(),
+            v5::MeetingSnapshotRequest {
+                query: query.clone(),
+                meeting_id: Some(meeting.clone()),
+            },
+        )
+        .await;
+        if units(&state.phase) != "joining" {
+            assert_eq!(units(&state.phase), "denied");
+            assert!(!state.speaking && !state.speaking_enabled);
+            break;
+        }
+        exec::yield_now().await;
+    }
+    for action in ["lookup", "create"] {
+        assert_eq!(attempts.try_recv().unwrap(), (action, units(&meeting)));
+    }
+    let _: v5::ConflictError = invoke(
+        &env,
+        "meeting.join",
+        scope,
+        v5::MeetingJoinRequest {
+            request_id: text("retry"),
+            ..join
+        },
+    )
+    .await;
+    core.shutdown().await.unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    assert!(attempts.is_empty() && requests.is_empty());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}

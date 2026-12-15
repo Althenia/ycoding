@@ -1215,6 +1215,15 @@ async fn connect(
                 woken = true;
             }
             Event::Track(request) => match request {
+                Ok(request) if driver.established && request.track().starts_with("voice/") => {
+                    crate::voice_media::dispatch(
+                        &carrier,
+                        request,
+                        Some(core),
+                        Some(driver.peer.clone()),
+                        driver.track_stop.subscribe(),
+                    );
+                }
                 Ok(request) => driver.handle_track_request(request, core),
                 Err(_) => track_requests = None,
             },

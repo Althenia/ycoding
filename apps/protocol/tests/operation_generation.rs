@@ -212,7 +212,7 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 274);
+    assert_eq!(operations.len(), 284);
     for (name, id, roles) in [
         ("mcp.app.call", 2087, &[1, 2, 3][..]),
         ("mcp.app.resource", 2088, &[1, 2, 3][..]),
@@ -340,7 +340,7 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         patterns,
         BTreeMap::from([
             (vec![1], 154),
-            (vec![1, 2, 3], 103),
+            (vec![1, 2, 3], 112),
             (vec![2, 3], 14),
             (vec![2], 4),
         ]),
@@ -482,6 +482,56 @@ fn codec_name_gate_rejects_rust_and_nested_typescript_collisions() {
         }
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn meeting_descriptors_are_location_scoped_locally_and_workspace_only_remotely() {
+    use ycoding_protocol::v5::{MutationClass, PeerRole, ScopeKind, Sensitivity, Settlement};
+    for (id, action, mutation, result) in [
+        (7000, "Capabilities", MutationClass::Read, "Capabilities"),
+        (7001, "Start", MutationClass::Mutation, "Snapshot"),
+        (7002, "Join", MutationClass::Mutation, "Snapshot"),
+        (7003, "Snapshot", MutationClass::Read, "Snapshot"),
+        (7004, "Control", MutationClass::Mutation, "Snapshot"),
+        (7005, "Prompt", MutationClass::Mutation, "Snapshot"),
+        (7006, "Speak", MutationClass::Mutation, "Snapshot"),
+        (7007, "Leave", MutationClass::Mutation, "Snapshot"),
+        (7008, "Intelligence", MutationClass::Read, "Intelligence"),
+    ] {
+        let name = format!("meeting.{}", action.to_ascii_lowercase());
+        let operation = ycoding_protocol::OPERATIONS
+            .iter()
+            .find(|operation| operation.diagnostic_name == name)
+            .unwrap();
+        assert_eq!(operation.operation_id, id, "{name}");
+        let remote = [PeerRole::RemoteClient as i32, PeerRole::Relay as i32];
+        assert_eq!(
+            operation.roles,
+            [PeerRole::LocalClient as i32, remote[0], remote[1]],
+            "{name}"
+        );
+        assert_eq!(operation.scope, ScopeKind::Location as i32, "{name}");
+        assert_eq!(operation.role_scopes.len(), remote.len(), "{name}");
+        for role in remote {
+            assert!(
+                operation.role_scopes.iter().any(|rule| {
+                    rule.role == role && rule.scopes == [ScopeKind::Workspace as i32]
+                })
+            );
+        }
+        assert_eq!(operation.sensitivity, Sensitivity::Private as i32, "{name}");
+        assert_eq!(operation.settlement, Settlement::Completed as i32, "{name}");
+        assert_eq!(operation.mutation, mutation as i32, "{name}");
+        assert_eq!(
+            operation.request_type,
+            format!("ycoding.v5.Meeting{action}Request")
+        );
+        assert_eq!(operation.result_type, format!("ycoding.v5.Meeting{result}"));
+        let request = ycoding_protocol::domain_json::message(&operation.request_type).unwrap();
+        assert!(request.fields.iter().any(|field| {
+            field.name == "query" && field.required && field.target == "ycoding.v5.LocationQuery"
+        }));
+    }
 }
 
 #[test]

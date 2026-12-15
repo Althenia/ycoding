@@ -98,6 +98,7 @@ cat > "$contents/Info.plist" <<EOF
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>ycoding-desktop</string>
 <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>NSMicrophoneUsageDescription</key><string>YCoding uses your microphone only when you start a voice conversation.</string>
 <key>CFBundleVersion</key><string>$core</string>
 <key>CFBundleShortVersionString</key><string>$core</string>
 <key>YCodingReleaseVersion</key><string>$version</string>

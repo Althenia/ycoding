@@ -118,7 +118,7 @@ fn location_directory_is_stable_private_to_the_location_and_under_the_data_home(
             .unwrap()
             .parent()
             .unwrap(),
-        scratch.0.join(".local/share/ycoding/meeting")
+        scratch.0.join(".ycoding/data/meeting")
     );
 }
 

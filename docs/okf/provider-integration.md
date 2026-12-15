@@ -35,6 +35,7 @@ generated:
 verified: []
 ---
 
+
 ## Provider Request Lowering
 
 The YCoding AI component owns provider request lowering, response normalization, cache controls, and usage.[^arch-doc]
@@ -48,6 +49,8 @@ A YCoding Step is one logical LLM request; safe retries without dispatched tools
 The executor releases local calls only after successful provider settlement. Text-only recovery adds a logical Step, not a physical retry, and disables stored Responses continuation and local tool execution.[^runtime-doc][^efficiency-doc]
 
 ## Inference and Tool Execution by Route
+
+Public Meeting voice uses an independent key-authenticated OpenAI Realtime or Gemini Live connection without tools. Meeting analysis is tool-free. Only the private engineering Session can act on an owner prompt under normal Session authority.[^arch-doc]
 
 OpenAI API-key requests use Responses with OpenAI performing inference and YCoding running tools, except provider-executed tool parts that the provider returns.[^arch-doc]
 
@@ -127,6 +130,10 @@ A cache optimization is incomplete if it lowers correctness or hides provider er
 Provider usage diagnostics must not block model execution or expose credentials.[^product-dir]
 
 Operational `model_fallback` counts a committed reroute incident, not a skipped candidate or proof that the replacement answered. Machine-wide prepared provider rows use existing request observations without returning provider or request identifiers; latency and throughput carry their own sample counts. These operational counts do not change routing or replace Session request diagnostics.[^fallback-doc][^monitoring-spec]
+
+## Conversational Voice
+
+Gemini Live and OpenAI Realtime handle speech separately from a coding model. Neither executes tools. Reported speech counters use the `voice` agent and route rather than Step usage; a failed connection does not fall back or replay.[^runtime-doc][^config-doc]
 
 ## Related Concepts
 

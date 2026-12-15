@@ -749,6 +749,13 @@ fn session_delete_cascades_messages_but_not_nonreferences() {
                     value: None,
                 },
             )?;
+            for name in [
+                r#"voice-wake:"s":1"#,
+                r#"voice-wake:"s":2"#,
+                r#"voice-wake:"ss":1"#,
+            ] {
+                ycoding_store::resources::set_kv(tx, &name.into(), &json(), 1)?;
+            }
             session::delete(tx, &"s".into())?;
             Ok(())
         })
@@ -756,6 +763,18 @@ fn session_delete_cascades_messages_but_not_nonreferences() {
         .wait()
         .unwrap();
     let snapshot = store.snapshot().unwrap();
+    for (name, kept) in [
+        (r#"voice-wake:"s":1"#, false),
+        (r#"voice-wake:"s":2"#, false),
+        (r#"voice-wake:"ss":1"#, true),
+    ] {
+        assert_eq!(
+            ycoding_store::resources::get_kv(&snapshot, &name.into())
+                .unwrap()
+                .is_some(),
+            kept
+        );
+    }
     assert!(
         snapshot
             .get::<session::MessageTable>(&session::MessageTable::primary_key(&message("m", 0)))

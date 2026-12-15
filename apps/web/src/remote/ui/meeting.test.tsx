@@ -1,0 +1,274 @@
+import { expect, test } from "bun:test"
+import { renderToString } from "solid-js/web"
+import { PeerRole, ScopeKind, remotePayloadCodecs } from "@ycoding-ai/remote"
+import { transportFixture } from "../../../test/wire-peer"
+import { createMeetingWorkspace, canSpeak, phaseOf, validJoin } from "../meeting"
+import type { RemoteRequestOutcome } from "../transport"
+import { MeetingBar, MeetingJoinFields, MeetingNotes, MeetingSetupForm } from "./meeting"
+import { MeetingSnapshotSchema } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
+import { writeWireMessage } from "../wire"
+
+const scope = { deviceID: "machine", generation: 1 }
+const workspaceID = "wsp_browser"
+const sessionID = "ses_private"
+const join = { meet: "https://meet.google.com/abc-defg-hij", mode: "when-addressed", speaking_enabled: false }
+const snapshot = {
+  meeting_id: "meeting_a", session_id: sessionID, phase: "ready", mode: "when-addressed", revision: 1,
+  muted: false, speaking: false, speaking_enabled: false, dropped_audio_ms: 0,
+}
+const live = { ...snapshot, phase: "listening", revision: 2, speaking_enabled: true }
+const notes = {
+  meeting_id: "meeting_a", summary: "Consider caching.", segments: [{ id: "seg1", text: "Measure first.", source: "remote" }],
+  findings: [{ id: "finding", text: "Bound the cache.", status: "proposed", segment_ids: ["seg1"] }],
+  proposals: [{ id: "action", text: "Measure cost.", status: "pending", segment_ids: ["seg1"] }],
+}
+const capabilities = { enabled: true, configured: true, providers: ["openai", "google"] }
+
+test("New Meeting offers only optional speech and accepts a valid Meet link or code in every participation mode", () => {
+  const html = renderToString(() => <MeetingJoinFields value={join} change={() => {}} />)
+  expect(html.match(/role="switch"/g)).toHaveLength(1)
+  expect(html).toContain("Enable speech")
+  expect(html).not.toContain("checked")
+  expect(html).toContain("When addressed")
+  for (const value of [{ meet: "" }, { meet: "https://meet.google.com.attendee.test/abc-defg-hij" }, { meet: `${join.meet}?token=1` }, { mode: "automatic" }]) expect(validJoin({ ...join, ...value })).toBe(false)
+  expect(validJoin(join)).toBe(true)
+  for (const mode of ["listen", "private", "when-addressed", "active"]) {
+    expect(validJoin({ ...join, mode, meet: "abc-defg-hij" })).toBe(true)
+    expect(canSpeak(writeWireMessage(MeetingSnapshotSchema, { ...live, mode }))).toBe(["when-addressed", "active"].includes(mode))
+  }
+  for (const change of [{ muted: true }, { speaking: true }, { speaking_enabled: false }, { phase: "waiting" }]) {
+    expect(canSpeak(writeWireMessage(MeetingSnapshotSchema, { ...live, ...change }))).toBe(false)
+  }
+})
+
+test("New Meeting keeps a private start separate and one explicit Join requests admission with speech off", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    if (operation === "meeting.start") return { status: "ok", value: snapshot }
+    expect(operation).toBe("meeting.join")
+    expect(request?.input).toEqual({ ...join, meeting_id: snapshot.meeting_id, request_id: expect.any(String) })
+    return { status: "ok", value: { ...snapshot, phase: "waiting", revision: 2 } }
+  } }, () => scope)
+  expect(await desk.start(scope, workspaceID, {}, "", undefined, () => {})).toBe(true)
+  expect(await desk.act({ operation: "meeting.join", input: { ...join, meet: "" } })).toBe(false)
+  expect(calls).toEqual(["meeting.start"])
+  expect(await desk.act({ operation: "meeting.join", input: join })).toBe(true)
+  expect(calls).toEqual(["meeting.start", "meeting.join"])
+  expect(phaseOf(desk.room()!.snapshot)).toBe("waiting")
+})
+
+test("the binary Remote peer receives a workspace-bound meeting and switches the private Session agent before joining", async () => {
+  const setup = { live_provider: "google", live_model: "example", live_profile: "team", voice: "voice", engineering_model: { providerID: "openai", id: "example-engineering" } }
+  const calls: string[] = []
+  const f = transportFixture({ handler(request, dispatch, peer) {
+    const op = request.operation
+    calls.push(op)
+    if (op === "session.switchAgent") {
+      expect(request).toMatchObject({ sessionID, input: { agent: "architect" } })
+      peer.result(dispatch, { data: {} })
+      return
+    }
+    expect(request.workspaceID).toBe(workspaceID)
+    expect(dispatch.operation.roleScopes.find(rule => rule.role === PeerRole.REMOTE_CLIENT)?.scopes).toEqual([ScopeKind.WORKSPACE])
+    if (op === "meeting.capabilities") return peer.result(dispatch, capabilities)
+    if (op === "meeting.snapshot") return peer.result(dispatch, { ...snapshot, meeting_id: undefined, session_id: undefined, phase: "idle" })
+    if (op === "meeting.start") {
+      expect(request.input).toEqual({ ...setup, request_id: expect.any(String) })
+      return peer.result(dispatch, snapshot)
+    }
+    if (op === "meeting.join") {
+      expect(request.input).toEqual({ ...join, meeting_id: snapshot.meeting_id, request_id: expect.any(String) })
+      return peer.result(dispatch, { ...live, speaking_enabled: false, phase: "waiting" })
+    }
+    throw new Error(`Unexpected operation ${op}`)
+  } })
+  const desk = createMeetingWorkspace({ request: (_, operation, request) => f.transport.request(operation, request) }, () => scope)
+  try {
+    expect(remotePayloadCodecs.has("agent.list")).toBe(false)
+    const inspection = await desk.inspect(scope, workspaceID)
+    expect(inspection.latest?.meetingId).toBeUndefined()
+    expect(inspection.capabilities.configured).toBe(true)
+    const setupHtml = renderToString(() => <MeetingSetupForm meeting={desk} capabilities={inspection.capabilities} onStart={() => { throw new Error("Rendering must not join") }} />)
+    for (const label of ["Agent", "Engineering model", "Live provider", "Live model", "Saved profile name", "Voice", "Participation", "Start private Session", "Join meeting"]) expect(setupHtml).toContain(label)
+    expect(setupHtml).toMatch(/<option value="when-addressed" selected[^>]*>When addressed<\/option>/)
+    expect(setupHtml).not.toMatch(/<option value="active" selected/)
+    expect(setupHtml).toMatch(/aria-label="Join meeting" disabled/)
+    const opened: string[] = []
+    expect(await desk.start(scope, workspaceID, setup, "architect", join, id => opened.push(id))).toBe(true)
+    expect(calls).toEqual(["meeting.capabilities", "meeting.snapshot", "meeting.start", "session.switchAgent", "meeting.join"])
+    expect(opened).toEqual([sessionID])
+    expect(phaseOf(desk.room()!.snapshot)).toBe("waiting")
+    expect(canSpeak(desk.room()!.snapshot)).toBe(false)
+    const bar = renderToString(() => <MeetingBar meeting={desk} connected generation={1} />)
+    for (const label of ["waiting", "Private chat", "Mute", "Interrupt speech", "Leave"]) expect(bar).toContain(label)
+  } finally { f.transport.close() }
+})
+
+test("unknown speech is never replayed on reconnect; refresh is read-only and stale replies cannot replace the active Session", async () => {
+  const calls: string[] = []
+  const ids: unknown[] = []
+  let owner = scope
+  const response = Promise.withResolvers<RemoteRequestOutcome>()
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    expect(request?.workspaceID).toBe(workspaceID)
+    if (operation === "meeting.start") return { status: "ok", value: live }
+    expect(request?.input?.meeting_id).toBe(snapshot.meeting_id)
+    if (operation === "meeting.snapshot") return { status: "ok", value: live }
+    if (operation === "meeting.intelligence") return { status: "ok", value: notes }
+    if (operation === "meeting.leave") return { status: "ok", value: { ...live, revision: 3, phase: "left" } }
+    if (operation !== "meeting.speak") throw new Error(operation)
+    expect(request?.input).toMatchObject({ text: "Reviewed", reviewed: true })
+    ids.push(request?.input?.request_id)
+    return response.promise
+  } }, () => owner)
+  await desk.start(owner, workspaceID, {}, "", undefined, () => {})
+  const speak = () => desk.act({ operation: "meeting.speak", input: { text: "Reviewed", reviewed: true } })
+  const attempt = speak()
+  expect(await speak()).toBe(false)
+  response.resolve({ status: "unknown", error: { code: "outcome_unknown", message: "Connection lost" } })
+  expect(await attempt).toBe(false)
+  expect(desk.error()).toContain("Outcome unknown")
+  owner = { ...scope, generation: 2 }
+  expect(desk.verified()).toBe(false)
+  await desk.refresh(true)
+  expect(calls).toEqual(["meeting.start", "meeting.speak", "meeting.snapshot", "meeting.intelligence"])
+  expect(desk.verified()).toBe(true)
+  const html = renderToString(() => <MeetingNotes notes={desk.room()?.notes} />)
+  for (const text of ["Measure first.", "Consider caching.", "Bound the cache.", "Measure cost.", "proposed"]) expect(html).toContain(text)
+  expect(html).not.toContain("remote")
+  expect(html).not.toContain("<button")
+  await speak()
+  expect(ids).toEqual([expect.any(String), ids[0]])
+  expect(await desk.act({ operation: "meeting.leave" })).toBe(true)
+  await desk.refresh()
+  expect(phaseOf(desk.room()!.snapshot)).toBe("left")
+  expect(desk.room()?.sessionID).toBe(sessionID)
+  const bar = renderToString(() => <MeetingBar meeting={desk} connected generation={owner.generation} />)
+  expect(bar).toContain("Private chat")
+  expect(bar).not.toContain("Interrupt speech")
+  expect(await speak()).toBe(false)
+  expect(ids).toHaveLength(2)
+})
+
+test("a reconnect verifies the room without waiting for an obsolete read or adopting its failure", async () => {
+  const obsolete = Promise.withResolvers<RemoteRequestOutcome>()
+  const current = Promise.withResolvers<RemoteRequestOutcome>()
+  const calls: string[] = []
+  let owner = scope
+  const desk = createMeetingWorkspace({ request: async (issued, operation, request) => {
+    calls.push(`${issued.generation}:${operation}`)
+    expect(request?.workspaceID).toBe(workspaceID)
+    if (operation === "meeting.start") return { status: "ok", value: live }
+    expect(request?.input).toEqual({ meeting_id: snapshot.meeting_id })
+    if (operation === "meeting.intelligence") return { status: "ok", value: notes }
+    if (operation === "meeting.snapshot") return issued.generation === scope.generation ? obsolete.promise : current.promise
+    throw new Error(`Unexpected operation ${operation}`)
+  } }, () => owner)
+  await desk.start(owner, workspaceID, {}, "", undefined, () => {})
+  const olderRead = desk.refresh()
+  owner = { ...scope, generation: 2 }
+  const newRead = desk.refresh()
+  const withNotes = desk.refresh(true)
+  current.resolve({ status: "ok", value: { ...live, revision: 3 } })
+  obsolete.resolve({ status: "failed", error: { code: "forbidden", message: "Obsolete scope" } })
+  await Promise.all([olderRead, newRead, withNotes])
+  expect(calls).toEqual(["1:meeting.start", "1:meeting.snapshot", "2:meeting.snapshot", "2:meeting.intelligence"])
+  expect(desk.verified()).toBe(true)
+  expect(desk.readError()).toBe("")
+  expect(desk.room()).toMatchObject({ scope: owner, snapshot: { revision: 3n }, notes: { segments: [expect.anything()] } })
+})
+
+test("a snapshot for a different private Session cannot authorize public speech", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    if (operation === "meeting.start") return { status: "ok", value: live }
+    if (operation === "meeting.snapshot") return { status: "ok", value: { ...live, revision: 3, session_id: "ses_changed" } }
+    return { status: "ok", value: live }
+  } }, () => scope)
+  await desk.start(scope, workspaceID, {}, "", undefined, () => {})
+  await desk.refresh()
+  expect(desk.verified()).toBe(false)
+  expect(await desk.act({ operation: "meeting.speak", input: { text: "Reviewed", reviewed: true } })).toBe(false)
+  expect(calls).toEqual(["meeting.start", "meeting.snapshot"])
+  expect(desk.room()?.sessionID).toBe(sessionID)
+})
+
+test("disabled runtime never receives a snapshot probe and a rejected agent switch cannot join", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    if (operation === "meeting.capabilities") return { status: "ok", value: { ...capabilities, enabled: false, configured: false } }
+    if (operation === "meeting.start") return { status: "ok", value: snapshot }
+    if (operation === "session.switchAgent") return { status: "failed", error: { code: "forbidden", message: "Agent unavailable" } }
+    throw new Error(operation)
+  } }, () => scope)
+  expect((await desk.inspect(scope, workspaceID)).capabilities.enabled).toBe(false)
+  expect(calls).toEqual(["meeting.capabilities"])
+  expect(await desk.start(scope, workspaceID, {}, "architect", join, () => { throw new Error("Opening a rejected agent is not permitted") })).toBe(false)
+  expect(desk.error()).toContain("Agent unavailable")
+  expect(calls).toEqual(["meeting.capabilities", "meeting.start", "session.switchAgent"])
+})
+
+for (const status of ["failed", "unknown"] as const) test(`${status} agent switch blocks resume until explicit retry on the same private Session`, async () => {
+  let current = scope
+  const calls: string[] = []
+  const opened: string[] = []
+  const open = (id: string) => { opened.push(id) }
+  const desk = createMeetingWorkspace({ request: async (_, operation, request) => {
+    calls.push(operation)
+    if (operation === "meeting.start" || operation === "meeting.snapshot") return { status: "ok", value: snapshot }
+    if (operation !== "session.switchAgent") throw new Error(operation)
+    expect(request).toEqual({ sessionID, input: { agent: "architect" } })
+    if (calls.length === 2) return status === "failed" ? { status, error: { code: "forbidden", message: "Refused" } } : { status, error: { code: "outcome_unknown", message: "Unconfirmed" } }
+    return { status: "ok", value: { data: {} } }
+  } }, () => current)
+  expect(await desk.start(current, workspaceID, {}, "architect", join, open)).toBe(false)
+  current = { ...scope, generation: 2 }
+  expect(desk.heldAgent(current, workspaceID)?.agent).toBe("architect")
+  expect(await desk.resume(current, workspaceID, writeWireMessage(MeetingSnapshotSchema, snapshot), open)).toBe(false)
+  expect(await desk.start(current, workspaceID, {}, "", undefined, open)).toBe(false)
+  expect(desk.room()).toBeUndefined()
+  expect(opened).toEqual([])
+  expect(calls).toEqual(["meeting.start", "session.switchAgent"])
+  expect(await desk.retryAgent(current, workspaceID, open)).toBe(true)
+  expect(calls).toEqual(["meeting.start", "session.switchAgent", "meeting.snapshot", "session.switchAgent"])
+  expect(opened).toEqual([sessionID])
+  expect(desk.room()?.sessionID).toBe(sessionID)
+  expect(desk.heldAgent(current, workspaceID)).toBeUndefined()
+})
+
+test("agent retry rejects a changed private Session before dispatching the switch", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    if (operation === "meeting.start") return { status: "ok", value: snapshot }
+    if (operation === "meeting.snapshot") return { status: "ok", value: { ...snapshot, session_id: "ses_changed" } }
+    return { status: "failed", error: { code: "forbidden", message: "Refused" } }
+  } }, () => scope)
+  const open = () => { throw new Error("Changed Session cannot open") }
+  expect(await desk.start(scope, workspaceID, {}, "architect", undefined, open)).toBe(false)
+  expect(await desk.retryAgent(scope, workspaceID, open)).toBe(false)
+  expect(desk.error()).toContain("Meeting changed")
+  expect(desk.room()).toBeUndefined()
+  expect(calls).toEqual(["meeting.start", "session.switchAgent", "meeting.snapshot"])
+})
+
+test("meeting setup refuses URL and key-like labels before dispatch", async () => {
+  const calls: string[] = []
+  const desk = createMeetingWorkspace({ request: async (_, operation) => {
+    calls.push(operation)
+    return { status: "ok", value: snapshot }
+  } }, () => scope)
+  for (const field of ["live_profile", "live_model", "voice"]) {
+    for (const value of ["sk-not-a-label", "AIza-invalid", "https://example.invalid", "name@example.invalid", "secret=example", "Bearer synthetic", "Basic synthetic", "a\nb"]) {
+      expect(await desk.start(scope, workspaceID, { [field]: value }, "", undefined, () => {})).toBe(false)
+      expect(desk.error()).not.toContain(value)
+    }
+  }
+  expect(calls).toEqual([])
+  expect(await desk.start(scope, workspaceID, { live_profile: "Team Blue", live_model: "live-example", voice: "River" }, "", undefined, () => {})).toBe(true)
+  expect(calls).toEqual(["meeting.start"])
+})

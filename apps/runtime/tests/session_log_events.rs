@@ -449,9 +449,14 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let live = subscribe(&mut client, SESSION, false, None, true).await;
         let fixtures = cases();
-        for (index, (_, entry, _, _)) in fixtures.iter().enumerate() {
-            append(NewEvent { id: format!("evt_wire_stream_{index}").as_str().into(), aggregate_id: SESSION.into(), created: 42, type_: format!("{}.{}", entry.event.0.event_type.as_str().unwrap(), entry.version).as_str().into(), data: entry.event.0.data.encode() }).await;
-        }
+        let publish = async {
+            for (index, (_, entry, _, _)) in fixtures.iter().enumerate() {
+                append(NewEvent { id: format!("evt_wire_stream_{index}").as_str().into(), aggregate_id: SESSION.into(), created: 42, type_: format!("{}.{}", entry.event.0.event_type.as_str().unwrap(), entry.version).as_str().into(), data: entry.event.0.data.encode() }).await;
+            }
+        };
+        futures_util::future::join(publish, until(&mut client, |client| {
+            durable_records(client, &live).len() >= fixtures.len()
+        })).await;
         for (index, (kind, data)) in [
             ("session.usage.recorded.1", r#"{"sessionID":"ses_wire_events","source":"title","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#),
             ("session.profile.bound.1", r#"{"sessionID":"ses_wire_events"}"#),

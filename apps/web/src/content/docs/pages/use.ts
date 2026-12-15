@@ -431,6 +431,14 @@ export const usePages: readonly DocPage[] = [
         ],
       },
       {
+        heading: "Voice chat",
+        blocks: [
+          { kind: "paragraph", text: "In a connected Session, open Voice chat beside the text composer, choose Gemini Live or OpenAI Realtime, and select Start voice. Allow microphone access when your browser asks. This is a live conversation with spoken replies, not dictation into the text box. The provider is configured on the connected machine; the browser does not ask for a provider key." },
+          { kind: "paragraph", text: "You can keep typing while voice is on. Mute mic pauses microphone input without stopping replies. Speak over a reply or choose Interrupt playback to cut off the reply without interrupting Session work. Stop voice ends the conversation and releases the microphone. Changing Session or leaving it also stops voice." },
+          { kind: "paragraph", text: "If access is denied or lost, check your browser's microphone permission and device, then choose Start voice again. Voice does not restart on its own. Public YCoding pages do not get microphone access." },
+        ],
+      },
+      {
         heading: "Connection recovery",
         blocks: [
           { kind: "paragraph", text: "The machine saves your enabled choice and restores it when its background service starts. While enabled, it automatically retries recoverable startup failures, connector-lock contention, network outages, and failed credential rotation. Update the connected machine with `ycoding update` to use the current recovery behavior; replace development builds and Windows binaries manually." },

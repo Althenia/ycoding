@@ -72,6 +72,7 @@ enum Rule {
 }
 type Definition = (&'static str, Rule, bool);
 const STATUSES: &[&str] = &[
+    "starting",
     "ready",
     "recording",
     "stopping",
@@ -85,7 +86,9 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
         Kind::Meeting => &[
             ("id", Rule::Id, false),
             ("title", Rule::Text, false),
-            ("sessionID", Rule::Id, false),
+            ("sessionID", Rule::Id, true),
+            ("engineeringSessionID", Rule::Id, true),
+            ("participantAttempt", Rule::Id, true),
             ("status", Rule::Enum(STATUSES), false),
             ("createdAt", Rule::Time, false),
             ("updatedAt", Rule::Time, false),
@@ -95,10 +98,12 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
         Kind::Create => &[
             ("id", Rule::Id, false),
             ("title", Rule::Text, false),
-            ("sessionID", Rule::Id, false),
+            ("sessionID", Rule::Id, true),
+            ("engineeringSessionID", Rule::Id, true),
         ],
         Kind::Patch => &[
             ("status", Rule::Enum(STATUSES), true),
+            ("participantAttempt", Rule::Id, true),
             ("captureID", Rule::Id, true),
             ("error", Rule::Text, true),
         ],
@@ -296,6 +301,23 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
         output.insert((*name).into(), value.clone());
     }
     let output = JsonValue::Object(output);
+    if matches!(kind, Kind::Meeting | Kind::Create) {
+        let analysis = text(&output, "sessionID").ok();
+        let engineering = text(&output, "engineeringSessionID").ok();
+        if analysis == engineering {
+            return Err(invalid());
+        }
+        if matches!(kind, Kind::Meeting) {
+            let status = text(&output, "status")?.as_str();
+            if analysis.is_none() && !matches!(status, Some("starting" | "interrupted"))
+                || analysis.is_some() && status == Some("starting")
+                || field(&output, "participantAttempt").is_ok()
+                    && (analysis.is_none() || engineering.is_none())
+            {
+                return Err(invalid());
+            }
+        }
+    }
     if matches!(kind, Kind::Segment)
         && (number(&output, "endMs")? < number(&output, "startMs")?
             || text(&output, "rawText")?.code_units().all(js_space))

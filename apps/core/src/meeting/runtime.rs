@@ -368,6 +368,19 @@ impl MeetingRuntime {
         let Some(id) = id.filter(|id| self.exists(id)) else {
             return fail("Select or start a meeting first");
         };
+        if matches!(
+            input.action,
+            "stop" | "retry" | "delete" | "correct" | "reconcile"
+        ) && self.database.get_meeting(&id)?.is_some_and(|row| {
+            row["engineeringSessionID"].is_string()
+                && (row["participantAttempt"].is_string()
+                    || matches!(
+                        row["status"].as_str(),
+                        Some("starting" | "ready" | "recording" | "stopping")
+                    ))
+        }) {
+            return fail("Leave the participant through Meeting controls first");
+        }
         match input.action {
             "stop" => self.stop(&id).await?,
             "summary" | "reconcile" | "plan" if !self.intelligence.generates() => {
@@ -783,7 +796,9 @@ impl MeetingRuntime {
             Some(id) => self.database.get_meeting(&id)?,
             None => None,
         };
-        let Some(meeting) = meeting.filter(|meeting| meeting["status"] == "ready" && ready) else {
+        let Some(meeting) = meeting.filter(|meeting| {
+            meeting["status"] == "ready" && ready && meeting["engineeringSessionID"].is_null()
+        }) else {
             return fail("Arm a ready meeting in YCoding before capture");
         };
         let id = meeting["id"].as_str().unwrap_or_default().to_owned();
@@ -1405,7 +1420,7 @@ impl MeetingRuntime {
         failure.map_or(Ok(()), Err)
     }
 
-    fn analyze_later(&self, meeting_id: &str, last: bool, reconcile: bool) {
+    pub(super) fn analyze_later(&self, meeting_id: &str, last: bool, reconcile: bool) {
         if !self.intelligence.generates() {
             return;
         }

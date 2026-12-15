@@ -60,6 +60,8 @@ import {
 } from "../protocol/v5/moq"
 import { lifecycleEventType } from "../client/lifecycle"
 import { prepareRemoteRequest, readWireMessage } from "./wire"
+import { VoiceStartError, type VoiceClient } from "./voice"
+import { createVoiceChannel } from "./voice-channel"
 
 export type NoticePresentationView =
   | { readonly kind: "notice"; readonly notice: RemoteNotice; readonly detail?: RemoteAlertDetail }
@@ -162,7 +164,7 @@ export type RemoteTransportRequest = {
   readonly httpBulk?: { readonly deviceID: string; readonly fetch?: BulkFetch }
   readonly moqAttachment?: { readonly deviceID: string }
 }
-export type RemoteTransport = {
+export type RemoteTransport = VoiceClient & {
   readonly connect: () => void
   readonly close: (code?: number, reason?: string) => void
   readonly request: (operation: string, request?: RemoteTransportRequest) => Promise<RemoteRequestOutcome>
@@ -309,6 +311,7 @@ type Owner = {
   readonly trackFragments: Map<number, PartialTrackEvent>
   readonly trackFragmentBudget: ReservationBudget
   carrier?: MoqCarrier
+  voice?: ReturnType<typeof createVoiceChannel>
   moqMode?: MoqActiveMode
   started: boolean
   readonly outbox: Uint8Array<ArrayBuffer>[]
@@ -540,6 +543,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   const end = (value: Owner, code: number, reason: string, cause: CloseCause, timeout = false) => {
     if (!value.active) return
     value.active = false
+    value.voice?.disconnect()
     value.tick?.cancel()
     value.cancelProbe?.()
     value.remove?.()
@@ -1303,9 +1307,16 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         maxIncomingFrameBytes: WireLimit.SERVER_FRAME_BYTES,
         mode: "auto",
       })
+      value.voice = createVoiceChannel(
+        value.carrier,
+        (records) => write(value, records),
+        () => value.outbox.reduce((total, item) => total + item.length, socket.bufferedAmount ?? 0),
+        schedule,
+      )
       write(value, value.carrier.start())
     }
     const receiveTrackSubscribeEvent = (trackEvent: MoqTrackEvent) => {
+      if (trackEvent.track.startsWith("voice/")) return value.voice?.event(trackEvent)
       const pending = value.pendingTrackSubs.get(trackEvent.requestID)
       if (!pending) return
       if (pending.deadline !== undefined && now() >= pending.deadline) return pending.expire()
@@ -1355,6 +1366,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const receiveTrackLifecycleEvent = (trackEvent: MoqTrackEvent) => {
       value.lastInboundAt = now()
+      if (trackEvent.track.startsWith("voice/")) return value.voice?.event(trackEvent)
       if (trackEvent.type === "publishDone" || trackEvent.type === "trackFailed" ||
           (trackEvent.type === "subgroupReset" && trackEvent.subgroup === 0))
         releaseTrackFragment(value, trackEvent.requestID)
@@ -1382,6 +1394,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     const receiveTrackFrame = (trackFrame: MoqTrackFrame) => {
       if (!currentOwner(value)) return
       value.lastInboundAt = now()
+      if (trackFrame.track.startsWith("voice/")) return value.voice?.frame(trackFrame)
       const trackSub = value.trackSubsByRequest.get(trackFrame.requestID)
       const isIndex = trackFrame.track === "index"
       if (!trackSub && !isIndex) return
@@ -2138,6 +2151,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
   return {
     connect,
     request,
+    async startVoice(options) {
+      if (!owner?.voice || !currentOwner(owner) || current.kind !== "open" || owner.moqMode !== "tracks" ||
+        owner.connection.state !== "established" || owner.socket.readyState !== 1) throw new VoiceStartError("unavailable")
+      return owner.voice.start(options)
+    },
     status: () => current,
     setPriority,
     close: (code = 1000, reason = "client closed") => {

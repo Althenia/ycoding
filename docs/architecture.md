@@ -249,6 +249,14 @@ When an agent reconnects, the relay resumes parked requests within the new leg's
 
 `remote.enroll` is a runtime operation with the `LOCAL_CLIENT` role only. The TUI command palette's **Remote connection** toggle and `ycoding api remote.get` or `remote.set` read and change the connection. This workspace's `ycoding` executable has no `remote` subcommand, and `remote.enroll` is not in the `ycoding api` operation list.
 
+### Conversational voice transport
+
+`Client::start_voice` and the browser’s `startVoice` use a [private pair of MoQ tracks](../specs/moq-transport.md#conversational-voice) on an authenticated connection. The relay checks ownership and forwards validated voice objects only between the two bound peers. It never mixes them into shared event tracks. `apps/runtime/src/voice_media.rs` checks Session placement, owns the conversation ID and delivers bounded audio and controls to the registered `VoiceHandler`. Without a handler, the runtime refuses the voice subscription. Audio and server interruption share an ordered output track. A client stops the active item and returns its ID and cumulative played samples; the runtime rejects stale cursors. Media is transient: reconnect requires a fresh start and neither client replays audio.
+
+### Conversational voice
+
+Authenticated local and Remote clients exchange bounded voice tracks with `apps/runtime/src/voice_media.rs`. The relay forwards the tracks; it does not select a Location or call a speech provider. The runtime’s `voice.rs` connects one selected adapter in `apps/ai/src/voice.rs` and correlates typed proposals with the authorized Session. Core owns [durable work admission](./runtime.md#conversational-voice) and normal tool execution. Core binds the selected root to its original role and checks Project identity, active state and Master ownership again in the write transaction. A Master proposal follows the same restricted Session runner as other coordination work. Speech providers perform audio inference, not Session tool execution. Voice failure is isolated from Session execution and ordinary requests.
+
 ### Native Dots and the app-server
 
 A CCA scope owns one ordered transcript worker. Operations, live processes and denied attempts reserve capacity separately. Closing the scope drains admitted records and reports recording failures after cleanup.
@@ -360,7 +368,7 @@ Inside the core store (`apps/store/src/session/tables.rs`):
 
 - `event` holds durable events with a unique `(aggregate_id, seq)` index. `event_sequence` holds the latest sequence per Session. `session::append` allocates `latest + 1` and commits the event and the sequence together, so sequences are allocated without gaps. Pruning can later delete stored events, and a forked Session reserves the sequence numbers it copied.
 - `session_message` holds canonical projected messages. `session_transcript_row` stores ordered presentation descriptors and content revisions; `session_transcript_body` stores the corresponding prepared display bodies. They share the canonical store transaction, including same-sequence revisions.
-- `session_pending` and `session_admission_receipt` hold admitted, unconsumed inputs and their receipts.
+- `session_pending` and `session_admission_receipt` hold admitted, unconsumed inputs and their receipts. If dispatch fails after voice admission, a Session-scoped `kv` marker records the affected input ID and sequence until promotion, withdrawal or Session deletion.
 - `session_task`, `session_todo`, `instruction_state` and `instruction_blob` hold subagent tasks, todos and instruction state.
 - `usage_fact`, `usage_fact_backfill`, `consumer_cursor`, `usage_cell` (`apps/store/src/usage_cells.rs`), `workspace_view` (`apps/store/src/workspace_view/`), `provider_quota_snapshot` and `provider_quota_sample` (`apps/store/src/resources/records.rs`) hold the monotonic change journal, per-consumer durable cursors, prepared read-model projections maintained by `ViewConsumers`, and normalized provider quota snapshots and window samples mirrored to DuckDB.
 - Recall selections are private key-value rows keyed `session-recall:<session>:<prompt>`.
@@ -488,7 +496,9 @@ The [Project continuity read](../specs/coordination.md#project-continuity) joins
 
 ### Who performs inference and who runs tools
 
-Every model call leaves the runner through one `services.executor.stream(request)` per attempt. `apps/core/src/resources/model/route.rs` lowers a resolved model to a provider route by its package and credential. The runner selects the Antigravity CLI route (`acp`) before that step, from the `antigravity` provider and `providers.antigravity.route` (`apps/core/src/session/runner/antigravity.rs`, `apps/core/src/tools/builtin/antigravity.rs`).
+The opt-in [Google Meet participant](./meeting-intelligence.md#google-meet-participant) uses a separate key-authenticated OpenAI Realtime or Gemini Live connection for public audio without tools. Core owns voice policy and the self-hosted bot interface. Runtime resolves the local Location or an authorized Remote workspace. Only the ordinary private engineering Session runs owner-requested tools, separately from the deny-all analysis Session.
+
+Every Session model call leaves the runner through one `services.executor.stream(request)` per attempt. `apps/core/src/resources/model/route.rs` lowers a resolved model to a provider route by its package and credential. The runner selects the Antigravity CLI route (`acp`) before that step, from the `antigravity` provider and `providers.antigravity.route` (`apps/core/src/session/runner/antigravity.rs`, `apps/core/src/tools/builtin/antigravity.rs`).
 
 | Route | Inference | Tool execution | Approvals and records |
 | --- | --- | --- | --- |

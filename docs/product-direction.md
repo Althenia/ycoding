@@ -49,6 +49,8 @@ Changes that affect sessions, prompts, tools, permissions, subagents, skills, ca
 
 Supported presentation surfaces are the terminal application and the SolidJS remote web client. The macOS Desktop app (`apps/desktop`, a Rust GPUI application) is published as the Apple silicon release asset `YCoding-Desktop-v<version>-darwin-arm64.zip` (`script/release-archive.ts:64-66`). The release workflow builds its executable with `cargo build --locked -p ycoding-desktop --bin ycoding-desktop`, and `script/build-desktop-release.sh` assembles `YCoding Desktop.app` and signs it with the pinned `althenia.dev` identity; the workflow has no notarization step. The executable starts only from `Contents/MacOS/ycoding-desktop` inside an application bundle (`apps/desktop/src/main.rs:30-58`). Desktop connects directly to a private bundled backend or an existing shared local backend and lists, reads, starts and continues that backend's native Sessions. The public site and remote client share `ycoding.althenia.app`. The public site publishes its documentation both as pages and as Markdown for AI agents (`/llms.txt`, `/llms-full.txt`, `/docs/<slug>.md`). Opening the remote client while signed out shows only an OAuth sign-in screen; Google is the supported provider. The browser and relay own no repository, shell, tool, model, or Session execution authority. There is no hosted-agent runtime, Electron shell, or native office client in the current product.
 
+[Conversational voice](./runtime.md#conversational-voice) lets a user talk to an eligible Session while its agent works. The speech provider and coding model have separate jobs and usage. Voice does not confer decision authority.
+
 ### 2. Current runtime architecture
 
 Supported contracts are the current session, configuration, plugin, client, event, and TUI paths.
@@ -100,7 +102,7 @@ Customization is a product capability. Supported domains include:
 - TUI slots;
 - MCP servers and tools;
 - model providers;
-- opt-in local meeting capture and intelligence, started with `ycoding-runtime serve --meeting` (the runtime then starts the Meeting runtime for each Location it composes), with page-owned consent-led audio capture and runtime and TUI plugins;
+- [opt-in Meeting](./meeting-intelligence.md) via `ycoding-runtime serve --meeting`, with local tab capture or a separate visible Google Meet participant and a private engineering Session;
 - Session guardrails and provider-usage sources.
 
 ### 7. Provider efficiency and correctness

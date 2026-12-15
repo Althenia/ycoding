@@ -18,6 +18,7 @@ import { createRemoteStore, type RemoteStore } from "../src/remote/store"
 import { createSessionView } from "../src/remote/projection"
 import { remoteKeys } from "../src/remote/queries"
 import { createRemoteTransport } from "../src/remote/transport"
+import { prepareRemoteRequest } from "../src/remote/wire"
 import { OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY } from "../src/remote/office/storage"
 import type { RemoteHttp, RemoteHttpResult } from "../src/remote/http"
 import type {
@@ -32,6 +33,7 @@ import { createProviderAuthFixture } from "./provider-auth-fixture"
 import { ATELIER_VIEW_KEY } from "../src/remote/ui/atelier-view"
 import type { FormAssessment } from "../src/remote/presentation/contracts"
 import { noResend } from "../test/transport-fence"
+import { voiceFixture } from "./voice-fixture"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/site.css"
@@ -62,6 +64,8 @@ let devices: readonly RemoteDeviceInfo[] = [
 ]
 
 const accountParams = new URLSearchParams(window.location.search)
+const voice = accountParams.has("voiceFixture") ? voiceFixture() : undefined
+if (voice) Object.assign(window, { voiceFixture: voice.api })
 const paletteAcceptance = accountParams.get("paletteAcceptance") === "1"
 const acceptanceReadModes = new Map<string, "held" | "failed" | "unknown">()
 const acceptanceReadWaiters = new Map<string, (() => void)[]>()
@@ -1059,6 +1063,11 @@ function createFixtureStore(): Fixture {
     { id: "workspace_other", projectID: "prj_other", directory: "/workspace/other", name: "Other repository" },
   ]
   let workspacesExposed = false
+  let meetingPhase = "idle"
+  let speakingEnabled = false
+  let muted = false
+  let meetingRevision = 0
+  Object.assign(window, { admitParticipant: () => { meetingPhase = "listening"; meetingRevision++ } })
   Object.assign(window, { remoteExposeWorkspaces: () => { workspacesExposed = true } })
   const createdSessions = new Map<string, {
     id: string
@@ -1161,6 +1170,31 @@ function createFixtureStore(): Fixture {
     targetSessionID = sessionID,
     targetWorkspaceID?: string,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (operation.startsWith("meeting.")) {
+      if (targetWorkspaceID !== "workspace_fixture") throw new Error("Unexpected meeting workspace")
+      prepareRemoteRequest(operation, { workspaceID: targetWorkspaceID, input })
+      if (operation === "meeting.capabilities") return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: "openai", default_model: "live-example", default_voice: "example" } }
+      if (operation === "meeting.intelligence") return { status: "ok", value: {
+        meeting_id: "meeting_fixture", summary: "Discussed retry policy.",
+        segments: Array.from({ length: 32 }, (_, index) => ({ id: `line-${index}`, source: "remote", text: `Review retry timing ${index}` })),
+        findings: [{ id: "f1", text: "Keep retries bounded.", status: "recorded", segment_ids: ["line-2"] }],
+        proposals: [{ id: "p1", text: "Add coverage.", status: "proposed", segment_ids: ["line-3"] }],
+      } }
+      if (operation !== "meeting.snapshot") {
+        mutationRequests.push({ operation, input })
+        meetingRevision++
+        if (operation === "meeting.start") meetingPhase = "ready"
+        if (operation === "meeting.join") { meetingPhase = "waiting"; speakingEnabled = input?.speaking_enabled === true }
+        if (operation === "meeting.leave") meetingPhase = "left"
+        if (operation === "meeting.control" && ["mute", "unmute"].includes(String(input?.action))) muted = input?.action === "mute"
+        if (operation === "meeting.control" && ["enable-speaking", "disable-speaking"].includes(String(input?.action))) speakingEnabled = input?.action === "enable-speaking"
+      }
+      return { status: "ok", value: {
+        ...(meetingPhase === "idle" ? {} : { meeting_id: "meeting_fixture", session_id: sessionID }),
+        phase: meetingPhase, mode: "when-addressed", muted, speaking_enabled: speakingEnabled, revision: meetingRevision,
+        dropped_audio_ms: 0, speaking: false,
+      } }
+    }
     if (operation === "session.attachment.read") {
       const digest = input?.digest
       if (digest === notesDigest) return { status: "ok", value: { data: new Uint8Array(512).fill(65), mime: "text/plain", release: () => {} } }
@@ -1864,6 +1898,7 @@ function createFixtureStore(): Fixture {
   }
 
   const transport: RemoteTransport = {
+    ...(voice === undefined ? {} : { startVoice: voice.startVoice }),
     connect: () => {
       handlers?.onStatus?.({ kind: "open" })
       handlers?.onSessions?.()

@@ -17,6 +17,7 @@
 | `src/remote/atelier.ts` | Display-only composition decoder, tool-result mapping, arithmetic and evidence serialization matching the [Session contract](../../specs/session.md#connected-context); no rendering or dispatch |
 | `src/remote/index.ts` | Public surface and `remoteOperations`, the closed set of operations the relay proxies |
 | `src/remote/client.ts`, `wire.ts`, `transport.ts`, `endpoint.ts` | Connection creation, request and result codecs, transport adapters, relay endpoint paths |
+| `src/remote/voice.ts`, `voice-channel.ts` | Browser voice stream API and the paired MoQ tracks owned by one established transport |
 | `src/remote/http.ts`, `binary.ts`, `asset.ts`, `moq-attachment.ts` | Bulk and asset transfer, binary payloads, MoQ attachment records |
 | `src/remote/payloads.ts`, `quota.ts`, `provider-auth.ts`, `session-directory.ts`, `app-preview.ts`, `preview.ts` | Typed payload helpers and input validators |
 | `src/protocol/v5/` | Operation and constraint readers, strict and lossless codecs (`validate.ts`), framing, `moq.ts` carrier, `connection/` state machine |
@@ -34,6 +35,7 @@
 - The carrier and connection code are sans-IO: no sockets, timers or clock reads. Callers pass bytes in and monotonic milliseconds, then drain decisions. Keep the TypeScript machine behavior equal to `apps/protocol`'s `Connection` ([sans-IO API](../protocol/README.md#sans-io-connection-api), [`connection/README.md`](./src/protocol/v5/connection/README.md)).
 - An operation reaches the browser only if its descriptor lists the `REMOTE_CLIENT` role and `remoteOperations` names it. Adding to the list never widens a role and a remote request never chooses a Location.
 - `coordination.continuity` is a machine-scoped read. Accept only the group ID and optional opaque `sinceRevision`, never a Session scope or an action. Check the real v5 codec with `bun test --cwd apps/shared ./test/coordination-continuity.test.ts`.
+- Voice uses no RPC or Hello change. After Ready on `ycoding/v5/tracks`, `startVoice` subscribes to `voice/v1/<clientEpoch>/out` and accepts only its matching reverse `/in`. Exchange raw `VoicePacket` objects on subgroup 0 at priority 1 only after both subscriptions succeed. Bind the conversation on voice ready. Abort a pending start with its signal. Process interrupted status in playback order and send at most one cumulative device-played cursor for the current item, never the number of samples buffered. Bound queues, end the pair on faults or disconnect, and never log, store or replay audio. Use synthetic bytes in tests.
 - Any change to a `.proto`, `remoteOperations` or a codec is a public-contract change: update the relevant `specs/` page and the generated bindings in the same change ([wire inventory](../../specs/wire-operation-inventory.md)).
 - Follow the root TypeScript [style](../../AGENTS.md#style).
 
@@ -51,7 +53,9 @@ Run from the repository root:
 
 ```sh
 bun test --cwd apps/shared ./test/session-prompt.test.ts ./test/atelier.test.ts
+bun test --cwd apps/shared ./test/meeting.test.ts
 bun test --cwd apps/shared ./test/connection-pacing.test.ts
+bun test --cwd apps/shared ./test/voice.test.ts
 bun test --cwd apps/web src/remote/wire.test.ts src/remote/endpoint.test.ts
 bun test --cwd infra/cloudflare test/relay-moq.test.ts test/moq-attachment-wire.test.ts
 cargo test --locked -p ycoding-protocol --test contract_digest

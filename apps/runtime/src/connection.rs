@@ -528,6 +528,15 @@ pub(crate) async fn run(
             }
             Event::Completed(Ok((request_id, result))) => driver.complete(request_id, result),
             Event::Completed(Err(_)) => {}
+            Event::Track(Ok(request)) if request.track().starts_with("voice/") => {
+                crate::voice_media::dispatch(
+                    &carrier,
+                    request,
+                    driver.shared.environment.services.core.as_ref(),
+                    None,
+                    driver.track_stop.subscribe(),
+                );
+            }
             Event::Track(Ok(request)) => driver.handle_track_request(request),
             Event::Track(Err(_)) => track_requests = None,
             Event::Wake | Event::Timer | Event::StreamRead => {}

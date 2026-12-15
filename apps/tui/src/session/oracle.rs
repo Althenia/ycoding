@@ -226,6 +226,205 @@ fn session_prompt_with_an_unavailable_model_is_not_sent() {
     assert!(matches!(app.edit(Key::Enter, size), Action::Send(_)));
 }
 
+#[compio::test]
+async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross_session_send() {
+    use crate::meeting;
+
+    const PRIVATE: &str = "ses_meeting_private";
+    const TEXT: &str = "Review the private design";
+    const SIZE: (usize, usize) = (110, 50);
+
+    let room = |phase: &str, revision: u64| {
+        json!({"meeting_id":"meet_fixture","session_id":PRIVATE,"phase":phase,"revision":revision,
+            "mode":"when-addressed","muted":false,"speaking":false,"dropped_audio_ms":0,
+            "speaking_enabled":phase == "listening"})
+    };
+    let sync = |app: &mut App, session: &str, seq: u64, messages: Value| {
+        let epoch = app.epoch.clone();
+        app.establish_snapshot(
+            json!({"sourceEpoch":epoch,"watermark":{"aggregateID":session,"seq":seq},
+                "session":{"id":session,"agent":"build","location":{"directory":DIRECTORY},
+                    "model":{"providerID":"test","id":"test-model"}},"messages":messages}),
+            &epoch,
+            session,
+        )
+        .unwrap();
+        app.establish_controls(SessionControls {
+            pending: Vec::new(),
+            running: false,
+        });
+    };
+
+    timeout(Duration::from_secs(10), async {
+        let (client, mut peer) = crate::testing::peer().await;
+        let mut app = oracle_app(Selection::Exact(SESSION.into()));
+        app.bind_connection(app.location.clone(), client.source_epoch());
+        typed(&mut app, "other session draft", SIZE);
+        app.run(Command::NewMeeting);
+        let job = meeting::due(&mut app, Instant::now()).unwrap();
+        let (outcome, (name, body)) = futures_util::join!(
+            job.perform(&client),
+            peer.answer(json!({"enabled":true,"configured":true,"providers":["openai"]}))
+        );
+        assert_eq!(name, "meeting.capabilities");
+        assert_eq!(body, json!({"query":{}}));
+        assert!(meeting::apply(&mut app, outcome).is_none());
+        app.edit(Key::Paste("abc-defg-hij".into()), SIZE);
+        for _ in 0..8 {
+            app.edit(Key::Down, SIZE);
+        }
+        app.edit(Key::Enter, SIZE);
+        app.edit(Key::Down, SIZE);
+        app.edit(Key::Down, SIZE);
+        assert!(meeting::due(&mut app, Instant::now()).is_none());
+        app.edit(Key::Enter, SIZE);
+        for (expected, response) in [
+            ("meeting.start", room("ready", 1)),
+            ("session.switchAgent", json!({"data":{}})),
+            ("meeting.join", room("listening", 2)),
+        ] {
+            let job = meeting::due(&mut app, Instant::now()).unwrap();
+            let (outcome, (name, body)) =
+                futures_util::join!(job.perform(&client), peer.answer(response));
+            assert_eq!(name, expected);
+            let selected = meeting::apply(&mut app, outcome);
+            if expected == "meeting.join" {
+                assert_eq!(
+                    body,
+                    json!({"query":{},"request_id":body["request_id"],
+                    "meeting_id":"meet_fixture","meet":"abc-defg-hij","mode":"when-addressed",
+                    "speaking_enabled":true})
+                );
+                assert_eq!(selected.as_deref(), Some(PRIVATE));
+                app.open_session(selected.unwrap(), true);
+            } else {
+                if expected == "session.switchAgent" {
+                    assert_eq!(
+                        body,
+                        json!({"params":{"sessionID":PRIVATE},"payload":{"agent":"build"}})
+                    );
+                } else {
+                    assert_eq!(body, json!({"query":{},"request_id":body["request_id"]}));
+                }
+                assert!(selected.is_none());
+            }
+        }
+        let dispatch = Instant::now();
+        sync(&mut app, PRIVATE, 3, json!([]));
+        assert_eq!(
+            meeting::chat_label(&app).as_deref(),
+            Some("Private · /meetings · listening")
+        );
+        assert!(app.draft.text().is_empty());
+        typed(&mut app, TEXT, SIZE);
+        assert!(matches!(app.edit(Key::Enter, SIZE), Action::Send(_)));
+        assert!(meeting::due(&mut app, dispatch).is_none());
+        let id = app.receipt.as_ref().unwrap().id.clone();
+        assert!(id.starts_with("msg_"));
+        let OutboxDispatch::AdmitHead(session) = app.prepare_retry_head(Instant::now()) else {
+            panic!("expected private prompt admission");
+        };
+        assert_eq!(session, PRIVATE);
+        let mut jobs = JoinSet::new();
+        admit_head(&mut app, &mut jobs, &client, 1, session).unwrap();
+        let mut admitted = json!({"id":id,"sessionID":PRIVATE,"type":"user","delivery":"steer",
+            "admittedSeq":4,"timeCreated":10});
+        let (name, body) = peer.answer(json!({"data":admitted})).await;
+        assert_eq!(name, "session.prompt");
+        assert_eq!(
+            body,
+            json!({"params":{"sessionID":PRIVATE},
+            "payload":{"id":id,"text":TEXT,"delivery":"steer","resume":false}})
+        );
+        let Reply::Write(1, Mutation::Admitted, None, result) =
+            jobs.join_next().await.unwrap().unwrap()
+        else {
+            panic!("missing admission receipt");
+        };
+        app.busy = None;
+        assert!(app.settle_prompt(false, result));
+        admitted["data"] = json!({"text":TEXT});
+        app.establish_controls(SessionControls {
+            pending: vec![admitted],
+            running: false,
+        });
+        let OutboxDispatch::Wake(wake) = app.prepare_retry_head(Instant::now()) else {
+            panic!("expected a single wake for the admitted prompt");
+        };
+        assert_eq!(wake.scope, Scope::Session(PRIVATE.into()));
+        write(&mut jobs, &client, 1, Mutation::Woken, wake);
+        let (name, wake) = peer.ignore().await;
+        assert_eq!(name, "session.prompt");
+        assert_eq!(
+            wake,
+            json!({"params":{"sessionID":PRIVATE},
+            "payload":{"id":id,"text":TEXT,"delivery":"steer","resume":true}})
+        );
+        assert!(meeting::due(&mut app, dispatch).is_none());
+        client.shutdown().await.unwrap();
+        drop(peer);
+        let Reply::Write(1, Mutation::Woken, None, result) =
+            jobs.join_next().await.unwrap().unwrap()
+        else {
+            panic!("missing wake disposition");
+        };
+        assert!(matches!(result, Err(Settlement::Unknown)));
+        app.busy = None;
+        assert!(app.settle_prompt(true, result));
+        app.disconnected("Connection lost");
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
+        let later = Instant::now() + SEND_RETRY_MAX;
+        assert!(matches!(
+            app.prepare_retry_head(later),
+            OutboxDispatch::None
+        ));
+
+        let (client, mut peer) = crate::testing::peer().await;
+        app.bind_connection(app.location.clone(), client.source_epoch());
+        app.online = true;
+        app.switch(SESSION.into());
+        sync(&mut app, SESSION, 2, json!([]));
+        assert_eq!(app.draft.text(), "other session draft");
+        assert!(!app.has_local_submissions());
+        assert!(matches!(
+            app.prepare_retry_head(later),
+            OutboxDispatch::None
+        ));
+        assert!(meeting::due(&mut app, later).is_none());
+        app.switch(PRIVATE.into());
+        assert_eq!(app.receipt.as_ref().unwrap().id, id);
+        assert!(matches!(
+            app.prepare_retry_head(later),
+            OutboxDispatch::None
+        ));
+        let job = meeting::due(&mut app, later).unwrap();
+        let (outcome, (name, body)) =
+            futures_util::join!(job.perform(&client), peer.answer(room("listening", 3)));
+        assert_eq!(name, "meeting.snapshot");
+        assert_eq!(body, json!({"query":{},"meeting_id":"meet_fixture"}));
+        assert!(meeting::apply(&mut app, outcome).is_none());
+        sync(
+            &mut app,
+            PRIVATE,
+            6,
+            json!([{"id":id,"type":"user","text":TEXT,
+            "time":{"created":10,"consumed":11}}]),
+        );
+        assert_eq!(app.transcript.messages.len(), 1);
+        assert_eq!(app.transcript.messages[0]["id"], id);
+        assert!(!app.has_local_submissions());
+        assert!(matches!(
+            app.prepare_retry_head(later),
+            OutboxDispatch::None
+        ));
+        assert!(meeting::due(&mut app, dispatch).is_none());
+        assert!(jobs.is_empty());
+        client.shutdown().await.unwrap();
+    })
+    .await
+    .expect("Meeting composer dispatch stalled");
+}
+
 fn listed(app: &mut App) {
     // Match the historical fixture clock for both relative dates and activity frames.
     let now = 1_800_000_000_000;

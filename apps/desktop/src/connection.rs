@@ -84,6 +84,7 @@ pub enum Event {
     SessionEnded(String),
 }
 
+#[derive(Clone)]
 pub enum Notice {
     State(State),
     Ready {

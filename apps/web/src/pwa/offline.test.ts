@@ -34,6 +34,15 @@ describe("precache list", () => {
 })
 
 describe("offline fallback document", () => {
+  test("replaying a cached Remote document never replays its microphone grant", async () => {
+    const offline = await import("./offline")
+    expect(offline.offlineDocument).toBeFunction()
+    const document = offline.offlineDocument(new Response("cached shell", {
+      headers: { "Content-Type": "text/html", "Permissions-Policy": "microphone=(self), camera=(), geolocation=(), fullscreen=()" },
+    }))
+    expect(document.headers.get("Permissions-Policy")).toBe("microphone=(), camera=(), geolocation=(), fullscreen=()")
+    expect(await document.text()).toBe("cached shell")
+  })
   test("provides the offline status, public navigation and a safe connection retry without scripts", async () => {
     const html = await Bun.file(new URL("../../public/offline.html", import.meta.url)).text()
     expect(html).toContain('aria-label="Public navigation"')
@@ -128,6 +137,7 @@ test("service worker uses one remote shell offline for canonical and legacy rout
   const html = (body: string) => new Response(body, { headers: { "content-type": "text/html; charset=utf-8" } })
   const cached = new Map([["/", html("Public shell")], [OFFLINE_FALLBACK_URL, html("Offline screen")]])
   let network: (() => Response) | undefined
+  let policy: string | null | undefined
   Reflect.set(globalThis, "addEventListener", (name: string, listener: (event: unknown) => void) => listeners.set(name, listener))
   Reflect.set(globalThis, "location", { origin })
   Reflect.set(globalThis, "caches", { open: async () => ({
@@ -145,14 +155,18 @@ test("service worker uses one remote shell offline for canonical and legacy rout
       const request = { url: new URL(path, origin).href, method: "GET", mode: "navigate", destination: "document" }
       let response: Promise<Response> | undefined
       listeners.get("fetch")?.({ request, respondWith: (pending: Promise<Response>) => { response = pending } })
-      return response === undefined ? undefined : (await response).text()
+      const document = await response
+      policy = document?.headers.get("Permissions-Policy")
+      return document?.text()
     }
 
     expect(await navigate("/remote/rust/settings")).toBe("Offline screen")
-    network = () => html("Bun shell")
+    network = () => new Response("Bun shell", { headers: { "content-type": "text/html", "Permissions-Policy": "camera=(), microphone=(self), geolocation=()" } })
     expect(await navigate("/remote/usage?device_id=dev_bun")).toBe("Bun shell")
+    expect(policy).toContain("microphone=(self)")
     network = undefined
     expect(await navigate("/remote/rust/settings")).toBe("Bun shell")
+    expect(policy).toContain("microphone=()")
     network = () => html("Rust shell")
     expect(await navigate("/remote/rust/session?session_id=ses_rust")).toBe("Rust shell")
     network = () => Object.defineProperty(html("Redirected outside Rust"), "redirected", { value: true })

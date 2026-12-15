@@ -23,6 +23,7 @@ generated:
 verified: []
 ---
 
+
 ## Configuration Surfaces
 
 YCoding has three independent configuration surfaces: runtime configuration in `ycoding.json` or `ycoding.jsonc`, terminal preferences in the global `cli.json`, and managed-service settings in `service.json`, `service-local.json` or `service-<channel-hash>.json`.[^config-doc]
@@ -45,6 +46,8 @@ Invalid permission rules fail closed: a readable nonempty action is denied on ev
 Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits, and the Location-scoped `config.diagnostics` operation reports each dropped item with its path, reason and message, marking security recovery with `failClosed: true`.[^config-doc]
 
 ## Terminal Commands and Runtime Store
+
+With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
 
 In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
 
@@ -89,6 +92,10 @@ Repository resources load from `.ycoding` directories found while walking upward
 The project resource domains are runtime configuration, agents, commands, skills, built-in plugin selection and process extensions, custom guardrail rule files, and references and MCP servers declared in configuration, and YCoding has no generic `.ycoding/tool` loader.[^repo-resources]
 MCP servers declaring both the Resources capability and `io.modelcontextprotocol/ui` (SEP-1865 MCP Apps) can attach `ui://` views to tools, hide app-only tools from model registration via `_meta.ui.visibility`, and route interactive App `tools/call` and `resources/read` requests through `mcp.app.view`, `mcp.app.call`, and `mcp.app.resource`.[^config-doc]
 YCoding's canonical identity is the `YCoding` product name, the `ycoding` executable, the `@ycoding-ai/*` package scope, the `YCODING_*` environment prefix, the `.ycoding` directory and the `x-ycoding-directory` and `x-ycoding-workspace` location headers.[^migration]
+
+## Conversational Voice
+
+For voice, use the runtime’s saved Google or OpenAI API key, or `GOOGLE_GENERATIVE_AI_API_KEY` or `OPENAI_API_KEY` without a saved credential. OAuth does not substitute. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
 
 ## Related Concepts
 

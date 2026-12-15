@@ -473,3 +473,22 @@ fn native_status_carries_validated_connection_and_computer_names_and_computer_ta
         );
     }
 }
+
+#[test]
+fn voice_playback_never_reactivates_old_items_at_the_history_limit() {
+    use ycoding_schema::voice::{Playback, VoiceError, VoiceEvent};
+    let mut playback = Playback::default();
+    let audio = |index: usize| VoiceEvent::Audio {
+        output_id: index.to_string(),
+        pcm: vec![0; 960],
+    };
+    for index in 0..4096 {
+        assert_eq!(playback.accept(&audio(index)), Ok(true));
+    }
+    assert_eq!(playback.accept(&audio(0)), Ok(false));
+    assert_eq!(playback.accept(&audio(4095)), Ok(true));
+    assert!(!playback.interrupt("0", 0));
+    assert!(playback.interrupt("4095", 713));
+    assert_eq!(playback.accept(&audio(4095)), Ok(false));
+    assert_eq!(playback.accept(&audio(4096)), Err(VoiceError::Overloaded));
+}

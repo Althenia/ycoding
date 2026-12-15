@@ -1,0 +1,222 @@
+use super::{Error, attendee, credential};
+use serde::Deserialize;
+use std::path::Path;
+use ycoding_schema::credential::Value;
+
+pub const MISSING: &str =
+    "Set up the private Meeting participant and an API-key profile for this Location";
+const PROFILE: Error =
+    Error::Unavailable("Live voice requires a saved API-key profile for the selected provider");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Settings {
+    attendee_url: String,
+    callback_url: String,
+    callback_port: Option<u16>,
+    live_provider: String,
+    live_model: String,
+    live_profile: String,
+    voice: String,
+}
+
+pub(super) struct Setup {
+    pub defaults: Selection,
+    pub connector: attendee::Config,
+}
+
+#[derive(Clone)]
+pub struct Selection {
+    pub provider: String,
+    pub model: String,
+    pub profile: String,
+    pub voice: String,
+}
+
+#[derive(Default)]
+pub struct Overrides {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub voice: Option<String>,
+}
+
+impl Overrides {
+    pub(super) fn resolve(self, defaults: Option<&Selection>) -> Result<Selection, Error> {
+        let provider = self
+            .provider
+            .or_else(|| defaults.map(|d| d.provider.clone()))
+            .unwrap_or_else(|| "openai".into());
+        let (model, voice) = match provider.as_str() {
+            "openai" => ("gpt-realtime", "marin"),
+            "google" => ("gemini-2.5-flash-native-audio-preview-12-2025", "Kore"),
+            _ => return Err(Error::Invalid("Select openai or google for live voice")),
+        };
+        let matching = defaults.filter(|d| d.provider == provider);
+        let model = self
+            .model
+            .unwrap_or_else(|| matching.map_or(model, |d| d.model.as_str()).to_owned());
+        let voice = self
+            .voice
+            .unwrap_or_else(|| matching.map_or(voice, |d| d.voice.as_str()).to_owned());
+        let profile = self.profile.unwrap_or_else(|| {
+            matching
+                .map_or("default", |d| d.profile.as_str())
+                .to_owned()
+        });
+        let name = |s: &str, max: usize| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        };
+        if !name(&model, 256)
+            || !name(&voice, 128)
+            || profile.trim().is_empty()
+            || profile.encode_utf16().count() > 128
+            || profile.chars().any(char::is_control)
+            || profile.contains(['@', '/', ':', '='])
+            || [&model, &voice, &profile].into_iter().any(|label| {
+                let label = label.to_ascii_lowercase();
+                let mut words = label.split_whitespace().peekable();
+                while let Some(word) = words.next() {
+                    if word.starts_with("sk-")
+                        || word.starts_with("aiza")
+                        || matches!(word, "bearer" | "basic") && words.peek().is_some()
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+        {
+            return Err(Error::Invalid(
+                "Invalid live voice model, voice or profile label",
+            ));
+        }
+        Ok(Selection {
+            provider,
+            model,
+            profile,
+            voice,
+        })
+    }
+}
+
+impl Selection {
+    pub(super) fn bind(&self, service: &credential::Service) -> Result<credential::Binding, Error> {
+        let provider = self.provider.as_str();
+        let binding = service
+            .bind(
+                provider.into(),
+                provider.into(),
+                self.profile.as_str().into(),
+            )
+            .map_err(|_| PROFILE)?;
+        key(service, &binding)?;
+        Ok(binding)
+    }
+}
+
+pub(super) fn key(
+    service: &credential::Service,
+    binding: &credential::Binding,
+) -> Result<String, Error> {
+    let info = service.resolve_binding(binding).map_err(|_| PROFILE)?;
+    let Value::Key(value) = info.secret().domain().map_err(|_| PROFILE)? else {
+        return Err(PROFILE);
+    };
+    let key = value.key.to_utf8().map_err(|_| PROFILE)?;
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(PROFILE);
+    }
+    Ok(key)
+}
+
+pub(super) fn load(directory: &Path) -> Option<Setup> {
+    let file = |name: &str, limit: u64| {
+        let path = directory.join(name);
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > limit {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return None;
+            }
+        }
+        std::fs::read_to_string(path).ok()
+    };
+    let settings: Settings = serde_json::from_str(&file("participant.json", 8192)?).ok()?;
+    let token = file("attendee.token", 514)?;
+    let connector = attendee::Config::new(
+        settings.attendee_url,
+        token.trim_end_matches(['\r', '\n']).to_owned(),
+        settings.callback_url,
+    )
+    .ok()?;
+    let connector = match settings.callback_port {
+        Some(port) => connector.with_callback_port(port).ok()?,
+        None => connector,
+    };
+    let defaults = Overrides {
+        provider: Some(settings.live_provider),
+        model: Some(settings.live_model),
+        profile: Some(settings.live_profile),
+        voice: Some(settings.voice),
+    }
+    .resolve(None)
+    .ok()?;
+    Some(Setup {
+        defaults,
+        connector,
+    })
+}
+
+#[test]
+fn public_live_labels_cannot_echo_keys_or_private_endpoints() {
+    for invalid in [
+        "sk-fixture",
+        "AIzaFixture",
+        "profile sk-fixture",
+        "Bearer example",
+        "Basic example",
+        "https://example.invalid",
+        "user@example.invalid",
+    ] {
+        for selection in [
+            Overrides {
+                profile: Some(invalid.into()),
+                ..Default::default()
+            },
+            Overrides {
+                model: Some(invalid.into()),
+                ..Default::default()
+            },
+            Overrides {
+                voice: Some(invalid.into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(selection.resolve(None), Err(Error::Invalid(_))));
+        }
+    }
+    let defaults = Overrides {
+        profile: Some("Team audio".into()),
+        ..Default::default()
+    }
+    .resolve(None)
+    .unwrap();
+    assert_eq!(defaults.profile, "Team audio");
+    let other = Overrides {
+        provider: Some("google".into()),
+        ..Default::default()
+    }
+    .resolve(Some(&defaults))
+    .unwrap();
+    assert_eq!(other.profile, "default");
+    assert_eq!(other.voice, "Kore");
+    assert_ne!(other.model, defaults.model);
+}

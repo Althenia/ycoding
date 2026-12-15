@@ -21,12 +21,15 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools, and `view_consumers.rs` (CQRS `workspace_view` and `usage_cells` consumers plus `usage_fact` retirement) |
 | `src/server.rs` | `cyper-axum` router serving `axum` routes, health, WebSocket upgrade, WebTransport accept, stop |
 | `src/connection.rs`, `src/connection/event_streams.rs`, `src/tracks.rs` | One v5 `Connection` per socket; `session.log`, `event.subscribe` and `index.subscribe` feeds; per-concern MoQ track publishers (`index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`) when `Mapping::Tracks` is negotiated |
+| `src/voice_media.rs` | Authenticated paired voice tracks, Session placement, handler registration and bounded duplex delivery (`tests/voice_media.rs`) |
 | `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
+| `src/voice.rs`, `src/voice/` | Speech provider selection, conversational turn identity and scoped work; `--lib voice::tests::` exercises the authenticated path with synthetic peers. |
 | `src/transcript.rs` | Aligns projected row revisions with typed snapshot segments and omits claimed bytes without changing bulk pacing |
 | `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
 | `src/monitoring.rs`, `src/monitoring_provider.rs` | Machine-scoped read of live health and prepared operational, provider and consented client diagnostics |
 | `src/*_convert.rs`, `src/convert.rs`, `src/log.rs` | Domain to wire conversion and the `session.log` item mapping |
 | `src/coordination.rs` | Project operations, including the local user-only member execution control, member event delivery and periodic checks for due Master reviews. Core owns work state and wake eligibility. |
+| `src/meeting.rs`, `src/production/meeting.rs` | Owner-only Meeting handlers, Location composition and participant shutdown. |
 | `src/locations.rs` | Per-Location service sets and generation lifecycle |
 | `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |
 | `src/remote_derived/` | Operations derived from a Session or the workspace inventory (`workspace.list`, `catalog.get`, `session.status`, family and team reads) and `target::verify`, the placement check for remote callers |

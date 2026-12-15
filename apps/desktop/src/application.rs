@@ -46,7 +46,7 @@ pub enum ApplicationError {
 struct Snapshot {
     state: Arc<Mutex<Arc<ui::State>>>,
     windows: Arc<Mutex<workspace::transcript_paging::Windows>>,
-    wake: Arc<std::sync::OnceLock<async_channel::Sender<()>>>,
+    wake: Arc<Mutex<Option<async_channel::Sender<()>>>>,
 }
 
 impl std::ops::Deref for Snapshot {
@@ -59,7 +59,7 @@ impl std::ops::Deref for Snapshot {
 
 impl Snapshot {
     fn edit<'a>(&self, state: &'a mut Arc<ui::State>) -> &'a mut ui::State {
-        if let Some(wake) = self.wake.get() {
+        if let Some(wake) = lock(&self.wake).as_ref() {
             let _ = wake.try_send(());
         }
         Arc::make_mut(state)
@@ -73,9 +73,48 @@ struct ControllerWorker {
     controller: TaskHandle<()>,
 }
 
+#[derive(Clone)]
+struct MeetingWindow {
+    commands: async_channel::Sender<Intent>,
+    snapshot: Snapshot,
+}
+
+impl Application for MeetingWindow {
+    fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+        self.commands
+            .try_send(intent)
+            .map_err(|_| "Meeting could not accept the action. Try again.")
+    }
+
+    fn snapshot(&self) -> Arc<ui::State> {
+        lock(&self.snapshot).clone()
+    }
+
+    fn watch(&self, wake: async_channel::Sender<()>) -> bool {
+        *lock(&self.snapshot.wake) = Some(wake);
+        true
+    }
+
+    fn drain_attention(&self) -> (ui::Connection, Vec<Value>) {
+        (self.snapshot().connection.clone(), Vec::new())
+    }
+
+    fn shutdown(&self) {
+        self.commands.close();
+    }
+}
+
+struct WindowInput {
+    snapshot: Snapshot,
+    commands: async_channel::Receiver<Intent>,
+}
+
 pub struct DesktopApplication {
+    meeting: Option<MeetingWindow>,
     commands: Mutex<Option<async_channel::Sender<Intent>>>,
     snapshot: Snapshot,
+    #[cfg(target_os = "macos")]
+    workspace: Workspace,
     worker: Mutex<Option<ControllerWorker>>,
 }
 
@@ -108,21 +147,36 @@ impl DesktopApplication {
         let workspace = Workspace::new(default_directory)?;
         let (commands, receiver) = async_channel::bounded(64);
         let snapshot = Snapshot::default();
-        let output = snapshot.clone();
+        let (meeting_tx, meeting_rx) = async_channel::bounded(64);
+        let meeting = MeetingWindow {
+            commands: meeting_tx,
+            snapshot: Snapshot::default(),
+        };
         let runtime = CompioHandle::new("ycoding-desktop-controller")
             .map_err(|_| ApplicationError::Worker)?;
+        #[cfg(target_os = "macos")]
+        let voice_workspace = workspace.clone();
         let controller = runtime.spawn(run(
             workspace,
             backend,
             factory,
             preferences_path,
             app_root,
-            output,
-            receiver,
+            WindowInput {
+                snapshot: snapshot.clone(),
+                commands: receiver,
+            },
+            WindowInput {
+                snapshot: meeting.snapshot.clone(),
+                commands: meeting_rx,
+            },
         ));
         Ok(Self {
+            meeting: Some(meeting),
             commands: Mutex::new(Some(commands)),
             snapshot,
+            #[cfg(target_os = "macos")]
+            workspace: voice_workspace,
             worker: Mutex::new(Some(ControllerWorker {
                 runtime,
                 controller,
@@ -132,6 +186,10 @@ impl DesktopApplication {
 }
 
 impl Application for DesktopApplication {
+    fn meeting_window(&self) -> Option<std::rc::Rc<dyn Application>> {
+        Some(std::rc::Rc::new(self.meeting.clone()?))
+    }
+
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
         lock(&self.commands)
             .as_ref()
@@ -145,7 +203,12 @@ impl Application for DesktopApplication {
     }
 
     fn watch(&self, wake: async_channel::Sender<()>) -> bool {
-        self.snapshot.wake.set(wake).is_ok()
+        let mut slot = lock(&self.snapshot.wake);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(wake);
+        true
     }
 
     fn drain_attention(&self) -> (ui::Connection, Vec<Value>) {
@@ -160,8 +223,34 @@ impl Application for DesktopApplication {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    fn start_voice(
+        &self,
+        scope: &crate::voice::Scope,
+        provider: crate::voice::Provider,
+    ) -> Result<Box<dyn crate::voice::Conversation>, String> {
+        const CHANGED: &str =
+            "The active Session or connection changed. Reopen Voice to try again.";
+        let snapshot = lock(&self.snapshot);
+        if crate::voice::Scope::current(&snapshot).as_ref() != Some(scope) {
+            return Err(CHANGED.into());
+        }
+        let lease = self
+            .workspace
+            .lease(Some(scope.revision), true)
+            .map_err(|_| CHANGED)?;
+        self.workspace
+            .while_current(&lease, || {
+                lease.client.start_voice(&scope.session, provider)
+            })
+            .map_err(|_| CHANGED)?
+    }
+
     fn shutdown(&self) {
         lock(&self.commands).take();
+        if let Some(meeting) = &self.meeting {
+            meeting.shutdown();
+        }
         if let Some(worker) = lock(&self.worker).take() {
             let outcome = worker.runtime.block_on(worker.controller);
             worker.runtime.shutdown();
@@ -352,6 +441,7 @@ struct RemoteWrite {
 }
 
 enum Job {
+    Meeting(Box<crate::meeting::Reply>),
     Companion(u64, companion::Request, companion::Output),
     Inspector(u64),
     Interaction(u64, interaction::Output),
@@ -555,10 +645,13 @@ async fn run(
     factory: Arc<dyn ClientFactory>,
     preferences_path: PathBuf,
     app_root: Option<PathBuf>,
-    snapshot: Snapshot,
-    commands: async_channel::Receiver<Intent>,
+    main: WindowInput,
+    meeting: WindowInput,
 ) {
+    let snapshot = main.snapshot.clone();
     let (notice_tx, notices) = async_channel::unbounded();
+    let (meeting_tx, meeting_notices) = async_channel::unbounded();
+    let meeting_wake = meeting.snapshot.wake.clone();
     let binding = workspace.clone();
     let lifecycle = Arc::new(Lifecycle::buffered(
         backend,
@@ -574,9 +667,62 @@ async fn run(
                 Notice::Event { revision, .. } if binding.revision() != Some(*revision) => return,
                 Notice::Event { .. } => {}
             }
+            let permit = permit.map(Arc::new);
+            if !matches!(notice, Notice::Event { .. })
+                || lock(&meeting_wake)
+                    .as_ref()
+                    .is_some_and(|wake| !wake.is_closed())
+            {
+                let _ = meeting_tx.try_send((notice.clone(), permit.clone()));
+            }
             let _ = notice_tx.try_send((notice, permit));
         },
     ));
+    let mut secondary = workspace.clone();
+    secondary.meeting_window = true;
+    let auxiliary = crate::runtime::spawn(Box::pin(window_loop(
+        secondary,
+        preferences_path.clone(),
+        None,
+        meeting,
+        lifecycle.clone(),
+        meeting_notices,
+    )));
+    Box::pin(window_loop(
+        workspace.clone(),
+        preferences_path,
+        app_root,
+        main,
+        lifecycle.clone(),
+        notices,
+    ))
+    .await;
+    workspace.disconnect();
+    if auxiliary.await.is_err() {
+        update(&snapshot, |state| {
+            state.notice = Some("The Meeting controller stopped unexpectedly.".into())
+        });
+    }
+    if let Ok(lifecycle) = Arc::try_unwrap(lifecycle)
+        && let Err(error) = lifecycle.shutdown().await
+    {
+        update(&snapshot, |state| state.notice = Some(error.to_string()));
+    }
+}
+
+type WindowNotice = (Notice, Option<Arc<maitake_sync::semaphore::OwnedPermit>>);
+
+async fn window_loop(
+    workspace: Workspace,
+    preferences_path: PathBuf,
+    app_root: Option<PathBuf>,
+    input: WindowInput,
+    lifecycle: Arc<Lifecycle>,
+    notices: async_channel::Receiver<WindowNotice>,
+) {
+    let WindowInput { snapshot, commands } = input;
+    let mut visible = !workspace.meeting_window;
+    let mut attempts = crate::meeting::Attempts::default();
     let mut jobs = JoinSet::new();
     // An installed, signed bundle looks for a newer release once at launch so the footer can
     // say so; development and unsupported builds check only when asked. Nothing installs
@@ -593,28 +739,32 @@ async fn run(
     let mut read_id = 0u64;
     let mut cursor = None;
     let mut recent_models_path = None;
-    let mut restoring = true;
+    let mut restoring = !workspace.meeting_window;
     let mut frame = std::pin::pin!(futures_util::future::Fuse::terminated());
     let mut frame_owner: Option<(u64, String)> = None;
-    let mut preferences = match Preferences::load(&preferences_path) {
-        Ok(preferences) => {
-            update(&snapshot, |state| {
-                state.settings = ui_settings(&preferences);
-                state.pinned_dot_threads = preferences.pinned_dot_threads.clone();
-                state.archived_dot_threads = preferences.archived_dot_threads.clone();
-            });
-            begin_connection(
-                &mut jobs,
-                (Some(preferences.selection()), lifecycle.clone()),
-            )
-            .await;
-            preferences
-        }
-        Err(error) => {
-            update(&snapshot, |state| {
-                state.preferences_error = Some(error.to_string())
-            });
-            Preferences::default()
+    let mut preferences = if workspace.meeting_window {
+        Preferences::default()
+    } else {
+        match Preferences::load(&preferences_path) {
+            Ok(preferences) => {
+                update(&snapshot, |state| {
+                    state.settings = ui_settings(&preferences);
+                    state.pinned_dot_threads = preferences.pinned_dot_threads.clone();
+                    state.archived_dot_threads = preferences.archived_dot_threads.clone();
+                });
+                begin_connection(
+                    &mut jobs,
+                    (Some(preferences.selection()), lifecycle.clone()),
+                )
+                .await;
+                preferences
+            }
+            Err(error) => {
+                update(&snapshot, |state| {
+                    state.preferences_error = Some(error.to_string())
+                });
+                Preferences::default()
+            }
         }
     };
     loop {
@@ -626,12 +776,7 @@ async fn run(
         });
         enum LoopEvent {
             Intent(Box<Result<Intent, async_channel::RecvError>>),
-            Notice(
-                Result<
-                    (Notice, Option<maitake_sync::semaphore::OwnedPermit>),
-                    async_channel::RecvError,
-                >,
-            ),
+            Notice(Result<WindowNotice, async_channel::RecvError>),
             Job(Box<Option<Result<Job, crate::runtime::TaskError>>>),
             Retry,
             StreamFrame,
@@ -673,6 +818,28 @@ async fn run(
                 let Ok(intent) = *intent else {
                     break;
                 };
+                if workspace.meeting_window {
+                    let state = lock(&snapshot);
+                    if matches!(
+                        intent,
+                        Intent::Connect(_)
+                            | Intent::RetryConnection
+                            | Intent::Disconnect
+                            | Intent::InstallDesktopUpdate(_)
+                            | Intent::CheckForUpdates
+                            | Intent::SelectSession { .. }
+                            | Intent::OpenDotThread(_)
+                            | Intent::OpenTeamChild { .. }
+                    ) || matches!(&intent, Intent::NewChat if !visible || !state.meeting.current(workspace.revision()) || !state.meeting.room.as_ref().is_some_and(crate::meeting::Room::terminal))
+                        || matches!(&intent, Intent::Send(draft) if !visible || !meeting_draft_current(&state, workspace.revision(), draft))
+                    {
+                        drop(state);
+                        update(&snapshot, |state| {
+                            state.notice = Some("Use the main window for other Sessions and backend changes. Verify the Meeting connection before sending.".into())
+                        });
+                        continue;
+                    }
+                }
                 if matches!(
                     &intent,
                     Intent::Connect(_) | Intent::RetryConnection | Intent::Disconnect
@@ -684,6 +851,30 @@ async fn run(
                     restoring = false;
                 }
                 match intent {
+                    Intent::MeetingWindow(open) => {
+                        if !workspace.meeting_window {
+                            continue;
+                        }
+                        visible = open;
+                        if open {
+                            pending_reads = Reads::ALL;
+                        } else {
+                            view.cancel_refresh(&mut pending_reads);
+                            pending_reads = Reads::default();
+                            update(&snapshot, |state| state.meeting.disconnected());
+                        }
+                    }
+                    Intent::Meeting(request) => {
+                        if workspace.meeting_window && visible {
+                            start_meeting(
+                                &workspace,
+                                &snapshot,
+                                &mut jobs,
+                                &mut attempts,
+                                *request,
+                            );
+                        }
+                    }
                     Intent::ReadCompanion(request) => {
                         start_companion(&workspace, &snapshot, &mut view, &mut jobs, request);
                     }
@@ -2122,6 +2313,16 @@ async fn run(
                         view.dot_thread = None;
                         view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
                         update(&snapshot, |state| {
+                            if workspace.meeting_window {
+                                let meeting = &mut state.meeting;
+                                *meeting = crate::meeting::View {
+                                    epoch: meeting.epoch.wrapping_add(1),
+                                    directory: std::mem::take(&mut meeting.directory),
+                                    capabilities: meeting.capabilities.take(),
+                                    connection: meeting.connection,
+                                    ..Default::default()
+                                };
+                            }
                             clear_chat(state);
                             clear_session_action(state);
                             state.dot_thread = None;
@@ -2639,6 +2840,16 @@ async fn run(
                             state.inspector = None;
                         });
                         recent_models_path = None;
+                        if workspace.meeting_window {
+                            if matches!(state, connection::State::Reconnecting { .. }) {
+                                update(&snapshot, |current| current.meeting.disconnected());
+                            } else {
+                                attempts = Default::default();
+                                view.selected = None;
+                                view.outbox.clear();
+                                update(&snapshot, |current| current.meeting = Default::default());
+                            }
+                        }
                         mark_connection(&snapshot, state);
                         sync_chat_outbox(&view, &snapshot);
                         sync_dot_outbox(&view, &snapshot);
@@ -2701,22 +2912,29 @@ async fn run(
                                 thread_id,
                             );
                         }
-                        let path = preferences::recent_models_path(
-                            &preferences_path,
-                            &preferences.selection(),
-                        );
-                        if let Ok(value) = preferences::load_recent_models(&path) {
-                            recent_models_path = Some(path);
-                            update(&snapshot, |state| {
-                                state.recent_models = Some(ui::AtRevision {
-                                    revision: ready.revision,
-                                    value,
-                                })
-                            });
+                        if !workspace.meeting_window {
+                            let path = preferences::recent_models_path(
+                                &preferences_path,
+                                &preferences.selection(),
+                            );
+                            if let Ok(value) = preferences::load_recent_models(&path) {
+                                recent_models_path = Some(path);
+                                update(&snapshot, |state| {
+                                    state.recent_models = Some(ui::AtRevision {
+                                        revision: ready.revision,
+                                        value,
+                                    })
+                                });
+                            }
                         }
-                        pending_reads = Reads::ALL;
+                        if visible {
+                            pending_reads = Reads::ALL;
+                        }
                     }
                     Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
+                        if !visible {
+                            continue;
+                        }
                         match &event {
                             connection::Event::IndexResync => {
                                 invalidate_project_home(&snapshot);
@@ -2976,6 +3194,7 @@ async fn run(
                                     });
                                 }
                                 if let Some(value) = value
+                                    && !workspace.meeting_window
                                     && crate::attention::is_attention(&value)
                                 {
                                     update(&snapshot, |state| {
@@ -2989,6 +3208,29 @@ async fn run(
                 }
             }
             LoopEvent::Job(completion) => match *completion {
+                Some(Ok(Job::Meeting(reply))) => {
+                    if workspace.revision() != Some(reply.revision) {
+                        continue;
+                    }
+                    let settled = {
+                        let mut state = lock(&snapshot);
+                        let meeting = &mut snapshot.edit(&mut state).meeting;
+                        attempts.finish(&reply);
+                        meeting.settle(*reply)
+                    };
+                    let Some(settled) = settled else {
+                        continue;
+                    };
+                    if visible && let Some(join) = settled.join {
+                        start_meeting(&workspace, &snapshot, &mut jobs, &mut attempts, join);
+                    }
+                    if let Some(target) = settled
+                        .session
+                        .filter(|id| Some(id) != view.selected.as_ref())
+                    {
+                        open_session(&mut view, &snapshot, &mut pending_reads, target);
+                    }
+                }
                 Some(Ok(Job::Companion(token, request, data))) => {
                     finish_companion(&workspace, &snapshot, &mut view, token, request, data);
                 }
@@ -4064,6 +4306,14 @@ async fn run(
                 );
             }
         }
+        if !visible {
+            if let Some(revision) = workspace.revision()
+                && view.live_sessions_revision.take().is_some()
+            {
+                workspace.set_live_sessions(revision, vec![]);
+            }
+            continue;
+        }
         sync_live_sessions(&workspace, &snapshot, &mut view);
         let Some(revision) = workspace.revision() else {
             continue;
@@ -4135,13 +4385,7 @@ async fn run(
             }));
         }
     }
-    workspace.disconnect();
     jobs.shutdown().await;
-    if let Ok(lifecycle) = Arc::try_unwrap(lifecycle)
-        && let Err(error) = lifecycle.shutdown().await
-    {
-        update(&snapshot, |state| state.notice = Some(error.to_string()));
-    }
 }
 
 fn desired_live_sessions(view: &View, state: &ui::State) -> Vec<String> {
@@ -4341,6 +4585,43 @@ fn companion_activity_event(value: Option<&Value>, data: &companion::Snapshot) -
     .flatten()
     .filter_map(Value::as_str)
     .any(owns)
+}
+
+fn start_meeting(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    jobs: &mut JoinSet<Job>,
+    attempts: &mut crate::meeting::Attempts,
+    request: crate::meeting::Request,
+) {
+    if workspace.revision() != Some(request.revision) {
+        return;
+    }
+    let (prior, id) = {
+        let mut state = lock(snapshot);
+        if state.connection.revision() != Some(request.revision) {
+            return;
+        }
+        let model = &mut snapshot.edit(&mut state).meeting;
+        if !model.begin(&request) {
+            return;
+        }
+        let id = match attempts.identify(&request) {
+            Ok(id) => id,
+            Err(error) => {
+                model.notice = Some(error.to_string());
+                model.busy = false;
+                return;
+            }
+        };
+        (model.room.clone(), id)
+    };
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        Job::Meeting(Box::new(
+            crate::meeting::execute(&workspace, request, prior, id).await,
+        ))
+    });
 }
 
 fn start_companion(
@@ -6963,6 +7244,15 @@ fn reconcile_dot_outbox(view: &mut View, snapshot: &Snapshot, thread_id: &str) {
     }
 }
 
+fn meeting_draft_current(state: &ui::State, revision: Option<u64>, draft: &ui::Draft) -> bool {
+    revision == Some(draft.revision)
+        && state.connection.revision() == revision
+        && state.meeting.current(revision)
+        && matches!(draft.target, ui::DraftTarget::Existing)
+        && state.meeting.session() == Some(draft.ids.session_id.as_str())
+        && state.chat.selected_session.as_deref() == Some(draft.ids.session_id.as_str())
+}
+
 fn pump_outbox(
     workspace: &Workspace,
     snapshot: &Snapshot,
@@ -6987,6 +7277,12 @@ fn pump_outbox(
     let mut seen_sessions = HashSet::new();
     for entry in &mut view.outbox {
         if entry.admitted {
+            continue;
+        }
+        if workspace.meeting_window
+            && !meeting_draft_current(&lock(snapshot), Some(revision), &entry.draft)
+        {
+            entry.retry_at = None;
             continue;
         }
         if !seen_sessions.insert(entry.draft.ids.session_id.clone()) {
@@ -9177,8 +9473,11 @@ mod workspace_page_tests {
     #[test]
     fn stream_performance_controller_wakes_once_for_the_latest_snapshot() {
         let app = DesktopApplication {
+            meeting: None,
             commands: Mutex::new(None),
             snapshot: Snapshot::default(),
+            #[cfg(target_os = "macos")]
+            workspace: Workspace::default(),
             worker: Mutex::new(None),
         };
         let (wake, changes) = async_channel::bounded(1);
@@ -9865,8 +10164,11 @@ mod workspace_page_tests {
                 .collect();
         });
         let app = DesktopApplication {
+            meeting: None,
             commands: Mutex::new(None),
             snapshot,
+            #[cfg(target_os = "macos")]
+            workspace: Workspace::default(),
             worker: Mutex::new(None),
         };
         let (connection, events) = app.drain_attention();
@@ -18257,6 +18559,58 @@ mod workspace_page_tests {
                     _ => "ses_a".to_owned(),
                 };
                 match op.diagnostic_name.as_str() {
+                    "project.inventory" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[{"projectID":"prj_1","projectWorktree":"/work","directory":"/work","sessions":3,"timeActive":0,"available":true}],"cursor":{}}}),
+                    )),
+                    "meeting.start" | "meeting.join" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        let data = workspace_support::request_data(&request);
+                        let ycoding_protocol::domain_json::Domain::Text(id) =
+                            workspace_support::get(&data, "request_id")
+                        else {
+                            panic!("missing meeting request ID")
+                        };
+                        let mut expected = json!({"query":{"location":{"directory":"/work"}},"request_id":String::from_utf16(id).unwrap()});
+                        let (phase, revision) = if op.diagnostic_name == "meeting.join" {
+                            expected["meeting_id"] = json!("meet_2");
+                            expected["meet"] = json!("https://meet.google.com/abc-defg-hij");
+                            expected["mode"] = json!("when-addressed");
+                            expected["speaking_enabled"] = json!(false);
+                            ("denied", 2)
+                        } else {
+                            ("ready", 1)
+                        };
+                        workspace_support::assert_request_data(&request, expected);
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"meeting_id":"meet_2","session_id":"ses_bg","phase":phase,"mode":"when-addressed","muted":false,"revision":revision,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0}),
+                        ))
+                    }
+                    "meeting.capabilities" | "meeting.snapshot" | "meeting.intelligence" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        let mut expected = json!({"query":{"location":{"directory":"/work"}}});
+                        let data = match op.diagnostic_name.as_str() {
+                            "meeting.capabilities" => {
+                                json!({"enabled":true,"configured":true,"providers":["google"]})
+                            }
+                            "meeting.snapshot" => {
+                                json!({"meeting_id":"meet_1","session_id":"ses_b","phase":"left","mode":"when-addressed","muted":false,"revision":1,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0})
+                            }
+                            _ => {
+                                expected["meeting_id"] = json!("meet_1");
+                                json!({"meeting_id":"meet_1","segments":[],"findings":[],"proposals":[]})
+                            }
+                        };
+                        workspace_support::assert_request_data(&request, expected);
+                        Ok(workspace_support::success(request, data))
+                    }
                     "usage.dashboard" => {
                         usage_counter.fetch_add(1, Ordering::SeqCst);
                         let data = dashboard_response(&request);
@@ -18351,7 +18705,7 @@ mod workspace_page_tests {
         let app = DesktopApplication::start(
             Arc::new(Backend),
             Arc::new(Factory(Arc::new(EventTransport {
-                script,
+                script: script.clone(),
                 events: Arc::new(maitake_sync::Mutex::new(event_rx)),
                 live_sessions: live_sessions.clone(),
             }))),
@@ -18423,6 +18777,32 @@ mod workspace_page_tests {
         .unwrap();
         wait_live(vec!["ses_a".into()]).await;
 
+        let secondary = app.meeting_window().unwrap();
+        let (wake, changes) = async_channel::bounded(1);
+        assert!(secondary.watch(wake));
+        secondary.submit(Intent::MeetingWindow(true)).unwrap();
+        secondary
+            .submit(Intent::Meeting(Box::new(crate::meeting::Request {
+                directory: "/work".into(),
+                revision,
+                epoch: secondary.snapshot().meeting.epoch,
+                id: None,
+                command: crate::meeting::Command::Load,
+            })))
+            .unwrap();
+        wait_live(vec!["ses_a".into(), "ses_b".into()]).await;
+        assert!(changes.try_recv().is_ok());
+        assert_eq!(
+            secondary.snapshot().chat.selected_session.as_deref(),
+            Some("ses_b")
+        );
+        assert_eq!(secondary.snapshot().meeting.session(), Some("ses_b"));
+        assert_eq!(
+            app.snapshot().chat.selected_session.as_deref(),
+            Some("ses_a")
+        );
+        assert!(app.snapshot().meeting.room.is_none());
+
         app.submit(Intent::SelectSession {
             revision,
             session_id: "ses_b".into(),
@@ -18430,6 +18810,99 @@ mod workspace_page_tests {
         .unwrap();
         wait_live(vec!["ses_b".into()]).await;
 
+        secondary.submit(Intent::NewChat).unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while secondary.snapshot().meeting.session().is_some() {
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            secondary.snapshot().chat.selected_session.is_none(),
+            "Choosing a model for a new meeting must not change the previous Session"
+        );
+        assert!(secondary.snapshot().meeting.room.is_none());
+        assert_eq!(
+            app.snapshot().chat.selected_session.as_deref(),
+            Some("ses_b")
+        );
+        let meeting_calls = || {
+            script
+                .calls()
+                .iter()
+                .map(|request| {
+                    workspace_support::operation(request)
+                        .diagnostic_name
+                        .as_str()
+                })
+                .filter(|name| name.starts_with("meeting."))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            meeting_calls(),
+            [
+                "meeting.capabilities",
+                "meeting.snapshot",
+                "meeting.intelligence"
+            ]
+        );
+        let direct = crate::meeting::Request {
+            directory: "/work".into(),
+            revision,
+            epoch: secondary.snapshot().meeting.epoch,
+            id: None,
+            command: crate::meeting::Command::Start(
+                Box::default(),
+                Some(crate::meeting::Join {
+                    url: "abc-defg-hij".into(),
+                    mode: crate::meeting::Mode::default(),
+                    speaking: false,
+                }),
+            ),
+        };
+        for _ in 0..2 {
+            secondary
+                .submit(Intent::Meeting(Box::new(direct.clone())))
+                .unwrap();
+        }
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while !secondary
+                .snapshot()
+                .meeting
+                .room
+                .as_ref()
+                .is_some_and(|room| room.phase == "denied")
+            {
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(secondary.snapshot().meeting.session(), Some("ses_bg"));
+        assert_eq!(&meeting_calls()[3..], &["meeting.start", "meeting.join"]);
+        secondary.submit(Intent::NewChat).unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while secondary.snapshot().meeting.room.is_some() {
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        wait_live(vec!["ses_b".into()]).await;
+        secondary.submit(Intent::MeetingWindow(false)).unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while secondary.snapshot().meeting.connection.is_some() {
+                changes.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            live_sessions.lock().unwrap().last(),
+            Some(&vec!["ses_b".to_owned()])
+        );
+        assert_eq!(app.snapshot().connection.revision(), Some(revision));
         app.submit(Intent::NewChat).unwrap();
         wait_live(Vec::new()).await;
 

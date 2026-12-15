@@ -16,28 +16,66 @@ pub fn create_meeting(
     now: &str,
 ) -> Result<JsonValue, Error> {
     let mut value = document(Kind::Create, input).map_err(|error| tx.reject(error))?;
-    set(&mut value, "status", JsonValue::String("ready".into()))?;
+    let starting = field(&value, "sessionID").is_err();
+    let status = if starting { "starting" } else { "ready" };
+    set(&mut value, "status", JsonValue::String(status.into()))?;
     set(&mut value, "createdAt", JsonValue::String(now.into()))?;
     set(&mut value, "updatedAt", JsonValue::String(now.into()))?;
-    let value = document(Kind::Meeting, &value).map_err(|error| tx.reject(error))?;
-    let id = text(&value, "id")?;
-    if let Some(existing) = tx.get::<MeetingTable>(&key(id))? {
+    let mut value = document(Kind::Meeting, &value).map_err(|error| tx.reject(error))?;
+    let id = text(&value, "id")?.clone();
+    let engineering = text(&value, "engineeringSessionID").ok();
+    if let Some(existing) = tx.get::<MeetingTable>(&key(&id))? {
         let existing = parse(Kind::Meeting, &existing.data)?;
-        if text(&existing, "title")? != text(&value, "title")?
-            || text(&existing, "sessionID")? != text(&value, "sessionID")?
+        if starting
+            || text(&existing, "title")? != text(&value, "title")?
+            || text(&existing, "engineeringSessionID").ok() != engineering
         {
             return Err(tx.reject(Error::Rejected("changed meeting replay")));
         }
-        return Ok(existing);
+        if text(&existing, "status")?.as_str() != Some("starting") {
+            if field(&existing, "sessionID").ok() != field(&value, "sessionID").ok() {
+                return Err(tx.reject(Error::Rejected("changed meeting replay")));
+            }
+            return Ok(existing);
+        }
+        set(
+            &mut value,
+            "createdAt",
+            field(&existing, "createdAt")?.clone(),
+        )?;
+    } else if engineering.is_some() && pending_participant(tx)?.is_some() {
+        return Err(tx.reject(Error::Rejected("unconfirmed Meeting departure")));
     }
     MeetingTable::put(
         tx,
         &Meeting {
-            id: id.clone(),
+            id,
             data: stringify_json(&value).into(),
         },
     )?;
     Ok(value)
+}
+
+pub fn pending_participant(tx: &mut Write<'_>) -> Result<Option<(String, String)>, Error> {
+    for row in scan_tx::<MeetingTable>(tx)? {
+        let value = parse(Kind::Meeting, &row.data)?;
+        if let Ok(attempt) = text(&value, "participantAttempt") {
+            return Ok(Some((
+                row.id.as_str().ok_or_else(document::invalid)?.to_owned(),
+                attempt.as_str().ok_or_else(document::invalid)?.to_owned(),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn protected(value: &JsonValue) -> bool {
+    field(value, "engineeringSessionID").is_ok()
+        && (field(value, "participantAttempt").is_ok()
+            || matches!(
+                text(value, "status").ok().and_then(LosslessString::as_str),
+                Some("starting" | "ready" | "recording" | "stopping")
+            ))
 }
 
 pub fn get_meeting(snapshot: &Snapshot, id: &LosslessString) -> Result<Option<JsonValue>, Error> {
@@ -90,6 +128,17 @@ pub fn update_meeting(
     let JsonValue::Object(patch) = patch else {
         return Err(tx.reject(document::invalid()));
     };
+    if let Some(JsonValue::String(attempt)) = patch.get(&"participantAttempt".into())
+        && (text(&value, "status")?.as_str() != Some("ready")
+            || field(&value, "engineeringSessionID").is_err()
+            || patch.get(&"status".into()) != Some(&JsonValue::String("recording".into()))
+            || !attempt
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || pending_participant(tx)?.is_some())
+    {
+        return Err(tx.reject(Error::Rejected("invalid or outstanding Meeting attempt")));
+    }
     for (name, replacement) in patch.iter() {
         set(
             &mut value,
@@ -121,6 +170,36 @@ pub fn clear_optional_fields(
     {
         return Err(tx.reject(Error::Rejected("invalid meeting patch")));
     }
+    clear_fields(tx, id, fields, now)
+}
+
+pub fn release_participant(
+    tx: &mut Write<'_>,
+    id: &LosslessString,
+    attempt: &str,
+    now: &str,
+) -> Result<(), Error> {
+    let row = tx
+        .get::<MeetingTable>(&key(id))?
+        .ok_or_else(|| tx.reject(document::invalid()))?;
+    let value = parse(Kind::Meeting, &row.data)?;
+    if text(&value, "participantAttempt")
+        .ok()
+        .and_then(LosslessString::as_str)
+        != Some(attempt)
+    {
+        return Err(tx.reject(Error::Rejected("Meeting attempt changed")));
+    }
+    clear_fields(tx, id, &["participantAttempt"], now)?;
+    Ok(())
+}
+
+fn clear_fields(
+    tx: &mut Write<'_>,
+    id: &LosslessString,
+    fields: &[&str],
+    now: &str,
+) -> Result<JsonValue, Error> {
     let existing = tx
         .get::<MeetingTable>(&key(id))?
         .ok_or_else(|| tx.reject(Error::Rejected("unknown meeting")))?;
@@ -372,6 +451,13 @@ pub fn put_reference(
 
 pub fn delete_meeting(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
     let prefix = key(id);
+    if let Some(row) = tx.get::<MeetingTable>(&prefix)?
+        && protected(&parse(Kind::Meeting, &row.data)?)
+    {
+        return Err(tx.reject(Error::Rejected(
+            "Meeting participant still owns this record",
+        )));
+    }
     loop {
         let rows = tx.index_range::<SegmentTable>(
             "segment_order",
@@ -425,6 +511,7 @@ pub fn retain(tx: &mut Write<'_>, days: f64, now_ms: i64) -> Result<(), Error> {
     for row in scan_tx::<MeetingTable>(tx)? {
         let value = parse(Kind::Meeting, &row.data)?;
         if text(&value, "updatedAt")? >= &cutoff
+            || protected(&value)
             || matches!(
                 text(&value, "status")?.as_str(),
                 Some("recording" | "stopping")
@@ -443,7 +530,13 @@ pub fn recover(tx: &mut Write<'_>, now: &str) -> Result<(), Error> {
     }
     for row in scan_tx::<MeetingTable>(tx)? {
         let value = parse(Kind::Meeting, &row.data)?;
-        if matches!(
+        if field(&value, "engineeringSessionID").is_ok()
+            && matches!(text(&value, "status")?.as_str(), Some("starting" | "ready"))
+        {
+            let mut patch = JsonObject::new();
+            patch.insert("status".into(), JsonValue::String("interrupted".into()));
+            update_meeting(tx, &row.id, &JsonValue::Object(patch), now)?;
+        } else if matches!(
             text(&value, "status")?.as_str(),
             Some("recording" | "stopping")
         ) {

@@ -82,6 +82,7 @@ import type { PushSubscription } from "../push/store"
 import type { QuotaReservation } from "./quota-claims"
 import { admitContentRead, authorizeRelayPeer, pendingBulkStart, relayPeerAlive } from "./read-admission"
 import type { RelayAuthority, RelayConnection } from "./read-admission"
+import { createVoiceTracks } from "./voice-tracks"
 
 export type { RelayAuthority, RelayConnection } from "./read-admission"
 /**
@@ -90,6 +91,7 @@ export type { RelayAuthority, RelayConnection } from "./read-admission"
  * browser report and the runtime log. Records never carry owner, device, Session, workspace or payload data.
  */
 export type RelayDiagnostic =
+  | { readonly event: "voice.ended"; readonly code: number; readonly reason: string; readonly uptimeMs: number }
   | {
       readonly event: "peer.established"
       readonly role: RelayConnection["role"]
@@ -239,6 +241,7 @@ type LiveTrackUpstream =
   | TrackPublisher
   | { readonly mode: "legacy"; readonly agentRequestID?: string; readonly subscriptionID?: string; readonly epoch?: string }
 const maxResetDeltasPerBrowserTrack = 16
+const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
 const maxTrackFrameBytes: number = WireLimit.SERVER_FRAME_BYTES
 const maxPendingBytes: number = WireLimit.EVENT_WINDOW_BYTES
 const maxPieceBytes: number = WireLimit.BULK_PIECE_BYTES
@@ -291,7 +294,7 @@ type PeerSubscription = {
   orphaned?: boolean
   resyncNotified?: boolean
 }
-type Peer = {
+export type Peer = {
   identity: RelayConnection
   connection: Connection
   mode?: MoqActiveMode
@@ -382,6 +385,11 @@ export function createRelay(deps: RelayDeps) {
   let pushCount = 0
   const summarized = new Set<PushEvent["category"]>()
   const authority = { peers, deps, drop }
+  const voice = createVoiceTracks({
+    deps, budget, peers, alive, authorize, diagnose, inLane,
+    agent: () => agent,
+    available: (client) => browserTrackCount(client) < maxSubscriptions && unionTrackCount() < maxSubscriptions,
+  })
 
   function alive(peer: Peer) {
     return relayPeerAlive(peers, peer)
@@ -623,7 +631,7 @@ export function createRelay(deps: RelayDeps) {
     for (const entry of liveTracks.values())
       if (entry.browsers.has(peer.identity.connectionID) || entry.pendingBrowsers.has(peer.identity.connectionID))
         keys.add(entry.track)
-    return keys.size
+    return keys.size + voice.count(peer)
   }
   function unionTrackCount() {
     const keys = new Set<string>(liveTracks.keys())
@@ -631,7 +639,7 @@ export function createRelay(deps: RelayDeps) {
       if (peer.identity.role !== "client") continue
       for (const sessionID of interestSessions(peer)) keys.add(`session/${sessionID}/live`)
     }
-    return keys.size
+    return keys.size + voice.count()
   }
   function incomingFrameTrackID(peer: Peer, frame: Frame): string | undefined {
     if (!peer.connection.tracks) return undefined
@@ -1024,7 +1032,6 @@ export function createRelay(deps: RelayDeps) {
         .flatMap(interestSessions)
         .concat(sessionIds),
     )
-    const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
     if (sessionIds.length > maxSubscriptions || union.size > maxSubscriptions) {
       drop(peer, tryAgainLaterCloseCode, "LIMIT", "interest-limit")
       return
@@ -1076,6 +1083,7 @@ export function createRelay(deps: RelayDeps) {
     budget.release(peer.subscriptions.size * RelayLimits.forwardingMetadataBytes)
     peer.subscriptions.clear()
     peers.delete(peer.identity.connectionID)
+    voice.drop(peer)
     peer.connection.close(FailureCategory.EPOCH, code)
     budget.release(RelayLimits.peerMetadataBytes)
     for (const admission of peer.requests.values()) {
@@ -2796,7 +2804,6 @@ export function createRelay(deps: RelayDeps) {
     }
     const existing = liveTracks.get(track)
     const alreadyMember = existing !== undefined && (existing.browsers.has(connectionID) || existing.pendingBrowsers.has(connectionID))
-    const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
     if (!alreadyMember && (browserTrackCount(peer) + 1 > maxSubscriptions || (!existing && unionTrackCount() + 1 > maxSubscriptions))) {
       deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "subscription limit")
       return
@@ -3137,14 +3144,18 @@ export function createRelay(deps: RelayDeps) {
       peer.connection.setTracks(mode === "tracks")
     },
     handleTrackEvent: (connectionID: string, event: MoqTrackEvent) =>
-      inLane(ingressLane(connectionID), () => receiveTrackEvent(connectionID, event)),
+      event.track.startsWith("voice/")
+        ? voice.event(connectionID, event)
+        : inLane(ingressLane(connectionID), () => receiveTrackEvent(connectionID, event)),
     handleTrackFrame: async (connectionID: string, frame: MoqTrackFrame) => {
+      if (frame.track.startsWith("voice/")) return voice.frame(connectionID, frame)
       const queued = await inLane(ingressLane(connectionID), () => receiveTrackFrame(connectionID, frame))
       if (queued) await queued.delivery
       flushAll()
     },
     snapshot(): RelaySnapshot | undefined {
       if (
+        voice.count() ||
         agentRequests.size ||
         trackAgentRequests.size ||
         pendingAuthSubscribes.size ||
@@ -3453,6 +3464,7 @@ export function createRelay(deps: RelayDeps) {
       statusBytes = undefined
     },
     sweep() {
+      voice.sweep(deps.monotonic())
       for (const peer of peers.values()) {
         if (deps.now() >= peer.identity.credentialExpiresAt) drop(peer, 4401, "DIRECTION", "credential-expired")
         else decisions(peer, peer.connection.advance(deps.monotonic()))
@@ -3461,7 +3473,7 @@ export function createRelay(deps: RelayDeps) {
       flushAll()
     },
     nextProtocolDeadline() {
-      let deadline = Infinity
+      let deadline = voice.deadline()
       for (const peer of peers.values()) deadline = Math.min(deadline, peer.connection.nextDeadline() ?? Infinity)
       for (const forward of forwards)
         if (!forward.consumed && forward.from.identity.role === "agent") deadline = Math.min(deadline, holdDeadline(forward))

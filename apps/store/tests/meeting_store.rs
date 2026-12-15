@@ -84,6 +84,164 @@ fn changed(mut value: JsonValue, name: &str, replacement: JsonValue) -> JsonValu
 }
 
 #[test]
+fn participant_reserves_the_start_before_creating_either_session() {
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    let reserve = |tx: &mut ycoding_store::Write<'_>| {
+        meeting::create_meeting(
+            tx,
+            &json(r#"{"id":"m","title":"Design","engineeringSessionID":"ses_a"}"#),
+            fixture::NOW,
+        )
+    };
+    let claim = store
+        .submit(reserve)
+        .unwrap()
+        .wait()
+        .expect("reserve before Session writes");
+    assert_eq!(field(&claim, "status"), &json(r#""starting""#));
+    assert!(store.submit(reserve).unwrap().wait().is_err());
+    store.shutdown().unwrap();
+    let store = meeting::open(fixture.file()).unwrap();
+    store
+        .submit(|tx| meeting::recover(tx, fixture::NOW))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(store.submit(reserve).unwrap().wait().is_err());
+    let saved = meeting::get_meeting(&store.snapshot().unwrap(), &"m".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(field(&saved, "status"), &json(r#""interrupted""#));
+    assert_eq!(field(&saved, "engineeringSessionID"), &json(r#""ses_a""#));
+    assert!(store.submit(|tx| meeting::create_meeting(tx, &json(r#"{"id":"m","title":"Design","engineeringSessionID":"ses_a","sessionID":"ses_analysis"}"#), fixture::NOW)).unwrap().wait().is_err());
+}
+
+#[test]
+fn participant_ready_survives_delete_and_retention_only_until_leave_or_restart() {
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    let delete = |tx: &mut ycoding_store::Write<'_>| meeting::delete_meeting(tx, &"m".into());
+    for recover in [false, true] {
+        store.submit(|tx| meeting::create_meeting(tx, &json(r#"{"id":"m","title":"Design","engineeringSessionID":"ses_a","sessionID":"ses_analysis"}"#), fixture::NOW)).unwrap().wait().unwrap();
+        assert!(
+            store.submit(delete).unwrap().wait().is_err(),
+            "legacy delete removed a ready participant"
+        );
+        store
+            .submit(|tx| meeting::retain(tx, 0.0, 1_900_000_000_000))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(
+            meeting::get_meeting(&store.snapshot().unwrap(), &"m".into())
+                .unwrap()
+                .is_some()
+        );
+        store
+            .submit(move |tx| {
+                if recover {
+                    return meeting::recover(tx, fixture::NOW);
+                }
+                meeting::update_meeting(
+                    tx,
+                    &"m".into(),
+                    &json(r#"{"status":"stopped"}"#),
+                    fixture::NOW,
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(store.submit(delete).unwrap().wait().unwrap());
+    }
+}
+
+#[test]
+fn participant_unconfirmed_bot_blocks_replacement_even_after_recovery() {
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    store.submit(|tx| {
+        meeting::create_meeting(tx, &json(r#"{"id":"m","title":"Design","engineeringSessionID":"ses_a","sessionID":"ses_analysis"}"#), fixture::NOW)?;
+        meeting::update_meeting(tx, &"m".into(), &json(r#"{"status":"recording","participantAttempt":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#), fixture::NOW)
+    }).unwrap().wait().expect("persist outstanding attempt before connector dispatch");
+    store.shutdown().unwrap();
+    let store = meeting::open(fixture.file()).unwrap();
+    store
+        .submit(|tx| {
+            meeting::recover(tx, fixture::NOW)?;
+            meeting::retain(tx, 0.0, 1_900_000_000_000)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(
+        store
+            .submit(|tx| meeting::delete_meeting(tx, &"m".into()))
+            .unwrap()
+            .wait()
+            .is_err()
+    );
+    let replacement = |tx: &mut ycoding_store::Write<'_>| {
+        meeting::create_meeting(
+            tx,
+            &json(r#"{"id":"next","title":"Design","engineeringSessionID":"ses_b"}"#),
+            fixture::NOW,
+        )
+    };
+    assert!(store.submit(replacement).unwrap().wait().is_err());
+    let (owner, attempt) = store
+        .submit(meeting::pending_participant)
+        .unwrap()
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner, "m");
+    assert!(
+        store
+            .submit(|tx| meeting::release_participant(tx, &"m".into(), "different", fixture::NOW))
+            .unwrap()
+            .wait()
+            .is_err()
+    );
+    assert!(store.submit(replacement).unwrap().wait().is_err());
+    store
+        .submit(move |tx| meeting::release_participant(tx, &owner.into(), &attempt, fixture::NOW))
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.submit(replacement).unwrap().wait().unwrap();
+    let completed = store.submit(|tx| meeting::create_meeting(tx, &json(r#"{"id":"next","title":"Design","engineeringSessionID":"ses_b","sessionID":"ses_insights"}"#), fixture::NOW)).unwrap().wait().unwrap();
+    assert_eq!(field(&completed, "status"), &json(r#""ready""#));
+}
+
+#[test]
+fn participant_session_is_separate_and_cannot_be_rebound_by_replay() {
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    let create = |id: &'static str| {
+        store.submit(move |tx| {
+        let value = json(&format!(r#"{{"id":"participant","title":"Design","sessionID":"ses_analysis","engineeringSessionID":"{id}"}}"#));
+        meeting::create_meeting(tx,&value,fixture::NOW)
+    }).unwrap().wait()
+    };
+    assert!(create("ses_private").is_ok());
+    assert!(create("ses_other").is_err());
+    let saved = meeting::get_meeting(&store.snapshot().unwrap(), &"participant".into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        field(&saved, "engineeringSessionID"),
+        &JsonValue::String("ses_private".into())
+    );
+    assert_eq!(
+        field(&saved, "sessionID"),
+        &JsonValue::String("ses_analysis".into())
+    );
+}
+
+#[test]
 fn segment_replay_correction_promotion_sequence_and_restart_match_sqlite() {
     let fixture = Fixture::new();
     let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();

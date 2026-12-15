@@ -12,6 +12,7 @@ import {
 import { isAppView, type AppView } from "./mcp-app"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import { remotePayloadCodecs, type DeviceAliasResponse } from "@ycoding-ai/remote"
+import { startVoice, VoiceStartError, type VoiceOptions, type VoiceStream } from "@ycoding-ai/remote"
 import { inventory, materializePage, type TranscriptPage } from "./transcript-segments"
 import { displayDeviceName } from "./device-alias"
 import { boardUpdateGroup, recordSwarmEvents, swarmLedgerKey, externalDelivery, readFilter, writeFilter, normalizeFilter, type ExternalKind, type NotificationFilter } from "./coordination"
@@ -323,6 +324,7 @@ export type RemoteStore = {
   readonly queryClient: QueryClient
   readonly link: RemoteLink
   readonly selectionFence: () => number
+  readonly startVoice: (options: VoiceOptions) => Promise<VoiceStream>
   readonly state: () => RemoteStoreState
   readonly subscribe: (listener: () => void) => () => void
   readonly readStoredLatency: (before?: string) => Promise<
@@ -4296,6 +4298,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     queryClient,
     link,
     selectionFence: () => selectionToken,
+    startVoice: async (input) => {
+      const owner = transport
+      const selection = selectionToken
+      if (!owner || owner.status().kind !== "open" || container.state.connection.kind !== "connected" || container.state.activeSessionID !== input.sessionID)
+        throw new VoiceStartError("unavailable")
+      const signal = input.signal ? AbortSignal.any([input.signal, selectionReads.signal]) : selectionReads.signal
+      signal.throwIfAborted()
+      const stream = await startVoice(owner, { ...input, signal })
+      if (isCurrentConnection(owner) && selection === selectionToken && owner.status().kind === "open" && !signal.aborted) return stream
+      stream.stop()
+      throw new VoiceStartError("unavailable")
+    },
     state: () => container.state,
     subscribe: (listener) => {
       const subscription = container.subscribe(() => listener())

@@ -1856,7 +1856,13 @@ impl Local {
                     })
                 })
                 .await?;
-            let mut to_promote = if eligible && !continuation {
+            let scoped_steer = pending.iter().any(super::voice::is_steer);
+            if scoped_steer
+                && super::voice::discard_stale(&services.store, &request, &pending).await?
+            {
+                continue;
+            }
+            let mut to_promote = if eligible && !continuation && !scoped_steer {
                 pending
                     .iter()
                     .find(|pending| {
@@ -2062,6 +2068,10 @@ impl Local {
             let mut promoted = 0;
             let mut promoted_skills = Vec::new();
             if promoting {
+                let voice_only = to_promote.iter().all(super::voice::owns_pending);
+                if !voice_only {
+                    *request.cancellation.voice_turn().await = None;
+                }
                 for input in to_promote {
                     if services
                         .store
@@ -2123,6 +2133,9 @@ impl Local {
                         super::pending::Promotion::Rejected => continue,
                         super::pending::Promotion::Missing => continue,
                     }
+                    if voice_only {
+                        super::voice::promoted(&request, &input).await;
+                    }
                     step_input.promote(&input);
                     promoted_input_ids.push(input.id.clone());
                     promoted_skills.extend(prepared.clone());
@@ -2160,6 +2173,9 @@ impl Local {
                             ));
                     }
                 }
+            }
+            if scoped_steer && promoting && promoted == 0 && !force {
+                continue;
             }
             if promoted > 0 {
                 request_skills = promoted_skills;
@@ -4224,6 +4240,9 @@ impl Local {
             recovery = decision == react::Decision::Recover;
             recovery_used |= recovery;
             continuation = force;
+            if !continuation {
+                super::voice::finish_turn(&request).await;
+            }
             step_input = react::StepInput::None;
             drop(step_guard.take());
         }

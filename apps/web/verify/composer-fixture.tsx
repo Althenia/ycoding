@@ -7,6 +7,7 @@ import { Composer } from "../src/remote/ui/composer"
 import { SessionStatusDetails } from "../src/remote/ui/status-bar"
 import { MessageRow, TranscriptActivityRow } from "../src/remote/ui/conversation"
 import { NewSessionComposer } from "../src/remote/ui/new-session"
+import { createMeetingWorkspace } from "../src/remote/meeting"
 import { ToastLayer } from "../src/remote/ui/notifications"
 import { catalogKey, type CatalogView } from "../src/remote/catalog"
 import { createRemoteHttp } from "../src/remote/http"
@@ -202,6 +203,7 @@ Object.assign(window, { composerSetDiagnostics: (status: "known" | "unknown" | "
 function Fixture() {
   const current = useStore(base.container)
   const [created, setCreated] = createSignal("")
+  const meeting = createMeetingWorkspace(store.link, () => ({ deviceID: "dev_fixture", generation: current().generation }))
   const [running, setRunning] = createSignal(false)
   const [predictionEnabled, setPredictionEnabled] = createSignal(true)
   Object.assign(window, { composerPredictionEnabled: setPredictionEnabled })
@@ -212,7 +214,7 @@ function Fixture() {
       <aside id="session-companion-panel" aria-label="Session companion"><SessionStatusDetails /></aside>
       <ToastLayer sessionID="ses_fixture" onOpenSession={() => {}} />
       <div class="transcript" aria-label="Fixture transcript"><For each={current().view?.messages ?? []}>{(message) => <MessageRow message={() => message} />}</For><TranscriptActivityRow /></div>
-      <NewSessionComposer repositoryRequired={new URLSearchParams(location.search).get("repositoryOptional") !== "1"} onCreated={setCreated} />
+      <NewSessionComposer meeting={meeting} onMeeting={setCreated} repositoryRequired={new URLSearchParams(location.search).get("repositoryOptional") !== "1"} onCreated={setCreated} />
       <Show when={created()}><output>Created {created()}</output></Show>
     </main>
   </RemoteProvider>

@@ -5,7 +5,7 @@
 ## Owns
 
 - `Endpoint` resolution (`explicit`, `managed`, `registered`, `private`), the authenticated health check and certificate pinning.
-- `Client::connect`, `call`, `subscribe`, `supports_tracks`, `subscribe_index`, `subscribe_session`, `subscribe_session_log` and `shutdown`, the `Scope` and `Domain` types, `Error`, and cursor and resynchronization signals.
+- `Client::connect`, `call`, `subscribe`, `supports_tracks`, `subscribe_index`, `subscribe_session`, `subscribe_session_log`, `start_voice` and `shutdown`, the `Scope` and `Domain` types, `Error`, and cursor and resynchronization signals.
 - Client-side read helpers: the lifecycle and recall folds, the subgroup-independent `live_deltas::LiveOverlay` delta overlay, the terminal (PTY) request helpers, editor drafts and editor selection, and the executor `Backend` with its native and Codex mappings.
 
 It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`), screens or key handling (`apps/tui`, `apps/desktop`), or anything a runtime decides.
@@ -17,9 +17,11 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/lib.rs` | `Client`, `Error`, `Scope`, `Location`, `Subscription`, `subscribe_index`, `subscribe_session`, `subscribe_session_log` |
 | `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
 | `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
+| `src/voice.rs` | `Client::start_voice`, `VoiceStream`, paired voice tracks, packet sequencing and playback interruption |
 | `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |
 | `src/executor.rs`, `src/executor/native.rs`, `src/executor/codex.rs` | `Backend`, `NativeExecutor`, and the decoder for the Codex app-server subset |
 | `src/terminal.rs` | PTY info, ticket and control requests |
+| `src/voice_device.rs`, `src/voice_device/` | Transient native conversational audio for Desktop and TUI, with macOS capture/playback and a synthetic device boundary |
 | `src/monitoring.rs` | Shared TUI and Desktop text for prepared monitoring observations |
 | `src/project.rs` | TUI and Desktop Project brief and inbox presentation, scoped to the selected group, Master, revision and active state |
 | `src/quota.rs` | Match windows to forecast evidence within one Usage dashboard publication |
@@ -46,6 +48,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 - Treat composition as display data. Check selected evidence against the current Session and source before sending; never resolve model-supplied IDs as authority or substitute a different tool attempt.
 - The conditional transcript cache charges both retained segments and decoded rows. A whole-row hit reuses the validated row without decoding its segments; a valid response that exceeds the resident cache budget is returned without retaining its page.
 - Keep the connection generation rules: clones share one connection and `Client::shutdown` retires it for every clone.
+- Voice uses only the negotiated tracks mapping. Accept a reverse input subscription only for the matching output subscription and send the start packet only after both are accepted. Keep media queues bounded and independent of v5 event credits. Do not log, persist or replay voice packets. An interrupted output must not resume from buffered audio.
 
 ## Changing it
 
@@ -58,6 +61,8 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 
 ```sh
 cargo test --locked -p ycoding-client --lib
+cargo test --locked -p ycoding-client --lib voice_
+cargo test --locked -p ycoding-client --lib voice_device::
 cargo test --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
 cargo test --locked -p ycoding-runtime --test native_client --test events --test subscriptions
 cargo fmt --all -- --check
@@ -65,3 +70,5 @@ cargo clippy --locked -p ycoding-client --all-targets -- -D warnings
 ```
 
 Run `python3 script/rust-workspace-check.py` when dependencies or the test layout change.
+
+On macOS, compile `src/voice_device/macos_test.m` with `xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation` and run the resulting executable from the Session task area. It exercises fixed synthetic samples and completion cursors without opening a device or requesting microphone access.

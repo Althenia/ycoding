@@ -11,6 +11,7 @@ use ycoding_core::{
         discovery,
         intelligence::ServiceMcp,
         owner::{Catalog, CatalogModel},
+        participant::Coordinator,
         runtime::SessionFactory,
         service::{MeetingService, ServiceOptions, saved_config},
         store::MeetingDatabase,
@@ -35,12 +36,14 @@ pub(super) struct Meetings {
 
 struct Meeting {
     service: MeetingService,
+    participant: Arc<Coordinator>,
     analysis: Arc<Analysis>,
     mcp: Arc<ServiceMcp>,
     models: Arc<Mutex<Arc<model::Resolver>>>,
 }
 
 pub(super) struct Attached {
+    pub participant: Arc<Coordinator>,
     pub analysis: Arc<Analysis>,
     pub database: MeetingDatabase,
 }
@@ -113,6 +116,9 @@ impl Meetings {
         let entries = self.entries.lock().await.take().unwrap_or_default();
         let mut failure = None;
         for meeting in entries.into_values() {
+            if meeting.participant.shutdown().await.is_err() {
+                failure.get_or_insert_with(|| unavailable("Meeting participant shutdown"));
+            }
             if let Err(error) = meeting.service.shutdown().await {
                 tracing::error!(%error, "Meeting runtime shutdown failed");
                 failure.get_or_insert_with(|| unavailable("Meeting runtime shutdown"));
@@ -125,6 +131,7 @@ impl Meetings {
 impl Meeting {
     fn attached(&self) -> Attached {
         Attached {
+            participant: self.participant.clone(),
             analysis: self.analysis.clone(),
             database: self.service.runtime().database().clone(),
         }
@@ -229,7 +236,7 @@ async fn start(
             .map_err(|error| error.to_string());
         Box::pin(async move { listed })
     });
-    let mut options = ServiceOptions::new(directory, config, create_session);
+    let mut options = ServiceOptions::new(directory.clone(), config, create_session);
     options.generator = Some(generator);
     options.analysis = Some(analysis.clone());
     options.mcp = Some(mcp.clone());
@@ -237,7 +244,14 @@ async fn start(
     let service = MeetingService::start(options)
         .await
         .map_err(|error| error.to_string())?;
+    let participant = Coordinator::new(
+        service.runtime().clone(),
+        directory,
+        credential::Service::new(client.clone()),
+    )
+    .await;
     Ok(Meeting {
+        participant,
         service,
         analysis,
         mcp,

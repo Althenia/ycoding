@@ -33,13 +33,18 @@ sources:
   resource: repo:///specs/desktop.md#chat-workspace
 - id: artifact-ranges
   resource: repo:///docs/runtime.md#transcript-history
+- id: meeting-wire
+  resource: repo:///specs/wire-operation-inventory.md#meeting-participant
 generated:
   by: agent:ycoding
-  at: '2026-12-15T02:49:17Z'
+  at: '2026-12-15T10:59:31Z'
 verified: []
 ---
 
+
 ## Operations
+
+Nine private `meeting.*` operations use Location scope locally or the runtime-advertised workspace ID and empty query over Remote. `meeting.start` returns the private engineering Session ID without joining. An explicit `meeting.join` requests admission directly from the host through the visible participant. Speech is off by default; deliberate public statements require reviewed text. Reconnect by snapshot, not by replaying Join, speech or work.[^meeting-wire]
 
 A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
 
@@ -112,6 +117,10 @@ When the managed YCoding server shuts down gracefully it records each Session it
 
 YCoding stores each instruction hash body once in the machine-local `instruction_blob` table, and an instruction epoch is the span between completed compactions.[^spec-instructions]
 
+## Conversational Voice
+
+Voice uses authenticated tracks outside ordinary operation dispatch. The relay carries media without selecting a Location or gaining provider authority.[^arch-doc]
+
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)
@@ -120,6 +129,7 @@ YCoding stores each instruction hash body once in the machine-local `instruction
 - [Component Architecture and Ownership](./architecture.md)
 - [Cue and Recall](./cue-recall.md)
 
+[^meeting-wire]: repo:///specs/wire-operation-inventory.md#meeting-participant
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^artifact-ranges]: repo:///docs/runtime.md#transcript-history

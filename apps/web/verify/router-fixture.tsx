@@ -48,8 +48,8 @@ async function rendered(url: string) {
   return result
 }
 
-async function browserHistory(entry?: string) {
-  if (entry) window.history.replaceState(null, "", entry)
+async function browserHistory(entry = "/remote/usage") {
+  window.history.replaceState(null, "", entry)
   const lengthBeforeRouter = window.history.length
   const router = createAppRouter()
   const host = document.createElement("div")
@@ -60,7 +60,7 @@ async function browserHistory(entry?: string) {
   const start = window.history.length
   const initial = { pathname: window.location.pathname, search: window.location.search, hash: window.location.hash, added: start - lengthBeforeRouter }
   const at = () => ({ added: window.history.length - start, pathname: window.location.pathname, search: Object.fromEntries(new URLSearchParams(window.location.search)), view: router.state.location.pathname })
-  await router.navigate({ to: "/docs" })
+  await router.navigate({ to: "/remote/settings" })
   const pushed = at()
   await router.navigate({ to: "/remote", search: { workspace_id: "workspace_fixture", source: "sidebar", device_id: "dev_studio" } })
   const landing = at()

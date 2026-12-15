@@ -463,22 +463,7 @@ impl Service {
         let (id, request, default_invalidation, instruction_reset) = self
             .client
             .submit(move |tx| {
-                let prefix = key(begin.session.as_lossless());
-                let latest = tx
-                    .index_range::<RequestTable>(
-                        REQUEST_ORDER,
-                        IndexQuery {
-                            lower: Bound::Unbounded,
-                            upper: Bound::Unbounded,
-                            prefix: Some(&prefix),
-                            order: IndexOrder::Descending,
-                            after: None,
-                            limit: 1,
-                        },
-                    )?
-                    .pop()
-                    .map(|row| row.record);
-                let latest_request = latest.as_ref().map_or(0, |r| r.request);
+                let (request, latest) = reserve(tx, begin.session.as_lossless())?;
                 let previous = match latest {
                     Some(row) if row.source.as_str() == Some("step") => Some(row),
                     Some(_) => latest_step(tx, begin.session.as_lossless())?
@@ -489,11 +474,6 @@ impl Service {
                         .transpose()?,
                     None => None,
                 };
-                let request = ycoding_store::resources::reserve_request(
-                    tx,
-                    begin.session.as_lossless(),
-                    latest_request,
-                )?;
                 let compacted_since_previous = previous
                     .as_ref()
                     .map(|previous| Reset::compacted_since(tx, previous))
@@ -531,6 +511,29 @@ impl Service {
             instruction_reset,
         })
     }
+}
+
+pub(crate) fn reserve(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+) -> Result<(i64, Option<Request>), Error> {
+    let latest = tx
+        .index_range::<RequestTable>(
+            REQUEST_ORDER,
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&key(session)),
+                order: IndexOrder::Descending,
+                after: None,
+                limit: 1,
+            },
+        )?
+        .pop()
+        .map(|row| row.record);
+    let minimum = latest.as_ref().map_or(0, |row| row.request);
+    let request = ycoding_store::resources::reserve_request(tx, session, minimum)?;
+    Ok((request, latest))
 }
 
 fn instruction_reset_since_previous(tx: &mut Write<'_>, previous: &Request) -> Result<bool, Error> {
@@ -647,8 +650,21 @@ pub fn recorded_fields(
     pending: &Pending,
     completion: &Completion,
 ) -> Result<JsonValue, Error> {
-    Ok(ObjectEncoder::new()
-        .field("id", &pending.id)
+    Ok(
+        request_fields(begin, &pending.id, pending.request, completion)
+            .optional("usageAnchor", &pending.usage_anchor)
+            .finish(),
+    )
+}
+
+pub(crate) fn request_fields(
+    begin: &Begin,
+    id: &provider_request::Id,
+    request: i64,
+    completion: &Completion,
+) -> ObjectEncoder {
+    ObjectEncoder::new()
+        .field("id", id)
         .optional(
             "connectionIdentityDigest",
             &begin
@@ -663,7 +679,7 @@ pub fn recorded_fields(
         .field("promptCacheKey", begin.prompt_cache_key.as_str())
         .field("systemDigest", begin.system_digest.as_str())
         .field("toolDigest", begin.tool_digest.as_str())
-        .field("request", &(pending.request as f64))
+        .field("request", &(request as f64))
         .field("attempts", &(completion.attempts.max(1) as f64))
         .field("invalidation", completion.invalidation)
         .field("continuation", completion.continuation)
@@ -674,8 +690,6 @@ pub fn recorded_fields(
         .optional("cost", &completion.cost)
         .field("tokens", completion.tokens)
         .field("time", &(completion.time as f64))
-        .optional("usageAnchor", &pending.usage_anchor)
-        .finish())
 }
 
 pub(crate) fn apply(

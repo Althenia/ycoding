@@ -6,7 +6,7 @@ fn main() -> Result<(), String> {
         args.next();
     }
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
-        "usage: visual_scene focus-<activity|review|running|changes|context>[-expanded|-loading|-empty|-unavailable|-error] or focus-context-stale, focus-activity-waiting, focus-review-waiting, focus-review-input, focus-journey <output-directory> [320xHEIGHT|440xHEIGHT]; visual_scene <reading-focus|reading-project|reading-both|reading-sessions|reading-changes|reading-outcomes|reading-menu|reading-timeline|reading-inspector|streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-sending|atelier-model|atelier-slash-board|atelier-slash-timeline|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash|atelier-slash-home> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey|--scroll-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--first-send|--model-apply|--composer-paste|--reading-journey|--timeline-click|--landing-click|--landing-slash [WIDTHxHEIGHT]",
+        "usage: visual_scene focus-<activity|review|running|changes|context>[-expanded|-loading|-empty|-unavailable|-error] or focus-context-stale, focus-activity-waiting, focus-review-waiting, focus-review-input, focus-journey <output-directory> [320xHEIGHT|440xHEIGHT]; visual_scene <reading-focus|reading-project|reading-both|reading-sessions|reading-changes|reading-outcomes|reading-menu|reading-timeline|reading-inspector|streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-sending|atelier-model|atelier-slash-board|atelier-slash-timeline|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash|atelier-slash-home> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey|--scroll-journey|--voice-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--first-send|--model-apply|--composer-paste|--reading-journey|--timeline-click|--landing-click|--landing-slash [WIDTHxHEIGHT]",
     )?;
     if foreground
         && !matches!(
@@ -72,8 +72,13 @@ fn main() -> Result<(), String> {
         }
         return ycoding_desktop::gpui_host::visual_fixture::review_journey();
     }
-    if matches!(scene.as_str(), "--paging-journey" | "--scroll-journey") {
-        use ycoding_desktop::gpui_host::visual_fixture::{paging_journey, scroll_journey};
+    if matches!(
+        scene.as_str(),
+        "--paging-journey" | "--scroll-journey" | "--voice-journey"
+    ) {
+        use ycoding_desktop::gpui_host::visual_fixture::{
+            paging_journey, scroll_journey, voice_journey,
+        };
         let output = args.next().ok_or("missing output directory")?;
         let viewport = args
             .next()
@@ -82,10 +87,10 @@ fn main() -> Result<(), String> {
         if args.next().is_some() {
             return Err("unexpected argument".into());
         }
-        let journey = if scene == "--scroll-journey" {
-            scroll_journey
-        } else {
-            paging_journey
+        let journey = match scene.as_str() {
+            "--scroll-journey" => scroll_journey,
+            "--voice-journey" => voice_journey,
+            _ => paging_journey,
         };
         return journey(output.into(), viewport.as_deref());
     }

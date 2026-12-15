@@ -34,6 +34,51 @@ fn device() -> v5::RemoteDevice {
 }
 
 #[test]
+fn meeting_direct_join_only_requires_the_speaking_choice_and_preserves_review() {
+    let direct = b"\x0a\x00\x12\x03\x0a\x01m\x1a\x03\x0a\x01j\x22\x0e\x0a\x0cabc-defg-hij\x38\x00";
+    let decoded = decode_strict::<v5::MeetingJoinRequest>(direct).unwrap();
+    assert!(!decoded.speaking_enabled && decoded.mode.is_none());
+    assert_eq!(decoded.encode_to_vec(), direct);
+    let join = v5::MeetingJoinRequest {
+        query: v5::LocationQuery {
+            location: Some(v5::LocationQueryLocation {
+                directory: Some(text("/project")),
+                workspace: Some(text("workspace")),
+            }),
+        },
+        meeting_id: text("meeting"),
+        request_id: text("join"),
+        meet: text("abc-defg-hij"),
+        speaking_enabled: false,
+        mode: None,
+    };
+    let bytes = round_trip(join.clone());
+    assert_eq!(
+        decode_strict::<v5::MeetingJoinRequest>(&bytes[..bytes.len() - 2]).unwrap_err(),
+        WireError("required presence")
+    );
+    let mut speak = v5::MeetingSpeakRequest {
+        query: join.query,
+        meeting_id: join.meeting_id,
+        request_id: text("speak"),
+        text: text(&"🎧".repeat(1000)),
+        reviewed: false,
+    };
+    let bytes = round_trip(speak.clone());
+    assert_eq!(
+        decode_strict::<v5::MeetingSpeakRequest>(&bytes[..bytes.len() - 2]).unwrap_err(),
+        WireError("required presence")
+    );
+    for invalid in [String::new(), format!("{}x", "🎧".repeat(1000))] {
+        speak.text = text(&invalid);
+        assert_eq!(
+            decode_strict::<v5::MeetingSpeakRequest>(&speak.encode_to_vec()).unwrap_err(),
+            WireError("text constraint")
+        );
+    }
+}
+
+#[test]
 fn m3_provider_endpoints_models_scopes_and_write_registration_settlement_round_trip() {
     for kind in [
         v5::provider_endpoint::Kind::Openai(v5::ProviderEndpointOpenAi {

@@ -17,6 +17,7 @@ pub use field_constraints::Constraints;
 mod table_bin;
 pub mod transcript;
 mod validate;
+pub mod voice;
 pub use validate::limits;
 pub use validate::{
     WireConnection, WireError, decode_compatible, decode_lossless, decode_strict, encode_lossless,

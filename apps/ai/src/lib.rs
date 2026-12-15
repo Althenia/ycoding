@@ -28,6 +28,9 @@ pub mod route;
 mod structured_output;
 pub mod tool;
 mod tool_schema;
+pub mod voice;
 pub mod websocket;
+
+pub use voice::live;
 
 pub use provider_error::Error;

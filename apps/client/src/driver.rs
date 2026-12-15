@@ -1,5 +1,5 @@
 use crate::{
-    Domain, Error, Events, Scope,
+    Domain, Error, Events, Scope, voice,
     wire::{self, Request, StreamPlan},
 };
 use compio::time::{sleep_until, timeout};
@@ -242,6 +242,15 @@ impl Owner {
             .unwrap_or_else(|_| Err(send_disposition(&sent)))
     }
 
+    pub(crate) fn open_voice(&self, open: voice::Open) -> Result<(), Error> {
+        if self.stopping() {
+            return Err(Error::Unsent);
+        }
+        self.read_commands
+            .try_send(DriverCommand::Voice(open))
+            .map_err(|_| Error::Unsent)
+    }
+
     pub(crate) async fn subscribe_track(
         &self,
         track: String,
@@ -282,6 +291,7 @@ pub(crate) struct TrackSubscription {
 
 enum DriverCommand {
     Request(Command),
+    Voice(voice::Open),
     SubscribeTrack {
         track: String,
         kind: TrackKind,
@@ -635,6 +645,7 @@ async fn run(
         while let Ok(command) = commands.try_recv() {
             match command {
                 DriverCommand::Request(command) => command.reply.reject(Error::Unsent),
+                DriverCommand::Voice(open) => open.reject(Error::Unsent),
                 DriverCommand::SubscribeTrack { reply, .. } => {
                     let _ = reply.send(Err(Error::Unsent));
                 }
@@ -671,12 +682,14 @@ impl Driver {
             .borrow_mut()
             .start(0)
             .map_err(Error::Protocol)?;
+        let mut voice = voice::Tracks::new(carrier);
         loop {
             let has_more = loop {
                 for commands in [read_commands, write_commands] {
                     for command in std::iter::from_fn(|| commands.try_recv().ok()).take(REQUESTS) {
                         match command {
                             DriverCommand::Request(command) => self.admit(command),
+                            DriverCommand::Voice(open) => voice.open(carrier, open),
                             DriverCommand::SubscribeTrack { track, kind, reply } => {
                                 self.subscribe_track(carrier, track, kind, reply);
                             }
@@ -743,6 +756,7 @@ impl Driver {
                 );
                 futures_util::select! {
                     command = read_command => Event::Command(command),
+                    _ = voice.progress().fuse() => Event::Wake,
                     incoming = incoming => Event::Incoming(incoming),
                     command = write_command => Event::Command(command),
                     _ = woken => Event::Wake,
@@ -765,6 +779,7 @@ impl Driver {
             };
             match event {
                 Event::Command(Ok(DriverCommand::Request(command))) => self.admit(command),
+                Event::Command(Ok(DriverCommand::Voice(open))) => voice.open(carrier, open),
                 Event::Command(Ok(DriverCommand::SubscribeTrack { track, kind, reply })) => {
                     self.subscribe_track(carrier, track, kind, reply);
                 }
@@ -2057,7 +2072,7 @@ fn closed_reason(code: Option<u16>, reason: &str) -> &'static str {
     }
 }
 
-fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'static str {
+pub(crate) fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'static str {
     match code {
         PublishDoneStatus::Known(PublishDoneCode::InternalError)
             if reason == "event exceeds transfer bound" =>
@@ -2076,7 +2091,7 @@ fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'static str {
     }
 }
 
-fn track_rejected_reason(code: u64, _reason: &str) -> &'static str {
+pub(crate) fn track_rejected_reason(code: u64, _reason: &str) -> &'static str {
     match code {
         REQUEST_ERROR_INTERNAL_ERROR => "track internal error",
         REQUEST_ERROR_UNAUTHORIZED => crate::TRACK_UNAUTHORIZED,

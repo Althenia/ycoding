@@ -34,6 +34,7 @@ impl Desktop {
         composer: AnyElement,
     ) -> AnyElement {
         let width = f32::from(window.viewport_size().width)
+            - self.meeting_width(window)
             - if self.atelier_view != View::Focus
                 && self.companion.docked
                 && self.companion.state.open

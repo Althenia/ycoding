@@ -41,6 +41,7 @@ mod locations;
 mod log;
 mod mcp;
 mod mcp_convert;
+mod meeting;
 mod message;
 mod monitoring;
 mod monitoring_provider;
@@ -80,6 +81,8 @@ mod usage;
 mod usage_accounting;
 mod usage_dashboard;
 mod vcs;
+mod voice;
+pub mod voice_media;
 mod wire_trace;
 
 pub use auth::LocalAuth;

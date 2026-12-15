@@ -39,6 +39,7 @@ import {
   type MoqMode,
   type MoqSide,
   type MoqTrackEvent,
+  type MoqTrackFrame,
 } from "../../shared/src/protocol/v5/moq"
 import { readWireMessage, writeWireMessage } from "../src/remote/wire"
 import type { RelayRequestView } from "../src/remote/wire-views"
@@ -113,6 +114,7 @@ export type BinarySocketOptions = {
   /** An initiator dials the relay the way a runtime connector does and opens the v5 handshake once MoQ is ready. */
   readonly side?: MoqSide
   readonly trackSubscribe?: (requestID: number, track: string, socket: BinarySocket) => void
+  readonly trackFrame?: (frame: MoqTrackFrame, socket: BinarySocket) => void
 }
 
 function sessionTrackID(track: string): string | undefined {
@@ -147,6 +149,7 @@ export class BinarySocket extends EventTarget {
   quiet = false
   holdMessages = false
   private readonly trackSubscribe?: BinarySocketOptions["trackSubscribe"]
+  private readonly trackFrame?: BinarySocketOptions["trackFrame"]
   private readonly trackBySession = new Map<string, number>()
   private tracksConfigured = false
   private readonly heldMessages: (
@@ -192,6 +195,7 @@ export class BinarySocket extends EventTarget {
       mode: options?.mode ?? "auto",
     })
     this.trackSubscribe = options?.trackSubscribe
+    this.trackFrame = options?.trackFrame
     this.connection =
       connection ??
       createRelayConnection(
@@ -365,6 +369,7 @@ export class BinarySocket extends EventTarget {
     }
     for (const frame of received.frames) this.receive(frame.slice().buffer)
     for (const event of received.events) this.handleTrackEvent(event)
+    for (const frame of received.trackFrames) this.trackFrame?.(frame, this)
   }
   /** One complete v5 Frame from the client. */
   receive(data: string | ArrayBuffer) {

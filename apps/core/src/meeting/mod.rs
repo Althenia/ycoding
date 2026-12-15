@@ -1,5 +1,6 @@
 pub mod ask;
 mod assets;
+pub mod attendee;
 pub mod audio;
 pub mod bridge;
 pub mod client;
@@ -8,6 +9,7 @@ pub mod discovery;
 pub mod history;
 pub mod intelligence;
 pub mod owner;
+pub mod participant;
 pub mod pcm;
 pub mod runtime;
 pub mod service;

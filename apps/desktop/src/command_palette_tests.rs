@@ -80,6 +80,26 @@ fn session_owner(id: &str) -> Owner {
 }
 
 #[test]
+fn new_meeting_is_available_before_and_during_a_session_without_a_chat_action() {
+    let owner = session_owner("ses_engineering");
+    for owner in [None, Some(&owner)] {
+        let list = actions(&context(&[], owner));
+        let entries: Vec<_> = list
+            .iter()
+            .filter(|item| item.label == "New Meeting")
+            .collect();
+        assert_eq!(entries.len(), 1, "New Meeting opens its own window");
+        assert_eq!(entries[0].group, Group::Session);
+        assert!(entries[0].keywords.contains("Google Meet"));
+        assert_ne!(entries[0].run, Run::NewChat);
+        assert_eq!(
+            palette::effect(&entries[0].run, &commands::Scope::default()),
+            Some(palette::Effect::NewMeeting)
+        );
+    }
+}
+
+#[test]
 fn without_an_owner_the_palette_hides_session_and_composer_commands() {
     let rows = [row("ses_a", "Alpha")];
     let list = actions(&context(&rows, None));

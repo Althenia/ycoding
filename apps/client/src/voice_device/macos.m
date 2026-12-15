@@ -1,0 +1,273 @@
+#import <AVFoundation/AVFoundation.h>
+#import <stdatomic.h>
+#import <stdint.h>
+
+enum { FrameSamples = 480, CaptureSlots = 16, MaxBuffers = 16 };
+static const uint64_t Frozen = UINT64_C(1) << 63;
+
+typedef struct {
+    uint64_t generation;
+    int16_t samples[FrameSamples];
+} Captured;
+
+@interface YCVoiceCursor : NSObject {
+@public
+    _Atomic(uint64_t) played;
+}
+@end
+@implementation YCVoiceCursor
+@end
+
+@interface YCVoiceAudio : NSObject {
+@public
+    AVAudioEngine *engine;
+    AVAudioPlayerNode *player;
+    AVAudioFormat *renderFormat;
+    YCVoiceCursor *cursor;
+    id observer;
+    BOOL tapped;
+    uint64_t scheduled;
+    _Atomic(uint64_t) gate;
+    _Atomic(uint64_t) readHead;
+    _Atomic(uint64_t) writeHead;
+    _Atomic(bool) lost;
+    Captured frames[CaptureSlots];
+    uint64_t tapGeneration;
+    uint64_t conversionGeneration;
+    size_t partialLength;
+    int16_t partial[FrameSamples];
+}
+-(void)close;
+@end
+
+@implementation YCVoiceAudio
+-(void)close {
+    atomic_fetch_or(&cursor->played, Frozen);
+    atomic_fetch_or(&gate, 1);
+    if (observer) {
+        [NSNotificationCenter.defaultCenter removeObserver:observer];
+        observer = nil;
+    }
+    if (tapped) {
+        [engine.inputNode removeTapOnBus:0];
+        tapped = NO;
+    }
+    [player stop];
+    [engine stop];
+}
+@end
+
+static void capture(YCVoiceAudio *audio, const int16_t *samples, size_t length, uint64_t gate) {
+    if ((gate & 1) || atomic_load(&audio->gate) != gate) return;
+    if (audio->tapGeneration != gate) {
+        audio->tapGeneration = gate;
+        audio->partialLength = 0;
+    }
+    while (length != 0) {
+        size_t count = MIN(length, FrameSamples - audio->partialLength);
+        memcpy(audio->partial + audio->partialLength, samples, count * sizeof(int16_t));
+        samples += count;
+        length -= count;
+        audio->partialLength += count;
+        if (audio->partialLength != FrameSamples) continue;
+        uint64_t write = atomic_load_explicit(&audio->writeHead, memory_order_relaxed);
+        if (write - atomic_load_explicit(&audio->readHead, memory_order_acquire) < CaptureSlots) {
+            Captured *slot = &audio->frames[write % CaptureSlots];
+            slot->generation = gate;
+            memcpy(slot->samples, audio->partial, sizeof(slot->samples));
+            atomic_store_explicit(&audio->writeHead, write + 1, memory_order_release);
+        } else {
+            atomic_store(&audio->lost, true);
+            return;
+        }
+        audio->partialLength = 0;
+    }
+}
+
+static void complete(YCVoiceCursor *cursor, uint32_t length) {
+    uint64_t played = atomic_load(&cursor->played);
+    while (!(played & Frozen) && !atomic_compare_exchange_weak(&cursor->played, &played, played + length)) {}
+}
+
+static AVAudioNodeTapBlock make_capture_tap(YCVoiceAudio *audio, AVAudioFormat *device) {
+    const AVAudioFrameCount capacity = 4096;
+    AVAudioFormat *wire = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16 sampleRate:24000 channels:1 interleaved:NO];
+    AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:device toFormat:wire];
+    AVAudioPCMBuffer *converted = [[AVAudioPCMBuffer alloc] initWithPCMFormat:wire frameCapacity:capacity];
+    AVAudioPCMBuffer *source = [[AVAudioPCMBuffer alloc] initWithPCMFormat:device frameCapacity:capacity];
+    const size_t stride = device.streamDescription->mBytesPerFrame;
+    if (!converter || !converted || !source || !stride) return nil;
+    converter.downmix = YES;
+    __weak YCVoiceAudio *weakAudio = audio;
+    return ^(AVAudioPCMBuffer *buffer, __unused AVAudioTime *when) {
+        YCVoiceAudio *active = weakAudio;
+        if (!active || atomic_load(&active->lost)) return;
+        uint64_t generation = atomic_load(&active->gate);
+        if (generation & 1) return;
+        if (![buffer.format isEqual:device]) {
+            atomic_store(&active->lost, true);
+            return;
+        }
+        if (generation != active->conversionGeneration) {
+            [converter reset];
+            active->conversionGeneration = generation;
+        }
+        const AudioBufferList *inputBuffers = buffer.audioBufferList;
+        __block AVAudioFrameCount consumed = 0;
+        BOOL more;
+        do {
+            AVAudioFrameCount before = consumed;
+            converted.frameLength = 0;
+            AVAudioConverterOutputStatus result = [converter convertToBuffer:converted error:nil withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount packets, AVAudioConverterInputStatus *status) {
+                AVAudioFrameCount length = MIN(MIN(packets, capacity), buffer.frameLength - consumed);
+                if (!length) {
+                    *status = AVAudioConverterInputStatus_NoDataNow;
+                    return nil;
+                }
+                source.frameLength = length;
+                AudioBufferList *packet = source.mutableAudioBufferList;
+                for (UInt32 i = 0; i < packet->mNumberBuffers; ++i) {
+                    const uint8_t *base = inputBuffers->mBuffers[i].mData;
+                    memcpy(packet->mBuffers[i].mData, base + consumed * stride, length * stride);
+                }
+                consumed += length;
+                *status = AVAudioConverterInputStatus_HaveData;
+                return source;
+            }];
+            if (result == AVAudioConverterOutputStatus_Error) {
+                atomic_store(&active->lost, true);
+                return;
+            }
+            capture(active, converted.int16ChannelData[0], converted.frameLength, generation);
+            more = (consumed < buffer.frameLength && consumed > before) || converted.frameLength == capacity;
+        } while (more && !atomic_load(&active->lost));
+    };
+}
+
+int yc_voice_permission(void) {
+    @autoreleasepool {
+        switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+            case AVAuthorizationStatusAuthorized: return 1;
+            case AVAuthorizationStatusNotDetermined: return 0;
+            default: return -1;
+        }
+    }
+}
+
+void yc_voice_request_permission(void) {
+    @autoreleasepool {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(__unused BOOL granted) {}];
+    }
+}
+
+void *yc_voice_open(void) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = [YCVoiceAudio new];
+        audio->cursor = [YCVoiceCursor new];
+        @try {
+            audio->engine = [AVAudioEngine new];
+            AVAudioInputNode *input = audio->engine.inputNode;
+            if (![input setVoiceProcessingEnabled:YES error:nil]) return NULL;
+            AVAudioFormat *device = [input outputFormatForBus:0];
+            if (device.sampleRate <= 0 || device.channelCount == 0) return NULL;
+            AVAudioNodeTapBlock tap = make_capture_tap(audio, device);
+            if (!tap) return NULL;
+
+            audio->player = [AVAudioPlayerNode new];
+            audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:24000 channels:1];
+            [audio->engine attachNode:audio->player];
+            [audio->engine connect:audio->player to:audio->engine.mainMixerNode format:audio->renderFormat];
+            __weak YCVoiceAudio *weakAudio = audio;
+            [input installTapOnBus:0 bufferSize:512 format:device block:tap];
+            audio->tapped = YES;
+            if (![audio->engine startAndReturnError:nil]) {
+                [audio close];
+                return NULL;
+            }
+            audio->observer = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification object:audio->engine queue:nil usingBlock:^(__unused NSNotification *note) {
+                YCVoiceAudio *active = weakAudio;
+                if (active) atomic_store(&active->lost, true);
+            }];
+            return (__bridge_retained void *)audio;
+        } @catch (__unused NSException *exception) {
+            [audio close];
+            return NULL;
+        }
+    }
+}
+
+bool yc_voice_running(void *handle) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+        return !atomic_load(&audio->lost) && audio->engine.isRunning;
+    }
+}
+
+void yc_voice_mute(void *handle, bool muted) {
+    YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+    uint64_t gate = atomic_load(&audio->gate);
+    if (!!(gate & 1) == muted) return;
+    atomic_store(&audio->gate, ((gate & ~UINT64_C(1)) + 2) | muted);
+    atomic_store_explicit(&audio->readHead, atomic_load_explicit(&audio->writeHead, memory_order_acquire), memory_order_release);
+}
+
+bool yc_voice_read(void *handle, int16_t *samples) {
+    YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+    uint64_t last = atomic_load_explicit(&audio->writeHead, memory_order_acquire);
+    uint64_t gate = atomic_load(&audio->gate);
+    for (uint64_t read = atomic_load_explicit(&audio->readHead, memory_order_relaxed); read != last; ++read) {
+        const Captured *slot = &audio->frames[read % CaptureSlots];
+        bool use = slot->generation == gate && !(gate & 1);
+        if (use) memcpy(samples, slot->samples, sizeof(slot->samples));
+        atomic_store_explicit(&audio->readHead, read + 1, memory_order_release);
+        if (use) return true;
+    }
+    return false;
+}
+
+uint64_t yc_voice_played(void *handle) {
+    YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+    return atomic_load(&audio->cursor->played) & ~Frozen;
+}
+
+bool yc_voice_play(void *handle, const int16_t *samples, uint32_t length) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+        if (length == 0 || length > FrameSamples || !yc_voice_running(handle)) return false;
+        if (audio->scheduled - yc_voice_played(handle) >= MaxBuffers * FrameSamples) return false;
+        AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:audio->renderFormat frameCapacity:length];
+        if (!buffer) return false;
+        buffer.frameLength = length;
+        float *output = buffer.floatChannelData[0];
+        for (uint32_t i = 0; i < length; ++i) output[i] = samples[i] / 32768.0f;
+        YCVoiceCursor *cursor = audio->cursor;
+        audio->scheduled += length;
+        @try {
+            [audio->player scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack completionHandler:^(AVAudioPlayerNodeCompletionCallbackType result) {
+                if (result == AVAudioPlayerNodeCompletionDataPlayedBack) complete(cursor, length);
+            }];
+            if (!audio->player.isPlaying) [audio->player play];
+            return true;
+        } @catch (__unused NSException *exception) {
+            return false;
+        }
+    }
+}
+
+uint64_t yc_voice_interrupt(void *handle) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = (__bridge YCVoiceAudio *)handle;
+        uint64_t result = atomic_fetch_or(&audio->cursor->played, Frozen) & ~Frozen;
+        [audio->player stop];
+        audio->cursor = [YCVoiceCursor new];
+        audio->scheduled = 0;
+        return result;
+    }
+}
+
+void yc_voice_close(void *handle) {
+    @autoreleasepool {
+        YCVoiceAudio *audio = (__bridge_transfer YCVoiceAudio *)handle;
+        [audio close];
+    }
+}

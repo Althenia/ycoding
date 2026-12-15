@@ -497,6 +497,17 @@ pub fn delete_task(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Erro
     Ok(removed)
 }
 
+fn voice_wake_prefix(session: &LosslessString) -> String {
+    format!(
+        "voice-wake:{}:",
+        ycoding_schema::stringify_json(&JsonValue::String(session.clone()))
+    )
+}
+
+pub fn voice_wake_key(session: &LosslessString, admitted_seq: i64) -> LosslessString {
+    format!("{}{admitted_seq}", voice_wake_prefix(session)).into()
+}
+
 pub fn request_position_key(session: &LosslessString) -> LosslessString {
     format!(
         "provider-request-position:{}",
@@ -513,6 +524,7 @@ pub fn delete(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
     delete_task(tx, id)?;
     crate::resources::remove_session_children(tx, id)?;
     crate::resources::remove_kv(tx, &request_position_key(id))?;
+    crate::resources::remove_kv_prefix(tx, &voice_wake_prefix(id).into())?;
     let prefix = key(id);
     loop {
         let rows = tx.index_range::<TaskTable>(

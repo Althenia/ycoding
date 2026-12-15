@@ -249,7 +249,17 @@ export function createRouter(deps: RouterDeps) {
         }))
       }
       const response = await deps.assets?.fetch(new Request(new URL("/", url), request))
-      if (response && (response.status === 200 || response.status === 304)) return withSecurityHeaders(response)
+      if (response && (response.status === 200 || response.status === 304)) {
+        const site = request.headers.get("sec-fetch-site")
+        const document = request.method === "GET" &&
+          (site === "same-origin" || site === "none") &&
+          request.headers.get("sec-fetch-mode") === "navigate" &&
+          request.headers.get("sec-fetch-dest") === "document" &&
+          (!request.headers.has("origin") || request.headers.get("origin") === url.origin)
+        const html = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "text/html"
+        const microphoneOrigin = document && (html || response.status === 304) ? url.origin : undefined
+        return withSecurityHeaders(response, { remoteShell: true, microphoneOrigin })
+      }
       return withSecurityHeaders(new Response(request.method === "HEAD" ? null : "Web shell unavailable", {
         status: 503,
         headers: { "cache-control": "no-store" },

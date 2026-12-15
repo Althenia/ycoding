@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T05:13:25Z'
+  at: '2026-12-15T08:25:48Z'
 verified: []
 ---
 
@@ -103,6 +103,8 @@ Compaction and the provider prompt cache are neither memory nor Recall.[^arch-do
 
 ## Execution Ownership and Routes
 
+The optional Meeting coordinator separates a public, tool-free voice channel, a deny-all analysis Session and the owner’s Location-bound engineering Session. The relay forwards requests for advertised workspaces, not arbitrary directories.[^arch-doc]
+
 A YCoding Session is `bound` to a Location with its agent's full tool set, and a managed child is a bound Session with a `parentID`, or it is `standalone` on a reduced runner with only `question`, `todowrite`, `goal` and `task_complete`, which `session.create` refuses to create.[^arch-doc]
 [Provider Integration and Cache](./provider-integration.md) states which side performs inference and runs tools on each provider route, and [Durable Background Subagents](./subagents.md) states ownership of child Sessions and Projects.[^arch-doc]
 
@@ -118,6 +120,12 @@ YCoding stores permission `always` and guardrail `always` grants durably on the 
 ## Authority Order
 
 When YCoding sources disagree, executable behavior and targeted tests win, then `apps/schema`, then `protocol/ycoding/v5`, then the runtime crates, then `docs/` and `specs/`, then package-level `AGENTS.md` and `DESIGN.md`, and plans and proposals never override them.[^agents] The YCoding glossary gives one definition per term with the page that specifies it.[^glossary]
+
+## Conversational Voice
+
+Voice tracks carry bounded audio through the authenticated transport. Runtime connects one speech adapter; Core, not the speech provider or relay, executes admitted Session work.[^arch-doc]
+
+Conversational voice negotiates two private MoQ tracks per attempt. The runtime checks Session ownership and placement before invoking the registered handler, and neither the relay nor clients retain audio for reconnect.[^arch-doc]
 
 ## Related Concepts
 

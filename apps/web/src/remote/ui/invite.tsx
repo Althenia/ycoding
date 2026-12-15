@@ -29,7 +29,7 @@ export function InvitePage(): JSX.Element {
   return (
     <main id="remote-main" class="sign-in desk">
       <header class="sign-in__bar">
-        <Link to="/" class="brand" data-tooltip="YCoding home"><BrandMark compact /></Link>
+        <Link to="/" reloadDocument class="brand" data-tooltip="YCoding home"><BrandMark compact /></Link>
         <ThemeToggle />
       </header>
       <div class="sign-in__panel">
@@ -55,7 +55,7 @@ export function InvitePage(): JSX.Element {
           <Show when={copyStatus()}><p role="status" class="field__hint">{copyStatus()}</p></Show>
           <button type="button" class="button button--primary sign-in__provider" onClick={() => window.location.assign(REMOTE_ROOT)}>Continue</button>
         </Show>
-        <Show when={phase() === "invalid"}><Link to="/remote" class="text-link">Sign in with an access key</Link></Show>
+        <Show when={phase() === "invalid"}><Link to="/remote" reloadDocument class="text-link">Sign in with an access key</Link></Show>
       </div>
     </main>
   )

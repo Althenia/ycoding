@@ -423,6 +423,7 @@ fn fold_decoded(
             if pending.session_id != event.aggregate_id {
                 return Err(super::pending::conflict());
             }
+            super::voice::clear_wake_failure(tx, &pending)?;
             let JsonValue::Object(mut data) = pending.data else {
                 return Err(super::pending::conflict());
             };
@@ -463,10 +464,15 @@ fn fold_decoded(
             let mut pending = tx
                 .get::<PendingTable>(&key(input_id.as_lossless()))?
                 .ok_or_else(super::pending::conflict)?;
-            if pending.session_id != event.aggregate_id || pending.type_.as_str() != Some("user") {
+            let withdrawn = event.type_.as_str() == Some("session.input.withdrawn.1");
+            if pending.session_id != event.aggregate_id
+                || !(pending.type_.as_str() == Some("user")
+                    || (withdrawn && super::voice::owns_pending(&pending)))
+            {
                 return Err(super::pending::conflict());
             }
-            if event.type_.as_str() == Some("session.input.withdrawn.1") {
+            if withdrawn {
+                super::voice::clear_wake_failure(tx, &pending)?;
                 tx.delete::<PendingTable>(&key(input_id.as_lossless()))?;
             } else {
                 pending.delivery = Some("steer".into());

@@ -1,0 +1,110 @@
+import { expect, test } from "bun:test"
+import type { createVoiceSession } from "./voice-session"
+
+const load = import("./voice-session").then((module) => module.createVoiceSession, () => undefined)
+
+async function fixture() {
+  const create = await load
+  expect(create).toBeFunction()
+  if (!create) throw new Error("Voice session is not wired")
+  type Options = Parameters<typeof createVoiceSession>[0]
+  const calls: unknown[] = []
+  const audioOpens: Parameters<Options["openAudio"]>[] = []
+  const wireOpens: Parameters<Options["openStream"]>[] = []
+  const audio = {
+    setMuted: (muted: boolean) => { calls.push(["device mute", muted]) },
+    close: () => { calls.push("close audio") },
+    play: (id: string, pcm: Uint8Array) => { calls.push(["play", id, pcm.byteLength]) },
+    interrupt: () => { calls.push("cut playback"); return { outputID: "out_1", playedSamples: 713 } },
+  }
+  const stream = {
+    sendAudio: (pcm: Uint8Array) => { calls.push(["send", pcm.byteLength]); return true },
+    setMuted: (muted: boolean) => { calls.push(["wire mute", muted]); return true },
+    interrupt: (id: string, played: number) => { calls.push(["interrupt audio", id, played]); return true },
+    stop: () => { calls.push("stop stream") },
+  }
+  let openAudio: Options["openAudio"] = () => Promise.resolve(audio)
+  let openStream: Options["openStream"] = () => Promise.resolve(stream)
+  let epoch = 0
+  const voice = create({
+    openAudio: (...args) => { audioOpens.push(args); return openAudio(...args) },
+    openStream: (...args) => { wireOpens.push(args); return openStream(...args) },
+    epoch: () => `epoch_${++epoch}`,
+    onState: () => {},
+  })
+  return { voice, audio, stream, calls, audioOpens, wireOpens,
+    audioOpen: (open: Options["openAudio"]) => { openAudio = open },
+    wireOpen: (open: Options["openStream"]) => { openStream = open } }
+}
+
+test("explicit provider and start gate synthetic capture, mute, and audio-only barge-in", async () => {
+  const f = await fixture()
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  await f.voice.start("ses_1", "geminiLive")
+  expect(f.wireOpens[0]?.[0]).toMatchObject({ sessionID: "ses_1", provider: "geminiLive", clientEpoch: "epoch_1" })
+  const capture = f.audioOpens[0]![0]
+  const receive = f.wireOpens[0]![1]
+  const pcm = new Uint8Array(960)
+  capture.frame(pcm)
+  receive({ kind: "audio", outputID: "out_1", pcm })
+  receive({ kind: "speechStarted" })
+  receive({ kind: "audio", outputID: "out_1", pcm })
+  f.voice.mute(true)
+  capture.frame(pcm)
+  f.voice.mute(false)
+  capture.frame(pcm)
+  expect(f.calls).toEqual([
+    ["send", 960], ["play", "out_1", 960], "cut playback", ["interrupt audio", "out_1", 713],
+    ["device mute", true], ["wire mute", true], ["device mute", false], ["wire mute", false], ["send", 960],
+  ])
+  expect(f.voice.state()).toMatchObject({ kind: "live", muted: false })
+  f.voice.stop()
+  expect(f.calls.slice(-2)).toEqual(["close audio", "stop stream"])
+})
+
+test("permission denial never starts a provider; permission loss stops both sides and retry gets a fresh epoch", async () => {
+  const f = await fixture()
+  f.audioOpen(() => Promise.reject(new DOMException("private device detail", "NotAllowedError")))
+  await f.voice.start("ses_1", "openaiRealtime")
+  expect(f.voice.state()).toEqual({ kind: "error", message: "Microphone permission was denied. Allow it in your browser, then try again." })
+  expect(f.wireOpens).toHaveLength(0)
+  f.audioOpen(() => Promise.resolve(f.audio))
+  await f.voice.start("ses_1", "openaiRealtime")
+  expect(f.wireOpens[0]?.[0]).toMatchObject({ sessionID: "ses_1", provider: "openaiRealtime", clientEpoch: "epoch_2" })
+  f.audioOpens[1]![0].lost()
+  expect(f.voice.state()).toMatchObject({ kind: "error" })
+  expect(f.calls).toEqual(["close audio", "stop stream"])
+  await f.voice.start("ses_2", "geminiLive")
+  expect(f.wireOpens[1]?.[0]).toMatchObject({ sessionID: "ses_2", clientEpoch: "epoch_3" })
+  f.voice.stop()
+})
+
+test("switch while permission or transport is pending rejects late ownership and stale callbacks", async () => {
+  const f = await fixture()
+  const grant = Promise.withResolvers<typeof f.audio>()
+  f.audioOpen(() => grant.promise)
+  const first = f.voice.start("ses_1", "openaiRealtime")
+  f.voice.stop()
+  expect(f.audioOpens[0]?.[1].aborted).toBe(true)
+  grant.resolve(f.audio)
+  await first
+  expect(f.calls).toEqual(["close audio"])
+  expect(f.wireOpens).toHaveLength(0)
+
+  const connect = Promise.withResolvers<typeof f.stream>()
+  const wireStarted = Promise.withResolvers<void>()
+  f.audioOpen(() => Promise.resolve(f.audio))
+  f.wireOpen(() => { wireStarted.resolve(); return connect.promise })
+  const second = f.voice.start("ses_2", "geminiLive")
+  await wireStarted.promise
+  expect(f.wireOpens).toHaveLength(1)
+  f.voice.stop()
+  expect(f.wireOpens[0]?.[2].aborted).toBe(true)
+  connect.resolve(f.stream)
+  await second
+  f.wireOpens[0]![1]({ kind: "audio", outputID: "old", pcm: new Uint8Array(960) })
+  f.audioOpens[1]![0].lost()
+  expect(f.voice.state()).toEqual({ kind: "idle" })
+  expect(f.calls).toEqual(["close audio", "close audio", "stop stream"])
+})

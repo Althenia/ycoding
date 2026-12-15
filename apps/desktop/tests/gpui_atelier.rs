@@ -65,6 +65,48 @@ fn top(rect: Rect) -> f32 {
 fn right(rect: Rect) -> f32 {
     rect[0] + rect[2]
 }
+
+#[test]
+fn voice_entry_is_available_without_opening_or_starting_voice() {
+    let scene = capture("atelier-focus", (1000, 600));
+    assert!(scene.has("composer-dock"), "ordinary composer is available");
+    assert!(
+        !scene.has("voice-panel"),
+        "voice is not open on Session entry"
+    );
+    let entry = scene.rect("voice-entry");
+    assert!(entry[2] >= 24. && entry[3] >= 24., "usable Voice target");
+    assert!(top(entry) < top(scene.rect("composer-dock")));
+    let timeline = scene.rect("atelier-view-Timeline");
+    let activity = scene.rect("atelier-bell");
+    assert!(
+        right(timeline) + 4. <= left(activity),
+        "Timeline {timeline:?} collides with activity {activity:?}"
+    );
+}
+
+#[test]
+fn voice_journey_uses_explicit_scoped_controls_without_moving_the_composer() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let output = std::env::temp_dir().join(format!("ycoding-voice-{}", std::process::id()));
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .arg("--voice-journey")
+        .arg(&output)
+        .arg("1000x600")
+        .output()
+        .expect("run the hidden voice journey");
+    if output.exists() {
+        fs::remove_dir_all(&output).expect("remove the journey's temporary captures");
+    }
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
 fn bottom(rect: Rect) -> f32 {
     rect[1] + rect[3]
 }
@@ -1314,12 +1356,16 @@ fn the_focus_top_bar_keeps_title_tabs_and_controls_apart_from_1000_to_1440() {
             "atelier-view-Focus",
             "atelier-view-Timeline",
             "atelier-bell",
+            "voice-entry",
         ]
         .iter()
         .map(|name| (*name, scene.rect(name)))
         .collect::<Vec<_>>();
         if scene.has("atelier-execution") {
             items.push(("atelier-execution", scene.rect("atelier-execution")));
+        }
+        if scene.has("reading-panels") {
+            items.push(("reading-panels", scene.rect("reading-panels")));
         }
         items.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
         for (name, rect) in &items {
@@ -2224,4 +2270,79 @@ fn an_active_profile_exposes_effort_and_apply_without_reselection() {
     let thumb = scene.rect("effort-thumb");
     assert!(left(thumb) > left(track) && right(thumb) < right(track));
     assert!(bottom(track) <= top(scene.rect("apply-model")));
+}
+
+#[test]
+fn meeting_window_separates_private_focus_from_live_speech_and_preserves_geometry() {
+    let setup = capture("meeting-setup", (1360, 860));
+    for field in [
+        "meeting-url",
+        "meeting-profile",
+        "meeting-model",
+        "meeting-agent-0",
+        "meeting-voice",
+        "meeting-when-addressed",
+        "meeting-speaking",
+        "meeting-join",
+        "meeting-start",
+    ] {
+        assert_inside(setup.rect(field), setup.rect("meeting-setup"), field);
+    }
+    assert!(!setup.has("meeting-speak"));
+    let compact = capture("meeting-setup-daylight", (1000, 600));
+    for field in [
+        "meeting-url",
+        "meeting-when-addressed",
+        "meeting-speaking",
+        "meeting-join",
+        "meeting-start",
+    ] {
+        assert_inside(compact.rect(field), compact.rect("meeting-setup"), field);
+    }
+    let ready = capture("meeting-ready", (1360, 860));
+    for id in ["meeting-when-addressed", "meeting-speaking", "meeting-join"] {
+        assert_inside(ready.rect(id), ready.rect("meeting-room"), id);
+    }
+    assert!(!ready.has("meeting-speak"));
+    let review = capture("meeting-review", (1000, 600));
+    for id in [
+        "meeting-exact-review",
+        "meeting-cancel-review",
+        "meeting-speak",
+    ] {
+        assert_inside(review.rect(id), review.rect("meeting-room"), id);
+    }
+    assert!(!review.has("meeting-speech"));
+    let waiting = capture("meeting-waiting", (1000, 600));
+    let live = capture("meeting-live", (1000, 600));
+    for id in [
+        "meeting-phase",
+        "meeting-private",
+        "meeting-room",
+        "meeting-leave",
+        "composer-input",
+        "meeting-transcript-scroll",
+    ] {
+        assert_eq!(
+            waiting.rect(id),
+            live.rect(id),
+            "{id} must not jump on admission"
+        );
+    }
+    for scene in [live, capture("meeting-live-daylight", (1360, 860))] {
+        assert_status_footer(&scene);
+        assert!(!scene.has("voice-entry") && !scene.has("voice-panel"));
+        let private = scene.rect("meeting-private");
+        let room = scene.rect("meeting-room");
+        assert!(right(private) <= left(room) + 1.);
+        assert_inside(scene.rect("composer-input"), private, "private composer");
+        assert_inside(
+            scene.rect("meeting-transcript-scroll"),
+            room,
+            "meeting transcript",
+        );
+        assert_inside(scene.rect("meeting-speak-tab"), room, "review entry");
+        assert!(!scene.has("meeting-speech") && !scene.has("meeting-speak"));
+        assert_eq!(scene.animating, 0);
+    }
 }

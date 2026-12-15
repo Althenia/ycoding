@@ -1,6 +1,6 @@
 import { identifyPreviewClient, streamRequest, type PreviewClient } from "./pwa/artifact-stream"
 import { isAlertTitle, quotaKey } from "@ycoding-ai/remote"
-import { CACHE_NAME, CACHE_PREFIX, OFFLINE_FALLBACK_URL, PRECACHE_URLS, isRemotePath, shouldCacheStaticAsset, shouldHandleNavigation } from "./pwa/offline"
+import { CACHE_NAME, CACHE_PREFIX, OFFLINE_FALLBACK_URL, PRECACHE_URLS, isRemotePath, offlineDocument, shouldCacheStaticAsset, shouldHandleNavigation } from "./pwa/offline"
 import { alertCopy, alertTag, isAlertDeviceID, overflowCopy, quotaCopy, readQuota, sessionURL, usageURL } from "./remote/alert"
 import { REMOTE_ROOT } from "./routes"
 import { ACTIVATE_UPDATE } from "./pwa/update-protocol"
@@ -233,7 +233,7 @@ async function navigationResponse(request: Request): Promise<Response> {
   }
   const cache = await caches.open(CACHE_NAME)
   const cached = (await cache.match(cacheKey, { ignoreSearch: true })) ?? (await cache.match(OFFLINE_FALLBACK_URL))
-  return cached ?? new Response("Offline", { status: 503, headers: { "content-type": "text/plain" } })
+  return cached ? offlineDocument(cached) : new Response("Offline", { status: 503, headers: { "content-type": "text/plain" } })
 }
 
 async function cacheFirst(request: Request): Promise<Response> {

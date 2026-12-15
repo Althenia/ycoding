@@ -2,6 +2,12 @@ import { expect, test } from "bun:test"
 import { LANDING_SUGGESTIONS, landingGreeting, livingCanvasLive, recentSessionCards, relativeTime } from "./landing-model"
 
 const now = Date.UTC(2026, 11, 11, 12, 0, 0)
+
+test("New Meeting is a separate action on the landing, not a prompt suggestion", async () => {
+  const landing = await Bun.file(new URL("new-session.tsx", import.meta.url)).text()
+  expect(landing.match(/<NewMeeting\b/g)).toHaveLength(1)
+  expect(LANDING_SUGGESTIONS.some(item => item.title.includes("Meeting"))).toBe(false)
+})
 const session = (id: string, init: Partial<Parameters<typeof recentSessionCards>[0][number]> = {}) => ({ id, title: `Session ${id}`, updatedAt: now - 60_000, archived: false, ...init })
 
 test("offers four starter cards with distinct titles, a one-line hint and a distinct kind each", () => {

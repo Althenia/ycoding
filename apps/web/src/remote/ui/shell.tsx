@@ -14,6 +14,9 @@ import { CustomSelect } from "../../ui/custom-select"
 import { BrandMark, ThemeToggle } from "../../ui/site"
 import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
 import { useRemote } from "../context"
+import { voiceScope } from "../voice-session"
+import { createMeetingWorkspace } from "../meeting"
+import { MeetingBar } from "./meeting"
 import { preloadKeepAwake, preloadWorkspaces } from "../preload"
 import { SIGN_IN_PROVIDERS } from "../http"
 import { createInviteHttp } from "../http"
@@ -85,6 +88,7 @@ import { TranscriptNavigation, type TranscriptPosition } from "./transcript-nav"
 import { ATELIER_PANEL_ID, atelierTabID, createAtelierView, runAtelierShortcut, type AtelierView, type AtelierViewStore } from "./atelier-view"
 import { AtelierViewTabs } from "./board"
 import { SessionBoard } from "./session-board"
+import { EvidenceContext } from "./evidence-context"
 import { createReadingRoom, ReaderPanels, ReaderSwitch, type ReadingRoom } from "./reading-room"
 import { JumpControls, jumpBehavior } from "./transcript-rail"
 import { NotificationCenter, ToastLayer } from "./notifications"
@@ -285,6 +289,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const viewClass = () => view() === "/remote" || view() === "/remote/session" ? "conversation" : view().slice("/remote/".length)
   const entry = () => remoteEntryView(accountReadState({ connection: state().connection, owner: state().owner }))
   const canCreateSession = () => state().connection.kind === "connected" && state().transport.kind === "open"
+  const meeting = createMeetingWorkspace(remote.store.link, () => canCreateSession() ? remote.scope() : undefined)
+  createEffect(on(remote.select(current => current.activeDeviceID), meeting.clear, { defer: true }))
   const [listedGeneration, setListedGeneration] = createSignal<number>()
   createEffect(() => {
     if (state().sessionListStatus === "ready" || state().sessionListStatus === "error") setListedGeneration(state().generation)
@@ -376,7 +382,14 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     return project === undefined ? undefined : { id: project.detail.id, role: project.role, name: project.detail.name }
   }
   const projectContext = () => view() === "/remote/session" ? projects.membership() : undefined
+  const visibleVoiceScope = () => {
+    const session = activeSession()
+    if (conversationHidden() || officeShown() || newSessionOpen() || !session || session.id !== state().activeSessionID ||
+      standalonePlacement(session.scope, state().view?.scope) || !projects.connected() || !projects.ready() || projects.query().isError) return undefined
+    return voiceScope(session, projectContext())
+  }
   const [projectSheet, setProjectSheet] = createSignal<number>()
+  let closeProjectSheet: () => void
   let projectSheetGeneration = 0
   const projectOpen = () => projectSheet() !== undefined || projectDocked() && !projectCollapsed()
   const openProjectContext = () => {
@@ -514,6 +527,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     if (focusTab) queueMicrotask(() => teamLayer?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true }))
   }
   const openTeam = () => showTeam(true)
+  const openActivity = () => { setCompanionTab("activity"); openTeam() }
   const openReview = () => { setCompanionTab("activity"); setReviewRequest((value) => value + 1); showTeam(false); queueMicrotask(() => teamLayer?.querySelector<HTMLElement>('[role="tab"][data-tab="review"]')?.focus()) }
   const revealInteraction = (revealed: boolean) => {
     if (revealed && interactionDocked()) {
@@ -686,6 +700,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     <Show when={entry() === "workspace"} fallback={<SignInScreen />}>
       <div ref={bindKeyboardChrome} class={`app app--${viewClass()}${view() === "/remote/session" && selected() && ownsSessionDevice() ? " app--selected" : view() === "/remote" ? " app--empty" : ""}${view() === "/remote/session" && managedChild() ? " app--managed-child" : ""}${view() === "/remote/session" && selectedLoading() ? " app--selected-loading" : ""}${officeShown() ? " app--office" : ""}${showNewSession() ? " app--new-session" : ""}${teamVisible() && view() === "/remote/session" && selected() ? " app--team-open" : ""}`}>
         <a class="skip-link" href="#remote-main">Skip to content</a>
+        <EvidenceContext.Provider value={reader.evidence}>
         <SharedWorkspaceFrame topBar={<>
           <AtelierTopBar
             switcher={{ expanded: navOpen() && !navClosing(), attention: navigationAttention().sessions, repository: switcherRepository(), title: switcherTitle(), ref: (element) => { workspaceNavTrigger = element }, onOpen: openSessionsNavigation }}
@@ -701,6 +716,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               <Show when={reader.enabled()}><ReaderSwitch room={reader} /></Show>
             </>}
           />
+          <Show when={sessionStatusShown() && meeting.room()?.sessionID === state().activeSessionID && meeting.room()?.scope.deviceID === state().activeDeviceID}>
+            <MeetingBar meeting={meeting} connected={canCreateSession()} generation={state().generation} />
+          </Show>
         </>} workspaceClass={projectContext() ? "workspace workspace--project" : "workspace"} workspaceAside={<Show when={projectContext() && projectDocked() ? projectContext() : undefined}>{(context) => <aside ref={projectContextPanel} id="project-context-panel" class="project-desktop" tabindex="-1" hidden={projectCollapsed()} inert={projectCollapsed()} aria-label="Project context" onKeyDown={dismissProjectContext}>
           <div class="project-topbar"><For each={[state().activeSessionID]}>{() => {
                   const [identityOpen, setIdentityOpen] = createSignal(true)
@@ -722,7 +740,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                     <div class="project-actions project-heading__actions" role="group" aria-label="Project actions">
                       <button type="button" class="button button--ghost" onClick={() => openProjectHome(context().detail.id)}><Icon name="sessions" size={16} />Project home</button>
                       <Show when={!master()}><button type="button" class="button button--ghost button--icon" aria-label="Back to project chat" data-tooltip="Back to project chat" onClick={() => openSession(context().detail.master.sessionID)}><Icon name="arrow-left" size={16} /></button></Show>
-                      <button type="button" class="button button--ghost button--icon" aria-label="Session companion" data-tooltip="Session companion" onClick={() => { closeProjectContext(); openTeam() }}><Icon name="panel-left" size={16} /></button>
+                      <button type="button" class="button button--ghost button--icon" aria-label="Activity" data-tooltip="Activity" onClick={() => { closeProjectContext(); openActivity() }}><Icon name="panel-left" size={16} /></button>
                       <button type="button" class="button button--ghost button--icon project-heading__refresh" aria-label="Refresh project" data-tooltip="Refresh project" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={16} /></button>
                       <button type="button" class="button button--ghost button--icon" aria-label="Project identity details" aria-expanded={identityOpen()} aria-controls="project-identity-details" data-tooltip="Project identity details" onClick={() => setIdentityOpen((open) => !open)}><Icon name={identityOpen() ? "chevron-up" : "chevron-down"} size={16} /></button>
                     </div>
@@ -771,7 +789,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   </RoutePanel>
                   <Show when={view() === "/remote" && state().activeDeviceID === undefined}><DeviceNotice /></Show>
                   <RoutePanel active={view() === "/remote" && firstInventoryLoading()}><LoadingPlaceholder kind="screen" label="Loading sessions…" /></RoutePanel>
-                  <RoutePanel active={view() === "/remote" && showNewSession()} preserve={newSessionVisited()} onInteract={() => setNewSessionVisited(true)}><For each={showNewSession() || newSessionVisited() ? [state().activeDeviceID] : []}>{() => <NewSessionComposer registerPaletteModel={registerPaletteModel} onOpenSession={openSession} workspaceID={originWorkspaceID()} repositoryRequired={remote.store.repositoryRequired} onCreated={openCreatedSession} onWorkspaceChange={setNewSessionWorkspaceID} />}</For></RoutePanel>
+                  <RoutePanel active={view() === "/remote" && showNewSession()} preserve={newSessionVisited()} onInteract={() => setNewSessionVisited(true)}><For each={showNewSession() || newSessionVisited() ? [state().activeDeviceID] : []}>{() => <NewSessionComposer meeting={meeting} onMeeting={id => { atelier.focusCreated(id); openSession(id) }} registerPaletteModel={registerPaletteModel} onOpenSession={openSession} workspaceID={originWorkspaceID()} repositoryRequired={remote.store.repositoryRequired} onCreated={openCreatedSession} onWorkspaceChange={setNewSessionWorkspaceID} />}</For></RoutePanel>
                   <RoutePanel active={view() === "/remote/session" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
                   <RoutePanel active={view() === "/remote/session" && officeShown() && selected()}><OfficePresentation office={office} onSelectSession={openSession} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/sessions"}>
@@ -804,11 +822,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             </Show>
             <Show when={selected()}>
                 <RoutePanel active={!managedChild() && view() !== "/remote/projects" && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
-                  footer={<StatusFooterTail context={false} onUsage={openUsagePage} onTeam={openTeam} teamExpanded={teamOpen() && !teamClosing()} />}
+                  footer={<StatusFooterTail context={false} onUsage={openUsagePage} onTeam={openActivity} teamExpanded={teamOpen() && !teamClosing()} />}
                   glow={composerHostsFooter() && !conversationHidden()}
                   registerPaletteModel={registerPaletteModel}
                   registerPaletteApproval={registerPaletteApproval}
                   sessionID={composerSessionID()}
+                  voiceScope={visibleVoiceScope()}
                   companionContextOpen={teamOpen() && companionTab() === "context"}
                   onOpenContext={() => { setCompanionTab("context"); openTeam() }}
                   metadataMount={!conversationHidden() && !managedChild() && !selectedLoading() ? composerMetadataMount() : undefined}
@@ -833,11 +852,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   onNext={() => { if (siblingNavigation().next) openSession(siblingNavigation().next!) }} />
                 </RoutePanel>
             </Show>
-            <Show when={!composerHostsFooter()}><StatusFooter session={footerSession()} onUsage={openUsagePage} onTeam={sessionStatusShown() ? openTeam : undefined} teamExpanded={teamOpen() && !teamClosing()} /></Show>
+            <Show when={!composerHostsFooter()}><StatusFooter session={footerSession()} onUsage={openUsagePage} onTeam={sessionStatusShown() ? openActivity : undefined} teamExpanded={teamOpen() && !teamClosing()} /></Show>
         </SharedWorkspaceFrame>
-        <Show when={projectContext() ? projectSheet() : undefined} keyed>{(generation) => <Show when={projectContext()}>{(context) => <Modal class="overlay--sheet project-sheet" label={context().detail.name} returnFocus={projectContextTrigger!} onClose={() => { if (projectSheet() === generation) setProjectSheet(undefined) }}><div class="project-sheet__phone-details">
+        </EvidenceContext.Provider>
+        <Show when={projectContext() ? projectSheet() : undefined} keyed>{(generation) => <Show when={projectContext()}>{(context) => <Modal class="overlay--sheet project-sheet" label={context().detail.name} returnFocus={projectContextTrigger!} requestClose={close => { closeProjectSheet = close }} onClose={() => { if (projectSheet() === generation) setProjectSheet(undefined) }}><div class="project-sheet__phone-details">
           <div class="project-context"><strong>{context().role === "master" ? "Master" : "Member"} of {context().detail.name}</strong><span class="project-meta">Master: {context().detail.master.title}</span><ProjectStatus data={projects} project={context().detail} /><ProjectFreshness data={projects} /><Show when={!context().detail.active}><span class="project-meta">Send a message in the Master chat to resume.</span></Show></div>
-          <div class="project-sheet__actions"><button type="button" class="button button--secondary button--small" onClick={() => { setProjectSheet(undefined); openProjectHome(context().detail.id) }}><Icon name="sessions" size={18} />Project home</button><button type="button" class="button button--secondary button--icon" aria-label="Session companion" data-tooltip="Session companion" onClick={() => { setProjectSheet(undefined); openTeam() }}><Icon name="panel-left" size={18} /></button><button type="button" class="button button--secondary button--icon" aria-label="Refresh project" data-tooltip="Refresh project" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={18} /></button><Show when={context().role !== "master"}><button type="button" class="button button--secondary button--icon" aria-label="Back to project chat" data-tooltip="Back to project chat" onClick={() => { setProjectSheet(undefined); openSession(context().detail.master.sessionID) }}><Icon name="arrow-left" size={18} /></button></Show></div>
+          <div class="project-sheet__actions"><button type="button" class="button button--secondary button--small" onClick={() => { setProjectSheet(undefined); openProjectHome(context().detail.id) }}><Icon name="sessions" size={18} />Project home</button><button type="button" class="button button--secondary button--icon" aria-label="Activity" data-tooltip="Activity" onClick={() => { closeProjectSheet(); openActivity() }}><Icon name="panel-left" size={18} /></button><button type="button" class="button button--secondary button--icon" aria-label="Refresh project" data-tooltip="Refresh project" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={18} /></button><Show when={context().role !== "master"}><button type="button" class="button button--secondary button--icon" aria-label="Back to project chat" data-tooltip="Back to project chat" onClick={() => { setProjectSheet(undefined); openSession(context().detail.master.sessionID) }}><Icon name="arrow-left" size={18} /></button></Show></div>
         </div><ProjectPanel data={projects} project={context().detail} onManage={() => {
           setProjectSheet(undefined)
           return projectContextTrigger!
@@ -934,7 +954,7 @@ function SignInScreen(): JSX.Element {
   return (
     <main id="remote-main" class="sign-in desk">
       <header class="sign-in__bar">
-        <Link to="/" class="brand" data-tooltip="YCoding home">
+        <Link to="/" reloadDocument class="brand" data-tooltip="YCoding home">
           <BrandMark compact />
         </Link>
         <ThemeToggle />
@@ -983,7 +1003,7 @@ function SignInScreen(): JSX.Element {
         <h2><Icon name="shield" size={16} />Remote access</h2>
         <div><strong>Enrolled machines</strong><p>Sign in with the account that owns the machine you want to reach.</p></div>
         <div><strong>Where work runs</strong><p>The connected machine runs tools and keeps your Sessions. This browser displays their progress.</p></div>
-        <Link to="/docs/usage/remote" class="text-link">How remote access works</Link>
+        <Link to="/docs/usage/remote" reloadDocument class="text-link">How remote access works</Link>
       </aside>
       </div>
     </main>
@@ -1003,7 +1023,7 @@ function AtelierTopBar(props: {
 }): JSX.Element {
   return <header class="app-header top-bar" data-toast-clearance>
     <div class="top-bar__start">
-      <Link to="/" class="top-bar__brand" ariaLabel="YCoding home" data-tooltip="YCoding home"><img class="top-bar__mark" src="/brand/ycoding-mark.svg" alt="" width="20" height="20" /><span class="top-bar__wordmark">YCoding</span></Link>
+      <Link to="/" reloadDocument class="top-bar__brand" ariaLabel="YCoding home" data-tooltip="YCoding home"><img class="top-bar__mark" src="/brand/ycoding-mark.svg" alt="" width="20" height="20" /><span class="top-bar__wordmark">YCoding</span></Link>
       <span class="top-bar__slash" aria-hidden="true">/</span>
       <button ref={props.switcher.ref} type="button" class="top-bar__switcher" aria-haspopup="dialog" aria-expanded={props.switcher.expanded} aria-label={`${props.switcher.repository ? `${props.switcher.repository} / ` : ""}${props.switcher.title}. Open Sessions and workspace menu${props.switcher.attention ? ", a Session is waiting for your decision" : ""}`} onClick={(event) => props.switcher.onOpen(event.currentTarget)}>
         <Icon class="top-bar__menu" name="menu" size={20} />
@@ -1492,6 +1512,7 @@ function ConversationView(props: {
   createEffect(on(sessionView, (current) => { if (current !== "focus") remember({ origin: undefined }) }, { defer: true }))
   const openUnit = (unitID: string, sheetID: string, messageID?: string) => {
     const from = sessionView()
+    props.reader.evidence.close()
     props.atelier.set("focus")
     remember({
       anchor: { top: 0, key: messageID ?? unitID },
@@ -1508,6 +1529,11 @@ function ConversationView(props: {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!props.active || event.defaultPrevented || event.key !== "Escape") return
       if (document.querySelector("dialog[open], .mini-composer__suggestions, .mini-picker__surface, .session-status__popover, .message-action-overlay")) return
+      if (props.reader.evidence.visible() && !document.activeElement?.closest("input, textarea, select, [contenteditable='true']")) {
+        event.preventDefault()
+        if (!props.reader.evidence.back()) props.reader.evidence.close()
+        return
+      }
       const current = decisions()[0]
       if (sessionView() === "focus" && current !== undefined && collapsedKey() !== current.key) {
         event.preventDefault()
@@ -1586,7 +1612,7 @@ function ConversationView(props: {
                   <DeviceActions view={devices} />
                 </Show>
                 <NewSessionButton disabled={!props.canCreateSession} onClick={props.onNewSession} />
-                <Link to="/docs/usage/remote" class="button button--secondary button--small">
+                <Link to="/docs/usage/remote" reloadDocument class="button button--secondary button--small">
                   How remote access works
                 </Link>
               </div>

@@ -1,0 +1,338 @@
+syntax = "proto2";
+package ycoding.v5;
+
+import "ycoding/v5/foundation.proto";
+import "ycoding/v5/operations.proto";
+import "ycoding/v5/shared.proto";
+
+option (ycoding.v5.operation_range) = { first: 7000 last: 7008 };
+
+message MeetingCapabilitiesRequest {
+  required LocationQuery query = 1;
+}
+
+message MeetingStartRequest {
+  required LocationQuery query = 1;
+  required LosslessString request_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString title = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional Model_Ref engineering_model = 4;
+  optional LosslessString live_provider = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString live_model = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString live_profile = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString voice = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message MeetingJoinRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString meet = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 2048 }];
+  reserved 5, 6;
+  required bool speaking_enabled = 7;
+  optional LosslessString mode = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+}
+
+message MeetingSnapshotRequest {
+  required LocationQuery query = 1;
+  optional LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message MeetingControlRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString action = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional LosslessString mode = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+}
+
+message MeetingPromptRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString text = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 16384 }];
+  optional bool include_transcript = 5;
+}
+
+message MeetingSpeakRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString text = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 2000 }];
+  required bool reviewed = 5;
+}
+
+message MeetingLeaveRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString request_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message MeetingIntelligenceRequest {
+  required LocationQuery query = 1;
+  required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message MeetingCapabilities {
+  required bool enabled = 1;
+  required bool configured = 2;
+  repeated LosslessString providers = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 32 }];
+  optional LosslessString default_provider = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString default_model = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString default_profile = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString default_voice = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString setup_issue = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+}
+
+message MeetingSnapshot {
+  optional LosslessString meeting_id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString session_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString title = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required LosslessString phase = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  required LosslessString mode = 5 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  required bool muted = 6;
+  required bool speaking_enabled = 7;
+  optional LosslessString live_provider = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString live_model = 9 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  optional LosslessString live_profile = 10 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional LosslessString voice = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional Model_Ref engineering_model = 12;
+  required uint64 revision = 13 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional LosslessString reason = 14 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  required uint64 dropped_audio_ms = 15 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional uint64 latency_ms = 16 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional LosslessString partial_transcript = 17 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required bool speaking = 18;
+  reserved 19, 20;
+}
+
+message MeetingSegment {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 16384 }];
+  optional LosslessString source = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional uint64 start_ms = 4 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional uint64 end_ms = 5 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+}
+
+message MeetingFinding {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required LosslessString status = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  repeated LosslessString segment_ids = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 101 }];
+}
+
+message MeetingProposal {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  required LosslessString status = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  repeated LosslessString segment_ids = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 101 }];
+}
+
+message MeetingIntelligence {
+  required LosslessString meeting_id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  repeated MeetingSegment segments = 2 [(ycoding.v5.constraints) = { count_max: 101 }];
+  optional LosslessString summary = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32768 }];
+  optional LosslessString plan = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32768 }];
+  repeated MeetingFinding findings = 5 [(ycoding.v5.constraints) = { count_max: 100 }];
+  repeated MeetingProposal proposals = 6 [(ycoding.v5.constraints) = { count_max: 100 }];
+}
+
+service server_meeting {
+  rpc meeting_capabilities(MeetingCapabilitiesRequest) returns (MeetingCapabilities) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7000
+      diagnostic_name: "meeting.capabilities"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_start(MeetingStartRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7001
+      diagnostic_name: "meeting.start"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_join(MeetingJoinRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7002
+      diagnostic_name: "meeting.join"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_snapshot(MeetingSnapshotRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7003
+      diagnostic_name: "meeting.snapshot"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_control(MeetingControlRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7004
+      diagnostic_name: "meeting.control"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_prompt(MeetingPromptRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7005
+      diagnostic_name: "meeting.prompt"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_speak(MeetingSpeakRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7006
+      diagnostic_name: "meeting.speak"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_leave(MeetingLeaveRequest) returns (MeetingSnapshot) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7007
+      diagnostic_name: "meeting.leave"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc meeting_intelligence(MeetingIntelligenceRequest) returns (MeetingIntelligence) {
+    option (ycoding.v5.operation) = {
+      operation_id: 7008
+      diagnostic_name: "meeting.intelligence"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.ServiceUnavailableError"
+      error_types: "ycoding.v5.UnknownError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: WORKSPACE }
+      scope: LOCATION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+}

@@ -116,6 +116,10 @@ shared. The first promoted root prompt follows `efficiency.title`; Local mode ma
 no provider call, Model mode uses helper selection/accounting and local fallback,
 and Off mode does not rename. Reopen and wake do not separately invoke it.
 
+## Voice work
+
+`session::voice` admits ordinary bound roots and active Project Masters. It rechecks the bound role, Project pause state and review fence before committing synthetic work. It binds that work to durable receipts, checks turn ownership before steering or interrupting active work, and withdraws only the named pending input. Replays return the original receipt, including a failed wake while that input is pending. `voice_usage` records reported speech usage separately from ordinary Steps. See [conversational voice](../../docs/runtime.md#conversational-voice).
+
 ## Session movement
 
 `move_to` returns without effect when the destination equals the Session's
@@ -841,7 +845,7 @@ and native integration are separate environment-dependent suites.
 ## Meeting
 
 `meeting` is the native backend for local meeting capture and transcription. It
-does not use the process-extension channel.
+does not use the process-extension channel. `meeting::participant::Coordinator` owns [Google Meet participation](../../docs/meeting-intelligence.md#google-meet-participant), its private Session link, live key binding and voice controls. `meeting::attendee` owns the separate connector transport.
 
 `config::MeetingConfig::parse(&serde_json::Value)` validates the complete Meeting
 configuration. Unknown keys, `null` for a defaulted field, an overlap that is not

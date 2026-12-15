@@ -23,11 +23,14 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T09:22:06Z'
+  at: '2026-12-15T09:55:52Z'
 verified: []
 ---
 
+
 ## Durable Admission
+
+An explicit Meeting owner prompt uses ordinary Session admission, a stable input ID and a Location check. Mixed meeting speech does not authorize work. Leaving does not interrupt the private engineering Session.[^runtime-doc]
 
 YCoding admits a prompt in one store transaction that appends the durable event `session.input.admitted`, inserts the `session_pending` row and inserts a `session_admission_receipt` row before any model work starts.[^arch-doc] Reusing an input ID returns the first admission, and reuse across YCoding Sessions or input kinds is a conflict.[^arch-doc] A YCoding request that sets `resume: false` admits the input without waking execution.[^arch-doc]
 
@@ -99,6 +102,10 @@ YCoding presents a bounded current view of running shell work to the owning agen
 
 Startup and hourly `session::cleanups::Cleanups` maintenance reclaims expired or orphaned `Roots.data` artifacts (`tasks/`, `tasks/decision-follow/`, `shell/`, `tool-output/`, `snapshot/`, `computer-history/`) using `session_retention.days` (default `7`, strict boundary, operator-owned non-symlink containment checks on `ycoding-blocking`), and limits work per pass. Managed Git worktree removal checks linked metadata, tracked content, ignored files, merge ancestry, activity and references outside the writer. Directory leases exclude removal during Location initialization and Session movement through write settlement. Large reference scans resume across passes. Changed versions, uncertain directory identities or more than 512 distinct directory anchors defer removal. If Git reports a failure, the sweep checks the checkout and its metadata before settling the copy record. Non-force removal never prunes unrelated worktree metadata.[^runtime-doc]
 
+## Conversational Voice
+
+An authenticated conversation binds an ordinary bound root Session or active Project Master, client epoch and utterance to a synthetic runtime input. Core rechecks the Project role and pause state in the admission transaction. Voice cannot activate a Project, address a member directly or grant authority. Cancelling one turn does not pause the Project. Repeated proposals reconcile the same receipt; stopping playback or voice does not cancel work. A named cancellation can withdraw that pending input or interrupt its exact active voice turn. A failed wake stays visible on replay while the input remains pending, without a second admission or wake.[^runtime-doc]
+
 ## Related Concepts
 
 - [Component Architecture and Ownership](./architecture.md)
@@ -108,7 +115,7 @@ Startup and hourly `session::cleanups::Cleanups` maintenance reclaims expired or
 - [Provider Integration and Cache](./provider-integration.md)
 - [Cue and Recall](./cue-recall.md)
 
+[^runtime-doc]: repo:///docs/runtime.md
 [^arch-doc]: repo:///docs/architecture.md
 [^agents]: repo:///AGENTS.md
-[^runtime-doc]: repo:///docs/runtime.md
 [^spec-v2]: repo:///specs/session.md

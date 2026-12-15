@@ -26,6 +26,8 @@ pub type Revision = u64;
 pub enum WorkspaceError {
     #[error("Could not load the conversation: {0}")]
     SnapshotUnavailable(String),
+    #[error("{0}")]
+    Meeting(String),
     #[error("Not sent: {0}")]
     NotSent(&'static str),
     #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
@@ -347,6 +349,7 @@ struct Connection {
     session_cursors: VecDeque<String>,
     project_cursors: VecDeque<String>,
     request: u64,
+    live: [Vec<String>; 2],
     pending: HashSet<(Revision, &'static str, String, String)>,
 }
 
@@ -363,6 +366,7 @@ impl Drop for PendingClaim<'_> {
 
 #[derive(Clone, Default)]
 pub struct Workspace {
+    pub(crate) meeting_window: bool,
     inner: Arc<Mutex<Connection>>,
     default_directory: Option<String>,
     snapshot_cache: ycoding_client::transcript::Cache,
@@ -433,6 +437,7 @@ impl Workspace {
         }
         state.session_cursors.clear();
         state.project_cursors.clear();
+        state.live = Default::default();
         state.revision = revision;
         state.lease = Some(Lease {
             revision,
@@ -456,16 +461,18 @@ impl Workspace {
     }
 
     pub fn set_live_sessions(&self, revision: Revision, sessions: Vec<String>) {
-        let client = {
-            let state = self.lock();
-            state
-                .lease
-                .as_ref()
-                .filter(|lease| lease.revision == revision)
-                .map(|lease| lease.client.clone())
-        };
-        if let Some(client) = client {
-            client.set_live_sessions(sessions);
+        let mut state = self.lock();
+        if let Some(client) = state
+            .lease
+            .as_ref()
+            .filter(|lease| lease.revision == revision)
+            .map(|lease| lease.client.clone())
+        {
+            state.live[usize::from(self.meeting_window)] = sessions;
+            let mut desired: Vec<_> = state.live.iter().flatten().cloned().collect();
+            desired.sort();
+            desired.dedup();
+            client.set_live_sessions(desired);
         }
     }
 
@@ -555,7 +562,6 @@ impl Workspace {
     ) -> Result<Value, WorkspaceError> {
         self.call_payload(lease, name, scope, to_domain(input), mutation, None)
             .await
-            .map(|(value, _)| value)
     }
 
     async fn call_payload(
@@ -566,7 +572,7 @@ impl Workspace {
         input: Domain,
         mutation: bool,
         snapshot: Option<ycoding_client::transcript::Read>,
-    ) -> Result<(Value, bool), WorkspaceError> {
+    ) -> Result<Value, WorkspaceError> {
         let before = if mutation {
             WorkspaceError::NotSent
         } else {
@@ -660,6 +666,20 @@ impl Workspace {
             && result.settlement == descriptor.settlement;
         let success = match result.outcome {
             Some(v5::result::Outcome::Success(success)) => success,
+            Some(v5::result::Outcome::Error(error))
+                if matching && (name.starts_with("meeting.") || name == "session.switchAgent") =>
+            {
+                let payload = domain_json::decode(&error.type_name, &error.payload)
+                    .map_err(|_| after(FAILED))?;
+                let reason = ycoding_client::Error::Server {
+                    type_name: error.type_name,
+                    payload,
+                }
+                .to_string();
+                return Err(WorkspaceError::Meeting(crate::meeting::safe_status(
+                    &reason,
+                )));
+            }
             Some(v5::result::Outcome::Error(error)) if matching && name == "session.snapshot" => {
                 return Err(snapshot_error(error));
             }
@@ -688,7 +708,7 @@ impl Workspace {
                     && name == "dots.thread.respond"
                     && error.type_name == "ycoding.v5.ConflictError" =>
             {
-                return Ok((json!({"data":{"outcome":"stale"}}), false));
+                return Ok(json!({"data":{"outcome":"stale"}}));
             }
             _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
@@ -709,17 +729,17 @@ impl Workspace {
                     after("The backend returned invalid workspace data.")
                 }
             })?;
-        let (data, conditional) = match snapshot {
+        let data = match snapshot {
             Some(snapshot) => snapshot
-                .resolve_with_status(data)
+                .resolve(data)
                 .map_err(|_| after("The backend returned an invalid conditional transcript."))?,
-            None => (data, false),
+            None => data,
         };
         let data = from_domain(data);
         if self.revision() != Some(lease.revision) {
             return Err(after(CHANGED));
         }
-        Ok((data, conditional))
+        Ok(data)
     }
 
     pub async fn sessions(
@@ -889,8 +909,14 @@ impl Workspace {
     ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
-        let (value, _) = self.snapshot_page(&lease, id, before, None).await?;
-        let page = transcript_paging::Page::parse(&value, id)?;
+        let value = self.snapshot_page(&lease, id, before, None).await?;
+        let mut page = transcript_paging::Page::parse(&value, id)?;
+        if let Some((origin, epoch)) = lease.client.snapshot_source() {
+            if page.epoch != epoch {
+                return Err(INVALID_DATA);
+            }
+            page.origin = Some(origin.clone());
+        }
         Ok(lease.at(SessionData {
             session_id: id.into(),
             data: Self::project_transcript(page)?,
@@ -903,7 +929,7 @@ impl Workspace {
         id: &str,
         before: Option<&str>,
         known_head: Option<&str>,
-    ) -> Result<(Value, bool), WorkspaceError> {
+    ) -> Result<Value, WorkspaceError> {
         let mut query = json!({"limit":100});
         if let Some(before) = before {
             query["before"] = json!(before);
@@ -920,7 +946,7 @@ impl Workspace {
             Some(snapshot) => snapshot.request(input).map_err(|_| INVALID_DATA)?,
             None => input,
         };
-        let (mut value, conditional) = match self
+        let mut value = match self
             .call_payload(
                 lease,
                 "session.snapshot",
@@ -936,22 +962,17 @@ impl Workspace {
                 if let Some(before) = before {
                     query["before"] = json!(before);
                 }
-                let page = self
-                    .read(
-                        lease,
-                        "session.snapshot",
-                        session_scope(id),
-                        json!({"params":{"sessionID":id},"query":query}),
-                    )
-                    .await?;
-                (page, false)
+                self.read(
+                    lease,
+                    "session.snapshot",
+                    session_scope(id),
+                    json!({"params":{"sessionID":id},"query":query}),
+                )
+                .await?
             }
             outcome => outcome?,
         };
-        Ok((
-            value.get_mut("data").ok_or(INVALID_DATA)?.take(),
-            conditional,
-        ))
+        Ok(value.get_mut("data").ok_or(INVALID_DATA)?.take())
     }
 
     pub(crate) async fn transcript_head(
@@ -959,39 +980,33 @@ impl Workspace {
         lease: &Lease,
         id: &str,
         known_head: Option<&str>,
-        coverage: Option<ycoding_client::transcript::Coverage>,
+        coverage: Option<&transcript_paging::Coverage>,
     ) -> Result<(SessionRecord, transcript_paging::Page), WorkspaceError> {
         validate_session(id)?;
-        let (mut value, conditional) = self.snapshot_page(lease, id, None, known_head).await?;
-        let recovered_older = match coverage {
-            Some(coverage) if conditional => Some(
-                coverage
-                    .refresh(
-                        &mut value,
-                        async |before| {
-                            Ok(self.snapshot_page(lease, id, Some(&before), None).await?.0)
-                        },
-                        || INVALID_DATA,
-                    )
-                    .await?,
-            ),
-            _ if conditional => Some(0),
-            _ => None,
-        };
+        let mut value = self.snapshot_page(lease, id, None, known_head).await?;
+        let source = lease.client.snapshot_source();
+        if let Some((origin, epoch)) = source
+            && let Some(coverage) = coverage.filter(|entry| entry.matches(origin, id, epoch))
+        {
+            coverage
+                .recover(&mut value, async |before| {
+                    self.snapshot_page(lease, id, Some(&before), None).await
+                })
+                .await?;
+        }
         let mut page = transcript_paging::Page::parse(&value, id)?;
-        page.recovered = conditional;
-        page.older_rows = recovered_older.unwrap_or_default();
-        if let Some((origin, epoch)) = lease.client.snapshot_head_source() {
+        if let Some((origin, epoch)) = source {
             if page.epoch != epoch {
                 return Err(INVALID_DATA);
             }
-            if let Some(head) = &mut page.head {
-                if head.unchanged && known_head != Some(head.token.as_str()) {
-                    return Err(INVALID_DATA);
-                }
-                if known_head.is_some() {
-                    head.origin = Some(origin.clone());
-                }
+            page.origin = Some(origin.clone());
+            if page.is_unchanged()
+                && page.head.as_ref().map(|head| head.token.as_str()) != known_head
+            {
+                return Err(INVALID_DATA);
+            }
+            if known_head.is_none() {
+                page.head = None;
             }
         } else if page.is_unchanged() {
             return Err(INVALID_DATA);
@@ -1035,12 +1050,19 @@ impl Workspace {
                 "assistant" => {
                     let mut parts = Vec::new();
                     let mut text_parts = Vec::new();
+                    let completed = message["time"]["completed"].as_u64();
+                    let error = message.get("error").filter(|error| !error.is_null());
+                    let reply = |text| MessagePart::Reply {
+                        text,
+                        completed,
+                        failed: error.is_some(),
+                    };
                     for item in array(field(message, "content")?)? {
                         match text(item, "type")? {
                             "text" => {
                                 let value = text(item, "text")?.to_owned();
                                 text_parts.push(value.clone());
-                                parts.push(MessagePart::Text(value));
+                                parts.push(reply(value));
                             }
                             "reasoning" => {
                                 parts.push(MessagePart::Reasoning(crate::ui::ReasoningPart {
@@ -1159,24 +1181,20 @@ impl Workspace {
                     {
                         model_usage.push((created, choice));
                     }
+                    if let Some(error) = error
+                        && text_parts.iter().all(|text| text.trim().is_empty())
+                    {
+                        let reason = error["message"]
+                            .as_str()
+                            .or_else(|| error.as_str())
+                            .filter(|msg| !msg.trim().is_empty())
+                            .unwrap_or("Assistant response failed");
+                        let label = format!("Error: {}", crate::view::safe_text(reason));
+                        text_parts.push(label.clone());
+                        parts.push(reply(label));
+                    }
                     if parts.is_empty() {
-                        if let Some(error) = message.get("error").and_then(|value| match value {
-                            Value::Object(map) => map
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .map(crate::view::safe_text)
-                                .filter(|msg| !msg.trim().is_empty()),
-                            Value::String(msg) if !msg.trim().is_empty() => {
-                                Some(crate::view::safe_text(msg))
-                            }
-                            _ => None,
-                        }) {
-                            let label = format!("Error: {error}");
-                            text_parts.push(label.clone());
-                            parts.push(MessagePart::Text(label));
-                        } else {
-                            continue;
-                        }
+                        continue;
                     }
                     (
                         text(message, "agent")?.to_owned(),
@@ -1538,7 +1556,7 @@ impl Workspace {
                 ("last", Domain::Bool(last)),
                 ("data", Domain::Bytes(bytes.to_vec())),
             ]);
-            let (result, _) = crate::runtime::timeout(
+            let result = crate::runtime::timeout(
                 std::time::Duration::from_secs(15),
                 self.call_payload(
                     lease,
@@ -3353,6 +3371,7 @@ pub(crate) fn display_tool_input(name: &str, input: &Value) -> String {
     {
         fields.remove("description");
         fields.remove("commandPreview");
+        fields.remove("workdir");
         let command = input["command"].as_str().unwrap_or_default().trim_start();
         let command = command
             .strip_prefix("cd ")

@@ -19,6 +19,7 @@ Core resolves the model, credential and account and drives the Step loop (`apps/
 | `src/anthropic.rs`, `src/claude_code.rs` | Anthropic Messages and the Claude Code identity. |
 | `src/gemini*.rs`, `src/google*.rs` | Gemini, Google Interactions and Google Images routes. |
 | `src/framing.rs`, `src/websocket.rs` | SSE framing and `compio-ws` WebSocket actors. |
+| `src/voice.rs`, `src/voice/` | Full-duplex conversational audio, native Gemini Live and OpenAI Realtime WebSockets, and typed tool proposals and results. `voice/live.rs` adapts the same protocols to tool-free Meeting audio, not Session commands. |
 | `tests/` | One target per file, offline loopback stand-ins, fixtures under `tests/fixtures/`. |
 
 ## Rules
@@ -26,6 +27,7 @@ Core resolves the model, credential and account and drives the Step loop (`apps/
 - The only workspace dependency is `ycoding-schema` (`python3 script/rust-workspace-check.py` enforces it). Async I/O uses `compio`, `cyper`, `compio-ws`, and runtime-neutral sync primitives (`futures-channel`, `maitake-sync`, `async-channel`), with no direct `tokio` or `reqwest` dependencies.
 - A route reads no ambient configuration or environment variables; callers pass `auth::Credential`, base URL and defaults. Resolution order is route defaults, model defaults, request overrides, and protocol-owned body fields cannot be overlaid.
 - A physical attempt is one `Executor::stream` call and reports attempt `1`. SSE retry directives and failed body reads do not reconnect; Core owns retries and Step settlement. An interrupted, truncated or refused turn must not release a local tool call.
+- `voice::connect` is a separate, explicitly configured conversation socket. Do not turn it into a Step, a dictation route, a tool executor, or a retry/resumption path. Never persist or log voice payloads or raw provider errors. Verify both native paths with `cargo test --locked -p ycoding-ai --test voice_contract --test voice_gemini --test voice_openai`.
 - Prefix stability is a wire invariant. On the same model, account and instruction epoch, a later request keeps earlier serialized input, system instructions, tool definitions and cache key unchanged. Codex HTTP turn state is keyed by cache key, account and the last of `Request::current_input_ids` (the latest actual user prompt, set by the runner); a request without one neither stores nor sends turn state. [Provider efficiency](../../docs/provider-efficiency.md) lists per-route placement.
 - Root [provider rules](../../AGENTS.md#providers-and-usage) apply here: native-client identity stays in its provider module, and absent telemetry stays absent.
 
@@ -46,6 +48,8 @@ cargo test --locked --release -p ycoding-ai --test openai_codex --test cache_and
 
 ```sh
 cargo test --locked -p ycoding-ai --test <file>   # openai_providers, claude_code, gemini, images, http_transport, websocket_transport ...
+cargo test --locked -p ycoding-ai --test live --test voice_contract --test voice_gemini --test voice_openai
+cargo test --locked -p ycoding-core --lib meeting::participant::tests::participant_paces_public_voice_and_keeps_work_and_reconnects_private -- --exact
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-ai --all-targets -- -D warnings
 python3 script/rust-workspace-check.py   # only when dependencies or test layout change

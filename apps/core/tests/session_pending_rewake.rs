@@ -136,7 +136,11 @@ async fn pre_promotion_failure_reschedules_a_bounded_successor_drain() {
     let request = input("ses_two", "accepted_after_shutdown", 40);
     let result = execution.prompt(request.clone(), None).await;
     let admitted = service.pending(&request.id).unwrap().unwrap();
-    let receipt = result.unwrap();
+    assert!(matches!(result, Err(Error::Closed)));
+    let receipt = service
+        .admission(&two, &request.id, "user")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (
             &receipt.id,
@@ -155,6 +159,13 @@ async fn pre_promotion_failure_reschedules_a_bounded_successor_drain() {
             admitted.time_created,
         )
     );
-    assert_eq!(execution.prompt(request, None).await.unwrap(), receipt);
+    assert!(matches!(
+        execution.prompt(request.clone(), None).await,
+        Err(Error::Closed)
+    ));
+    assert_eq!(
+        execution.prompt(request, Some(false)).await.unwrap(),
+        receipt
+    );
     assert_eq!(service.pending_list(&two).unwrap().len(), 2);
 }

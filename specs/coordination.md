@@ -40,6 +40,8 @@ Use `ycoding api coordination.list` to find a Project and `ycoding api coordinat
 
 A human user message in the Master chat activates the Project. Interrupting the Master, including while idle, pauses it. That pause persists across Master replacement and backend restarts as `pausedReason` `interrupted`; every other Project is active after a restart. Activation clears `pausedReason`. Newly created inactive Projects omit it.
 
+[Conversational voice](../docs/runtime.md#conversational-voice) can target an active Master, never a member or child. Synthetic voice proposals neither activate a Project nor count as human input. A change of Master or a pause before admission refuses the proposal. Cancelling the exact voice turn supersedes that work; it is not a user interruption of the entire Master Session and does not pause the Project.
+
 While inactive, `send` fails with `Project is inactive; send a message in the master chat to resume`; `answer`, `escalate`, and `interrupt` remain available. Routine notifications remain pending in the recorded owner's chat without starting an execution; failures, decision requests, and escalations still wake their receiver under the owner wake conditions in Member notifications. There are no separate arm, stop, complete, lease, or dispatch-queue controls.
 
 ## Master tool: `project`

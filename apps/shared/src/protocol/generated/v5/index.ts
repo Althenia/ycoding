@@ -3,12 +3,14 @@ export * from "./ycoding/v5/coordination_pb.js"
 export * from "./ycoding/v5/events_pb.js"
 export * from "./ycoding/v5/foundation_pb.js"
 export * from "./ycoding/v5/index_pb.js"
+export * from "./ycoding/v5/meeting_pb.js"
 export * from "./ycoding/v5/native_mcp_pb.js"
 export * from "./ycoding/v5/operations_pb.js"
 export * from "./ycoding/v5/platform_pb.js"
 export * from "./ycoding/v5/resources_pb.js"
 export * from "./ycoding/v5/session_pb.js"
 export * from "./ycoding/v5/shared_pb.js"
+export * from "./ycoding/v5/voice_pb.js"
 export { CONTRACT_DIGEST } from "./contract.js"
 export { operations, operationIDsByRole } from "./operations.js"
 export { publicEvents } from "./events.js"
@@ -1710,6 +1712,24 @@ import {
   Coordination_BoardHandoffSchema,
   Coordination_Board_reviewsSchema,
   Coordination_BoardReviewSchema,
+  coordination_continuity_Request_paramsSchema,
+  coordination_continuity_RequestSchema,
+  coordination_continuity_ResultSchema,
+  Coordination_ContinuitySchema,
+  Coordination_Continuity_outcomesSchema,
+  Coordination_ContinuityOutcomeSchema,
+  Coordination_ContinuityOutcome_dependsOnTaskIDsSchema,
+  Coordination_Continuity_workersSchema,
+  Coordination_ContinuityWorkerSchema,
+  Coordination_Continuity_decisionsSchema,
+  Coordination_ContinuityDecisionSchema,
+  coordination_member_execution_Request_paramsSchema,
+  Coordination_MemberExecutionInputSchema,
+  coordination_member_execution_RequestSchema,
+  coordination_member_execution_ReplySchema,
+  Coordination_MemberExecutionResultSchema,
+  Coordination_MemberExecutionResult_membersSchema,
+  Coordination_MemberExecutionSchema,
 } from "./ycoding/v5/coordination_pb.js"
 import {
   PublicEvent_models_dev_refreshedSchema,
@@ -2032,6 +2052,23 @@ import {
   IndexUnsubscribeRequestSchema,
   IndexUnsubscribeResultSchema,
 } from "./ycoding/v5/index_pb.js"
+import {
+  MeetingCapabilitiesRequestSchema,
+  MeetingStartRequestSchema,
+  MeetingJoinRequestSchema,
+  MeetingSnapshotRequestSchema,
+  MeetingControlRequestSchema,
+  MeetingPromptRequestSchema,
+  MeetingSpeakRequestSchema,
+  MeetingLeaveRequestSchema,
+  MeetingIntelligenceRequestSchema,
+  MeetingCapabilitiesSchema,
+  MeetingSnapshotSchema,
+  MeetingSegmentSchema,
+  MeetingFindingSchema,
+  MeetingProposalSchema,
+  MeetingIntelligenceSchema,
+} from "./ycoding/v5/meeting_pb.js"
 import {
   NativeMcpTargetSchema,
   native_mcp_list_RequestSchema,
@@ -2866,6 +2903,7 @@ import {
   FrontendPackageAssetsSchema,
   frontendPackage_resolve_ResultSchema,
 } from "./ycoding/v5/resources_pb.js"
+import { VoiceStartSchema, VoiceAudioSchema, VoiceInterruptSchema, VoicePacketSchema } from "./ycoding/v5/voice_pb.js"
 export const schemas: DescMessage[] = []
 schemas.push(
   EmptySchema,
@@ -4554,6 +4592,24 @@ schemas.push(
   Coordination_BoardHandoffSchema,
   Coordination_Board_reviewsSchema,
   Coordination_BoardReviewSchema,
+  coordination_continuity_Request_paramsSchema,
+  coordination_continuity_RequestSchema,
+  coordination_continuity_ResultSchema,
+  Coordination_ContinuitySchema,
+  Coordination_Continuity_outcomesSchema,
+  Coordination_ContinuityOutcomeSchema,
+  Coordination_ContinuityOutcome_dependsOnTaskIDsSchema,
+  Coordination_Continuity_workersSchema,
+  Coordination_ContinuityWorkerSchema,
+  Coordination_Continuity_decisionsSchema,
+  Coordination_ContinuityDecisionSchema,
+  coordination_member_execution_Request_paramsSchema,
+  Coordination_MemberExecutionInputSchema,
+  coordination_member_execution_RequestSchema,
+  coordination_member_execution_ReplySchema,
+  Coordination_MemberExecutionResultSchema,
+  Coordination_MemberExecutionResult_membersSchema,
+  Coordination_MemberExecutionSchema,
   PublicEvent_models_dev_refreshedSchema,
   PublicEvent_models_dev_refreshed_metadataSchema,
   PublicEvent_models_dev_refreshed_metadataEntrySchema,
@@ -4871,6 +4927,21 @@ schemas.push(
   IndexSubscribeResultSchema,
   IndexUnsubscribeRequestSchema,
   IndexUnsubscribeResultSchema,
+  MeetingCapabilitiesRequestSchema,
+  MeetingStartRequestSchema,
+  MeetingJoinRequestSchema,
+  MeetingSnapshotRequestSchema,
+  MeetingControlRequestSchema,
+  MeetingPromptRequestSchema,
+  MeetingSpeakRequestSchema,
+  MeetingLeaveRequestSchema,
+  MeetingIntelligenceRequestSchema,
+  MeetingCapabilitiesSchema,
+  MeetingSnapshotSchema,
+  MeetingSegmentSchema,
+  MeetingFindingSchema,
+  MeetingProposalSchema,
+  MeetingIntelligenceSchema,
   NativeMcpTargetSchema,
   native_mcp_list_RequestSchema,
   native_mcp_list_ResultSchema,
@@ -5699,4 +5770,8 @@ schemas.push(
   FrontendPackageDescriptorSchema,
   FrontendPackageAssetsSchema,
   frontendPackage_resolve_ResultSchema,
+  VoiceStartSchema,
+  VoiceAudioSchema,
+  VoiceInterruptSchema,
+  VoicePacketSchema,
 )

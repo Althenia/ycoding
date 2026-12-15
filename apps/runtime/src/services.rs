@@ -30,6 +30,7 @@ pub struct Identity {
 
 #[derive(Clone)]
 pub struct Core {
+    pub(crate) voice_media: Arc<crate::voice_media::Registry>,
     pub(crate) goal_workers: Arc<crate::session_autonomy::Workers>,
     pub generation: ycoding_core::generation_activity::Service,
     pub usage_dashboard: Option<ycoding_core::usage_dashboard::Service>,
@@ -216,6 +217,7 @@ impl Core {
             maintenance: None,
             state,
             goal_workers: Default::default(),
+            voice_media: Default::default(),
             shutdown: Arc::new(crate::production::Shutdown::default()),
             lifetime: None,
         }

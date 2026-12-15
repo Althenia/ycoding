@@ -10,7 +10,7 @@ use ycoding_core::exec::timeout;
 use ycoding_core::{
     resources::{catalog::models_dev, config},
     ycoding_schema::{session, session_message},
-    ycoding_store::{Metadata, Options, Store, session::SessionTable},
+    ycoding_store::{Metadata, Options, Store},
 };
 use ycoding_protocol::{connection::Budgets, v5};
 use ycoding_runtime::{Core, Identity, LocalAuth, Production, Services};
@@ -65,6 +65,8 @@ async fn flow(host: &production_owner::Host) {
             .unwrap()
             .as_nanos()
     ));
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     let roots = config::Roots::development(&root).unwrap();
     roots.initialize().unwrap();
     let directory = root.join("project");
@@ -129,42 +131,11 @@ async fn flow(host: &production_owner::Host) {
             Metadata::new([9; 16], 1),
         )
         .unwrap(),
-        None,
+        Some(&root),
     );
-    let path = directory.to_str().unwrap().to_owned();
-    store
-        .submit(move |tx| {
-            ycoding_core::ycoding_store::project::ProjectTable::insert(
-                tx,
-                &ycoding_core::ycoding_store::project::Project {
-                    id: "prj_wake".into(),
-                    worktree: path.clone().into(),
-                    vcs: None,
-                    name: None,
-                    icon_url: None,
-                    icon_url_override: None,
-                    icon_color: None,
-                    time_created: 1,
-                    time_updated: 1,
-                    time_initialized: None,
-                    sandboxes: vec![],
-                    commands: None,
-                },
-            )?;
-            let mut row = support::record("ses_wake");
-            row.project_id = "prj_wake".into();
-            row.directory = path.into();
-            row.time_created = 10;
-            row.time_updated = 10;
-            SessionTable::insert(tx, &row)
-        })
-        .unwrap()
-        .await
-        .unwrap();
-
     let core = Core::production(
         &host.owner,
-        store.clone(),
+        store,
         Production {
             analytics: roots.data.join("analytics"),
             configuration: config::LoadOptions {
@@ -207,6 +178,20 @@ async fn flow(host: &production_owner::Host) {
     let session_id = session::Id::new("ses_wake").unwrap();
     let scope = support::session_scope("ses_wake");
 
+    let created: v5::SessionCreateResult = ask(
+        &mut client,
+        "session.create",
+        support::wire::location_scope(&directory.to_string_lossy()),
+        v5::SessionCreateRequest {
+            payload: v5::SessionCreateRequestPayload {
+                id: Some(support::text("ses_wake")),
+                title: Some(support::text("Title of ses_wake")),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    assert_eq!(support::units(&created.data.id), "ses_wake");
     let mcp_list: v5::McpListResult = ask(
         &mut client,
         "mcp.list",

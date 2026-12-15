@@ -265,7 +265,7 @@ test("navigation pushes Session and landing query state, replaces on request, an
       })(record["back"]),
     }
   })
-  expect(result.pushed).toEqual({ added: 1, pathname: "/docs", search: {}, view: "/docs" })
+  expect(result.pushed).toEqual({ added: 1, pathname: "/remote/settings", search: {}, view: "/remote/settings" })
   expect(result.landing).toMatchObject({
     added: 2,
     pathname: "/remote",
@@ -319,7 +319,7 @@ test("legacy workspace navigation uses canonical URLs and replacement", async ()
     await waitFor(tab, `window.routerProbe !== undefined`)
     const result = await tab.evaluate(`window.routerProbe.browserHistory('/remote/rust/usage?device_id=dev_1')`)
     expect(result).toMatchObject({
-      pushed: { added: 1, pathname: "/docs", view: "/docs" },
+      pushed: { added: 1, pathname: "/remote/settings", view: "/remote/settings" },
       landing: { added: 2, pathname: "/remote", view: "/remote" },
       selected: { added: 3, pathname: "/remote/session", view: "/remote/session", search: { session_id: "ses_1", device_id: "dev_studio" } },
       replaced: { added: 3, pathname: "/remote/sessions", view: "/remote/sessions" },
@@ -338,7 +338,7 @@ test("legacy deep links replace history and preserve search and hash", async () 
     const result = await tab.evaluate(`(async () => {
       history.replaceState(null, '', '/remote/rust/session?session_id=ses_1&device_id=dev_1#panel');
       const before = history.length;
-      const result = await window.routerProbe.browserHistory();
+      const result = await window.routerProbe.browserHistory(location.pathname + location.search + location.hash);
       return { result, before };
     })()`)
     expect(result).toMatchObject({ result: { initial: { pathname: "/remote/session", search: "?session_id=ses_1&device_id=dev_1", hash: "#panel", added: 0 }, landing: { pathname: "/remote" }, selected: { pathname: "/remote/session" } } })

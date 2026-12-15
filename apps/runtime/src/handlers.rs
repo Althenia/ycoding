@@ -47,6 +47,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     crate::config_ops::register(&mut dispatcher)?;
     crate::coordination::register(&mut dispatcher)?;
     crate::interaction::register(&mut dispatcher)?;
+    crate::meeting::register(&mut dispatcher)?;
     dispatcher.handle("telemetry.append", crate::telemetry::append)?;
     dispatcher.handle("monitoring.get", crate::monitoring::get)?;
     dispatcher.handle("telemetry.list", crate::telemetry::list)?;

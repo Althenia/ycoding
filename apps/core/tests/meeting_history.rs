@@ -109,8 +109,9 @@ async fn meeting_history_is_registered_through_the_core_registry_and_reads_retai
     let registration = history::register(&registry, database.clone()).unwrap();
 
     let definitions = registry.materialize(&[]).definitions;
-    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions.len(), 2);
     assert_eq!(definitions[0].name.as_str(), Some(history::NAME));
+    assert_eq!(definitions[1].name.as_str(), Some("execute"));
     assert!(
         definitions[0]
             .description
@@ -171,8 +172,15 @@ async fn the_service_registers_the_tool_and_disposes_it_on_shutdown() {
     let service = MeetingService::start(options).await.unwrap();
     let registry = registry(&root);
     service.register_history(&registry).unwrap();
-    assert_eq!(registry.materialize(&[]).definitions.len(), 1);
+    let check_history = || {
+        let definitions = registry.materialize(&[]).definitions;
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions[0].name.as_str(), Some(history::NAME));
+        assert_eq!(definitions[1].name.as_str(), Some("execute"));
+    };
+    check_history();
     assert!(service.register_history(&registry).is_ok());
+    check_history();
     ycoding_core::exec::timeout(Duration::from_secs(20), service.shutdown())
         .await
         .expect("shutdown exceeded 20 seconds")

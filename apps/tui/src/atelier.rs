@@ -791,6 +791,14 @@ pub(crate) fn footer(
         items.extend(status_items(app));
         items
     };
+    if app.id.is_some()
+        && let Some((label, fg)) = app.voice.footer()
+    {
+        left.insert(
+            0,
+            vec![seg(label, ink(fg), Some(Intent::Run(Command::Voice)))],
+        );
+    }
     let mut right = status_keys(app);
     let span = |items: &[Vec<Seg>]| {
         items.iter().map(|item| measure(item)).sum::<usize>()
@@ -1027,11 +1035,20 @@ pub(crate) fn composer(
             })
             .unwrap_or_default()
     };
-    let mut segs = vec![seg(
-        " ".repeat(width.saturating_sub(TEXT_COLUMN + 1 + measure(&right))),
+    let available = width.saturating_sub(TEXT_COLUMN + 1 + measure(&right));
+    let mut segs = Vec::new();
+    if let Some(label) = crate::meeting::chat_label(app) {
+        segs.push(seg(
+            terminal::trim_cells(&format!("  {label}"), available),
+            style(INFO, RAISED, true),
+            Some(Intent::Run(Command::Meetings)),
+        ));
+    }
+    segs.push(seg(
+        " ".repeat(available.saturating_sub(measure(&segs))),
         fill,
         None,
-    )];
+    ));
     segs.extend(right);
     let cells = lay(segs, 2, row, &mut spots);
     let mut line = vec![

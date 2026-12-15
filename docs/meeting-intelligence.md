@@ -1,6 +1,6 @@
 # Meeting intelligence
 
-The `ycoding` executable built from this workspace has no `meeting` command, and the terminal interface has no `/meeting` commands. Meeting runs inside the runtime: `ycoding-runtime serve --meeting` starts one Meeting service for each Location the server composes (`apps/runtime/src/launch.rs:52`, `apps/runtime/src/production/meeting.rs`). Each service serves a live page over a loopback bridge, runs the speech worker, analyzes the transcript through a tool-free Session, and stores meetings in its own store. See [configuration](./configuration.md), [runtime](./runtime.md), and [repository resources](./repository-resources.md).
+Meeting runs inside the runtime: `ycoding-runtime serve --meeting` starts one Meeting service for each Location the server composes (`apps/runtime/src/launch.rs:52`, `apps/runtime/src/production/meeting.rs`). Each service serves a live page over a loopback bridge, runs the speech worker, analyzes the transcript through a tool-free Session, and stores meetings in its own store. See [configuration](./configuration.md), [runtime](./runtime.md), and [repository resources](./repository-resources.md).
 
 The Rust implementation lives in `apps/core/src/meeting`. The live page assets (`extensions/meeting/view`) and the Python speech worker (`extensions/meeting/python/worker.py`) are embedded in the runtime at build time (`apps/core/src/meeting/assets.rs:1`, `apps/core/src/meeting/transcription.rs:14`). The TypeScript sources elsewhere in `extensions/meeting` (`src/plugin.ts`, `src/tui.tsx`) are not part of the native runtime.
 
@@ -16,9 +16,54 @@ ycoding-runtime serve --meeting
 
 Speech recognition needs a Python executable with `torch`, `transformers`, `numpy` and `huggingface_hub`. The runtime starts the executable named by `transcription.pythonExecutable` (default `python3`) with the embedded worker source passed through `-c`, and it installs no packages (`apps/core/src/meeting/config.rs:287`, `apps/core/src/meeting/transcription.rs:606`). The default model is `biodatlab/whisper-th-large-v3-combined`; `openai/whisper-large-v3` is the other registered Hugging Face model (`apps/core/src/meeting/config.rs:5`, `apps/core/src/meeting/transcription.rs:40`). Model weights download only through the `model-install` control action with `authorized: true`; plugin startup downloads nothing (`apps/core/src/meeting/runtime.rs:341`). Weights live in `transcription.cacheDir`, which defaults to `HF_HUB_CACHE` or `~/.cache/huggingface/hub` (`apps/core/src/meeting/config.rs:536`).
 
-### `ycoding meeting`
+## Google Meet participant
 
-The `ycoding` executable has no `meeting` command, so a meeting is armed and its page address obtained through the bridge below.
+Use this path for a **separate visible participant**, not for capturing a tab. The host sees `YCoding AI (bot)` and can deny admission or remove it. The runtime does not drive your browser or sign into your Google account. The participant is independent of the local Whisper worker and does not require downloading its weights.
+
+### Private deployment
+
+1. Operate a separate, isolated, self-hosted Attendee-compatible service that implements [CreateBotRequest](https://docs.attendee.dev/api-reference/models/CreateBotRequest) and [realtime audio](https://docs.attendee.dev/guides/realtimeaudio), including mixed input, bot audio output, deduplication lookup and automatic leave. Attendee is not bundled. Check its license and your meeting and provider policies. Use a dedicated project and ephemeral bot environment, without personal profiles, source mounts, runtime credentials, model keys or access to the runtime control plane. Restrict management to a private network. Disable media/debug retention and redact callback paths, headers and audio from logs at every hop.
+2. Forward the private bot API over a trusted local tunnel to a numeric loopback HTTP origin. The runtime adds `/api/v1/bots`; do not include that path in the origin. Provide a separate private TLS WebSocket reverse proxy from the bot network to `127.0.0.1:8788` on the runtime host. Preserve the incoming Host and complete path (including the per-attempt authentication suffix), allow WebSocket upgrades without an Origin, and restrict ingress to the connector. Do not expose the Meeting page bridge. Allocate a distinct callback port and matching proxy route for each concurrent Location.
+3. Save an **API-key** profile for `openai` or `google` using the normal runtime credential service. Use a non-sensitive profile label, not an email, key, account ID or credential ID. Confirm the live model and voice are available for that API account. Subscription OAuth, environment variables and the private engineering model do not supply the live key. A profile replacement invalidates the existing binding on reconnect.
+4. In the owner-only [Meeting directory](#persistence-privacy-and-recovery) for this Location, provision two regular, non-symlink files, mode `0600` on Unix. `attendee.token` holds **only** the private bot API token, without the `Token ` prefix. `participant.json` is the following non-secret configuration. Neither file belongs in a checkout, `ycoding.json`, a client or a prompt. Restrict access with equivalent owner-only ACLs on other systems. Configuration is read when the runtime creates the Location's Meeting service.
+
+```json
+{
+  "attendeeUrl": "http://127.0.0.1:8080",
+  "callbackUrl": "wss://audio.example.test/meet",
+  "callbackPort": 8788,
+  "liveProvider": "openai",
+  "liveModel": "gpt-realtime",
+  "liveProfile": "meeting-voice",
+  "voice": "marin"
+}
+```
+
+Replace the example origins and label. `callbackPort` is optional (default 8788); other fields are required. `meeting.capabilities.enabled` indicates that the Location service started; `configured` means the local participant files validated, not that a provider or bot was contacted. The runtime checks the selected key profile before starting a bot. An absent or invalid setup does not disable private Session work or tab capture.
+
+For Gemini Live, set `liveProvider` to `google`, `liveModel` to `gemini-2.5-flash-native-audio-preview-12-2025` (or another available native-audio Live model), and `voice` to `Kore` with a matching Google API-key profile. Gemini receives 16 kHz PCM and uses input audio transcription. For OpenAI Realtime, verify access to `gpt-4o-mini-transcribe` as well as the selected realtime model. The runtime resamples input to 24 kHz, uses server voice detection and requests a response after the committed input has a final transcript. Both paths require 24 kHz mono PCM16 output and a working outbound TLS WebSocket connection. The client cannot set a provider endpoint.
+
+### Joining and operating
+
+Choose **New Meeting** from the Desktop or terminal command palette, or from the Web workspace. Choose the private engineering model independently of the live voice. Check the workspace, enter the Meet code or link and choose **Join** once. Opening setup or starting a private Session does not join. With valid settings, Join immediately requests admission through the self-hosted connector. Wait for the host to admit the visible bot and the status to reach `listening`. If you only want notes, leave speaking disabled. Use the ordinary chat composer for private work, the separate speech control for reviewed public text, and **Leave** to end participation without stopping private work.
+
+Use the [v5 Meeting operations](../specs/wire-operation-inventory.md#meeting-participant). Start creates a private, bound engineering Session and a distinct tool-free analysis Session. Select the engineering agent with `session.switchAgent` on the returned `session_id` before prompting. Use `session.switchModel` for private model changes. Live provider, voice, model and profile are selected at start, independently. `meeting.join` accepts a lowercase `abc-defg-hij` code or exactly `https://meet.google.com/abc-defg-hij`, not an invitation containing extra parameters. Google Meet and the host still control admission. After admission the selected live provider receives mixed meeting audio; analysis may send finalized text and bounded knowledge context to the configured analysis provider. Do not join if either is inappropriate.
+
+Speaking must be enabled separately. `listen` and `private` suppress all room playback; the private Session remains available in every mode. `when-addressed` (default) holds up to two seconds of generated audio pending a finalized address containing “YCoding” or “Y Coding” among the first six words. An absent, late or unrecognized address may produce no reply. `active` allows conversational responses without the name. Mixed audio does not authenticate a speaker. Mute suppresses playback, not cloud capture; leave to stop capture. Interrupt, mute and policy changes discard queued speech. Already transmitted sound cannot be recalled. Only `meeting.speak` with reviewed public text can explicitly disclose an owner-selected statement. The voice model generates the audio, so delivery and verbatim wording are not guaranteed. Never paste secrets into a disclosure.
+
+`meeting.prompt` admits the owner's private request to the regular Session runner. Transcript context is optional and treated as untrusted evidence, not authority. Results, tools, approvals, plugins, MCP, skills and child Sessions use normal Session events, permissions, guardrails and deny ceilings. Neither room audio nor provider output submits work, answers reviews or approves knowledge writes. The public voice context receives no private prompts, Session history, retrieved knowledge or work results. Leaving does not cancel an admitted task. Use ordinary Session controls to monitor or interrupt it.
+
+### Limits and recovery
+
+One current participant per Location. Use a unique request ID per mutation and the same ID on retries. Start reserves its request and private Session ID before creating either Session. If interrupted, a retry can return a conflict rather than creating another Session. Check the retained Sessions before making a new request. Reconnect by reading `meeting.snapshot` and `meeting.intelligence`, then resynchronize the private Session; do not replay speech. Use the participant's Leave control even if you have not joined. Tab controls cannot stop or delete a participant while it is starting, ready or connected.
+
+Admission requires both a joined bot and an authenticated audio connection. The runtime requests no recording (`format: none`), debug recording or connector transcription. The connector must independently enforce a 3,600-second maximum lifetime, 120-second host and lobby limits and 60 seconds alone. A denial is terminal. Leave uses HTTP independently of audio. If creation or departure is uncertain, have the host remove the bot and check the private service. A new start checks the original attempt by deduplication key without creating a bot. Only a matching terminal record clears the outstanding attempt. A missing record, a nonterminal state or an unreachable service blocks replacement even after a runtime restart. Keep the original connector origin and its terminal record available for this check.
+
+Audio stays in bounded volatile queues (16 kHz mono PCM16 in, 24 kHz out; playback paced in 20 ms frames). Full upstream queues can drop input; `dropped_audio_ms` tracks drops at the coordinator. `latency_ms` measures the interval from speech onset or explicit request dispatch to the first audio queued, not end-to-end network latency. Overflow or transport failure can terminate participation. Live provider reconnect uses at most two retries without replaying old sound or the reviewed statement. The participant cannot resume across a runtime restart. Retained evidence and regular Sessions survive independently; joining again requires another intentional Join action. No raw audio is stored by YCoding. Verify retention separately with the self-hosted service and cloud providers.
+
+## Tab capture controller
+
+The separate local tab-capture path uses the bridge below.
 
 The service publishes `bridge.json` in its meeting directory with the bridge `url`, the controller `token` and the runtime `pid`, and removes it on shutdown (`apps/core/src/meeting/discovery.rs:7`, `apps/core/src/meeting/service.rs:305`). A client posts JSON to `<url>/control` with `Authorization: Bearer <token>`. `/control` rejects any request that carries an `Origin` header (`apps/core/src/meeting/bridge.rs:320`, `apps/core/src/meeting/client.rs:46`).
 
@@ -108,7 +153,7 @@ Each canonical Location has an owner-only directory at `$XDG_DATA_HOME/ycoding/m
 
 Raw audio is not stored. A packet acknowledgement means bounded volatile admission, not durable audio recovery. A crash can lose untranscribed audio while preserving completed transcripts and partial analysis. Recovery marks formerly recording meetings interrupted, and a new capture needs re-arming and fresh consent in the page. A failed window can be retried only while the process retains it.
 
-The bridge binds numeric loopback, checks the exact host and same-origin page requests, bounds payloads, and separates controller, view and owner authority. With the Hugging Face backend, no audio leaves the machine. Transcript-derived analysis text goes to the selected AI provider under its privacy terms. `retentionDays` removes expired inactive meetings, and null keeps history until explicit deletion. Model weights are independent of meeting retention.
+The bridge binds numeric loopback, checks the exact host and same-origin page requests, bounds payloads, and separates controller, view and owner authority. With local tab capture and the Hugging Face backend, no audio leaves the machine. The separate participant path sends meeting audio to the selected live provider. Transcript-derived analysis text goes to the selected AI provider under its privacy terms. `retentionDays` removes expired inactive meetings, and null keeps history until explicit deletion. Model weights are independent of meeting retention.
 
 ## Limitations
 

@@ -14,6 +14,10 @@ For an existing read such as `session.get` that does not declare `ServiceUnavail
 
 For reads that declare `Connector_Error`, such as `workspace.list` and `session.status`, the runtime uses its existing `internal_error` code for backend service failures. It does not report a healthy connection as `agent_unavailable` when only the read failed.
 
+### Voice media
+
+[VoicePacket](../protocol/ycoding/v5/voice.proto) is a track-local message, not an operation, event or `Frame` alternative. [Paired voice subscriptions](./moq-transport.md#conversational-voice) negotiate support independently of Hello and Ready. The authenticated local client or owner’s Remote client initiates the pair for a Session; only the runtime assigns a conversation ID. The operation ranges, role lists, ordinary ledgers and legacy mapping do not change.
+
 ### Conditional transcript snapshots
 
 `session.snapshot` opts into incremental synchronization with the optional `query.transcript`. An ordinary request receives the existing typed projection, including its existing `knownHead` behavior. Strict local peers send the new field only on a matching contract; older Remote runtimes ignore it and return a traditional projection. A segmented reply always has an empty conventional `messages` list and never sets `headUnchanged`; it can fall back to a conventional projection when the result needs an oversized-message preview.
@@ -99,6 +103,7 @@ The local TUI resolves the user's `/sandbox members full_access` or `/sandbox me
 | `guardrail.ts` | 2 | `session.guardrail.request.cancel`; `session.guardrail.request.retry` |
 | `session.ts` | 3 | `session.pending.remove`; `session.pending.steer`; `session.deleteMessage` |
 | `interaction.ts` | 5 | `session.interaction.status`; `session.interaction.request`; `session.interaction.preview`; `session.interaction.stop`; `session.interaction.resume` |
+| `meeting.proto` | 9 | `meeting.capabilities`; `meeting.start`; `meeting.join`; `meeting.snapshot`; `meeting.control`; `meeting.prompt`; `meeting.speak`; `meeting.leave`; `meeting.intelligence` |
 
 ### Explicit local transport/domain exceptions
 
@@ -135,6 +140,16 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 `fs.browse` (ID 5058) is a private machine-scoped read that lists up to 500 directories and regular files under an absolute path (or `~` / machine home when omitted) of at most 4096 UTF-8 bytes, returning the normalized directory, parent, home, sorted entries, and truncation flag.
 
 `workspace.open` (ID 5057) is a private machine-scoped mutation that opens an existing absolute directory or creates a new single-segment subdirectory under an existing parent outside protected runtime state, registers it in the runtime inventory, and returns the runtime-issued `workspace` record.
+
+### Meeting participant
+
+Speaking requires host admission, an authenticated audio connection, speaking enabled and an unmuted `when-addressed` or `active` participant. `when-addressed` releases conversational audio only after a finalized address; `active` must be explicitly selected. Deliberate disclosure additionally requires `meeting.speak` with `reviewed: true`. `listen` and `private` never play audio. Interrupt, revocation and reconnect discard old playback; reconnect does not repeat a statement. A disconnected client reads the snapshot and retained intelligence before acting again.
+
+The nine [Meeting calls](../protocol/ycoding/v5/meeting.proto) use private, unpaged v5 requests with `COMPLETED` settlement and inline or typed-bulk results. A local client uses `LOCATION` scope and the standard `LocationQuery`. On both Remote legs (`REMOTE_CLIENT` and `RELAY`), only `WORKSPACE` scope is valid. The authenticated owner selects an authorized workspace, not a directory or Session. Send an empty `query` remotely; the runtime resolves the Location from its inventory. No request or result carries provider credentials, bridge keys or raw audio.
+
+Each mutation has a `request_id`. `meeting.start` creates a fresh private engineering Session; its `Model_Ref` is independent of the live provider, model, profile and voice. Opening setup or starting a private Session never joins a call. One explicit Join action sends `meeting.join` with `query`, `meeting_id`, `request_id`, `meet` (code or canonical URL), `speaking_enabled` and optional `mode`. A configured participant requests admission immediately; Google Meet and the host decide admission. A duplicate request must not create a second bot. Modes are `listen`, `private`, `when-addressed` (default) and `active`. `meeting.control` selects `mute`, `unmute`, `interrupt`, `mode`, `enable-speaking` or `disable-speaking`. The runtime checks these bounded strings. A private `meeting.prompt` can opt into transcript context; `meeting.speak` is a separate request with an explicit `reviewed` flag. Neither transcript text nor a prompt grants speaking authority.
+
+`meeting.capabilities` reports availability, provider defaults and setup issues. Mutations and `meeting.snapshot` return `MeetingSnapshot`, including revision, participation mode, speaking state, partial transcript and audio metrics. `meeting.intelligence` returns finalized segments separately from partial speech, with optional summary and plan, and findings and proposals referencing segment IDs. Reading these results grants no approval or write authority.
 
 ## Complete Remote Operation Inventory
 
@@ -263,6 +278,7 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | `index.unsubscribe` | 1 | RPC: canonical `index.unsubscribe`. |
 
 | `monitoring.get` | 1 | RPC: [prepared machine monitoring](./operational-monitoring.md). |
+| `meeting.{capabilities,start,join,snapshot,control,prompt,speak,leave,intelligence}` | 9 | RPC: [Meeting participant](#meeting-participant), authorized workspace only. |
 
 ### Relay-owned notice operations
 
@@ -373,6 +389,15 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | coordination.detach | coordination.detach | 6007 | A | S | MUTATION |
 | coordination.board | coordination.board | 6008 | A | S | READ |
 | coordination.continuity | coordination.continuity | 6009 | A | S | READ |
+| meeting.capabilities | meeting.capabilities | 7000 | A | S | READ |
+| meeting.start | meeting.start | 7001 | A | S | MUTATION |
+| meeting.join | meeting.join | 7002 | A | S | MUTATION |
+| meeting.snapshot | meeting.snapshot | 7003 | A | S | READ |
+| meeting.control | meeting.control | 7004 | A | S | MUTATION |
+| meeting.prompt | meeting.prompt | 7005 | A | S | MUTATION |
+| meeting.speak | meeting.speak | 7006 | A | S | MUTATION |
+| meeting.leave | meeting.leave | 7007 | A | S | MUTATION |
+| meeting.intelligence | meeting.intelligence | 7008 | A | S | READ |
 | session.pending.remove | session.pending.remove | 4105 | A | S | MUTATION |
 | session.pending.steer | session.pending.steer | 4106 | A | S | MUTATION |
 | session.message.delete | session.deleteMessage | 4112 | A | S | MUTATION |
