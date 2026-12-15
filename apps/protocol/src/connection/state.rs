@@ -3642,6 +3642,23 @@ impl Connection {
                 .get(live.len() - cap)
                 .map(|entry| entry.0.saturating_add(window));
         }
+        let burst = limits::PENDING_REQUESTS as usize;
+        if class == 0 && self.config.local_role == v5::PeerRole::LocalClient && live.len() >= burst
+        {
+            let last = live[live.len() - 1].0;
+            let gap = live
+                .iter()
+                .take(live.len() - burst + 1)
+                .enumerate()
+                .map(|(index, start)| {
+                    let sent = live.len() - index;
+                    let remaining = window - (last - start.0);
+                    remaining.div_ceil((cap - sent + 1) as u64)
+                })
+                .max()?;
+            let release = last.saturating_add(gap);
+            return (release > self.now).then_some(release);
+        }
         if class == 3
             && live
                 .iter()

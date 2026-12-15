@@ -1,10 +1,10 @@
 #[cfg(target_os = "macos")]
+#[path = "../src/gpui_host/offscreen.rs"]
+mod offscreen;
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
-    use gpui::{AppContext as _, Context, QuitMode, Window, WindowOptions, div, prelude::*};
-    use objc2::{
-        class, msg_send,
-        runtime::{AnyObject, Bool},
-    };
+    use gpui::{AppContext as _, Context, QuitMode, Window, div, prelude::*};
     use std::{cell::RefCell, rc::Rc, time::Duration};
     use ycoding_desktop::gpui_input::{Input, check_protected_input};
 
@@ -20,28 +20,12 @@ fn main() -> Result<(), String> {
         }
     }
 
-    fn appkit_text_has_focus() -> bool {
-        unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-            let window: *mut AnyObject = msg_send![app, keyWindow];
-            if window.is_null() {
-                return false;
-            }
-            let responder: *mut AnyObject = msg_send![window, firstResponder];
-            if responder.is_null() {
-                return false;
-            }
-            let owns_focus: Bool = msg_send![responder, isKindOfClass: class!(NSTextView)];
-            owns_focus.as_bool()
-        }
-    }
-
     const DRAFT: &str = "before [Image 1] after";
     let outcome = Rc::new(RefCell::new(Err("AppKit smoke test exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
-        let window = match cx.open_window(WindowOptions::default(), |window, cx| {
+        let window = match cx.open_window(offscreen::options(), |window, cx| {
             check_protected_input(window, cx)
                 .expect("masked input clears immediately after extraction");
             let input = Input::new(window, cx, "Smoke test draft", Rc::new(|_| false))
@@ -55,7 +39,6 @@ fn main() -> Result<(), String> {
                 return;
             }
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut first_frame = None;
             for _ in 0..60 {
@@ -63,7 +46,7 @@ fn main() -> Result<(), String> {
                     .timer(Duration::from_millis(100))
                     .await;
                 let step = window.update(cx, |view, window, cx| {
-                    if !window.is_window_active() || view.frames == 0 {
+                    if view.frames == 0 {
                         return None;
                     }
                     let focus = view.input.focus_handle(cx);
@@ -82,7 +65,7 @@ fn main() -> Result<(), String> {
                         Some(frame)
                             if view.frames > frame
                                 && focus.is_focused(window)
-                                && appkit_text_has_focus() =>
+                                && view.input.is_native_first_responder() =>
                         {
                             Some(if view.input.text() == DRAFT {
                                 Ok(())
@@ -109,16 +92,14 @@ fn main() -> Result<(), String> {
                 }
             }
             *result.borrow_mut() =
-                Err("no active, focused AppKit window redrew within six seconds".into());
+                Err("no focused AppKit composer redrew within six seconds".into());
             cx.update(|cx| cx.quit());
         })
         .detach();
     });
     let outcome = outcome.replace(Ok(()));
     if outcome.is_ok() {
-        println!(
-            "AppKit window activated, focused the composer, and retained the draft across redraw."
-        );
+        println!("Hidden AppKit window focused the composer and retained the draft across redraw.");
     }
     outcome
 }

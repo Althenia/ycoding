@@ -3,12 +3,15 @@ use crate::{companion as model, workspace};
 use std::{collections::BTreeMap, fs};
 
 mod usage_journey;
+pub(crate) use usage_journey::UsageControls;
 pub use usage_journey::usage_journey;
 
 mod plugins;
 pub use plugins::plugins_recovery;
 
 mod focus;
+mod foreground;
+use foreground::Foreground;
 mod goal;
 pub use goal::goal_journey;
 mod pages;
@@ -1274,80 +1277,17 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
 fn scene_window(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("YCoding Desktop".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
+        ..offscreen::options()
     }
 }
 
-fn require_visible(window: &Window) -> Result<(), String> {
-    if window.is_window_active() && window.is_visible() {
-        return Ok(());
-    }
-    Err(format!(
-        "Motion scene requires an active, visible AppKit window (active={}, visibility={:?})",
-        window.is_window_active(),
-        window.visibility()
-    ))
-}
-
-async fn activate_scene(
-    handle: gpui::WindowHandle<Root>,
-    cx: &mut gpui::AsyncApp,
-) -> Result<(), String> {
-    let (tx, rx) = async_channel::bounded(1);
-    let _observers = handle
-        .update(cx, |root, window, cx| {
-            let desktop = root.0.as_ref()?;
-            let native = desktop
-                .composer
-                .native_window()
-                .cast::<objc2::runtime::AnyObject>();
-            if native.is_null() {
-                return None;
-            }
-            let ready = move |window: &Window| {
-                if window.is_window_active() && window.is_visible() {
-                    let _ = tx.try_send(());
-                }
-            };
-            ready(window);
-            let activated = ready.clone();
-            let activation =
-                cx.observe_window_activation(window, move |_, window, _| activated(window));
-            let visibility =
-                cx.observe_window_visibility(window, move |_, _, window, _| ready(window));
-            unsafe {
-                let _: () = objc2::msg_send![native, orderFrontRegardless];
-            }
-            window.activate_window();
-            Some((activation, visibility))
-        })
-        .map_err(|error| error.to_string())?
-        .ok_or("Motion scene has no native window")?;
-    let timeout = cx.background_executor().timer(Duration::from_secs(5));
-    let _ = futures_util::future::select(Box::pin(rx.recv()), timeout).await;
-    handle
-        .update(cx, |_, window, _| require_visible(window))
-        .map_err(|error| error.to_string())?
-}
-
-fn draw_scene(
-    handle: gpui::AnyWindowHandle,
-    animated: bool,
-    cx: &mut gpui::AsyncApp,
-) -> Result<(), String> {
+fn draw_scene(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> Result<(), String> {
     cx.update_window(handle, |_, window, cx| {
-        if animated {
-            require_visible(window)?;
-        }
+        window.simulate_next_frame(cx);
         window.refresh();
         window.draw(cx).clear(cx);
-        Ok(())
     })
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// Writes `frame-NNN.png` for each of `frames` advancing animation clock values spaced `frame_ms`
@@ -1390,7 +1330,7 @@ pub fn capture_frames(
         "visual fixture exited before capture".into()
     )));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
         if reduced {
@@ -1398,21 +1338,18 @@ pub fn capture_frames(
         }
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
-        let capture_result = result.clone();
-        cx.on_app_quit(move |_| {
-            if let Err(error) = &*capture_result.borrow() {
-                eprintln!("Visual scene capture failed: {error}");
-                std::process::exit(1);
-            }
-            std::future::ready(())
-        })
-        .detach();
         let app = Rc::new(Fixture::new(scene.state()));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
         let window = match cx.open_window(
-            scene_window(bounds),
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("YCoding Desktop".into()),
+                    ..Default::default()
+                }),
+                ..scene_window(bounds)
+            },
             move |window, cx| {
                 cx.new(|cx| {
                     window.resize(window_size);
@@ -1443,7 +1380,12 @@ pub fn capture_frames(
                             }
                             desktop.atelier_switcher = scene == Scene::AtelierSwitcher;
                             if scene == Scene::AtelierTools {
-                                desktop.open_tools(palette::SessionTool::EditDraft, false, window, cx);
+                                desktop.open_tools(
+                                    palette::SessionTool::EditDraft,
+                                    false,
+                                    window,
+                                    cx,
+                                );
                             }
                             if scene.palette_open() {
                                 desktop.palette.open();
@@ -1458,36 +1400,62 @@ pub fn capture_frames(
                                 desktop.companion.state.show(model::Tab::Context);
                             }
                             if scene == Scene::TimelineGoal {
-                                let objective = format!("Review all pages\n{}", "Verify Ω 🧪\n".repeat(500));
-                                desktop.draft.paste_text(&format!("/goal {objective}"), 0, 0, true).unwrap();
+                                let objective =
+                                    format!("Review all pages\n{}", "Verify Ω 🧪\n".repeat(500));
+                                desktop
+                                    .draft
+                                    .paste_text(&format!("/goal {objective}"), 0, 0, true)
+                                    .unwrap();
                                 desktop.draft_sync = true;
                                 desktop.update_inputs();
                                 desktop.handle(Action::Compose, window, cx);
                                 assert_eq!(desktop.draft.pastes().len(), 1);
-                                assert_eq!(app.admissions.take(), [Intent::ManageSession {
-                                    revision: 1,
-                                    session_id: SESSION_ID.into(),
-                                    change: ui::SessionManage::SetGoal {
-                                        text: objective.trim().into(),
-                                        previous: None,
-                                        policy_revision: Some(1),
-                                    },
-                                }]);
+                                assert_eq!(
+                                    app.admissions.take(),
+                                    [Intent::ManageSession {
+                                        revision: 1,
+                                        session_id: SESSION_ID.into(),
+                                        change: ui::SessionManage::SetGoal {
+                                            text: objective.trim().into(),
+                                            previous: None,
+                                            policy_revision: Some(1),
+                                        },
+                                    }]
+                                );
                                 desktop.draft.edit("/goal".into());
                                 desktop.draft_sync = true;
                                 desktop.handle(Action::Compose, window, cx);
                                 assert!(app.admissions.borrow().is_empty());
                                 desktop.update_inputs();
                             }
-                            desktop.reading.left = matches!(scene,Scene::ReadingSessions|Scene::ReadingBoth);
-                            desktop.reading.right = matches!(scene,Scene::ReadingChanges|Scene::ReadingBoth|Scene::ReadingInspector|Scene::ReadingOutcomes);
+                            desktop.reading.left =
+                                matches!(scene, Scene::ReadingSessions | Scene::ReadingBoth);
+                            desktop.reading.right = matches!(
+                                scene,
+                                Scene::ReadingChanges
+                                    | Scene::ReadingBoth
+                                    | Scene::ReadingInspector
+                                    | Scene::ReadingOutcomes
+                            );
                             if matches!(scene, Scene::ReadingChanges | Scene::ReadingBoth) {
-                                desktop.companion.path = crate::captured_origin::current(&desktop.state)
-                                    .and_then(|origins| origins.groups.first()).map(|group| group.path.clone());
+                                desktop.companion.path =
+                                    crate::captured_origin::current(&desktop.state)
+                                        .and_then(|origins| origins.groups.first())
+                                        .map(|group| group.path.clone());
                             }
-                            desktop.reading.menu = scene==Scene::ReadingMenu;
-                            if matches!(scene, Scene::AtelierSlash | Scene::AtelierSlashBoard | Scene::AtelierSlashTimeline | Scene::AtelierSlashHome) {
-                                let draft = if scene == Scene::AtelierSlashHome { "/session" } else { "/" };
+                            desktop.reading.menu = scene == Scene::ReadingMenu;
+                            if matches!(
+                                scene,
+                                Scene::AtelierSlash
+                                    | Scene::AtelierSlashBoard
+                                    | Scene::AtelierSlashTimeline
+                                    | Scene::AtelierSlashHome
+                            ) {
+                                let draft = if scene == Scene::AtelierSlashHome {
+                                    "/session"
+                                } else {
+                                    "/"
+                                };
                                 desktop.draft.edit(draft.into());
                                 desktop.caret = draft.len();
                                 desktop.draft_sync = true;
@@ -1517,11 +1485,8 @@ pub fn capture_frames(
                 return;
             }
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
-            if animated && let Err(error) = activate_scene(window, cx).await
-                .and_then(|()| draw_scene(window.into(), true, cx))
-            {
+            if let Err(error) = draw_scene(window.into(), cx) {
                 *result.borrow_mut() = Err(error);
                 cx.update(|cx| cx.quit());
                 return;
@@ -1627,8 +1592,7 @@ pub fn capture_frames(
                 }
                 motion::set_clock(None);
             }
-            if (animated || scene == Scene::AtelierFloating)
-                && let Err(error) = draw_scene(companion.map_or(window.into(), Into::into), animated, cx)
+            if let Err(error) = draw_scene(companion.map_or(window.into(), Into::into), cx)
             {
                 *result.borrow_mut() = Err(error);
                 cx.update(|cx| cx.quit());
@@ -1850,7 +1814,9 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
             }),
             cx,
         );
-        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        window.on_next_frame(move |window, cx| {
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
     }
 
     let (width, height) = viewport
@@ -1885,7 +1851,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
     });
     let outcome = Rc::new(RefCell::new(Err("IDE focus fixture exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         cx.set_quit_mode(QuitMode::Explicit);
         let backend: Rc<dyn Application> = fixture.clone();
@@ -1894,27 +1860,21 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
             .join(format!("ycoding-editor-focus-{}", std::process::id()))
             .join("layout.json");
         let init = result.clone();
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
-                    Ok(mut desktop) => {
-                        desktop.companion.state.open = false;
-                        desktop.draft.edit(FOCUS_DRAFT.into());
-                        desktop.draft_sync = true;
-                        desktop.update_inputs();
-                        Root(Some(desktop))
-                    }
-                    Err(error) => {
-                        *init.borrow_mut() = Err(error);
-                        Root(None)
-                    }
-                })
-            },
-        ) {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                Ok(mut desktop) => {
+                    desktop.companion.state.open = false;
+                    desktop.draft.edit(FOCUS_DRAFT.into());
+                    desktop.draft_sync = true;
+                    desktop.update_inputs();
+                    Root(Some(desktop))
+                }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
+            })
+        }) {
             Ok(window) => window,
             Err(error) => {
                 *result.borrow_mut() = Err(format!("open IDE focus fixture: {error}"));
@@ -1922,7 +1882,6 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                 return;
             }
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut phase = 0;
             for _ in 0..60 {
@@ -1934,9 +1893,6 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("IDE focus fixture desktop did not initialize".into()));
                     };
-                    if !window.is_window_active() {
-                        return None;
-                    }
                     let chip = GEOMETRY.with(|geometry| {
                         geometry
                             .borrow()
@@ -2027,7 +1983,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                             }
                             if toggles.as_slice() != [owner.clone(), owner.clone()] {
                                 return Some(Err(
-                                    "IDE keyboard action submitted an unexpected owner".into(),
+                                    format!("IDE keyboard action expected two matching toggles; received {}", toggles.len()),
                                 ));
                             }
                             if !desktop
@@ -2163,7 +2119,7 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
     let state = Scene::AtelierPaletteCalm.state();
     let outcome = Rc::new(RefCell::new(Err("view key fixture exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let backend: Rc<dyn Application> = Rc::new(Fixture::new(state.clone()));
         let bounds = Bounds::centered(None, window_size, cx);
@@ -2171,33 +2127,26 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
             .join(format!("ycoding-view-keys-{}", std::process::id()))
             .join("layout.json");
         let init = result.clone();
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
-                    Ok(mut desktop) => {
-                        desktop.companion.state.open = false;
-                        desktop.draft.edit(KEPT_DRAFT.into());
-                        desktop.draft_sync = true;
-                        desktop.update_inputs();
-                        Root(Some(desktop))
-                    }
-                    Err(error) => {
-                        *init.borrow_mut() = Err(error);
-                        Root(None)
-                    }
-                })
-            },
-        ) {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                Ok(mut desktop) => {
+                    desktop.companion.state.open = false;
+                    desktop.draft.edit(KEPT_DRAFT.into());
+                    desktop.draft_sync = true;
+                    desktop.update_inputs();
+                    Root(Some(desktop))
+                }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
+            })
+        }) {
             Ok(window) => window,
             Err(error) => {
                 finish(Err(format!("open view key fixture: {error}")));
             }
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut phase = 0;
             for _ in 0..80 {
@@ -2209,9 +2158,6 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("view key fixture desktop did not initialize".into()));
                     };
-                    if !window.is_window_active() {
-                        return None;
-                    }
                     let composer = desktop.composer.focus_handle(cx);
                     match phase {
                         0 => {
@@ -2378,7 +2324,7 @@ pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
     let state = Scene::AtelierGates.state();
     let outcome = Rc::new(RefCell::new(Err("needs you fixture exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
         cx.set_quit_mode(QuitMode::Explicit);
@@ -2388,35 +2334,28 @@ pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
             .join(format!("ycoding-needs-you-{}", std::process::id()))
             .join("layout.json");
         let init = result.clone();
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
-                    Ok(mut desktop) => {
-                        desktop.appearance = presentation::Presentation {
-                            theme: "dark",
-                            animations: false,
-                            ..Default::default()
-                        };
-                        desktop.companion.state.open = false;
-                        desktop.apply_theme(cx);
-                        desktop.atelier_view = crate::atelier::View::Canvas;
-                        Root(Some(desktop))
-                    }
-                    Err(error) => {
-                        *init.borrow_mut() = Err(error);
-                        Root(None)
-                    }
-                })
-            },
-        ) {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                Ok(mut desktop) => {
+                    desktop.appearance = presentation::Presentation {
+                        theme: "dark",
+                        animations: false,
+                        ..Default::default()
+                    };
+                    desktop.companion.state.open = false;
+                    desktop.apply_theme(cx);
+                    desktop.atelier_view = crate::atelier::View::Canvas;
+                    Root(Some(desktop))
+                }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
+            })
+        }) {
             Ok(window) => window,
             Err(error) => finish(Err(format!("open needs you fixture: {error}"))),
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut clicked = false;
             for _ in 0..80 {
@@ -2592,7 +2531,7 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
     let state = Scene::AtelierGates.state();
     let outcome = Rc::new(RefCell::new(Err("floating fixture exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
         cx.set_quit_mode(QuitMode::Explicit);
@@ -2602,35 +2541,28 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
             .join(format!("ycoding-floating-{}", std::process::id()))
             .join("layout.json");
         let init = result.clone();
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
-                    Ok(mut desktop) => {
-                        desktop.appearance = presentation::Presentation {
-                            theme: "dark",
-                            animations: false,
-                            ..Default::default()
-                        };
-                        desktop.companion.state.open = false;
-                        desktop.apply_theme(cx);
-                        desktop.atelier_view = crate::atelier::View::Canvas;
-                        Root(Some(desktop))
-                    }
-                    Err(error) => {
-                        *init.borrow_mut() = Err(error);
-                        Root(None)
-                    }
-                })
-            },
-        ) {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                Ok(mut desktop) => {
+                    desktop.appearance = presentation::Presentation {
+                        theme: "dark",
+                        animations: false,
+                        ..Default::default()
+                    };
+                    desktop.companion.state.open = false;
+                    desktop.apply_theme(cx);
+                    desktop.atelier_view = crate::atelier::View::Canvas;
+                    Root(Some(desktop))
+                }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
+            })
+        }) {
             Ok(window) => window,
             Err(error) => finish(Err(format!("open floating fixture: {error}"))),
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut phase = 0;
             let mut settled = 0;
@@ -2756,7 +2688,7 @@ fn run_click_journey(
     let window_size = size(px(f32::from(width)), px(f32::from(height)));
     let outcome = Rc::new(RefCell::new(Err("click journey exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
         shell::fix_clock(HOME_HOUR, HOME_NOW);
@@ -2767,35 +2699,28 @@ fn run_click_journey(
             .join(format!("ycoding-click-journey-{}", std::process::id()))
             .join("layout.json");
         let init = result.clone();
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
-                    Ok(mut desktop) => {
-                        desktop.appearance = presentation::Presentation {
-                            theme: "dark",
-                            animations: false,
-                            ..Default::default()
-                        };
-                        desktop.companion.state.open = false;
-                        desktop.apply_theme(cx);
-                        setup(&mut desktop);
-                        Root(Some(desktop))
-                    }
-                    Err(error) => {
-                        *init.borrow_mut() = Err(error);
-                        Root(None)
-                    }
-                })
-            },
-        ) {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                Ok(mut desktop) => {
+                    desktop.appearance = presentation::Presentation {
+                        theme: "dark",
+                        animations: false,
+                        ..Default::default()
+                    };
+                    desktop.companion.state.open = false;
+                    desktop.apply_theme(cx);
+                    setup(&mut desktop);
+                    Root(Some(desktop))
+                }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
+            })
+        }) {
             Ok(window) => window,
             Err(error) => finish(Err(format!("open click journey: {error}")), success),
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             for _ in 0..80 {
                 cx.background_executor()
@@ -2992,12 +2917,19 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
                     .into_iter()
                     .collect(),
                 );
-                for event in [
-                    gpui::FileDropEvent::Entered { position, paths },
-                    gpui::FileDropEvent::Submit { position },
-                ] {
-                    window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
-                }
+                window.dispatch_event(
+                    gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered { position, paths }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Left,
+                        position,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
                 phase += 1;
                 return None;
             }

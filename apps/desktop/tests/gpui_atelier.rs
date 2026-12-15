@@ -90,6 +90,7 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
     ));
     let _ = fs::remove_dir_all(&output);
     let result = Command::new(fixture())
+        .arg("--offscreen")
         .arg(scene)
         .arg(&output)
         .arg(format!("{}x{}", viewport.0, viewport.1))
@@ -223,6 +224,34 @@ fn assert_status_footer(scene: &Capture) {
     );
     for item in ["composer-agent", "commands"] {
         assert_inside(scene.rect(item), footer, item);
+    }
+}
+
+#[test]
+fn companion_is_captured_in_its_own_hidden_window() {
+    let scene = capture("atelier-companion-window", (1280, 840));
+    assert_eq!(scene.viewport, (560., 460.));
+    assert_eq!(scene.rect("companion-window-card"), [0., 0., 560., 460.]);
+}
+
+#[test]
+fn native_foreground_only_checks_fail_before_opening_a_window() {
+    let output = std::env::temp_dir().join(format!("ycoding-denied-{}", std::process::id()));
+    for (scene, argument) in [
+        ("--scroll-journey", output.as_os_str()),
+        ("focus-review-input", output.as_os_str()),
+        ("--goal-journey", std::ffi::OsStr::new("1234")),
+    ] {
+        let result = Command::new(fixture())
+            .arg("--offscreen")
+            .arg(scene)
+            .arg(argument)
+            .output()
+            .expect("run the visual_scene fixture");
+        assert!(!result.status.success(), "{scene}");
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(message.contains("--allow-foreground"), "{scene}: {message}");
+        assert!(!output.exists());
     }
 }
 

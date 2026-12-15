@@ -198,74 +198,28 @@ static JOURNEYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn view_shortcuts_and_tab_arrows_switch_views_from_the_focused_composer() {
-    let _serial = JOURNEYS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let executable = std::env::current_exe().expect("test executable");
-    let fixture = executable
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
-    let result = std::process::Command::new(fixture)
-        .args(["--view-keys", "1280x840"])
-        .output()
-        .expect("run the view key journey");
-    assert!(
-        result.status.success(),
-        "view key journey failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_journey_at("--view-keys", "1280x840");
 }
 
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn needs_you_pill_shows_the_pending_count_and_focuses_the_first_gate_on_click() {
-    let _serial = JOURNEYS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let executable = std::env::current_exe().expect("test executable");
-    let fixture = executable
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
-    let result = std::process::Command::new(fixture)
-        .args(["--needs-you", "1280x840"])
-        .output()
-        .expect("run the needs you journey");
-    assert!(
-        result.status.success(),
-        "needs you journey failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_journey_at("--needs-you", "1280x840");
 }
 
 #[cfg(feature = "visual-fixture")]
 #[test]
 fn a_sheet_under_the_floating_composer_is_clickable_above_it_and_blocked_by_it() {
-    let _serial = JOURNEYS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let executable = std::env::current_exe().expect("test executable");
-    let fixture = executable
-        .ancestors()
-        .map(|directory| directory.join("examples/visual_scene"))
-        .find(|example| example.is_file())
-        .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
-    let result = std::process::Command::new(fixture)
-        .args(["--floating", "1280x775"])
-        .output()
-        .expect("run the floating composer journey");
-    assert!(
-        result.status.success(),
-        "floating composer journey failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_journey_at("--floating", "1280x775");
 }
 
 #[cfg(feature = "visual-fixture")]
 fn run_journey(flag: &str) {
+    run_journey_at(flag, "1280x840");
+}
+
+#[cfg(feature = "visual-fixture")]
+fn run_journey_at(flag: &str, viewport: &str) {
     let _serial = JOURNEYS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -276,7 +230,8 @@ fn run_journey(flag: &str) {
         .find(|example| example.is_file())
         .expect("build the fixture first: cargo build --locked -p ycoding-desktop --features visual-fixture --example visual_scene");
     let result = std::process::Command::new(fixture)
-        .args([flag, "1280x840"])
+        .arg("--offscreen")
+        .args([flag, viewport])
         .output()
         .expect("run the journey");
     assert!(

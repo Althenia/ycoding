@@ -2444,16 +2444,14 @@ pub(crate) fn user_as(
         canvas.put(left, open, SURFACE, false);
         canvas.put(right, close, SURFACE, false);
     };
-    if !focus || rows.is_empty() {
-        let mut top = frame.canvas();
-        edge(&mut top, "╭", "╮");
-        if !focus {
-            top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
-        }
-        let mut top = top.line();
-        top.selectable = terminal::SelectionArea::None;
-        frame.lines.push(top);
+    let mut top = frame.canvas();
+    edge(&mut top, "╭", "╮");
+    if !focus {
+        top.put(left + 1, &"─".repeat(inner + 2), SURFACE, false);
     }
+    let mut top = top.line();
+    top.selectable = terminal::SelectionArea::None;
+    frame.lines.push(top);
     let action = if receipt.retry { " · Retry send" } else { "" };
     let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
     let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
@@ -2467,11 +2465,7 @@ pub(crate) fn user_as(
     let mut in_skill = false;
     for (index, row) in rows.into_iter().enumerate() {
         let mut canvas = frame.canvas();
-        edge(
-            &mut canvas,
-            "│",
-            if focus && index == 0 { "╮" } else { "│" },
-        );
+        edge(&mut canvas, "│", "│");
         let mut x = left + 2 + ORIGIN;
         let mut ranges = Vec::new();
         let mut visible = Vec::new();

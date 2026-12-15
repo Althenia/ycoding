@@ -5748,7 +5748,7 @@ fn request_bursts_wait_for_the_rate_window_instead_of_closing_the_connection() {
     let window = Budgets::default().rate_window_ms;
     let mut now = 10;
     let mut handed = Vec::new();
-    for _ in 0..cap + 10 {
+    for _ in 0..2 * cap + 10 {
         let id = stop(&mut client, now);
         let request = loop {
             let decisions = client.poll(now);
@@ -5793,7 +5793,15 @@ fn request_bursts_wait_for_the_rate_window_instead_of_closing_the_connection() {
         relay_frames(&mut client, &mut server, now);
         now += 10;
     }
-    assert_eq!(handed.len(), cap + 10);
+    assert_eq!(handed.len(), 2 * cap + 10);
+    let burst = ycoding_protocol::limits::PENDING_REQUESTS as usize;
+    assert_eq!(handed[burst - 1] - handed[0], 10 * (burst as u64 - 1));
+    let send_window = window + window / 4;
+    assert!(
+        handed.windows(2).all(|pair| pair[1] - pair[0] < 500),
+        "{handed:?}"
+    );
+    assert!(handed[2 * cap] - handed[0] <= 2 * send_window + 500);
     assert!(
         handed[cap] - handed[0] >= window,
         "request {} left {} ms after the first; the peer allows {cap} per {window} ms",
@@ -5803,7 +5811,7 @@ fn request_bursts_wait_for_the_rate_window_instead_of_closing_the_connection() {
     assert!(
         handed
             .windows(cap + 1)
-            .all(|span| span[cap] - span[0] >= window)
+            .all(|span| span[cap] - span[0] >= send_window)
     );
 }
 

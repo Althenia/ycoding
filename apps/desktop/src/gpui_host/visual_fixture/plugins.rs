@@ -119,7 +119,7 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
         "Plugins window fixture exited early".into()
     )));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         cx.set_quit_mode(QuitMode::Explicit);
         let backend: Rc<dyn Application> = fixture.clone();
@@ -128,25 +128,19 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
             .join(format!("ycoding-plugins-{}", std::process::id()))
             .join("layout.json");
         let init = result.clone();
-        let window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
-                    Ok(mut desktop) => {
-                        desktop.system = Some(management::Tab::Status);
-                        desktop.companion.state.open = false;
-                        Root(Some(desktop))
-                    }
-                    Err(error) => {
-                        *init.borrow_mut() = Err(error);
-                        Root(None)
-                    }
-                })
-            },
-        ) {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
+                Ok(mut desktop) => {
+                    desktop.system = Some(management::Tab::Status);
+                    desktop.companion.state.open = false;
+                    Root(Some(desktop))
+                }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
+            })
+        }) {
             Ok(window) => window,
             Err(error) => {
                 *result.borrow_mut() = Err(format!("open Plugins window: {error}"));
@@ -154,7 +148,6 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                 return;
             }
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut phase = 0;
             for _ in 0..80 {
@@ -165,9 +158,6 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                     let Some(desktop) = root.0.as_mut() else {
                         return Some(Err("Plugins fixture desktop did not initialize".into()));
                     };
-                    if !window.is_window_active() {
-                        return None;
-                    }
                     if let Some(error) = fixture.rejected.get() {
                         return Some(Err(error.into()));
                     }

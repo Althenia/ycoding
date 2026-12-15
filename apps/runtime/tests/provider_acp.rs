@@ -832,10 +832,7 @@ fn report_resources(
 const SETUP_REQUESTS: usize = 8;
 const NAVIGATION_READS: usize = 11;
 
-/// Paces navigation to the published v5 client rate. The client queues its own sends past
-/// `client_rate` over a window longer than `rate_window_ms`, so admitting at most
-/// `client_rate` requests per two windows keeps every switch out of that queue and the
-/// measured latency is the runtime's.
+/// Paces navigation to the published v5 client rate.
 struct Pacer {
     window: Duration,
     cap: usize,

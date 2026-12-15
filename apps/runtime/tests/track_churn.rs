@@ -614,9 +614,7 @@ async fn session_live_track_hands_off_from_snapshot_watermark_without_gap() {
     let feed = Feed::attach(&world().store);
     let (server, client) = serve(&feed).await;
 
-    // Each round sends one session.snapshot request and the test ends with health.get. The client
-    // paces requests beyond the published client rate into the next rate window, so the burst
-    // stays inside one window and the per-request timeout measures delivery, not pacing.
+    // Each round sends one session.snapshot request and the test ends with health.get.
     const ROUNDS: usize = 100;
     const _: () = assert!(ROUNDS < limits::CLIENT_RATE as usize);
     let mut after_watermark = 0usize;

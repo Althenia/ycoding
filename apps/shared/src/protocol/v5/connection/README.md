@@ -81,6 +81,8 @@ HTTP consumption Credits retain the latest cumulative prefix when tiny admission
 
 ## Limits and scheduling
 
+For `LOCAL_CLIENT`, `nextDeadline()` includes [NORMAL handoff pacing](../../../../../../specs/moq-transport.md#limits) after the initial request burst. Remote clients and relays use the full rolling-window check without this additional spacing.
+
 Frame caps, handshake message/reservation caps, and the handshake deadline are fixed generated revision-5 constants and cannot be overridden. Hello proposes receive windows; Ready fixes values no higher than either endpoint's configured proposal or the canonical maxima. An over-cap proposal fails instead of being clamped. Other enforced per-connection budgets use `defaultBudgets` and explicit configuration. No shared-DO, HTTP-stream or attachment budget is defined by this module; connector snapshot ownership enforces the generated relay client and subscription counts.
 
 Schedule bounded tiny flow first, then normal RPC/control; rotate Sessions for events and transfers for bulk at two event batches per bulk piece when both wait. Preserve Session/transfer order, including BulkEnd after its queued pieces. Keep one open batch per Session/subscription. Merge within the 40 ms interactive / 750 ms background interval; later interactive work shortens an open background wait. Flush at expiry, count/byte limits, source change or finite subscription end. Reserve the maximum uint64 widths of delivery ordinal and tiny receipt before final fair handoff; the complete Frame remains within 256 KiB at every ordinal magnitude. The oldest handed Normal, Event, and Bulk records retain their own 30-second consumption deadlines; unrelated Pong or another recipient cannot refund or extend that responsibility.

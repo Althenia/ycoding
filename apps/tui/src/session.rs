@@ -132,6 +132,12 @@ fn same_editor_selection(left: &Value, right: &Value) -> bool {
     left["filePath"] == right["filePath"] && left["ranges"] == right["ranges"]
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ListNotice {
+    Sessions,
+    Shells,
+}
+
 pub(crate) struct App {
     pub location: Location,
     pub id: Option<String>,
@@ -171,6 +177,7 @@ pub(crate) struct App {
     pub(crate) session_sync_error: Option<String>,
     pub notice: String,
     pub danger: bool,
+    list_notices: BTreeMap<ListNotice, String>,
     pub paging: bool,
     pub list: Vec<Value>,
     pub autonomy: Value,
@@ -208,6 +215,7 @@ pub(crate) struct App {
     pub catalog: crate::target::Catalog,
     pub terminals: Vec<Value>,
     pub shells: Vec<shell::Shell>,
+    pub shell_list_error: Option<String>,
     pub shell_notice: String,
     pub shell_serial: u64,
     pub shell_sync: shell::ShellSync,
@@ -2359,6 +2367,7 @@ impl App {
             session_sync_error: None,
             notice: "Connecting".into(),
             danger: false,
+            list_notices: BTreeMap::new(),
             paging: false,
             list: Vec::new(),
             autonomy: Value::Null,
@@ -2396,6 +2405,7 @@ impl App {
             catalog: crate::target::Catalog::default(),
             terminals: Vec::new(),
             shells: Vec::new(),
+            shell_list_error: None,
             shell_notice: String::new(),
             shell_serial: 0,
             shell_sync: shell::ShellSync::default(),
@@ -2750,6 +2760,35 @@ impl App {
     fn status(&mut self, text: impl Into<String>, danger: bool) {
         self.notice = text.into();
         self.danger = danger;
+        self.list_notices.clear();
+    }
+
+    fn list_failed(&mut self, source: ListNotice, error: io::Error) {
+        self.notice = error.to_string();
+        self.danger = true;
+        self.list_notices.insert(source, self.notice.clone());
+    }
+
+    fn list_recovered(&mut self, source: ListNotice) {
+        if self.list_notices.remove(&source).is_some() {
+            self.notice = self
+                .list_notices
+                .values()
+                .next()
+                .cloned()
+                .unwrap_or_default();
+            self.danger = !self.list_notices.is_empty();
+        }
+    }
+
+    fn settle_sessions(&mut self, result: io::Result<Vec<Value>>) {
+        match result {
+            Ok(items) => {
+                self.list_recovered(ListNotice::Sessions);
+                crate::switcher::reload(self, items);
+            }
+            Err(error) => self.list_failed(ListNotice::Sessions, error),
+        }
     }
 
     fn changes_result(&mut self, result: io::Result<Vec<Value>>) {
@@ -3202,6 +3241,7 @@ impl App {
         self.terminals.clear();
         self.shells.clear();
         self.shell_sync.invalidate();
+        self.shell_list_error = None;
         self.shell_notice.clear();
         self.changes.clear();
         self.expanded_changes.clear();
@@ -3291,20 +3331,28 @@ impl App {
         if !self.shell_sync.settle(generation) {
             return;
         }
-        let viewing = matches!(self.modal, Modal::Shells(_))
-            || crate::composer::visible(self) == Some(crate::composer::Tab::Shell);
+        let picker = matches!(self.modal, Modal::Shells(_));
+        let tab = matches!(self.modal, Modal::None)
+            && crate::composer::visible(self) == Some(crate::composer::Tab::Shell);
+        self.shell_list_error = result.as_ref().err().map(ToString::to_string);
         match result {
             Ok(shells) => {
+                self.list_recovered(ListNotice::Shells);
                 self.shells = shells;
-                if viewing {
+                if picker {
                     self.shell_notice.clear();
                 }
             }
-            Err(error) if viewing => {
+            Err(error) if picker || tab => {
                 self.shells.clear();
-                self.shell_notice = format!("{error} · r retry");
+                if picker {
+                    self.shell_notice = format!("{error} · r retry");
+                }
+                if self.list_notices.contains_key(&ListNotice::Shells) {
+                    self.list_failed(ListNotice::Shells, error);
+                }
             }
-            Err(error) => self.status(error.to_string(), true),
+            Err(error) => self.list_failed(ListNotice::Shells, error),
         }
     }
 
@@ -12382,7 +12430,7 @@ async fn connected(
                     Reply::List(location_gen,result)=>{
                         if location_gen != state.location_gen { continue; }
                         state.listing=false;
-                        match result {Ok(items)=>crate::switcher::reload(app,items),Err(error)=>app.status(error.to_string(),true)}
+                        app.settle_sessions(result);
                     }
                     Reply::Write(session_gen,Mutation::ChildAnswer { owner, revision, text }, _, result)=>{
                         if session_gen != state.session_gen { continue; }
@@ -22190,6 +22238,151 @@ mod tests {
         let last = app.due_shells().unwrap().1;
         app.settle_shells(last, Ok(Vec::new()));
         assert!(app.shells.is_empty() && app.due_shells().is_none());
+    }
+
+    #[test]
+    fn recovered_shell_inventory_clears_only_its_own_list_failure() {
+        let mut app = crate::browse::sample();
+        let refresh = |app: &mut App| {
+            app.observe_event(&json!({"type":"shell.created"}));
+            app.due_shells().unwrap().1
+        };
+        let timeout = || {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session.list timed out",
+            ))
+        };
+        let shows = |app: &App, message: &str| {
+            view::frame(app, (160, 40))
+                .lines
+                .iter()
+                .any(|line| line.text.contains(message))
+        };
+        let failed = refresh(&mut app);
+        app.settle_shells(failed, timeout());
+        assert!(shows(&app, "● session.list timed out"));
+        assert_eq!(view::top_status(&app, 0).color, crate::chrome::ERROR);
+        let next = refresh(&mut app);
+        app.settle_shells(failed, Ok(Vec::new()));
+        assert!(shows(&app, "● session.list timed out"));
+        app.settle_shells(next, Ok(Vec::new()));
+        assert!(!shows(&app, "session.list timed out"));
+        assert!(shows(&app, "● ready"));
+
+        let again = refresh(&mut app);
+        app.settle_shells(again, timeout());
+        let pending = refresh(&mut app);
+        app.status("Unrelated read failed", true);
+        app.settle_shells(pending, Ok(Vec::new()));
+        assert!(shows(&app, "● Unrelated read failed"));
+    }
+
+    #[compio::test]
+    async fn recovered_session_picker_and_shell_inventory_report_independent_failures() {
+        let mut app = crate::browse::sample();
+        let (client, mut peer) = crate::testing::peer().await;
+        let id = app.id.clone().unwrap();
+        let directory = app.location.directory.clone();
+        let rejection = json!({"_tag":"InvalidRequestError","kind":"unavailable","message":"Inventory unavailable"});
+        let (roots, request) = futures_util::join!(
+            sessions(&client, &app.location, None),
+            peer.reject("ycoding.v5.InvalidRequestError", rejection.clone())
+        );
+        assert_eq!(
+            request,
+            (
+                "session.list".into(),
+                json!({"query":{
+                    "directory": directory, "parentID": null, "background": "exclude", "limit": 50
+                }})
+            )
+        );
+        app.settle_sessions(roots);
+        assert!(
+            view::top_status(&app, 0)
+                .label
+                .contains("Inventory unavailable")
+        );
+        app.shell_sync.mark();
+        let (_, generation) = app.due_shells().unwrap();
+        app.settle_shells(generation, Ok(Vec::new()));
+        assert!(app.danger);
+        app.settle_sessions(Ok(Vec::new()));
+        assert!(!app.danger);
+
+        app.shell_sync.mark();
+        let (_, generation) = app.due_shells().unwrap();
+        let (shells, ()) = futures_util::join!(shell::list(&client, &id), async {
+            let info = json!({
+                "id": id, "projectID": "prj_inventory", "scope": "bound", "title": "Inventory",
+                "location": {"directory": directory}, "time": {"created": 1, "updated": 1},
+                "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+            });
+            assert_eq!(
+                peer.answer(json!({"data":info})).await,
+                ("session.get".into(), json!({"params":{"sessionID": id}}))
+            );
+            assert_eq!(
+                peer.reject("ycoding.v5.InvalidRequestError", rejection)
+                    .await,
+                (
+                    "session.list".into(),
+                    json!({"query":{"parentID": id, "limit": 200}})
+                )
+            );
+        });
+        app.settle_shells(generation, shells);
+        app.settle_sessions(Ok(Vec::new()));
+        assert!(
+            view::top_status(&app, 0)
+                .label
+                .contains("Inventory unavailable")
+        );
+        assert!(app.danger);
+        client.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn recovered_shell_tab_distinguishes_a_failed_list_from_an_empty_one() {
+        let mut app = crate::browse::sample();
+        app.composer.tab = Some(crate::composer::Tab::Shell);
+        let size = (80, 24);
+        let shows = |app: &App, message: &str| {
+            view::frame(app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains(message))
+        };
+        app.shell_sync.mark();
+        let (_, failed) = app.due_shells().unwrap();
+        app.settle_shells(failed, Err(io::Error::other("session.list timed out")));
+        assert!(shows(&app, "session.list timed out"));
+        assert!(shows(&app, "r retry"));
+        assert!(!shows(&app, "No shell commands"));
+        assert!(matches!(app.edit(Key::Char('r'), size), Action::Shells));
+        app.shell_sync.invalidate();
+        let (_, retry) = app.due_shells().unwrap();
+        app.settle_shells(retry, Ok(Vec::new()));
+        assert!(shows(&app, "No shell commands"));
+        assert!(!shows(&app, "session.list timed out"));
+        assert!(!shows(&app, "r retry"));
+    }
+
+    #[test]
+    fn recovered_shell_list_does_not_hide_an_outstanding_picker_failure() {
+        let mut app = crate::browse::sample();
+        app.settle_sessions(Err(io::Error::other("Picker unavailable")));
+        app.shell_sync.mark();
+        let (_, failed) = app.due_shells().unwrap();
+        app.settle_shells(failed, Err(io::Error::other("Shells unavailable")));
+        assert_eq!(view::top_status(&app, 0).label, "Shells unavailable");
+        app.shell_sync.mark();
+        let (_, retry) = app.due_shells().unwrap();
+        app.settle_shells(retry, Ok(Vec::new()));
+        assert_eq!(view::top_status(&app, 0).label, "Picker unavailable");
+        app.settle_sessions(Ok(Vec::new()));
+        assert_eq!(view::top_status(&app, 0).label, "ready");
     }
 
     #[test]

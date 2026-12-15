@@ -22,6 +22,30 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.2.3",
+    date: "2026-12-15",
+    title: "More reliable Session lists and restarts",
+    tags: ["Fixed"],
+    changes: [
+      {
+        tag: "Fixed",
+        text: "When you switch Sessions repeatedly, the local client now spaces out requests after the initial burst so the Session list is less likely to time out.",
+      },
+      {
+        tag: "Fixed",
+        text: "The terminal clears Session and shell list errors independently after a successful refresh. If the Shell tab can’t load its list, it shows the error and lets you press `r` to retry.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal’s Focus view, prompt text stays left-aligned with equal space above and below it, even after you resize the window.",
+      },
+      {
+        tag: "Fixed",
+        text: "On shutdown, the runtime waits for background reads to release the local store before reporting success, so they don’t block an immediate restart.",
+      },
+    ],
+  },
+  {
     version: "0.2.2",
     date: "2026-12-15",
     title: "Goal controls and more reliable Project handoffs",

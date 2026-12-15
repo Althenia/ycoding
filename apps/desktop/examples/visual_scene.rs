@@ -1,9 +1,21 @@
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let foreground = args.peek().is_some_and(|arg| arg == "--allow-foreground");
+    if foreground || args.peek().is_some_and(|arg| arg == "--offscreen") {
+        args.next();
+    }
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
         "usage: visual_scene focus-<activity|review|running|changes|context>[-expanded|-loading|-empty|-unavailable|-error] or focus-context-stale, focus-activity-waiting, focus-review-waiting, focus-review-input, focus-journey <output-directory> [320xHEIGHT|440xHEIGHT]; visual_scene <reading-focus|reading-project|reading-both|reading-sessions|reading-changes|reading-outcomes|reading-menu|reading-timeline|reading-inspector|streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-sending|atelier-model|atelier-slash-board|atelier-slash-timeline|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash|atelier-slash-home> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey|--scroll-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--first-send|--model-apply|--composer-paste|--reading-journey|--timeline-click|--landing-click|--landing-slash [WIDTHxHEIGHT]",
     )?;
+    if foreground
+        && !matches!(
+            scene.as_str(),
+            "--goal-journey" | "--scroll-journey" | "focus-review-input"
+        )
+    {
+        return Err("--allow-foreground is restricted to native sheets, scroll measurement and Review screen capture".into());
+    }
     if scene == "--goal-journey" {
         let port = args
             .next()

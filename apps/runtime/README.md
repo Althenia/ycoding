@@ -283,6 +283,8 @@ and filesystem entries remain unchanged.
 
 `session.list` has one handler for local and remote callers: it reads the lock-free `SessionIndex` (`apps/core/src/session/index.rs`) in O(log N + limit) without scanning the full Session inventory or cold-booting Locations. It serves `asc`, `desc`, `pinned` and `active` order, status and summary search, limits of 1–200, and opaque cursors only where another page exists; each cursor carries its page's filters, so a request with only a cursor continues the original query. The dispatcher's remote-caller flag decides only what `workspace` names: a remote caller passes an advertised workspace token, resolved and placement-checked through `remote_derived::target`, and a local caller passes a workspace ID. `tests/remote_session_list.rs` covers both callers.
 
+`tests/session_read_latency.rs` also exercises directory and child lists mixed with point reads across two [local send windows](../../docs/architecture.md#local-transport) on one native connection. It counts runtime invocations separately from caller deadlines and checks typed cursor rejection followed by a valid list.
+
 `tests/remote_placement.rs` exercises these boundaries with the real Session
 store, Location services, filesystem search, shell and quota services through
 authenticated connector dispatch.

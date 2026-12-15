@@ -869,18 +869,26 @@ describe("repository data", () => {
   })
 
 
-  test("pins each approved determination by crate and version with canonical Apache evidence", async () => {
+  test("pins each approved determination by crate and version with canonical Apache and MIT evidence", async () => {
     expect(data.elections.map((entry) => `${entry.crate} ${entry.version}`).sort()).toEqual([
       "glidesort 0.1.2",
       "htmlescape 0.3.1",
       "lmdb-master-sys 0.2.6",
+      "mod_use 0.2.3",
       "objc2-core-foundation 0.3.2",
       "objc2-core-services 0.3.2",
+      "synchrony 0.1.9",
     ])
     expect(data.corrections.map((entry) => `${entry.crate} ${entry.version} ${entry.declared} ${entry.effective}`)).toEqual([
       "nalgebra 0.30.1 BSD-3-Clause Apache-2.0",
     ])
     for (const entry of data.elections) {
+      if (entry.crate === "mod_use" || entry.crate === "synchrony") {
+        expect(entry.license).toBe("MIT")
+        expect(entry.sha256).toBe("b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5")
+        expect(entry.source).toBe("https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt")
+        continue
+      }
       expect(entry.license).toBe("Apache-2.0")
       expect(entry.sha256).toBe("cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")
       expect(entry.source).toBe("https://www.apache.org/licenses/LICENSE-2.0.txt")

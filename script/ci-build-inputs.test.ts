@@ -188,6 +188,15 @@ function workflowJobs(name: string) {
   }))
 }
 
+test("macOS acceptance steps require the offscreen scene launcher", () => {
+  const steps = workflowJobs("test")["native-desktop-macos"]!.steps
+  const scripts = steps.flatMap((step) => typeof step.run === "string" ? [step.run] : [])
+  const launches = scripts.flatMap((script) => script.split("\n").map((line) => line.trim()).filter((line) => line.startsWith('"$fixture"')))
+  expect(launches.length).toBeGreaterThan(0)
+  for (const launch of launches) expect(launch).toStartWith('"$fixture" --offscreen ')
+  expect(scripts.join("\n")).not.toContain("--allow-foreground")
+})
+
 test("keeps the normal source and native checks successful on a skip and exposes real build failures", () => {
   const jobs = workflowJobs("test")
   const workflow = yamlFields(Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/test.yml"), "utf8")))

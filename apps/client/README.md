@@ -8,6 +8,8 @@
 
 The connection admits at most 16 ordinary reads, 8 `session.wait` calls and 32 commands across the driver channels, backlog and in-flight requests. Session and Form scopes share a per-owner limit of 4 reads, 2 waits and 8 commands. Excess calls await capacity in the caller. At most 24 commands can occupy the 32 wire slots; queries and waits together also use at most 24. Permits follow the request through settlement or cancellation. Shutdown wakes callers still waiting for capacity.
 
+Admission does not guarantee immediate transmission. The [local transport](../../docs/architecture.md#local-transport) spaces sustained requests after the initial burst. A caller's timeout includes that wait; cancelling a queued request before handoff does not spend a send slot.
+
 A temporary byte or slot limit defers work without blocking an independent request that fits. The driver rejects requests that cannot fit even an empty negotiated window. It gives reads an initial preference, then gives waiting commands a turn after four read admissions. Commands for the same Session and commands without a Session each keep their own order.
 
 A response for a durably admitted operation confirms admission only. A typed runtime error is `Error::Server`. `Error::Unsent` means the request never crossed the send boundary; `Error::Unknown` means it crossed that boundary without a known settlement. The send boundary is acceptance by the carrier, not selection for encoding. Dropping a call cancels its own wire request without claiming rollback. A transmitted call retains its peer slot until the cancellation is handed off. The library never retries or replays a call. Reconcile uncertain mutations through a canonical read before deciding what to do next.

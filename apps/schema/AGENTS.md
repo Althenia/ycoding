@@ -44,7 +44,17 @@ It does not own wire messages or operation descriptors (`protocol/ycoding/v5`, b
 2. Edit the module and its definition inventory (`session_event.rs`, `event_manifest.rs`, `durable_event_manifest.rs`).
 3. For a public durable event, regenerate the version map with `cargo run --locked -p ycoding-schema --example public_durable_versions` and update `apps/shared/src/protocol/public-durable-versions.json`. The runtime test `session_log_events` checks that every public durable variant has a TypeScript encoder case.
 4. Update the owning `protocol/ycoding/v5` message and its consumers, then the docs page that specifies the behavior.
-5. Regenerate fixtures only through their generators and never edit them by hand. `bun apps/schema/tests/generate-domain-json.ts` is self-contained. `tests/generate-domain-types.ts` imports `packages/schema`, which this workspace does not contain, so it does not run from this checkout.
+5. Regenerate fixtures only through their generators and never edit them by hand. `bun apps/schema/tests/generate-domain-json.ts` is self-contained. For the durable golden, use the command below. Full Effect corpus generation with `tests/generate-domain-types.ts` still requires `packages/schema`, which this workspace does not contain.
+
+## Regenerate the durable golden
+
+From the repository root:
+
+```sh
+bun apps/schema/tests/generate-durable-golden.ts
+```
+
+The generator uses the ordered `eventManifests.durable` snapshot from the original `855267a` fixture, pinned in [`tests/fixtures/durable-event-manifest-legacy.json`](./tests/fixtures/durable-event-manifest-legacy.json). It applies the same durable golden logic as the full Effect generator, without importing Effect, `packages/schema`, or the Rust manifest under test. It updates only `eventManifests.durable` in `tests/fixtures/domain-support.json`; it does not regenerate the other support fields or `domain-types.json`. Pass one path to a canonical JSON copy of `domain-support.json` to regenerate that copy instead. A second run leaves identical output untouched.
 
 ## Checks
 

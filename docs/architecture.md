@@ -204,6 +204,8 @@ Three layers are stacked, and each has one job.
 
 ### Local transport
 
+Local clients can send an initial burst of 32 normal frames. Under sustained traffic the v5 machine [paces further handoffs](../specs/moq-transport.md#limits) across the remaining send budget (120 normal frames per 12.5 seconds). The receiver still enforces 120 per 10 seconds. Waiting for a send slot counts against the caller's deadline, before the runtime starts its handler deadline. Heartbeats and credits use a separate budget.
+
 The native client sends a v5 Ping every 300 ms and allows 500 ms for its matching Pong. The runtime probes local peers at most one second apart and waits up to two seconds for a matching reply. A tighter delivery deadline still wins. A timed-out client retires its generation, settles sent but unanswered calls as unknown and releases subscriptions. Reconnection belongs to the frontend. Desktop retries after 100, 550 and then 600 ms; the TUI doubles from 100 ms to a 600 ms ceiling. Both add up to 25% jitter and retain the retry step across connections shorter than 30 seconds.
 
 1. The client resolves an endpoint: the managed service's registration file, an explicit URL, or a private runtime it started (`apps/client/src/endpoint.rs`). Managed and private endpoints must be `http` on a numeric loopback address; a registered wildcard bind connects to the matching loopback address. An explicit endpoint may be `http` or `https`.

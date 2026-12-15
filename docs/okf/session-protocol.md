@@ -35,7 +35,7 @@ sources:
   resource: repo:///docs/runtime.md#transcript-history
 generated:
   by: agent:ycoding
-  at: '2026-12-14T22:51:03Z'
+  at: '2026-12-15T02:23:22Z'
 verified: []
 ---
 
@@ -79,6 +79,8 @@ An inventory-based snapshot binds resident row revisions and byte segments to th
 Desktop shows a validated snapshot before pending messages and file changes arrive. For service unavailability it retries the same cursor once with a self-contained window of up to 12 messages. If a refresh fails, the last confirmed conversation stays visible with Retry.[^desktop-chat]
 
 The TUI and Desktop wait for selected-Session coverage before recovery reads. Web recovery accepts only a head snapshot fenced to the current connection, selection, and live subscription; inventory signals trigger coalesced watermark probes, not automatic head reloads.[^arch-doc]
+
+The terminal reports a failed Session picker directory reload or background shell inventory read in the status bar. A refresh clears only its own warning, even if both reads failed. The Shell tab distinguishes a failed read from an empty list and offers `r retry`. A successful older-page retry clears the Side chats error.[^runtime-picker]
 
 The terminal Session picker coalesces pending ancestor reads in one refresh and retains the last confirmed rows for any activity group that cannot be confirmed.[^runtime-picker]
 

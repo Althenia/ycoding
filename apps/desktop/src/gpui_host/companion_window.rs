@@ -385,10 +385,7 @@ impl Render for CompanionWindow {
         let palette = crate::presentation::shell_palette(desktop.appearance.theme, dark);
         crate::gpui_view::begin_frame(
             palette,
-            desktop.appearance.animations
-                && !cx.reduce_motion()
-                && window.is_window_active()
-                && window.is_visible(),
+            super::motion_enabled(desktop.appearance.animations, window, cx),
         );
         let brief = brief(&desktop.state, shell::now_ms());
         let execution = brief
@@ -428,7 +425,9 @@ impl Render for CompanionWindow {
             field,
             self.notice,
             move |_, cx| {
-                let _ = main.update(cx, |_, window, _| window.activate_window());
+                let _ = main.update(cx, |_, window, cx| {
+                    super::activate_interactive_window(window, cx)
+                });
             },
         )
         .into_any_element()

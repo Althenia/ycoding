@@ -873,6 +873,7 @@ fn shell_key(app: &mut App, key: &Key) -> Option<Next> {
     let shells = shell_order(&app.shells);
     let index = shell_index(app, &shells);
     let next = match key {
+        Key::Char('r') if shells.is_empty() && app.shell_list_error.is_some() => Next::Shells,
         Key::Up if index == 0 => return Some(close(app)),
         Key::Up => {
             app.composer.shell = Some(shells[index - 1].id.clone());
@@ -1124,6 +1125,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
             side.loading = false;
             match result {
                 Ok((chats, cursor)) => {
+                    side.error = None;
                     if reset {
                         side.chats.clear();
                     }
@@ -2230,11 +2232,18 @@ pub(crate) fn duration(millis: u64) -> String {
 fn shells(app: &App, width: usize, now: u64) -> Dock {
     let shells = shell_order(&app.shells);
     if shells.is_empty() {
+        let (message, hints) = match &app.shell_list_error {
+            Some(error) => (
+                text(terminal::safe(error), ERROR),
+                vec![("r", "retry"), ("Esc", "close")],
+            ),
+            None => (text("No shell commands", SUBDUED), vec![("Esc", "close")]),
+        };
         return Dock {
-            body: vec![Row::from(vec![text("No shell commands", SUBDUED)])],
+            body: vec![Row::from(vec![message])],
             focus: 0,
             note: Row::default(),
-            hints: hint_row(vec![("Esc", "close", 0)]).into(),
+            hints: hint_row(spaced(hints)).into(),
             caret: None,
         };
     }
@@ -3376,6 +3385,36 @@ mod tests {
             due(&mut app),
             Some(Op::SideChats { cursor: None, .. })
         ));
+    }
+
+    #[test]
+    fn recovered_side_chat_page_clears_only_the_current_list_failure() {
+        let mut app = side_app(Vec::new());
+        app.composer.side.cursor = Some("older".into());
+        let older = |app: &mut App| {
+            let Some(Next::Op(Op::SideChats { generation, .. })) = app.react(Key::Ctrl('n'), SIZE)
+            else {
+                panic!("expected a request for older side chats");
+            };
+            generation
+        };
+        let failed = older(&mut app);
+        apply(
+            &mut app,
+            Outcome::SideChats(failed, false, Err("session.list timed out".into())),
+        );
+        let warning = |app: &App| {
+            text(app, SIZE)
+                .iter()
+                .any(|line| line.contains("Unable to load side chats: session.list timed out"))
+        };
+        assert!(warning(&app));
+        let retry = older(&mut app);
+        let page = |generation| Outcome::SideChats(generation, false, Ok((Vec::new(), None)));
+        apply(&mut app, page(failed));
+        assert!(warning(&app));
+        apply(&mut app, page(retry));
+        assert!(!warning(&app));
     }
 
     #[test]

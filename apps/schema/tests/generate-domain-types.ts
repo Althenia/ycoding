@@ -105,9 +105,9 @@ import { SessionOrchestration } from "../../../../packages/schema/src/session-or
 import { SessionSkillStatus } from "../../../../packages/schema/src/session-skill-status.ts"
 import { SessionWorkCompletion } from "../../../../packages/schema/src/session-work-completion.ts"
 import { SessionEvent } from "../../../../packages/schema/src/session-event.ts"
-import { DurableEventManifest } from "../../../../packages/schema/src/durable-event-manifest.ts"
 import { Session } from "../../../../packages/schema/src/session.ts"
 import { EventManifest } from "../../../../packages/schema/src/event-manifest.ts"
+import { durableManifestGolden } from "./generate-durable-golden.ts"
 
 export type Corpus = { name: string; schema: Schema.Codec<unknown, unknown>; samples: readonly string[] }
 function negativeZeros(value: unknown, path = "$", result: string[] = []) {
@@ -5317,7 +5317,7 @@ function supportGoldens() {
     eventManifests: {
       all: EventManifest.Definitions.map((definition) => definition.type),
       server: EventManifest.ServerDefinitions.map((definition) => definition.type),
-      durable: Array.from(DurableEventManifest.Durable.keys()),
+      durable: durableManifestGolden(),
     },
   }
 }

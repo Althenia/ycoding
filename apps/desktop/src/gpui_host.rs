@@ -32,6 +32,8 @@ mod glow;
 pub(crate) mod icons;
 mod interaction;
 pub(crate) mod motion;
+#[cfg(feature = "visual-fixture")]
+mod offscreen;
 mod panels;
 mod reading;
 mod requests;
@@ -90,6 +92,25 @@ pub fn run(application: Box<dyn Application>, layout_path: PathBuf) -> Result<()
         }
     });
     outcome.replace(Ok(()))
+}
+
+fn offscreen_fixture(_cx: &App) -> bool {
+    #[cfg(feature = "visual-fixture")]
+    return _cx.has_global::<offscreen::Offscreen>();
+    #[cfg(not(feature = "visual-fixture"))]
+    false
+}
+
+fn motion_enabled(animations: bool, window: &Window, cx: &App) -> bool {
+    animations
+        && !cx.reduce_motion()
+        && (offscreen_fixture(cx) || (window.is_window_active() && window.is_visible()))
+}
+
+fn activate_interactive_window(window: &mut Window, cx: &App) {
+    if !offscreen_fixture(cx) {
+        window.activate_window();
+    }
 }
 
 struct Root(Option<Desktop>);
@@ -2662,7 +2683,7 @@ impl Desktop {
     fn open_companion_window(&mut self, window: &mut Window, cx: &mut Context<Root>) {
         if let Some(handle) = self.companion_window
             && handle
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |_, window, cx| activate_interactive_window(window, cx))
                 .is_ok()
         {
             return;
@@ -2679,6 +2700,8 @@ impl Desktop {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(420.), px(360.))),
+                    show: !offscreen_fixture(cx),
+                    focus: !offscreen_fixture(cx),
                     titlebar: Some(TitlebarOptions {
                         title: Some("YCoding Companion".into()),
                         ..Default::default()
@@ -3477,10 +3500,7 @@ impl Desktop {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let palette = presentation::shell_palette(self.appearance.theme, dark);
-        let animate = self.appearance.animations
-            && !cx.reduce_motion()
-            && window.is_window_active()
-            && window.is_visible();
+        let animate = motion_enabled(self.appearance.animations, window, cx);
         gpui_view::begin_frame(palette, animate);
         let presentation::ShellPalette {
             canvas: background,
@@ -4876,6 +4896,33 @@ fn disabled(label: &str) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "visual-fixture")]
+    #[gpui::test]
+    fn only_fixture_apps_can_animate_hidden_windows(cx: &mut gpui::TestAppContext) {
+        struct Scene;
+        impl Render for Scene {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let options = offscreen::options();
+        assert!(!options.show && !options.focus);
+        let (_, cx) = cx.add_window_view(|_, _| Scene);
+        cx.deactivate_window();
+        cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        cx.update(|window, cx| {
+            assert!(!offscreen_fixture(cx));
+            assert!(!motion_enabled(true, window, cx));
+            cx.set_global(offscreen::Offscreen);
+            assert!(motion_enabled(true, window, cx));
+            assert!(!motion_enabled(false, window, cx));
+            cx.set_reduce_motion(true);
+            assert!(!motion_enabled(true, window, cx));
+            activate_interactive_window(window, cx);
+            assert!(!window.is_window_active());
+        });
+    }
 
     #[test]
     fn child_conversation_keeps_its_draft_separate_from_the_master() {

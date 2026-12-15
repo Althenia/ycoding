@@ -455,21 +455,21 @@ jobs:
         timeout-minutes: 2
         run: |
           fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
-          "$fixture" --editor-focus 1000x600
+          "$fixture" --offscreen --editor-focus 1000x600
 
       - name: Verify AppKit Plugins failure and recovery
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
-          "$fixture" --plugins-recovery 1000x600
+          "$fixture" --offscreen --plugins-recovery 1000x600
 
       - name: Verify AppKit Incident guidance
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 2
         run: |
           fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
-          "$fixture" --usage-journey 1000x600
+          "$fixture" --offscreen --usage-journey 1000x600
 
       - name: Capture the matched AppKit Companion dock
         id: desktop-companion-capture
@@ -477,7 +477,7 @@ jobs:
         timeout-minutes: 2
         run: |
           fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
-          "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1181x645
+          "$fixture" --offscreen streaming "$RUNNER_TEMP/gpui-scenes" 1181x645
 
       - name: Capture synthetic AppKit Desktop scenes
         id: desktop-visual
@@ -487,20 +487,20 @@ jobs:
           fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           outcome=0
           for scene in streaming settings new-chat; do
-            "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
+            "$fixture" --offscreen "$scene" "$RUNNER_TEMP/gpui-scenes" || outcome=1
           done
           for viewport in 1000x600 1180x900 1181x900; do
-            "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+            "$fixture" --offscreen streaming "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
           done
           # Hosted AppKit previously realized only 645 points of content height.
           # Keep the 900-point targets above and collect explicit matched references too.
           for scene in streaming settings new-chat; do
-            "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" 1440x645 || outcome=1
+            "$fixture" --offscreen "$scene" "$RUNNER_TEMP/gpui-scenes" 1440x645 || outcome=1
           done
-          "$fixture" streaming "$RUNNER_TEMP/gpui-scenes" 1180x645 || outcome=1
+          "$fixture" --offscreen streaming "$RUNNER_TEMP/gpui-scenes" 1180x645 || outcome=1
           for viewport in 1000x600 1440x645; do
             for scene in context-meter context-breakdown; do
-              "$fixture" "$scene" "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
+              "$fixture" --offscreen "$scene" "$RUNNER_TEMP/gpui-scenes" "$viewport" || outcome=1
             done
           done
           exit "$outcome"

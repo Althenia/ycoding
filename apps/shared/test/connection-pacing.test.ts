@@ -31,10 +31,18 @@ import type { Decision } from "../src/protocol/v5/connection"
 import { Connection, defaultBudgets } from "../src/protocol/v5/connection"
 import { MoqCarrier } from "../src/protocol/v5/moq"
 
-function makePair(now = 0, tracks = false, tinyCount: number = defaultBudgets.tinyCount, eventWindowBytes: number = defaultBudgets.eventWindowBytes) {
+function makePair(
+  now = 0,
+  tracks = false,
+  tinyCount: number = defaultBudgets.tinyCount,
+  eventWindowBytes: number = defaultBudgets.eventWindowBytes,
+  local = false,
+) {
+  const sender = local ? PeerRole.LOCAL_CLIENT : PeerRole.REMOTE_CLIENT
+  const receiver = local ? PeerRole.SERVER : PeerRole.RELAY
   const client = new Connection({
-    role: PeerRole.REMOTE_CLIENT,
-    peer: PeerRole.RELAY,
+    role: sender,
+    peer: receiver,
     operations,
     eventTypes: [],
     now,
@@ -42,8 +50,8 @@ function makePair(now = 0, tracks = false, tinyCount: number = defaultBudgets.ti
     budgets: { tinyCount, eventWindowBytes },
   })
   const relay = new Connection({
-    role: PeerRole.RELAY,
-    peer: PeerRole.REMOTE_CLIENT,
+    role: receiver,
+    peer: sender,
     operations,
     eventTypes: [],
     epoch: "conn-epoch",
@@ -546,8 +554,8 @@ test("an older peer's reordered track receipt is harmless, but an unsent receipt
   )
 })
 
-test("request bursts pace within the rate window instead of closing the connection", () => {
-  const { client, relay } = makePair(0)
+function requestBurst(local: boolean) {
+  const { client, relay } = makePair(0, local, undefined, undefined, local)
   const operation = operations.find((item) => item.diagnosticName === "session.todo.list")!
   const scope = create(ScopeSchema, { target: { case: "session", value: "ses_pace" } })
   const payload = encodeStrict(
@@ -563,7 +571,7 @@ test("request bursts pace within the rate window instead of closing the connecti
   let now = 10
   const handed: number[] = []
 
-  for (let index = 0; index < cap + 10; index++) {
+  for (let index = 0; index < 2 * cap + 10; index++) {
     const admitted = client.request(operation.operationId, scope, payload, payload.byteLength + 512, now)
     expect(admitted.requestID).toBeDefined()
     const requestID = admitted.requestID!
@@ -603,10 +611,24 @@ test("request bursts pace within the rate window instead of closing the connecti
     now += 10
   }
 
-  expect(handed).toHaveLength(cap + 10)
-  expect(handed[cap]! - handed[0]!).toBeGreaterThanOrEqual(window)
+  expect(handed).toHaveLength(2 * cap + 10)
+  const sendWindow = window + Math.floor(window / 4)
   for (let i = 0; i <= handed.length - cap - 1; i++)
-    expect(handed[i + cap]! - handed[i]!).toBeGreaterThanOrEqual(window)
+    expect(handed[i + cap]! - handed[i]!).toBeGreaterThanOrEqual(sendWindow)
+  return handed
+}
+
+test("request bursts pace within the rate window instead of closing the connection", () => {
+  const handed = requestBurst(false)
+  expect(handed[defaultBudgets.clientRate - 1]! - handed[0]!).toBe(10 * (defaultBudgets.clientRate - 1))
+})
+
+test("local traffic keeps a startup burst and spreads subsequent requests across rolling windows", () => {
+  const handed = requestBurst(true)
+  const burst = defaultBudgets.pendingRequests
+  expect(handed[burst - 1]! - handed[0]!).toBe(10 * (burst - 1))
+  expect(Math.max(...handed.slice(1).map((time, i) => time - handed[i]!))).toBeLessThan(500)
+  expect(handed[2 * defaultBudgets.clientRate]! - handed[0]!).toBeLessThanOrEqual(2.5 * defaultBudgets.rateWindowMs + 500)
 })
 
 test("healthy bulk delivery paces credits within the peer tiny rate", () => {

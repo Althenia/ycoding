@@ -103,39 +103,55 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
         "paging window exited before measurement".into()
     )));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         cx.set_quit_mode(QuitMode::Explicit);
         let backend: Rc<dyn Application> = fixture.clone();
         let bounds = Bounds::centered(None, size, cx);
         let layout = output.join("paging-layout.json");
         let init = result.clone();
-        let window = match cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, move |window, cx| {
+        let window = match cx.open_window(scene_window(bounds), move |window, cx| {
             cx.new(|cx| match Desktop::new(backend, layout, window, cx) {
                 Ok(mut desktop) => {
                     desktop.companion.state.open = false;
+                    desktop.atelier_view = crate::atelier::View::Focus;
+                    desktop.appearance.animations = false;
                     Root(Some(desktop))
                 }
-                Err(error) => { *init.borrow_mut() = Err(error); Root(None) }
+                Err(error) => {
+                    *init.borrow_mut() = Err(error);
+                    Root(None)
+                }
             })
         }) {
             Ok(window) => window,
-            Err(error) => { *result.borrow_mut() = Err(format!("open paging window: {error}")); cx.quit(); return; }
+            Err(error) => {
+                *result.borrow_mut() = Err(format!("open paging window: {error}"));
+                cx.quit();
+                return;
+            }
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut before = None;
             let mut clicked = false;
             let mut settled = 0;
             for _ in 0..600 {
                 let (tx, rx) = futures_channel::oneshot::channel();
-                if window.update(cx, |_, window, _| window.on_next_frame(move |_, _| { let _ = tx.send(()); })).is_err() || rx.await.is_err() { break; }
+                let requested = window.update(cx, |_, window, _| window.on_next_frame(move |_, _| { let _ = tx.send(()); }));
+                let timeout = cx.background_executor().timer(Duration::from_secs(2));
+                if requested.is_err() || !matches!(futures_util::future::select(rx, timeout).await, futures_util::future::Either::Left((Ok(()), _))) {
+                    *result.borrow_mut() = Err("paging fixture lost its native frame".into());
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
                 let step = window.update(cx, |root, window, cx| {
                     let Some(desktop) = &mut root.0 else { return Some(Err("paging desktop did not initialize".to_owned())); };
+                    let viewport = desktop.scroll.bounds();
+                    let viewport_top = f32::from(viewport.origin.y);
+                    let viewport_height = f32::from(viewport.size.height);
                     if !clicked {
                         let [left, top, width, height] = recorded("more-transcript")?;
-                        let [_, row, _, _] = recorded("transcript-message-resident-0")?;
-                        let [_, viewport_top, _, viewport_height] = recorded("transcript-scroll")?;
+                        let [_, row, _, _] = recorded("focus-prompt-resident-0")?;
                         if row < viewport_top || row >= viewport_top + viewport_height || top < viewport_top || top + height > viewport_top + viewport_height {
                             return Some(Err("paging baseline and load control are not visible".to_owned()));
                         }
@@ -147,9 +163,8 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
                     } else if fixture.calls.get() == 1 && desktop.state.chat.transcript_pages.as_ref().is_some_and(|history| history.prepend == 1) {
                         settled += 1;
                         if settled >= 4 {
-                            let Some([_, after, _, _]) = recorded("transcript-message-resident-0") else { return Some(Err("resident row is not visible after paging".to_owned())); };
-                            let [_, viewport_top, _, viewport_height] = recorded("transcript-scroll")?;
-                            if after < viewport_top || after >= viewport_top + viewport_height { return Some(Err("resident row left the viewport after paging".to_owned())); }
+                            let Some([_, after, _, _]) = recorded("focus-prompt-resident-0") else { return Some(Err("resident row is not visible after paging".to_owned())); };
+                            if after < viewport_top || after >= viewport_top + viewport_height { return Some(Err(format!("resident row left the viewport after paging: y={after}, bounds={viewport_top}+{viewport_height}, max={:?}, offset={:?}", desktop.scroll.max_offset().y, desktop.scroll.offset().y))); }
                             let delta = after - before.expect("baseline row");
                             return Some(if delta.abs() <= 1.0 { Ok(format!("native viewport anchor: {:.2} -> {after:.2} points; delta {delta:.2} points", before.expect("baseline row"))) } else { Err(format!("native viewport moved {delta:.2} points")) });
                         }
@@ -162,7 +177,7 @@ pub fn paging_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
                     return;
                 }
             }
-            *result.borrow_mut() = Err("paging fixture did not complete within 600 frames".into());
+            *result.borrow_mut() = Err(format!("paging fixture did not complete within 600 frames: clicked={clicked}, reads={}, settled={settled}", fixture.calls.get()));
             cx.update(|cx| cx.quit());
         }).detach();
     });

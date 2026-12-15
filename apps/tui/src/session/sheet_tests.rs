@@ -3677,6 +3677,67 @@ fn focus_wraps_long_prompts_at_the_available_edge() {
 }
 
 #[test]
+fn focus_centers_prompt_content_after_reflow() {
+    for (text, heights) in [
+        (format!("{}end", "wide ".repeat(15)), [2, 1, 2]),
+        ("first\nsecond\nthird".to_owned(), [3, 3, 3]),
+    ] {
+        let mut app = fixture();
+        app.system_light = false;
+        app.sheets.view = View::Focus;
+        app.transcript.messages = vec![
+            json!({"id":"u1","type":"user","text":text,"time":{"created":1_000,"consumed":1_001}}),
+        ];
+        for (width, height) in [80, 140, 80].into_iter().zip(heights) {
+            let grid = crate::testing::grid(&view::frame(&app, (width, 24)));
+            let rows = grid.rows();
+            let top = rows
+                .iter()
+                .position(|row| row.trim_end().ends_with('┐'))
+                .unwrap();
+            let bottom = rows
+                .iter()
+                .position(|row| row.trim_end().ends_with('┘'))
+                .unwrap();
+            let fill = crate::testing::rgb(crate::message::PROMPT);
+            let left = grid
+                .row(top)
+                .iter()
+                .position(|cell| cell.bg == fill)
+                .unwrap();
+            let right = rows[top].trim_end().chars().count() - 1;
+            let bubble = |y| {
+                grid.row(y)[left..right]
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            };
+            assert_eq!(
+                bottom - top,
+                height + 1,
+                "{}",
+                rows[top..=bottom + 1].join("\n")
+            );
+            assert!(bubble(top).trim().is_empty() && bubble(bottom).trim().is_empty());
+            for y in top..=bottom {
+                assert!(grid.row(y)[left..right].iter().all(|cell| cell.bg == fill));
+            }
+            let content = (top + 1..bottom)
+                .map(|y| {
+                    assert_eq!(grid.row(y)[right].symbol(), "│");
+                    let line = bubble(y);
+                    assert_eq!(line.len() - line.trim_start().len(), 2);
+                    line.trim().to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(content.join(" "), text.replace('\n', " "));
+            assert_eq!(grid.row(bottom + 1)[right].symbol(), "✓");
+            assert_ne!(grid.row(bottom + 1)[right].bg, fill);
+        }
+    }
+}
+
+#[test]
 fn focus_sets_each_prompt_as_an_inset_bubble() {
     let mut app = studio();
     app.sheets.view = View::Focus;
@@ -3686,7 +3747,8 @@ fn focus_sets_each_prompt_as_an_inset_bubble() {
         .iter()
         .position(|row| row.contains("Clear the stale benchmark"))
         .expect("the prompt");
-    assert!(wide[prompt].trim_end().ends_with('┐') && !wide[prompt].contains('▌'));
+    assert!(wide[prompt - 1].trim_end().ends_with('┐'));
+    assert!(wide[prompt].trim_end().ends_with('│') && !wide[prompt].contains('▌'));
     assert!(!wide[prompt].contains("YOU") && wide[prompt].contains('●'));
     assert!(
         !wide
@@ -4837,7 +4899,8 @@ fn signal_structure_focus_and_timeline() {
         .position(|row| row.contains("Fix the overflow bug"))
         .unwrap();
     assert!(!rows.iter().any(|line| line.contains("YOU")));
-    assert!(rows[at].trim_end().ends_with('┐'));
+    assert!(rows[at - 1].trim_end().ends_with('┐'));
+    assert!(rows[at].trim_end().ends_with('│'));
     assert_eq!(grid.row(at)[123].bg, grid.row(at + 1)[123].bg);
     assert_ne!(grid.row(at)[123].bg, grid.row(at)[0].bg);
     app.sheets.view = View::Timeline;
@@ -5092,7 +5155,8 @@ fn reading_room_receipts() {
             .position(|line| line.contains("Fix the overflow bug"))
             .unwrap();
         assert!(!rows.iter().any(|line| line.contains("YOU")));
-        assert!(rows[at].trim_end().ends_with('┐'));
+        assert!(rows[at - 1].trim_end().ends_with('┐'));
+        assert!(rows[at].trim_end().ends_with('│'));
         assert!(!rows[at].contains('✓'));
         assert!(rows[at + 1].contains('┘'));
         assert_eq!(rows[at + 2].trim(), "✓✓");

@@ -46,12 +46,19 @@ pub fn review_journey() -> Result<(), String> {
     });
     let outcome = Rc::new(RefCell::new(Err("review journey did not run".to_owned())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    offscreen::run(outcome.clone(), move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let result = result.clone();
-        let window = cx.open_window(WindowOptions::default(), move |window, cx| {
-            cx.new(|cx| Root(Some(Desktop::new(fixture, PathBuf::from("/dev/null/layout"), window, cx).unwrap())))
-        }).unwrap();
+        let window = cx
+            .open_window(offscreen::options(), move |window, cx| {
+                cx.new(|cx| {
+                    Root(Some(
+                        Desktop::new(fixture, PathBuf::from("/dev/null/layout"), window, cx)
+                            .unwrap(),
+                    ))
+                })
+            })
+            .unwrap();
         cx.spawn(async move |cx| {
             let outcome = window.update(cx, |root, window, cx| {
                 let desktop = root.0.as_mut().unwrap();

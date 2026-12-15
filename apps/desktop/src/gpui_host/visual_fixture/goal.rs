@@ -186,6 +186,7 @@ fn advance(
 }
 
 pub fn goal_journey(port: u16) -> Result<(), String> {
+    let foreground = Foreground::require("--goal-journey")?;
     let root = fs::canonicalize(".").map_err(|e| e.to_string())?;
     if !root
         .file_name()
@@ -218,12 +219,12 @@ pub fn goal_journey(port: u16) -> Result<(), String> {
     );
     let outcome = Rc::new(RefCell::new(Err("Goal journey exited early".into())));
     let result = outcome.clone();
-    gpui_platform::application().run(move |cx| {
+    foreground.run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let bounds = Bounds::centered(None, size(px(1080.), px(840.)), cx);
         let controller = app.clone();
         let window = cx
-            .open_window(scene_window(bounds), move |window, cx| {
+            .open_window(foreground.window(bounds), move |window, cx| {
                 cx.new(|cx| {
                     Root(Some(
                         Desktop::new(controller, root.join("layout.json"), window, cx).unwrap(),
@@ -231,7 +232,6 @@ pub fn goal_journey(port: u16) -> Result<(), String> {
                 })
             })
             .unwrap();
-        cx.activate(true);
         cx.spawn(async move |cx| {
             let mut stage = Stage::Connect;
             let start = Instant::now();

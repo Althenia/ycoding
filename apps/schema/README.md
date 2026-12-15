@@ -140,8 +140,8 @@ All paths below are relative to `packages/schema/src`.
 
 ### Effect conformance corpus
 
-Run `bun apps/schema/tests/generate-domain-types.ts`. Add actual Effect schemas and valid/invalid JSON document strings to exported `corpus` (`Corpus`/`goldens` are reusable), then register typed Rust round trips in `tests/domain_types.rs`. Decode rejection produces null output; encoding exceptions fail generation. Fixture envelopes contain JSON document strings to preserve lone units. Assert exact encoded bytes, presence/order, numeric boundaries, and encoded negative-zero paths, not unordered object equality alone.
+Full regeneration with `bun apps/schema/tests/generate-domain-types.ts` requires the legacy `packages/schema` workspace, which is not in this checkout. Add actual Effect schemas and valid/invalid JSON document strings to exported `corpus` (`Corpus`/`goldens` are reusable), then register typed Rust round trips in `tests/domain_types.rs`. Decode rejection produces null output; encoding exceptions fail generation. Fixture envelopes contain JSON document strings to preserve lone units. Assert exact encoded bytes, presence/order, numeric boundaries, and encoded negative-zero paths, not unordered object equality alone.
 
-`domain-support.json` covers real identifier generation and event inventory/version helpers. Only external crypto entropy is replaced and restored; the generator also checks explicit-undefined omission. Regenerate twice and compare fixture bytes; never hand-edit fixtures.
+`domain-support.json` covers real identifier generation and event inventory/version helpers. Only external crypto entropy is replaced and restored; the full generator also checks explicit-undefined omission. To regenerate only its durable manifest without legacy dependencies, follow [Regenerate the durable golden](./AGENTS.md#regenerate-the-durable-golden). Regenerate twice and compare fixture bytes; never hand-edit fixtures.
 
 Run per-crate checks with a 4096 MiB process limit. Set an ignored lane-specific `CARGO_TARGET_DIR` if another lane holds Cargo's shared target lock; do not change manifests or lockfiles to resolve it.

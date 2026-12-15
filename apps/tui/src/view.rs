@@ -922,7 +922,7 @@ fn message_lines(
                 now,
                 still,
             );
-            terminal::mark(&mut lines, 0, terminal::Node::Prompt);
+            terminal::mark(&mut lines, 1, terminal::Node::Prompt);
             lines
         }
         Some("assistant") => crate::message::assistant(&mut context, message, width),

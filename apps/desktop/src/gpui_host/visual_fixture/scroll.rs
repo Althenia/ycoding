@@ -269,7 +269,33 @@ async fn measure(
     Ok(())
 }
 
+async fn wait_for_foreground(handle: WindowHandle<Root>, cx: &mut AsyncApp) -> Result<(), String> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _observers = handle
+        .update(cx, |_, window, cx| {
+            let ready = move |window: &Window| {
+                if window.is_window_active() && window.is_visible() {
+                    let _ = tx.try_send(());
+                }
+            };
+            ready(window);
+            let activated = ready.clone();
+            let activation =
+                cx.observe_window_activation(window, move |_, window, _| activated(window));
+            let visibility =
+                cx.observe_window_visibility(window, move |_, _, window, _| ready(window));
+            (activation, visibility)
+        })
+        .map_err(|error| error.to_string())?;
+    let timeout = cx.background_executor().timer(Duration::from_secs(5));
+    match futures_util::future::select(Box::pin(rx.recv()), timeout).await {
+        futures_util::future::Either::Left((Ok(()), _)) => Ok(()),
+        _ => Err("Scroll measurement requires an active, visible AppKit window".into()),
+    }
+}
+
 pub fn scroll_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
+    let foreground = Foreground::require("--scroll-journey")?;
     let (width, height) = viewport
         .map(parse_viewport)
         .transpose()?
@@ -281,7 +307,7 @@ pub fn scroll_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
         .map_err(|error| format!("use a fresh scroll output directory: {error}"))?;
     let finished = Rc::new(Cell::new(false));
     let done = finished.clone();
-    gpui_platform::application().run(move |cx| {
+    foreground.run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
         let completed = done.clone();
         cx.on_app_quit(move |_| {
@@ -295,7 +321,7 @@ pub fn scroll_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
         let backend = stream.clone();
         let bounds = Bounds::centered(None, size, cx);
         let handle = cx
-            .open_window(scene_window(bounds), move |window, cx| {
+            .open_window(foreground.window(bounds), move |window, cx| {
                 cx.new(|cx| {
                     window.resize(size);
                     let mut desktop =
@@ -309,9 +335,8 @@ pub fn scroll_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), Str
                 })
             })
             .unwrap_or_else(|error| fail(error));
-        cx.activate(true);
         cx.spawn(async move |cx| {
-            let ready = activate_scene(handle, cx).await;
+            let ready = wait_for_foreground(handle, cx).await;
             let (viewport, scale, scroll) = handle
                 .update(cx, |root, window, _| {
                     let viewport = window.viewport_size();

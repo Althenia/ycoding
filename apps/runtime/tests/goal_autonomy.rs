@@ -449,8 +449,13 @@ async fn native_spending_turn(
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a macOS window and YCODING_TEST_GOAL_DESKTOP pointing to visual_scene"]
+#[ignore = "foreground AppKit sheets: requires YCODING_TEST_FOREGROUND=goal-journey and YCODING_TEST_GOAL_DESKTOP pointing to visual_scene"]
 fn desktop_generated_goal_replaces_the_retained_goal_without_chat() {
+    assert_eq!(
+        std::env::var("YCODING_TEST_FOREGROUND").as_deref(),
+        Ok("goal-journey"),
+        "manual only: set YCODING_TEST_FOREGROUND=goal-journey to allow foreground AppKit sheets"
+    );
     let binary = std::env::var_os("YCODING_TEST_GOAL_DESKTOP").expect("visual_scene binary");
     production_owner::run(move |host| {
         Box::pin(async move {
@@ -728,6 +733,7 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
             .env("HOME", &root)
             .env("TMPDIR", &root)
             .env("PATH", "/usr/bin:/bin")
+            .arg("--allow-foreground")
             .arg("--goal-journey")
             .arg(server.address().port().to_string())
             .current_dir(&root)

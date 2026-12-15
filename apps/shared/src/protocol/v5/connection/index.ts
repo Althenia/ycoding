@@ -3315,6 +3315,17 @@ export class Connection {
       const oldest = live[live.length - cap]
       return oldest === undefined ? undefined : oldest.time + window
     }
+    const burst = this.budgets.pendingRequests
+    if (!tiny && this.options.role === PeerRole.LOCAL_CLIENT && live.length >= burst) {
+      const last = live[live.length - 1]!.time
+      const gap = live.reduce((longest, start, index) => {
+        const sent = live.length - index
+        if (sent < burst) return longest
+        const remaining = window - (last - start.time)
+        return Math.max(longest, Math.ceil(remaining / (cap - sent + 1)))
+      }, 0)
+      return last + gap > now ? last + gap : undefined
+    }
     if (tiny && live.reduce((total, record) => total + record.bytes, 0) + this.budgets.tinyFrameBytes > this.budgets.tinyRateBytes) {
       const oldest = live[0]
       return oldest === undefined ? undefined : oldest.time + window

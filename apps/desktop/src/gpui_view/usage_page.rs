@@ -1,5 +1,8 @@
 use std::{cell::RefCell, rc::Rc};
 
+#[cfg(feature = "visual-fixture")]
+use crate::gpui_host::visual_fixture::UsageControls;
+
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Role, SharedString, Stateful,
     Window, div, prelude::*, px, rgb,
@@ -150,6 +153,12 @@ pub(super) fn field(
         }
         input
     });
+    #[cfg(feature = "visual-fixture")]
+    if cx.has_global::<UsageControls>() {
+        cx.global_mut::<UsageControls>()
+            .fields
+            .insert(label, input.downgrade());
+    }
     let input = match input.read(cx) {
         Ok(input) => div()
             .w_full()
@@ -1134,6 +1143,10 @@ fn render(
         )
         .read(cx)
         .clone();
+    #[cfg(feature = "visual-fixture")]
+    if cx.has_global::<UsageControls>() {
+        cx.global_mut::<UsageControls>().report = Some(scroll.clone());
+    }
     let row_offsets = report.map_or(0, |report| {
         usize::from(report.status.is_some())
             + usize::from(report.recorded_consumption.is_some())

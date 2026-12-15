@@ -809,8 +809,8 @@ impl Input {
         }
     }
 
-    #[cfg(feature = "visual-fixture")]
-    pub(crate) fn is_native_first_responder(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_native_first_responder(&self) -> bool {
         let window = self.native_window().cast::<AnyObject>();
         if window.is_null() {
             return false;

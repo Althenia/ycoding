@@ -290,6 +290,88 @@ async fn a_burst_beyond_the_pending_request_budget_queues_instead_of_failing() {
 }
 
 #[compio::test]
+async fn sustained_native_session_lists_stay_within_the_terminal_read_deadline() {
+    use ycoding_core::ycoding_schema::stringify_json;
+
+    let _shared = GLOBAL_POOL.read().await;
+    timeout(Duration::from_secs(60), async {
+        let fixture = remote_derived_support::Fixture::new().await;
+        let mut dispatcher = standard().unwrap();
+        let invoked = Arc::new(AtomicU64::new(0));
+        let observed = invoked.clone();
+        dispatcher.observe_local_invocations(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        let server = start(fixture.environment(true).services.clone(), dispatcher).await;
+        let origin = format!("http://{}", server.address());
+        let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+            .await
+            .unwrap();
+        let directory = stringify_json(&JsonValue::String(fixture.directory.as_str().into()));
+        let roots = domain_json(&format!(
+            r#"{{"query":{{"directory":{directory},"parentID":null,"background":"exclude","limit":50}}}}"#
+        ));
+        let children = domain_json(&format!(
+            r#"{{"query":{{"parentID":"{}","limit":200}}}}"#, fixture.root
+        ));
+        let child = domain_json(&format!(r#"{{"params":{{"sessionID":"{}"}}}}"#, fixture.child));
+        let budget = ycoding_protocol::connection::Budgets::default();
+        let calls = 2 * budget.client_rate + 8;
+        let read_timeout = Duration::from_secs(8);
+        let mut missed = Vec::new();
+        let mut samples = Vec::new();
+        for i in 0..calls {
+            let (op, scope, request) = match i % 4 {
+                0 => ("session.list", Scope::Machine, roots.clone()),
+                1 | 3 => ("session.list", Scope::Machine, children.clone()),
+                _ => ("session.get", Scope::Session(fixture.child.clone()), child.clone()),
+            };
+            let started = std::time::Instant::now();
+            let reply = timeout(read_timeout, client.call(op, scope, request)).await;
+            let elapsed = started.elapsed().as_micros();
+            if op == "session.list" {
+                samples.push(elapsed);
+            }
+            let Ok(reply) = reply else {
+                missed.push((i + 1, op, invoked.load(Ordering::Relaxed), elapsed));
+                continue;
+            };
+            let result = to_json(reply.unwrap()).unwrap();
+            match i % 4 {
+                0 => {
+                    let items = page_items(&result);
+                    assert_eq!(items.len(), 2);
+                    for id in [&fixture.root, &fixture.other] {
+                        assert!(items.iter().any(|row| json_text(row, &["id"]).as_ref() == Some(id)));
+                    }
+                }
+                1 | 3 => {
+                    let items = page_items(&result);
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(json_text(&items[0], &["id"]).as_ref(), Some(&fixture.child));
+                }
+                _ => assert_eq!(json_text(&result, &["data", "id"]).as_ref(), Some(&fixture.child)),
+            }
+        }
+        summarize_us("native_session_list_sustained", samples);
+        let list = |query| client.call("session.list", Scope::Machine, query);
+        let invalid = domain_json(r#"{"query":{"cursor":"invalid cursor"}}"#);
+        let rejected = timeout(read_timeout, list(invalid)).await.unwrap();
+        assert!(matches!(rejected, Err(ycoding_client::Error::Server { type_name, .. })
+            if type_name == "ycoding.v5.InvalidCursorError"));
+        let recovered = timeout(read_timeout, list(roots)).await.unwrap().unwrap();
+        assert_eq!(page_len(&to_json(recovered).unwrap()), 2);
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        fixture.close().await;
+        assert!(missed.is_empty(), "timed out (call, operation, invoked, µs): {missed:?}");
+        assert_eq!(invoked.load(Ordering::Relaxed), (calls + 2) as u64);
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
 async fn stalled_session_commands_and_waits_leave_prepared_reads_and_sibling_writes_runnable() {
     use futures_util::{StreamExt, poll, stream::FuturesUnordered};
     use ycoding_core::ycoding_schema::{session, stringify_json};
@@ -2525,15 +2607,19 @@ async fn timed_call(
 }
 
 fn page_len(value: &JsonValue) -> usize {
+    page_items(value).len()
+}
+
+fn page_items(value: &JsonValue) -> &[JsonValue] {
     let JsonValue::Object(map) = value else {
-        return 0;
+        return &[];
     };
     let Some(JsonValue::Object(data)) = map.get(&"data".into()) else {
-        return 0;
+        return &[];
     };
     match data.get(&"data".into()) {
-        Some(JsonValue::Array(items)) => items.len(),
-        _ => 0,
+        Some(JsonValue::Array(items)) => items,
+        _ => &[],
     }
 }
 

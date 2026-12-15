@@ -1,0 +1,24 @@
+import legacyDurable from "./fixtures/durable-event-manifest-legacy.json"
+
+export function durableManifestGolden() {
+  const predecessor = "session.provider.request.recorded.1"
+  const current = "session.provider.request.recorded.2"
+  if (legacyDurable.indexOf(predecessor) === -1 || legacyDurable.includes(current))
+    throw new Error("Invalid legacy provider-request versions in the durable golden input")
+  return legacyDurable.flatMap((key) => (key === predecessor ? [key, current] : [key]))
+}
+
+if (import.meta.main) {
+  if (process.argv.length > 3) throw new Error("Expected at most one domain-support.json path")
+  const path = process.argv[2] ?? new URL("./fixtures/domain-support.json", import.meta.url)
+  const original = await Bun.file(path).text()
+  const fixture: { eventManifests?: { durable?: unknown } } | null = JSON.parse(original)
+  if (!Array.isArray(fixture?.eventManifests?.durable)) throw new Error("Missing durable manifest in the support fixture")
+  const serialize = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`
+  if (serialize(fixture) !== original) throw new Error("Expected a canonically formatted support fixture")
+  const updated = serialize({
+    ...fixture,
+    eventManifests: { ...fixture.eventManifests, durable: durableManifestGolden() },
+  })
+  if (updated !== original) await Bun.write(path, updated)
+}

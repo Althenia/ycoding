@@ -1046,6 +1046,9 @@ fn review_step(
 
 pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
     let review_input = name == "review-input";
+    let foreground = review_input
+        .then(|| Foreground::require("focus-review-input"))
+        .transpose()?;
     let (tab, case) = Case::parse(if review_input { "review-waiting" } else { name })?;
     let invalid = "Focus inspector needs 320xHEIGHT or 440xHEIGHT, 600–4000pt tall";
     let (width, height) = viewport
@@ -1076,17 +1079,16 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
         eprintln!("Focus inspector capture failed: {error}");
         std::process::exit(1);
     }
-    gpui_platform::application().run(move |cx| {
+    let outcome = Rc::new(RefCell::new(Err("Focus fixture exited early".to_owned())));
+    let result = outcome.clone();
+    let start = move |cx: &mut App| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         cx.set_quit_mode(QuitMode::Explicit);
         let bounds = Bounds::centered(None, requested, cx);
         let app = snapshots.clone();
         let layout = output.join("fixture-preferences").join("layout.json");
         let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
+            foreground.map_or_else(|| scene_window(bounds), |manual| manual.window(bounds)),
             move |window, cx| {
                 window.resize(requested);
                 let root = cx.new(|cx| match Desktop::new(app, layout, window, cx) {
@@ -1103,7 +1105,6 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
             Ok(window) => window,
             Err(error) => fail(error),
         };
-        cx.activate(true);
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -1266,9 +1267,15 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                     .timer(Duration::from_millis(100))
                     .await;
             }
+            *result.borrow_mut() = Ok(());
             cx.update(|cx| cx.quit());
         })
         .detach();
-    });
-    Ok(())
+    };
+    if let Some(manual) = foreground {
+        manual.run(start);
+    } else {
+        offscreen::run(outcome.clone(), start);
+    }
+    outcome.replace(Ok(()))
 }

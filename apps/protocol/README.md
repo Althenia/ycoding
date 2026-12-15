@@ -20,6 +20,8 @@ Check Rust generation rejection with `cargo test --offline --locked -p ycoding-p
 
 ## Sans-IO connection API
 
+On a local client, `next_deadline()` includes the [NORMAL handoff pacing deadline](../../specs/moq-transport.md#limits). A binding with queued work should wake at that deadline even when no more input arrives. The receiver's rate check is independent of this scheduling decision.
+
 `connection::Connection` owns one authenticated revision-5 connection. Construct it with `Config`, an explicit operation descriptor table (production passes `OPERATIONS.clone()`), the required `Config.event_types` set, and monotonic caller-supplied milliseconds. There is no generated public-event catalog or default event allowlist; a payload type outside the supplied set is a protocol failure. Supply fresh connection and process source epochs on the Ready producer. It contains no sockets, executor, clock reads, sleeps, Frame codecs, or replay path. Generated payload validators enforce endpoint structural contracts; handlers enforce domain obligations.
 
 Call `admit_incoming(byte_length)` before decoding, copying or asynchronously retaining the existing native buffer. It enforces the absolute directional cap and reserves its complete byte length. Refusal returns no token; drain `take_decisions()` and do not decode. Run `decode_strict::<v5::Frame>` on the original bytes, then call `accept_incoming(&token, frame, now_ms)`. Call `reject_incoming(&token)` on decode failure. Tokens are connection-owned and single-use; foreign or used tokens are caller errors. Acceptance transfers the charge into the receiving ledger or handshake owner; rejection and teardown release only that connection's charges.
