@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-13T19:11:24Z'
+  at: '2026-12-14T23:36:53Z'
 verified: []
 ---
 
@@ -43,15 +43,29 @@ YCoding prompts steer by default, and a `queue` input stays pending until its Se
 
 One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
 
-`session.switchModel` waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
+`session.switchModel` waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. Pending decisions can settle on the same connection during a switch or its capacity check without reordering ordinary Session writes. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
 
-A silent, truncated or safely recoverable malformed provider response can start one text-only recovery Step for the same promoted input. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
+A silent `stop` can finish a handback, progress or TeamView observation without another reply. A tool follow-up can do the same while a child or Session shell is outstanding. Co-promoted user input still needs an answer.[^runtime-doc][^spec-v2]
+
+A silent response that needs an answer, a truncated response or a safely recoverable malformed response can start one text-only recovery Step for the same promoted input. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
 
 ## Autonomy
 
-YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
+YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual`, `approve_for_me` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
+
+A question-tool Form stays hidden during automatic assessment. A validated answer publishes one reply, not a live request. Uncertainty or failed reply publication preserves the original Form for live input or durable Review. Answers Auto never answers an item already in Review.[^runtime-doc][^spec-v2]
+
+With Defer on, ordinary open reviews do not stop independent Goal work. A child waiting on its exact deferred question stays parked while the parent can proceed. Recovery holds still block. All open reviews block completion and pause no-progress charges.[^runtime-doc]
+
+`session_control get` reports suspension, staged revert, archival, pending input, open reviews and effective settings without changing them.[^runtime-doc]
+
+On explicit user request, `goal set` records the initial objective in the current unarchived root without synthesis, input admission or a second wake. `get` reads it back. A retained Goal or request or a stale revision blocks creation; family reviews block completion.[^runtime-doc]
+
+Desktop routes `/goal <objective>` through the native `session.autonomy.set` request, not prompt admission. Bare `/goal` opens Session policy. Generated text stays a draft until submission, and replacing a Goal requires confirmation.[^runtime-doc]
 
 `/goal` sets a durable YCoding Goal with states `active`, `completed`, `stopped` and `exhausted` and records `accepted` when durably stored; three reports of no progress exhaust it by default, and completion requires verified acceptance criteria (no open rework and a passing `shell` run after the latest edit, write or patch in the family).[^arch-doc] When the Goal helper inherits a YCoding Session model, it follows the running Step’s fallback without changing the saved model.[^runtime-doc] Adaptive Goal steering evaluates live progress evidence (recent tool outcomes, user clarifications, and prior intervention state), returns a structured intervention (`continue`, `verify`, `challenge_assumption`, `change_strategy`, `realign`, `correct`, `reconcile`, or `wait`) labeled as `Goal · <intervention>` in the transcript, and suppresses repeated interventions on unchanged evidence without advancing iteration or no-progress counts until new input, tool outcomes, or state changes arrive.[^runtime-doc]
+
+The TUI sends a text-only `/goal <objective>` through `session.autonomy.set` even when the whole command or a multiline objective is pasted. The expanded objective bypasses prompt admission; a failed submission preserves the draft without replacing newer edits.[^runtime-doc]
 
 The TUI resolves a lost autonomy reply by checking the requested stored settings in a fresh read from the same source and Session, or in a machine-defaults read for a default change. It never replays the uncertain mutation.[^runtime-doc]
 
@@ -67,7 +81,9 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 
 ## Compaction and Transcript
 
-Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context without leaving the conversation. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
+When a commit becomes visible before skill cache invalidation, YCoding reads committed skill status without caching the result.[^runtime-doc]
+
+Focus shows the delivery mark below the user bubble. Web and Desktop show recorded steps inline and let users toggle Project context in place. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
 
 YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] Each TUI transcript layout bounds retained row and Markdown data by weight (16 MiB) and count (800 entries), and can retain measured heights without the rendered rows. Messages too large to cache still render.[^runtime-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
 

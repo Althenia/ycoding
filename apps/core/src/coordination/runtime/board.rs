@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::cow_btree::CowBTreeMap;
+use crate::session::{cow_btree::CowBTreeMap, execution::interrupted, history};
 use ycoding_schema::event::Id as EventId;
 use ycoding_store::session as store;
 
@@ -30,6 +30,12 @@ type BoardRows = (
 
 struct Journal {
     tasks: Vec<Assignment>,
+}
+
+pub(super) enum Trigger<'a> {
+    Recorded(&'a session_message::Id),
+    Change,
+    Reconcile,
 }
 
 impl Runtime {
@@ -348,7 +354,12 @@ impl Runtime {
                 .await?;
                 false
             };
-            self.advance_tasks(&scope.group_id).await?;
+            let trigger = if reconciled {
+                Trigger::Reconcile
+            } else {
+                Trigger::Recorded(&task_id)
+            };
+            self.advance_tasks(&scope.group_id, trigger).await?;
             self.0.coordination.invalidate(&scope.group_id)?;
             Ok(SendResult {
                 session_id: target.clone(),
@@ -405,6 +416,7 @@ impl Runtime {
                 .finish(),
         )
         .await?;
+        self.forget_shutdown_assignment(&task.task_id);
         task.state = state;
         task.result = result;
         Ok(())
@@ -413,11 +425,88 @@ impl Runtime {
     pub(super) fn advance_tasks<'a>(
         &'a self,
         group_id: &'a c::GroupId,
+        trigger: Trigger<'a>,
     ) -> impl std::future::Future<Output = Result<bool, Error>> + Send + 'a {
-        Box::pin(self.advance_tasks_inner(group_id))
+        Box::pin(self.advance_tasks_inner(group_id, trigger))
     }
 
-    async fn advance_tasks_inner(&self, group_id: &c::GroupId) -> Result<bool, Error> {
+    fn forget_shutdown_assignment(&self, id: &session_message::Id) {
+        self.0
+            .shutdown_assignments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    fn ready_after_shutdown(
+        &self,
+        snapshot: &Snapshot,
+        group_id: &c::GroupId,
+        task: &c::BoardTask,
+        trigger: &Trigger<'_>,
+    ) -> Result<bool, Error> {
+        let prior = match trigger {
+            Trigger::Recorded(id) if *id == &task.task_id => None,
+            Trigger::Change => {
+                let assignments = self
+                    .0
+                    .shutdown_assignments
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some((group, interruption)) = assignments.get(&task.task_id) else {
+                    return Ok(false);
+                };
+                if group != group_id {
+                    return Ok(false);
+                }
+                Some(interruption.clone())
+            }
+            _ => return Ok(false),
+        };
+        let target = &task.session_id;
+        let Some(event) = IndexedEvents::new(
+            snapshot,
+            target.as_lossless(),
+            interrupted::LIFECYCLE_TYPES,
+            IndexOrder::Descending,
+            |_| None,
+        )
+        .next()?
+        else {
+            return Ok(false);
+        };
+        let JsonValue::Object(data) = event.data else {
+            return Ok(false);
+        };
+        if event.type_.as_str() != Some("session.execution.interrupted.1")
+            || data.get(&"reason".into()) != Some(&JsonValue::String("shutdown".into()))
+            || prior.as_ref().is_some_and(|id| *id != event.id)
+            || interrupted::requires_repair(snapshot, target.as_lossless())?
+            || self
+                .0
+                .sessions
+                .index_snapshot()?
+                .has_any_open_review_in_family(target.as_lossless())
+            || matches!(history::latest(snapshot, target, "user")?, Some(session_message::Info::User(user)) if user.time.consumed.is_none())
+            || Self::uncertain_work(snapshot, target)?
+        {
+            return Ok(false);
+        }
+        if prior.is_none() {
+            self.0
+                .shutdown_assignments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(task.task_id.clone(), (group_id.clone(), event.id));
+        }
+        Ok(true)
+    }
+
+    async fn advance_tasks_inner(
+        &self,
+        group_id: &c::GroupId,
+        trigger: Trigger<'_>,
+    ) -> Result<bool, Error> {
         let group = self.0.coordination.get(group_id)?;
         let snapshot = self.0.coordination.client().snapshot()?;
         let mut journal = journal(&snapshot, group_id)?;
@@ -478,15 +567,16 @@ impl Runtime {
                 continue;
             }
             if !current.active
-                || row.time_suspended.is_some()
                 || row.revert.is_some()
+                || self.0.execution.is_active(target)
+                || self.0.sessions.has_pending(target)?
+                || (row.time_suspended.is_some()
+                    && !self.ready_after_shutdown(&snapshot, group_id, &task, &trigger)?)
                 || task
                     .depends_on_task_ids
                     .iter()
                     .any(|id| !completed.contains(id))
                 || busy.contains(target)
-                || self.0.execution.is_active(target)
-                || self.0.sessions.has_pending(target)?
                 || self.send_gate(&current, owner, target).await?.is_some()
                 || !self
                     .family_pending(&current, owner, target)
@@ -521,6 +611,7 @@ impl Runtime {
                 ObjectEncoder::new().field("taskID", &task.task_id).finish(),
             )
             .await?;
+            self.forget_shutdown_assignment(&task.task_id);
             let input = SendInput {
                 session_id: target.clone(),
                 text,
@@ -608,7 +699,15 @@ impl Runtime {
                         let id: session_message::Id = object.field("inputID")?;
                         if id == task.task_id {
                             promoted = true;
-                        } else if promoted {
+                        } else if promoted
+                            && !snapshot
+                                .get::<AdmissionReceiptTable>(&key(id.as_lossless()))?
+                                .is_some_and(|receipt| {
+                                    receipt.session_id == *task.session_id.as_lossless()
+                                        && receipt.admitted_seq < event.seq
+                                        && receipt.type_.as_str() == Some("synthetic")
+                                })
+                        {
                             return Ok(Some((c::TaskState::Cancelled, None)));
                         }
                     }
@@ -677,7 +776,10 @@ impl Runtime {
             let advanced = self
                 .0
                 .coordination
-                .with_ownership(&scope.group_id, self.advance_tasks(&scope.group_id))
+                .with_ownership(
+                    &scope.group_id,
+                    self.advance_tasks(&scope.group_id, Trigger::Change),
+                )
                 .await;
             // An error after dispatch may also leave new durable receipts.
             if !matches!(advanced, Ok(false)) {

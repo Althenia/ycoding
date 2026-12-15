@@ -1429,6 +1429,13 @@ async fn connect(
                                     && let Some(key) =
                                         mutation_lane_key(&request.scope, request.operation_id)
                                 {
+                                    let key = if crate::dispatch::session_decision(
+                                        &descriptor.diagnostic_name,
+                                    ) {
+                                        format!("decision:{key}")
+                                    } else {
+                                        key
+                                    };
                                     tasks.lanes.retain(|_, lane| lane.strong_count() > 0);
                                     let lock = tasks
                                         .lanes

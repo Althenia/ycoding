@@ -39,6 +39,37 @@ fn valid() -> String {
 }
 
 #[test]
+fn strict_grade_schema_declares_choice_types_without_coercion() {
+    for (choices, expected) in [
+        (
+            r#"[{"value":"a"},{"value":"b"}]"#,
+            serde_json::json!("string"),
+        ),
+        (
+            r#"[{"value":true},{"value":false}]"#,
+            serde_json::json!("boolean"),
+        ),
+        (
+            r#"[{"value":false},{"value":"false"}]"#,
+            serde_json::json!(["boolean", "string"]),
+        ),
+    ] {
+        let input = format!(
+            r#"{{"state":null,"questions":[{{"type":"choice","name":"grade","instructions":"Grade each alternative","grade":true,"choices":{choices}}}]}}"#
+        );
+        let request = Request::decode(&parse_json(&input).unwrap()).unwrap();
+        let schema: serde_json::Value =
+            serde_json::from_str(&stringify_json(&request.response_schema())).unwrap();
+        let branch =
+            &schema["properties"]["decisions"]["properties"]["answers"]["items"]["anyOf"][0];
+        assert_eq!(
+            branch["properties"]["grades"]["items"]["properties"]["choice"]["type"],
+            expected
+        );
+    }
+}
+
+#[test]
 fn a_graded_choice_returns_exactly_one_typed_grade_per_listed_choice_and_no_pick() {
     let request = graded();
     let parsed = request.parse(&wire(&valid())).unwrap();

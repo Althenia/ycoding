@@ -51,7 +51,11 @@ pub const BUILT_IN_SLASH_COMMANDS: [SlashCommand; 69] = [
         &[],
         "Toggle execution mode between Sandboxed and Full Access",
     ),
-    command("goal", &[], "Set or inspect the session goal"),
+    command(
+        "goal",
+        &[],
+        "Inspect the Session goal or add an objective to set it",
+    ),
     command("daybreak", &[], "Schedule or inspect a daybreak run"),
     command("rename", &[], "Rename the session"),
     command("fork", &[], "Fork the session"),
@@ -164,7 +168,9 @@ fn split(text: &str) -> Option<(&str, &str)> {
     if rest.is_empty() {
         return Some((name, ""));
     }
-    if !rest.starts_with([' ', '\t']) {
+    if !rest.starts_with([' ', '\t'])
+        && !(name.eq_ignore_ascii_case("goal") && rest.starts_with(char::is_whitespace))
+    {
         return None;
     }
     Some((name, rest.trim_start_matches([' ', '\t'])))
@@ -220,6 +226,15 @@ pub fn desktop_slash_command(text: &str, backend: &[&str]) -> Option<DesktopSlas
 }
 
 pub fn composer_slash(text: &str, backend: &[&str]) -> SlashAction {
+    let trimmed = text.trim_start_matches([' ', '\t', '\r', '\n', '\u{feff}']);
+    if let Some((name, args)) = split(trimmed)
+        && name.eq_ignore_ascii_case("goal")
+    {
+        return SlashAction::Local {
+            name: "goal".into(),
+            args: args.trim().into(),
+        };
+    }
     match desktop_slash_command(text, backend) {
         None => slash_action(text, &[], backend),
         Some(DesktopSlash::Backend { command, arguments }) => SlashAction::Backend {

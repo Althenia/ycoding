@@ -17,7 +17,7 @@ sources:
   resource: repo:///docs/configuration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T00:28:32Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
@@ -58,6 +58,7 @@ YCoding does not auto-load `.ycoding/tool/*` or `.ycoding/tools/*`, and hooks co
 The native TUI ships built-in themes only, and neither the repository nor the global configuration directory supplies theme files.[^repo-resources]
 MCP servers are configured under `mcp.servers` rather than as `.ycoding` source files.[^repo-resources]
 
+The `ycoding.tool.session-control` plugin supplies `session_control` in bound Sessions. Neither that tool nor `goal` is an external Session tool.[^repo-resources]
 Only the Master may use the scoped `project` tool’s `work`, `track`, `link`, `prioritize` and `resolve` actions for tracked Project outcomes.[^repo-resources]
 
 ## Related Concepts

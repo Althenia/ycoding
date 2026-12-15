@@ -211,7 +211,7 @@ impl Presentations {
                 entry.retry_at = None;
                 entry.last_good.is_some()
             });
-            self.pending.clear();
+            self.pending.retain(|key, _| !self.ready.contains_key(key));
             for (key, entry) in &self.ready {
                 if entry.value.is_some() {
                     continue;
@@ -1317,18 +1317,20 @@ impl Handle {
         } else {
             class
         };
-        let Some(publication) = state
+        let publication = state
             .publication
             .as_ref()
             .filter(|value| value.source_current(&self.0.store))
-            .cloned()
-        else {
+            .cloned();
+        if publication.is_none() {
             self.check_storage()?;
             if state.failed {
                 return Err(Error::Preparation);
             }
-            return Ok(None);
-        };
+            if !refresh || state.ready.contains_key(&key) {
+                return Ok(None);
+            }
+        }
         state.sequence = state.sequence.wrapping_add(1);
         let sequence = state.sequence;
         let retry_expired = state
@@ -1354,22 +1356,27 @@ impl Handle {
                 entry.class = PresentationClass::Standard;
             }
             if let Some(value) = &entry.value {
-                if !publication.verified(value) {
+                if !publication.as_ref().is_some_and(|p| p.verified(value)) {
                     return Ok(None);
                 }
                 return Ok(Some(value.clone()));
             }
             if entry.retry_at.is_some() {
-                if !publication.current(&self.0.store) {
+                if !publication
+                    .as_ref()
+                    .is_some_and(|p| p.current(&self.0.store))
+                {
                     return Ok(None);
                 }
                 return Err(Error::Preparation);
             }
         }
-        if !publication.current(&self.0.store) {
+        let runnable = publication.is_some_and(|p| p.current(&self.0.store));
+        if !runnable && !refresh {
             return Ok(None);
         }
-        if state.pending.contains_key(&key) {
+        if let Some(job) = state.pending.get_mut(&key) {
+            job.class = effective_class;
             return Ok(None);
         }
         let pending_limit = match effective_class {
@@ -1387,10 +1394,12 @@ impl Handle {
                 producer: Some(Arc::new(producer)),
             },
         );
-        let observers = state.observers.values().cloned().collect::<Vec<_>>();
-        drop(state);
-        for observer in observers {
-            observer(PresentationChange::Queued);
+        if runnable {
+            let observers = state.observers.values().cloned().collect::<Vec<_>>();
+            drop(state);
+            for observer in observers {
+                observer(PresentationChange::Queued);
+            }
         }
         Ok(None)
     }
@@ -1445,6 +1454,9 @@ impl Handle {
                 if state.closed {
                     return Err(Error::Closed);
                 }
+                let Some(publication) = state.publication.clone() else {
+                    break;
+                };
                 let Some((key, job)) = state
                     .pending
                     .iter_mut()
@@ -1456,10 +1468,6 @@ impl Handle {
                 let key = key.clone();
                 let queued = job.queued;
                 let producer = job.producer.take().expect("selected queued presentation");
-                let publication = state
-                    .publication
-                    .clone()
-                    .expect("pending presentation has a publication");
                 (key, queued, producer, publication)
             };
             let current = publication.current(&self.0.store);
@@ -1990,6 +1998,29 @@ mod presentation_tests {
             entry.last_good.as_ref().map(|v| v.revision.clone()),
             Some("rev-1".into())
         );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn publication_keeps_unfinished_first_requests_for_custom_keys() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([78; 16], 1),
+        )
+        .unwrap();
+        let mut state = Presentations::default();
+        state.replace(Some(sample_publication(&store.client(), "rev-1", "one")));
+        state.pending.insert(
+            "local".into(),
+            PresentationJob {
+                class: PresentationClass::Custom,
+                queued: 1,
+                producer: Some(Arc::new(|| Ok(sample_presentation("rev-2")))),
+            },
+        );
+        assert!(state.replace(Some(sample_publication(&store.client(), "rev-2", "two"))));
+        assert!(state.pending["local"].producer.is_some());
         store.shutdown().unwrap();
     }
 

@@ -20,11 +20,13 @@ use ycoding_store::{
     tuple_key,
 };
 
+#[path = "session_support/deferred.rs"]
+mod deferred;
 #[path = "session_support/coordination_admission.rs"]
 mod support;
 use support::{Fixture, fixture, id, message, quiesce, send, send_to, trace};
 
-const STARTUP: [&str; 9] = [
+const STARTUP: [&str; 10] = [
     "ses_boot",
     "ses_window",
     "ses_other",
@@ -34,6 +36,7 @@ const STARTUP: [&str; 9] = [
     "ses_suspended",
     "ses_decided",
     "ses_stale",
+    "ses_deferred",
 ];
 
 async fn startup(runtime: &Runtime) {
@@ -298,7 +301,17 @@ async fn admitted_project_input_reaches_execution_through_pause_gate_restart_and
         suspended,
         decided,
         stale,
+        deferred_member,
     ] = STARTUP.map(id);
+    deferred::open(store, &deferred_member).await;
+    admit(
+        execution,
+        &group.id,
+        &deferred_member,
+        "msg_deferred",
+        "Review unrelated docs",
+    )
+    .await;
     publish(
         &sessions,
         &stale,
@@ -649,6 +662,14 @@ async fn admitted_project_input_reaches_execution_through_pause_gate_restart_and
             format!("startup must not start {name} behind {reason}"),
         );
     }
+    deferred::assert_pending(store, &deferred_member);
+    assert!(
+        sessions
+            .message(&message("msg_deferred"))
+            .unwrap()
+            .is_some(),
+        "independent admitted input was not promoted"
+    );
     for (member, text, input) in [
         ("ses_unknown", "Work msg_unknown_next", "msg_unknown_next"),
         ("ses_unknown", "Work msg_unknown_first", "msg_unknown_first"),
@@ -679,6 +700,7 @@ async fn admitted_project_input_reaches_execution_through_pause_gate_restart_and
         ("ses_suspended", 0),
         ("ses_decided", 0),
         ("ses_stale", 0),
+        ("ses_deferred", 1),
     ] {
         check(
             &mut failures,

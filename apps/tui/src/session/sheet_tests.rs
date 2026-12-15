@@ -49,6 +49,14 @@ fn screen(app: &App, size: (usize, usize)) -> String {
         .join("\n")
 }
 
+fn gate_identity(app: &App, id: &str) -> decision::Identity {
+    app.live_decisions()
+        .find(|request| request.identity.id() == id)
+        .unwrap()
+        .identity
+        .clone()
+}
+
 fn permission(app: &mut App, item: Value) {
     let mut item = item;
     item["sessionID"] = json!("ses_sheet");
@@ -164,6 +172,76 @@ fn gate_keys_settle_only_the_requests_own_actions() {
         panic!("a should settle Allow for this Session");
     };
     assert_eq!(call.request["payload"]["reply"], "always");
+}
+
+#[test]
+fn live_decision_gate_keeps_the_owner_when_request_ids_collide() {
+    let mut app = fixture();
+    let size = (180, 54);
+    app.sheets.view = View::Board;
+    let kind = decision::Kind::Guardrail;
+    let request = |session| {
+        decision::Pending::parse(kind, "ses_sheet", &json!({"rootSessionID":"ses_sheet", "sessionID":session,"id":"grq_shared","action":"shell","resources":["fixture"]})).unwrap()
+    };
+    let child = request("ses_child");
+    let target = child.identity.clone();
+    app.establish_decisions(kind, vec![request("ses_sheet"), child.clone()]);
+    app.open_decision(child);
+    app.edit(Key::Tab, size);
+    let frame = screen(&app, size);
+    assert_eq!(frame.matches("▌ ▌ [n] Deny").count(), 1, "{frame}");
+    assert_eq!(frame.matches("▌ ▌ [y] Allow once").count(), 1, "{frame}");
+    app.apply_decision_event(&json!({"type":"guardrail.replied","data":{"sessionID":"ses_sheet","requestID":"grq_shared"}}));
+    assert_eq!(app.decisions.len(), 1);
+    let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
+        panic!("child decision was lost")
+    };
+    assert_eq!(call.scope, Scope::Session("ses_child".into()));
+    assert_eq!(identity, Identity::Decision(target.clone()));
+    app.uncertain.insert(identity.clone());
+    assert!(matches!(
+        app.gate_decide(&target, "Allow once", size),
+        Action::None
+    ));
+    assert!(crate::palette::pending_gate(&app).is_none());
+    app.apply_decision_event(&json!({"type":"guardrail.replied","data":{"sessionID":"ses_child","requestID":"grq_shared"}}));
+    assert!(app.decisions.is_empty() && !app.uncertain.contains(&identity));
+    assert!(matches!(
+        app.gate_decide(&target, "Allow once", size),
+        Action::None
+    ));
+}
+
+#[test]
+fn live_decision_board_tracks_only_its_own_dock_selection() {
+    let size = (180, 52);
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    permission(
+        &mut app,
+        json!({"id":"per_switch","action":"sandbox_escalation","resources":["fixture/agy"],"save":["fixture/agy"]}),
+    );
+    app.edit(Key::Char('i'), size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert!(matches!(app.modal, Modal::Decision));
+    assert_eq!(app.sheets.view, View::Board);
+    for label in ["[n] Deny", "[y] Allow once", "[a] This Session"] {
+        app.edit(Key::Tab, size);
+        let frame = screen(&app, size);
+        assert!(frame.contains(&format!("▌ ▌ {label}")), "{frame}");
+        assert_eq!(frame.matches("▌ ▌ [").count(), 1, "{frame}");
+    }
+    let Action::Control(identity, call, label) = app.edit(Key::Enter, size) else {
+        panic!("missing decision")
+    };
+    assert_eq!(call.request["payload"]["reply"], "always");
+    assert!(app.control_ready(&identity, &call));
+    app.busy = Some(Mutation::Control(identity, label));
+    assert!(matches!(app.edit(Key::Char('n'), size), Action::None));
+    assert!(!screen(&app, size).contains("[y] Allow once"));
+    app.apply_decision_event(&json!({"type":"permission.replied","data":{"sessionID":"ses_sheet","requestID":"per_switch"}}));
+    assert!(!screen(&app, size).contains("APPROVAL GATE"));
+    assert!(app.decision_draft.is_none());
 }
 
 #[test]
@@ -828,7 +906,10 @@ fn board_navigation_moves_lane_to_lane_then_unit_to_unit_and_follows_again() {
         let board = crate::sheet_view::model(app);
         crate::sheet_view::focus(app, &board).unwrap()
     };
-    assert_eq!(focused(&app), crate::sheet::Key::Gate("per_bench".into()));
+    assert_eq!(
+        focused(&app),
+        crate::sheet::Key::Gate(gate_identity(&app, "per_bench"))
+    );
     for _ in 0..3 {
         app.edit(Key::Char('h'), size);
     }
@@ -844,7 +925,10 @@ fn board_navigation_moves_lane_to_lane_then_unit_to_unit_and_follows_again() {
     assert!(shown.contains("pinned"), "{shown}");
     app.edit(Key::Char('f'), size);
     assert!(screen(&app, size).contains("Clear the stale"));
-    assert_eq!(focused(&app), crate::sheet::Key::Gate("per_bench".into()));
+    assert_eq!(
+        focused(&app),
+        crate::sheet::Key::Gate(gate_identity(&app, "per_bench"))
+    );
 }
 
 #[test]
@@ -1802,15 +1886,15 @@ fn every_pending_decision_gets_a_gate_wired_to_the_sheet_that_raised_it() {
         [
             (
                 crate::sheet::Key::Agent("u2".into()),
-                crate::sheet::Key::Gate("per_root".into())
+                crate::sheet::Key::Gate(gate_identity(&app, "per_root"))
             ),
             (
                 crate::sheet::Key::Agent("u2".into()),
-                crate::sheet::Key::Gate("grq_root".into())
+                crate::sheet::Key::Gate(gate_identity(&app, "grq_root"))
             ),
             (
                 crate::sheet::Key::Child("u2".into(), "ses_child".into()),
-                crate::sheet::Key::Gate("ques_child".into())
+                crate::sheet::Key::Gate(gate_identity(&app, "ques_child"))
             ),
         ]
     );
@@ -1823,8 +1907,8 @@ fn every_pending_decision_gets_a_gate_wired_to_the_sheet_that_raised_it() {
             .map(|(_, to)| to)
             .collect::<Vec<_>>(),
         [
-            crate::sheet::Key::Gate("grq_root".into()),
-            crate::sheet::Key::Gate("ques_child".into())
+            crate::sheet::Key::Gate(gate_identity(&app, "grq_root")),
+            crate::sheet::Key::Gate(gate_identity(&app, "ques_child"))
         ]
     );
 }
@@ -1994,8 +2078,12 @@ fn each_pending_wire_fans_out_from_its_raiser_on_its_own_curve_and_phase() {
             "no loop above or below the board"
         );
     }
-    let phases = ["per_root", "grq_root", "ques_child"]
-        .map(|id| crate::wires::seed(&format!("{:?}", crate::sheet::Key::Gate(id.into()))) % 8);
+    let phases = ["per_root", "grq_root", "ques_child"].map(|id| {
+        crate::wires::seed(&format!(
+            "{:?}",
+            crate::sheet::Key::Gate(gate_identity(&app, id))
+        )) % 8
+    });
     assert!(
         phases.iter().any(|phase| *phase != phases[0]),
         "each wire runs on its own phase: {phases:?}"

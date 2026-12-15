@@ -17,7 +17,7 @@ It does not own guardrail classification (`../../process`), per-call plumbing (`
 | `permissions.rs` | `Permissions::ask`, `reply`, `reject`, `assert`, durable root-family grants, and rule evaluation. |
 | `shell_prefix.rs` | `shell_targets` and `shell_targets_for_platform` POSIX prefix parsing and fallback. |
 | `mod.rs`, `state.rs` | Wildcard matching, judged values and grades (0.8 answer threshold); `Authority`, `SessionAuthority`, `Wait`, events. |
-| `questions.rs`, `questions/spending.rs`, `forms.rs`, `forms/validation*` | Question and Form services, deterministic Auto answers, spending limits, field validation. |
+| `questions.rs`, `questions/spending.rs`, `forms.rs`, `forms/validation*` | Question and Form services, automatic answers, spending limits, field validation. |
 | `helper.rs`, `goal_answer.rs`, `ceiling.rs` | Helper roles, Goal reconsideration, deny-only inheritance. |
 
 ## Rules
@@ -25,6 +25,7 @@ It does not own guardrail classification (`../../process`), per-call plumbing (`
 - Evaluation order is fixed: Project coordinator deny, then configured rules (agent rules plus the Session ceiling) for a deny, then configured rules, saved project rules, and durable root-family `session.permission.approved.1` grants matching the active execution mode (`Sandboxed` grants apply only while `Sandboxed`; `FullAccess` grants apply in both modes), then Auto settlement. A rule is `{action, resource, effect}`; the last match wins and an unmatched request is `ask`. Never reorder these steps.
 - A reply must name the current request and pass the rule check again. A `reject` settles the Session's other pending asks; an `always` reply writes a durable root-family `session.permission.approved.1` grant tagged with the active execution mode (never a project rule) and settles asks it now allows.
 - `ceiling::inherit` copies denies only.
+- Keep new question-tool Forms hidden during assessment. Validate defaults and unique recommendations first under Answers Auto, then use the hidden helper through the selected provider context. Publish one reply on success or surface the original fields for live input or durable Review. Never reassess a deferred answer.
 - Permissions Auto settles every `ask` (including explicit-decision requests and prior rejections) while keeping configured denies, ceilings, coordinator denies, and native spending enforced.
 
 ## Changing it

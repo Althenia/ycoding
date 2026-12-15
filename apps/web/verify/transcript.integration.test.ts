@@ -47,13 +47,47 @@ describe("transcript rendering", () => {
         await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?theme=${theme}`)
         await page.evaluate(`new Promise((resolve, reject) => { const end = performance.now() + 10000; const ready = () => { if (document.querySelector('[data-message-id="msg_agent"] .transcript-message__text .transcript-md__code')) resolve(true); else if (performance.now() >= end) reject(new Error('Reply Markdown did not render')); else requestAnimationFrame(ready); }; ready(); })`)
         const measure = await page.evaluate(`document.fonts.ready.then(() => {
-          const md = document.querySelector('[data-message-id="msg_agent"] .transcript-message__text .transcript-md')
-          const boxes = ['p', 'ul', 'ol', '.transcript-md__code'].map(selector => { const {left, right} = md.querySelector(':scope > ' + selector).getBoundingClientRect(); return [left, right] })
-          return { boxes, fullWidth: boxes.every(([left, right]) => Math.abs(left - boxes[3][0]) <= 1 && Math.abs(right - boxes[3][1]) <= 1), clips: document.documentElement.scrollWidth > innerWidth }
+          const row = document.querySelector('[data-message-id="msg_agent"]')
+          const nav = row.closest('.transcript-navigation')
+          const track = nav.getBoundingClientRect()
+          const left = track.left + parseFloat(getComputedStyle(row).paddingInlineStart)
+          const right = track.right
+          const md = row.querySelector('.transcript-message__text .transcript-md')
+          const selectors = ['p', 'ul', 'ol', 'blockquote', 'hr', '.transcript-md__table', '.transcript-md__code']
+          const blocks = selectors.flatMap(selector => {
+            const nodes = md.querySelectorAll(':scope > ' + selector)
+            if (!nodes.length) throw new Error('Missing reply block: ' + selector)
+            return [...nodes]
+          })
+          const tools = row.querySelectorAll('.transcript-tool')
+          if (!tools.length) throw new Error('Missing reply tools')
+          const bounds = node => {
+            const box = node.getBoundingClientRect()
+            return { name: node.className || node.localName, left: box.left, right: box.right }
+          }
+          const boxes = [...blocks, ...tools].map(bounds)
+          const fullWidth = right > left && boxes.every(box => Math.abs(box.left - left) <= 1 && Math.abs(box.right - right) <= 1)
+          const scroll = nav.closest('.workspace__scroll')
+          const start = scroll.getBoundingClientRect().left + scroll.clientLeft
+          const end = start + scroll.clientWidth
+          const outside = box => box.left < Math.max(0, start) || box.right > Math.min(innerWidth, end)
+          const map = nav.querySelector('.transcript-navigation__rail')
+          const rail = map?.getClientRects().length ? bounds(map) : null
+          const railFits = rail ? rail.right > rail.left && rail.left >= right - 1 && !outside(rail) : innerWidth < 1024
+          const user = nav.querySelector('[data-message-id="msg_user"] .transcript-message--user')
+          const prompt = bounds(user)
+          const bounded = prompt.left > left && prompt.right > prompt.left && Math.abs(prompt.right - right) <= 1
+          const clips = boxes.some(outside) || outside(prompt) || [document.documentElement, scroll, row, md, user, ...blocks, ...tools].some(node => node.scrollWidth > node.clientWidth + 1)
+          return { left, right, boxes, fullWidth, start, end, rail, railFits, prompt, bounded, clips }
         })`)
-        expect(measure, `${width}px ${theme} ${JSON.stringify(measure)}`).toMatchObject({ fullWidth: true, clips: false })
+        expect(measure, `${width}px ${theme} ${JSON.stringify(measure)}`).toMatchObject({ fullWidth: true, railFits: true, bounded: true, clips: false })
+        expect(decodeRecord(measure).boxes).toHaveLength(11)
         const dir = process.env.YCODING_WEB_CAPTURE_DIR
-        if (dir) await Bun.write(`${dir}/focus-width-${width}-${theme}.png`, Buffer.from(await page.screenshot(), "base64"))
+        if (dir) {
+          const stem = `${dir}/focus-width-${width}-${theme}`
+          await Bun.write(`${stem}.json`, JSON.stringify(measure))
+          await Bun.write(`${stem}.png`, Buffer.from(await page.screenshot(), "base64"))
+        }
       }
     } finally { await page.close() }
   }, 60_000)

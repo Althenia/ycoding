@@ -364,12 +364,8 @@ impl ModelSwitch {
         let host_unavailable = |cause: AntigravityHostError| match cause {
             AntigravityHostError::Antigravity(cause) => unavailable(cause),
             AntigravityHostError::Cancelled => {
-                Error::Authorization("Antigravity sandbox escalation was cancelled".into())
+                Error::Authorization("Antigravity provider launch was cancelled".into())
             }
-            AntigravityHostError::Deferred { item_id } => Error::Authorization(format!(
-                "Antigravity sandbox escalation was deferred for review ({}).",
-                item_id.as_lossless().to_utf8().unwrap_or_default()
-            )),
         };
         let host = self
             .antigravity
@@ -384,7 +380,7 @@ impl ModelSwitch {
                 .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
         );
         let context = antigravity_launch_context(&child.id, agent, message);
-        let (linked, authorized_executable) = host
+        let linked = host
             .selection(target, &context)
             .await
             .map_err(host_unavailable)?;
@@ -400,13 +396,7 @@ impl ModelSwitch {
             prior.budget
         } else {
             let capacity = host
-                .capacity_for(
-                    &linked,
-                    Some(authorized_executable.as_path()),
-                    target,
-                    choice.slug,
-                    &context,
-                )
+                .capacity_for(&linked, target, choice.slug, &context)
                 .await
                 .map_err(host_unavailable)?;
             self.models.catalog().effective_context_window(

@@ -1,3 +1,5 @@
+#[path = "session_support/deferred.rs"]
+mod deferred;
 use std::{
     ops::Bound,
     sync::{
@@ -878,6 +880,7 @@ async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
         .await
         .unwrap();
     assert_eq!(task_state(&store, "ses_owner_a"), "supervising");
+    deferred::open(&store, &owner_a).await;
     let failed = member_event(
         &store,
         "evt_alpha_resume_owner",
@@ -887,6 +890,7 @@ async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
     );
     runtime.handle(&Payload::Durable(failed)).await.unwrap();
     assert_eq!(task_state(&store, "ses_owner_a"), "running");
+    deferred::assert_pending(&store, &owner_a);
     sessions
         .publish(tables::NewEvent {
             id: "evt_owner_a_settles_again".into(),

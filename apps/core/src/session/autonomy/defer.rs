@@ -411,8 +411,15 @@ fn hold_key(id: &LosslessString) -> String {
 pub(super) fn deferred_in(snapshot: &Snapshot, id: &session::Id) -> Result<bool, Error> {
     let root = family::root(&mut family::Reader::Snapshot(snapshot), id.as_lossless())?
         .ok_or_else(|| Error::NotFound(id.clone()))?;
+    Ok(root_deferred(snapshot, &root)?)
+}
+
+pub(crate) fn root_deferred(
+    snapshot: &Snapshot,
+    root: &LosslessString,
+) -> Result<bool, ycoding_store::Error> {
     Ok(snapshot
-        .get::<SessionTable>(&key(&root))?
+        .get::<SessionTable>(&key(root))?
         .is_some_and(|row| State::read(row.autonomy.as_ref()).is_deferred()))
 }
 

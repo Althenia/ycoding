@@ -1065,7 +1065,7 @@ async fn read_accounting(workspace: &Workspace, lease: &Lease, target: &Accounti
     )
 }
 
-fn unit_cost_lines(unit: &Value) -> Vec<String> {
+pub(crate) fn unit_cost_lines(unit: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     for (name, entry) in [
         ("Total", &unit["total"]),

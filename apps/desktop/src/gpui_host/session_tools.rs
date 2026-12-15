@@ -817,6 +817,11 @@ impl Desktop {
                 let Some((text, goal)) = editor.drafted.clone() else {
                     return;
                 };
+                if goal && (self.draft.has_images() || !self.draft.picks().is_empty()) {
+                    self.notice =
+                        Some("Keep attachments in a message. A goal uses text only.".into());
+                    return;
+                }
                 let draft = if goal { format!("/goal {text}") } else { text };
                 if self.draft.text().trim().is_empty()
                     || editor.command.as_deref() == Some(self.draft.text())

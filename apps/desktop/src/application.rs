@@ -242,7 +242,9 @@ struct View {
     editor_generation: u64,
     interaction: Option<interaction::Flow>,
     interaction_sequence: u64,
-    companion_reads: [Option<(u64, AbortHandle)>; 5],
+    companion_reads: [Option<(u64, AbortHandle)>; 8],
+    accounting_due: [Option<Instant>; 3],
+    accounting_attempts: [u32; 3],
     companion_sequence: u64,
     companion_activity_dirty: bool,
     live_overlay: Arc<Mutex<crate::live_overlay::TranscriptOverlay>>,
@@ -611,7 +613,12 @@ async fn run(
         }
     };
     loop {
-        let retry_deadline = workspace.revision().and_then(|_| next_outbox_retry(&view));
+        let retry_deadline = workspace.revision().and_then(|_| {
+            next_outbox_retry(&view)
+                .into_iter()
+                .chain(view.accounting_due.iter().flatten().copied())
+                .min()
+        });
         enum LoopEvent {
             Intent(Box<Result<Intent, async_channel::RecvError>>),
             Notice(
@@ -2326,6 +2333,7 @@ async fn run(
                                 state.session_action.started.wrapping_add(1);
                         });
                         let workspace = workspace.clone();
+                        let selected = snapshot.clone();
                         jobs.spawn(async move {
                             let native = match change.clone() {
                                 ui::SessionManage::Archive => SessionChange::Archive,
@@ -2349,9 +2357,15 @@ async fn run(
                                 ui::SessionManage::StopGoal { text, status } => {
                                     SessionChange::StopGoal { text, status }
                                 }
-                                ui::SessionManage::SetGoal { text, previous } => {
-                                    SessionChange::SetGoal { text, previous }
-                                }
+                                ui::SessionManage::SetGoal {
+                                    text,
+                                    previous,
+                                    policy_revision,
+                                } => SessionChange::SetGoal {
+                                    text,
+                                    previous,
+                                    policy_revision,
+                                },
                                 ui::SessionManage::SaveAutonomyDefault {
                                     category,
                                     mode,
@@ -2381,7 +2395,16 @@ async fn run(
                                 ),
                             };
                             let outcome = workspace
-                                .manage_session(revision, &session_id, native)
+                                .manage_selected(revision, &session_id, native, || {
+                                    let state = lock(&selected);
+                                    state.page == ui::Page::Chat
+                                        && state.chat.selected_session.as_ref() == Some(&session_id)
+                                        && state
+                                            .chat
+                                            .session
+                                            .as_ref()
+                                            .is_some_and(|row| row.id == session_id)
+                                })
                                 .await
                                 .map(|result| result.value.map(|fork| fork.id));
                             Job::Managed {
@@ -2750,6 +2773,18 @@ async fn run(
                                     reads.page = crate::usage::invalidated(value.as_ref());
                                 }
                                 pending_reads.union(reads);
+                                if lock(&snapshot)
+                                    .companion
+                                    .as_ref()
+                                    .is_some_and(|data| accounting_event(value.as_ref(), data))
+                                {
+                                    let due = Instant::now() + retry_delay(1);
+                                    for deadline in &mut view.accounting_due {
+                                        *deadline =
+                                            Some(deadline.map_or(due, |prior| prior.min(due)));
+                                    }
+                                    view.accounting_attempts = [0; 3];
+                                }
                                 if lock(&snapshot).companion.as_ref().is_some_and(|data| {
                                     companion_activity_event(value.as_ref(), data)
                                 }) {
@@ -3305,6 +3340,12 @@ async fn run(
                         state.session_action.busy = false;
                         if confirmed {
                             state.session_action.completed = state.session_action.started;
+                            state.session_action.accepted_goal = match &change {
+                                ui::SessionManage::SetGoal { text, .. } => {
+                                    Some((session_id.clone(), text.clone()))
+                                }
+                                _ => None,
+                            };
                             if change == ui::SessionManage::Compact {
                                 state.notice = Some(COMPACTION_REQUESTED.into());
                             }
@@ -3329,18 +3370,22 @@ async fn run(
                                 );
                             }
                         } else if owner {
-                            state.session_action.uncertain = Some(session_id.clone());
+                            if !matches!(
+                                (&change, &outcome),
+                                (
+                                    ui::SessionManage::SetGoal { .. },
+                                    Err(WorkspaceError::NotSent(_))
+                                )
+                            ) {
+                                state.session_action.uncertain = Some(session_id.clone());
+                            }
                             state.session_action.note = Some(outcome.err().map_or_else(
                                 || SESSION_ACTION_UNCONFIRMED.to_owned(),
                                 |error| error.to_string(),
                             ));
                         }
                     });
-                    if owner
-                        && workspace.revision() == Some(revision)
-                        && change.changes_policy()
-                        && !(confirmed && matches!(change, ui::SessionManage::SetGoal { .. }))
-                    {
+                    if owner && workspace.revision() == Some(revision) && change.changes_policy() {
                         let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
                             matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
                         });
@@ -3872,6 +3917,30 @@ async fn run(
         if lost_companion {
             close_companion(&snapshot, &mut view);
         }
+        for account in companion::Account::ALL {
+            let index = account as usize;
+            if view.accounting_due[index].is_some_and(|due| due <= Instant::now()) {
+                let query = companion::Query::Accounting(account);
+                if view.companion_reads[query.slot()].is_some() {
+                    view.accounting_due[index] = Some(Instant::now() + retry_delay(1));
+                    continue;
+                }
+                view.accounting_due[index] = None;
+                let owner = lock(&snapshot)
+                    .companion
+                    .as_ref()
+                    .map(|data| data.owner.clone());
+                if let Some(owner) = owner {
+                    start_companion(
+                        &workspace,
+                        &snapshot,
+                        &mut view,
+                        &mut jobs,
+                        companion::Request { owner, query },
+                    );
+                }
+            }
+        }
         if view.companion_activity_dirty && view.companion_reads[0].is_none() {
             view.companion_activity_dirty = false;
             let owner = lock(&snapshot)
@@ -4008,6 +4077,8 @@ fn sync_live_sessions(workspace: &Workspace, snapshot: &Snapshot, view: &mut Vie
 }
 
 fn close_companion(snapshot: &Snapshot, view: &mut View) {
+    view.accounting_due = [None; 3];
+    view.accounting_attempts = [0; 3];
     view.companion_activity_dirty = false;
     for slot in &mut view.companion_reads {
         if let Some((_, job)) = slot.take() {
@@ -4035,12 +4106,60 @@ fn finish_companion(
     *slot = None;
     publish(workspace, snapshot, request.owner.revision, |state| {
         if companion::Owner::current(state).as_ref() == Some(&request.owner)
+            && state.chat.selected_session.as_ref() == Some(&request.owner.session)
             && let Some(snapshot) = &mut state.companion
             && snapshot.owner == request.owner
         {
+            if let companion::Output::Accounting(account, result, spend) = &output {
+                let index = *account as usize;
+                if matches!(result, Err(WorkspaceError::Preparing(_)))
+                    && view.accounting_attempts[index] < 6
+                {
+                    view.accounting_attempts[index] += 1;
+                    view.accounting_due[index].get_or_insert_with(|| {
+                        Instant::now() + retry_delay(view.accounting_attempts[index])
+                    });
+                } else {
+                    view.accounting_attempts[index] = 0;
+                }
+                if let Some(value) = spend {
+                    state.chat.cost = ui::Read::Ready(ui::AtRevision {
+                        revision: request.owner.revision,
+                        value: value.clone(),
+                    });
+                }
+            }
             snapshot.finish(output);
         }
     });
+}
+
+fn accounting_event(value: Option<&Value>, data: &companion::Snapshot) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let event = value.get("event").unwrap_or(value);
+    let kind = event
+        .get("type")
+        .or_else(|| event.get("typeName"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !crate::usage::invalidated(Some(value))
+        && !kind.starts_with("session.step.")
+        && !kind.starts_with("session.provider.request.recorded")
+        && event["kind"] != "INDEX_NOTICE_TASK"
+    {
+        return false;
+    }
+    let id = event["session_id"]
+        .as_str()
+        .or_else(|| event["data"]["sessionID"].as_str())
+        .or_else(|| event["properties"]["sessionID"].as_str())
+        .or_else(|| value["durable"]["aggregateID"].as_str());
+    id.is_none_or(|id| {
+        id == data.owner.session || data.cost_children.iter().any(|child| child == id)
+    }) || event["root_session_id"] == data.owner.session
+        || event["parent_id"] == data.owner.session
 }
 
 fn companion_activity_event(value: Option<&Value>, data: &companion::Snapshot) -> bool {
@@ -4140,32 +4259,32 @@ fn start_companion(
             return;
         }
         let mut children = Vec::new();
-        if request.query == companion::Query::Context {
-            if let ui::Read::Ready(activity) = &previous.activity {
-                children.extend(
-                    activity
-                        .children
-                        .iter()
-                        .map(|child| child.session_id.clone()),
-                );
+        if request.query == companion::Query::Accounting(companion::Account::Children) {
+            children = previous.loaded_children(&state);
+            if loading.cost_children != children {
+                loading.accounting[companion::Account::Children as usize] = Default::default();
+                loading.cost_children.clone_from(&children);
             }
-            if let ui::Read::Ready(rail) = &state.sessions
-                && rail.revision == request.owner.revision
-            {
-                children.extend(
-                    rail.value
-                        .items
-                        .iter()
-                        .filter(|row| row.parent_id.as_ref() == Some(&request.owner.session))
-                        .map(|row| row.id.clone()),
-                );
-            }
-            children.sort_unstable();
-            children.dedup();
         }
         snapshot.edit(&mut state).companion = Some(loading);
         (previous, children)
     };
+    if request.query == companion::Query::Context {
+        view.accounting_due = [None; 3];
+        view.accounting_attempts = [0; 3];
+        for account in companion::Account::ALL {
+            start_companion(
+                workspace,
+                snapshot,
+                view,
+                jobs,
+                companion::Request {
+                    owner: request.owner.clone(),
+                    query: companion::Query::Accounting(account),
+                },
+            );
+        }
+    }
     let slot = &mut view.companion_reads[request.query.slot()];
     if let Some((_, job)) = slot.take() {
         job.abort();
@@ -5969,9 +6088,19 @@ async fn refresh_with_overlay(
         else {
             return;
         };
+        let managed = |state: &ui::State| {
+            state.companion.as_ref().is_some_and(|data| {
+                data.owner.session == id
+                    && data.owner.revision == request.revision
+                    && !matches!(data.context, ui::Read::Unavailable)
+            })
+        };
+        if managed(&lock(&snapshot)) {
+            return;
+        }
         let result = crate::usage::read_session_spend(&workspace, request.revision, id).await;
         publish(&workspace, &snapshot, request.revision, |state| {
-            if state.chat.selected_session.as_deref() != Some(id) {
+            if state.chat.selected_session.as_deref() != Some(id) || managed(state) {
                 return;
             }
             state.chat.cost = match result {
@@ -6924,6 +7053,7 @@ pub enum SessionChange {
     SetGoal {
         text: String,
         previous: Option<(String, String)>,
+        policy_revision: Option<u64>,
     },
     Compact,
     Redo(String),
@@ -7169,6 +7299,16 @@ impl Workspace {
         id: &str,
         change: SessionChange,
     ) -> Result<AtRevision<Option<SessionItem>>, WorkspaceError> {
+        self.manage_selected(revision, id, change, || true).await
+    }
+
+    async fn manage_selected(
+        &self,
+        revision: Revision,
+        id: &str,
+        change: SessionChange,
+        selected: impl FnOnce() -> bool,
+    ) -> Result<AtRevision<Option<SessionItem>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(Some(revision), true)?;
         let params = json!({"sessionID":id});
@@ -7345,7 +7485,11 @@ impl Workspace {
                 }
                 return Ok(lease.at(None));
             }
-            SessionChange::SetGoal { text, previous } => {
+            SessionChange::SetGoal {
+                text,
+                previous,
+                policy_revision,
+            } => {
                 let goal_text = nonempty(&text)?;
                 let current = self
                     .read(
@@ -7356,24 +7500,25 @@ impl Workspace {
                     )
                     .await
                     .map_err(not_sent)?;
-                let previous = previous
-                    .as_ref()
-                    .map(|(text, status)| (text.as_str(), status.as_str()));
-                if session_goal_fields(&current).map_err(not_sent)? != previous {
+                let policy =
+                    companion::SessionPolicy::reported(&current["data"]).map_err(not_sent)?;
+                if !selected() || policy.goal != previous || policy.revision != policy_revision {
                     return Err(WorkspaceError::NotSent(
                         "The Session goal changed. Refresh the Session before trying again.",
                     ));
                 }
-                let request = &current["data"]["goalRequest"];
-                let prior_generation = request["generation"].as_u64().unwrap_or(0);
-                let same = request["text"].as_str() == Some(goal_text)
-                    && (matches!(request["status"].as_str(), Some("accepted" | "generating"))
-                        || request["status"] == "active"
-                            && previous.is_some_and(|(_, status)| status == "active"));
-                let generation = if same {
-                    prior_generation
-                } else {
-                    prior_generation + 1
+                if policy.duplicate_goal(goal_text) {
+                    return Err(WorkspaceError::NotSent(
+                        "This goal is already active or being prepared.",
+                    ));
+                }
+                let generation = match &current["data"]["goalRequest"] {
+                    Value::Null => 1,
+                    request => workspace::integer(request, "generation")
+                        .map_err(not_sent)?
+                        .checked_add(1)
+                        .filter(|next| (2..=9_007_199_254_740_991).contains(next))
+                        .ok_or(WorkspaceError::NotSent("Invalid goal generation."))?,
                 };
                 let response = self
                     .mutate(
@@ -7388,7 +7533,7 @@ impl Workspace {
                     || receipt["text"].as_str() != Some(goal_text)
                     || !matches!(
                         receipt["status"].as_str(),
-                        Some("accepted" | "generating" | "active" | "failed")
+                        Some("accepted" | "generating" | "active")
                     )
                 {
                     return Err(WorkspaceError::NotConfirmed(
@@ -11869,6 +12014,76 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
+    async fn native_goal_long_replacement_checks_selection_revision_and_generation_without_prompt_admission()
+     {
+        use workspace_support::{assert_request_data, operation, success};
+        let objective = format!("Review every item\n{}", "Verify Ω 🧪\n".repeat(600))
+            .trim()
+            .to_owned();
+        let expected = objective.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let expected = expected.clone();
+            Box::pin(async move {
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_fixture"))
+                );
+                let receipt = match operation(&request).diagnostic_name.as_str() {
+                    "session.autonomy.get" => {
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_fixture"}}),
+                        );
+                        json!({"text":"Previous request","generation":7,"status":"active","maxNoProgress":3})
+                    }
+                    "session.autonomy.set" => {
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_fixture"},"payload":{"goal":expected,"generation":8}}),
+                        );
+                        json!({"text":expected,"generation":8,"status":"accepted","maxNoProgress":3})
+                    }
+                    op => panic!("unexpected {op}"),
+                };
+                Ok(success(
+                    request,
+                    json!({"data":{
+                        "mode":"normal","permissions":"manual","guardrails":"auto","answers":"manual","revision":12,
+                        "goal":{"text":"Existing","status":"active","iteration":0,"noProgress":0,"maxNoProgress":3},"goalRequest":receipt,
+                        "effective":{"permissions":"manual","guardrails":"auto","answers":"manual","inherited":{},"deferred":false,"guardrailsEnabled":true,"execution":"sandboxed"}
+                    }}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let change = |text: &str, revision| SessionChange::SetGoal {
+            text: text.into(),
+            previous: Some(("Existing".into(), "active".into())),
+            policy_revision: Some(revision),
+        };
+        for (text, revision, selected) in [
+            ("Previous request", 12, true),
+            ("Existing", 12, true),
+            ("Next", 11, true),
+            ("Next", 12, false),
+        ] {
+            assert!(matches!(
+                workspace
+                    .manage_selected(2, "ses_fixture", change(text, revision), || selected)
+                    .await,
+                Err(WorkspaceError::NotSent(_))
+            ));
+        }
+        assert_eq!(client.calls().len(), 4);
+        workspace
+            .manage_session(2, "ses_fixture", change(&objective, 12))
+            .await
+            .unwrap();
+        assert_eq!(client.calls().len(), 6);
+    }
+
+    #[compio::test]
     async fn context_set_goal_validates_owned_baseline_and_durable_receipt() {
         use workspace_support::{json_domain, operation, success};
         for matched in [true, false] {
@@ -11912,6 +12127,7 @@ mod workspace_page_tests {
             let set = |text: &str, previous| SessionChange::SetGoal {
                 text: text.into(),
                 previous,
+                policy_revision: None,
             };
             assert!(
                 workspace
@@ -12142,6 +12358,122 @@ mod workspace_page_tests {
             (4, 2)
         );
         assert!(capture.groups[1].files[0].patch.is_none());
+    }
+
+    #[compio::test]
+    async fn context_accounting_scopes_refresh_independently_and_recover_without_crossing_owners() {
+        use companion::{Account, Owner, Query, Request};
+        use workspace_support::{assert_request_data, operation, success};
+        let workspace = Workspace::default();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = workspace_support::Script::new(move |request| {
+            let index = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_root"))
+                );
+                let fixture: Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/usage-accounting-drilldown.json"
+                ))
+                .unwrap();
+                let data = match operation(&request).diagnostic_name.as_str() {
+                    "session.usage" => {
+                        let scope = if index == 1 { "subtree" } else { "session" };
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_root"},"query":{"scope":scope}}),
+                        );
+                        if index == 3 {
+                            return Err(crate::client::ClientError::ReadUnavailable(
+                                "Usage preparation failed and is retrying.",
+                            ));
+                        }
+                        json!({"scope":if index==1 {"family"} else {scope},"logical":3,"physical":3,"helpers":0,"continued":0,"fallback":0,"tokens":fixture["total"]["tokens"],"cost":if index==5 {1.5} else {1.2},"models":[]})
+                    }
+                    "session.taskCosts" => {
+                        assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":"ses_root"},"query":{"sessionIDs":["ses_child"]}}),
+                        );
+                        if index == 4 {
+                            return Err(crate::client::ClientError::ReadUnavailable(
+                                "The usage consumer is still catching up with the change log.",
+                            ));
+                        }
+                        json!({"history":"partial","total":fixture["total"],"tasks":[{"sessionID":"ses_child","status":"so-far","history":"partial","attribution":"partial","total":fixture["total"],"main":fixture["main"],"children":fixture["children"],"helpers":fixture["helpers"]}]})
+                    }
+                    op => panic!("unexpected {op}"),
+                };
+                Ok(success(request, json!({"data":data})))
+            })
+        });
+        workspace.connect(2, client.clone()).unwrap();
+        let owner = Owner {
+            session: "ses_root".into(),
+            generation: 1,
+            revision: 2,
+        };
+        let mut panel = companion::Snapshot::new(owner.clone());
+        panel.cost_children = vec!["ses_child".into()];
+        for (index, account) in [
+            Account::Session,
+            Account::Recursive,
+            Account::Children,
+            Account::Session,
+            Account::Children,
+            Account::Session,
+            Account::Children,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = Request {
+                owner: owner.clone(),
+                query: Query::Accounting(account),
+            };
+            let before = panel.accounting.clone();
+            panel.finish(
+                companion::read(&workspace, &request, &panel, panel.cost_children.clone()).await,
+            );
+            let metric = &panel.accounting[account as usize];
+            assert!(metric.value.is_some());
+            assert_eq!(metric.error.is_some(), matches!(index, 3 | 4));
+            if index == 3 || index == 4 {
+                assert_eq!(metric.value, before[account as usize].value);
+            }
+            if index == 5 {
+                assert_ne!(metric.value, before[0].value);
+            }
+            if index >= 3 {
+                assert_eq!(panel.accounting[1], before[1]);
+            }
+        }
+        assert!(panel.accounting.iter().all(|m| m.error.is_none()));
+        assert_eq!(client.calls().len(), 7);
+        for (session, expected) in [
+            ("ses_root", true),
+            ("ses_child", true),
+            ("ses_other", false),
+        ] {
+            assert_eq!(
+                accounting_event(
+                    Some(&json!({"kind":"INDEX_NOTICE_USAGE_UPDATED","session_id":session})),
+                    &panel
+                ),
+                expected
+            );
+        }
+        assert!(!accounting_event(
+            Some(&json!({"type":"session.message.delta"})),
+            &panel
+        ));
+        panel.rebind_owner(Owner {
+            session: "ses_new".into(),
+            ..owner
+        });
+        assert!(panel.accounting.iter().all(|m| m.value.is_none()));
+        assert!(panel.cost_children.is_empty());
     }
 
     #[compio::test]
@@ -16345,9 +16677,12 @@ mod workspace_page_tests {
         let snapshot_calls = Arc::new(AtomicUsize::new(0));
         let list_counter = list_calls.clone();
         let snapshot_counter = snapshot_calls.clone();
+        let usage_calls = Arc::new(AtomicUsize::new(0));
+        let usage_counter = usage_calls.clone();
         let script = workspace_support::Script::new(move |request| {
             let list_counter = list_counter.clone();
             let snapshot_counter = snapshot_counter.clone();
+            let usage_counter = usage_counter.clone();
             Box::pin(async move {
                 let op = workspace_support::operation(&request);
                 let sid = match &request.scope.target {
@@ -16386,6 +16721,38 @@ mod workspace_page_tests {
                         body["data"]["session"]["id"] = json!(sid);
                         body["data"]["watermark"]["aggregateID"] = json!(sid);
                         Ok(workspace_support::success(request, body))
+                    }
+                    "session.usage" => {
+                        let data = workspace_support::request_data(&request);
+                        let query = workspace_support::get(&data, "query");
+                        if workspace_support::get(query, "scope")
+                            == &workspace_support::json_domain(json!("session"))
+                        {
+                            return Err(ClientError::Unavailable);
+                        }
+                        assert_eq!(sid, "ses_selected");
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({"params":{"sessionID":sid},"query":{"scope":"subtree"}}),
+                        );
+                        let attempt = usage_counter.fetch_add(1, Ordering::SeqCst);
+                        match attempt {
+                            1 => Err(ClientError::ReadUnavailable(
+                                "The usage consumer is still catching up with the change log.",
+                            )),
+                            2 => Err(ClientError::ReadUnavailable(
+                                "Usage preparation failed and is retrying.",
+                            )),
+                            0 | 3 => Ok(workspace_support::success(
+                                request,
+                                json!({"data":{
+                                    "scope":"subtree","logical":1,"physical":1,"helpers":0,"continued":0,"fallback":0,"models":[],
+                                    "tokens":{"input":12,"output":5,"reasoning":0,"cache":{"read":0,"write":0}},
+                                    "cost":if attempt==0 {1.2} else {1.5}
+                                }}),
+                            )),
+                            _ => panic!("unexpected extra usage request"),
+                        }
                     }
                     "session.pending.list"
                     | "permission.list"
@@ -16486,6 +16853,51 @@ mod workspace_page_tests {
 
         let baseline_list = list_calls.load(Ordering::SeqCst);
         let baseline_snapshot = snapshot_calls.load(Ordering::SeqCst);
+        let account = companion::Account::Recursive;
+        let read = Intent::ReadCompanion(companion::Request {
+            owner: companion::Owner::current(&app.snapshot()).unwrap(),
+            query: companion::Query::Accounting(account),
+        });
+        app.submit(read.clone()).unwrap();
+        let first = wait(Box::new(move |state| {
+            state
+                .companion
+                .as_ref()
+                .is_some_and(|data| data.accounting[account as usize].value.is_some())
+        }))
+        .await;
+        let confirmed = &first.companion.as_ref().unwrap().accounting[account as usize];
+        app.submit(read).unwrap();
+        for reason in [
+            "The usage consumer is still catching up with the change log.",
+            "Usage preparation failed and is retrying.",
+        ] {
+            let delayed = wait(Box::new(move |state| {
+                state.companion.as_ref().is_some_and(|data| {
+                    data.accounting[account as usize].error.as_deref() == Some(reason)
+                })
+            }))
+            .await;
+            assert_eq!(
+                delayed.companion.as_ref().unwrap().accounting[account as usize].value,
+                confirmed.value
+            );
+        }
+        let recovered = wait(Box::new(move |state| {
+            state
+                .companion
+                .as_ref()
+                .is_some_and(|data| data.accounting[account as usize].error.is_none())
+        }))
+        .await;
+        let current = &recovered.companion.as_ref().unwrap().accounting[account as usize];
+        assert!(current.value.is_some());
+        assert_ne!(current.value, confirmed.value);
+        assert_eq!(usage_calls.load(Ordering::SeqCst), 4);
+        app.submit(Intent::CloseCompanion(
+            first.companion.as_ref().unwrap().owner.clone(),
+        ))
+        .unwrap();
         assert_eq!(
             live_sessions.lock().unwrap().last(),
             Some(&vec!["ses_selected".into()])

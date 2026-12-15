@@ -66,7 +66,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "ee6061c98d5e0ca88666b1a0b338462dafc7bc392d8aac6331f3e1787777171a",
+            "7e1f02a7ee439e65dd73a83eae436762b5612acff6729b20c230eee3c038c718",
         ),
         (
             "architech",
@@ -75,7 +75,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "24acd3b6d43863bb3c2ea1c8bbaf4dc5802a154434931ac2a0f418b591bded79",
+            "98014884b1bd090c5b3a21b20cd59c83e07fb7938ae9d1e3dc6842ba8fe638a7",
         ),
         (
             "god",
@@ -84,7 +84,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/god.md"),
-            "d88ee3fbb1166f5f87fa5e2c4f4cf9803dd0a1f95a9b0f012a5dab561982ca0f",
+            "2ac1b34c31b2b49ba9d04092bd9d61085f385015ea2ead66983aee2bf3166a05",
         ),
         (
             "yangi",
@@ -93,7 +93,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "b94965549626e66fe0db7ecd44341cf8d7aba37913dfa60565ee4c7b89f03992",
+            "8faed528a02c8e563036899542341eda21e151407b62f9f26dd7d5b8d6e8a804",
         ),
         (
             "occam",
@@ -621,7 +621,12 @@ fn execution_agents_advance_ready_work_and_recover_owned_workers() {
 #[test]
 fn main_session_prompt_preserves_per_category_autonomy_guards() {
     let main = agent::prompts::MAIN;
-    let section = main.split_once("\nAutonomy:\n").unwrap().1;
+    let (goal, section) = main.split_once("\nAutonomy:\n").unwrap();
+    assert!(goal.contains("`set` with the user's exact objective"));
+    assert!(goal.contains("Only `/goal` or the UI can replace or resume a goal"));
+    assert!(goal.contains("then verify with `get`. Do not send another prompt."));
+    assert!(goal.contains("`session_control`"));
+    assert!(goal.contains("Rename, pin or unpin only on explicit request"));
     for statement in [
         "Leave permission, guardrail and answer modes unchanged",
         "The user controls each independently through `/autonomous` or the UI",

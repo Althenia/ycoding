@@ -162,6 +162,13 @@ impl Codex {
     }
 }
 impl Protocol for Codex {
+    fn response_formats(&self) -> &'static [&'static str] {
+        if self.websocket {
+            &[]
+        } else {
+            OpenAIResponses.response_formats()
+        }
+    }
     fn id(&self) -> &'static str {
         "openai-responses"
     }

@@ -3503,9 +3503,12 @@ mod tests {
     const WIDE: (usize, usize) = (160, 50);
     const NARROW: (usize, usize) = (80, 24);
     const SLIM: (usize, usize) = (60, 30);
+    const FOCUS_WIDTH: usize = 148;
 
     fn dock(app: &App, size: (usize, usize)) -> Vec<String> {
-        let encoded = render(app, size);
+        let width = size.0.min(FOCUS_WIDTH);
+        let frame = view::session_frame(app, size, "local", None, 0);
+        let encoded = encode(&frame, ((size.0 - width) / 2, 0, width, size.1));
         let mut rows = encoded.lines().skip(1);
         let mut dock = Vec::new();
         while let (Some(line), Some(runs)) = (rows.next(), rows.next()) {
@@ -3811,14 +3814,14 @@ mod tests {
                         .filter(|line| !line.trim().is_empty())
                         .all(|line| {
                             let start = if name == "subagents-populated" && size == WIDE {
-                                let preview = INSET + (size.0 - INSET - RIGHT) * 5 / 12 + 3;
+                                let preview = INSET + (FOCUS_WIDTH - INSET - RIGHT) * 5 / 12 + 3;
                                 gutter(line)
                                     || line.starts_with(&" ".repeat(preview))
                                         && !line.starts_with(&" ".repeat(preview + 1))
                             } else {
                                 gutter(line)
                             };
-                            start && terminal::cell_width(line) <= size.0 - RIGHT
+                            start && terminal::cell_width(line) <= size.0.min(FOCUS_WIDTH) - RIGHT
                         }),
                     "{name} rows leave the gutter at {size:?}\n{screen}"
                 );

@@ -12,6 +12,13 @@ use std::{
 struct Pty {
     master: PollFd<File>,
     screen: vt100::Parser,
+    config: std::path::PathBuf,
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.config);
+    }
 }
 
 struct SpawnedChild(Option<compio::process::Child>);
@@ -56,10 +63,18 @@ impl Pty {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             0
         );
+        let config = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "terminal-{}-{}",
+            std::process::id(),
+            master.as_raw_fd()
+        ));
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::create_dir(&config).unwrap();
         (
             Self {
                 master: PollFd::new(master).unwrap(),
                 screen: vt100::Parser::new(24, 80, 0),
+                config,
             },
             slave,
         )
@@ -130,6 +145,7 @@ impl Pty {
         command
             .args(args)
             .env_remove("YCODING_PASSWORD")
+            .env("YCODING_CONFIG_DIR", &self.config)
             .env("TERM", "xterm-256color")
             .stdin(slave.try_clone().unwrap())
             .unwrap()
@@ -261,7 +277,13 @@ pub(super) async fn interact(
     pty.key(b"\r\x1b[13;1:2u");
     pty.until("Submitting decision").await;
     pending_seen.wake();
-    pty.until("What shall we build?").await;
+    pty.until_matching("settled form on the landing screen", |screen| {
+        let text = screen.contents();
+        text.contains("What shall we build?")
+            && !text.contains("Submitting decision")
+            && !text.contains("Choose a label")
+    })
+    .await;
     assert!(!pty.screen.screen().contents().contains("Choose a label"));
     pty.shutdown(child).await
 }

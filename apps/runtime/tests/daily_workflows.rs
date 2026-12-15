@@ -263,6 +263,7 @@ const SWITCH_ON: &str = r#","harness":{"mode":"parallel"}"#;
 const SWITCH_OFF: &str = r#","harness":{"mode":"disabled"}"#;
 const SWITCH_TASK: &str = "Fix the flaky shell test";
 const SWITCH_ITEM: &str = "Run the focused test first.";
+const PRIOR_TASK_ITEM: &str = "Inspect the earlier migration fixture.";
 
 #[test]
 fn switching_harness_mode_off_and_on_across_sessions_keeps_the_stored_data() {
@@ -297,9 +298,26 @@ fn harness_events(store: &ycoding_core::ycoding_store::Client, session: &str) ->
         .collect()
 }
 
+fn harness_directory(root: &Path) -> PathBuf {
+    let directory = root.join("project");
+    let repository = ycoding_core::platform::git::Service::new(1024 * 1024)
+        .discover(&directory)
+        .unwrap()
+        .unwrap();
+    let key = ycoding_core::platform::worktree::repository_key(&repository, "harness", &directory)
+        .unwrap();
+    config::Roots::development(root)
+        .unwrap()
+        .data
+        .join("repositories")
+        .join(key)
+        .join("harness")
+}
+
 fn retained(root: &Path) -> String {
     let mut files = Vec::new();
-    let mut pending = vec![root.join("data/ycoding/harness")];
+    let directory = harness_directory(root);
+    let mut pending = vec![directory.join("current"), directory.join("versions")];
     while let Some(path) = pending.pop() {
         if path.is_dir() {
             pending.extend(
@@ -321,23 +339,32 @@ fn retained(root: &Path) -> String {
 }
 
 async fn seed_version(root: &Path) {
-    let edit = Edit {
-        component: Component::SystemPrompt,
-        key: "verify".into(),
-        op: Op::Set(SWITCH_ITEM.into()),
-        origin: Origin::General,
-        rationale: "the earlier replies skipped verification".into(),
-    };
+    let edits = vec![
+        Edit {
+            component: Component::SystemPrompt,
+            key: "migration".into(),
+            op: Op::Set(PRIOR_TASK_ITEM.into()),
+            origin: Origin::General,
+            rationale: "the previous task involved a migration".into(),
+        },
+        Edit {
+            component: Component::Guardrails,
+            key: "verify".into(),
+            op: Op::Set(SWITCH_ITEM.into()),
+            origin: Origin::General,
+            rationale: "the earlier replies skipped verification".into(),
+        },
+    ];
     let genesis = rules::genesis();
-    let harness = rules::apply(&Harness::default(), std::slice::from_ref(&edit));
-    let store = FileVersions::new(root.join("data/ycoding/harness"));
+    let harness = rules::apply(&Harness::default(), &edits);
+    let store = FileVersions::new(harness_directory(root));
     store
         .publish(
             Version {
                 id: rules::identify(Some(&genesis.id), &harness),
                 parent: Some(genesis.id.clone()),
                 harness,
-                edits: vec![edit],
+                edits,
                 created_at: 1,
                 task: None,
             },
@@ -358,6 +385,14 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
     };
     let first = phase == "on-first" || phase == "unset";
     if first {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(root.join("project"))
+                .status()
+                .unwrap()
+                .success()
+        );
         seed_version(&root).await;
     }
     let sessions = SWITCH_SESSIONS.map(|id| (id, None));
@@ -375,7 +410,17 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
     resume(&core, session).await.unwrap().unwrap();
     let bodies = provider.bodies();
     let emitted = harness_events(&store, session);
-    let injected = bodies.iter().all(|body| body.contains(SWITCH_ITEM));
+    let main_requests = bodies
+        .iter()
+        .filter(|body| body.contains(r#""tools""#))
+        .collect::<Vec<_>>();
+    assert!(!main_requests.is_empty(), "{phase}: no main request");
+    assert!(
+        main_requests
+            .iter()
+            .all(|body| !body.contains(PRIOR_TASK_ITEM)),
+        "{phase}: guidance specific to a previous task leaked into the prompt"
+    );
     match phase.as_str() {
         "on-first" | "on-again" => {
             assert!(
@@ -395,10 +440,7 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
                 "{phase}: {emitted:?}"
             );
             assert!(
-                bodies
-                    .iter()
-                    .filter(|body| body.contains(r#""tools""#))
-                    .all(|body| body.contains(SWITCH_ITEM)),
+                main_requests.iter().all(|body| body.contains(SWITCH_ITEM)),
                 "{phase}: the stored version did not reach the prompt"
             );
         }
@@ -406,7 +448,7 @@ async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String
             assert_eq!(helper_requests(&bodies), 0, "{phase}: extra provider calls");
             assert!(emitted.is_empty(), "{phase}: {emitted:?}");
             assert!(
-                !injected && bodies.iter().all(|body| !body.contains(SWITCH_ITEM)),
+                bodies.iter().all(|body| !body.contains(SWITCH_ITEM)),
                 "{phase}: harness guidance reached the prompt"
             );
         }
@@ -939,13 +981,20 @@ impl Provider {
             axum::routing::post(move |body: axum::body::Bytes| {
                 let reply = {
                     let mut bodies = recorded.lock().unwrap();
-                    bodies.push(stringify_json(
-                        &parse_json(std::str::from_utf8(&body).unwrap()).unwrap(),
-                    ));
-                    replies
-                        .get(bodies.len() - 1)
-                        .cloned()
-                        .unwrap_or_else(|| text("Done"))
+                    let request =
+                        stringify_json(&parse_json(std::str::from_utf8(&body).unwrap()).unwrap());
+                    let proposal = !request.contains(r#""tools""#)
+                        && request.contains(r#"\"candidates\""#)
+                        && request.contains(r#"\"baseline\""#);
+                    bodies.push(request);
+                    if proposal {
+                        text(r#"{"candidates":[]}"#)
+                    } else {
+                        replies
+                            .get(bodies.len() - 1)
+                            .cloned()
+                            .unwrap_or_else(|| text("Done"))
+                    }
                 };
                 async move {
                     axum::http::Response::builder()

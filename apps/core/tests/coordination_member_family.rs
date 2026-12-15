@@ -1322,6 +1322,16 @@ fn the_project_tool_description_names_descendant_requests_and_member_autonomy() 
     };
     let definition = project.definition("project");
     let description = definition.description.to_utf8().unwrap();
+    for name in [
+        "projectActive",
+        "suspended",
+        "revert",
+        "archivedAt",
+        "openReviews",
+        "permissions, guardrails, answers, execution and defer",
+    ] {
+        assert!(description.contains(name), "{name}");
+    }
     for text in [
         "A pending request raised by a member's subagent or any deeper descendant Session is listed under that member with requestSessionID naming the requesting Session; inspect, answer and escalate it with the member's sessionID. It neither makes the member waiting nor blocks send.",
         "A request from a member's descendant stays open in its requesting Session, returned as requestSessionID, and the reasons attach to that Session's prompt.",

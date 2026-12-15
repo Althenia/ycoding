@@ -16,7 +16,7 @@ use crate::{
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
 };
 use ycoding_schema::{
@@ -50,7 +50,6 @@ struct Inner {
     reviews: OnceLock<Reviews>,
     reviewer: OnceLock<super::reviewer::Reviewer>,
     reconsidering: Arc<Mutex<BTreeSet<question::Id>>>,
-    deferred_attempts: DeferredAttempts,
 }
 #[derive(Clone)]
 pub struct Questions(Arc<Inner>);
@@ -150,7 +149,6 @@ impl Questions {
             reviews: OnceLock::new(),
             reviewer: OnceLock::new(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
-            deferred_attempts: DeferredAttempts::default(),
         }))
     }
     pub fn with_reviews(self, reviews: Reviews) -> Self {
@@ -201,79 +199,6 @@ impl Questions {
 
     pub(crate) fn reviewer(&self) -> Option<&super::reviewer::Reviewer> {
         self.0.reviewer.get()
-    }
-
-    pub async fn resolve_deferred_answer(
-        &self,
-        item: &session_review::Item,
-    ) -> Option<Vec<question::Answer>> {
-        let session = &item.session_id;
-        let session_review::Payload::Question(payload) = &item.deferral.payload else {
-            return None;
-        };
-        let request = question::Request {
-            id: question::Id::decode(&ycoding_schema::JsonValue::String(
-                format!(
-                    "que_{}",
-                    item.deferral.item_id.as_lossless().to_utf8().ok()?
-                )
-                .into(),
-            ))
-            .ok()?,
-            session_id: session.clone(),
-            questions: payload.questions.clone(),
-            tool: None,
-        };
-        let (fence, effective) = self.read_autonomy(session).await?;
-        if !effective.can_auto_answer() {
-            return None;
-        }
-        let answers = if let Some(answers) = deterministic_goal_answers(&request) {
-            answers
-        } else {
-            if !can_review_deferred(item) {
-                return None;
-            }
-            let reviewer = self.reviewer()?;
-            if self.0.deferred_attempts.contains(&item.deferral.item_id) {
-                return None;
-            }
-            let invocation_key = format!(
-                "deferred-question:{}",
-                id_text(&item.deferral.item_id).to_utf8().ok()?
-            );
-            let super::reviewer::AnswerOutcome::Answered { value, .. } =
-                super::reviewer::review_question(
-                    reviewer,
-                    session,
-                    &request,
-                    &Cancellation::default(),
-                    &invocation_key,
-                    true,
-                )
-                .await
-            else {
-                if self
-                    .read_autonomy(session)
-                    .await
-                    .as_ref()
-                    .map(|(fence, _)| fence)
-                    == Some(&fence)
-                {
-                    self.0.deferred_attempts.record(&item.deferral.item_id);
-                }
-                return None;
-            };
-            value
-        };
-        (self
-            .read_autonomy(session)
-            .await
-            .as_ref()
-            .map(|(fence, _)| fence)
-            == Some(&fence)
-            && !invalid_answers(&request, &answers))
-        .then_some(answers)
     }
 
     pub async fn reconcile_autonomy(&self, session: &SessionId) -> Result<(), Error> {
@@ -421,10 +346,7 @@ impl Questions {
                 true,
             )
             .await;
-            if let Err(Error::Deferred { item_id }) = &outcome {
-                if item.reviewed == Some(autonomy::DecisionMode::Auto) {
-                    self.0.deferred_attempts.record(item_id);
-                }
+            if matches!(outcome, Err(Error::Deferred { .. })) {
                 deferred += 1;
             }
             let _ = item.sender.send(outcome);
@@ -511,12 +433,6 @@ impl Questions {
                         {
                             let outcome =
                                 defer(&service.0.publish, &reviews, &req, reason, false).await;
-                            if auto_answer
-                                && unchanged
-                                && let Err(Error::Deferred { item_id }) = &outcome
-                            {
-                                service.0.deferred_attempts.record(item_id);
-                            }
                             let _ = sender.send(outcome);
                             return;
                         }
@@ -1283,38 +1199,6 @@ pub(super) fn invalid_for_automatic_answer(request: &question::Request) -> bool 
             duplicate_labels(question)
                 || (question.options.is_empty() && question.custom == Some(false))
         })
-}
-
-pub(super) fn can_review_deferred(item: &session_review::Item) -> bool {
-    item.deferral.reason != session_review::Reason::Restart
-        && !matches!(
-            item.deferral.origin,
-            session_review::Origin::Request { executor: true, .. }
-        )
-}
-
-#[derive(Default)]
-pub(super) struct DeferredAttempts(Mutex<VecDeque<session_review::Id>>);
-
-impl DeferredAttempts {
-    pub(super) fn contains(&self, id: &session_review::Id) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .contains(id)
-    }
-
-    pub(super) fn record(&self, id: &session_review::Id) {
-        const LIMIT: usize = 1024;
-        let mut items = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if items.contains(id) {
-            return;
-        }
-        if items.len() == LIMIT {
-            items.pop_front();
-        }
-        items.push_back(id.clone());
-    }
 }
 
 const AUTO_VIA: &str = "auto-answer";

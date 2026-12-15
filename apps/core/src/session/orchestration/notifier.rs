@@ -256,13 +256,7 @@ impl Service {
                 return Ok(());
             }
         }
-        if review_fold::fold(
-            &self.sessions.client.snapshot()?,
-            &[parent_id.as_lossless().clone()],
-        )?
-        .iter()
-        .any(|item| item.is_open())
-        {
+        if review_fold::blocks_resume(&self.sessions.client.snapshot()?, parent_id)? {
             return Ok(());
         }
         if let Err(error) = self.publish(parent_id, Change::Started, None).await {

@@ -73,7 +73,7 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 - Guardrails apply to the whole root Session family and stay independent of permissions. Code enforces only configuration rules (`allow`, `ask`, `deny`); keep classification deterministic. An approval in one layer never widens the other ([guardrails](./docs/runtime.md#session-guardrails)).
 - Never describe a proposal, a plan or an unmerged branch as shipped ([current behavior and proposals](./docs/architecture.md#current-behavior-and-proposals)).
 - A child Session inherits denies as its ceiling and never inherits allows. Subagents always launch in the background as durable child Sessions; do not add a synchronous result path.
-- A Goal ends explicitly as `completed`, `stopped` or `exhausted`. Open review items pause continuation and block completion. Completion also needs no open rework unit and a passing `shell` run after the latest completed edit, write or patch in the Goal's Session family. A Goal grants no permission or review authority.
+- A Goal ends explicitly as `completed`, `stopped` or `exhausted`. Open reviews block completion and pause report charges. With Defer on, leave ordinary decisions in Review and continue independent work. Never retry the deferred action or bypass a restart recovery hold. Completion also needs no open rework unit and a passing `shell` run after the latest completed edit, write or patch in the Goal's Session family. A Goal grants no permission or review authority.
 - Advisory `decision` judgments never count as approval, a user answer or proof of completion.
 
 ### Memory, Recall and Harness²

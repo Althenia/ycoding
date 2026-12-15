@@ -19,10 +19,9 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T19:56:15Z'
+  at: '2026-12-14T23:00:31Z'
 verified: []
 ---
-
 
 ## Configuration Surfaces
 
@@ -75,9 +74,13 @@ The YCoding `harness` runtime object configures recursive harness adaptation, an
 ## Remote Access and Autonomy
 
 Remote access is a runtime connector that the TUI command palette's Remote connection toggle or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc]
-Permissions, guardrails and answers are independent autonomy categories, each set to `manual` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
+Permissions, guardrails and answers are independent autonomy categories, each set to `manual`, `approve_for_me` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
+The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses `set` for initial creation. Neither tool changes autonomy modes.[^config-doc]
+The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
 Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]
+
+A missing recommendation does not force Manual handling. Answers Auto can assess an eligible question on the selected route. An unsupported route leaves it unanswered without a transport switch.[^config-doc]
 
 ## Repository Resources and Identity
 

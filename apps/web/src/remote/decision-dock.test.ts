@@ -12,7 +12,7 @@ import {
   uniqueStrings,
   withQueuePosition,
 } from "./decision-dock"
-import { createSessionView, type FormView, type PendingRequestView, type ReviewItemView, type SessionView } from "./projection"
+import { applySessionEvent, createSessionView, type FormView, type PendingRequestView, type ReviewItemView, type SessionView } from "./projection"
 import type { TeamPanelData } from "./ui/team-model"
 
 const form = (fields: FormView["fields"], kind?: "question"): FormView => ({
@@ -89,6 +89,34 @@ describe("immediate family decision dock", () => {
       "review:rvw_rec",
       "child:ses_child:qst_1",
     ])
+  })
+
+  test("Defer keeps ordinary reviews out of automatic presentation across mixed queues and policy changes", () => {
+    const base = { sessionID: "ses_child", rootSessionID: "ses_root", sessionTitle: "Child", created: 1, reason: "defer_entry" } as const
+    const items: readonly ReviewItemView[] = [
+      { ...base, itemID: "rvw_ask", kind: "permission", action: "read", resources: ["file"] },
+      { ...base, itemID: "rvw_rec", created: 2, reason: "restart", kind: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] },
+    ]
+    const view: SessionView = { ...createSessionView("ses_root"), requests: [{ kind: "form", id: "frm_1", askedAt: 3, form: form([{ key: "answer", type: "string" }]) }], review: { status: "ready", items } }
+    const modes = { permissions: "manual", guardrails: "manual", answers: "manual", mode: "normal" } as const
+    const effective = { ...modes, inherited: {}, guardrailsEnabled: true, execution: "sandboxed", deferred: true } as const
+    const queue = (autonomy?: SessionView["autonomy"], activeSessionID = view.id) => actionableDecisions({ view: { ...view, autonomy }, activeSessionID })
+    const allowed = ["review:rvw_rec", "live:frm_1"]
+    for (const state of [{ ...modes, effective }, { ...modes, defer: {} }, modes, undefined]) {
+      expect(queue(state).map(entry => entry.key)).toEqual(allowed)
+      expect(nextCollapsedKey("review:rvw_ask", queue(state))).toBeUndefined()
+    }
+    expect(queue({ ...modes, effective: { ...effective, deferred: false } }).map(entry => entry.key)).toEqual(["review:rvw_ask", ...allowed])
+    expect(queue(modes, "ses_other")).toEqual([])
+    expect(view.review?.items.map(item => item.itemID)).toEqual(["rvw_ask", "rvw_rec"])
+  })
+
+  test("an effective policy change cannot dock a review against a stale off reply", () => {
+    const modes = { permissions: "manual", guardrails: "manual", answers: "manual", mode: "normal" } as const
+    const view: SessionView = { ...createSessionView("ses_root"), autonomy: { ...modes, revision: 1, effective: { ...modes, inherited: {}, guardrailsEnabled: true, execution: "sandboxed", deferred: false } },
+      review: { status: "ready", items: [{ itemID: "rvw_1", sessionID: "ses_root", rootSessionID: "ses_root", sessionTitle: "Root", created: 1, reason: "disabled", kind: "permission", action: "read", resources: [] }] } }
+    const changed = applySessionEvent(view, { type: "session.autonomy.updated", data: { sessionID: view.id, revision: 2, state: modes, effectiveChanged: true } }, 2)
+    expect(actionableDecisions({ view: changed, activeSessionID: view.id })).toEqual([])
   })
 
   test("settling a collapsed decision immediately expands the next oldest decision", () => {

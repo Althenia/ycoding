@@ -21,7 +21,11 @@ const statusInfo = {
   connecting: { text: "Connecting…", state: "waiting" },
   reconnecting: { text: "Reconnecting…", state: "waiting" },
   enrolling: { text: "Connecting…", state: "waiting" },
-  unavailable: { text: "Start YCoding on this Mac, then connect again.", state: "error" },
+  hostMissing: { text: "Chrome can’t find the YCoding native host. Rerun the YCoding installer, then reload the extension.", state: "error" },
+  hostError: { text: "The YCoding native host didn’t respond correctly. Reinstall YCoding and reload the extension.", state: "error" },
+  unavailable: { text: "No local service found. Start YCoding on this Mac, then connect again.", state: "error" },
+  unreachable: { text: "Can’t reach the local service. Check that YCoding is running and try again.", state: "error" },
+  handshakeError: { text: "Pairing was interrupted. Reload the extension and try again.", state: "error" },
   offline: { text: "YCoding is not reachable. Retrying…", state: "error" },
   denied: { text: "Could not pair. Update YCoding and try again.", state: "error" },
   rejected: { text: "Profile disconnected. Connect again to pair.", state: "error" },
@@ -94,7 +98,7 @@ async function statusRead() {
     status.textContent = info.text
     status.dataset.state = info.state
   }
-  connect.hidden = !["idle", "denied", "rejected", "busy", "offline", "unavailable"].includes(result?.status ?? "idle")
+  connect.hidden = info.state !== "disconnected" && info.state !== "error"
   forget.hidden = !result?.authorized
   firstActive = result?.active?.[0]
   openPanel.hidden = !firstActive

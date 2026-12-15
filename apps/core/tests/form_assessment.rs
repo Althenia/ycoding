@@ -189,7 +189,7 @@ async fn auto_answers_only_the_unique_recommended_option_without_a_helper() {
         assert_eq!(
             kinds(&harness),
             if recommended {
-                vec!["form.created", "form.replied"]
+                vec!["form.replied"]
             } else {
                 vec!["form.created"]
             }
@@ -237,7 +237,9 @@ async fn external_forms_stay_open_under_auto_with_or_without_defer() {
                 .iter()
                 .find(|item| item.deferral.item_id == item_id)
                 .unwrap();
-            assert!(forms.resolve_deferred_answer(item).await.is_none());
+            assert_eq!(item.session_id, root);
+            assert!(forms.list(None).is_empty());
+            assert_eq!(kinds(&harness), ["form.deferred"]);
         } else {
             assert_eq!(forms.state(&info.id).unwrap(), form::State::Pending);
         }

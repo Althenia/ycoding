@@ -1338,6 +1338,43 @@ async fn published_family_totals_follow_children_spawned_or_moved_after_the_firs
 }
 
 #[compio::test]
+async fn context_usage_distinguishes_preparation_failure_from_consumer_lag_and_recovers() {
+    let _serial = SERIAL.lock().await;
+    let store = Fixture::new();
+    let sessions = store::Service::new(store.client());
+    store
+        .submit(|tx| SessionTable::insert(tx, &autonomy::record(ROOT)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let active = BTreeSet::new();
+    let costs = || sessions.task_costs(&ses(ROOT), &task_input(&[TASK]), &context(&active, 7));
+    let summary = || {
+        ycoding_core::session::usage_read::prepared_or_request(
+            &sessions,
+            Some(&ses(ROOT)),
+            None,
+            None,
+            || sessions.usage(&ses(ROOT), None),
+        )
+        .unwrap()
+    };
+    let pending = summary().unwrap_err();
+    assert!(
+        pending.contains("behind") || pending.contains("still being"),
+        "{pending}"
+    );
+    assert!(matches!(costs(), Err(Error::Unavailable(reason)) if reason == pending));
+    store.client().analytics().unwrap().fail_usage().unwrap();
+    let failure = "Usage preparation failed and is retrying";
+    assert_eq!(summary().unwrap_err(), failure);
+    assert!(matches!(costs(), Err(Error::Unavailable(reason)) if reason == failure));
+    store.publish();
+    assert_eq!(summary().unwrap().logical.get(), 0);
+    assert!(matches!(costs(), Err(Error::SessionNotFound(id)) if id == ses(TASK)));
+}
+
+#[compio::test]
 async fn reads_before_the_first_publication_are_unavailable_with_the_preparation_state() {
     let _serial = SERIAL.lock().await;
     let store = Fixture::new();

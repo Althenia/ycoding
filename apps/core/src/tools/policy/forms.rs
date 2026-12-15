@@ -1,6 +1,5 @@
 mod validation;
 use super::goal_answer::{GOAL_VIA, GoalReconsider};
-use super::questions::{DeferredAttempts, can_review_deferred};
 use super::{Authority, Publisher, Reviews, Wait, state};
 use crate::coordination::decisions::{
     Appended, Claim, EscalateRequest, Escalated, Reconsider, Reconsidered, Snapshot, append,
@@ -18,8 +17,7 @@ use std::{
 pub(crate) use validation::{active, active as field_active, field_key, progression_value};
 pub use validation::{automatic_answer, validate_answer, validate_field, validate_fields};
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, ObjectEncoder, form, session_id::SessionId,
-    session_review,
+    DomainDecode, DomainEncode, JsonValue, form, session_id::SessionId, session_review,
 };
 
 const RETENTION: u64 = 600_000;
@@ -81,7 +79,6 @@ struct Inner {
     reviews: OnceLock<Reviews>,
     reviewer: OnceLock<super::reviewer::Reviewer>,
     reconsidering: Arc<Mutex<BTreeSet<form::Id>>>,
-    deferred_attempts: DeferredAttempts,
 }
 #[derive(Clone)]
 pub struct Forms(Arc<Inner>);
@@ -178,7 +175,6 @@ impl Forms {
             reviews: OnceLock::new(),
             reviewer: OnceLock::new(),
             reconsidering: Arc::new(Mutex::new(BTreeSet::new())),
-            deferred_attempts: DeferredAttempts::default(),
         }))
     }
     pub fn with_reviews(self, reviews: Reviews) -> Self {
@@ -195,78 +191,6 @@ impl Forms {
         self.0.reviewer.get().filter(|reviewer| {
             (auto || reviewer.approvals_enabled()) && !requires_external_ack(info)
         })
-    }
-
-    pub async fn resolve_deferred_answer(
-        &self,
-        item: &session_review::Item,
-    ) -> Option<form::Answer> {
-        let session = &item.session_id;
-        let session_review::Payload::Form(payload) = &item.deferral.payload else {
-            return None;
-        };
-        let info = form::Info::decode(
-            &ObjectEncoder::new()
-                .field(
-                    "id",
-                    format!(
-                        "frm_{}",
-                        item.deferral.item_id.as_lossless().to_utf8().ok()?
-                    )
-                    .as_str(),
-                )
-                .field("sessionID", session)
-                .field("title", &payload.title)
-                .field("fields", &payload.fields)
-                .optional("coordinationEscalation", &payload.coordination_escalation)
-                .finish(),
-        )
-        .ok()?;
-        let fence = self.fence(session);
-        if fence.autonomy.is_none()
-            || !self
-                .0
-                .authority
-                .session(session, None)
-                .ok()?
-                .autonomy
-                .can_auto_answer()
-        {
-            return None;
-        }
-        let answer = if let Some(answer) = deterministic_goal_answer(&info) {
-            answer
-        } else {
-            if !can_review_deferred(item) {
-                return None;
-            }
-            let reviewer = self.answer_reviewer(&info, true)?;
-            if self.0.deferred_attempts.contains(&item.deferral.item_id) {
-                return None;
-            }
-            let invocation_key = format!(
-                "deferred-form:{}",
-                id_text(&item.deferral.item_id).to_utf8().ok()?
-            );
-            let super::reviewer::AnswerOutcome::Answered { value, .. } =
-                super::reviewer::review_form(
-                    reviewer,
-                    session,
-                    &info,
-                    &crate::tools::code_mode::Cancellation::default(),
-                    &invocation_key,
-                    true,
-                )
-                .await
-            else {
-                if self.fence(session) == fence {
-                    self.0.deferred_attempts.record(&item.deferral.item_id);
-                }
-                return None;
-            };
-            value
-        };
-        (self.fence(session) == fence && validate_answer(&info, &answer).is_ok()).then_some(answer)
     }
 
     pub async fn reconcile_autonomy(&self, session: &SessionId) -> Result<(), Error> {
@@ -292,6 +216,21 @@ impl Forms {
             if self.fence(session) != fence {
                 break;
             }
+            {
+                let mut forms = self
+                    .0
+                    .forms
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let Some(entry) = forms.get_mut(&form.id).filter(|entry| {
+                    entry.order == order
+                        && entry.state == form::State::Pending
+                        && entry.reviewed != Some(autonomy.answers)
+                }) else {
+                    continue;
+                };
+                entry.reviewed = Some(autonomy.answers);
+            }
             let (answer, automatic) =
                 if let Some(answer) = auto.then(|| deterministic_goal_answer(&form)).flatten() {
                     (
@@ -305,21 +244,6 @@ impl Forms {
                     let Some(reviewer) = self.answer_reviewer(&form, auto) else {
                         continue;
                     };
-                    {
-                        let mut forms = self
-                            .0
-                            .forms
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        let Some(entry) = forms.get_mut(&form.id).filter(|entry| {
-                            entry.order == order
-                                && entry.state == form::State::Pending
-                                && entry.reviewed != Some(autonomy.answers)
-                        }) else {
-                            continue;
-                        };
-                        entry.reviewed = Some(autonomy.answers);
-                    }
                     let invocation_key = format!(
                         "form-reconcile:{}",
                         id_text(&form.id).to_utf8().unwrap_or_default()
@@ -422,9 +346,6 @@ impl Forms {
             )
             .map_err(Error::Publish)?;
             close_pending(entry, false);
-            if entry.reviewed == Some(autonomy::DecisionMode::Auto) {
-                self.0.deferred_attempts.record(&item_id);
-            }
             entry.state = form::State::Deferred { item_id };
             entry.settled_at = Some((self.0.clock)());
             if let Some(sender) = entry.sender.take() {
@@ -487,304 +408,222 @@ impl Forms {
         }
         Ok(form)
     }
-    pub fn ask(&self, form: form::Info) -> Result<Wait<form::State>, Error> {
+    pub fn ask(&self, mut form: form::Info) -> Result<Wait<form::State>, Error> {
         validate_fields(&form.fields.0).map_err(Error::InvalidForm)?;
         let session = SessionId::decode(&JsonValue::String(form.session_id.clone())).ok();
+        let fence = session.as_ref().map(|session| self.fence(session));
         let autonomy = session
             .as_ref()
-            .and_then(|session| self.0.authority.session(session, None).ok())
+            .and_then(|id| self.0.authority.session(id, None).ok())
             .map(|session| session.autonomy)
             .unwrap_or_default();
-        let auto_answer = autonomy.can_auto_answer();
-        let fence = session.as_ref().map(|session| self.fence(session));
-        let assessment = self.initial_assessment(&form, session.as_ref(), &autonomy);
-        let reviews = self.0.reviews.get().cloned();
-        let deterministic = auto_answer
-            .then(|| deterministic_goal_answer(&form))
-            .flatten();
-        let reviewer = if (auto_answer && deterministic.is_none()) || autonomy.can_review_answer() {
-            self.answer_reviewer(&form, auto_answer)
+        form.assessment = self.initial_assessment(&form, session.as_ref(), &autonomy);
+        let auto = autonomy.can_auto_answer();
+        let deterministic = auto.then(|| deterministic_goal_answer(&form)).flatten();
+        let reviewer = if (auto && deterministic.is_none()) || autonomy.can_review_answer() {
+            self.answer_reviewer(&form, auto).cloned()
         } else {
             None
         };
-        if let (Some(session_id), Some(reviewer)) = (session.clone(), reviewer.cloned()) {
-            let mut form = form;
-            form.assessment = assessment;
-            let (sender, receiver) = oneshot::channel();
-            let order = state::next_order();
-            {
-                let mut forms = self
-                    .0
-                    .forms
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                self.expire(&mut forms);
-                if forms.contains_key(&form.id) {
-                    return Err(Error::AlreadyExists);
-                }
-                forms.insert(
-                    form.id.clone(),
-                    Entry {
-                        order,
-                        form: form.clone(),
-                        state: form::State::Pending,
-                        automatic: None,
-                        source: None,
-                        visible: false,
-                        failure: None,
-                        settled_at: None,
-                        sender: Some(sender),
-                        reviewed: Some(autonomy.answers),
-                    },
-                );
-            }
-            let cancellation = crate::tools::code_mode::Cancellation::default();
-            let cancel_task = cancellation.clone();
-            let service = self.clone();
-            let form_id = form.id.clone();
-            let form_for_task = form;
-            crate::exec::spawn(async move {
-                let invocation_key = format!(
-                    "form:{}",
-                    id_text(&form_for_task.id).to_utf8().unwrap_or_default()
-                );
-                let outcome = super::reviewer::review_form(
-                    &reviewer,
-                    &session_id,
-                    &form_for_task,
-                    &cancel_task,
-                    &invocation_key,
-                    auto_answer,
-                )
-                .await;
-                if cancel_task.is_cancelled() {
-                    return;
-                }
-                let fresh_autonomy = service
-                    .0
-                    .authority
-                    .session(&session_id, None)
-                    .ok()
-                    .map(|session| session.autonomy)
-                    .unwrap_or_default();
-                let unchanged = fence.as_ref().is_some_and(|initial| {
-                    initial.autonomy.is_some() && &service.fence(&session_id) == initial
-                }) && fresh_autonomy.answers == autonomy.answers;
-                match outcome {
-                    super::reviewer::AnswerOutcome::Answered {
-                        value: answer,
-                        confidence,
-                    } if unchanged && validate_answer(&form_for_task, &answer).is_ok() => {
-                        let mut forms = service
-                            .0
-                            .forms
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        service.expire(&mut forms);
-                        if let Some(entry) = forms.get_mut(&form_for_task.id).filter(|entry| {
-                            entry.order == order && entry.state == form::State::Pending
-                        }) {
-                            let _ = service.settle_entry(
-                                entry,
-                                answer,
-                                Some(Automatic {
-                                    via: if auto_answer {
-                                        AUTO_VIA
-                                    } else {
-                                        super::reviewer::APPROVE_FOR_ME_VIA
-                                    },
-                                    confidence: Some(confidence),
-                                }),
-                            );
-                        }
-                    }
-                    other => {
-                        let reason = match other {
-                            super::reviewer::AnswerOutcome::Escalate(reason) => reason,
-                            super::reviewer::AnswerOutcome::Answered { .. } => {
-                                session_review::Reason::Unavailable
-                            }
-                        };
-                        if fresh_autonomy.deferred
-                            && let Some(reviews) = service.0.reviews.get().cloned()
-                        {
-                            let opened = open(&reviews, &form_for_task, reason, false).await;
-                            let mut forms = service
-                                .0
-                                .forms
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner());
-                            service.expire(&mut forms);
-                            let Some(entry) = forms.get_mut(&form_for_task.id).filter(|entry| {
-                                entry.order == order && entry.state == form::State::Pending
-                            }) else {
-                                return;
-                            };
-                            match opened {
-                                Ok(item_id) => {
-                                    if auto_answer && unchanged {
-                                        service.0.deferred_attempts.record(&item_id);
-                                    }
-                                    let _ = state::emit::<form::Deferred>(
-                                        &service.0.publish,
-                                        &form::DeferredData {
-                                            id: form_for_task.id.clone(),
-                                            session_id: form_for_task.session_id.clone(),
-                                            item_id: item_id.clone(),
-                                        },
-                                    );
-                                    close_pending(entry, false);
-                                    entry.state = form::State::Deferred { item_id };
-                                    entry.settled_at = Some((service.0.clock)());
-                                    if let Some(sender) = entry.sender.take() {
-                                        let _ = sender.send(entry.state.clone());
-                                    }
-                                }
-                                Err(error) => {
-                                    close_pending(entry, false);
-                                    entry.failure = Some(error);
-                                    entry.state = form::State::Cancelled;
-                                    entry.settled_at = Some((service.0.clock)());
-                                    if let Some(sender) = entry.sender.take() {
-                                        let _ = sender.send(form::State::Cancelled);
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        let mut forms = service
-                            .0
-                            .forms
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
-                        service.expire(&mut forms);
-                        let Some(entry) = forms.get_mut(&form_for_task.id).filter(|entry| {
-                            entry.order == order && entry.state == form::State::Pending
-                        }) else {
-                            return;
-                        };
-                        if cancel_task.is_cancelled() {
-                            return;
-                        }
-                        entry.visible = true;
-                        entry.reviewed = unchanged.then_some(autonomy.answers);
-                        if let Err(error) = state::emit::<form::Created>(
-                            &service.0.publish,
-                            &form::CreatedData {
-                                form: entry.form.clone(),
-                            },
-                        ) {
-                            entry.failure = Some(Error::Publish(error));
-                            entry.state = form::State::Cancelled;
-                            entry.settled_at = Some((service.0.clock)());
-                            if let Some(sender) = entry.sender.take() {
-                                let _ = sender.send(form::State::Cancelled);
-                            }
-                        }
-                    }
-                }
-            })
-            .detach();
-            let cancel_service = self.clone();
-            return Ok(Wait::new(receiver, move || {
-                cancellation.cancel();
-                let _ = cancel_service.cancel(&form_id);
-            }));
-        }
-        let reviewed = autonomy.can_review_answer().then_some(autonomy.answers);
-        if autonomy.deferred
-            && deterministic.is_none()
-            && let Some(reviews) = reviews
+        let id = form.id.clone();
+        let order = state::next_order();
+        let (sender, receiver) = oneshot::channel();
+        let mut entry = Entry {
+            order,
+            form: form.clone(),
+            state: form::State::Pending,
+            automatic: None,
+            source: None,
+            visible: false,
+            failure: None,
+            settled_at: None,
+            sender: Some(sender),
+            reviewed: (auto || autonomy.can_review_answer()).then_some(autonomy.answers),
+        };
+        let cancellation = crate::tools::code_mode::Cancellation::default();
         {
-            let reason = if requires_external_ack(&form) {
-                session_review::Reason::Disabled
-            } else if auto_answer || reviewed.is_some() {
-                session_review::Reason::Unavailable
-            } else {
-                session_review::Reason::Disabled
-            };
-            let mut form = form;
-            form.assessment = assessment;
             let mut forms = self
                 .0
                 .forms
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             self.expire(&mut forms);
-            if forms.contains_key(&form.id) {
+            if forms.contains_key(&id) {
                 return Err(Error::AlreadyExists);
             }
+            if reviewer.is_none() {
+                let current = session
+                    .as_ref()
+                    .zip(fence.as_ref())
+                    .is_some_and(|(id, expected)| {
+                        expected.autonomy.is_some() && self.fence(id) == *expected
+                    });
+                if let Some(answer) = deterministic
+                    && current
+                {
+                    self.try_automatic(
+                        &mut entry,
+                        answer,
+                        Automatic {
+                            via: AUTO_VIA,
+                            confidence: None,
+                        },
+                    )?;
+                }
+                if entry.state == form::State::Pending {
+                    let reason = if requires_external_ack(&form) || entry.reviewed.is_none() {
+                        session_review::Reason::Disabled
+                    } else {
+                        session_review::Reason::Unavailable
+                    };
+                    self.unresolved(&mut entry, autonomy.deferred, reason)?;
+                }
+            }
+            forms.insert(id.clone(), entry);
+        }
+        if let (Some(session), Some(reviewer), Some(fence)) = (session, reviewer, fence) {
+            let service = self.clone();
+            let cancel = cancellation.clone();
+            crate::exec::spawn(async move {
+                let invocation_key =
+                    format!("form:{}", id_text(&form.id).to_utf8().unwrap_or_default());
+                let outcome = super::reviewer::review_form(
+                    &reviewer,
+                    &session,
+                    &form,
+                    &cancel,
+                    &invocation_key,
+                    auto,
+                )
+                .await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let task_service = service.clone();
+                let form_id = form.id.clone();
+                let result = crate::exec::spawn_blocking(move || {
+                    let mut forms = task_service
+                        .0
+                        .forms
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let Some(entry) = forms.get_mut(&form.id).filter(|entry| {
+                        entry.order == order && entry.state == form::State::Pending
+                    }) else {
+                        return Ok(());
+                    };
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    let fresh = task_service
+                        .0
+                        .authority
+                        .session(&session, None)
+                        .map_err(|e| Error::Review(format!("{e:?}")))?
+                        .autonomy;
+                    let unchanged = fence.autonomy.is_some()
+                        && fresh.answers == autonomy.answers
+                        && task_service.fence(&session) == fence;
+                    let reason = match outcome {
+                        super::reviewer::AnswerOutcome::Answered { value, confidence } => {
+                            if unchanged {
+                                task_service.try_automatic(
+                                    entry,
+                                    value,
+                                    Automatic {
+                                        via: if auto {
+                                            AUTO_VIA
+                                        } else {
+                                            super::reviewer::APPROVE_FOR_ME_VIA
+                                        },
+                                        confidence: Some(confidence),
+                                    },
+                                )?;
+                                if entry.state != form::State::Pending {
+                                    return Ok(());
+                                }
+                            }
+                            session_review::Reason::Unavailable
+                        }
+                        super::reviewer::AnswerOutcome::Escalate(reason) => reason,
+                    };
+                    task_service.unresolved(entry, fresh.deferred, reason)
+                })
+                .await
+                .unwrap_or_else(|_| Err(Error::Review("Form assessment failed".into())));
+                if let Err(error) = result {
+                    let _ = service.cancel_with_failure(&form_id, Some(error));
+                }
+            })
+            .detach();
+        }
+        let service = self.clone();
+        Ok(Wait::new(receiver, move || {
+            cancellation.cancel();
+            let _ = service.cancel(&id);
+        }))
+    }
+
+    fn try_automatic(
+        &self,
+        entry: &mut Entry,
+        answer: form::Answer,
+        automatic: Automatic,
+    ) -> Result<(), Error> {
+        match self.settle_entry(entry, answer, Some(automatic)) {
+            Err(Error::Publish(_)) => {
+                tracing::warn!(
+                    "Automatic form reply was not published; retaining unanswered input"
+                );
+                Ok(())
+            }
+            Err(Error::InvalidAnswer(_)) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn unresolved(
+        &self,
+        entry: &mut Entry,
+        deferred: bool,
+        reason: session_review::Reason,
+    ) -> Result<(), Error> {
+        if deferred && let Some(reviews) = self.0.reviews.get() {
             let item_id = reviews
                 .service
-                .open_now(review_input(&reviews, &form, reason, false)?)
-                .map(|item| item.deferral.item_id)
-                .map_err(review_error)?;
-            state::emit::<form::Deferred>(
+                .open_now(review_input(reviews, &entry.form, reason, false)?)
+                .map_err(review_error)?
+                .deferral
+                .item_id;
+            close_pending(entry, false);
+            entry.state = form::State::Deferred {
+                item_id: item_id.clone(),
+            };
+            entry.settled_at = Some((self.0.clock)());
+            if let Some(sender) = entry.sender.take() {
+                let _ = sender.send(entry.state.clone());
+            }
+            if let Err(error) = state::emit::<form::Deferred>(
                 &self.0.publish,
                 &form::DeferredData {
-                    id: form.id.clone(),
-                    session_id: form.session_id.clone(),
-                    item_id: item_id.clone(),
+                    id: entry.form.id.clone(),
+                    session_id: entry.form.session_id.clone(),
+                    item_id,
+                },
+            ) {
+                tracing::warn!(?error, "Unable to publish durable form deferral");
+            }
+        } else {
+            state::emit::<form::Created>(
+                &self.0.publish,
+                &form::CreatedData {
+                    form: entry.form.clone(),
                 },
             )
             .map_err(Error::Publish)?;
-            let deferred = form::State::Deferred { item_id };
-            forms.insert(
-                form.id.clone(),
-                Entry {
-                    order: state::next_order(),
-                    form,
-                    state: deferred.clone(),
-                    automatic: None,
-                    source: None,
-                    visible: false,
-                    failure: None,
-                    settled_at: Some((self.0.clock)()),
-                    sender: None,
-                    reviewed,
-                },
-            );
-            let (sender, receiver) = oneshot::channel();
-            let _ = sender.send(deferred);
-            return Ok(Wait::new(receiver, || {}));
+            entry.visible = true;
         }
-        let mut form = form;
-        form.assessment = assessment;
-        let form = self.create_pending(form, Admission::Visible)?;
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut forms = self
-                .0
-                .forms
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let entry = forms.get_mut(&form.id).expect("just created form");
-            entry.reviewed = reviewed;
-            if entry.state != form::State::Pending {
-                let _ = sender.send(entry.state.clone());
-            } else {
-                entry.sender = Some(sender);
-            }
-        }
-        if let Some(answer) = deterministic {
-            let unchanged = || match (&session, &fence) {
-                (Some(session), Some(fence)) => self.fence(session) == *fence,
-                _ => true,
-            };
-            let origin = Automatic {
-                via: AUTO_VIA,
-                confidence: None,
-            };
-            match self.reply_with_origin(&form.id, answer, Some(origin), unchanged) {
-                Ok(()) | Err(Error::AlreadySettled) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let service = self.clone();
-        let id = form.id;
-        Ok(Wait::new(receiver, move || {
-            let _ = service.cancel(&id);
-        }))
+        Ok(())
     }
     pub fn get(&self, id: &form::Id) -> Result<form::Info, Error> {
         let forms = self
@@ -795,7 +634,10 @@ impl Forms {
         let now = (self.0.clock)();
         forms
             .get(id)
-            .filter(|entry| !Self::is_expired(entry, now))
+            .filter(|entry| {
+                !Self::is_expired(entry, now)
+                    && (entry.visible || entry.state != form::State::Pending)
+            })
             .map(|entry| entry.form.clone())
             .ok_or(Error::NotFound)
     }
@@ -808,7 +650,10 @@ impl Forms {
         let now = (self.0.clock)();
         forms
             .get(id)
-            .filter(|entry| !Self::is_expired(entry, now))
+            .filter(|entry| {
+                !Self::is_expired(entry, now)
+                    && (entry.visible || entry.state != form::State::Pending)
+            })
             .map(|entry| entry.state.clone())
             .ok_or(Error::NotFound)
     }
@@ -1199,7 +1044,14 @@ impl Forms {
         Ok(Escalated::appended(appended))
     }
     pub fn reply(&self, id: &form::Id, answer: form::Answer) -> Result<(), Error> {
-        self.reply_with_origin(id, answer, None, || true)
+        let mut forms = self
+            .0
+            .forms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.expire(&mut forms);
+        let entry = forms.get_mut(id).ok_or(Error::NotFound)?;
+        self.reply_entry(entry, answer, None)
     }
     pub fn answered_automatically(&self, id: &form::Id) -> Result<bool, Error> {
         self.settlement(id)
@@ -1220,25 +1072,6 @@ impl Forms {
                 source: entry.source.clone(),
             })
             .ok_or(Error::NotFound)
-    }
-    fn reply_with_origin(
-        &self,
-        id: &form::Id,
-        answer: form::Answer,
-        automatic: Option<Automatic>,
-        current: impl FnOnce() -> bool,
-    ) -> Result<(), Error> {
-        let mut forms = self
-            .0
-            .forms
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        self.expire(&mut forms);
-        let entry = forms.get_mut(id).ok_or(Error::NotFound)?;
-        if entry.state == form::State::Pending && !current() {
-            return Ok(());
-        }
-        self.reply_entry(entry, answer, automatic)
     }
     fn reply_entry(
         &self,
@@ -1472,6 +1305,9 @@ impl Forms {
 }
 
 pub fn deterministic_goal_answer(form: &form::Info) -> Option<form::Answer> {
+    if requires_external_ack(form) {
+        return None;
+    }
     validate_fields(&form.fields.0).ok()?;
     automatic_answer(form).filter(|answer| !answer.0.is_empty())
 }
@@ -1565,7 +1401,7 @@ fn review_input(
         payload: session_review::Payload::Form(session_review::FormPayload {
             title: form.title.clone(),
             fields: form.fields.0.clone(),
-            question_tool: false,
+            question_tool: validation::question_form(form),
             coordination_escalation: crate::process::guardrails::redacted_escalation(
                 form.coordination_escalation.as_ref(),
             ),

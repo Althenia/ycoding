@@ -2086,7 +2086,7 @@ Object.assign(window, { remoteReadingTail: fixture.readingTail })
 Object.assign(window, { remoteQuestionAssessment: fixture.assessQuestion })
 Object.assign(window, { providerAuthState: () => fixture.store.state() })
 Object.assign(window, { remoteQuotaNotice: (frame: RemoteNoticeFrame) => fixture.noticeFrame(frame) })
-Object.assign(window, { remoteReloadMessages: fixture.store.reloadMessages })
+Object.assign(window, { remoteSetDefer: fixture.store.setDefer, remoteReloadMessages: fixture.store.reloadMessages })
 Object.assign(window, { remoteOfflineInventory: () => { sessionInventoryOffline = true; fixture.invalidateSessions() } })
 Object.assign(window, { remoteInventoryReport: () => ({ requests: fixture.inventoryRequests(), rows: fixture.store.state().sessions.length,
   groups: fixture.store.state().sessionGroups.length, next: fixture.store.state().sessionHasNext,

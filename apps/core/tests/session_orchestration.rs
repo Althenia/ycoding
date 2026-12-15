@@ -1,3 +1,5 @@
+#[path = "session_support/deferred.rs"]
+mod deferred;
 use std::{
     ops::Bound,
     sync::{Arc, Mutex},
@@ -2137,6 +2139,23 @@ async fn pages_rank_pinned_then_waiting_starting_running_cancelling_and_settled_
         ])
     );
     assert_eq!(first.data[0].pinned_at.map(|time| time.get()), Some(100));
+    let parent = id("ses_one");
+    let tasks = harness.service.list(&parent).unwrap();
+    for task in &first.data {
+        let listed = tasks
+            .iter()
+            .find(|item| item.session_id == task.session_id)
+            .unwrap();
+        assert_eq!(listed.pinned_at, task.pinned_at);
+        assert_eq!(
+            harness
+                .service
+                .get(&parent, &task.session_id)
+                .unwrap()
+                .pinned_at,
+            task.pinned_at
+        );
+    }
     assert!(first.previous.is_none());
     let next = first.next.clone().unwrap();
     assert_eq!(
@@ -3052,6 +3071,53 @@ async fn mcp_completion_revives_a_settled_subagent_and_leaves_a_failed_one_idle(
     notifier(notice(&failed)).await;
     assert_eq!(task_state(&harness, &failed), State::Failed);
     assert_eq!(woken().len(), before);
+}
+
+#[compio::test]
+async fn deferred_parent_receives_completed_child_notification_once() {
+    let h = harness();
+    let owner = launched(&h, "call_parent").await;
+    let child = h
+        .service
+        .launch(input(
+            &h,
+            owner.as_lossless().as_str().unwrap(),
+            "call_leaf",
+            "Independent",
+            2,
+            "[]",
+        ))
+        .await
+        .unwrap()
+        .session_id;
+    h.service
+        .settle(&owner, Settlement::Completed { excerpt: None })
+        .await
+        .unwrap();
+    h.service.dispatch_notifications().await.unwrap();
+    deferred::open(&h.store, &owner).await;
+    let wakes = || {
+        h.recorder
+            .woken()
+            .into_iter()
+            .filter(|s| Some(s.as_str()) == owner.as_lossless().as_str())
+            .count()
+    };
+    let before = wakes();
+    h.service
+        .settle(
+            &child,
+            Settlement::Completed {
+                excerpt: Some("Finished".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.service.dispatch_notifications().await.unwrap(), 1);
+    assert_eq!(h.service.dispatch_notifications().await.unwrap(), 0);
+    assert_eq!(task_state(&h, &owner), State::Running);
+    assert_eq!(wakes(), before + 1);
+    deferred::assert_pending(&h.store, &owner);
 }
 
 #[compio::test]

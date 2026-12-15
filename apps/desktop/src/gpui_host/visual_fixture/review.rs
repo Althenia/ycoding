@@ -55,6 +55,37 @@ pub fn review_journey() -> Result<(), String> {
         cx.spawn(async move |cx| {
             let outcome = window.update(cx, |root, window, cx| {
                 let desktop = root.0.as_mut().unwrap();
+                let defer = |enabled| {
+                    let mut snapshot = snapshot.borrow_mut();
+                    let Read::Ready(context) = &mut Arc::make_mut(&mut snapshot).companion.as_mut().unwrap().context else { unreachable!() };
+                    context.policy.as_mut().unwrap().deferred = enabled;
+                };
+                desktop.collapse_or_dismiss_request(window, cx, true);
+                assert_eq!(desktop.collapsed_decision.as_ref(), Some(&first));
+                window.focus(&desktop.composer.focus_handle(cx), cx);
+                defer(true);
+                desktop.refresh(window, cx);
+                assert!(desktop.collapsed_decision.is_none() && desktop.request.is_none());
+                assert!(desktop.composer.focus_handle(cx).is_focused(window));
+                defer(false);
+                desktop.refresh(window, cx);
+                assert!(desktop.decision_dock_open());
+                window.focus(&desktop.composer.focus_handle(cx), cx);
+                defer(true);
+                desktop.refresh(window, cx);
+                assert!(desktop.request.is_none() && desktop.composer.focus_handle(cx).is_focused(window));
+                desktop.companion.state.open = true;
+                desktop.companion.state.tab = model::Tab::Review;
+                desktop.open_inspector_review(first.clone(), window, cx);
+                desktop.sync_decision_dock(window, cx);
+                assert!(desktop.inspector_review_open() && !desktop.decision_dock_open());
+                desktop.collapse_or_dismiss_request(window, cx, true);
+                assert!(desktop.collapsed_decision.is_none() && desktop.composer.focus_handle(cx).is_focused(window));
+                assert!(!writes.borrow().iter().any(|intent| matches!(intent, Intent::Answer(_))));
+                println!("Defer: composer focus retained after collapsed and open dock cleanup and Review Escape; no answers");
+                desktop.companion.state.open = false;
+                defer(false);
+                desktop.refresh(window, cx);
                 desktop.open_request(first.clone(), window, cx);
                 let _ = desktop.request_panel(window, cx);
                 assert!(desktop.inputs["request-field-0"].set_text("retained draft"));
@@ -105,10 +136,20 @@ pub fn review_journey() -> Result<(), String> {
                 let _ = desktop.request_panel(window, cx);
                 let location_discarded = desktop.field_text("request-field-0").is_empty();
                 assert!(desktop.inputs["request-field-0"].set_text("retained draft"));
+                defer(true);
+                desktop.refresh(window, cx);
+                desktop.companion.state.open = true;
+                desktop.companion.state.tab = model::Tab::Review;
+                desktop.open_inspector_review(first.clone(), window, cx);
+                desktop.sync_decision_dock(window, cx);
+                assert_eq!(desktop.field_text("request-field-0"), "retained draft");
                 let decision = ui::Decision::Review(ui::ReviewDecision::DismissSubagentQuestion);
                 desktop.answer(first.clone(), decision.clone(), window, cx);
                 let editor = desktop.request.is_some();
                 desktop.answer(first, decision, window, cx);
+                desktop.companion.state.open = false;
+                defer(false);
+                desktop.refresh(window, cx);
                 let once = writes.borrow().iter().filter(|intent| matches!(intent, Intent::Answer(_))).count() == 1;
                 desktop.open_request(RequestKey { revision: 1, owner_session_id: SESSION_ID.into(), id: "second".into() }, window, cx);
                 let second = desktop.request.as_ref().unwrap().key.clone();

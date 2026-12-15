@@ -63,9 +63,9 @@ Child model requests materialize the same Location-registered tool catalog as pr
 
 Permissions decide whether an agent may attempt an action. Guardrails apply independently to the complete root Session family, including direct shell mode, the parent Session, and all descendant subagents. YCoding enforces only the guardrail rules it loads from configuration; there is no built-in command classifier.
 
-Because a pending review blocks the family, the terminal surfaces the review prompt and transcript row in every Session view that the review can block, including a subagent chat and an autonomous Session. An autonomous Session cannot silently absorb its own review.
+A live guardrail request is visible across the Session family, including in subagent chats. With Defer on, an unresolved request goes to Review without opening an interactive prompt. The guarded action remains blocked while independent work can continue.
 
-Each autonomy category is `manual` or `auto`, and changing one changes no other. Guardrails Auto approves every `ask` review deterministically, including custom-rule and invalid-configuration reviews, with or without defer; a `deny` rule still blocks. Guardrails Manual waits for a typed decision or, while defer is on, moves the review to the review box. Changing the root family to guardrails Auto settles its pending reviews once and withdraws its open guardrail review-box items with reason `autonomy`, without replaying actions. Goals add no permission or guardrail authority.
+Each autonomy category is `manual`, `approve_for_me` or `auto`, and changing one changes no other. Guardrails Auto approves every `ask` review deterministically, including custom-rule and invalid-configuration reviews, with or without defer; a `deny` rule still blocks. Guardrails Manual waits for a typed decision or, while defer is on, moves the review to the review box. Changing the root family to guardrails Auto settles its pending reviews once and withdraws its open guardrail review-box items with reason `autonomy`, without replaying actions. Goals add no permission or guardrail authority.
 
 Deferred actions are not replayed; an approval covers one identical re-issued request. Human **Session guardrail review** offers, for every review:
 

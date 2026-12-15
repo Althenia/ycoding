@@ -753,9 +753,9 @@ impl State {
                 .into(),
                 "Continue independent work under each category's current mode. Auto approves permission requests and guardrail reviews and answers questions; Approve for me evaluates requests with a reviewer model and escalates to the user on risk or uncertainty; configured deny rules, permission ceilings and native payments still hold. Manual waits for a typed decision. Defer persists until explicitly disabled and retains unresolved requests in the review box. Goals change no category authority.".into(),
                 "Only call goal report after you encounter a blocker, try to resolve it yourself, and still cannot make progress.".into(),
-                "Do not call goal report for ordinary progress; each report consumes one no-progress retry attempt.".into(),
+                "Do not call goal report for ordinary progress. Open family reviews block completion and pause no-progress charges for reports and repeated rejections. With Defer on, continue independent work without retrying deferred actions or bypassing restart recovery holds.".into(),
                 "Active background subagents or shells are unfinished work, not automatic no progress; continue useful independent work or finish the iteration and wait for automatic notification.".into(),
-                "Call goal complete only after checking every requirement against authoritative evidence. Named checks must pass after the latest edit in this Session family; identical completion rejections without intervening work spend a no-progress attempt. Completion remains your explicit agent-owned decision.".into(),
+                "Call goal complete only after checking every requirement against authoritative evidence. Named checks must pass after the latest edit in this Session family; when no family review is open, reports and identical completion rejections without intervening work each spend a no-progress attempt. Completion remains your explicit agent-owned decision.".into(),
             ]
             .join("\n"),
         )

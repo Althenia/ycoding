@@ -3576,6 +3576,24 @@ mod tests {
             let _registration = register_builtin_ycoding_app(&registry, local_mcp).unwrap();
             let available = registry.available(&[]);
             assert!(available.contains("ycoding_app_events_list"));
+            assert!(available.contains("ycoding_app_session_autonomy_set"));
+            let autonomy = LocalDirectTools::all_definitions()
+                .into_iter()
+                .find(|tool| tool.name.as_str() == Some("session_autonomy_set"))
+                .unwrap();
+            let description = autonomy.description.as_str().unwrap();
+            for setting in [
+                "manual",
+                "approve_for_me",
+                "auto",
+                "defer",
+                "execution",
+                "sandboxed",
+                "full_access",
+            ] {
+                assert!(description.contains(setting), "{setting}");
+            }
+            assert!(!description.contains("sleep"));
             assert!(available.contains("ycoding_app_session_list"));
             assert!(available.contains("ycoding_app_project_promote_master"));
             assert!(available.contains("ycoding_app_dot_session_ensure"));

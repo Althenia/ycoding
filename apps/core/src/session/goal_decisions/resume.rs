@@ -1,18 +1,7 @@
 use super::{Fallible, GoalDecisions, Outcome, receipt::Record, trigger::Answered};
 use crate::session::{key, review_fold};
-use std::ops::Bound;
-use ycoding_schema::{LosslessString, session};
-use ycoding_store::{
-    IndexOrder, IndexQuery, KeyPart, session::SessionTable, session::TaskTable, tuple_key,
-};
-
-const ACTIVE_TASKS: [&str; 5] = [
-    "starting",
-    "running",
-    "waiting",
-    "supervising",
-    "cancelling",
-];
+use ycoding_schema::session;
+use ycoding_store::session::{SessionTable, TaskTable};
 
 impl GoalDecisions {
     pub(super) async fn resume(&self, owner: &session::Id, answered: &Answered) -> Fallible<()> {
@@ -56,7 +45,14 @@ impl GoalDecisions {
         if self.0.execution.active().contains(owner) {
             return Ok(false);
         }
-        if !self.structurally_idle(owner)? {
+        let idle = match self.structurally_idle(owner) {
+            Err(ycoding_store::Error::SnapshotLimit) => {
+                self.0.sessions.pipeline.sync().await?;
+                !self.0.execution.active().contains(owner) && self.structurally_idle(owner)?
+            }
+            result => result?,
+        };
+        if !idle {
             return Ok(false);
         }
         let Some(located) = (self.0.locate)(owner.clone()).await else {
@@ -76,33 +72,7 @@ impl GoalDecisions {
         {
             return Ok(false);
         }
-        for state in ACTIVE_TASKS {
-            let state = LosslessString::from(state);
-            let prefix = tuple_key(&[
-                KeyPart::String(owner.as_lossless()),
-                KeyPart::String(&state),
-            ]);
-            if !snapshot
-                .index_range::<TaskTable>(
-                    "session_task_parent_state_updated_idx",
-                    IndexQuery {
-                        lower: Bound::Unbounded,
-                        upper: Bound::Unbounded,
-                        prefix: Some(&prefix),
-                        order: IndexOrder::Ascending,
-                        after: None,
-                        limit: 1,
-                    },
-                )?
-                .is_empty()
-            {
-                return Ok(false);
-            }
-        }
-        if review_fold::fold(&snapshot, &[owner.as_lossless().clone()])?
-            .iter()
-            .any(review_fold::Folded::is_open)
-        {
+        if review_fold::goal_wait(&snapshot, owner)?.is_some() {
             return Ok(false);
         }
         Ok(snapshot

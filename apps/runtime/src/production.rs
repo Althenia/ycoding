@@ -4510,30 +4510,6 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
     if let Err(error) = orchestration.reconcile_autonomy(id).await {
         tracing::warn!(?error, "Unable to reconcile child-question autonomy");
     }
-    if let Err(error) = reviews
-        .reconcile_answers(id, ids::now_millis(), |item| {
-            let services = &services;
-            async move {
-                use ycoding_schema::session_review::{Answers, Payload};
-                match &item.deferral.payload {
-                    Payload::Question(_) => services
-                        .questions
-                        .resolve_deferred_answer(&item)
-                        .await
-                        .map(Answers::Questions),
-                    Payload::Form(_) => services
-                        .forms
-                        .resolve_deferred_answer(&item)
-                        .await
-                        .map(Answers::Form),
-                    _ => None,
-                }
-            }
-        })
-        .await
-    {
-        tracing::warn!(?error, "Unable to reconcile deferred answers");
-    }
     if let Err(error) = reviews.reconcile_autonomy(id, ids::now_millis()).await {
         tracing::warn!(?error, "Unable to supersede autonomy reviews");
     }

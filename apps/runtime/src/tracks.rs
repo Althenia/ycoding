@@ -2858,6 +2858,64 @@ mod tests {
         (core, store)
     }
 
+    #[compio::test]
+    async fn dashboard_settlement_queues_a_cold_location_once_without_provider_refresh() {
+        use ycoding_core::ycoding_schema::{
+            location, schema::AbsolutePath, usage_dashboard::Quota,
+        };
+
+        let (mut core, _store) = test_core();
+        let directory = crate::filesystem_fixture::Fixture::new();
+        let locations = core.locations.clone();
+        core.platform_default_location = Some(location::Ref {
+            directory: AbsolutePath::new(directory.0.to_str().unwrap()).unwrap(),
+            workspace_id: None,
+        });
+        let invocation = crate::Invocation {
+            environment: Arc::new(crate::Environment {
+                services: crate::Services {
+                    identity: crate::Identity {
+                        version: "test".into(),
+                        pid: 1,
+                        source_epoch: "test".into(),
+                    },
+                    auth: crate::LocalAuth::disabled(),
+                    cors: vec![],
+                    budgets: Default::default(),
+                    core: Some(core),
+                },
+                urls: vec![],
+                subscriptions: Default::default(),
+                uploads: Default::default(),
+            }),
+            scope: v5::Scope {
+                target: Some(v5::scope::Target::Machine(v5::Empty {})),
+            },
+            connection_id: "cold".into(),
+            request_id: "settle".into(),
+            remote: true,
+            mcp: None,
+            external: None,
+            cancelled: Default::default(),
+        };
+        for _ in 0..2 {
+            let (quota, publication) = crate::provider_usage::dashboard(&invocation, false).await;
+            assert!(matches!(quota, Quota::Preparing));
+            assert!(publication.is_none());
+            assert_eq!(locations.memory_counts().0, 0);
+        }
+        let acquired =
+            ycoding_core::exec::spawn_blocking(move || locations.prepare_usage_locations())
+                .await
+                .unwrap();
+        assert_eq!(acquired.len(), 1);
+        assert!(!acquired[0].1);
+        assert_eq!(
+            acquired[0].0.info.directory.as_lossless().as_str(),
+            directory.0.to_str()
+        );
+    }
+
     fn durable_item(type_: &str, data: JsonValue) -> Item {
         Item {
             position: 1,

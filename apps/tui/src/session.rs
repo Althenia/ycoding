@@ -379,6 +379,21 @@ impl DecisionDraft {
         }
     }
 
+    fn control(&self) -> io::Result<Call> {
+        let selected = self
+            .selected
+            .ok_or_else(|| io::Error::other("Choose an action with Tab before confirming"))?;
+        let answer = if self.request.actions.get(selected) == Some(&"Reply") {
+            match &self.structured {
+                Some(structured) => structured.answer()?,
+                None => self.answer.text().clone(),
+            }
+        } else {
+            String::new()
+        };
+        self.request.control(selected, &answer)
+    }
+
     fn matches(&self, pending: &decision::Pending) -> bool {
         self.request.identity == pending.identity
             && self.request.location == pending.location
@@ -1938,10 +1953,7 @@ impl App {
             }
             return OutboxDispatch::None;
         }
-        if self.live_decisions().next().is_some()
-            || crate::composer::review_count(self) > 0
-            || self.transcript.info["time"]["archived"].is_number()
-        {
+        if self.has_blocking_decision() || self.transcript.info["time"]["archived"].is_number() {
             return OutboxDispatch::None;
         }
         let Some(session) = self.id.clone() else {
@@ -2136,7 +2148,7 @@ impl App {
             self.upload_failed("This Session is archived; prompt was not sent");
             return false;
         }
-        if !self.forms_fresh || !self.decisions.is_empty() {
+        if !self.forms_fresh || self.has_blocking_decision() {
             return false;
         }
         let upload = self.upload.as_mut().expect("upload awaiting reconnect");
@@ -3165,6 +3177,7 @@ impl App {
     }
 
     fn reset(&mut self) {
+        crate::actions::creation_failed(self);
         self.services.clear_browser_start_cancel();
         self.drafting.creating = false;
         self.frontend_route = None;
@@ -3307,6 +3320,7 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        crate::actions::goal_disconnected(self);
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
         crate::dot_thread::disconnected(self);
@@ -3347,6 +3361,7 @@ impl App {
             }
         }
         if let Some(Mutation::Create(identity)) = operation {
+            crate::actions::creation_failed(self);
             if self.pending_create_id.is_none() {
                 self.uncertain.insert(identity);
                 self.auto_prompt = None;
@@ -3403,6 +3418,7 @@ impl App {
                     && (self.decision_draft.as_ref().is_some_and(|draft| {
                         draft.request.identity == *id
                             && self.decision_state(draft) == DecisionState::Active
+                            && draft.control().as_ref().ok() == Some(call)
                     }) || self
                         .review_delete_target(id)
                         .and_then(|request| request.delete_review().ok())
@@ -4881,7 +4897,7 @@ impl App {
                 && self.slash.is_none()
                 && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit"))
             {
-                return self.submit_prompt();
+                return self.submit_prompt(None);
             }
             if matches!(self.modal, Modal::None)
                 && commands.contains(&crate::composer::ANSWER)
@@ -5744,10 +5760,10 @@ impl App {
             _ if self.slash.is_none()
                 && (commands.contains(&"input_submit") || commands.contains(&"prompt_submit")) =>
             {
-                self.submit_prompt()
+                self.submit_prompt(None)
             }
             Key::Ctrl('q') if crate::composer::worker(self) => Action::None,
-            Key::Ctrl('q') => self.send(Delivery::Queue),
+            Key::Ctrl('q') => self.submit_prompt(Some(Delivery::Queue)),
             _ if self.id.is_some() && commands.contains(&"session_child_first") => {
                 if crate::composer::prompt_moves(&mut self.draft, &key) {
                     return Action::None;
@@ -5846,7 +5862,7 @@ impl App {
                     crate::skills::open_conflict(self).map_or(Action::None, Action::Skills)
                 }
                 "session_rename" if session && idle && self.fresh => self.run(Command::Rename),
-                "prompt_steer" if idle => self.send(Delivery::Steer),
+                "prompt_steer" if idle => self.submit_prompt(Some(Delivery::Steer)),
                 "command_list" if idle => {
                     self.modal = Modal::Commands(crate::dialog::Select::default());
                     Action::None
@@ -6164,14 +6180,17 @@ impl App {
         true
     }
 
-    fn submit_prompt(&mut self) -> Action {
+    fn submit_prompt(&mut self, delivery: Option<Delivery>) -> Action {
         if crate::composer::worker(self) {
             return Action::None;
         }
+        if let Some(next) = crate::actions::submit(self) {
+            return self.act(next);
+        }
+        if let Some(delivery) = delivery {
+            return self.send(delivery);
+        }
         if !self.draft.pasted {
-            if let Some(next) = crate::actions::submit(self) {
-                return self.act(next);
-            }
             if let Some(next) = crate::drafting::submit(self) {
                 return self.drafted(next);
             }
@@ -6363,7 +6382,7 @@ impl App {
                 || before.contains(char::is_whitespace)
                 || crate::slash::hidden_text(&self.draft.text())
             {
-                self.hide_slash();
+                self.slash = None;
             } else if changed {
                 self.slash = Some(0);
             }
@@ -6494,7 +6513,7 @@ impl App {
                 self.change_approval(json!({"execution": next}))
             }
             Command::Interrupt => self.interrupt_session(),
-            Command::Steer if self.transcript.running => self.send(Delivery::Steer),
+            Command::Steer if self.transcript.running => self.submit_prompt(Some(Delivery::Steer)),
             Command::Steer => Action::None,
             Command::Models => self.open_models(),
             Command::Agents => self.open_agents(),
@@ -6943,12 +6962,26 @@ impl App {
         requests
     }
 
+    fn review_only(&self, request: &decision::Pending) -> bool {
+        request.is_review()
+            && request.category() != "recovery"
+            && (self.autonomy["effective"]["deferred"] == true
+                || self.autonomy["defer"].is_object())
+    }
+
+    fn has_blocking_decision(&self) -> bool {
+        self.decisions
+            .iter()
+            .any(|request| !self.review_only(request))
+    }
+
     pub(crate) fn dockable(&self) -> Vec<&decision::Pending> {
         let mut requests = self
             .decisions
             .iter()
             .filter(|request| {
                 request.location.is_none()
+                    && !self.review_only(request)
                     && !self
                         .uncertain
                         .contains(&Identity::Decision(request.identity.clone()))
@@ -7032,7 +7065,7 @@ impl App {
                 let request = self
                     .decisions
                     .iter()
-                    .find(|request| request.identity.id() == id && !request.is_review())
+                    .find(|request| request.identity == id && !request.is_review())
                     .cloned();
                 self.open_focus_sheet();
                 if let Some(request) = request {
@@ -7113,6 +7146,9 @@ impl App {
             .is_some_and(|at| at.elapsed() <= self.settings.leader_timeout());
         if leader || !matches!(key, Key::Char(_)) {
             let commands = self.keymap.commands(leader, key);
+            if self.clipboard_binding(&commands) {
+                return None;
+            }
             for (binding, panel) in [
                 ("panel_sessions", Panel::Sessions),
                 ("panel_evidence", Panel::Evidence),
@@ -7467,7 +7503,7 @@ impl App {
                 }
                 Action::None
             }
-            Intent::Send => self.submit_prompt(),
+            Intent::Send => self.submit_prompt(None),
             Intent::Reviews => {
                 let next = crate::composer::open_reviews(self);
                 self.compose(next)
@@ -7709,11 +7745,27 @@ impl App {
         }
     }
 
-    fn gate_decide(&mut self, id: &str, label: &str, size: (usize, usize)) -> Action {
+    pub(crate) fn gate_ready(&self, request: &decision::Pending) -> bool {
+        self.online
+            && self.busy.is_none()
+            && !request.is_review()
+            && (request.location.is_none()
+                || (self.forms_fresh && request.location.as_ref() == Some(&self.location)))
+            && !self
+                .uncertain
+                .contains(&Identity::Decision(request.identity.clone()))
+    }
+
+    fn gate_decide(
+        &mut self,
+        id: &decision::Identity,
+        label: &str,
+        size: (usize, usize),
+    ) -> Action {
         let Some(request) = self
             .decisions
             .iter()
-            .find(|request| request.identity.id() == id && !request.is_review())
+            .find(|request| &request.identity == id && self.gate_ready(request))
             .cloned()
         else {
             return Action::None;
@@ -7736,7 +7788,11 @@ impl App {
         if self.id.is_none() {
             return;
         }
-        if self.collapsed_decision.is_some() && self.collapsed_request().is_none() {
+        if self.collapsed_decision.is_some()
+            && self
+                .collapsed_request()
+                .is_none_or(|request| self.review_only(request))
+        {
             self.collapsed_decision = None;
         }
         if self.collapsed_decision.is_some()
@@ -7763,7 +7819,16 @@ impl App {
         if let Some(request) = self
             .dockable()
             .into_iter()
-            .find(|request| self.sheets.view == crate::sheet::View::Focus || request.is_review())
+            .find(|request| {
+                if request.is_review() {
+                    !matches!(
+                        request.category(),
+                        "form" | "question" | "subagent_question"
+                    )
+                } else {
+                    self.sheets.view == crate::sheet::View::Focus
+                }
+            })
             .cloned()
         {
             self.leader = None;
@@ -7810,7 +7875,23 @@ impl App {
         }
     }
 
+    fn reconcile_decision(&mut self, identity: &decision::Identity) {
+        if self.uncertain.remove(&Identity::Decision(identity.clone()))
+            && !self
+                .uncertain
+                .iter()
+                .any(|pending| matches!(pending, Identity::Decision(_)))
+            && (self.notice == "Decision outcome uncertain. This request will not be repeated."
+                || self.notice == format!("Decision {}", Settlement::Unknown.description()))
+        {
+            self.notice.clear();
+            self.danger = false;
+        }
+    }
+
     fn decision_settled(&mut self, identity: &decision::Identity) {
+        self.decision_order.remove(identity);
+        self.reconcile_decision(identity);
         self.review_drafts.remove(identity);
         if !self
             .decision_draft
@@ -7975,30 +8056,7 @@ impl App {
                     self.decision_notice("The request changed; reopen it before answering", true);
                     return Action::None;
                 }
-                let action = draft.selected.and_then(|i| draft.request.actions.get(i));
-                let Some(selected) = current
-                    .actions
-                    .iter()
-                    .position(|candidate| Some(candidate) == action)
-                else {
-                    self.decision_notice("Choose an action with Tab before confirming", true);
-                    return Action::None;
-                };
-                let answer = if current.actions[selected] == "Reply" {
-                    match &draft.structured {
-                        Some(structured) => match structured.answer() {
-                            Ok(answer) => answer,
-                            Err(error) => {
-                                self.decision_notice(error.to_string(), true);
-                                return Action::None;
-                            }
-                        },
-                        None => draft.answer.text().clone(),
-                    }
-                } else {
-                    String::new()
-                };
-                return match current.control(selected, &answer) {
+                return match draft.control() {
                     Ok(call) => Action::Control(Identity::Decision(identity), call, "Decision"),
                     Err(error) => {
                         self.decision_notice(error.to_string(), true);
@@ -8202,8 +8260,27 @@ impl App {
         Ok(())
     }
 
-    fn establish_autonomy(&mut self, autonomy: Value) {
+    pub(crate) fn apply_autonomy(&mut self, autonomy: Value) {
+        let was_docked = self
+            .decision_draft
+            .as_ref()
+            .is_some_and(|draft| !self.review_only(&draft.request));
         crate::actions::apply_autonomy(&mut self.autonomy, autonomy);
+        if was_docked
+            && matches!(self.modal, Modal::Decision)
+            && crate::composer::visible(self) != Some(crate::composer::Tab::Review)
+            && self
+                .decision_draft
+                .as_ref()
+                .is_some_and(|draft| self.review_only(&draft.request))
+        {
+            self.park_review_draft();
+            self.modal = Modal::None;
+        }
+    }
+
+    fn establish_autonomy(&mut self, autonomy: Value) {
+        self.apply_autonomy(autonomy);
         crate::actions::reconcile_goal_draft(self);
     }
 
@@ -8352,9 +8429,8 @@ impl App {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let had_reconciled = !reconciled.is_empty();
         for id in reconciled {
-            self.uncertain.remove(&Identity::Decision(id.clone()));
+            self.reconcile_decision(&id);
             if open.contains(&id)
                 && let Some(draft) = self
                     .decision_draft
@@ -8362,18 +8438,12 @@ impl App {
                     .filter(|draft| draft.request.identity == id)
                     .or_else(|| self.review_drafts.get_mut(&id))
             {
+                draft.selected = None;
                 draft.feedback = Some((
                     "The earlier decision was not recorded. Choose again.".into(),
                     false,
                 ));
             }
-        }
-        if had_reconciled
-            && self.uncertain.is_empty()
-            && self.notice == "Decision outcome uncertain. This request will not be repeated."
-        {
-            self.notice.clear();
-            self.danger = false;
         }
     }
 
@@ -8490,7 +8560,6 @@ impl App {
                 for identity in settled {
                     self.decisions
                         .retain(|current| current.identity != identity);
-                    self.decision_order.remove(&identity);
                     self.decision_settled(&identity);
                 }
                 self.dock_live_decision();
@@ -8522,6 +8591,7 @@ impl App {
             .filter(|current| {
                 current.location.is_none()
                     && current.identity.kind == kind
+                    && current.identity.owner_session() == wire::field(data, "sessionID")
                     && current.identity.id() == request
             })
             .map(|current| current.identity.clone())
@@ -8529,7 +8599,6 @@ impl App {
         for identity in settled {
             self.decisions
                 .retain(|current| current.identity != identity);
-            self.decision_order.remove(&identity);
             self.decision_settled(&identity);
         }
         self.dock_live_decision();
@@ -9670,6 +9739,7 @@ fn begin_session_creation(
 ) -> io::Result<()> {
     let identity = create_identity(&app.location);
     if app.pending_create_id.is_none() && app.uncertain.contains(&identity) {
+        crate::actions::creation_failed(app);
         app.status(
             "Session creation is uncertain; inspect the Session list before starting again",
             true,
@@ -11146,8 +11216,7 @@ async fn connected(
                     Reply::Act(session_gen, id, op, result)
                 });
             } else if let Some((epoch, session, prompt)) = app.auto_prompt.as_ref()
-                && app.live_decisions().next().is_none()
-                && crate::composer::review_count(app) == 0
+                && !app.has_blocking_decision()
             {
                 let current = epoch == &app.epoch && app.id.as_ref() == Some(session);
                 let prompt = prompt.clone();
@@ -11768,7 +11837,10 @@ async fn connected(
                                 let version=crate::actions::goal_version(app,&op);
                                 jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(session_gen,id,op,result)});
                             },
-                            Action::Create(None)=>app.status("Waiting for Location or Session state; no Session was created",false),
+                            Action::Create(None)=>{
+                                crate::actions::creation_failed(app);
+                                app.status("Waiting for Location or Session state; no Session was created",false);
+                            },
                             Action::Home(directory)=>{
                                 transition=Some(Transition::Home(directory));
                                 break;
@@ -12076,7 +12148,7 @@ async fn connected(
                     Reply::Autonomy(session_gen,owner,result)=>{
                         if session_gen != state.session_gen || app.id.as_ref() != Some(&owner) { continue; }
                         match result {Ok(value)=>{
-                            crate::actions::apply_autonomy(&mut app.autonomy,value);
+                            app.apply_autonomy(value);
                         },Err(error)=>app.status(error.to_string(),true)}
                     }
                     Reply::AutonomyDefaults(revision,result)=>{
@@ -12328,6 +12400,7 @@ async fn connected(
                             state.needs_forms=true;
                         }
                         if session_gen != state.session_gen { continue; }
+                        if matches!(mutation, Mutation::Control(Identity::Decision(_), _)) && app.busy.as_ref() != Some(&mutation) { continue; }
                         app.busy=None;
                         if form_location.is_none() && app.id.is_some() {state.needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
                         match (mutation,result) {
@@ -12346,16 +12419,19 @@ async fn connected(
                                     crate::actions::created(app,id);
                                     transition=Some(Transition::Created(id.to_owned()));
                                 } else if app.has_unsent_submissions() {
+                                    crate::actions::creation_failed(app);
                                     let delay = send_retry_backoff(app.pending_create_retries);
                                     app.pending_create_retries = app.pending_create_retries.saturating_add(1);
                                     app.pending_create_retry_at = Some(Instant::now() + delay);
                                 } else {
+                                    crate::actions::creation_failed(app);
                                     app.uncertain.insert(create_identity(&app.location));
                                     app.auto_prompt=None;
                                     app.status("Session creation was not confirmed; inspect the Session list",true);
                                 }
                             }
                             (Mutation::Create(identity),Err(error))=>{
+                                crate::actions::creation_failed(app);
                                 if app.has_unsent_submissions() {
                                     let delay = send_retry_backoff(app.pending_create_retries);
                                     app.pending_create_retries = app.pending_create_retries.saturating_add(1);
@@ -12373,14 +12449,14 @@ async fn connected(
                                 app.settle_pending_edit(&identity,true);
                                 app.autonomy_writes.remove(&identity);
                                 if matches!(&identity,Identity::Autonomy(..)) {
-                                    crate::actions::apply_autonomy(&mut app.autonomy,result["data"].clone());
+                                    app.apply_autonomy(result["data"].clone());
                                 }
                                 if matches!(&identity,Identity::AutonomyDefault(..)) {
                                     app.autonomy_defaults_revision=app.autonomy_defaults_revision.wrapping_add(1);
                                     app.autonomy_defaults=result["data"].clone();
                                 }
                                 if let Identity::Decision(id)=&identity {
-                                    if app.decisions.iter().any(|request| request.identity == *id && request.location.is_none())
+                                    if form_location.is_none()
                                         && let Some((_, read)) = state.decision_reads.iter_mut().find(|(kind, _)| *kind == id.kind)
                                     {
                                         read.invalidate();
@@ -12399,6 +12475,11 @@ async fn connected(
                                     continue;
                                 }
                                 if matches!(&identity,Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
+                                if let Identity::Decision(id) = &identity
+                                    && !app.decisions.iter().any(|request| request.identity == *id)
+                                {
+                                    continue;
+                                }
                                 if let Identity::Decision(id) = &identity
                                     && let Some(draft) = app.decision_draft.as_mut()
                                         .filter(|draft| &draft.request.identity == id)
@@ -12772,6 +12853,12 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
     let was_running = app.transcript.running;
     let observed = app.transcript.observed_execution();
     let result = app.transcript.event(id, &app.epoch, event);
+    if kind == "session.execution.started"
+        && result != Event::WrongEpoch
+        && (result != Event::Ignored || was_running != app.transcript.running)
+    {
+        app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
+    }
     match result {
         Event::WrongEpoch => return false,
         Event::Resnapshot => {
@@ -12795,15 +12882,10 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
                         .any(|key| app.autonomy[*key] != state[*key]);
                 state["effective"] = app.autonomy["effective"].clone();
                 state["revision"] = data["revision"].clone();
-                crate::actions::apply_autonomy(&mut app.autonomy, state);
+                app.apply_autonomy(state);
             }
         }
         _ => {}
-    }
-    if kind == "session.execution.started"
-        && (result != Event::Ignored || was_running != app.transcript.running)
-    {
-        app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
     }
     if kind == "session.execution.failed" && app.transcript.observed_execution() > observed {
         let message = wire::field(&event["data"]["error"], "message")
@@ -16630,6 +16712,200 @@ mod tests {
         let text = frame.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(text.matches(expanded).count(), 1, "{frame}");
         assert!(!frame.contains("/tools:review"));
+    }
+
+    fn submit_paste(app: &mut App, typed: &str, pasted: &str) -> Action {
+        let input = format!("{typed}\x1b[200~{pasted}\x1b[201~\r");
+        let mut keys = crate::terminal::decode_input(input.as_bytes());
+        let submit = keys.pop().unwrap();
+        assert_eq!(submit, Key::Enter);
+        for key in keys {
+            assert!(matches!(app.edit(key, (110, 30)), Action::None));
+        }
+        app.edit(submit, (110, 30))
+    }
+
+    fn assert_goal_request(app: &mut App, op: &crate::actions::Op, id: &str, objective: &str) {
+        let version = crate::actions::goal_version(app, op);
+        let call = crate::actions::request(id, op, version);
+        assert_eq!(call.operation, "session.autonomy.set");
+        assert_eq!(call.scope, Scope::Session(id.into()));
+        assert_eq!(call.request["params"], json!({"sessionID":id}));
+        assert_eq!(image_wire(call), json!({"goal":objective,"generation":1}));
+        assert!(!app.has_local_submissions());
+        assert!(app.auto_prompt.is_none());
+        assert!(crate::actions::due(app).is_none());
+    }
+
+    #[test]
+    fn pasted_goal_while_working_is_not_a_steer() {
+        let mut app = transcript_app("ses_test", vec![]);
+        app.transcript.running = true;
+        app.subagents = 1;
+        let objective = format!("{}end", "synthetic sample ".repeat(56));
+        let draft = format!("/goal {objective}");
+        let action = submit_paste(&mut app, "", &draft);
+        assert!(!app.has_local_submissions(), "goal entered the chat outbox");
+        let Action::Act(op) = action else {
+            panic!("expected a goal operation");
+        };
+        assert_eq!(
+            op,
+            crate::actions::Op::GoalCommand(json!(objective), "Goal accepted", draft.clone())
+        );
+        assert_goal_request(&mut app, &op, "ses_test", &objective);
+        assert!(matches!(app.edit(Key::Enter, (110, 30)), Action::None));
+        crate::actions::settle(&mut app, "ses_test", op, Err("rejected".into()));
+        assert_eq!(app.draft.text(), draft);
+        assert!(matches!(
+            app.edit(Key::Enter, (110, 30)),
+            Action::Act(crate::actions::Op::GoalCommand(..))
+        ));
+        assert!(!app.has_local_submissions());
+        assert!(app.transcript.messages.is_empty());
+    }
+
+    #[test]
+    fn pasted_goal_after_typed_prefix_preserves_multiline_objective() {
+        let mut app = transcript_app("ses_test", vec![]);
+        let objective = format!("first\n\n{}\n/other last", "sample 界 ".repeat(100));
+        let action = submit_paste(&mut app, "/goal ", &objective.replace('\n', "\r\n"));
+        assert!(!app.has_local_submissions(), "goal entered the chat outbox");
+        let Action::Act(op) = action else {
+            panic!("expected a goal operation");
+        };
+        assert_eq!(
+            op,
+            crate::actions::Op::GoalCommand(
+                json!(objective),
+                "Goal accepted",
+                format!("/goal {objective}")
+            )
+        );
+        assert_goal_request(&mut app, &op, "ses_test", &objective);
+        let mut state = json!({"revision":1,"goalRequest":{"generation":1,"text":objective,"status":"accepted","maxNoProgress":3}});
+        crate::actions::settle(&mut app, "ses_test", op, Ok(json!({"data":state})));
+        assert!(app.draft.text().is_empty());
+        let frame = image_frame(&app);
+        assert!(!frame.contains("/goal") && !frame.contains("[Pasted"));
+        assert!(app.transcript.messages.is_empty());
+        state["revision"] = json!(2);
+        state["goalRequest"]["status"] = json!("failed");
+        state["goalRequest"]["failure"] = json!("calculation_failed");
+        app.establish_autonomy(state);
+        assert_eq!(app.draft.text(), format!("/goal {objective}"));
+    }
+
+    #[test]
+    fn pasted_goal_on_landing_targets_only_the_created_session() {
+        let mut app = transcript_app("ses_other", vec![]);
+        app.landing();
+        app.fresh = true;
+        app.models = vec![json!({"providerID":"test","id":"test-model"})];
+        let objective = "synthetic\n".repeat(95) + "end";
+        let draft = format!("/goal {objective}");
+        let action = submit_paste(&mut app, "", &draft);
+        assert!(matches!(action, Action::Create(None)), "expected no prompt");
+        assert!(!app.has_local_submissions());
+        crate::actions::created(&mut app, "ses_new");
+        assert!(crate::actions::due(&mut app).is_none());
+        app.open_session("ses_new".into(), true);
+        let op = crate::actions::due(&mut app).unwrap();
+        assert!(matches!(&op, crate::actions::Op::GoalCommand(text, ..) if text == &objective));
+        assert!(crate::actions::due(&mut app).is_none());
+        assert_goal_request(&mut app, &op, "ses_new", &objective);
+        crate::actions::settle(&mut app, "ses_new", op, Err("rejected".into()));
+        assert_eq!(app.draft.text(), draft);
+        assert!(!app.has_local_submissions());
+    }
+
+    #[test]
+    fn pasted_goal_creation_failure_does_not_leak_to_a_later_session() {
+        let mut app = transcript_app("ses_other", vec![]);
+        app.landing();
+        app.fresh = true;
+        app.models = vec![json!({"providerID":"test","id":"test-model"})];
+        let draft = "/goal\n  sample objective";
+        assert!(matches!(
+            submit_paste(&mut app, "/goal", "\n  sample objective"),
+            Action::Create(None)
+        ));
+        app.busy = Some(Mutation::Create(create_identity(&app.location)));
+        app.disconnected("fixture");
+        assert_eq!(app.draft.text(), draft);
+        crate::actions::created(&mut app, "ses_later");
+        app.open_session("ses_later".into(), true);
+        assert!(crate::actions::due(&mut app).is_none());
+        assert!(!app.has_local_submissions());
+    }
+
+    #[test]
+    fn pasted_goal_clipboard_and_explicit_delivery_keep_newer_edits() {
+        for key in [Key::Ctrl('q'), Key::Char('d')] {
+            let mut app = transcript_app("ses_test", vec![]);
+            app.transcript.running = true;
+            let size = (110, 30);
+            assert!(matches!(app.edit(Key::PasteEvent, size), Action::Clipboard));
+            let id = app.id.clone();
+            let epoch = app.epoch.clone();
+            app.clipboard_settled(
+                &epoch,
+                &id,
+                Ok(crate::clipboard::Content::Text("/goal sample".into())),
+            );
+            if key == Key::Char('d') {
+                app.edit(Key::Ctrl('x'), size);
+            }
+            let Action::Act(op) = app.edit(key, size) else {
+                panic!("expected a goal operation");
+            };
+            assert_goal_request(&mut app, &op, "ses_test", "sample");
+            app.draft.replace("new draft");
+            crate::actions::settle(&mut app, "ses_test", op, Err("rejected".into()));
+            assert_eq!(app.draft.text(), "new draft");
+        }
+    }
+
+    #[test]
+    fn pasted_goal_send_button_preserves_a_newer_draft_on_acceptance() {
+        let mut app = transcript_app("ses_test", vec![]);
+        let size = (110, 30);
+        let objective = "sample text ".repeat(79) + "end";
+        app.edit(Key::Paste(format!("/goal {objective}")), size);
+        assert!(image_frame(&app).contains("[Pasted ~1 lines]"));
+        let Action::Act(op) = app.perform_intent(crate::atelier::Intent::Send, size) else {
+            panic!("expected a goal operation");
+        };
+        assert_goal_request(&mut app, &op, "ses_test", &objective);
+        app.draft.replace("next draft");
+        let receipt = json!({"data":{"revision":1,"goalRequest":{"generation":1,"text":objective,"status":"accepted","maxNoProgress":3}}});
+        crate::actions::settle(&mut app, "ses_test", op, Ok(receipt));
+        assert_eq!(app.draft.text(), "next draft");
+        assert!(!app.has_local_submissions());
+    }
+
+    #[test]
+    fn pasted_non_goals_and_attached_files_stay_on_the_prompt_path() {
+        for literal in [
+            "/goals sample",
+            "/review notes",
+            "/new sample",
+            "note\n/goal sample",
+        ] {
+            let mut app = transcript_app("ses_test", vec![]);
+            let Action::Send(prompt) = submit_paste(&mut app, "", literal) else {
+                panic!("expected literal prompt: {literal}");
+            };
+            assert_eq!(prompt.text, literal);
+            assert!(prompt.command.is_none() && prompt.skill.is_none());
+        }
+        let mut app = image_app("/goal sample ");
+        let files = app.draft.attachments();
+        let Action::Send(prompt) = app.edit(Key::Enter, (110, 30)) else {
+            panic!("expected prompt with attachment");
+        };
+        assert_eq!(*prompt.files, files);
+        assert_eq!(app.local_submissions().count(), 1);
     }
 
     #[test]

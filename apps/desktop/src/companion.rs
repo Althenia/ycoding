@@ -127,8 +127,17 @@ pub(crate) fn policy_intent(
         crate::ui::SessionManage::ApplyAutonomy { previous, .. } => {
             policy.modes() == Some(*previous)
         }
-        crate::ui::SessionManage::SetGoal { text, previous } => {
-            !text.is_empty() && text.trim() == text && &policy.goal == previous
+        crate::ui::SessionManage::SetGoal {
+            text,
+            previous,
+            policy_revision,
+        } => {
+            state.chat.selected_session.as_ref() == Some(&owner.session)
+                && !text.is_empty()
+                && text.trim() == text
+                && &policy.goal == previous
+                && policy.revision == *policy_revision
+                && !policy.duplicate_goal(text)
         }
         _ => false,
     };
@@ -151,7 +160,40 @@ pub enum Query {
     Shell { id: String, cursor: Option<u64> },
     Changes,
     Context,
+    Accounting(Account),
     Bridges,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Account {
+    Session,
+    Recursive,
+    Children,
+}
+
+impl Account {
+    pub(crate) const ALL: [Self; 3] = [Self::Session, Self::Recursive, Self::Children];
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Metric {
+    pub value: Option<Section>,
+    pub error: Option<String>,
+}
+
+impl Metric {
+    pub(crate) fn update(
+        &mut self,
+        result: Result<Option<Section>, crate::workspace::WorkspaceError>,
+    ) {
+        match result {
+            Ok(value) => {
+                self.value = value;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,11 +204,40 @@ pub struct Snapshot {
     pub shell: Read<ShellOutput>,
     pub changes: Read<Changes>,
     pub context: Read<Context>,
+    pub(crate) accounting: [Metric; 3],
+    pub(crate) cost_children: Vec<String>,
     latest_autonomy: Option<(u64, serde_json::Value)>,
+    pub(crate) policy_pending: bool,
     pub bridges: Read<Vec<Section>>,
 }
 
 impl Snapshot {
+    pub(crate) fn loaded_children(&self, state: &State) -> Vec<String> {
+        let mut ids = Vec::new();
+        if let Read::Ready(activity) = &self.activity {
+            ids.extend(
+                activity
+                    .children
+                    .iter()
+                    .map(|child| child.session_id.clone()),
+            );
+        }
+        if let Read::Ready(rail) = &state.sessions
+            && rail.revision == self.owner.revision
+        {
+            ids.extend(
+                rail.value
+                    .items
+                    .iter()
+                    .filter(|row| row.parent_id.as_ref() == Some(&self.owner.session))
+                    .map(|row| row.id.clone()),
+            );
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     pub(crate) fn new(owner: Owner) -> Self {
         Self {
             owner,
@@ -175,15 +246,23 @@ impl Snapshot {
             shell: Read::Unavailable,
             changes: Read::Unavailable,
             context: Read::Unavailable,
+            accounting: Default::default(),
+            cost_children: vec![],
             latest_autonomy: None,
+            policy_pending: false,
             bridges: Read::Unavailable,
         }
     }
 
     pub(crate) fn rebind_owner(&mut self, owner: Owner) {
         if self.owner != owner {
+            if self.owner.session != owner.session {
+                *self = Self::new(owner);
+                return;
+            }
             self.owner = owner;
             self.latest_autonomy = None;
+            self.policy_pending = true;
             self.more = Read::Unavailable;
         }
     }
@@ -192,6 +271,7 @@ impl Snapshot {
         let open = !matches!(self.context, Read::Unavailable);
         let Some(value) = value else {
             self.latest_autonomy = None;
+            self.policy_pending = true;
             return open;
         };
         let event = value.get("event").unwrap_or(value);
@@ -226,7 +306,9 @@ impl Snapshot {
                 return true;
             }
         }
-        open && data["effectiveChanged"] == true
+        let refresh = data["effectiveChanged"] == true;
+        self.policy_pending |= refresh;
+        open && refresh
     }
 }
 
@@ -281,6 +363,21 @@ pub struct SessionPolicy {
 }
 
 impl SessionPolicy {
+    pub(crate) fn duplicate_goal(&self, objective: &str) -> bool {
+        let active = self
+            .goal
+            .as_ref()
+            .is_some_and(|(_, status)| status == "active");
+        self.goal
+            .as_ref()
+            .is_some_and(|(text, _)| active && text == objective)
+            || self.goal_request.as_ref().is_some_and(|(text, status, _)| {
+                text == objective
+                    && (matches!(status.as_str(), "accepted" | "generating")
+                        || active && status == "active")
+            })
+    }
+
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn modes(&self) -> Option<crate::ui::AutonomyModes> {
         crate::ui::AutonomyModes::reported([&self.permissions, &self.guardrails, &self.answers])
@@ -941,6 +1038,21 @@ mod tests {
             subagent_next: Some("next".into()),
             unattributed_shell_count: 0,
         });
+        assert_eq!(
+            snapshot.loaded_children(&state),
+            ["ses_active", "ses_listed"]
+        );
+        if let Read::Ready(rail) = &mut state.sessions {
+            rail.value.items.push(row("ses_active", Some("ses_child")));
+        }
+        assert_eq!(
+            snapshot.loaded_children(&state),
+            ["ses_active", "ses_listed"]
+        );
+        if let Read::Ready(rail) = &mut state.sessions {
+            rail.revision = 6;
+        }
+        assert_eq!(snapshot.loaded_children(&state), ["ses_active"]);
         state.companion = Some(snapshot);
         let active = || SessionNavigation::ActivityChild("ses_active".into());
         assert!(matches!(
@@ -1614,6 +1726,45 @@ mod tests {
         let mut empty = report;
         empty.breakdown.iter_mut().for_each(|(_, count)| *count = 0);
         assert_eq!(empty.estimated_tokens(), None);
+    }
+
+    #[test]
+    fn context_usage_keeps_the_window_during_a_step_until_it_settles() {
+        use serde_json::json;
+        let model = json!({"providerID":"fixture","id":"editor"});
+        let mut messages = vec![
+            json!({"type":"assistant","model":model,"time":{"created":1,"completed":2},
+                "diagnostics":{"contextUsed":490,"contextLimit":1000}}),
+            json!({"type":"assistant","model":model,"time":{"created":3},
+                "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}),
+        ];
+        let pending = context_report(&messages).unwrap().unwrap();
+        assert_eq!(pending.used, 490);
+        assert_eq!(pending.stale, None);
+        assert_eq!(step_cache(&messages), None);
+        messages[1]["time"]["completed"] = json!(4);
+        let missing = context_report(&messages).unwrap().unwrap();
+        assert_eq!(missing.used, 490);
+        assert_eq!(
+            missing.stale,
+            Some("The latest response did not report context usage.")
+        );
+        messages[1]["diagnostics"] = json!({"contextUsed":510,"contextLimit":1000});
+        let settled = context_report(&messages).unwrap().unwrap();
+        assert_eq!((settled.used, settled.stale), (510, None));
+    }
+
+    #[test]
+    fn context_usage_wire_doubles_keep_the_report_and_omit_empty_cache_placeholders() {
+        use serde_json::json;
+        let messages = [
+            json!({"type":"assistant","model":{"providerID":"fixture","id":"editor"},
+            "time":{"created":1,"completed":2},
+            "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+            "diagnostics":{"contextUsed":490.0,"contextLimit":1000.0}}),
+        ];
+        assert_eq!(context_report(&messages).unwrap().unwrap().used, 490);
+        assert_eq!(step_cache(&messages), None);
     }
 
     #[test]

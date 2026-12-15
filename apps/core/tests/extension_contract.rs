@@ -58,9 +58,25 @@ fn extension_call_has_a_canonical_external_source_without_assistant_identifiers(
     ))
     .unwrap();
     assert!(source.contains("package ycoding.extension.v6;"));
-    assert!(source.contains("message ExternalSource {"));
-    assert!(source.contains("oneof source"));
-    assert!(!source.contains("required string message_id"));
+    let declarations = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(declarations.contains(
+        "message AssistantSource { required string message_id = 1; required Text call_id = 2; }"
+    ));
+    assert!(declarations.contains("message ExternalSource { required Text invocation_id = 1; }"));
+    let call = declarations
+        .split_once("message Call {")
+        .unwrap()
+        .1
+        .split_once("message Execute {")
+        .unwrap()
+        .0;
+    assert!(
+        call.contains(
+            "oneof source { AssistantSource assistant = 3; ExternalSource external = 6; }"
+        )
+    );
+    assert!(!call.contains("message_id"));
+    assert!(!call.contains("call_id"));
 }
 
 #[test]
@@ -1246,6 +1262,12 @@ struct Auth {
 }
 
 impl Auth {
+    fn now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
     fn new() -> Self {
         let store = ycoding_store::Store::disposable(
             ycoding_store::Options::core(),
@@ -1412,7 +1434,7 @@ async fn shutdown_during_a_pending_oauth_poll_fails_the_attempt_and_stores_nothi
             "acme-login".into(),
             ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
             None,
-            0,
+            Auth::now(),
         )
         .await
         .unwrap();
@@ -1470,12 +1492,17 @@ async fn completed_oauth_exchange_keeps_secrets_out_of_public_integration_surfac
             "acme-login".into(),
             ycoding_schema::integration::Inputs(ycoding_schema::JsonObject::new()),
             None,
-            0,
+            Auth::now(),
         )
         .await
         .unwrap();
     auth.registry
-        .complete(&"acme".into(), &attempt.attempt_id, Some("good-code"), 1)
+        .complete(
+            &"acme".into(),
+            &attempt.attempt_id,
+            Some("good-code"),
+            Auth::now(),
+        )
         .await
         .unwrap();
     assert_eq!(auth.service.list(&"acme".into()).unwrap().len(), 1);
@@ -2259,10 +2286,13 @@ fn bundled_capability_ids_cover_exactly_the_planned_builtin_tool_inventory() {
         "glob",
         "goal",
         "grep",
+        "interaction",
+        "lsp",
         "memory",
         "patch",
         "question",
         "read",
+        "session-control",
         "shell",
         "skill",
         "subagent",

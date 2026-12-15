@@ -830,9 +830,18 @@ fn send(id: &str, text: &str, delivery: Delivery, message: Option<&str>) -> Send
     }
 }
 
-#[compio::test]
-async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_master_learns_where_the_user_answers()
- {
+struct StatusWorld {
+    fixture: Fixture,
+    master: SessionId,
+    owner: SessionId,
+    alpha: SessionId,
+    sessions: SessionStore,
+    runtime: Runtime,
+    waits: Arc<Waits>,
+    wakes: Arc<AtomicUsize>,
+}
+
+async fn status_world() -> StatusWorld {
     let fixture = Fixture::default();
     let master = fixture.session_with("ses_master", None, ["manual"; 3], false, None);
     let alpha = fixture.session_with("ses_alpha", None, ["manual"; 3], false, None);
@@ -886,6 +895,92 @@ async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_mas
         )
         .await
         .unwrap();
+    StatusWorld {
+        fixture,
+        master,
+        owner,
+        alpha,
+        sessions,
+        runtime,
+        waits,
+        wakes,
+    }
+}
+
+#[compio::test]
+async fn member_status_rejects_a_stale_recorded_owner_and_unrelated_callers() {
+    if std::env::var_os("YCODING_TEST_ISOLATED_OWNER_STATUS").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "member_status_rejects_a_stale_recorded_owner_and_unrelated_callers",
+            ])
+            .env("YCODING_TEST_ISOLATED_OWNER_STATUS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let StatusWorld {
+        fixture,
+        runtime,
+        wakes,
+        ..
+    } = status_world().await;
+    fixture.session("ses_other", None, 0, false, None);
+    put(&fixture.store, task("ses_owner", "ses_master", "lost"));
+    let project = Project {
+        runtime: Arc::new(OnceLock::from(runtime)),
+    };
+    for caller in ["ses_other", "ses_owner", "ses_master"] {
+        let result = project
+            .settle(
+                parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
+                Context::new(caller, "test", "msg_master", "call_access").unwrap(),
+            )
+            .await;
+        assert_eq!(result.is_ok(), caller == "ses_master", "{caller}");
+    }
+    fixture.store.submit(|tx| {
+        let key = tuple_key(&[KeyPart::String(&"ses_alpha".into())]);
+        let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+        row.time_archived = Some(47);
+        row.autonomy = Some(parse_json(r#"{"mode":"normal","permissions":"approve_for_me","guardrails":"manual","answers":"auto","execution":"full_access","defer":{}}"#).unwrap());
+        SessionTable::put(tx,&row)
+    }).unwrap().await.unwrap();
+    let status = project
+        .settle(
+            parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
+            Context::new("ses_master", "test", "msg_master", "call_archive").unwrap(),
+        )
+        .await
+        .unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&stringify_json(&status.structured)).unwrap();
+    assert_eq!(value["archived"], true);
+    assert_eq!(value["archivedAt"].as_f64(), Some(47.0));
+    assert_eq!(value["permissions"], "approve_for_me");
+    assert_eq!(value["guardrails"], "manual");
+    assert_eq!(value["answers"], "auto");
+    assert_eq!(value["execution"], "full_access");
+    assert_eq!(value["defer"], true);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+}
+
+#[compio::test]
+async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_master_learns_where_the_user_answers()
+ {
+    let StatusWorld {
+        fixture,
+        master,
+        owner,
+        alpha,
+        sessions,
+        runtime,
+        waits,
+        wakes,
+    } = status_world().await;
+    let client = fixture.store.client();
     let admitted = || sessions.pending_list(&alpha).unwrap().len();
 
     let first = runtime
@@ -942,6 +1037,73 @@ async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_mas
     let project = Project {
         runtime: Arc::new(OnceLock::from(runtime.clone())),
     };
+    for caller in ["ses_master", "ses_owner", "ses_alpha"] {
+        let status = project
+            .settle(
+                parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
+                Context::new(caller, "test", "msg_master", "call_status").unwrap(),
+            )
+            .await;
+        if caller == "ses_alpha" {
+            assert!(status.is_err());
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(&stringify_json(
+            &status
+                .expect("owner can inspect member readiness")
+                .structured,
+        ))
+        .unwrap();
+        assert_eq!(value["sessionID"], "ses_alpha");
+        assert_eq!(value["title"], "authority");
+        assert_eq!(value["goalStatus"], "completed");
+        assert_eq!(value["pendingInput"], true);
+        assert_eq!(value["backgroundWork"], false);
+        assert_eq!(value["openReviews"], 0);
+        assert!(!value.to_string().contains("Synthetic goal"));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), woken);
+    assert_eq!(admitted(), 1);
+    for (suspended, revert) in [(true, false), (false, true), (false, false)] {
+        client
+            .submit(move |tx| {
+                let key = tuple_key(&[KeyPart::String(&"ses_alpha".into())]);
+                let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                row.time_suspended = suspended.then_some(5);
+                row.revert = if revert {
+                    Some(Document::new(
+                        parse_json(r#"{"messageID":"msg_old"}"#).unwrap(),
+                    )?)
+                } else {
+                    None
+                };
+                SessionTable::put(tx, &row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let status = project
+            .settle(
+                parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
+                Context::new("ses_owner", "test", "msg_master", "call_blocked").unwrap(),
+            )
+            .await
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&stringify_json(&status.structured)).unwrap();
+        assert_eq!(value["suspended"], suspended);
+        assert_eq!(value["revert"], revert);
+        assert_eq!(value["projectActive"], true);
+        for name in ["permissions", "guardrails", "answers"] {
+            assert_eq!(value[name], "manual");
+        }
+        assert_eq!(value["execution"], "sandboxed");
+        assert_eq!(value["defer"], false);
+        assert!(value.get("archivedAt").is_none());
+        assert!(!value.to_string().contains("msg_old"));
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), woken);
+    assert_eq!(admitted(), 1);
     let escalated = project
         .settle(
             parse_json(
@@ -970,6 +1132,25 @@ async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_mas
         .unwrap();
     assert!(!later.reconciled);
     assert_eq!(admitted(), 2);
+    runtime
+        .release(
+            &master,
+            coordination::runtime::ReleaseInput {
+                session_id: alpha.clone(),
+                reason: c::ReleaseReason::Released,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        project
+            .settle(
+                parse_json(r#"{"action":"status","sessionID":"ses_alpha"}"#).unwrap(),
+                Context::new("ses_owner", "test", "msg_master", "call_revoked").unwrap()
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[derive(Default)]

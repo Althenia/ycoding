@@ -16,6 +16,11 @@ pub(crate) enum Output {
     Shell(Result<ShellOutput>),
     Changes(Result<Changes>),
     Context(Result<Context>),
+    Accounting(
+        Account,
+        Result<Option<Section>>,
+        Option<crate::usage::Spend>,
+    ),
     Bridges(Result<Vec<Section>>),
 }
 
@@ -27,6 +32,7 @@ impl Query {
             Self::Changes => 2,
             Self::Context => 3,
             Self::Bridges => 4,
+            Self::Accounting(account) => 5 + *account as usize,
         }
     }
 }
@@ -69,6 +75,7 @@ impl Snapshot {
                     self.bridges = Read::Loading;
                 }
             }
+            Query::Accounting(_) => {}
         }
         true
     }
@@ -108,6 +115,14 @@ impl Snapshot {
             Output::Changes(result) => self.changes = into_read(result),
             Output::Context(result) => {
                 self.context = into_read(result.map(|mut context| {
+                    if let Ok(policy) = &context.policy
+                        && self
+                            .latest_autonomy
+                            .as_ref()
+                            .is_none_or(|(revision, _)| policy.revision >= Some(*revision))
+                    {
+                        self.policy_pending = false;
+                    }
                     if let Some((revision, state)) = &self.latest_autonomy
                         && let Ok(policy) = &mut context.policy
                         && let Err(error) = policy.project(*revision, state)
@@ -118,6 +133,9 @@ impl Snapshot {
                 }));
             }
             Output::Bridges(result) => self.bridges = into_read(result),
+            Output::Accounting(account, result, _) => {
+                self.accounting[account as usize].update(result)
+            }
         }
     }
 }
@@ -183,8 +201,50 @@ pub(crate) async fn read(
             }
             .await,
         ),
-        Query::Context => {
-            Output::Context(async { context(workspace, &lease?, id, child_ids).await }.await)
+        Query::Context => Output::Context(async { context(workspace, &lease?, id).await }.await),
+        Query::Accounting(account) => {
+            let mut spend = None;
+            let result = async {
+                let lease = lease?;
+                match account {
+                    Account::Session => {
+                        let data = session_data(
+                            workspace,
+                            &lease,
+                            id,
+                            "session.usage",
+                            json!({"scope":"session"}),
+                        )
+                        .await?;
+                        if !matches!(data["scope"].as_str(), None | Some("session")) {
+                            return Err(INVALID_DATA);
+                        }
+                        spend = Some(crate::usage::session_spend(&data));
+                        Ok(Some(Section::usage(Ok(data))))
+                    }
+                    Account::Recursive => {
+                        let data = session_data(
+                            workspace,
+                            &lease,
+                            id,
+                            "session.usage",
+                            json!({"scope":"subtree"}),
+                        )
+                        .await?;
+                        match data["scope"].as_str() {
+                            Some("family" | "subtree") => Ok(Some(Section::usage(Ok(data)))),
+                            None | Some("session") => Ok(None),
+                            _ => Err(INVALID_DATA),
+                        }
+                    }
+                    Account::Children if child_ids.is_empty() => Ok(None),
+                    Account::Children => child_costs(workspace, &lease, id, &child_ids)
+                        .await
+                        .map(Some),
+                }
+            }
+            .await;
+            Output::Accounting(*account, result, spend)
         }
         Query::Bridges => Output::Bridges(
             async {
@@ -284,67 +344,60 @@ impl Section {
     }
 }
 
-async fn context(
+async fn child_costs(
     workspace: &Workspace,
     lease: &Lease,
     id: &str,
-    child_ids: Vec<String>,
-) -> Result<Context> {
-    let load = |op| session_data(workspace, lease, id, op, Value::Null);
-    let costs = async {
-        let mut values = Vec::new();
-        let mut partial = false;
-        for ids in child_ids.chunks(100) {
-            let data = session_data(
-                workspace,
-                lease,
-                id,
-                "session.taskCosts",
-                json!({"sessionIDs":ids}),
-            )
-            .await?;
-            for task in array(field(&data, "tasks")?)? {
-                if !ids.iter().any(|id| task["sessionID"].as_str() == Some(id)) {
-                    return Err(INVALID_DATA);
-                }
-                values.push(task.clone());
+    child_ids: &[String],
+) -> Result<Section> {
+    let mut values = Vec::new();
+    let mut partial = false;
+    for ids in child_ids.chunks(100) {
+        let data = session_data(
+            workspace,
+            lease,
+            id,
+            "session.taskCosts",
+            json!({"sessionIDs":ids}),
+        )
+        .await?;
+        let mut remaining = ids
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        for task in array(field(&data, "tasks")?)? {
+            let session = text(task, "sessionID")?;
+            if !remaining.remove(session) {
+                return Err(INVALID_DATA);
             }
-            partial |= text(&data, "history")? == "partial";
+            values.push(json!({"Session":session,"Costs":crate::usage::unit_cost_lines(task)}));
         }
-        Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
-    };
-    let tree = session_data(
-        workspace,
-        lease,
-        id,
-        "session.usage",
-        json!({"scope":"subtree"}),
-    );
-    let (todos, diagnostics, usage, tree, tasks, compact, guardrails, policy, defaults) = futures_util::join!(
+        if !remaining.is_empty() {
+            return Err(INVALID_DATA);
+        }
+        partial |= text(&data, "history")? == "partial";
+    }
+    Ok(section(
+        "Loaded child task costs",
+        Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }})),
+    ))
+}
+
+async fn context(workspace: &Workspace, lease: &Lease, id: &str) -> Result<Context> {
+    let load = |op| session_data(workspace, lease, id, op, Value::Null);
+    let (todos, diagnostics, compact, guardrails, policy, defaults) = futures_util::join!(
         load("session.todo.list"),
         load("session.diagnostics"),
-        load("session.usage"),
-        tree,
-        costs,
         load("session.compaction.list"),
         load("session.guardrail.status"),
         load("session.autonomy.get"),
         crate::application::autonomy_defaults(workspace, lease),
     );
-    let mut sections = vec![Section::usage(usage)];
-    if let Ok(tree) = tree
-        && matches!(tree["scope"].as_str(), Some("family" | "subtree"))
-    {
-        sections.push(Section::usage(Ok(tree)));
-    }
-    sections.extend([
+    let sections = vec![
         section("Session tasks", todos),
         section("Diagnostics", diagnostics),
-    ]);
-    if !child_ids.is_empty() {
-        sections.push(section("Loaded child task costs", tasks));
-    }
-    sections.push(section("Compaction history", compact));
+        section("Compaction history", compact),
+    ];
     Ok(Context {
         defaults: defaults.map_err(|error| error.to_string()),
         policy: policy
@@ -357,14 +410,20 @@ async fn context(
     })
 }
 
+fn unfinished(message: &Value) -> bool {
+    message["time"]["created"].is_number()
+        && message["time"]["completed"].is_null()
+        && message["error"].is_null()
+}
+
 pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
     for (index, message) in items.iter().enumerate().rev() {
         if text(message, "type")? != "assistant" {
             continue;
         }
         let diagnostics = &message["diagnostics"];
-        let Some(limit) = diagnostics["contextLimit"]
-            .as_u64()
+        let Some(limit) = integer(diagnostics, "contextLimit")
+            .ok()
             .filter(|limit| *limit > 0)
         else {
             continue;
@@ -374,6 +433,7 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
             .ok();
         let used = match reported {
             Some(used) => used,
+            None if unfinished(message) => continue,
             None => {
                 let Some(tokens) = message.get("tokens") else {
                     continue;
@@ -410,7 +470,7 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
             Some("The model changed after the last report.")
         } else if items[index + 1..]
             .iter()
-            .any(|entry| entry["type"] == "assistant")
+            .any(|entry| entry["type"] == "assistant" && !unfinished(entry))
         {
             Some("The latest response did not report context usage.")
         } else {
@@ -453,6 +513,9 @@ pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
         .iter()
         .rev()
         .find(|message| message["type"] == "assistant")?;
+    if unfinished(message) {
+        return None;
+    }
     let tokens = &message["tokens"];
     let cache = &tokens["cache"];
     let uncached_input = integer(tokens, "input").ok()?;
@@ -463,16 +526,22 @@ pub(crate) fn step_cache(items: &[Value]) -> Option<StepCache> {
     let read_reported = diagnostics["readReported"]
         .as_bool()
         .unwrap_or(cache_read > 0);
+    let output = integer(tokens, "output").ok()?;
+    let reasoning = integer(tokens, "reasoning").ok()?;
+    let write_reported = diagnostics["writeReported"]
+        .as_bool()
+        .unwrap_or(cache_write > 0);
+    if eligible == 0 && output == 0 && reasoning == 0 && !read_reported && !write_reported {
+        return None;
+    }
     Some(StepCache {
         uncached_input,
-        output: integer(tokens, "output").ok()?,
-        reasoning: integer(tokens, "reasoning").ok()?,
+        output,
+        reasoning,
         cache_read,
         cache_write,
         read_reported,
-        write_reported: diagnostics["writeReported"]
-            .as_bool()
-            .unwrap_or(cache_write > 0),
+        write_reported,
         hit_tenths: (read_reported && eligible > 0)
             .then(|| ((u128::from(cache_read) * 1000 + eligible / 2) / eligible) as u16),
     })

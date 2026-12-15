@@ -31,7 +31,7 @@ pub(crate) enum Key {
     Child(String, String),
     Diff(String),
     Shell(String),
-    Gate(String),
+    Gate(crate::decision::Identity),
 }
 
 impl Key {
@@ -476,7 +476,7 @@ pub(crate) struct Unit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GateInput {
-    pub id: String,
+    pub id: crate::decision::Identity,
     pub session: String,
     pub kind: String,
     pub title: String,
@@ -1148,8 +1148,8 @@ impl Board {
         self.units.iter().position(|unit| unit.id == id)
     }
 
-    pub(crate) fn gate(&self, id: &str) -> Option<&Gate> {
-        self.gates.iter().find(|gate| gate.input.id == id)
+    pub(crate) fn gate(&self, id: &crate::decision::Identity) -> Option<&Gate> {
+        self.gates.iter().find(|gate| &gate.input.id == id)
     }
 
     pub(crate) fn column_of(&self, key: &Key) -> Option<usize> {
@@ -1431,9 +1431,17 @@ mod tests {
         messages[4]["content"][1]["state"]["structured"] = json!({"sessionID": "ses_child"});
         let changes = [json!({"placementMessageID": "a3", "path": "src/parse.rs"})];
         let mut source = input(&messages, &changes, true);
+        let root = crate::decision::Pending::parse(
+            crate::decision::Kind::Permission,
+            "ses_root",
+            &json!({"id":"per_root","sessionID":"ses_root","action":"read"}),
+        )
+        .unwrap()
+        .identity;
+        let child = crate::decision::Pending::parse(crate::decision::Kind::Guardrail, "ses_root", &json!({"id":"grq_child","sessionID":"ses_child","rootSessionID":"ses_root","action":"shell"})).unwrap().identity;
         source.gates = vec![
             GateInput {
-                id: "per_root".into(),
+                id: root.clone(),
                 session: "ses_root".into(),
                 kind: "Permission".into(),
                 title: "Permission request".into(),
@@ -1441,7 +1449,7 @@ mod tests {
                 actions: vec!["Deny".into(), "Allow once".into()],
             },
             GateInput {
-                id: "grq_child".into(),
+                id: child.clone(),
                 session: "ses_child".into(),
                 kind: "Guardrail".into(),
                 title: "Guardrail review".into(),
@@ -1468,8 +1476,8 @@ mod tests {
                 Key::Child("u2".into(), "ses_child".into()),
                 Key::Diff("u2".into()),
                 Key::Shell("u2".into()),
-                Key::Gate("per_root".into()),
-                Key::Gate("grq_child".into()),
+                Key::Gate(root.clone()),
+                Key::Gate(child.clone()),
             ]
         );
         let lanes = board.lanes(1);
@@ -1484,7 +1492,7 @@ mod tests {
         assert_eq!(lanes[2], [Key::Diff("u2".into()), Key::Shell("u2".into())]);
         assert_eq!(
             lanes[3],
-            [Key::Gate("per_root".into()), Key::Gate("grq_child".into())]
+            [Key::Gate(root.clone()), Key::Gate(child.clone())]
         );
         assert_eq!(board.lanes(0)[0], [Key::Prompt("u1".into())]);
         let wire = |to: Key| {
@@ -1496,14 +1504,11 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            wire(Key::Gate("grq_child".into())).from,
+            wire(Key::Gate(child.clone())).from,
             Key::Child("u2".into(), "ses_child".into())
         );
-        assert_eq!(wire(Key::Gate("grq_child".into())).tone, Tone::Pending);
-        assert_eq!(
-            wire(Key::Gate("per_root".into())).from,
-            Key::Agent("u2".into())
-        );
+        assert_eq!(wire(Key::Gate(child)).tone, Tone::Pending);
+        assert_eq!(wire(Key::Gate(root)).from, Key::Agent("u2".into()));
         assert_eq!(wire(Key::Diff("u2".into())).tone, Tone::Structure);
         assert_eq!(wire(Key::Agent("u1".into())).tone, Tone::Settled);
         assert_eq!(board.units[1].outcome, Outcome::Waiting);
@@ -1583,7 +1588,7 @@ mod tests {
         let mut source = input(&messages, &[], true);
         source.tasks = &tasks;
         source.gates = vec![GateInput {
-            id: "gate_1".into(),
+            id: crate::decision::Pending::parse(crate::decision::Kind::ChildQuestion, "ses_root", &json!({"sessionID":"ses_r3","parentID":"ses_root","question":{"id":"gate_1","text":"Which path?"}})).unwrap().identity,
             session: "ses_r3".into(),
             kind: "question".into(),
             title: "Subagent question".into(),

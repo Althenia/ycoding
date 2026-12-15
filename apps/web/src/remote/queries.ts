@@ -31,8 +31,9 @@ export type QueryScope = { readonly deviceID: string; readonly generation: numbe
 export type RemoteLink = {
   readonly request: (scope: QueryScope, operation: RemoteOperation, request?: RemoteTransportRequest) => Promise<RemoteRequestOutcome>
   readonly recoveries: () => number
+  readonly inventoryRevision?: () => number
   /** Settles true at the next recovery signal after `since`, or false when the scope ends first. */
-  readonly recovered: (scope: QueryScope, since: number) => Promise<boolean>
+  readonly recovered: (scope: QueryScope, since: number, signal?: AbortSignal, dashboard?: boolean) => Promise<boolean>
 }
 
 /** Reads ride the relay transport, not the browser network, so offline detection must not pause them. */
@@ -106,6 +107,7 @@ export type IncidentGuidanceQueryInput = RemoteIncidentGuidanceInput & { readonl
 type DashboardInput = RemoteUsageDashboardInput
 type ReportChange = readonly [string, UsageSection<UsageReport> | undefined]
 type DashboardView = {
+  recoveredRevision?: number
   input: DashboardInput
   keys: string[]
   visible: boolean
@@ -197,6 +199,19 @@ const isUnknown = (outcome: RemoteRequestOutcome) => (outcome.status === "failed
 
 export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   const refreshing = new Set<string>()
+  const recoverUsage = async (scope: QueryScope, since: number, signal: AbortSignal, dashboard = false) => {
+    const waiter = new AbortController()
+    const cancel = () => waiter.abort()
+    if (signal.aborted) return false
+    signal.addEventListener("abort", cancel, { once: true })
+    const fallback = Promise.withResolvers<boolean>()
+    const timer = setTimeout(() => fallback.resolve(true), 1_000)
+    return Promise.race([link.recovered(scope, since, waiter.signal, dashboard), fallback.promise]).finally(() => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", cancel)
+      waiter.abort()
+    })
+  }
   /** A read whose one automatic retry after an unknown outcome also failed replays nothing until an explicit refresh; the failed query object carries the mark. */
   const exhausted = new WeakMap<object, Error>()
 
@@ -218,7 +233,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       enabled: input.scope !== undefined && input.enabled,
       staleTime: 60_000,
       retry: false,
-      queryFn: async (): Promise<UsageResult<T>> => {
+      queryFn: async ({ signal }): Promise<UsageResult<T>> => {
         const refresh = refreshing.delete(JSON.stringify(queryKey))
         const query = client.getQueryCache().find({ queryKey, exact: true })
         const failure = query === undefined ? undefined : exhausted.get(query)
@@ -226,10 +241,13 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
         if (query !== undefined) exhausted.delete(query)
         const since = link.recoveries()
         let outcome = await link.request(scope, input.operation, input.request(refresh))
-        const retried = isUnknown(outcome)
+        const usage = input.operation.startsWith("usage.") || input.operation.startsWith("providerUsage.")
+        const timedOutAfterRecovery = usage && outcome.status === "failed" && outcome.error.code === "timeout" && link.recoveries() !== since
+        const retried = isUnknown(outcome) || timedOutAfterRecovery
         if (retried) {
-          if (!await link.recovered(scope, since)) throw new Error(describeOutcome({ status: "unavailable", reason: "cancelled" }, input.label))
-          outcome = await link.request(scope, input.operation, input.request(refresh))
+          const recovered = await (usage ? recoverUsage(scope, since, signal) : link.recovered(scope, since))
+          if (!recovered || signal.aborted) throw new Error(describeOutcome({ status: "unavailable", reason: "cancelled" }, input.label))
+          outcome = await link.request(scope, input.operation, input.request(false))
         }
         if (input.unsupported?.(outcome)) return { status: "unsupported" }
         const raw = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
@@ -296,6 +314,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     if (keys.length === view.keys.length && keys.every((key, i) => view.keys[i] === key)) return false
     const superseded = view.waiting || view.trailing || [...view.flights].some((flight) => flight.publication)
     view.input = input
+    view.recoveredRevision = undefined
     view.keys = keys
     view.waiting = false
     view.trailing = false
@@ -323,28 +342,31 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     if (reports !== current.reports) owner.setData({ ...current, reports })
   }
 
-  const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle" | "publication" | "stats" | "stats-publication", target?: UsageSectionName): Promise<void> => {
+  const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle" | "publication" | "stats" | "stats-publication" | "reconnect" | "reconcile", target?: UsageSectionName): Promise<void> => {
     const options = usageStage(scope)
     const owner = usageStageOwner(options)
     const active = () => client.getQueryCache().find({ queryKey: options.queryKey, exact: true }) === owner
     const cache = dashboardFor(owner)
     const stats = reason === "stats" || reason === "stats-publication"
     const view = stats ? cache.stats : cache.main
-    if (reason !== "settle" && reason !== "retry") selectUsageDashboardInput(scope, reason === "filter" ? { ...view.input, ...input } : input, stats)
-    if (reason === "settle" && (view.flights.size > 0 || view.waiting)) return
-    if ((reason === "publication" || reason === "stats-publication") && (view.flights.size > 0 || view.waiting)) {
+    const settling = reason === "settle" || reason === "reconcile"
+    const published = reason === "publication" || reason === "stats-publication"
+    if (!settling && reason !== "retry") selectUsageDashboardInput(scope, reason === "filter" ? { ...view.input, ...input } : input, stats)
+    if ((settling || reason === "reconnect") && (view.flights.size > 0 || view.waiting)) return
+    if ((reason === "settle" || published) && view.recoveredRevision !== undefined && view.recoveredRevision === link.inventoryRevision?.()) return
+    if (reason !== "reconcile") view.recoveredRevision = undefined
+    if (published && (view.flights.size > 0 || view.waiting)) {
       view.trailing = true
       return
     }
     const current = owner.state.data ?? { reports: {} }
     const wants = (section: UsageSectionName, previous: UsageSection<unknown> | undefined) => {
       if (target !== undefined && section !== target || previous?.phase === "loading") return false
-      if (reason === "settle") return previous?.phase === "preparing"
+      if (settling) return previous?.phase === "preparing"
       return reason !== "filter" || previous?.data === undefined || previous.revision !== current.overview?.revision
     }
-    const includeSummary = reason !== "filter" && reason !== "stats" && reason !== "stats-publication"
-    const overview = includeSummary && wants("overview", current.overview)
-    const quota = includeSummary && wants("quota", current.quota)
+    const overview = !stats && (reason === "filter" ? !current.overview : wants("overview", current.overview))
+    const quota = !stats && (reason === "filter" ? !current.quota : wants("quota", current.quota))
     const reports = usageReportSlots.flatMap((slot) => {
       const report = input[slot] ?? (reason === "filter" ? view.input[slot] : undefined)
       if (report === undefined || report.limit !== undefined && (!Number.isInteger(report.limit) || report.limit < 1 || report.limit > 200)) return []
@@ -356,7 +378,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
 
     const refresh = reason === "entry" || reason === "refresh" || reason === "filter" || reason === "stats" || reason === "retry" && reports.length > 0
     const requestKey = JSON.stringify(reports.map(({ key }) => key))
-    const pendingRead = reason === "settle" ? cache.pending.get(requestKey) : undefined
+    const pendingRead = settling ? cache.pending.get(requestKey) : undefined
     if (pendingRead !== undefined) {
       const selection = view.keys
       view.waiting = true
@@ -369,12 +391,12 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     const previousOverview = current.overview
     const previousQuota = current.quota
     const previousReports = reports.map(({ key }) => [key, current.reports[key]] as const)
-    const controller = reason === "filter" || stats ? new AbortController() : undefined
+    const controller = new AbortController()
     const flight = {
-      publication: reason === "settle" || reason === "publication" || reason === "entry" || reason === "refresh",
+      publication: settling || published || reason === "entry" || reason === "refresh" || reason === "reconnect",
       supersededBy: (keys: readonly string[]) => reason !== "retry" || reports.some(({ key }) => !keys.includes(key)),
       restore: () => {
-        controller?.abort()
+        controller.abort()
         const pending = owner.state.data!
         owner.setData({
           overview: overview ? previousOverview : pending.overview,
@@ -384,7 +406,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       },
     }
     view.flights.add(flight)
-    const finished = reason === "settle" ? Promise.withResolvers<void>() : undefined
+    const finished = settling ? Promise.withResolvers<void>() : undefined
     if (finished) cache.pending.set(requestKey, finished.promise)
 
     const loading = <T>(previous: UsageSection<T> | undefined): UsageSection<T> => ({ ...previous, phase: "loading", message: undefined })
@@ -395,14 +417,25 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     })
 
     const request = Object.fromEntries(reports.map(({ slot, report }) => [slot, report]))
-    const read = (refresh: boolean) => link.request(scope, "usage.dashboard", { input: { ...request, refresh }, ...(controller ? { signal: controller.signal } : {}) })
-    const since = link.recoveries()
-    const outcome = await (async () => {
+    const read = (refresh: boolean) => link.request(scope, "usage.dashboard", { input: { ...request, refresh }, signal: controller.signal })
+    const revision = link.inventoryRevision?.()
+    const since = link.recoveries() + (revision ?? 0)
+    const deadline = Promise.withResolvers<RemoteRequestOutcome>()
+    const timer = setTimeout(() => {
+      deadline.resolve({ status: "failed", error: { code: "timeout", message: "The dashboard request timed out." } })
+      controller.abort()
+    }, 30_000)
+    const requestDashboard = async () => {
       const first = await read(refresh)
-      if (reason === "settle" || !isUnknown(first) || !view.flights.has(flight)) return first
-      if (!await link.recovered(scope, since) || !active() || !view.flights.has(flight)) return first
+      if (!isUnknown(first) || !view.flights.has(flight)) return first
+      if (!await recoverUsage(scope, since, controller.signal, true) || controller.signal.aborted || !active() || !view.flights.has(flight)) return first
+      const recovered = link.inventoryRevision?.()
+      if (reason !== "filter" && reason !== "retry" && recovered !== revision) view.recoveredRevision = recovered
       return read(false)
-    })().catch((error: unknown): RemoteRequestOutcome => ({ status: "failed", error: { code: "internal_error", message: error instanceof Error ? error.message : "Usage could not be loaded." } }))
+    }
+    const outcome = await Promise.race([requestDashboard(), deadline.promise])
+      .catch((error: unknown): RemoteRequestOutcome => ({ status: "failed", error: { code: "internal_error", message: error instanceof Error ? error.message : "Usage could not be loaded." } }))
+      .finally(() => clearTimeout(timer))
     if (finished) {
       cache.pending.delete(requestKey)
       finished.resolve()
@@ -419,7 +452,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       : usageRecord(raw) && raw.status === "error" && typeof raw.message === "string" ? { phase: "error", message: raw.message } as const
       : failure
     const pending = owner.state.data!
-    const publication = reason === "settle" && data !== undefined
+    const publication = settling && data !== undefined
     const live = (overview || publication) && data !== undefined ? readDashboardLive(data.value.live) : undefined
     const base = data === undefined ? common : live === undefined || !validUsageSummary(data.value.summary) ||
       data.value.backfilling !== undefined && typeof data.value.backfilling !== "boolean" ? unreadable
@@ -458,7 +491,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     if (view.trailing && view.flights.size === 0) {
       view.trailing = false
       await loadUsageDashboard(scope, view.input, stats ? "stats-publication" : "publication")
-    } else if (stale.length > 0) await loadUsageDashboard(scope, Object.fromEntries(stale.map(({ slot, report }) => [slot, report])), "settle")
+    } else if (stale.length > 0) await loadUsageDashboard(scope, Object.fromEntries(stale.map(({ slot, report }) => [slot, report])), "reconcile")
   }
 
   const unsupportedIncident = (outcome: RemoteRequestOutcome) => outcome.status === "failed" && outcome.error.code === "unknown_operation"

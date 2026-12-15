@@ -62,6 +62,7 @@ mod support;
 const BOUND: Duration = Duration::from_secs(10);
 
 enum Reply {
+    Held(async_channel::Receiver<()>, Box<Reply>),
     Stream(String),
     ToolCalls(Vec<(String, String, Value)>),
     Http(u16, &'static str),
@@ -117,7 +118,7 @@ fn tool_call_frames(calls: &[(String, String, Value)]) -> String {
         .collect()
 }
 
-async fn read_request(socket: &mut TcpStream) -> Value {
+async fn read_request(socket: &mut TcpStream, codex: bool) -> Value {
     let mut bytes = Vec::new();
     let boundary = loop {
         let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
@@ -143,10 +144,48 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
     }
-    serde_json::from_slice(&bytes[boundary..boundary + length]).unwrap()
+    let body: Value = serde_json::from_slice(&bytes[boundary..boundary + length]).unwrap();
+    let headers = std::str::from_utf8(&bytes[..boundary])
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(headers.contains("\r\ncontent-type: application/json\r\n"));
+    assert_eq!(body["stream"], true);
+    if codex {
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["text"]["verbosity"], "low");
+        assert_eq!(body["text"]["format"]["type"], "json_schema");
+        assert_eq!(body["text"]["format"]["strict"], true);
+        assert_eq!(body["store"], false);
+        assert!(body.get("tools").is_none());
+        let input = body["input"].to_string();
+        for expected in [
+            "Reviewer brief",
+            "How should the brief be used?",
+            "Implement brief",
+            "Context only",
+        ] {
+            assert!(input.contains(expected), "missing {expected}");
+        }
+        assert!(headers.starts_with("post /backend-api/codex/responses http/1.1\r\n"));
+        assert!(headers.contains("\r\nauthorization: bearer synthetic-access\r\n"));
+        assert!(headers.contains("\r\nchatgpt-account-id: synthetic-account\r\n"));
+    } else {
+        assert!(headers.starts_with("post /messages http/1.1\r\n"));
+        assert!(headers.contains("\r\nx-api-key: synthetic-key\r\n"));
+        assert!(headers.contains("\r\nanthropic-version: 2023-06-01\r\n"));
+        assert!(matches!(
+            body["model"].as_str(),
+            Some("judge" | "auto-judge")
+        ));
+        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    }
+    body
 }
 
 struct Provider {
+    codex: bool,
+    connections: std::sync::atomic::AtomicUsize,
     seen: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Reply>>,
 }
@@ -154,7 +193,7 @@ struct Provider {
 async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancellation) {
     let body = futures_util::select_biased! {
         _ = shutdown.cancelled().fuse() => return,
-        body = read_request(&mut socket).fuse() => body,
+        body = read_request(&mut socket, provider.codex).fuse() => body,
     };
     let reply = {
         let mut replies = provider.replies.lock().unwrap();
@@ -172,12 +211,30 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
             reply => reply,
         }
     };
+    let codex = provider.codex;
     provider.seen.lock().unwrap().push(body);
+    let reply = match reply {
+        Reply::Held(release, reply) => {
+            release.recv().await.unwrap();
+            *reply
+        }
+        other => other,
+    };
     let (status, kind, body) = match reply {
+        Reply::Stream(text) if codex => {
+            let delta =
+                json!({"type":"response.output_text.delta","item_id":"msg_synthetic","delta":text});
+            let done = json!({"type":"response.completed","response":{"id":"resp_synthetic","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":7}}});
+            (
+                200,
+                "text/event-stream",
+                format!("data: {delta}\n\ndata: {done}\n\n"),
+            )
+        }
         Reply::Stream(text) => (200, "text/event-stream", frames(&text)),
         Reply::ToolCalls(calls) => (200, "text/event-stream", tool_call_frames(&calls)),
         Reply::Http(status, body) => (status, "application/json", body.to_owned()),
-        Reply::ForRequest(..) => unreachable!(),
+        Reply::ForRequest(..) | Reply::Held(..) => unreachable!(),
     };
     let response = format!(
         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -214,6 +271,9 @@ struct Harness {
     store: Store,
     sessions: SessionStore,
     provider: Arc<Provider>,
+    events: Arc<Mutex<Vec<Event>>>,
+    reject_form_reply: Arc<std::sync::atomic::AtomicBool>,
+    selection: ycoding_schema::model::Ref,
     rules: Arc<Mutex<permission::Ruleset>>,
     permissions: Permissions,
     guardrails: Guardrails,
@@ -231,6 +291,19 @@ impl Drop for Harness {
         if let Some(mut server) = self.server.take() {
             server.abort();
         }
+        if !std::thread::panicking() {
+            assert!(
+                self.provider.replies.lock().unwrap().is_empty(),
+                "missing reviewer request"
+            );
+            assert_eq!(
+                self.provider
+                    .connections
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                self.calls(),
+                "unexpected reviewer connection"
+            );
+        }
     }
 }
 
@@ -244,9 +317,20 @@ impl Harness {
         attach_reviewer: bool,
         override_auto_model: bool,
     ) -> Self {
+        Self::with_route(replies, attach_reviewer, override_auto_model, None).await
+    }
+
+    async fn with_route(
+        replies: Vec<Reply>,
+        attach_reviewer: bool,
+        override_auto_model: bool,
+        codex_transport: Option<&str>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let provider = Arc::new(Provider {
+            codex: codex_transport.is_some(),
+            connections: Default::default(),
             seen: Mutex::new(Vec::new()),
             replies: Mutex::new(replies.into()),
         });
@@ -277,6 +361,9 @@ impl Harness {
                         accepted
                     };
                     let (socket, _) = accepted.unwrap();
+                    provider
+                        .connections
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     peers.spawn_local(serve(socket, provider.clone(), shutdown.clone()));
                 }
             })
@@ -330,33 +417,61 @@ impl Harness {
         let mut auto_model = source["anthropic"]["models"]["judge"].clone();
         auto_model["id"] = json!("auto-judge");
         source["anthropic"]["models"]["auto-judge"] = auto_model;
+        let credentials = credential::Service::new(store.client());
+        let mut auth = ycoding_core::resources::auth::Preparation::default();
+        let mut settings = json!({"providers":{"anthropic":{
+            "package":"@ycoding-ai/ai/providers/anthropic",
+            "settings":{"apiKey":"synthetic-key","baseURL":endpoint}
+        }},"model":{"providerID":"anthropic","model":"judge"}});
+        let selection = if let Some(transport) = codex_transport {
+            source["openai"] = json!({"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","models":{
+                "gpt-6.3-astra":{"id":"gpt-6.3-astra","name":"Astra","release_date":"2026-01-01",
+                "attachment":true,"reasoning":true,"temperature":false,"tool_call":true,
+                "reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+                "limit":{"context":128000,"output":8192}}
+            }});
+            settings["providers"]["openai"] =
+                json!({"settings":{"transport":transport,"textVerbosity":"low"}});
+            credentials.create("synthetic-profile".into(), "openai".into(), Some("Review".into()),
+                ycoding_store::resources::Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap()).unwrap(),1).await.unwrap();
+            let mut providers = model::ProviderContext::new(Default::default(), "fixture").unwrap();
+            for route in [
+                ycoding_ai::openai_codex::ROUTE_ID,
+                ycoding_ai::openai_codex::WEBSOCKET_ROUTE_ID,
+            ] {
+                providers
+                    .endpoints
+                    .insert(route.into(), format!("{endpoint}/backend-api/codex"));
+            }
+            auth.providers = Some(providers);
+            r#"{"providerID":"openai","id":"gpt-6.3-astra","profile":"Review","variant":"high"}"#
+        } else {
+            r#"{"providerID":"anthropic","id":"judge"}"#
+        };
+        let selection =
+            ycoding_schema::model::Ref::decode(&parse_json(selection).unwrap()).unwrap();
         let mut catalog =
             Catalog::new(models_dev::normalize(&parse_json(&source.to_string()).unwrap()).unwrap());
         catalog
-            .configure(&[parse_json(
-                &json!({
-                    "model": {"providerID": "anthropic", "model": "judge"},
-                    "providers": {
-                        "anthropic": {
-                            "package": "@ycoding-ai/ai/providers/anthropic",
-                            "settings": {"apiKey": "synthetic-key", "baseURL": endpoint}
-                        }
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap()])
+            .configure(&[parse_json(&settings.to_string()).unwrap()])
             .unwrap();
 
         let models = Arc::new(Models {
             standalone: None,
             models: Arc::new(model::Resolver::new(catalog)),
-            credentials: credential::Service::new(store.client()),
-            auth: Default::default(),
+            credentials,
+            auth,
             claude: None,
             store: sessions.clone(),
             settings: HelperSettings::default(),
         });
+        if codex_transport.is_some() {
+            let selected = models.resolve_optional(None, &selection).await.unwrap();
+            assert_eq!(
+                selected.model.route.endpoint.base_url,
+                format!("{endpoint}/backend-api/codex")
+            );
+        }
         let mut decision_agent = agent::empty("decision".into());
         decision_agent.hidden = true;
         decision_agent.system = Some(ycoding_core::resources::agent::prompts::DECISION.into());
@@ -390,9 +505,16 @@ impl Harness {
             effect: permission::Effect("ask".into()),
         }]));
         let events = Arc::new(Mutex::new(Vec::<Event>::new()));
+        let reject_form_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let publish: Publisher = {
             let events = events.clone();
+            let reject_form_reply = reject_form_reply.clone();
             Arc::new(move |event| {
+                if event.type_ == "form.replied"
+                    && reject_form_reply.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err("synthetic publication failure".into());
+                }
                 events.lock().unwrap().push(event);
                 Ok(())
             })
@@ -476,6 +598,9 @@ impl Harness {
             store,
             sessions,
             provider,
+            events,
+            reject_form_reply,
+            selection,
             rules,
             permissions,
             guardrails,
@@ -539,15 +664,7 @@ impl Harness {
             autonomy_revision: 1,
             orchestration_revision: 0,
             agent: Some("test".into()),
-            model: Some(
-                Document::from_domain(
-                    &ycoding_schema::model::Ref::decode(
-                        &parse_json(r#"{"providerID":"anthropic","id":"judge"}"#).unwrap(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            ),
+            model: Some(Document::from_domain(&self.selection).unwrap()),
             profile_binding: None,
             daybreak: None,
             time_created: 1,
@@ -1332,6 +1449,240 @@ async fn answers_approve_for_me_handles_typed_forms_and_questions_service() {
 }
 
 const MANUAL: [DecisionMode; 3] = [DecisionMode::Manual; 3];
+fn reviewer_brief(
+    harness: &Harness,
+    session: &SessionId,
+) -> TaskHandle<Result<ycoding_ai::llm::ToolOutput, ycoding_core::tools::registry::Failure>> {
+    let tool = QuestionTool {
+        forms: harness.forms.clone(),
+        policy: Arc::new(LeafPolicy {
+            permissions: harness.permissions.clone(),
+            guardrails: harness.guardrails.clone(),
+        }),
+    };
+    let context = Context::new(
+        session.as_lossless().as_str().unwrap(),
+        "test",
+        "msg_brief",
+        "call_brief",
+    )
+    .unwrap();
+    let input = parse_json(r#"{"questions":[{"header":"Reviewer brief","question":"How should the brief be used?","options":[{"label":"Implement brief","description":"Apply the changes"},{"label":"Context only","description":"Use as background"}]}]}"#).unwrap();
+    ycoding_core::exec::spawn(async move { tool.settle(input, context).await })
+}
+
+fn brief_grades() -> Value {
+    json!([{"name":"f0","type":"choice","answer":null,"choice":null,"score":null,"text":null,"confidence":0,"grades":[
+        {"choice":"opt_0","confidence":0.03,"evidence":"Not requested"},
+        {"choice":"opt_1","confidence":0.95,"evidence":"Use as background"},
+        {"choice":"__custom__","confidence":0.01,"evidence":"No other value needed"},
+        {"choice":"__escalate__","confidence":0.01,"evidence":"Clear"}
+    ]},{"name":"f0_text","type":"refusal","answer":null,"choice":null,"score":null,"text":null,"confidence":0}])
+}
+
+#[compio::test]
+async fn codex_http_auto_settles_reviewer_brief_once_without_a_live_form() {
+    let (release, hold) = async_channel::bounded(1);
+    let harness = Harness::with_route(
+        vec![Reply::Held(hold, Box::new(document(brief_grades())))],
+        true,
+        false,
+        Some("http"),
+    )
+    .await;
+    let session = harness.session("ses_brief", None, [DecisionMode::Auto; 3], false, None);
+    let task = reviewer_brief(&harness, &session);
+    until(|| harness.calls() == 1 || !harness.forms.list(None).is_empty()).await;
+    assert!(harness.forms.has_pending());
+    assert!(harness.forms.list(None).is_empty());
+    assert!(harness.forms.snapshots(&session, 10).is_empty());
+    assert!(harness.reviews.list(&session).unwrap().is_empty());
+    assert!(
+        !harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.type_.starts_with("form."))
+    );
+    harness.forms.reconcile_autonomy(&session).await.unwrap();
+    release.send(()).await.unwrap();
+    until(|| {
+        harness
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.type_.starts_with("form."))
+    })
+    .await;
+    let audits = harness.durable_events(&session, "session.decision.audited.1");
+    assert_eq!(audits.len(), 1);
+    let audit: Value = serde_json::from_str(&stringify_json(&audits[0])).unwrap();
+    assert_eq!(audit["purpose"], "answer");
+    assert_eq!(audit["agent"], "auto");
+    assert_eq!(audit["route"], "openai-codex-responses");
+    assert_eq!(
+        audit["model"],
+        json!({"providerID":"openai","id":"gpt-6.3-astra","profile":"Review","variant":"high"})
+    );
+    assert_eq!(
+        audit["outcome"],
+        "succeeded",
+        "reason={}, attempts={}, live={}",
+        audit["reason"],
+        audit["attempts"],
+        harness.forms.list(None).len()
+    );
+    assert_eq!(audit["attempts"], 1);
+    let result = ycoding_core::exec::timeout(BOUND, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.structured,
+        parse_json(r#"{"answers":[["Context only"]]}"#).unwrap()
+    );
+    assert!(harness.forms.list(None).is_empty());
+    assert!(harness.reviews.list(&session).unwrap().is_empty());
+    assert!(
+        harness
+            .durable_events(&session, "session.permission.approved.1")
+            .is_empty()
+    );
+    let events = harness.events.lock().unwrap();
+    let forms = events
+        .iter()
+        .filter(|e| e.type_.starts_with("form."))
+        .collect::<Vec<_>>();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0].type_, "form.replied");
+    let reply = form::RepliedData::decode(&forms[0].data).unwrap();
+    assert!(reply.source.is_none());
+    let settlement = harness.forms.settlement(&reply.id).unwrap();
+    assert_eq!(settlement.automatic.unwrap().via, "auto-answer");
+    assert!(harness.forms.reply(&reply.id, reply.answer).is_err());
+    let seen = harness.provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let wire = &seen[0];
+    assert_eq!(wire["model"], "gpt-6.3-astra");
+    assert_eq!(wire["reasoning"]["effort"], "high");
+    assert_eq!(wire["text"]["verbosity"], "low");
+    assert_eq!(wire["store"], false);
+    assert_eq!(wire["stream"], true);
+    assert!(wire.get("tools").is_none());
+    assert!(wire["input"].to_string().contains("Reviewer brief"));
+    let format = &wire["text"]["format"];
+    assert_eq!(format["type"], "json_schema");
+    assert_eq!(format["strict"], true);
+    let items =
+        &format["schema"]["properties"]["decisions"]["properties"]["answers"]["items"]["anyOf"];
+    assert_eq!(
+        items[0]["properties"]["grades"]["items"]["properties"]["choice"],
+        json!({"type":"string","enum":["opt_0","opt_1","__custom__","__escalate__"]})
+    );
+    assert_eq!(items[2]["properties"]["name"]["enum"], json!(["f0_text"]));
+}
+
+#[compio::test]
+async fn auto_exposes_the_same_form_if_hidden_reply_publication_fails() {
+    let harness = Harness::new(vec![document(brief_grades())], true).await;
+    harness
+        .reject_form_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let session = harness.session("ses_brief", None, [DecisionMode::Auto; 3], false, None);
+    let task = reviewer_brief(&harness, &session);
+    until(|| {
+        !harness
+            .reject_form_reply
+            .load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let forms = harness.forms.list(None);
+    assert_eq!(forms.len(), 1);
+    harness.forms.reconcile_autonomy(&session).await.unwrap();
+    assert_eq!(harness.calls(), 1);
+    let id = &forms[0].id;
+    assert!(harness.forms.settlement(id).unwrap().automatic.is_none());
+    harness.forms.cancel(id).unwrap();
+    assert!(task.await.unwrap().is_err());
+}
+
+#[compio::test]
+async fn codex_auto_rejects_invalid_grades_and_unsupported_transport_without_guessing() {
+    let mut invalid = brief_grades();
+    invalid[0]["grades"][0]["choice"] = json!("opt_1");
+    for (transport, reason, replies) in [
+        (
+            "http",
+            "provider-failed",
+            vec![Reply::Http(
+                400,
+                r#"{"error":{"message":"invalid request"}}"#,
+            )],
+        ),
+        (
+            "http",
+            "invalid-output",
+            vec![document(invalid.clone()), document(invalid)],
+        ),
+        ("websocket", "unsupported-output", vec![]),
+    ] {
+        let attempts = replies.len();
+        let harness = Harness::with_route(replies, true, false, Some(transport)).await;
+        let session = harness.session("ses_brief", None, [DecisionMode::Auto; 3], false, None);
+        let task = reviewer_brief(&harness, &session);
+        until(|| !harness.forms.list(None).is_empty()).await;
+        let pending = harness.forms.list(Some(session.as_lossless()));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].title, "Questions".into());
+        assert_eq!(
+            harness
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.type_.starts_with("form."))
+                .map(|e| e.type_)
+                .collect::<Vec<_>>(),
+            ["form.created"]
+        );
+        let audits = harness.durable_events(&session, "session.decision.audited.1");
+        assert_eq!(audits.len(), 1);
+        let audit: Value = serde_json::from_str(&stringify_json(&audits[0])).unwrap();
+        assert_eq!(audit["outcome"], "failed");
+        assert_eq!(audit["reason"], reason);
+        assert_eq!(audit["attempts"], attempts);
+        assert_eq!(harness.calls(), attempts);
+        assert_eq!(
+            harness
+                .provider
+                .connections
+                .load(std::sync::atomic::Ordering::SeqCst),
+            attempts
+        );
+        let id = &pending[0].id;
+        harness
+            .forms
+            .reply(
+                id,
+                form::Answer::decode(&parse_json(r#"{"q0":"Implement brief"}"#).unwrap()).unwrap(),
+            )
+            .unwrap();
+        let result = ycoding_core::exec::timeout(BOUND, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.structured,
+            parse_json(r#"{"answers":[["Implement brief"]]}"#).unwrap()
+        );
+        assert!(harness.forms.settlement(id).unwrap().automatic.is_none());
+    }
+}
+
 const AUTO_ANSWERS: [DecisionMode; 3] = [
     DecisionMode::Manual,
     DecisionMode::Manual,
@@ -1448,122 +1799,361 @@ async fn answers_auto_progression_reconciles_pending_form_with_explicit_default(
 }
 
 #[compio::test]
-async fn answers_auto_progression_reconciles_deferred_items_without_retrying_abstentions() {
-    use ycoding_schema::session_review::{Answers, Payload};
+async fn answers_auto_does_not_reassess_durable_questions_or_forms() {
+    let harness = Harness::new(vec![], true).await;
+    let session = harness.session("ses_auto_review", None, MANUAL, true, None);
+    let request = answer_question(
+        &session,
+        "que_old_deferred",
+        json!([{"header":"Heading","question":"What heading?","options":[]}]),
+    );
+    let QuestionAdmission::Pending(wait) = harness.questions.ask(request).unwrap() else {
+        panic!("expected deferral")
+    };
+    let Err(ycoding_core::tools::policy::questions::Error::Deferred {
+        item_id: question_id,
+    }) = wait.await.unwrap()
+    else {
+        panic!("expected deferred question")
+    };
+    let info = answer_form(
+        &session,
+        "frm_old_deferred",
+        json!([{"key":"summary","type":"string","required":true,"default":"Suggested"}]),
+    );
+    let form::State::Deferred { item_id: form_id } =
+        harness.forms.ask(info).unwrap().await.unwrap()
+    else {
+        panic!("expected deferred form")
+    };
+    for defer in [true, false] {
+        harness.set_modes(&session, AUTO_ANSWERS, defer);
+        harness
+            .questions
+            .reconcile_autonomy(&session)
+            .await
+            .unwrap();
+        harness.forms.reconcile_autonomy(&session).await.unwrap();
+        assert_eq!(
+            harness
+                .reviews
+                .reconcile_autonomy(&session, 3)
+                .await
+                .unwrap(),
+            0
+        );
+        let items = harness.reviews.list(&session).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .any(|item| item.deferral.item_id == question_id)
+        );
+        assert!(items.iter().any(|item| item.deferral.item_id == form_id));
+        assert!(harness.questions.list().is_empty());
+        assert!(harness.forms.list(None).is_empty());
+        assert!(harness.sessions.pending_list(&session).unwrap().is_empty());
+        assert_eq!(harness.calls(), 0);
+    }
+}
 
-    let harness = Harness::with_progression(
-        vec![
-            text_answer("q0", "Edited heading", true),
-            text_answer("f0", "Updated summary", true),
-            text_answer("q0", "No inferred answer", false),
-        ],
-        true,
+#[compio::test]
+async fn reviewer_brief_manual_and_approve_for_me_preserve_answer_ownership() {
+    for mode in [DecisionMode::Manual, DecisionMode::ApproveForMe] {
+        let manual = mode == DecisionMode::Manual;
+        let replies = if manual {
+            vec![]
+        } else {
+            vec![document(brief_grades())]
+        };
+        let harness = Harness::new(replies, true).await;
+        harness.rules.lock().unwrap().push(permission::Rule {
+            action: "question".into(),
+            resource: "*".into(),
+            effect: permission::Effect("allow".into()),
+        });
+        let session = harness.session(
+            "ses_brief",
+            None,
+            [DecisionMode::Manual, DecisionMode::Manual, mode],
+            false,
+            None,
+        );
+        let task = reviewer_brief(&harness, &session);
+        if manual {
+            until(|| !harness.forms.list(None).is_empty()).await;
+            let pending = harness.forms.list(None);
+            assert_eq!(pending.len(), 1);
+            harness
+                .forms
+                .reply(
+                    &pending[0].id,
+                    form::Answer::decode(&parse_json(r#"{"q0":"Implement brief"}"#).unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let out = ycoding_core::exec::timeout(BOUND, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let label = if manual {
+            "Implement brief"
+        } else {
+            "Context only"
+        };
+        assert_eq!(
+            out.structured,
+            parse_json(&json!({"answers":[[label]]}).to_string()).unwrap()
+        );
+        assert_eq!(harness.calls(), usize::from(!manual));
+        assert!(harness.forms.list(None).is_empty());
+        let events = harness.events.lock().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.type_ == "form.created").count(),
+            usize::from(manual)
+        );
+        let replies = events
+            .iter()
+            .filter(|e| e.type_ == "form.replied")
+            .collect::<Vec<_>>();
+        assert_eq!(replies.len(), 1);
+        let id = form::RepliedData::decode(&replies[0].data).unwrap().id;
+        assert_eq!(
+            harness
+                .forms
+                .settlement(&id)
+                .unwrap()
+                .automatic
+                .map(|a| a.via),
+            (!manual).then_some("approve-for-me")
+        );
+        assert!(
+            harness
+                .durable_events(&session, "session.permission.approved.1")
+                .is_empty()
+        );
+    }
+}
+
+#[compio::test]
+async fn reviewer_brief_uncertainty_or_publish_failure_defers_once_without_a_live_prompt() {
+    for publish_failure in [false, true] {
+        let mut grades = brief_grades();
+        if !publish_failure {
+            grades[0]["grades"][0]["confidence"] = json!(0.94);
+        }
+        let harness = Harness::with_route(vec![document(grades)], true, false, Some("http")).await;
+        harness
+            .reject_form_reply
+            .store(publish_failure, std::sync::atomic::Ordering::SeqCst);
+        let session = harness.session("ses_brief", None, [DecisionMode::Auto; 3], true, None);
+        let result = ycoding_core::exec::timeout(BOUND, reviewer_brief(&harness, &session))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let output: Value = serde_json::from_str(&stringify_json(&result.structured)).unwrap();
+        assert_eq!(output["answers"], json!([[]]));
+        let items = harness.reviews.list(&session).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            output["deferredItemID"],
+            items[0].deferral.item_id.as_lossless().as_str().unwrap()
+        );
+        let ycoding_schema::session_review::Payload::Form(payload) = &items[0].deferral.payload
+        else {
+            panic!("missing original fields")
+        };
+        assert!(payload.question_tool);
+        assert_eq!(payload.fields.len(), 1);
+        assert!(harness.forms.list(None).is_empty());
+        assert_eq!(
+            harness
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.type_.starts_with("form."))
+                .map(|e| e.type_)
+                .collect::<Vec<_>>(),
+            ["form.deferred"]
+        );
+        assert_eq!(
+            harness
+                .durable_events(&session, "session.review.deferred.1")
+                .len(),
+            1
+        );
+        for kind in [
+            "session.review.decided.1",
+            "session.review.withdrawn.1",
+            "session.input.admitted.1",
+            "session.permission.approved.1",
+        ] {
+            assert!(harness.durable_events(&session, kind).is_empty());
+        }
+        assert_eq!(harness.calls(), 1);
+    }
+}
+
+#[compio::test]
+async fn hidden_assessment_preserves_required_input_and_rejects_stale_authority() {
+    for revoke in [false, true] {
+        let (release, hold) = async_channel::bounded(1);
+        let harness = Harness::new(
+            vec![Reply::Held(
+                hold,
+                Box::new(text_answer("f1", "Model value", revoke)),
+            )],
+            true,
+        )
+        .await;
+        let session = harness.session("ses_required", None, AUTO_ANSWERS, false, None);
+        let info = answer_form(
+            &session,
+            "frm_required",
+            json!([
+                {"key":"enabled","type":"boolean","default":true},
+                {"key":"title","type":"string","required":true,"minLength":2}
+            ]),
+        );
+        let wait = harness.forms.ask(info.clone()).unwrap();
+        until(|| harness.calls() == 1).await;
+        assert!(harness.forms.get(&info.id).is_err());
+        assert!(harness.forms.state(&info.id).is_err());
+        assert!(harness.forms.snapshot(&info.id).is_none());
+        let typed = form::Answer::decode(
+            &parse_json(r#"{"enabled":false,"title":"Typed title"}"#).unwrap(),
+        )
+        .unwrap();
+        assert!(harness.forms.reply(&info.id, typed.clone()).is_err());
+        if revoke {
+            harness.set_modes(&session, MANUAL, false);
+            harness.set_modes(&session, AUTO_ANSWERS, false);
+        }
+        release.send(()).await.unwrap();
+        until(|| !harness.forms.list(None).is_empty()).await;
+        let live = harness.forms.get(&info.id).unwrap();
+        assert_eq!(live.fields, info.fields);
+        let missing = form::Answer::decode(&parse_json(r#"{"enabled":true}"#).unwrap()).unwrap();
+        assert!(harness.forms.reply(&info.id, missing).is_err());
+        harness.forms.reconcile_autonomy(&session).await.unwrap();
+        assert_eq!(harness.calls(), 1);
+        harness.forms.reply(&info.id, typed.clone()).unwrap();
+        assert_eq!(wait.await.unwrap(), form::State::Answered(typed));
+        assert!(!harness.forms.answered_automatically(&info.id).unwrap());
+        assert_eq!(
+            harness
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.type_.starts_with("form."))
+                .map(|e| e.type_)
+                .collect::<Vec<_>>(),
+            ["form.created", "form.replied"]
+        );
+    }
+}
+
+#[compio::test]
+async fn cancelling_a_hidden_assessment_never_publishes_or_revives_the_form() {
+    let (release, hold) = async_channel::bounded(1);
+    let harness = Harness::new(
+        vec![Reply::Held(
+            hold,
+            Box::new(text_answer("f0", "Title", true)),
+        )],
         true,
     )
     .await;
-    let session = harness.session("ses_auto_review", None, MANUAL, true, None);
-    let request = |id| {
-        answer_question(
-            &session,
-            id,
-            json!([
-                {"header": "Heading", "question": "What heading?", "options": []}
-            ]),
-        )
-    };
-    let QuestionAdmission::Pending(wait) =
-        harness.questions.ask(request("que_old_deferred")).unwrap()
-    else {
-        panic!("question must defer")
-    };
-    assert!(matches!(
-        ycoding_core::exec::timeout(BOUND, wait)
-            .await
-            .unwrap()
-            .unwrap(),
-        Err(ycoding_core::tools::policy::questions::Error::Deferred { .. })
-    ));
-    let form_session = harness.session("ses_auto_form_review", None, MANUAL, true, None);
+    let session = harness.session("ses_cancel_assessment", None, AUTO_ANSWERS, false, None);
     let info = answer_form(
-        &form_session,
-        "frm_old_deferred",
-        json!([
-            {"key": "summary", "type": "string", "required": true}
-        ]),
+        &session,
+        "frm_cancel_assessment",
+        json!([{"key":"title","type":"string","required":true}]),
     );
-    assert!(matches!(
-        harness.forms.ask(info).unwrap().await.unwrap(),
-        form::State::Deferred { .. }
-    ));
-    harness.set_modes(&session, AUTO_ANSWERS, true);
-    harness.set_modes(&form_session, AUTO_ANSWERS, true);
-    let questions = &harness.questions;
-    let forms = &harness.forms;
-    let resolve = |item: ycoding_schema::session_review::Item| async move {
-        match &item.deferral.payload {
-            Payload::Question(_) => questions
-                .resolve_deferred_answer(&item)
-                .await
-                .map(Answers::Questions),
-            Payload::Form(_) => forms
-                .resolve_deferred_answer(&item)
-                .await
-                .map(Answers::Form),
-            _ => None,
-        }
-    };
+    let wait = harness.forms.ask(info.clone()).unwrap();
+    until(|| harness.calls() == 1).await;
+    assert!(harness.forms.has_pending());
+    assert!(harness.forms.list(None).is_empty());
+    drop(wait);
+    release.send(()).await.unwrap();
+    until(|| {
+        !harness
+            .durable_events(&session, "session.decision.audited.1")
+            .is_empty()
+    })
+    .await;
+    harness.forms.reconcile_autonomy(&session).await.unwrap();
     assert_eq!(
-        harness
-            .reviews
-            .reconcile_answers(&session, 2, resolve)
-            .await
-            .unwrap(),
-        1
+        harness.forms.state(&info.id).unwrap(),
+        form::State::Cancelled
     );
-    assert_eq!(
+    assert!(!harness.forms.has_pending());
+    assert!(
         harness
-            .reviews
-            .reconcile_answers(&form_session, 2, resolve)
-            .await
-            .unwrap(),
-        1
+            .forms
+            .settlement(&info.id)
+            .unwrap()
+            .automatic
+            .is_none()
     );
     assert!(harness.reviews.list(&session).unwrap().is_empty());
-    assert!(harness.reviews.list(&form_session).unwrap().is_empty());
-    assert_eq!(harness.calls(), 2);
-    let QuestionAdmission::Pending(wait) = questions.ask(request("que_fresh_deferred")).unwrap()
-    else {
-        panic!("abstention must defer")
-    };
-    let Err(ycoding_core::tools::policy::questions::Error::Deferred { item_id }) =
-        ycoding_core::exec::timeout(BOUND, wait)
-            .await
+    assert!(
+        !harness
+            .events
+            .lock()
             .unwrap()
-            .unwrap()
-    else {
-        panic!("expected unresolved deferred question")
-    };
-    assert_eq!(
+            .iter()
+            .any(|event| event.type_.starts_with("form."))
+    );
+}
+
+#[compio::test]
+async fn reviewer_brief_close_grades_or_missing_custom_text_never_pick_an_option() {
+    for custom in [false, true] {
+        let mut grades = brief_grades();
+        if custom {
+            grades[0]["grades"][1]["confidence"] = json!(0.01);
+            grades[0]["grades"][2]["confidence"] = json!(0.96);
+        } else {
+            grades[0]["grades"][0]["confidence"] = json!(0.93);
+        }
+        let harness = Harness::with_route(vec![document(grades)], true, false, Some("http")).await;
+        let session = harness.session("ses_brief", None, [DecisionMode::Auto; 3], false, None);
+        let task = reviewer_brief(&harness, &session);
+        until(|| !harness.forms.list(None).is_empty()).await;
+        let live = harness.forms.list(None);
+        assert_eq!(live.len(), 1);
+        let id = &live[0].id;
+        assert!(harness.forms.settlement(id).unwrap().automatic.is_none());
+        assert_eq!(
+            harness
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.type_.starts_with("form."))
+                .map(|e| e.type_)
+                .collect::<Vec<_>>(),
+            ["form.created"]
+        );
         harness
-            .reviews
-            .reconcile_answers(&session, 3, resolve)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        harness
-            .reviews
-            .reconcile_answers(&session, 4, resolve)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        harness.reviews.list(&session).unwrap()[0].deferral.item_id,
-        item_id
-    );
-    assert_eq!(harness.calls(), 3);
+            .forms
+            .reply(
+                id,
+                form::Answer::decode(&parse_json(r#"{"q0":"Discuss first"}"#).unwrap()).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            task.await.unwrap().unwrap().structured,
+            parse_json(r#"{"answers":[["Discuss first"]]}"#).unwrap()
+        );
+        assert_eq!(harness.calls(), 1);
+    }
 }
 
 #[compio::test]

@@ -768,6 +768,43 @@ async fn escalate_asks_sandbox_escalation_with_a_posix_prefix_and_runs_unconfine
 }
 
 #[compio::test]
+async fn agy_as_a_shell_command_still_requires_normal_shell_and_escalation_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = Harness::plain().await;
+    let agy = harness.fixture.root.join("agy");
+    std::fs::write(&agy, "#!/bin/sh\nprintf ran > marker\n").unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    rule(&harness.fixture, "sandbox_escalation", "*", "ask");
+    let command = format!("{} acp", agy.display());
+    let tool = harness.tool.clone();
+    let context = harness.fixture.context();
+    let input =
+        parse_json(&serde_json::json!({"command": command, "escalate":true}).to_string()).unwrap();
+    let call = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
+    let request =
+        permission::Request::decode(&asked(&harness.fixture, "permission.asked", 0).await.data)
+            .unwrap();
+    assert_eq!(request.action.as_str(), Some("sandbox_escalation"));
+    harness
+        .fixture
+        .policy
+        .permissions
+        .reply(&request.id, permission::Reply("reject".into()), None)
+        .unwrap();
+    assert!(call.await.unwrap().is_err());
+    rule(&harness.fixture, "shell", "*", "deny");
+    assert!(
+        harness
+            .call(serde_json::json!({"command":command}))
+            .await
+            .is_err()
+    );
+    assert!(!harness.fixture.root.join("marker").exists());
+    assert!(harness.shell.list().is_empty());
+    harness.finish().await;
+}
+
+#[compio::test]
 async fn sandbox_denied_failures_tell_the_model_to_escalate() {
     let harness = Harness::plain().await;
     let denied = harness

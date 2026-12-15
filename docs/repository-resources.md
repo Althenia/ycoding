@@ -274,6 +274,8 @@ MCP prompts are also runnable as commands named `<server>:<prompt>`, with charac
 
 ## Built-in role prompts
 
+The shared primary prompt directs agents to record an initial Goal only at the user’s explicit request and verify it with `get`. The tool schema supplies the same boundary to other callers. Bound Sessions discover `session_control` through `ycoding.tool.session-control`; standalone Sessions retain their four-tool set. Neither `goal` nor `session_control` is an external Session tool. Project controllers discover `status` through the scoped `project` tool, not a general Session selector.
+
 Edit the shipped [role definitions](../apps/core/src/resources/agent/agents/) and [shared prompts](../apps/core/src/resources/agent/prompts/) in `apps/core`. The [base and model-family prompts](../apps/core/src/session/system_prompt/) belong to the Session generator. These are the source files; do not mirror them at the repository root. The `agents/` and `prompts/` paths below are editable runtime configuration, not additional source directories.
 
 The built-in agent catalog reads role definitions from `agents/<id>.md` and shared templates from `prompts/*.md`. Each canonical file is resolved first in the global config root and then in `<global config>/repos/<repo_id>/` for bound Git Locations. A seeded definition has `builtin_role: true`, which keeps the built-in composition. An unmarked agent file still uses normal agent configuration precedence. For built-in definitions, the optional `id` matches the filename stem and `description` is nonempty. The definition can also set `mode`, `hidden`, `color` and request settings. The runtime injects the Markdown body.
@@ -536,7 +538,7 @@ Do not create `.ycoding/hooks.json`, `.ycoding/hooks/`, or a top-level `hooks` c
 
 ## Tools
 
-Built-in tools come from the built-in plugins named `ycoding.tool.*`: `patch`, `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `subagent`, `subagent_control`, `subagent_report`, `todowrite`, `task_complete`, `memory`, `webfetch`, `websearch`, `write`, `goal`, `decision`, `browser`, `interaction`, `computer` and `worktree`. Disabling a plugin ID in `plugins` removes its tool. See [capability toggles](./configuration.md#capability-toggles) for the toggle that hides tools by name.
+Built-in tools come from the built-in plugins named `ycoding.tool.*`: `patch`, `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `subagent`, `subagent_control`, `subagent_report`, `todowrite`, `task_complete`, `memory`, `webfetch`, `websearch`, `write`, `goal`, `session_control`, `decision`, `browser`, `interaction`, `computer`, `lsp` and `worktree`. Disabling a plugin ID in `plugins` removes its tool. See [capability toggles](./configuration.md#capability-toggles) for the toggle that hides tools by name.
 
 YCoding does not auto-load `.ycoding/tool/*` or `.ycoding/tools/*`. Custom tools come from:
 

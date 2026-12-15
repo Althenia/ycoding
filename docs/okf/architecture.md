@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T21:19:59Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
@@ -106,6 +106,7 @@ Core keeps up to 64 open items in `coordination.work.<groupID>` and atomically m
 
 Unmerged branches, working-tree changes, plans, and proposals are not current behavior.[^arch-doc]
 YCoding runs shell commands in root-family `sandboxed` mode by default via the OS sandbox backend (macOS Seatbelt, Linux `bwrap`) with no silent fallback, or in `full_access` mode without a YCoding sandbox. On macOS, a one-command escalation in `sandboxed` mode lifts filesystem and network restrictions but retains Seatbelt automation restrictions. Recovery checks PID and UTC start time; on macOS a shell-only observation does not establish task-owner liveness.[^arch-doc]
+A running root Session can record a user-requested first Goal through `goal set` without admitting another prompt or issuing a wake. Replacement and resume are not agent actions. Ordinary deferred reviews leave independent Goal work eligible but never allow completion. A restart supervisor can return `wait` without issuing a directive.[^arch-doc]
 YCoding stores permission `always` and guardrail `always` grants durably on the root Session tagged with the execution mode at grant time, with POSIX shell token-prefix splitting (`<token> *`), enforces only configuration-loaded guardrail rules, and continues active root Goals after a restart from durable events.[^arch-doc]
 
 ## Authority Order

@@ -49,6 +49,13 @@ impl Tool for Project {
                     "list",
                     runtime.roster(caller).await.map_err(failure)?.encode(),
                 )?,
+                Input::Status(input) => flatten(
+                    "status",
+                    runtime
+                        .member_status(caller, input)
+                        .await
+                        .map_err(failure)?,
+                )?,
                 Input::Inspect(input) => ObjectEncoder::new()
                     .field("action", "inspect")
                     .field(
@@ -255,6 +262,7 @@ impl Tool for Project {
 enum Input {
     Work,
     List,
+    Status(runtime::MemberInput),
     Inspect(runtime::InspectInput),
     Send(runtime::SendInput, Option<runtime::TaskOptions>),
     Answer(runtime::AnswerInput),
@@ -287,6 +295,7 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
                 "resolve",
                 "prioritize",
                 "list",
+                "status",
                 "inspect",
                 "send",
                 "answer",
@@ -337,7 +346,7 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
             "fingerprint",
             "reason",
         ],
-        "interrupt" => &["action", "sessionID"],
+        "interrupt" | "status" => &["action", "sessionID"],
         "assign" => &["action", "sessionID", "ownerSessionID"],
         "release" => &["action", "sessionID", "reason"],
         "remove" => &["action", "sessionID"],
@@ -366,6 +375,9 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
     let target = || object.field("sessionID").map_err(invalid);
     match action {
         "list" => Ok(Input::List),
+        "status" => Ok(Input::Status(runtime::MemberInput {
+            session_id: target()?,
+        })),
         "inspect" => Ok(Input::Inspect(runtime::InspectInput {
             session_id: target()?,
             request_id: bounded(&object, "requestID", 1, 256)?,
@@ -597,6 +609,10 @@ mod tests {
         let definition: serde_json::Value =
             serde_json::from_str(include_str!("project.tool.json")).unwrap();
         let schema = jsonschema::validator_for(&definition["inputSchema"]).unwrap();
+        assert!(schema.is_valid(&json!({"action":"status","sessionID":"ses_member"})));
+        assert!(
+            !schema.is_valid(&json!({"action":"status","sessionID":"ses_member","goal":"replace"}))
+        );
         let mut track = json!({"action":"track","workID":"api_v2-1","kind":"assignment","objective":"Restore exports","acceptance":"CSV opens"});
         for value in [
             json!({"action":"work"}),
@@ -652,6 +668,7 @@ mod tests {
     fn every_action_decodes_and_unknown_fields_never_reach_runtime() {
         for text in [
             r#"{"action":"list"}"#,
+            r#"{"action":"status","sessionID":"ses_member"}"#,
             r#"{"action":"inspect","sessionID":"ses_member","requestID":"r"}"#,
             r#"{"action":"send","sessionID":"ses_member","text":"work","delivery":"queue"}"#,
             r#"{"action":"answer","sessionID":"ses_member","requestID":"r","kind":"permission","fingerprint":"f","rationale":"checked","decision":"decline","confidence":0.9}"#,
@@ -682,6 +699,7 @@ mod tests {
         }
         for text in [
             r#"{"action":"list","ownerSessionID":"ses_other"}"#,
+            r#"{"action":"status","sessionID":"ses_member","goal":"replace"}"#,
             r#"{"action":"send","sessionID":"ses_member","text":""}"#,
             r#"{"action":"answer","sessionID":"ses_member","requestID":"r","kind":"permission","fingerprint":"f","rationale":"  "}"#,
             r#"{"action":"answer","sessionID":"ses_member","requestID":"r","kind":"permission","fingerprint":"f","rationale":"checked","confidence":1.01}"#,

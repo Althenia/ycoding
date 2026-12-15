@@ -206,8 +206,16 @@ impl Server {
                             raw.extend_from_slice(&buffer[..read]);
                         }
                         let body = std::str::from_utf8(&raw[boundary..boundary + length]).unwrap();
-                        let request =
-                            parse_json(body).unwrap_or_else(|_| JsonValue::String(body.into()));
+                        let request = parse_json(body).unwrap_or_else(|_| {
+                            let headers = std::str::from_utf8(&raw[..boundary]).unwrap().to_ascii_lowercase();
+                            assert!(headers.starts_with("post /oauth/token http/1.1\r\n"));
+                            assert!(headers.contains("\r\ncontent-type: application/x-www-form-urlencoded\r\n"));
+                            assert!(headers.contains("\r\naccept: application/json\r\n"));
+                            assert!(headers.contains("\r\nuser-agent: ycoding/fixture\r\n"));
+                            assert!(body.starts_with("grant_type=refresh_token&refresh_token=fixture-refresh&client_id="));
+                            assert_eq!(body.split('&').count(),3);
+                            JsonValue::String(body.into())
+                        });
                         shared.0.lock().unwrap().push(request.clone());
                         shared.3.wake();
                         let gate = shared.2.lock().unwrap().clone();
@@ -964,7 +972,7 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
         )
         .unwrap();
     let definitions = h.registry.materialize(&[]).definitions;
-    assert_eq!(definitions.len(), 10);
+    assert_eq!(definitions.len(), 11);
     assert_eq!(
         definitions
             .iter()
@@ -975,6 +983,7 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
             "goal",
             "interaction",
             "question",
+            "session_control",
             "subagent",
             "subagent_control",
             "subagent_report",
@@ -997,6 +1006,10 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
             include_str!("../src/tools/builtin/subagent-report.tool.json"),
         ),
         ("goal", include_str!("../src/tools/builtin/goal.tool.json")),
+        (
+            "session_control",
+            include_str!("../src/tools/builtin/session-control.tool.json"),
+        ),
         (
             "question",
             include_str!("../src/tools/builtin/question.tool.json"),
@@ -1045,7 +1058,7 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     for (field, description) in [
         (
             "action",
-            "Goal action: get, update status, report no progress, record rework, complete, or stop/clear the current goal",
+            "Goal action: get, set an initial goal, update status, report no progress, record rework, complete, or stop/clear the current goal",
         ),
         ("status", "Desired status for update action"),
         (
@@ -1067,10 +1080,48 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     ] {
         assert_eq!(goal_schema["properties"][field]["description"], description);
     }
+    let control = definitions
+        .iter()
+        .find(|d| d.name.as_str() == Some("session_control"))
+        .unwrap();
+    let control_schema: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&control.input_schema)).unwrap();
+    for branch in control_schema["anyOf"].as_array().unwrap() {
+        assert_eq!(branch["properties"]["action"]["type"], "string");
+    }
+    let valid = jsonschema::validator_for(&control_schema).unwrap();
+    assert!(
+        valid.is_valid(
+            &serde_json::json!({"action":"rename","title":"Parser","expectedTitle":"Old"})
+        )
+    );
+    for input in [
+        serde_json::json!({"action":"rename","title":"Parser"}),
+        serde_json::json!({"action":"pin","sessionID":"ses_other"}),
+        serde_json::json!({"action":"get","execution":"full_access"}),
+    ] {
+        assert!(!valid.is_valid(&input));
+    }
+    for name in ["goal", "session_control"] {
+        let rules = [ycoding_schema::permission::Rule {
+            action: name.into(),
+            resource: "*".into(),
+            effect: ycoding_schema::permission::Effect("deny".into()),
+        }];
+        assert!(!h.registry.available(&rules).contains(name));
+    }
+    let validator = jsonschema::validator_for(&goal_schema).unwrap();
+    assert!(validator.is_valid(&serde_json::json!({"action":"set","text":"Verify parser"})));
+    assert!(!validator.is_valid(&serde_json::json!({"action":"set"})));
+    assert!(!validator.is_valid(&serde_json::json!({"action":"set","text":"  "})));
+    assert!(!validator.is_valid(&serde_json::json!({"action":"update","text":"Change"})));
     let goal = goal.description.as_str().unwrap();
     for clause in [
-        "Never create, replace, or resume the goal; those operations require the /goal command or the UI; never change the objective text.",
+        "Only on an explicit user request, use set with the user's exact objective in text",
+        "Never replace or resume a goal; those operations require /goal or the UI.",
         "Pending family reviews pause no-progress accounting.",
+        "Open reviews block completion, not independent work under Defer.",
+        "With no open family reviews, each report consumes one no-progress retry attempt.",
         "a shell run of that check after the latest such edit has passed",
         "An unresolved failure in this Session's own iteration, an open rework unit, or a completed edit, write or patch in this Session or its descendants without a later shell run that exited 0 also blocks completion.",
     ] {
@@ -1247,6 +1298,15 @@ async fn a_goal_report_with_open_review_items_is_not_counted() {
         text.contains("Not counted: 1 item(s) in this Session family remain in review."),
         "{text}"
     );
+    for request in [
+        r#"{"action":"complete"}"#,
+        r#"{"action":"update","status":"completed"}"#,
+    ] {
+        assert!(
+            h.call("goal", request).await.output.is_none(),
+            "open review must block {request}"
+        );
+    }
     assert_eq!(autonomy.get(&session).unwrap(), before);
     h.close().await;
 }
@@ -1255,11 +1315,16 @@ async fn a_goal_report_with_open_review_items_is_not_counted() {
 async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
-    assert_eq!(
+    let retained = autonomy.snapshot(&h.context().session_id).unwrap();
+    assert!(
         h.call("goal", r#"{"action":"set","text":"Assistant objective"}"#)
             .await
-            .result,
-        llm::ToolResultValue::Error(JsonValue::String("Do not create or replace a goal with this tool. Goal creation and replacement require /goal or the goal dialog; manage status with get/update/report/complete/stop.".into()))
+            .output
+            .is_none()
+    );
+    assert_eq!(
+        autonomy.snapshot(&h.context().session_id).unwrap(),
+        retained
     );
     let key = tuple_key(&[KeyPart::String(h.context().session_id.as_lossless())]);
     h.fixture
@@ -1278,16 +1343,39 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     assert_eq!(
         h.call("goal", r#"{"action":"update"}"#).await.result,
         llm::ToolResultValue::Error(JsonValue::String(
-            "No existing goal to update. Create a goal through /goal.".into()
+            "No existing goal to update. Use set only for an explicit user request.".into()
         ))
     );
-    autonomy
-        .set_goal(
-            &h.context().session_id,
-            Goal::new("User objective", Some("User request"), Some(2)),
-        )
-        .await
-        .unwrap();
+    let session = h.context().session_id;
+    let before = autonomy.snapshot(&session).unwrap();
+    let set = r#"{"action":"set","text":"User objective","maxNoProgress":2}"#;
+    h.fixture.deny("goal", "set");
+    assert!(h.call("goal", set).await.output.is_none());
+    h.fixture.authority.rules.lock().unwrap().pop();
+    for invalid in [
+        r#"{"action":"set"}"#,
+        r#"{"action":"set","text":" "}"#,
+        r#"{"action":"set","text":"Bad","maxNoProgress":0}"#,
+        r#"{"action":"set","text":"Bad","sessionID":"ses_other"}"#,
+    ] {
+        assert!(h.call("goal", invalid).await.output.is_none());
+    }
+    assert_eq!(autonomy.snapshot(&session).unwrap(), before);
+    let created = h.call("goal", set).await;
+    assert!(created.output.is_some(), "{:?}", created.result);
+    let read = h.call("goal", r#"{"action":"get"}"#).await;
+    assert_eq!(get(output(&created), "goal"), get(output(&read), "goal"));
+    let after = autonomy.snapshot(&session).unwrap();
+    assert_eq!(after.sequence, before.sequence + 1);
+    let goal = after.state.goal.as_ref().unwrap();
+    assert_eq!(goal.text.as_str(), Some("User objective"));
+    assert_eq!(goal.raw_text.as_ref(), Some(&goal.text));
+    assert!(goal.is_active() && goal.accepted.is_some());
+    assert!(after.state.goal_request.is_none());
+    assert!(h.store.pending_list(&session).unwrap().is_empty());
+    assert!(!h.execution.coordinator.is_active(&session));
+    assert!(h.call("goal", set).await.output.is_none());
+    assert_eq!(autonomy.snapshot(&session).unwrap(), after);
     let original = autonomy.get(&h.context().session_id).unwrap();
     h.call(
         "goal",
@@ -1370,6 +1458,9 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
             .status,
         autonomy::GoalStatus::Stopped
     );
+    let stopped = autonomy.snapshot(&session).unwrap();
+    assert!(h.call("goal", set).await.output.is_none());
+    assert_eq!(autonomy.snapshot(&session).unwrap(), stopped);
     h.close().await;
 }
 
@@ -1399,14 +1490,24 @@ async fn questions_use_real_forms_tool_ownership_and_recommended_options_with_th
     let input = r#"{"questions":[{"header":"Plan","question":"Which plan?","options":[{"label":"Fast (Recommended)","description":"Deploy together"},{"label":"Careful","description":"Roll out gradually"}]},{"header":"Env","question":"Which environment?","multiple":true,"options":[{"label":"Dev (Recommended)","description":"Development"},{"label":"Prod","description":"Production"}]}]}"#;
     modes::answers(&autonomy, &h.context().session_id, modes::auto(true)).await;
     let result = h.call("question", input).await;
-    assert_eq!(get(output(&result), "automatic"), &JsonValue::Bool(true));
+    let replied = {
+        let events = h.fixture.authority.events.lock().unwrap();
+        let reply = events
+            .iter()
+            .find(|event| event.type_ == "form.replied")
+            .unwrap();
+        form::RepliedData::decode(&reply.data).unwrap()
+    };
+    assert_eq!(replied.session_id, *h.context().session_id.as_lossless());
+    assert!(h.forms.answered_automatically(&replied.id).unwrap());
+    assert_eq!(
+        output(&result),
+        &parse_json(r#"{"answers":[["Fast (Recommended)"],["Dev (Recommended)"]]}"#).unwrap()
+    );
     assert!(
         matches!(&result.result, llm::ToolResultValue::Text(JsonValue::String(text)) if text.to_utf8().unwrap().contains("Questions answered:"))
     );
-    assert_eq!(
-        get(output(&result), "answers"),
-        &parse_json(r#"[["Fast (Recommended)"],["Dev (Recommended)"]]"#).unwrap()
-    );
+
     modes::answers(&autonomy, &h.context().session_id, modes::auto(false)).await;
     autonomy
         .set_goal(
@@ -1856,11 +1957,20 @@ async fn parent_send_reactivates_terminal_child_retries_idempotently_and_control
     within(h.execution.coordinator.run(&id)).await.unwrap();
     assert!(h.call("subagent_control", &send).await.output.is_some());
     assert!(h.store.pending_list(&id).unwrap().is_empty());
-    assert!(
-        h.call("subagent_control", r#"{"action":"list"}"#)
-            .await
-            .output
-            .is_some()
+    h.store
+        .change(&id, ycoding_core::session::lifecycle::Change::Pin)
+        .await
+        .unwrap();
+    let pinned = h.store.get(&id).unwrap().unwrap().time.pinned.unwrap();
+    let listed = h.call("subagent_control", r#"{"action":"list"}"#).await;
+    let JsonValue::Array(tasks) = get(output(&listed), "tasks") else {
+        panic!("missing tasks")
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(get(&tasks[0], "sessionID"), &id.encode());
+    assert_eq!(
+        get(&tasks[0], "pinnedAt"),
+        &JsonValue::Number(pinned.epoch_millis() as f64)
     );
     h.close().await;
 }
@@ -2107,7 +2217,8 @@ async fn decision_real_model_returns_typed_confidence_no_tools_and_accounts_usag
         let seen = h.server.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         let serialized = ycoding_schema::stringify_json(&seen[0]);
-        assert!(serialized.contains("uncalibrated"));
+        assert!(serialized.contains("finite self-reported estimate"));
+        assert!(serialized.contains("not a calibrated probability"));
         assert!(serialized.contains("alternatives"));
         assert_eq!(
             get(get(get(&seen[0], "text"), "format"), "type"),
@@ -2639,6 +2750,8 @@ async fn pre_cancelled_session_tools_perform_no_service_effects() {
         ("task_complete", "{}"),
         ("todowrite", r#"{"todos":[]}"#),
         ("goal", r#"{"action":"get"}"#),
+        ("goal", r#"{"action":"set","text":"Cancelled"}"#),
+        ("session_control", r#"{"action":"pin"}"#),
         (
             "question",
             r#"{"questions":[{"question":"Continue?","header":"Review","options":[]}]}"#,
@@ -3881,7 +3994,7 @@ async fn helper_model_resolution_cancels_decision_title_image_and_generate_befor
         ).await.unwrap();
         let models = Arc::new(Models {
             standalone: None,
-            models: h.models.models.clone(),
+            models: h.responses_models.clone(),
             credentials: h.models.credentials.clone(),
             auth: ycoding_core::resources::auth::Preparation {
                 clients: BTreeMap::from([(
@@ -4452,4 +4565,90 @@ fn set_call(context: &mut ycoding_core::tools::context::Context, call: &str) {
         },
     );
     context.invocation_id = call.into();
+}
+
+#[compio::test]
+async fn session_control_reads_and_changes_only_current_metadata() {
+    let h = Harness::new(TitleMode::Local, "{}").await;
+    let id = h.context().session_id;
+    let first = h.call("session_control", r#"{"action":"get"}"#).await;
+    assert!(first.output.is_some(), "{:?}", first.result);
+    assert_eq!(text(get(output(&first), "sessionID")), "ses_tool");
+    assert_eq!(text(get(output(&first), "title")), "authority");
+    assert_eq!(
+        text(get(get(output(&first), "model"), "id")),
+        "gpt-reasoning"
+    );
+    let readback = output(&first);
+    for (key, mode) in [
+        ("permissions", "auto"),
+        ("guardrails", "auto"),
+        ("answers", "manual"),
+        ("execution", "sandboxed"),
+    ] {
+        assert_eq!(text(get(readback, key)), mode);
+    }
+    for key in ["defer", "archived", "suspended", "revert"] {
+        assert_eq!(get(readback, key), &JsonValue::Bool(false));
+    }
+    assert_eq!(get(readback, "pendingInput"), &JsonValue::Bool(false));
+    assert_eq!(get(readback, "openReviews"), &JsonValue::Number(0.0));
+    let snapshot = autonomy::Service::new(h.fixture.authority.store.client())
+        .snapshot(&id)
+        .unwrap();
+    for key in [
+        "goal",
+        "profileBinding",
+        "credentialID",
+        "permissionCeiling",
+    ] {
+        assert!(!ycoding_schema::stringify_json(readback).contains(key));
+    }
+    let rename = r#"{"action":"rename","expectedTitle":"authority","title":"Deliver parser"}"#;
+    h.fixture.deny("session_control", "rename");
+    assert!(h.call("session_control", rename).await.output.is_none());
+    h.fixture.authority.rules.lock().unwrap().pop();
+    for invalid in [
+        r#"{"action":"rename","expectedTitle":"authority","title":" "}"#,
+        r#"{"action":"pin","sessionID":"ses_other"}"#,
+        r#"{"action":"rename","title":"Bad"}"#,
+        r#"{"action":"autonomy","permissions":"auto"}"#,
+    ] {
+        assert!(h.call("session_control", invalid).await.output.is_none());
+    }
+    assert!(
+        !h.registry
+            .materialize_external(&[])
+            .definitions
+            .iter()
+            .any(|tool| matches!(tool.name.as_str(), Some("goal" | "session_control")))
+    );
+    let changed = h.call("session_control", rename).await;
+    assert_eq!(text(get(output(&changed), "title")), "Deliver parser");
+    assert!(h.call("session_control", rename).await.output.is_none());
+    for (action, pinned) in [("pin", true), ("unpin", false)] {
+        let result = h
+            .call("session_control", &format!(r#"{{"action":"{action}"}}"#))
+            .await;
+        assert_eq!(get(output(&result), "pinned"), &JsonValue::Bool(pinned));
+        assert_eq!(
+            h.store.get(&id).unwrap().unwrap().time.pinned.is_some(),
+            pinned
+        );
+    }
+    let input = r#"{"todos":[{"content":"Verify","status":"pending","priority":"high"}]}"#;
+    assert!(h.call("todowrite", input).await.output.is_some());
+    let todos = h.call("session_control", r#"{"action":"todos"}"#).await;
+    assert_eq!(
+        get(output(&todos), "todos"),
+        get(&parse_json(input).unwrap(), "todos")
+    );
+    assert!(h.store.pending_list(&id).unwrap().is_empty());
+    assert_eq!(
+        autonomy::Service::new(h.fixture.authority.store.client())
+            .snapshot(&id)
+            .unwrap(),
+        snapshot
+    );
+    h.close().await;
 }

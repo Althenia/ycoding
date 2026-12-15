@@ -62,7 +62,14 @@ fn goal_set(goal: v5::session_autonomy_set_value1_goal::Kind) -> v5::session_aut
 #[compio::test]
 async fn autonomy_get_and_set_round_trip_the_durable_state() {
     bounded(async {
-        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut settings = services(LocalAuth::disabled(), true);
+        let core = settings.core.as_mut().unwrap();
+        let configuration = core.global_configuration.clone().unwrap();
+        core.configuration = Some(std::sync::Arc::new(move |info| {
+            assert_eq!(info.directory.as_lossless().as_str(), Some("/project"));
+            Ok(configuration.clone())
+        }));
+        let server = start(settings, standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let scope = || session_scope("ses_auto");
         let id = session::Id::new("ses_auto").unwrap();

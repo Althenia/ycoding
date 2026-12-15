@@ -1,3 +1,4 @@
+mod connector_status_support;
 mod support;
 
 use std::time::Duration;
@@ -9,7 +10,7 @@ use ycoding_core::{
     session::review::{FingerprintInput, OpenInput, fingerprint},
     tools::policy::{Effect, questions::Admission},
     ycoding_schema::{
-        DomainDecode, JsonValue, parse_json, question, session, session_id::SessionId,
+        DomainDecode, JsonValue, form, parse_json, question, session, session_id::SessionId,
     },
     ycoding_store::session::{NewEvent, SessionTable},
 };
@@ -120,6 +121,87 @@ fn review_input(session: &str, request: &str) -> OpenInput {
         conversion: false,
         created: 10,
     }
+}
+
+#[compio::test]
+async fn reviewer_brief_lists_only_unresolved_live_input_and_keeps_deferred_answers_in_review() {
+    use ycoding_core::session::autonomy::{DecisionChange, DecisionMode};
+    let owner = "ses_dl_brief";
+    let id = SessionId::new(owner).unwrap();
+    world().core.sessions.create(NewEvent {
+        id: "evt_create_dl_brief".into(),
+        aggregate_id: owner.into(),
+        created: 5,
+        type_: "session.created.2".into(),
+        data: parse_json(r#"{"sessionID":"ses_dl_brief","projectID":"prj_one","location":{"directory":"/project"},"title":"Reviewer brief","created":5}"#).unwrap(),
+    }).await.unwrap();
+    let (_server, mut client) = open().await;
+    world()
+        .core
+        .autonomy
+        .set_decisions(
+            &id,
+            DecisionChange::new(None, None, Some(DecisionMode::Auto)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, services) = world().core.locations.session(&id).unwrap();
+    let brief = |name: &str, default: &str| {
+        form::Info::decode(&parse_json(&format!(r#"{{"id":"{name}","sessionID":"ses_dl_brief","title":"Reviewer brief","metadata":{{"kind":"question"}},"fields":[{{"key":"q0","type":"string","required":true,"options":[{{"value":"Implement brief","label":"Implement brief"}},{{"value":"Context only","label":"Context only"}}]{default}}}]}}"#)).unwrap()).unwrap()
+    };
+    let resolved = services
+        .forms
+        .ask(brief("frm_dl_resolved", r#", "default":"Context only""#))
+        .unwrap();
+    assert!(matches!(resolved.await.unwrap(), form::State::Answered(_)));
+    assert!(ids(&list(&mut client).await, FORM, owner).is_empty());
+    let wait = services.forms.ask(brief("frm_dl_brief", "")).unwrap();
+    let items = list(&mut client).await;
+    assert_eq!(ids(&items, FORM, owner), ["frm_dl_brief"]);
+    let live = items
+        .iter()
+        .find(|item| units(&item.id) == "frm_dl_brief")
+        .unwrap();
+    assert_eq!(
+        labels(live),
+        [
+            "Implement brief",
+            "Context only",
+            "Reply (replace answer values)",
+            "Cancel"
+        ]
+    );
+    assert_eq!(
+        argv(&live.decide.items[1]).last().unwrap(),
+        r#"{"answer":{"q0":"Context only"}}"#
+    );
+    let set = |kind| v5::SessionAutonomySetRequest {
+        params: v5::SessionAutonomySetRequestParams {
+            session_id: text(owner),
+        },
+        payload: v5::SessionAutonomySet { kind: Some(kind) },
+    };
+    for defer in [true, false] {
+        let _: v5::SessionAutonomySetResult = ask(
+            &mut client,
+            "session.autonomy.set",
+            session_scope(owner),
+            set(v5::session_autonomy_set::Kind::Value3(
+                v5::SessionAutonomySetValue3 { defer },
+            )),
+        )
+        .await;
+        let items = list(&mut client).await;
+        assert!(ids(&items, FORM, owner).is_empty());
+        assert_eq!(ids(&items, REVIEW, owner).len(), 1);
+    }
+    let form::State::Deferred { item_id } = wait.await.unwrap() else {
+        panic!("unresolved form was not deferred")
+    };
+    assert_eq!(
+        ids(&list(&mut client).await, REVIEW, owner),
+        [item_id.as_lossless().as_str().unwrap()]
+    );
 }
 
 #[compio::test]
@@ -242,7 +324,7 @@ async fn a_cold_session_in_an_unbuildable_location_lists_its_durable_review_and_
         insert_session("ses_dl_unbuildable", "/definitely/missing/dl-cold", None).await;
         insert_archived("ses_dl_archived", "/loc/dl-archived").await;
         let (_server, mut client) = open().await;
-        world()
+        let permission = world()
             .core
             .reviews
             .open(review_input("ses_dl_unbuildable", "per_cold_unbuildable"))
@@ -269,16 +351,23 @@ async fn a_cold_session_in_an_unbuildable_location_lists_its_durable_review_and_
             .unwrap(),
             ..review_input("ses_dl_unbuildable", "per_cold_unbuildable")
         };
-        world().core.reviews.open(hard).await.unwrap();
+        let legacy = world().core.reviews.open(hard).await.unwrap();
         let items = list(&mut client).await;
         let cold = items
             .iter()
             .filter(|item| item.kind == REVIEW && units(&item.session_id) == "ses_dl_unbuildable")
             .collect::<Vec<_>>();
         assert_eq!(cold.len(), 2);
-        let mut choices = cold.iter().map(|item| labels(item)).collect::<Vec<_>>();
-        choices.sort();
-        assert_eq!(choices, [vec!["once", "always", "reject"], vec!["once", "reject"]]);
+        for (review, kind) in [(&permission, "permission"), (&legacy, "guardrail")] {
+            let id = review.deferral.item_id.as_lossless().as_str().unwrap();
+            let item = cold.iter().find(|item| units(&item.id) == id).unwrap();
+            assert_eq!(labels(item), ["once", "always", "reject"]);
+            for (action, reply) in item.decide.items.iter().zip(["once", "always", "reject"]) {
+                let body = format!(r#"{{"decision":{{"kind":"{kind}","reply":"{reply}"}}}}"#);
+                assert_eq!(argv(action), ["ycoding", "api", "session.review.decide", "--param", "sessionID=ses_dl_unbuildable", "--param", &format!("itemID={id}"), "--data", &body]);
+                assert!(action.template.is_none() && action.hint.is_none());
+            }
+        }
         assert!(ids(&items, REVIEW, "ses_dl_archived").is_empty());
     })
     .await
@@ -355,7 +444,11 @@ fn guardrail_input(session: &str, command: &str) -> Input {
 async fn every_live_kind_carries_its_exact_decide_commands_templates_and_hints() {
     timeout(Duration::from_secs(60), async {
         insert_session("ses_dl_kinds", "/loc/dl-kinds", None).await;
-        let (_server, mut client) = open().await;
+        let core = connector_status_support::with_guardrail(&world().core, &world().store);
+        let mut settings = services(ycoding_runtime::LocalAuth::disabled(), true);
+        settings.core = Some(core.clone());
+        let server = start(settings, ycoding_runtime::standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
         let _: v5::SessionPermissionCreateResult = ask(
             &mut client,
             "session.permission.create",
@@ -363,8 +456,7 @@ async fn every_live_kind_carries_its_exact_decide_commands_templates_and_hints()
             permission("ses_dl_kinds", "edit"),
         )
         .await;
-        let (_, services) = world()
-            .core
+        let (_, services) = core
             .locations
             .session(&SessionId::new("ses_dl_kinds").unwrap())
             .unwrap();
@@ -385,18 +477,27 @@ async fn every_live_kind_carries_its_exact_decide_commands_templates_and_hints()
             .assert(guardrail_input("ses_dl_kinds", "touch /other/file"))
             .unwrap();
         assert_eq!(ordinary.effect, Effect::Ask);
+        assert_eq!(
+            ordinary.request.as_ref().unwrap().rule_ids,
+            ["test.touch".into()]
+        );
         let guardrail_id = match ycoding_core::ycoding_schema::DomainEncode::encode(
             &ordinary.request.as_ref().unwrap().id,
         ) {
             JsonValue::String(id) => id.to_utf8().unwrap(),
             _ => panic!("a guardrail request id encodes as text"),
         };
-        let hard = services
+        let removal = services
             .guardrails
             .assert(guardrail_input("ses_dl_kinds", "rm -rf ~/notes"))
             .unwrap();
-        let hard_id = match ycoding_core::ycoding_schema::DomainEncode::encode(
-            &hard.request.as_ref().unwrap().id,
+        assert_eq!(removal.effect, Effect::Ask);
+        assert_eq!(
+            removal.request.as_ref().unwrap().rule_ids,
+            ["test.review".into()]
+        );
+        let removal_id = match ycoding_core::ycoding_schema::DomainEncode::encode(
+            &removal.request.as_ref().unwrap().id,
         ) {
             JsonValue::String(id) => id.to_utf8().unwrap(),
             _ => panic!("a guardrail request id encodes as text"),
@@ -428,20 +529,35 @@ async fn every_live_kind_carries_its_exact_decide_commands_templates_and_hints()
         );
         assert_eq!(argv(reply).last().unwrap(), r#"{"reply":"once"}"#);
         assert!(reply.template.is_none() && reply.hint.is_none());
-        let guardrail_item = items
-            .iter()
-            .find(|item| item.kind == GUARDRAIL && units(&item.id) == guardrail_id)
-            .unwrap();
-        assert_eq!(labels(guardrail_item), ["once", "always", "reject"]);
-        let hard_item = items
-            .iter()
-            .find(|item| item.kind == GUARDRAIL && units(&item.id) == hard_id)
-            .unwrap();
-        assert_eq!(labels(hard_item), ["once", "reject"]);
         assert_eq!(
-            argv(&hard_item.decide.items[1]).last().unwrap(),
-            r#"{"reply":"reject"}"#
+            ids(&items, GUARDRAIL, "ses_dl_kinds"),
+            [guardrail_id.clone(), removal_id.clone()]
         );
+        for id in [guardrail_id, removal_id] {
+            let item = items
+                .iter()
+                .find(|item| item.kind == GUARDRAIL && units(&item.id) == id)
+                .unwrap();
+            assert_eq!(labels(item), ["once", "always", "reject"]);
+            for (action, reply) in item.decide.items.iter().zip(["once", "always", "reject"]) {
+                let body = format!(r#"{{"reply":"{reply}"}}"#);
+                assert_eq!(
+                    argv(action),
+                    [
+                        "ycoding",
+                        "api",
+                        "session.guardrail.request.reply",
+                        "--param",
+                        "sessionID=ses_dl_kinds",
+                        "--param",
+                        &format!("requestID={id}"),
+                        "--data",
+                        &body
+                    ]
+                );
+                assert!(action.template.is_none() && action.hint.is_none());
+            }
+        }
         let escaped = items
             .iter()
             .find(|item| units(&item.id) == "que_dl_lossless")

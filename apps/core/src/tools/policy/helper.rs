@@ -542,12 +542,23 @@ impl Models {
             ),
             None => None,
         };
-        let model = crate::resources::model::from_catalog_model_with_claude(
-            &resolved.info,
-            secret.as_ref(),
-            connection.as_ref(),
-            self.claude.as_ref(),
-        )
+        let model = if let Some(providers) = &self.auth.providers {
+            providers
+                .selected_model(
+                    &resolved.info,
+                    secret.as_ref(),
+                    connection.as_ref(),
+                    self.claude.as_ref(),
+                )
+                .await
+        } else {
+            crate::resources::model::from_catalog_model_with_claude(
+                &resolved.info,
+                secret.as_ref(),
+                connection.as_ref(),
+                self.claude.as_ref(),
+            )
+        }
         .map_err(|error| error.to_string())?;
         Ok(Resolved {
             model,

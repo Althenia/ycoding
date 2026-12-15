@@ -61,7 +61,11 @@ fn open(kind: decision::Kind, mut item: Value, size: (usize, usize)) -> App {
         kind,
         vec![decision::Pending::parse(kind, "ses_design", &item).unwrap()],
     );
-    app.dock_live_decision();
+    if kind == decision::Kind::Review {
+        assert!(app.review_oldest());
+    } else {
+        app.dock_live_decision();
+    }
     assert!(matches!(app.modal, Modal::Decision));
     let _ = size;
     app

@@ -138,6 +138,7 @@ async fn loaded_usage_location(
 async fn resolve(
     invocation: &Invocation,
     query: &v5::ProviderUsageQuery,
+    dashboard: bool,
 ) -> Result<Option<ResolvedQuota>, Failure> {
     if invocation.remote && query.location.is_some() {
         return Err(Failure::Forbidden(
@@ -152,8 +153,10 @@ async fn resolve(
             workspace: location.workspace.clone(),
         });
     let refresh = query.refresh.unwrap_or(false);
-    let Some(location) = (if refresh {
-        invocation.usage_location(requested.as_ref(), true).await?
+    let Some(location) = (if dashboard || refresh {
+        invocation
+            .usage_location(requested.as_ref(), refresh)
+            .await?
     } else {
         loaded_usage_location(invocation, requested.as_ref()).await?
     }) else {
@@ -202,6 +205,7 @@ pub(crate) async fn dashboard(
             location: None,
             refresh: Some(refresh),
         },
+        true,
     )
     .await
     {
@@ -239,7 +243,7 @@ pub async fn get(
     {
         return Err(Failure::Invalid(provider::RETIRED_DIAGNOSTIC.into()));
     }
-    let (location, usage) = resolve(&invocation, &request.query)
+    let (location, usage) = resolve(&invocation, &request.query, false)
         .await?
         .ok_or_else(unavailable)?;
     let usage = usage.ok_or_else(unavailable)?;
@@ -258,7 +262,7 @@ pub async fn list(
     invocation: Invocation,
     request: v5::ProviderUsageListRequest,
 ) -> Result<v5::ProviderUsageListResult, Failure> {
-    let (location, usage) = resolve(&invocation, &request.query)
+    let (location, usage) = resolve(&invocation, &request.query, false)
         .await?
         .ok_or_else(unavailable)?;
     let usage = usage.ok_or_else(unavailable)?;
@@ -296,6 +300,7 @@ pub async fn forecast(
                 }),
             refresh: None,
         },
+        false,
     )
     .await?
     .ok_or_else(unavailable)?;

@@ -1444,6 +1444,16 @@ fn workspace_outcome(
     }
 }
 
+const USAGE_LAG: &str = "The usage consumer is still catching up with the change log.";
+pub(crate) const USAGE_PREPARING: [&str; 6] = [
+    USAGE_LAG,
+    "Usage history is still being added to the change log.",
+    "Usage cells for older records are still being built.",
+    "This Usage report is queued for preparation.",
+    "Usage has not been published yet.",
+    "Usage preparation failed and is retrying.",
+];
+
 fn public_usage_unavailable_reason(payload: &Domain) -> Option<&'static str> {
     let Domain::Text(units) = field(payload, "message")? else {
         return None;
@@ -1457,21 +1467,17 @@ fn public_usage_unavailable_reason(payload: &Domain) -> Option<&'static str> {
         .and_then(|rest| rest.strip_suffix(" changes behind the change log"))
         .is_some_and(|count| !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit()))
     {
-        return Some("The usage consumer is still catching up with the change log.");
+        return Some(USAGE_LAG);
     }
-    [
-        "Usage history is still being added to the change log.",
-        "Usage cells for older records are still being built.",
-        "This Usage report is queued for preparation.",
-        "Usage has not been published yet.",
-        "Usage preparation failed and is retrying.",
-        "Usage store is unavailable.",
-        "Usage read worker unavailable.",
-        "Session store unavailable.",
-        "Storage budget exceeded.",
-    ]
-    .into_iter()
-    .find(|public| public.strip_suffix('.') == Some(message.as_str()))
+    USAGE_PREPARING
+        .into_iter()
+        .chain([
+            "Usage store is unavailable.",
+            "Usage read worker unavailable.",
+            "Session store unavailable.",
+            "Storage budget exceeded.",
+        ])
+        .find(|public| public.strip_suffix('.') == Some(message.as_str()))
 }
 
 fn attachment_response(

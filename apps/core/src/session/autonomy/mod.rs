@@ -13,7 +13,7 @@ pub use continuation::{
 pub(crate) use continuation::{prepare_continuation, prepare_failure};
 pub use defaults::{Defaults, DefaultsChange, Refusal};
 pub use defer::Origin;
-pub(crate) use defer::{inbox, release_removed};
+pub(crate) use defer::{inbox, release_removed, root_deferred};
 pub use goal_state::{
     FailureCause, GoalFailure, GoalPhase, GoalRecovery, GoalRework, GoalSupervision, GoalWait,
     InterventionKind, RecoverySeen,

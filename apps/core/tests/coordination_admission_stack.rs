@@ -63,19 +63,21 @@ async fn processing_project_settlement_dispatches_a_dependent_task_on_a_small_st
     fixture.script.release.add_permits(1);
     quiesce(fixture.execution, &alpha).await;
     let completed = subscriber.next().unwrap().expect("predecessor settles");
+    let execution = fixture.execution;
+    let dependent_session = next.clone();
     std::thread::Builder::new()
         .stack_size(384 * 1024)
         .spawn(move || {
-            compio::runtime::Runtime::new()
-                .unwrap()
+            let reactor = compio::runtime::Runtime::new().unwrap();
+            reactor
                 .block_on(runtime.handle(&completed.payload))
+                .unwrap();
+            reactor.block_on(quiesce(execution, &dependent_session));
         })
         .unwrap()
         .join()
-        .unwrap()
         .unwrap();
 
-    quiesce(fixture.execution, &next).await;
     assert_eq!(
         trace(&fixture.sessions, &next),
         ["admitted:msg_dependent", "started", "succeeded"]

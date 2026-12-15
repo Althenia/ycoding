@@ -295,7 +295,7 @@ reject_downgrade() {
 # never create one for a browser that is not installed.
 register_chrome_host() {
   if [ "$operating_system" = darwin ]; then
-    register_chrome_host_profile "$HOME/Library/Application Support/Google Chrome" "$1"
+    register_chrome_host_profile "$HOME/Library/Application Support/Google/Chrome" "$1"
     register_chrome_host_profile "$HOME/Library/Application Support/Chromium" "$1"
   else
     register_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome" "$1"
@@ -328,7 +328,7 @@ register_chrome_host_profile() {
 
 unregister_chrome_host() {
   if [ "$operating_system" = darwin ]; then
-    unregister_chrome_host_profile "$HOME/Library/Application Support/Google Chrome"
+    unregister_chrome_host_profile "$HOME/Library/Application Support/Google/Chrome"
     unregister_chrome_host_profile "$HOME/Library/Application Support/Chromium"
   else
     unregister_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome"

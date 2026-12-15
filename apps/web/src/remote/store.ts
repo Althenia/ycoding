@@ -723,7 +723,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let cancelFormRead: (() => void) | undefined
   let catalogGeneration = 0
   let recoveries = 0
-  const recoveryWaiters = new Set<{ readonly scope: QueryScope; readonly settle: (recovered: boolean) => void }>()
+  const recoveryWaiters = new Set<{ readonly dashboard: boolean; readonly settle: (recovered: boolean) => void }>()
   const catalogReads = new Map<string, Promise<void>>()
   const fileReads = new Map<string, Promise<FileFindResult>>()
   const fileTokens = new Map<string, number>()
@@ -958,11 +958,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return owner.request(operation, request)
     },
     recoveries: () => recoveries,
-    recovered: (scope, since) => {
-      if (!inScope(scope)) return Promise.resolve(false)
-      if (recoveries !== since) return Promise.resolve(true)
+    inventoryRevision: () => container.state.inventoryRevision ?? 0,
+    recovered: (scope, since, signal, dashboard = false) => {
+      if (!inScope(scope) || signal?.aborted) return Promise.resolve(false)
+      if (recoveries + (dashboard ? container.state.inventoryRevision ?? 0 : 0) !== since) return Promise.resolve(true)
       return new Promise((resolve) => {
-        const waiter = { scope, settle: (recovered: boolean) => { recoveryWaiters.delete(waiter); resolve(recovered) } }
+        const cancel = () => waiter.settle(false)
+        const waiter = { dashboard, settle: (recovered: boolean) => {
+          signal?.removeEventListener("abort", cancel)
+          recoveryWaiters.delete(waiter)
+          resolve(recovered)
+        } }
+        signal?.addEventListener("abort", cancel, { once: true })
         recoveryWaiters.add(waiter)
       })
     },
@@ -3424,7 +3431,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       historyRows.clear()
     }
     setState({ activeSessionID: sessionID, selectedSessionInfo: info,
-      view: reopening ? container.state.view : withUnsyncedSendMessages(sessionID, createSessionView(sessionID)), team: retainedTeam,
+      view: reopening && container.state.view
+        ? { ...container.state.view, autonomy: container.state.view.autonomy && { ...container.state.view.autonomy, effectivePending: true } }
+        : withUnsyncedSendMessages(sessionID, createSessionView(sessionID)), team: retainedTeam,
       familyActivity: activityWatching ? sameFamily ? container.state.familyActivity : { rootID, status: "loading", members: [] } : undefined,
       teamCues: sameFamily ? container.state.teamCues : [], todos: reopening ? container.state.todos : undefined,
       history: reopening ? container.state.history : undefined, notice: undefined, live: { sessionID, status: "loading", verified: reopening } })
@@ -4757,6 +4766,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             return kind === "INDEX_NOTICE_USAGE_UPDATED" || kind === "INDEX_NOTICE_QUOTA_PACE"
           })) return
           setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
+          for (const waiter of recoveryWaiters) if (waiter.dashboard) waiter.settle(true)
           invalidateUsage()
         },
         onSessions: () => {

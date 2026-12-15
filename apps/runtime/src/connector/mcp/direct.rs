@@ -352,6 +352,47 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn autonomy_discovery_matches_the_authorized_domain_in_both_catalogs() {
+        let direct = definitions()
+            .into_iter()
+            .find(|tool| tool.name.as_str() == Some("session_autonomy_set"))
+            .unwrap();
+        let relay = catalog::spec("session_autonomy_set").unwrap();
+        assert_eq!(direct.description.as_str(), Some(relay.description));
+        for schema in [&direct.input_schema, &relay.schema] {
+            let encoded = ycoding_core::ycoding_schema::stringify_json(schema);
+            for option in [
+                "permissions",
+                "guardrails",
+                "answers",
+                "manual",
+                "approve_for_me",
+                "auto",
+                "defer",
+                "execution",
+                "sandboxed",
+                "full_access",
+            ] {
+                assert!(
+                    encoded.contains(&format!("\"{option}\"")),
+                    "missing option {option}: {encoded}"
+                );
+                assert!(
+                    relay.description.contains(option),
+                    "missing guidance for {option}"
+                );
+            }
+            assert!(!encoded.contains("sleep"));
+        }
+        assert!(!relay.description.contains("sleep"));
+        assert!(relay.description.contains("only what the user authorized"));
+        assert!(
+            matches!(get(&direct.input_schema,"required"), Some(JsonValue::Array(names)) if names.contains(&string("requestID")))
+        );
+        assert!(!ycoding_core::ycoding_schema::stringify_json(&relay.schema).contains("requestID"));
+    }
+
+    #[test]
     fn direct_catalog_keeps_machine_status_controls() {
         let names = definitions()
             .into_iter()

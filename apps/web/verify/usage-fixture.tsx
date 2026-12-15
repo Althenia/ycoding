@@ -8,6 +8,7 @@ import { UsagePage } from "../src/remote/ui/usage"
 import { type UsageProvider, type UsageReportInput, type UsageReportRow } from "../src/remote/ui/usage-model"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
+import "../src/ui/button.css"
 
 const params = new URLSearchParams(location.search)
 const staged = location.pathname.endsWith("/usage-staged-fixture.html")
@@ -219,7 +220,7 @@ const forecastSnapshot = () => {
   return { asOf, localScope: "backend", ...(forecastMode === "rates-absent" ? {} : { localRates: observedQuota ? [observedRate, ...localRates] : states ? localRates : [] }), ...(forecastMode === "quotas-absent" ? {} : { quotas }) }
 }
 
-type Plan = { readonly hold?: boolean; readonly quota?: "ready" | "preparing" | "error" | "provider-error"; readonly fail?: boolean; readonly prepareQuota?: boolean; readonly dashboardPreparing?: boolean; readonly label?: string }
+type Plan = { readonly hold?: boolean; readonly quota?: "ready" | "preparing" | "error" | "provider-error" | "empty"; readonly fail?: boolean; readonly unknown?: boolean; readonly backfilling?: boolean; readonly omitMonthly?: boolean; readonly prepareQuota?: boolean; readonly dashboardPreparing?: boolean; readonly label?: string }
 const plans: Plan[] = params.has("hold-first") ? [{ hold: true }] : []
 const holds = new Map<number, () => void>()
 const log: { n: number; at: number; refresh: boolean; slots: string[]; input: DashboardRequest; settledAt?: number; plan: Plan; deviceID: string }[] = []
@@ -255,6 +256,7 @@ const answer = async (deviceID: string, operation: string, request?: RemoteTrans
     if (plan.prepareQuota) quotaPublications.set(deviceID, "preparing")
     if (plan.hold) await new Promise<void>((resolve) => { holds.set(entry.n, resolve) })
     entry.settledAt = performance.now()
+    if (plan.unknown) return unknown
     if (plan.fail) return failure("internal_error", "Synthetic usage failure.")
     if (plan.dashboardPreparing) return ok({ status: "preparing" })
     quotaDemand.push({ request: entry.n, kind: refresh ? "prepare" : "lookup" })
@@ -274,9 +276,10 @@ const answer = async (deviceID: string, operation: string, request?: RemoteTrans
     }
     return ok({
       status: "ready", asOf: Date.now(), revision: `staged-${deviceID}-${log.findLast((item) => item.deviceID === deviceID && item.refresh && item.slots.length === 3)?.n ?? 0}`, summary: { logical: 980, physical: 1084, helpers: 0, continued: 0, fallback: 0, tokens, cost: 104.32 },
-      live: liveSnapshot(), quota: quota === "error" ? { status: "error", message: "Provider quotas are unavailable right now." }
+      backfilling: plan.backfilling, live: liveSnapshot(), quota: quota === "error" ? { status: "error", message: "Provider quotas are unavailable right now." }
+        : quota === "empty" ? { status: "ready", providers: [], forecast: { asOf: Date.now(), localScope: "backend", localRates: [], quotas: [] } }
         : quota === "preparing" ? { status: "preparing" } : { status: "ready", providers: snapshots, forecast: forecastSnapshot() },
-      ...(input?.daily ? { daily: namedReport(input.daily) } : {}), ...(input?.monthly ? { monthly: namedReport(input.monthly) } : {}), ...(input?.breakdown ? { breakdown: namedReport(input.breakdown) } : {}),
+      ...(input?.daily ? { daily: namedReport(input.daily) } : {}), ...(input?.monthly && !plan.omitMonthly ? { monthly: namedReport(input.monthly) } : {}), ...(input?.breakdown ? { breakdown: namedReport(input.breakdown) } : {}),
     })
   }
   if (refreshCycle && refresh && requests.length > 0 && !pendingReload) beginReload()
@@ -393,6 +396,7 @@ if (staged) Object.assign(window, {
     deviceHandlers.get(deviceID)?.onSessions?.()
   },
   stageInventoryInvalidated: (deviceID = "dev_fixture") => deviceHandlers.get(deviceID)?.onSessions?.(),
+  stageUsagePublished: (deviceID = "dev_fixture") => deviceHandlers.get(deviceID)?.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED" }]),
   stageNext: (plan: Plan) => { plans.push(plan) },
   stageRelease: (request = holds.keys().next().value) => {
     if (request === undefined) throw new Error("No held dashboard reply")

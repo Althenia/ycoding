@@ -1,8 +1,6 @@
+mod connector_support;
 mod remote_derived_support;
 mod support;
-mod connector_support {
-    pub const WAIT: std::time::Duration = super::support::WAIT;
-}
 
 use prost::{Message, Name};
 use remote_derived_support::{Fixture, world};
@@ -264,6 +262,352 @@ async fn open(fixture: &Fixture) -> (ycoding_runtime::Server, Client) {
     .await;
     let client = Client::open(server.address(), &[]).await.unwrap();
     (server, client)
+}
+
+#[cfg(unix)]
+mod live_decision {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::{
+        exec::timeout, remote::Device, session::autonomy,
+        tools::builtin::antigravity::CatalogSource, tools::context::policy::LeafPolicy,
+    };
+    use ycoding_protocol::connection::Budgets;
+    use ycoding_runtime::connector::{Connector, Control, Settings, State};
+
+    async fn preflight() -> Fixture {
+        let mut f = fixture("http://127.0.0.1:1").await;
+        let executable = f.path.join("agy");
+        std::fs::write(
+            &executable,
+            include_str!("../../core/tests/fixtures/antigravity/acp.sh"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, location) = world().core.locations.session(&sid(&f.root)).unwrap();
+        let host = runner::AntigravityHost::new(
+            CatalogSource::new(Some(executable.clone()), Some(f.path.clone())),
+            Some(executable),
+            LeafPolicy {
+                permissions: location.permissions.clone(),
+                guardrails: location.guardrails.clone(),
+            },
+            autonomy::Service::new(world().store.clone()),
+        );
+        let mut session = f.catalogs.session.take().unwrap();
+        session.runner = session.runner.with_antigravity(host);
+        f.catalogs.session = Some(session);
+        remote_derived_support::message(
+            &f.root,
+            "prior",
+            "user",
+            2,
+            r#"{"text":"Completed prompt","time":{"created":2,"consumed":2}}"#,
+        )
+        .await;
+        remote_derived_support::settle_views().await;
+        f
+    }
+
+    fn switch(id: &str, provider: &str, model: &str) -> Vec<u8> {
+        v5::SessionSwitchModelRequest {
+            params: v5::SessionSwitchModelRequestParams {
+                session_id: text(id),
+            },
+            payload: v5::SessionSwitchModelRequestPayload {
+                model: v5::ModelRef {
+                    provider_id: text(provider),
+                    id: text(model),
+                    profile: None,
+                    variant: (provider == "antigravity").then(|| text("low")),
+                },
+            },
+        }
+        .encode_to_vec()
+    }
+
+    async fn pending_shell(id: &str) -> v5::LosslessString {
+        let session = sid(id);
+        let (_, location) = world().core.locations.session(&session).unwrap();
+        timeout(support::WAIT, async {
+            loop {
+                let requests = location.permissions.for_session(&session);
+                if let [request] = requests.as_slice() {
+                    assert_eq!(request.action.as_str(), Some("shell"));
+                    let resource = request.resources[0].as_str().unwrap();
+                    assert!(
+                        resource
+                            .split_whitespace()
+                            .next()
+                            .unwrap()
+                            .ends_with("/agy")
+                    );
+                    return text(request.id.as_lossless().as_str().unwrap());
+                }
+                ycoding_core::exec::yield_now().await;
+            }
+        })
+        .await
+        .expect("switch did not reach the permission owner")
+    }
+
+    fn finished(id: &str) {
+        let session = sid(id);
+        let (_, location) = world().core.locations.session(&session).unwrap();
+        assert!(location.permissions.for_session(&session).is_empty());
+        let model = world()
+            .core
+            .sessions
+            .get(&session)
+            .unwrap()
+            .unwrap()
+            .model
+            .unwrap();
+        assert_eq!(model.id.as_str(), Some("large"));
+    }
+
+    fn reply(id: &str, request_id: v5::LosslessString, choice: v5::PermissionReply) -> Vec<u8> {
+        v5::SessionPermissionReplyRequest {
+            params: v5::SessionPermissionReplyRequestParams {
+                session_id: text(id),
+                request_id,
+            },
+            payload: v5::SessionPermissionReplyRequestPayload {
+                reply: choice as i32,
+                message: None,
+            },
+        }
+        .encode_to_vec()
+    }
+
+    #[compio::test]
+    async fn preflight_approvals_release_only_the_selected_action_and_scope() {
+        use ycoding_core::tools::policy::Effect;
+        for (choice, expected) in [
+            (v5::PermissionReply::Once, Effect::Ask),
+            (v5::PermissionReply::Always, Effect::Allow),
+        ] {
+            let f = preflight().await;
+            let id = &f.root;
+            let (server, mut client) = open(&f).await;
+            let switch_id = client
+                .send(
+                    "session.switchModel",
+                    scope(id),
+                    switch(id, "antigravity", "gemini-4-neon"),
+                )
+                .await;
+            let grant = pending_shell(id).await;
+            let launches = f.path.join("launches");
+            let session = sid(id);
+            let (_, location) = world().core.locations.session(&session).unwrap();
+            let permission = location.permissions.for_session(&session).pop().unwrap();
+            assert_eq!(permission.resources.len(), 1);
+            let resource = &permission.resources[0];
+            assert!(
+                resource
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{} --settings ", f.path.join("agy").display()))
+            );
+            assert_eq!(std::fs::read_to_string(&launches).unwrap(), "launched\n");
+            let payload = reply(id, grant.clone(), choice);
+            let _: v5::SessionPermissionReplyResult = support::success(
+                client
+                    .call("session.permission.reply", scope(id), payload.clone())
+                    .await,
+            );
+            let _: v5::SessionSwitchModelResult = support::success(client.settle(&switch_id).await);
+            assert_eq!(
+                support::rejected(
+                    client
+                        .call("session.permission.reply", scope(id), payload)
+                        .await
+                )
+                .type_name,
+                v5::PermissionNotFoundError::full_name()
+            );
+            let effect = |action: &str, path: &str| {
+                location
+                    .permissions
+                    .evaluate_effective(
+                        &session,
+                        Some(&"build".into()),
+                        &action.into(),
+                        &path.into(),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(effect("shell", resource.as_str().unwrap()), expected);
+            assert_eq!(
+                effect("shell", f.path.join("other").to_str().unwrap()),
+                Effect::Ask
+            );
+            assert_eq!(
+                effect("sandbox_escalation", f.path.join("agy").to_str().unwrap()),
+                Effect::Ask
+            );
+            assert!(location.permissions.for_session(&session).is_empty());
+            assert_eq!(
+                std::fs::read_to_string(launches).unwrap(),
+                "launched\nlaunched\n"
+            );
+            drop(client);
+            server.shutdown().await.unwrap();
+            f.close().await;
+        }
+    }
+
+    #[compio::test]
+    async fn local_rejection_unblocks_preflight_before_the_next_ordinary_write() {
+        let f = preflight().await;
+        let id = &f.root;
+        let (server, mut client) = open(&f).await;
+        let first = client
+            .send(
+                "session.switchModel",
+                scope(id),
+                switch(id, "antigravity", "gemini-4-neon"),
+            )
+            .await;
+        let request_id = pending_shell(id).await;
+        let next = client
+            .send(
+                "session.switchModel",
+                scope(id),
+                switch(id, "fixture", "large"),
+            )
+            .await;
+        let reject = |request_id| {
+            v5::SessionPermissionRejectRequest {
+                params: v5::SessionPermissionRejectRequestParams {
+                    session_id: text(id),
+                    request_id,
+                },
+                payload: Default::default(),
+            }
+            .encode_to_vec()
+        };
+        let decision = client
+            .send(
+                "session.permission.reject",
+                scope(id),
+                reject(request_id.clone()),
+            )
+            .await;
+        let _: v5::SessionPermissionRejectResult = support::success(
+            timeout(support::WAIT, client.settle(&decision))
+                .await
+                .expect("decision queued behind its own switch"),
+        );
+        let (refused, first_ordinal) = client.settle_held(&first).await;
+        assert_eq!(
+            support::rejected(refused).type_name,
+            v5::InvalidRequestError::full_name()
+        );
+        let (selected, next_ordinal) = client.settle_held(&next).await;
+        let _: v5::SessionSwitchModelResult = support::success(selected);
+        assert!(first_ordinal < next_ordinal);
+        assert_eq!(
+            support::rejected(
+                client
+                    .call("session.permission.reject", scope(id), reject(request_id))
+                    .await
+            )
+            .type_name,
+            v5::PermissionNotFoundError::full_name()
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.path.join("launches")).unwrap(),
+            "launched\n"
+        );
+        finished(id);
+        drop(client);
+        server.shutdown().await.unwrap();
+        f.close().await;
+    }
+
+    #[compio::test]
+    async fn connector_reply_unblocks_preflight_before_the_next_ordinary_write() {
+        let f = preflight().await;
+        let id = &f.root;
+        let mut relay = connector_support::Relay::start(5, false, Budgets::default()).await;
+        let control = Control::load(
+            Arc::new(remote_derived_support::Saved(false.into())),
+            Device::new(&f.path.join("device")).unwrap(),
+        )
+        .await;
+        let connector = Connector::start(
+            control.clone(),
+            Settings::new(Arc::new(remote_derived_support::Access(relay.origin()))),
+            f.environment(true),
+            Arc::new(ycoding_runtime::standard().unwrap()),
+        )
+        .unwrap();
+        control.set(true).await.unwrap();
+        let opening = relay.opening().await;
+        timeout(
+            support::WAIT,
+            control
+                .observe()
+                .wait_for(|(_, value)| value.state == State::On),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let send = |name, payload| {
+            opening.request(support::operation(name).operation_id, scope(id), payload)
+        };
+        let first = send(
+            "session.switchModel",
+            switch(id, "antigravity", "gemini-4-neon"),
+        )
+        .await;
+        let request_id = pending_shell(id).await;
+        let next = send("session.switchModel", switch(id, "fixture", "large")).await;
+        let reply = reply(id, request_id, v5::PermissionReply::Reject);
+        let decision = send("session.permission.reply", reply).await;
+        let mut expected = std::collections::BTreeMap::from([
+            (first.clone(), v5::InvalidRequestError::full_name()),
+            (next.clone(), v5::SessionSwitchModelResult::full_name()),
+            (decision, v5::SessionPermissionReplyResult::full_name()),
+        ]);
+        timeout(support::WAIT, async {
+            while !expected.is_empty() {
+                let frame = relay
+                    .matching(opening.generation, |frame| {
+                        matches!(frame.body, Some(v5::frame::Body::Result(_)))
+                    })
+                    .await;
+                let Some(v5::frame::Body::Result(result)) = frame.body else {
+                    unreachable!()
+                };
+                let payload = match result.outcome.unwrap() {
+                    v5::result::Outcome::Error(error) if result.request_id == first => error,
+                    v5::result::Outcome::Success(value) if result.request_id != first => value,
+                    _ => panic!("unexpected settlement for {}", result.request_id),
+                };
+                assert_eq!(
+                    expected.remove(&result.request_id).unwrap(),
+                    payload.type_name
+                );
+                if result.request_id == next {
+                    assert!(!expected.contains_key(&first));
+                }
+            }
+        })
+        .await
+        .expect("connector decision queued behind its own switch");
+        assert_eq!(
+            std::fs::read_to_string(f.path.join("launches")).unwrap(),
+            "launched\n"
+        );
+        finished(id);
+        assert_eq!(relay.upgrades(), 1);
+        connector.shutdown().await.unwrap();
+        relay.shutdown().await;
+        f.close().await;
+    }
 }
 
 #[compio::test]

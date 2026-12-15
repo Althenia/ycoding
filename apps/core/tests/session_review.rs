@@ -750,11 +750,8 @@ async fn concurrent_opens_cannot_exceed_the_family_cap() {
 }
 
 #[compio::test]
-async fn auto_deferred_answers_validate_and_withdraw_once_without_human_or_grant_events() {
-    for (payload, answer) in [
-        (FORM, r#"{"plan":"Proceed"}"#),
-        (QUESTIONS, r#"[["Proceed"],["Bounded"]]"#),
-    ] {
+async fn deferred_answers_remain_owned_by_review_across_answer_mode_changes() {
+    for payload in [FORM, QUESTIONS] {
         let f = fixture();
         task(&f.store, CHILD, ROOT, "running", None);
         let autonomy = autonomy::Service::new(f.store.client());
@@ -765,118 +762,40 @@ async fn auto_deferred_answers_validate_and_withdraw_once_without_human_or_grant
             .await
             .unwrap();
         let unrelated = f.reviews.open(form(OTHER)).await.unwrap();
-        assert_eq!(
-            f.reviews
-                .reconcile_answers(&id(CHILD), 20, |_| async {
-                    panic!("Manual cannot dispatch answer evaluation")
-                })
+        for mode in [
+            autonomy::DecisionMode::Auto,
+            autonomy::DecisionMode::Manual,
+            autonomy::DecisionMode::Auto,
+        ] {
+            autonomy
+                .set_decisions(&id(ROOT), answers(mode))
                 .await
-                .unwrap(),
-            0
-        );
-        autonomy
-            .set_decisions(&id(ROOT), answers(autonomy::DecisionMode::Auto))
-            .await
-            .unwrap();
-        assert_eq!(
-            f.reviews
-                .reconcile_answers(&id(CHILD), 20, |_| async {
-                    Some(decode(r#"{"unknown":"invalid"}"#))
-                })
-                .await
-                .unwrap(),
-            0
-        );
-        assert!(pending(&f.store, &item.deferral.item_id).is_none());
-        assert_eq!(
-            f.reviews
-                .reconcile_answers(&id(CHILD), 21, |_| async { Some(decode(answer)) })
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            f.reviews
-                .reconcile_answers(&id(CHILD), 22, |_| async {
-                    panic!("Withdrawn answers cannot be evaluated twice")
-                })
-                .await
-                .unwrap(),
-            0
-        );
-        let admitted = pending(&f.store, &item.deferral.item_id).unwrap();
-        assert_eq!(admitted.type_.as_str(), Some("synthetic"));
-        let metadata = field(&admitted.data, "metadata").unwrap();
-        assert_eq!(field(metadata, "automatic"), Some(&JsonValue::Bool(true)));
-        assert_eq!(string(field(metadata, "via")), "auto-answer");
-        let steer = string(field(&admitted.data, "text"));
-        assert!(
-            steer.contains("Continue with the work that depended on it."),
-            "{steer}"
-        );
-        for retired in ["automatic", "Auto answered", "YOLO"] {
-            assert!(!steer.contains(retired), "{steer}");
+                .unwrap();
+            assert_eq!(
+                f.reviews.reconcile_autonomy(&id(CHILD), 20).await.unwrap(),
+                0
+            );
+            assert_eq!(
+                f.reviews.list(&id(CHILD)).unwrap()[0].deferral.item_id,
+                item.deferral.item_id
+            );
+            assert!(pending(&f.store, &item.deferral.item_id).is_none());
+            assert!(autonomy.get(&id(ROOT)).unwrap().is_deferred());
         }
-        assert!(autonomy.get(&id(ROOT)).unwrap().is_deferred());
-        assert_eq!(events(&f.store, CHILD, "session.input.admitted.1").len(), 1);
-        assert_eq!(
-            events(&f.store, CHILD, "session.review.withdrawn.1").len(),
-            1
-        );
-        assert!(events(&f.store, CHILD, "session.review.decided.1").is_empty());
-        assert_eq!(*f.delivery.woken.lock().unwrap(), vec![id(CHILD)]);
+        for event in [
+            "session.review.decided.1",
+            "session.review.withdrawn.1",
+            "session.input.admitted.1",
+            "session.permission.approved.1",
+        ] {
+            assert!(events(&f.store, CHILD, event).is_empty());
+        }
+        assert!(f.delivery.woken.lock().unwrap().is_empty());
         assert_eq!(
             f.reviews.list(&id(OTHER)).unwrap()[0].deferral.item_id,
             unrelated.deferral.item_id
         );
-        assert!(matches!(
-            f.reviews
-                .decide(decision(
-                    ROOT,
-                    &item,
-                    r#"{"kind":"question","answers":{"plan":"A"}}"#
-                ))
-                .await,
-            Err(Error::Conflict { .. })
-        ));
     }
-}
-
-#[compio::test]
-async fn deferred_auto_answers_reject_authority_revocation_followed_by_restoration() {
-    let f = fixture();
-    task(&f.store, CHILD, ROOT, "running", None);
-    let autonomy = autonomy::Service::new(f.store.client());
-    let item = f.reviews.open(form(CHILD)).await.unwrap();
-    autonomy
-        .set_decisions(&id(ROOT), answers(autonomy::DecisionMode::Auto))
-        .await
-        .unwrap();
-    let changed = autonomy.clone();
-    assert_eq!(
-        f.reviews
-            .reconcile_answers(&id(CHILD), 20, move |_| {
-                let changed = changed.clone();
-                async move {
-                    changed
-                        .set_decisions(&id(ROOT), answers(autonomy::DecisionMode::Manual))
-                        .await
-                        .unwrap();
-                    changed
-                        .set_decisions(&id(ROOT), answers(autonomy::DecisionMode::Auto))
-                        .await
-                        .unwrap();
-                    Some(decode(r#"{"plan":"Proceed"}"#))
-                }
-            })
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(pending(&f.store, &item.deferral.item_id).is_none());
-    assert_eq!(f.reviews.list(&id(CHILD)).unwrap().len(), 1);
-    assert!(events(&f.store, CHILD, "session.review.withdrawn.1").is_empty());
-    assert!(f.delivery.woken.lock().unwrap().is_empty());
 }
 
 #[compio::test]

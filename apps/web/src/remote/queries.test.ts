@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, jest, test } from "bun:test"
 import { QueryObserver } from "@tanstack/solid-query"
 import type { RemoteUsageDashboard, RemoteUsageGroup } from "@ycoding-ai/remote"
 import { createRemoteQueries, createRemoteQueryClient, keepAwakeState, remoteKeys, usageRead, type QueryScope, type RemoteLink } from "./queries"
@@ -495,6 +495,76 @@ describe("usage dashboard staging", () => {
   const monthly = usageStageReportKey("monthly", input.monthly)
   const breakdown = usageStageReportKey("breakdown", input.breakdown)
 
+  test("a filter replacing a cold entry also settles the still missing overview and quota", async () => {
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const { queries, snapshot, calls } = dashboard((n) => n === 1 ? held.promise : answer(ready))
+    const entry = queries.loadUsageDashboard(scope, input, "entry")
+    const selected = { ...input, breakdown: { ...input.breakdown, sort: "tokens" } } as const
+    queries.selectUsageDashboardInput(scope, selected)
+    await queries.loadUsageDashboard(scope, { breakdown: selected.breakdown }, "filter")
+    held.resolve(answer({ status: "preparing" }))
+    await entry
+    expect(calls[1]?.request?.input).toEqual({ ...selected, refresh: true })
+    expect(snapshot()).toMatchObject({ overview: { phase: "ready" }, quota: { phase: "ready" }, reports: { [daily]: { phase: "ready" } } })
+  })
+
+  describe("dashboard deadline", () => {
+    afterEach(() => jest.useRealTimers())
+
+    test("a silent link after an unknown outcome gets one lookup, even without another publication", async () => {
+      jest.useFakeTimers()
+      const client = createRemoteQueryClient()
+      const requests: unknown[] = []
+      const queries = createRemoteQueries({
+        recoveries: () => 0,
+        recovered: () => new Promise(() => {}),
+        request: async (_, operation, request) => {
+          requests.push([operation, request?.input])
+          return requests.length === 1 ? { status: "unknown", error: { code: "outcome_unknown", message: "Lost reply" } } : answer(ready)
+        },
+      }, client)
+      const entry = queries.loadUsageDashboard(scope, input, "entry")
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      jest.advanceTimersByTime(1_000)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(requests).toEqual([["usage.dashboard", { ...input, refresh: true }], ["usage.dashboard", { ...input, refresh: false }]])
+      await entry
+      expect(client.getQueryData(queries.usageStage(scope).queryKey)).toMatchObject({ overview: { phase: "ready" }, quota: { phase: "ready" }, reports: { [daily]: { phase: "ready" } } })
+    })
+
+    for (const stalled of ["request", "recovery"] as const) test(`a stalled ${stalled} releases every section and a late answer cannot undo Retry`, async () => {
+      jest.useFakeTimers()
+      const client = createRemoteQueryClient()
+      const reply = Promise.withResolvers<RemoteRequestOutcome>()
+      const recovery = Promise.withResolvers<boolean>()
+      const requests: RemoteTransportRequest[] = []
+      const queries = createRemoteQueries({
+        recoveries: () => 0,
+        recovered: () => recovery.promise,
+        request: async (_, operation, request) => {
+          expect(operation).toBe("usage.dashboard")
+          requests.push(request!)
+          if (requests.length > 1) return answer(ready)
+          return stalled === "request" ? reply.promise : { status: "unknown", error: { code: "outcome_unknown", message: "Lost reply" } }
+        },
+      }, client)
+      const snapshot = () => client.getQueryData(queries.usageStage(scope).queryKey)
+      const entry = queries.loadUsageDashboard(scope, input, "entry")
+      await Promise.resolve()
+      expect(snapshot()?.quota?.phase).toBe("loading")
+      jest.advanceTimersByTime(30_000)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(snapshot()).toMatchObject({ overview: { phase: "error" }, quota: { phase: "error" }, reports: { [daily]: { phase: "error" }, [monthly]: { phase: "error" }, [breakdown]: { phase: "error" } } })
+      expect(snapshot()?.quota?.data).toBeUndefined()
+      await queries.loadUsageDashboard(scope, input, "retry", "quota")
+      recovery.resolve(true)
+      reply.resolve(answer({ status: "error", message: "obsolete" }))
+      await entry
+      expect(snapshot()?.quota?.data).toEqual(ready.quota)
+      expect(requests.map((request) => request.input)).toEqual([{ ...input, refresh: true }, { refresh: false }])
+    })
+  })
+
   const page = (index: number) => ({ breakdown: {
     group: "session", offset: index * 25, limit: 25, from: 1 + index % 7, to: 1000 + index % 11,
     providerID: `provider-${index % 3}`, profile: `profile-${index % 5}`, modelID: `model-${index % 4}`,
@@ -622,7 +692,7 @@ describe("usage dashboard staging", () => {
     await queries.loadUsageDashboard(scope, input, "entry")
     await queries.loadUsageDashboard(scope, input, "refresh")
     expect(calls.map((call) => [call.operation, call.request])).toEqual(
-      Array.from({ length: 3 }, () => ["usage.dashboard", { input: { ...input, refresh: true } }]),
+      Array.from({ length: 3 }, () => ["usage.dashboard", { input: { ...input, refresh: true }, signal: expect.any(AbortSignal) }]),
     )
     expect(snapshot()).toMatchObject({ overview: { phase: "ready", data: { live } }, reports: { [daily]: { data: ready.daily }, [monthly]: { data: ready.monthly }, [breakdown]: { data: ready.breakdown } } })
     stop()
@@ -676,6 +746,32 @@ describe("usage dashboard staging", () => {
     ])
     expect(snapshot()?.reports[breakdown]?.data?.total.logical).toBe(2)
     expect(snapshot()?.reports[daily]?.revision).toBe("r2")
+  })
+
+  test("a notice recovering a quota lookup still reconciles reports for the new accounting revision", async () => {
+    const client = createRemoteQueryClient()
+    const inputs: unknown[] = []
+    let revision = 0
+    const queries = createRemoteQueries({
+      recoveries: () => 0,
+      inventoryRevision: () => revision,
+      recovered: async () => true,
+      request: async (_, operation, request) => {
+        expect(operation).toBe("usage.dashboard")
+        inputs.push(request?.input)
+        if (inputs.length === 1) return answer({ ...ready, quota: { status: "preparing" } })
+        if (inputs.length === 2) {
+          revision++
+          return { status: "unknown", error: { code: "outcome_unknown", message: "Lost reply" } }
+        }
+        const changed = { ...ready, revision: "r2" }
+        return answer(inputs.length === 3 ? { ...changed, daily: undefined, monthly: undefined, breakdown: undefined } : changed)
+      },
+    }, client)
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "settle")
+    expect(inputs).toEqual([{ ...input, refresh: true }, { refresh: false }, { refresh: false }, { ...input, refresh: false }])
+    expect(client.getQueryData(queries.usageStage(scope).queryKey)?.reports[daily]).toMatchObject({ phase: "ready", revision: "r2" })
   })
 
   test("an older complete batch does not settle reports behind the published summary", async () => {

@@ -920,7 +920,8 @@ pub(crate) fn annotate_tool(
             annotations.destructive_hint.get_or_insert(false);
             annotations.open_world_hint.get_or_insert(true);
         }
-        "question" | "decision" | "todowrite" | "goal" | "skill" | "subagent_report" => {
+        "question" | "decision" | "todowrite" | "goal" | "session_control" | "skill"
+        | "subagent_report" => {
             annotations.read_only_hint.get_or_insert(false);
             annotations.destructive_hint.get_or_insert(false);
             annotations.open_world_hint.get_or_insert(false);

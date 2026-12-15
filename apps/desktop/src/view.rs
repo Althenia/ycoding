@@ -324,6 +324,14 @@ impl DraftEditor {
         }
     }
 
+    pub(crate) fn goal(&self) -> Option<String> {
+        let expanded = crate::paste::Expanded::new(&self.text, &self.pastes);
+        match composer_slash(&expanded.text, &[]) {
+            SlashAction::Local { name, args } if name == "goal" => Some(args),
+            _ => None,
+        }
+    }
+
     pub fn command(&self) -> Option<SessionManage> {
         match composer_slash(&self.text, &[]) {
             SlashAction::Local { name, args } => SessionManage::command(&name, &args),
@@ -362,7 +370,17 @@ impl DraftEditor {
         if let Some((text, ticket)) = &self.awaiting
             && state.session_action.completed == *ticket
         {
-            if *text == self.text {
+            if *text == self.text
+                && self.goal().is_none_or(|objective| {
+                    state.session_action.accepted_goal.as_ref().is_some_and(
+                        |(session, accepted)| {
+                            state.chat.selected_session.as_ref() == Some(session)
+                                && accepted == &objective
+                        },
+                    ) && self.images.is_empty()
+                        && self.picks.is_empty()
+                })
+            {
                 self.text.clear();
                 self.picks.clear();
                 self.images.clear();
@@ -392,6 +410,7 @@ impl DraftEditor {
         ids: impl FnOnce() -> DraftIds,
     ) -> Option<Intent> {
         if self.text.trim().is_empty()
+            || self.goal().is_some()
             || matches!(composer_slash(&self.text, &[]), SlashAction::Local { .. })
         {
             return None;
@@ -697,7 +716,20 @@ pub fn dockable_requests(state: &State) -> Vec<&PendingRequest> {
     let Some(items) = visible(&state.chat.requests, state.connection.revision()) else {
         return Vec::new();
     };
-    let mut rows: Vec<&PendingRequest> = items.iter().collect();
+    let dock_reviews = state.companion.as_ref().is_some_and(|data| {
+        !data.policy_pending
+            && state.chat.selected_session.as_ref() == Some(&data.owner.session)
+            && crate::companion::Owner::current(state).as_ref() == Some(&data.owner)
+            && matches!(&data.context, Read::Ready(context) if context.policy.as_ref().is_ok_and(|policy| !policy.deferred))
+    });
+    let mut rows: Vec<&PendingRequest> = items
+        .iter()
+        .filter(|item| {
+            dock_reviews
+                || !matches!(item.kind, RequestKind::Review(_))
+                || matches!(item.kind, RequestKind::Review(ReviewKind::Recovery))
+        })
+        .collect();
     rows.sort_by_key(|item| item.created.unwrap_or(u64::MAX));
     if child_answer_blocked(state) {
         let mut actionable = Vec::with_capacity(rows.len());

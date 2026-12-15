@@ -588,6 +588,13 @@ impl Editor {
         true
     }
 
+    pub(crate) fn has_attachments(&self) -> bool {
+        self.buffer
+            .tokens
+            .iter()
+            .any(|token| token.file.is_some() || token.reference.is_some())
+    }
+
     pub(crate) fn attachments(&self) -> Vec<clipboard::File> {
         self.buffer
             .tokens

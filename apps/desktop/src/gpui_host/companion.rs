@@ -2,7 +2,8 @@ use super::*;
 use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
     companion::{
-        Companion, Owner, Query, Request, Section, SessionNavigation, SessionPolicy, Snapshot, Tab,
+        Account, Companion, Owner, Query, Request, Section, SessionNavigation, SessionPolicy,
+        Snapshot, Tab,
     },
     ui::DisplayValue,
 };
@@ -24,6 +25,8 @@ pub(super) enum Action {
     Close,
     Context,
     Show(Tab),
+    InspectGoal,
+    GoalReady(Owner, String),
     Tab(Tab),
     Refresh,
     RetryContextReport(Owner),
@@ -66,6 +69,9 @@ pub(super) struct Panel {
     pub(super) expanded: Vec<&'static str>,
     guardrail_details: Vec<usize>,
     goal_baseline: Option<(String, String)>,
+    goal_revision: Option<u64>,
+    pending_goal: Option<(Owner, String)>,
+    context_scroll: ScrollHandle,
     autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
 }
@@ -98,6 +104,9 @@ impl Panel {
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
             goal_baseline: None,
+            goal_revision: None,
+            pending_goal: None,
+            context_scroll: ScrollHandle::new(),
             autonomy_draft: None,
             preview: None,
         }
@@ -163,6 +172,105 @@ impl Desktop {
     fn reset_goal_draft(&mut self) {
         self.inputs.remove(GOAL_FIELD);
         self.companion.goal_baseline = None;
+        self.companion.goal_revision = None;
+    }
+
+    pub(super) fn goal_command(
+        &mut self,
+        objective: String,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        let Some(owner) = Owner::current(&self.state).filter(|owner| {
+            self.opening_session.is_none()
+                && self.state.chat.selected_session.as_ref() == Some(&owner.session)
+        }) else {
+            self.notice = Some(ui::NEEDS_SESSION.into());
+            return;
+        };
+        if objective.is_empty() {
+            self.handle_companion(Action::Show(Tab::Context), window, cx);
+            if !self.companion.expanded.contains(&POLICY_TITLE) {
+                self.companion.expanded.push(POLICY_TITLE);
+            }
+            self.companion.context_scroll.scroll_to_bottom();
+            return;
+        }
+        if self.draft.has_images() || !self.draft.picks().is_empty() {
+            self.notice = Some("Keep attachments in a message. A goal uses text only.".into());
+            return;
+        }
+        if self.companion.pending_goal.is_some() || self.state.session_action.busy || self.dialog {
+            return;
+        }
+        let context = self
+            .state
+            .companion
+            .as_ref()
+            .filter(|data| data.owner == owner)
+            .map(|data| &data.context);
+        let Some(Read::Ready(context)) = context else {
+            if !matches!(context, Some(Read::Loading))
+                && !self.write(Intent::ReadCompanion(Request {
+                    owner: owner.clone(),
+                    query: Query::Context,
+                }))
+            {
+                return;
+            }
+            self.companion.pending_goal = Some((owner, objective));
+            return;
+        };
+        let Ok(policy) = &context.policy else {
+            self.notice =
+                Some("Refresh Session policy before setting a goal. The draft was kept.".into());
+            self.read_companion(Query::Context);
+            return;
+        };
+        if policy.duplicate_goal(&objective) {
+            self.notice = Some("This goal is already active or being prepared.".into());
+            return;
+        }
+        let change = ui::SessionManage::SetGoal {
+            text: objective.clone(),
+            previous: policy.goal.clone(),
+            policy_revision: policy.revision,
+        };
+        let Some(intent) = crate::companion::policy_intent(&self.state, &owner, change.clone())
+        else {
+            self.notice =
+                Some("Refresh the Session before setting a goal. The draft was kept.".into());
+            return;
+        };
+        let submit = move |root: &mut Desktop, _: &mut Window, _: &mut Context<Root>| {
+            if root.opening_session.is_none()
+                && !root.draft.has_images()
+                && root.draft.picks().is_empty()
+                && root.draft.goal().as_ref() == Some(&objective)
+                && crate::companion::policy_intent(&root.state, &owner, change).as_ref()
+                    == Some(&intent)
+                && root.write(intent)
+            {
+                root.draft.await_command(&root.state);
+            }
+        };
+        if policy.goal.is_some()
+            || policy
+                .goal_request
+                .as_ref()
+                .is_some_and(|(_, status, _)| matches!(status.as_str(), "accepted" | "generating"))
+        {
+            self.prompt(
+                "Replace the Session goal?",
+                "Use the objective in the composer instead of the current goal request.",
+                &["Cancel", "Replace goal"],
+                window,
+                cx,
+                submit,
+            );
+        } else {
+            submit(self, window, cx);
+        }
     }
 
     fn autonomy_default_intent(
@@ -199,11 +307,16 @@ impl Desktop {
 
     fn policy_draft_matches(&self, change: &ui::SessionManage) -> bool {
         match change {
-            ui::SessionManage::SetGoal { text, previous } => {
+            ui::SessionManage::SetGoal {
+                text,
+                previous,
+                policy_revision,
+            } => {
                 self.inputs.contains_key(GOAL_FIELD)
                     && self.companion.expanded.contains(&POLICY_TITLE)
                     && self.field_text(GOAL_FIELD).trim() == text
                     && &self.companion.goal_baseline == previous
+                    && self.companion.goal_revision == *policy_revision
             }
             ui::SessionManage::ApplyAutonomy { previous, modes } => {
                 self.companion.expanded.contains(&POLICY_TITLE)
@@ -300,10 +413,34 @@ impl Desktop {
             && self.atelier_workspace();
         let entering = reading && !self.companion.reading;
         self.companion.reading = reading;
+        self.park_hidden_review();
         if entering && !self.companion.state.open {
             self.companion.state.tab = Tab::Changes;
         }
         let owner = Owner::current(&self.state);
+        if let Some((pending, objective)) = &self.companion.pending_goal {
+            if owner.as_ref() != Some(pending) || self.draft.goal().as_ref() != Some(objective) {
+                self.companion.pending_goal = None;
+            } else if let Some(data) = self
+                .state
+                .companion
+                .as_ref()
+                .filter(|data| &data.owner == pending)
+            {
+                match &data.context {
+                    Read::Ready(_) => {
+                        let action = Action::GoalReady(pending.clone(), objective.clone());
+                        self.companion.pending_goal = None;
+                        let _ = self.sender.try_send(super::Action::Companion(action));
+                    }
+                    Read::Failed(error) => {
+                        self.notice = Some(error.clone());
+                        self.companion.pending_goal = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if self.companion.owner != owner {
             let same_session = match (&self.companion.owner, &owner) {
                 (Some(prev), Some(next)) => prev.session == next.session,
@@ -367,17 +504,21 @@ impl Desktop {
                     .shells
                     .iter()
                     .any(|shell| shell.status == "running");
-            let mut ids = activity
-                .children
-                .iter()
-                .map(|child| child.session_id.clone())
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
             self.companion.running_children = running;
+        }
+        if let Some(data) = self.companion_data()
+            && self.companion.owner.as_ref() == Some(&data.owner)
+        {
+            let ids = data.loaded_children(&self.state);
             if self.companion.children != ids {
+                let refresh = data.cost_children != ids;
+                let owner = data.owner.clone();
                 self.companion.children = ids;
-                if self.visible_companion_tab() == Tab::Context {
-                    self.read_companion(Query::Context);
+                if refresh {
+                    self.write(Intent::ReadCompanion(Request {
+                        owner,
+                        query: Query::Accounting(Account::Children),
+                    }));
                 }
             }
         }
@@ -437,6 +578,18 @@ impl Desktop {
             }
             Action::Context => Some(self.companion.state.context()),
             Action::Show(tab) => Some(self.companion.state.show(tab)),
+            Action::InspectGoal => {
+                self.goal_command(String::new(), window, cx);
+                return;
+            }
+            Action::GoalReady(owner, objective) => {
+                if Owner::current(&self.state) == Some(owner)
+                    && self.draft.goal().as_ref() == Some(&objective)
+                {
+                    self.goal_command(objective, window, cx);
+                }
+                return;
+            }
             Action::Tab(tab) => {
                 self.companion.state.select(tab, self.companion_running());
                 None
@@ -639,6 +792,7 @@ impl Desktop {
         let open = self.inspector_open();
         let tab = self.visible_companion_tab();
         if (was_open && !open) || tab != previous {
+            self.park_hidden_review();
             self.reset_goal_draft();
             self.companion.autonomy_draft = None;
             self.hide_companion_preview();
@@ -739,6 +893,7 @@ impl Desktop {
                     status == "active" && self.field_text(GOAL_FIELD).trim() == text
                 })
             {
+                self.companion.goal_revision = policy.revision;
                 self.companion.goal_baseline = goal;
             }
             let initial = self
@@ -778,6 +933,7 @@ impl Desktop {
         surface(
             &self.companion.focus,
             Surface {
+                context_scroll: self.companion.context_scroll.clone(),
                 selected: tab,
                 narrow: !full && available < 400.,
                 running: self.companion_running(),
@@ -1897,13 +2053,26 @@ impl Desktop {
         const RETAINED: &str = "Retained transcript messages";
         let chat = &self.state.chat;
         let transcript = view::displayable(&chat.context_transcript, &self.state.connection);
-        let header = |label: &str, action| {
+        let header = |label: &str, action, issue: Option<&str>| {
             div()
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .child(panels::caps(label, palette))
+                .child(
+                    column()
+                        .min_w_0()
+                        .gap_0()
+                        .child(panels::caps(label, palette))
+                        .when_some(issue, |column, issue| {
+                            column.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(palette.warning_ink))
+                                    .child(issue.to_owned()),
+                            )
+                        }),
+                )
                 .child(action)
         };
         let mut body = column()
@@ -1917,8 +2086,11 @@ impl Desktop {
                     "Refresh insights",
                     super::icons::Icon::Refresh,
                     palette,
-                    super::Action::Companion(Action::Read(Query::Context)),
+                    super::Action::Companion(Action::Refresh),
                 ),
+                chat.transcript_refresh_error
+                    .as_ref()
+                    .map(|_| "Refresh failed · Last confirmed"),
             ));
         match view::displayable(&chat.context, &self.state.connection) {
             Some(Some(report)) => {
@@ -1982,6 +2154,10 @@ impl Desktop {
                 }
             }
         }
+        let own = data.map(|data| &data.accounting[Account::Session as usize]);
+        let retained = own
+            .filter(|metric| metric.value.is_some())
+            .and_then(|metric| metric.error.as_deref());
         body = body.child(
             header(
                 "Session usage",
@@ -1993,6 +2169,7 @@ impl Desktop {
                     super::Action::Intent(Intent::Show(Page::Usage)),
                 )
                 .bg(rgb(palette.sheet)),
+                retained.map(accounting_status),
             )
             .border_t_1()
             .border_color(rgb(palette.subtle))
@@ -2008,7 +2185,7 @@ impl Desktop {
                 None
             }
             Some(Read::Loading) => {
-                body = body.child(status("Reading Session diagnostics and costs…", false));
+                body = body.child(status("Reading Session diagnostics…", false));
                 None
             }
             Some(Read::Unavailable) | None => {
@@ -2016,12 +2193,9 @@ impl Desktop {
                 None
             }
         };
-        if let Some(context) = context {
-            if let Some(section) = context
-                .sections
-                .iter()
-                .find(|section| section.label == "Session usage")
-            {
+        if let Some(data) = data {
+            let own = &data.accounting[Account::Session as usize];
+            if let Some(section) = &own.value {
                 match &section.data {
                     Ok(DisplayValue::Fields(values)) => {
                         for key in ["Reported tokens", "Cost"] {
@@ -2041,14 +2215,17 @@ impl Desktop {
                     }
                 }
             } else {
-                body = body.child("Not reported");
+                body = body.child(
+                    status(
+                        own.error.as_deref().unwrap_or("Reading Session usage…"),
+                        own.error.is_some(),
+                    )
+                    .min_h(px(40.)),
+                );
             }
             body = body.child(div().h(px(8.)));
-            for section in &context.sections {
-                if matches!(section.label, "Family usage" | "Subtree usage") {
-                    body = self.companion_section(body, section, true);
-                }
-            }
+            let tree = &data.accounting[Account::Recursive as usize];
+            body = self.accounting_section(body, tree, "Recursive usage", palette);
         }
         body = body.child(self.inspector_disclosure(CACHE, CACHE, palette));
         if self.companion.expanded.contains(&CACHE) {
@@ -2064,7 +2241,6 @@ impl Desktop {
         if let Some(context) = context {
             for section in &context.sections {
                 match section.label {
-                    "Session usage" | "Family usage" | "Subtree usage" => (),
                     "Session tasks" => body = body.child(context_tasks(section, palette)),
                     _ => body = self.companion_section(body, section, true),
                 }
@@ -2073,6 +2249,12 @@ impl Desktop {
             if self.companion.expanded.contains(&GUARDRAILS) {
                 body = body.child(self.companion_guardrail_history(&context.guardrails));
             }
+        }
+        if let Some(data) = data
+            && data.cost_children == data.loaded_children(&self.state)
+        {
+            let costs = &data.accounting[Account::Children as usize];
+            body = self.accounting_section(body, costs, "Loaded child task costs", palette);
         }
         if let Some(data) = data
             && self.companion.expanded.contains(&"Loaded child task costs")
@@ -2229,6 +2411,7 @@ impl Desktop {
                         let change = ui::SessionManage::SetGoal {
                             text: self.field_text(GOAL_FIELD).trim().to_owned(),
                             previous: self.companion.goal_baseline.clone(),
+                            policy_revision: self.companion.goal_revision,
                         };
                         if crate::companion::policy_intent(&self.state, owner, change.clone())
                             .is_some()
@@ -2239,7 +2422,9 @@ impl Desktop {
                                 None,
                                 Action::ChangePolicy(owner.clone(), change),
                             ));
-                        } else if policy.goal != self.companion.goal_baseline {
+                        } else if policy.goal != self.companion.goal_baseline
+                            || policy.revision != self.companion.goal_revision
+                        {
                             panel = panel.child(self.companion_button(
                                 "companion-policy-reload-goal",
                                 "Reload goal",
@@ -2357,6 +2542,38 @@ impl Desktop {
             ));
         }
         panel
+    }
+
+    fn accounting_section(
+        &self,
+        body: Div,
+        metric: &crate::companion::Metric,
+        name: &str,
+        palette: presentation::ShellPalette,
+    ) -> Div {
+        let Some(error) = &metric.error else {
+            return match &metric.value {
+                Some(section) => self.companion_section(body, section, true),
+                None => body,
+            };
+        };
+        let Some(section) = &metric.value else {
+            return body.child(status(&format!("{name} · {error}"), true));
+        };
+        let caption = format!("{}\n{}", section.label, accounting_status(error));
+        let mut body = body.child(
+            self.inspector_disclosure(section.label, &caption, palette)
+                .text_color(rgb(palette.warning_ink))
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .py_0(),
+        );
+        if self.companion.expanded.contains(&section.label)
+            && let Ok(value) = &section.data
+        {
+            body = body.child(snapshot_value(value));
+        }
+        body
     }
 
     fn companion_section(&self, body: Div, section: &Section, disclosure: bool) -> Div {
@@ -2484,6 +2701,20 @@ impl Desktop {
     }
 }
 
+fn accounting_status(error: &str) -> &'static str {
+    match error {
+        "Usage preparation failed and is retrying." => "Last confirmed · Preparation failed",
+        "The usage consumer is still catching up with the change log." => {
+            "Last confirmed · Catching up"
+        }
+        "This Usage report is queued for preparation."
+        | "Usage has not been published yet."
+        | "Usage cells for older records are still being built."
+        | "Usage history is still being added to the change log." => "Last confirmed · Preparing",
+        _ => "Last confirmed · Refresh failed",
+    }
+}
+
 fn active_window(
     report: &crate::companion::ContextReport,
     palette: presentation::ShellPalette,
@@ -2541,9 +2772,9 @@ fn active_window(
                 .text_size(px(12.))
                 .text_color(rgb(palette.secondary_ink))
                 .child(if report.estimated_window {
-                    "Estimated from latest response tokens"
+                    "Estimated from response tokens"
                 } else {
-                    "Reported · Latest response"
+                    "Reported · Last measured window"
                 }),
         )
 }
@@ -2820,6 +3051,7 @@ pub(super) fn layout(
 }
 
 struct Surface {
+    context_scroll: ScrollHandle,
     selected: Tab,
     running: bool,
     review_count: Option<usize>,
@@ -2966,6 +3198,9 @@ fn surface(
                 format!("companion-in-{}", surface.selected.label()),
             ),
         )
+        .when(surface.selected == Tab::Context, |panel| {
+            panel.track_scroll(&surface.context_scroll)
+        })
         .into_any_element()
     };
     column()
@@ -3568,6 +3803,7 @@ mod tests {
                         surface(
                             &self.panel.focus,
                             Surface {
+                                context_scroll: ScrollHandle::new(),
                                 selected: Tab::Context,
                                 running: self.running,
                                 review_count: Some(123),

@@ -29,6 +29,7 @@ pub struct SessionTools {
     pub subagent_control: Arc<dyn Tool>,
     pub subagent_report: Arc<dyn Tool>,
     pub goal: Arc<dyn Tool>,
+    pub session_control: Arc<dyn Tool>,
     pub question: Arc<dyn Tool>,
     pub decision: Arc<dyn Tool>,
     pub todowrite: Arc<dyn Tool>,
@@ -67,6 +68,10 @@ impl SessionTools {
                 orchestration: subagent.orchestration.clone(),
                 execution: subagent.execution.clone(),
                 jobs: subagent.jobs.clone(),
+            }),
+            session_control: Arc::new(crate::tools::builtin::session_control::SessionControl {
+                sessions: subagent.store.clone(),
+                policy: subagent.policy.clone(),
             }),
             goal: Arc::new(Goal {
                 autonomy: crate::session::autonomy::Service::new(subagent.store.client.clone()),
@@ -123,6 +128,7 @@ impl SessionTools {
             ("subagent_control".into(), self.subagent_control),
             ("subagent_report".into(), self.subagent_report),
             ("goal".into(), self.goal),
+            ("session_control".into(), self.session_control),
             ("question".into(), self.question),
             ("decision".into(), self.decision),
             ("todowrite".into(), self.todowrite),

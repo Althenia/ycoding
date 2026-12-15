@@ -212,6 +212,59 @@ mod tests {
     }
 
     #[test]
+    fn cold_dashboard_keeps_explicit_local_recipes_until_publication() {
+        use ycoding_schema::parse_json;
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let _serial = crate::usage_view::ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([76; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-dashboard-cold-{}",
+            crate::meeting::store::uuid().unwrap()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        let views =
+            usage_view::Service::new(crate::session::store::Service::new(client.clone()), None);
+        let service = Service::new(
+            views.clone(),
+            generation_activity::Service::new(0, 0),
+            Arc::new(|| (1_000, 0)),
+        );
+        let mut query = domain::Input::decode(
+            &parse_json(r#"{"daily":{"group":"day","timeZone":"Asia/Bangkok","limit":30},"monthly":{"group":"model","timeZone":"Asia/Bangkok","limit":200},"breakdown":{"group":"model","limit":25}}"#).unwrap(),
+        )
+        .unwrap();
+        for refresh in [false, true, true] {
+            query.refresh = Some(refresh);
+            assert!(matches!(
+                service.read(domain::Quota::Preparing, &query),
+                domain::Info::Preparing
+            ));
+            engine.prepare_presentations().unwrap();
+        }
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        assert!(views.publish().unwrap());
+        engine.prepare_presentations().unwrap();
+        query.refresh = Some(false);
+        let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &query) else {
+            panic!("expected the published summary");
+        };
+        assert!(ready.daily.is_some() && ready.monthly.is_some() && ready.breakdown.is_some());
+        assert!(matches!(ready.quota, domain::Quota::Preparing));
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        store.shutdown().unwrap();
+    }
+
+    #[test]
     fn missing_optional_report_section_is_isolated_without_enqueueing_custom_work() {
         use std::sync::atomic::AtomicUsize;
         use ycoding_schema::parse_json;

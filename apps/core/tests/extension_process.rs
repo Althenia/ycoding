@@ -366,8 +366,17 @@ async fn cancellation_settles_after_cleanup_or_forced_reaping_and_replacement_re
     assert!(code_mode.error.is_none());
     assert_eq!(
         code_mode.output.unwrap().structured,
-        ycoding_schema::parse_json(r#"{"toolCalls":[{"tool":"demo.echo","status":"completed"}]}"#)
-            .unwrap()
+        ycoding_schema::parse_json(r#"{
+            "toolCalls": [{
+                "tool": "demo.echo",
+                "status": "completed",
+                "input": {},
+                "id": "[\"ses_tool\",{\"type\":\"tool\",\"messageID\":\"msg_tool\",\"callID\":\"call_code_mode\"},\"call_code_mode\",0]",
+                "name": "demo_echo",
+                "structured": {},
+                "index": 0
+            }]
+        }"#).unwrap()
     );
     new.shutdown().await;
     fixture.cleanup();

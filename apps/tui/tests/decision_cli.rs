@@ -308,11 +308,16 @@ impl Fixture {
                     json!({"data":{"directory":directory,"workspaceID":FORM_WORKSPACE,
                     "project":{"id":"global","directory":directory}}})
                 }
-                "session.form.list" => json!({"data":[{
+                "session.form.list" if sends.is_empty() => json!({"data":[{
                     "id":"frm_terminal","sessionID":"global","title":"Choose a label",
                     "fields":[{"key":"label","title":"Label","type":"string","required":true}]
                 }]}),
-                "session.form.reply" => json!({"data":{}}),
+                "session.form.list" => json!({"data":[]}),
+                "session.form.reply" => {
+                    assert!(sends.is_empty());
+                    sends.push(request.clone());
+                    json!({"data":{}})
+                }
                 _ => return None,
             }));
         }

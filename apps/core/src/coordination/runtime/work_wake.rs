@@ -154,9 +154,13 @@ impl Runtime {
             || row.time_suspended.is_some()
             || row.revert.is_some()
             || self.0.execution.is_active(master)
-            || index.activity.waiting_roots.contains(owner)
+            || index.activity.live_waiting_roots.contains(owner)
             || index.status.lost_sessions.contains(owner)
-            || index.has_any_open_review_in_family(owner)
+            || (index.has_any_open_review_in_family(owner)
+                && (!autonomy::State::read(row.autonomy.as_ref()).is_deferred()
+                    || index.open_reviews_for_root_map(owner).is_some_and(|items| {
+                        items.values().any(|item| item.blocks_deferred_work())
+                    })))
             || index.status.active_goal_sessions.contains(owner)
             || !self
                 .0

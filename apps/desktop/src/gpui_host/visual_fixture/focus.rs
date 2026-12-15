@@ -124,7 +124,25 @@ fn activity(tab: Tab, empty: bool) -> workspace::Activity {
     }
 }
 
-fn context(state: &mut State, case: Case) -> Read<model::Context> {
+pub(super) fn timeline_context(state: &mut State, lag: bool) {
+    let mut panel = model::Snapshot::new(model::Owner::current(state).expect("timeline owner"));
+    panel.activity = Read::Ready(activity(Tab::Context, false));
+    panel.context = context(state, &mut panel, Case::Summary);
+    if lag {
+        panel.accounting[model::Account::Session as usize].update(Err(
+            workspace::WorkspaceError::Preparing("Usage preparation failed and is retrying."),
+        ));
+        panel.accounting[model::Account::Children as usize].update(Err(
+            workspace::WorkspaceError::Preparing(
+                "The usage consumer is still catching up with the change log.",
+            ),
+        ));
+    }
+    state.companion = Some(panel);
+}
+
+fn context(state: &mut State, panel: &mut model::Snapshot, case: Case) -> Read<model::Context> {
+    panel.cost_children = panel.loaded_children(state);
     let mut messages = vec![json!({
         "id":"msg_guide", "type":"assistant", "model":{"providerID":"fixture","id":"editor"},
         "tokens":{"input":8000,"output":620,"reasoning":120,"cache":{"read":24000,"write":0}},
@@ -134,6 +152,9 @@ fn context(state: &mut State, case: Case) -> Read<model::Context> {
             "contextBreakdown":{"system":3000,"tools":6000,"user":4500,"assistant":9000,"reasoning":1500,"toolCalls":4500,"other":1500}
         }
     })];
+    if case == Case::Summary {
+        messages.push(json!({"id":"msg_live","type":"assistant","model":{"providerID":"fixture","id":"editor"},"time":{"created":4},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}));
+    }
     if case == Case::Stale {
         messages.push(json!({"id":"msg_next","type":"assistant","model":{"providerID":"fixture","id":"proofreader"}}));
     }
@@ -180,11 +201,16 @@ fn context(state: &mut State, case: Case) -> Read<model::Context> {
         label,
         data: Ok(display(data)),
     };
-    detail.sections = vec![
+    for (metric, value) in panel.accounting.iter_mut().zip([
         model::Section::usage(Ok(usage)),
         model::Section::usage(Ok(
             json!({"scope":"subtree","logical":4,"physical":4,"tokens":{"input":41000,"output":16000,"reasoning":9000,"cache":{"read":60000,"write":0}},"cost":1.4,"models":[{"cost":1.4},{}]}),
         )),
+        section("Loaded child task costs", json!({"tasks":[{"Session":"Proof captions","Costs":["Total $0.20","Costs so far"]}],"history":"retained"})),
+    ]) {
+        if case != Case::Loading { metric.update(Ok(Some(value))); }
+    }
+    detail.sections = vec![
         section("Session tasks", tasks),
         model::Section {
             label: "Diagnostics",
@@ -194,10 +220,6 @@ fn context(state: &mut State, case: Case) -> Read<model::Context> {
                 Ok(display(json!({"messages":messages.len()})))
             },
         },
-        section(
-            "Loaded child task costs",
-            json!({"tasks":[],"history":"retained"}),
-        ),
         section("Compaction history", json!([])),
     ];
     if case == Case::Error {
@@ -336,12 +358,16 @@ fn state(tab: Tab, case: Case) -> State {
         turns,
         partial: false,
     });
-    panel.context = context(&mut state, read(Tab::Context));
+    panel.context = context(&mut state, &mut panel, read(Tab::Context));
     state.companion = Some(panel);
     state
 }
 
-struct Snapshots(RefCell<Arc<State>>, RefCell<Vec<ui::Answer>>);
+struct Snapshots(
+    RefCell<Arc<State>>,
+    RefCell<Vec<ui::Answer>>,
+    RefCell<Vec<Intent>>,
+);
 
 impl Application for Snapshots {
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
@@ -349,6 +375,11 @@ impl Application for Snapshots {
             Intent::ReadCompanion(request)
                 if Some(&request.owner) == model::Owner::current(&self.snapshot()).as_ref() =>
             {
+                self.2.borrow_mut().push(Intent::ReadCompanion(request));
+                Ok(())
+            }
+            Intent::Refresh | Intent::Show(Page::Usage) => {
+                self.2.borrow_mut().push(intent);
                 Ok(())
             }
             Intent::Answer(answer) => {
@@ -1039,6 +1070,7 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
     let snapshots = Rc::new(Snapshots(
         RefCell::new(Arc::new(initial)),
         RefCell::default(),
+        RefCell::default(),
     ));
     fn fail(error: impl std::fmt::Display) -> ! {
         eprintln!("Focus inspector capture failed: {error}");
@@ -1080,6 +1112,7 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
             let steps = match case {
                 Case::Waiting if review_input => 5,
                 Case::Journey => 9,
+                Case::Error if tab == Tab::Context => 3,
                 Case::Expanded if tab == Tab::Review => 5,
                 Case::Expanded if tab == Tab::Changes => 4,
                 Case::Expanded => 1,
@@ -1118,6 +1151,44 @@ pub(super) fn capture(name: &str, output: PathBuf, viewport: Option<&str>) -> Re
                     let extra = |suffix: &str| {
                         output.join(format!("stitch-focus-{suffix}-{width}x{height}"))
                     };
+                    if tab == Tab::Context && case == Case::Error {
+                        let desktop = root.read(cx).0.as_ref().ok_or("missing inspector")?;
+                        validate(desktop, tab, case, focus.as_ref(), requested, window, cx)?;
+                        let calls = snapshots.2.take();
+                        let target = match step {
+                            0 => {
+                                save(&stem, tab, case, window)?;
+                                "retry-context-report"
+                            }
+                            1 if calls == [Intent::Refresh] => "refresh-context",
+                            2 if matches!(
+                                calls.as_slice(),
+                                [
+                                    Intent::ReadCompanion(model::Request {
+                                        query: model::Query::Activity,
+                                        ..
+                                    }),
+                                    Intent::ReadCompanion(model::Request {
+                                        query: model::Query::Context,
+                                        ..
+                                    }),
+                                    Intent::Refresh
+                                ]
+                            ) =>
+                            {
+                                "companion-usage"
+                            }
+                            3 if calls == [Intent::Show(Page::Usage)] => return Ok(()),
+                            _ => {
+                                return Err(format!(
+                                    "unexpected Context intents at step {step}: {calls:?}"
+                                ));
+                            }
+                        };
+                        let (x, y) = center(target, window)?;
+                        click_at(window, cx, x, y);
+                        return Ok(());
+                    }
                     if case == Case::Journey && step < steps {
                         if let Some(stage) = match step {
                             6 => Some("running-streaming"),

@@ -128,10 +128,10 @@ impl Service {
             },
         };
         let latest = latest.map(|text| tail(&trim(&text), 2_000));
-        let answers = autonomy::Service::new(self.store.client.clone())
+        let effective = autonomy::Service::new(self.store.client.clone())
             .effective(&session.id)
-            .map(|effective| effective.answers)
-            .unwrap_or_default();
+            .map_err(|_| Error::CalculationFailed)?;
+        let answers = effective.answers;
         let answers_label = match answers {
             autonomy::DecisionMode::Auto => "enabled",
             autonomy::DecisionMode::ApproveForMe => {
@@ -180,6 +180,9 @@ impl Service {
                 "Escalation: The prior intervention repeated without changing evidence. Challenge unsupported assumptions, change strategy, or return KIND: wait rather than repeating the same directive."
                     .to_owned(),
             );
+        }
+        if effective.deferred {
+            lines.push("Defer is on. Leave pending decisions to the user in Review; do not retry, answer or assume approval. Direct only independent work. If none remains, return KIND: wait.".to_owned());
         }
         lines.push(format!("Automatic answering: {answers_label}"));
         lines.push(format!(

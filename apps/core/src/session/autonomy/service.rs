@@ -482,17 +482,89 @@ impl Service {
         input: crate::session::pending::Request,
     ) -> Result<Applied, Error> {
         let _inbox = super::inbox(&self.client, id).await;
-        self.mutate_with_input(id, None, Some(input), move |state| {
-            let mut next = accepted(state.replace_goal(goal));
-            let request = next.goal_request.as_mut()?;
-            if request.generation != generation
-                || request.status != super::RequestStatus::Generating
-            {
-                return None;
-            }
-            request.status = super::RequestStatus::Active;
-            Some(next)
-        })
+        self.mutate_with_input(
+            id,
+            None,
+            Some(input),
+            |_, _| Ok(true),
+            move |state| {
+                let mut next = accepted(state.replace_goal(goal));
+                let request = next.goal_request.as_mut()?;
+                if request.generation != generation
+                    || request.status != super::RequestStatus::Generating
+                {
+                    return None;
+                }
+                request.status = super::RequestStatus::Active;
+                Some(next)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn create_goal_if_empty(
+        &self,
+        id: &session::Id,
+        revision: i64,
+        text: String,
+        budget: Option<u64>,
+        cancellation: crate::tools::code_mode::Cancellation,
+    ) -> Result<Applied, Error> {
+        self.mutate_with_input(
+            id,
+            Some(revision),
+            None,
+            move |row, _| {
+                Ok(!cancellation.is_cancelled()
+                    && row.parent_id.is_none()
+                    && row.time_archived.is_none())
+            },
+            move |state| {
+                if state.goal.is_some() || state.goal_request.is_some() || text.trim().is_empty() {
+                    return None;
+                }
+                Some(accepted(state.replace_goal(Goal::new(&text, None, budget))))
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn stop_goal_if_current(
+        &self,
+        id: &session::Id,
+        revision: i64,
+        cancellation: crate::tools::code_mode::Cancellation,
+    ) -> Result<Applied, Error> {
+        self.mutate_with_input(
+            id,
+            Some(revision),
+            None,
+            move |_, _| Ok(!cancellation.is_cancelled()),
+            |state| Some(state.stop_goal()),
+        )
+        .await
+    }
+
+    pub(crate) async fn settle_goal_if_current(
+        &self,
+        id: &session::Id,
+        revision: i64,
+        fence: crate::session::review_fold::Fence,
+        cancellation: crate::tools::code_mode::Cancellation,
+        transition: fn(&State) -> Option<State>,
+    ) -> Result<Applied, Error> {
+        self.mutate_with_input(
+            id,
+            Some(revision),
+            None,
+            move |row, tx| {
+                if cancellation.is_cancelled() {
+                    return Ok(false);
+                }
+                fence.holds_family(tx, &row.id)
+            },
+            transition,
+        )
         .await
     }
 
@@ -596,26 +668,45 @@ impl Service {
         reason: String,
         opened: bool,
     ) -> Result<State, Error> {
-        self.apply(id, None, move |state| {
-            let mut goal = state.goal.clone().filter(Goal::is_active)?;
-            let mut open = goal.rework_open.take().unwrap_or_default();
-            let before = open.len();
-            open.retain(|item| item.unit.as_str() != Some(unit.as_str()));
-            if opened {
-                goal.rework = Some(goal.rework.unwrap_or(0) + 1);
-                open.push(GoalRework {
-                    unit: unit.into(),
-                    reason: reason.into(),
-                });
-                if open.len() > 16 {
-                    open.drain(..open.len() - 16);
+        self.rework_if_current(id, None, unit, reason, opened)
+            .await
+            .map(|applied| applied.state)
+    }
+
+    pub(crate) async fn rework_if_current(
+        &self,
+        id: &session::Id,
+        guard: Option<(i64, crate::tools::code_mode::Cancellation)>,
+        unit: String,
+        reason: String,
+        opened: bool,
+    ) -> Result<Applied, Error> {
+        self.mutate_with_input(
+            id,
+            guard.as_ref().map(|(seq, _)| *seq),
+            None,
+            move |_, _| Ok(guard.is_none_or(|(_, cancel)| !cancel.is_cancelled())),
+            move |state| {
+                let mut goal = state.goal.clone().filter(Goal::is_active)?;
+                let mut open = goal.rework_open.take().unwrap_or_default();
+                let before = open.len();
+                open.retain(|item| item.unit.as_str() != Some(unit.as_str()));
+                if opened {
+                    goal.rework = Some(goal.rework.unwrap_or(0) + 1);
+                    open.push(GoalRework {
+                        unit: unit.into(),
+                        reason: reason.into(),
+                    });
+                    if open.len() > 16 {
+                        open.drain(..open.len() - 16);
+                    }
+                } else if before == open.len() {
+                    return None;
                 }
-            } else if before == open.len() {
-                return None;
-            }
-            goal.rework_open = (!open.is_empty()).then_some(open);
-            Some(state.replace_goal(goal))
-        })
+                goal.rework_open = (!open.is_empty()).then_some(open);
+                Some(state.replace_goal(goal))
+            },
+        )
         .await
     }
 
@@ -772,7 +863,8 @@ impl Service {
         expected: Option<i64>,
         transition: impl FnOnce(&State) -> Option<State> + Send + 'static,
     ) -> Result<Applied, Error> {
-        self.mutate_with_input(id, expected, None, transition).await
+        self.mutate_with_input(id, expected, None, |_, _| Ok(true), transition)
+            .await
     }
 
     async fn mutate_with_input(
@@ -780,6 +872,12 @@ impl Service {
         id: &session::Id,
         expected: Option<i64>,
         input: Option<crate::session::pending::Request>,
+        current: impl FnOnce(
+            &ycoding_store::session::Session,
+            &mut ycoding_store::Write<'_>,
+        ) -> Result<bool, ycoding_store::Error>
+        + Send
+        + 'static,
         transition: impl FnOnce(&State) -> Option<State> + Send + 'static,
     ) -> Result<Applied, Error> {
         let session_id = id.as_lossless().clone();
@@ -810,7 +908,9 @@ impl Service {
                     },
                     None => state,
                 };
-                if expected.is_some_and(|sequence| sequence != row.autonomy_revision) {
+                if expected.is_some_and(|sequence| sequence != row.autonomy_revision)
+                    || !current(&row, tx)?
+                {
                     return Ok(Some(Applied {
                         revision: row.autonomy_revision,
                         state: reported(state),
@@ -1152,6 +1252,54 @@ fn inherited_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[compio::test]
+    async fn goal_settlement_rejects_a_new_descendant_with_an_open_review() {
+        let store = crate::test_support::store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        service
+            .set_goal(&id, Goal::new("Verify", None, None))
+            .await
+            .unwrap();
+        let before = service.snapshot(&id).unwrap();
+        let reviews = || {
+            crate::session::review_fold::family_open(
+                &store.client().snapshot().unwrap(),
+                id.as_lossless(),
+            )
+            .unwrap()
+        };
+        let (open, fence) = reviews();
+        assert_eq!(open, 0);
+        store.submit(|tx| {
+            let mut child = crate::test_support::record("ses_new");
+            child.parent_id = Some("ses_one".into());
+            SessionTable::insert(tx,&child)?;
+            ycoding_store::session::append(tx, &ycoding_store::session::NewEvent {
+                id: "evt_review_new".into(), aggregate_id: "ses_new".into(), created: 3, type_: "session.review.deferred.1".into(),
+                data: ycoding_schema::parse_json(r#"{"sessionID":"ses_new","itemID":"rvw_late","kind":"question","reason":"free_text","origin":{"requestID":"frm_late"},"payload":{"type":"form","title":"Plan","fields":[{"key":"plan","type":"string","required":true}]}}"#).unwrap()
+            }, None).map(|_| ())
+        }).unwrap().await.unwrap();
+        assert_eq!(reviews().0, 1);
+        for transition in [
+            State::complete as fn(&State) -> Option<State>,
+            State::report,
+        ] {
+            let result = service
+                .settle_goal_if_current(
+                    &id,
+                    before.sequence,
+                    fence.clone(),
+                    Default::default(),
+                    transition,
+                )
+                .await
+                .unwrap();
+            assert!(!result.applied);
+            assert_eq!(service.snapshot(&id).unwrap(), before);
+        }
+    }
 
     #[compio::test]
     async fn stalled_consumer_preserves_counts_without_starving_another_owner() {

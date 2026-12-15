@@ -105,6 +105,19 @@ async fn goal_steers_read_the_current_session_answer_policy() {
             .reply(Reply::Text("Continue authorized work.".into()));
         assert!(service.steer(request(&f.id, None)).await.is_some());
         assert!(message(&f, 1).contains("Automatic answering: enabled"));
+        f.autonomy.set_defer(&f.id, true).await.unwrap();
+        f.provider
+            .reply(Reply::Text("Continue independent work.".into()));
+        assert!(service.steer(request(&f.id, None)).await.is_some());
+        let prompt = message(&f, 2);
+        for phrase in [
+            "Defer is on",
+            "independent work",
+            "do not retry",
+            "KIND: wait",
+        ] {
+            assert!(prompt.contains(phrase), "{phrase}");
+        }
     })
     .await;
 }

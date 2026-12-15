@@ -53,6 +53,10 @@ impl Folded {
         self.decision.is_none() && self.withdrawn.is_none()
     }
 
+    pub(crate) fn blocks_deferred_work(&self) -> bool {
+        self.is_open() && self.deferral.kind == Kind::Recovery
+    }
+
     pub fn is_stopped_recovery(&self) -> bool {
         self.deferral.kind == Kind::Recovery
             && self.withdrawn.is_none()
@@ -262,6 +266,22 @@ impl Fence {
             .map(Self)
     }
 
+    pub(crate) fn holds_family(
+        &self,
+        tx: &mut Write<'_>,
+        session: &LosslessString,
+    ) -> Result<bool, Error> {
+        let mut read = super::family::Reader::Transaction(tx);
+        let Some(root) = super::family::root(&mut read, session)? else {
+            return Ok(false);
+        };
+        let members = super::family::members(&mut read, &root)?;
+        if !members.iter().eq(self.0.iter().map(|(id, _)| id)) {
+            return Ok(false);
+        }
+        self.holds(tx)
+    }
+
     pub(crate) fn holds(&self, tx: &mut Write<'_>) -> Result<bool, Error> {
         for (session, seq) in &self.0 {
             if latest(&mut Read::Transaction(&mut *tx), session)? != *seq {
@@ -270,6 +290,99 @@ impl Fence {
         }
         Ok(true)
     }
+}
+
+pub(crate) fn blocks_resume(snapshot: &Snapshot, session: &session::Id) -> Result<bool, Error> {
+    let items = fold(snapshot, &[session.as_lossless().clone()])?;
+    if !items.iter().any(Folded::is_open) {
+        return Ok(false);
+    }
+    let Some(root) = super::family::root(
+        &mut super::family::Reader::Snapshot(snapshot),
+        session.as_lossless(),
+    )?
+    else {
+        return Ok(true);
+    };
+    Ok(!super::autonomy::root_deferred(snapshot, &root)?
+        || items.iter().any(Folded::blocks_deferred_work))
+}
+
+pub(crate) fn goal_wait(
+    snapshot: &Snapshot,
+    owner: &session::Id,
+) -> Result<Option<super::autonomy::GoalWait>, Error> {
+    use super::autonomy::GoalWait;
+    let mut reader = super::family::Reader::Snapshot(snapshot);
+    let Some(root) = super::family::root(&mut reader, owner.as_lossless())? else {
+        return Ok(Some(GoalWait::Review));
+    };
+    let deferred = super::autonomy::root_deferred(snapshot, &root)?;
+    let members = super::family::members(&mut reader, &root)?;
+    let items = fold(snapshot, &members)?;
+    let parked = items
+        .iter()
+        .filter_map(|item| {
+            if deferred
+                && item.is_open()
+                && item.deferral.kind == Kind::SubagentQuestion
+                && let Origin::Question { question_id } = &item.deferral.origin
+            {
+                Some((item.session_id.as_lossless(), &question_id.0))
+            } else {
+                None
+            }
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    for state in super::completion::ACTIVE_TASKS {
+        let prefix = tuple_key(&[
+            KeyPart::String(owner.as_lossless()),
+            KeyPart::String(&state.into()),
+        ]);
+        let mut after = None;
+        loop {
+            let page = snapshot.index_range::<TaskTable>(
+                "session_task_parent_state_updated_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: after.as_ref(),
+                    limit: if deferred && state == "waiting" {
+                        PAGE
+                    } else {
+                        1
+                    },
+                },
+            )?;
+            for entry in &page {
+                let task = &entry.record;
+                if state != "waiting"
+                    || task
+                        .question_id
+                        .as_ref()
+                        .is_none_or(|question| !parked.contains(&(&task.session_id, question)))
+                {
+                    return Ok(Some(GoalWait::Child));
+                }
+            }
+            if page.len() < PAGE {
+                break;
+            }
+            after = page.last().map(|entry| entry.cursor.clone());
+        }
+    }
+    Ok(items
+        .iter()
+        .any(|item| {
+            if deferred {
+                item.blocks_deferred_work()
+            } else {
+                item.is_open()
+            }
+        })
+        .then_some(GoalWait::Review))
 }
 
 pub(crate) fn family_open(

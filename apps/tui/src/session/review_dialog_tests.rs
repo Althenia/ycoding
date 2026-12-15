@@ -14,7 +14,11 @@ fn open_request(kind: decision::Kind, item: Value, size: (usize, usize)) -> App 
         kind,
         vec![decision::Pending::parse(kind, "ses_review", &item).unwrap()],
     );
-    app.dock_live_decision();
+    if kind == decision::Kind::Review {
+        assert!(app.review_oldest());
+    } else {
+        app.dock_live_decision();
+    }
     assert!(matches!(app.modal, Modal::Decision));
     let _ = size;
     app
@@ -85,6 +89,45 @@ fn sync_live_session(app: &mut App, seq: u64, running: bool, decisions: Vec<deci
         );
     }
     app.dock_live_decision();
+}
+
+#[test]
+fn reviewer_brief_only_docks_a_live_fallback_not_a_hidden_reply_or_durable_review() {
+    let mut app = live_session();
+    let size = (110, 36);
+    sync_live_session(&mut app, 4, true, Vec::new());
+    let fields = json!([{"key":"q0","type":"string","title":"Reviewer brief","description":"How should the brief be used?","custom":true,"options":[
+        {"value":"Implement brief","label":"Implement brief","description":"Apply the changes"},
+        {"value":"Context only","label":"Context only","description":"Use as background"}
+    ]}]);
+    let replied = |id: &str| json!({"sourceEpoch":"live-epoch","type":"form.replied","data":{"sessionID":"ses_live","id":id,"answer":{"q0":"Context only"}}});
+    assert!(!screen(&app, size).contains("LIVE REQUEST"));
+    app.apply_decision_event(&replied("frm_hidden"));
+    assert!(app.decisions.is_empty());
+    assert!(!screen(&app, size).contains("LIVE REQUEST"));
+    let form = json!({"id":"frm_fallback","sessionID":"ses_live","title":"Questions","metadata":{"kind":"question"},"fields":fields});
+    app.apply_decision_event(
+        &json!({"sourceEpoch":"live-epoch","type":"form.created","data":{"form":form}}),
+    );
+    let live = screen(&app, size);
+    for label in [
+        "LIVE REQUEST",
+        "Reviewer brief",
+        "Implement brief",
+        "Context only",
+        "Reply",
+    ] {
+        assert!(live.contains(label), "missing {label}: {live}");
+    }
+    app.apply_decision_event(&replied("frm_fallback"));
+    assert!(app.decisions.is_empty());
+    let review = json!({"sessionID":"ses_live","kind":"question","itemID":"rev_brief","reason":"unavailable","payload":{"type":"form","title":"Questions","fields":fields}});
+    let pending = decision::Pending::parse(decision::Kind::Review, "ses_live", &review).unwrap();
+    sync_live_session(&mut app, 5, true, vec![pending]);
+    assert!(matches!(app.modal, Modal::None));
+    assert!(!screen(&app, size).contains("Implement brief"));
+    assert!(app.review_oldest());
+    assert!(screen(&app, size).contains("Context only"));
 }
 
 #[test]
@@ -271,6 +314,85 @@ fn terminal_execution_keeps_cooking_clear_across_a_stale_active_read_and_waterma
 }
 
 #[test]
+fn defer_keeps_family_reviews_off_the_composer_until_explicit_selection() {
+    let size = (110, 32);
+    let mut app = live_session();
+    sync_live_session(&mut app, 4, true, Vec::new());
+    app.establish_autonomy(json!({"revision":1,"effective":{"deferred":true}}));
+    app.draft.insert("Check unrelated docs");
+    for (id, payload) in [
+        (
+            "rvw_guard",
+            json!({"type":"guardrail","action":"Write report"}),
+        ),
+        (
+            "rvw_permission",
+            json!({"type":"permission","action":"read","resources":["fixture"]}),
+        ),
+        (
+            "rvw_question",
+            json!({"type":"question","questions":[{"question":"Which plan?","options":[]}]}),
+        ),
+        (
+            "rvw_form",
+            json!({"type":"form","title":"Pick target","fields":[{"key":"target","type":"string"}]}),
+        ),
+    ] {
+        let kind = if payload["type"] == "form" {
+            "question"
+        } else {
+            payload["type"].as_str().unwrap()
+        };
+        app.apply_decision_event(&json!({"type":"session.review.deferred","data":{
+            "sessionID":"ses_child","rootSessionID":"ses_live","itemID":id,"sessionTitle":"Worker",
+            "reason":"defer_entry","kind":kind,"payload":payload}}));
+        assert!(
+            matches!(app.modal, Modal::None),
+            "unexpected prompt for {id}"
+        );
+    }
+    let requests = app.decisions.clone();
+    assert_eq!(requests.len(), 4);
+    sync_live_session(&mut app, 5, false, requests);
+    let visible = screen(&app, size);
+    assert!(
+        visible.contains("Review 4") && visible.contains("Check unrelated docs"),
+        "{visible}"
+    );
+    assert!(app.decision_draft.is_none());
+    assert!(matches!(
+        click_label(&mut app, size, "Review 4"),
+        Action::None
+    ));
+    assert!(matches!(
+        click_label(&mut app, size, "Write report"),
+        Action::None
+    ));
+    assert!(matches!(app.modal, Modal::Decision));
+    assert!(screen(&app, size).contains("Allow once"));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert_eq!(app.draft.text(), "Check unrelated docs");
+    assert!(matches!(app.edit(Key::Enter, size), Action::Send(_)));
+    assert_eq!(app.decisions.len(), 4);
+    assert!(app.can_write());
+    assert!(
+        matches!(app.prepare_retry_head(Instant::now()), OutboxDispatch::AdmitHead(id) if id == "ses_live")
+    );
+    app.establish_autonomy(json!({"revision":2,"effective":{"deferred":false}}));
+    app.dock_live_decision();
+    assert!(matches!(app.modal, Modal::Decision));
+    assert_eq!(app.decisions.len(), 4);
+    assert!(matches!(
+        app.prepare_retry_head(Instant::now()),
+        OutboxDispatch::None
+    ));
+    app.establish_autonomy(json!({"revision":3,"effective":{"deferred":true}}));
+    assert!(matches!(app.modal, Modal::None));
+    assert_eq!(app.decisions.len(), 4);
+}
+
+#[test]
 fn team_review_editor_returns_to_its_tab_without_spending_a_decision_on_escape() {
     let mut app = live_session();
     let size = (100, 28);
@@ -349,8 +471,7 @@ fn team_review_keeps_each_pending_answer_draft_when_switching_rows() {
     let first = review("rvw_first", "ses_first", "First worker question");
     let second = review("rvw_second", "ses_second", "Second worker question");
     sync_live_session(&mut app, 4, false, vec![first.clone(), second.clone()]);
-    assert!(matches!(app.modal, Modal::Decision));
-    app.edit(Key::Escape, size);
+    assert!(matches!(app.modal, Modal::None));
     click_label(&mut app, size, "Review 2");
     for (prompt, draft) in [
         ("First worker question", "Answer for the first worker"),
@@ -719,6 +840,55 @@ fn pending_model_switch_allows_one_correlated_decision() {
     assert!(
         matches!(app.prepare_retry_head(Instant::now()),OutboxDispatch::AdmitHead(id) if id == "ses_live")
     );
+}
+
+#[test]
+fn live_decision_reconnect_requires_fresh_identity_and_explicit_reselection() {
+    let mut app = live_session();
+    let size = (130, 36);
+    let kind = decision::Kind::Permission;
+    let request = decision::Pending::parse(kind, "ses_live", &json!({"sessionID":"ses_live","id":"per_current","action":"shell","resources":["fixture"],"save":["fixture"]})).unwrap();
+    sync_live_session(&mut app, 4, false, vec![request.clone()]);
+    app.draft.insert("keep my next prompt");
+    let Action::Control(identity, call, label) = app.edit(Key::Char('a'), size) else {
+        panic!("missing session decision")
+    };
+    assert_eq!(call.request["payload"]["reply"], "always");
+    app.busy = Some(Mutation::Control(identity.clone(), label));
+    app.disconnected("disconnected");
+    app.bind_connection(app.location.clone(), "live-epoch");
+    app.online = true;
+    assert!(!app.control_ready(&identity, &call));
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    let mut read = DecisionRead::default();
+    assert!(read.start());
+    read.invalidate();
+    assert!(read.settle(Ok(vec![request.clone()])).is_none());
+    assert!(read.start());
+    assert!(
+        read.settle::<Vec<decision::Pending>>(Err(io::Error::other("read failed")))
+            .is_none()
+    );
+    assert!(app.uncertain.contains(&identity));
+    read.retry_failed();
+    assert!(read.start());
+    app.establish_decisions(kind, read.settle(Ok(vec![request])).unwrap());
+    assert!(!app.uncertain.contains(&identity));
+    assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    let Action::Control(again, deny, _) = app.edit(Key::Char('n'), size) else {
+        panic!("missing explicit re-selection")
+    };
+    assert_eq!(again, identity);
+    assert_eq!(deny.operation, "session.permission.reject");
+    assert!(app.control_ready(&again, &deny));
+    assert!(!app.control_ready(&again, &call));
+    app.uncertain.insert(again);
+    app.status("Decision was not confirmed and will not be retried", true);
+    app.establish_decisions(kind, vec![]);
+    assert!(!app.notice.contains("not confirmed"));
+    assert!(app.decision_draft.is_none() && app.decisions.is_empty());
+    assert_eq!(app.draft.text(), "keep my next prompt");
 }
 
 #[test]

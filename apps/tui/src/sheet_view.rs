@@ -26,7 +26,7 @@ pub(crate) fn model(app: &App) -> Board {
         .decisions_by_arrival()
         .into_iter()
         .map(|request| sheet::GateInput {
-            id: request.identity.id().into(),
+            id: request.identity.clone(),
             session: request
                 .identity
                 .child_session()
@@ -40,11 +40,15 @@ pub(crate) fn model(app: &App) -> Board {
                 .iter()
                 .map(|(label, value)| ((*label).into(), terminal::safe_multiline(value)))
                 .collect(),
-            actions: request
-                .actions
-                .iter()
-                .map(|action| (*action).into())
-                .collect(),
+            actions: if app.gate_ready(request) {
+                request
+                    .actions
+                    .iter()
+                    .map(|action| (*action).into())
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
         .collect();
     let tasks = app
@@ -301,17 +305,37 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// The gate's keyed actions, one plain row each: `[n] Deny` in terracotta, the default
-/// `▌ [y] Allow once` in bold cobalt behind a cobalt bar, `[a] This Session` in ink.
-fn gate_rows(app: &App, id: &str, actions: &[String], width: usize) -> Vec<Row> {
+fn gate_rows(
+    app: &App,
+    id: &crate::decision::Identity,
+    actions: &[String],
+    width: usize,
+) -> Vec<Row> {
+    let selected = app
+        .decision_draft
+        .as_ref()
+        .filter(|draft| &draft.request.identity == id)
+        .map_or(Some("Allow once"), |draft| {
+            draft
+                .selected
+                .and_then(|index| draft.request.actions.get(index).copied())
+        });
     sheet::gate_keys(actions)
         .into_iter()
         .filter_map(|(binding, label)| {
             let key = key_label(app, binding)?;
-            let (lead, name, ink, bold) = match label.as_str() {
-                "Allow once" => ("▌ ", "Allow once", INFO, true),
-                "Allow for this Session" => ("", "This Session", TEXT, false),
-                other => ("", other, ERROR, false),
+            let name = match label.as_str() {
+                "Allow for this Session" => "This Session",
+                other => other,
+            };
+            let bold = selected == Some(label.as_str());
+            let lead = if bold { "▌ " } else { "" };
+            let ink = if bold {
+                INFO
+            } else if label == "Deny" {
+                ERROR
+            } else {
+                TEXT
             };
             Some(Row {
                 spans: vec![(

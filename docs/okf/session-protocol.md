@@ -35,10 +35,9 @@ sources:
   resource: repo:///docs/runtime.md#transcript-history
 generated:
   by: agent:ycoding
-  at: '2026-12-14T17:06:03Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
-
 
 ## Operations
 
@@ -89,7 +88,11 @@ The TUI reads Location Forms by directory and workspace independently of Session
 
 ## Review Box
 
+A new Form under assessment is absent from live lists. Automatic settlement can publish `form.replied` without a preceding `form.created`. A deferred question remains in Review without taking focus from the composer.[^runtime-forms][^spec-session]
+
 YCoding review-box state folds from durable `session.review.deferred.1`, `session.review.decided.1`, `session.review.withdrawn.1` and `session.review.consumed.1` events on the owning Session, with no projection table.[^spec-session]
+
+With Defer on, the terminal, Web and Desktop keep ordinary items in Review without taking composer focus or delaying unrelated prompts. Web and Desktop wait for a current Defer-off policy before presenting ordinary reviews automatically. Restart recovery remains blocking.[^spec-session]
 
 ## Restart
 

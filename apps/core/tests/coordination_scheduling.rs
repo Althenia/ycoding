@@ -1,3 +1,5 @@
+#[path = "session_support/deferred.rs"]
+mod deferred;
 #[allow(dead_code)]
 #[path = "session_support/coordination_admission.rs"]
 mod support;
@@ -52,6 +54,449 @@ async fn call(
         .await
         .map_err(|e| format!("{e:?}"))?;
     Ok(serde_json::from_str(&ycoding_schema::stringify_json(&output.structured)).unwrap())
+}
+
+async fn suspend_member(fixture: &support::Fixture, member: &str, reason: &str) {
+    use serde_json::json;
+    use ycoding_store::session::NewEvent;
+
+    for (kind, data) in [
+        ("started", json!({"sessionID":member})),
+        ("interrupted", json!({"sessionID":member,"reason":reason})),
+    ] {
+        if kind == "interrupted" {
+            fixture
+                .sessions
+                .suspend(&[support::id(member)], 2)
+                .await
+                .unwrap();
+        }
+        fixture
+            .sessions
+            .publish(NewEvent {
+                id: format!("evt_{member}_{kind}").into(),
+                aggregate_id: member.into(),
+                created: 2,
+                type_: format!("session.execution.{kind}.1").into(),
+                data: parse_json(&data.to_string()).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[compio::test]
+async fn fresh_board_assignment_after_shutdown_is_admitted_once() {
+    use serde_json::json;
+    use ycoding_schema::coordination::TaskState;
+
+    if isolated_work_test() {
+        return;
+    }
+    let fixture = support::fixture(["ses_alpha"]).await;
+    fixture.coordination.activate(&fixture.group.id).unwrap();
+    let member = support::id("ses_alpha");
+    suspend_member(&fixture, "ses_alpha", "shutdown").await;
+    let runtime = fixture.runtime();
+    runtime.recover().await.unwrap();
+    runtime.resume_admitted().await.unwrap();
+    support::quiesce(fixture.execution, &member).await;
+    let trace = || support::trace(&fixture.sessions, &member);
+    assert_eq!(trace(), ["started", "interrupted"]);
+    assert_eq!(fixture.script.drains("ses_alpha"), 0);
+
+    let task = json!({"action":"send","sessionID":"ses_alpha","text":"Check new work","taskTitle":"Check","messageID":"msg_fresh"});
+    let sent = call(&runtime, "ses_master", task.clone()).await.unwrap();
+    assert_eq!(sent["reconciled"], false);
+    support::quiesce(fixture.execution, &member).await;
+    let expected = [
+        "started",
+        "interrupted",
+        "admitted:msg_fresh",
+        "started",
+        "succeeded",
+    ];
+    assert_eq!(trace(), expected);
+    let id = support::message("msg_fresh");
+    let receipt = fixture
+        .sessions
+        .admission(&member, &id, "user")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt.coordination_group_id.as_ref(),
+        Some(fixture.group.id.as_lossless())
+    );
+    assert!(fixture.sessions.message(&id).unwrap().is_some());
+    assert!(fixture.sessions.pending_list(&member).unwrap().is_empty());
+    let retry = call(&runtime, "ses_master", task).await.unwrap();
+    assert_eq!(retry["reconciled"], true);
+    runtime.resume_admitted().await.unwrap();
+    support::quiesce(fixture.execution, &member).await;
+    assert_eq!(trace(), expected);
+    assert_eq!(fixture.script.drains("ses_alpha"), 1);
+    let board = runtime.board(&fixture.group.id).await.unwrap();
+    assert_eq!(board.tasks.len(), 1);
+    assert_eq!(board.tasks[0].task_id, id);
+    assert_eq!(board.tasks[0].state, TaskState::Completed);
+    fixture.execution.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn startup_and_reconciliation_do_not_dispatch_suspended_board_work() {
+    use serde_json::json;
+    use ycoding_schema::coordination::TaskState;
+
+    if isolated_work_test() {
+        return;
+    }
+    let fixture = support::fixture(["ses_alpha", "ses_waiting", "ses_stopped", "ses_held"]).await;
+    fixture.coordination.activate(&fixture.group.id).unwrap();
+    let runtime = fixture.runtime();
+    let master = "ses_master";
+    fixture
+        .script
+        .blocking
+        .lock()
+        .unwrap()
+        .insert("ses_alpha".into());
+    let predecessor = json!({"action":"send","sessionID":"ses_alpha","text":"Prepare","taskTitle":"Prepare","messageID":"msg_prepare"});
+    call(&runtime, master, predecessor).await.unwrap();
+    fixture.script.wait_for_member_start().await;
+    let queued = json!({"action":"send","sessionID":"ses_waiting","text":"Check","taskTitle":"Check","messageID":"msg_waiting","dependsOnTaskIDs":["msg_prepare"]});
+    call(&runtime, master, queued.clone()).await.unwrap();
+    suspend_member(&fixture, "ses_waiting", "shutdown").await;
+    suspend_member(&fixture, "ses_stopped", "user").await;
+    let held = support::id("ses_held");
+    hold_input(&fixture, &held).await;
+    suspend_member(&fixture, "ses_held", "shutdown").await;
+    fixture.script.release.add_permits(1);
+    support::quiesce(fixture.execution, &support::id("ses_alpha")).await;
+
+    let restarted = fixture.runtime();
+    restarted.recover().await.unwrap();
+    restarted.resume_admitted().await.unwrap();
+    let board = restarted.board(&fixture.group.id).await.unwrap();
+    assert_eq!(board.tasks[0].state, TaskState::Completed);
+    assert_eq!(board.tasks[1].state, TaskState::Queued);
+    assert_eq!(
+        call(&restarted, master, queued).await.unwrap()["reconciled"],
+        true
+    );
+    let stopped = json!({"action":"send","sessionID":"ses_stopped","text":"Stay stopped","taskTitle":"Stop","messageID":"msg_stopped"});
+    call(&restarted, master, stopped).await.unwrap();
+    let pending = json!({"action":"send","sessionID":"ses_held","text":"New work","taskTitle":"New","messageID":"msg_new"});
+    call(&restarted, master, pending).await.unwrap();
+    support::quiesce(fixture.execution, &held).await;
+    assert_eq!(
+        support::trace(&fixture.sessions, &held),
+        ["admitted:msg_held", "started", "interrupted"]
+    );
+    assert!(
+        fixture
+            .sessions
+            .pending(&support::message("msg_held"))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fixture.script.drains("ses_held"), 0);
+    for name in ["ses_waiting", "ses_stopped"] {
+        let id = support::id(name);
+        support::quiesce(fixture.execution, &id).await;
+        assert_eq!(
+            support::trace(&fixture.sessions, &id),
+            ["started", "interrupted"]
+        );
+        assert_eq!(fixture.script.drains(name), 0);
+    }
+    fixture.execution.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn synthetic_promotions_preserve_board_success() {
+    if !isolated_work_test() {
+        promotion_outcome("success").await;
+    }
+}
+
+#[compio::test]
+async fn synthetic_promotions_preserve_board_failure() {
+    if !isolated_work_test() {
+        promotion_outcome("failure").await;
+    }
+}
+
+#[compio::test]
+async fn replacement_prompt_does_not_credit_its_result_to_the_board() {
+    if !isolated_work_test() {
+        promotion_outcome("replacement").await;
+    }
+}
+
+#[compio::test]
+async fn interruption_after_synthetic_promotion_cancels_the_board_task() {
+    if !isolated_work_test() {
+        promotion_outcome("interruption").await;
+    }
+}
+
+async fn promotion_outcome(outcome: &str) {
+    use serde_json::json;
+    use ycoding_core::session::pending::Request;
+    use ycoding_schema::{DomainDecode, coordination::TaskState, event, session_pending};
+    use ycoding_store::session::NewEvent;
+
+    let fixture = support::fixture(["ses_alpha"]).await;
+    fixture.coordination.activate(&fixture.group.id).unwrap();
+    let runtime = fixture.runtime();
+    let member = support::id("ses_alpha");
+    let sessions = &fixture.sessions;
+    fixture
+        .script
+        .blocking
+        .lock()
+        .unwrap()
+        .insert("ses_alpha".into());
+    let task = json!({"action":"send","sessionID":"ses_alpha","text":"Check build","taskTitle":"Build","messageID":"msg_build"});
+    call(&runtime, "ses_master", task.clone()).await.unwrap();
+    fixture.script.wait_for_member_start().await;
+    assert!(sessions.promote_next_queued(&member, 10).await.unwrap());
+    let shell = json!({"text":"<shell id=\"sh_build\" state=\"completed\" command=\"build\">done</shell>","description":"build","metadata":{"source":"shell","shellID":"sh_build","invocationID":"call_build","state":"completed","exit":0}});
+    let mut inputs = vec![
+        ("msg_shell", "synthetic", shell),
+        (
+            "msg_notice",
+            "synthetic",
+            json!({"text":"Child finished","metadata":{"source":"subagent"}}),
+        ),
+    ];
+    if outcome == "replacement" {
+        inputs.push((
+            "msg_replacement",
+            "user",
+            json!({"text":"Instead check docs","metadata":{"source":"shell"}}),
+        ));
+    }
+    for (id, kind, data) in inputs {
+        let input = json!({"type":kind,"data":data,"delivery":"steer"});
+        sessions
+            .admit(Request {
+                id: support::message(id),
+                session_id: member.clone(),
+                event_id: event::Id::new(format!("evt_{id}")).unwrap(),
+                created: 11,
+                input: session_pending::Message::decode(&parse_json(&input.to_string()).unwrap())
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sessions.promote_steers(&member, 12).await.unwrap(), 1);
+        assert!(sessions.message(&support::message(id)).unwrap().is_some());
+        if kind == "synthetic" {
+            runtime.resume_admitted().await.unwrap();
+            let board = runtime.board(&fixture.group.id).await.unwrap();
+            assert_eq!(board.tasks[0].state, TaskState::Running);
+        }
+    }
+    if outcome == "interruption" {
+        fixture.execution.interrupt(&member).await.unwrap();
+    } else {
+        for (kind, mut data) in [
+            (
+                "step.started",
+                json!({"agent":"build","model":{"providerID":"test","id":"test"}}),
+            ),
+            ("text.started", json!({"ordinal":0})),
+            ("text.ended", json!({"ordinal":0,"text":"Check finished"})),
+            (
+                "step.ended",
+                json!({"finish":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}),
+            ),
+        ] {
+            data["sessionID"] = json!("ses_alpha");
+            data["assistantMessageID"] = json!("msg_answer");
+            sessions
+                .publish(NewEvent {
+                    id: format!("evt_{}", kind.replace('.', "_")).into(),
+                    aggregate_id: "ses_alpha".into(),
+                    created: 13,
+                    type_: format!("session.{kind}.1").into(),
+                    data: parse_json(&data.to_string()).unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+        if outcome == "failure" {
+            fixture
+                .script
+                .failing
+                .lock()
+                .unwrap()
+                .insert("ses_alpha".into());
+        }
+        fixture.script.release.add_permits(1);
+    }
+    support::quiesce(fixture.execution, &member).await;
+    let restarted = fixture.runtime();
+    restarted.resume_admitted().await.unwrap();
+    assert_eq!(
+        call(&restarted, "ses_master", task).await.unwrap()["reconciled"],
+        true
+    );
+    let board = restarted.board(&fixture.group.id).await.unwrap();
+    assert_eq!(board.tasks.len(), 1);
+    let settled = &board.tasks[0];
+    assert_eq!(settled.task_id, support::message("msg_build"));
+    match outcome {
+        "replacement" | "interruption" => {
+            assert_eq!(settled.state, TaskState::Cancelled);
+            assert!(settled.result.is_none());
+        }
+        _ => {
+            let (state, summary) = if outcome == "success" {
+                (TaskState::Completed, "Check finished")
+            } else {
+                (TaskState::Failed, "Synthetic turn failure after start")
+            };
+            assert_eq!(settled.state, state);
+            let result = settled.result.as_ref().unwrap();
+            assert_eq!(result.message_id, Some(support::message("msg_answer")));
+            assert_eq!(result.summary.as_ref().unwrap().as_str(), Some(summary));
+        }
+    }
+    assert_eq!(fixture.script.drains("ses_alpha"), 1);
+    fixture.execution.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn post_shutdown_assignment_waits_for_dependency() {
+    if !isolated_work_test() {
+        delayed_dispatch(false).await;
+    }
+}
+
+#[compio::test]
+async fn post_shutdown_assignment_waits_for_capacity() {
+    if !isolated_work_test() {
+        delayed_dispatch(true).await;
+    }
+}
+
+async fn delayed_dispatch(capacity: bool) {
+    use serde_json::json;
+    use ycoding_schema::{DomainDecode, coordination as c};
+
+    let fixture = support::fixture(["ses_alpha", "ses_waiting"]).await;
+    let group = &fixture.group.id;
+    if capacity {
+        fixture
+            .coordination
+            .update(
+                group,
+                c::UpdateInput {
+                    revision: fixture.group.revision,
+                    name: None,
+                    master_session_id: None,
+                    member_session_ids: None,
+                    settings: Some(
+                        c::GroupSettings::decode(&parse_json(r#"{"concurrency":1}"#).unwrap())
+                            .unwrap(),
+                    ),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    fixture.coordination.activate(group).unwrap();
+    suspend_member(&fixture, "ses_waiting", "shutdown").await;
+    let runtime = fixture.runtime();
+    let member = support::id("ses_waiting");
+    let master = "ses_master";
+    let alpha = support::id("ses_alpha");
+    let subscriber = fixture
+        .feed
+        .subscribe_types(
+            Scope::Session(alpha.clone()),
+            &["session.execution.succeeded.1"],
+            || {},
+        )
+        .unwrap();
+    fixture
+        .script
+        .blocking
+        .lock()
+        .unwrap()
+        .insert("ses_alpha".into());
+    call(&runtime, master, json!({"action":"send","sessionID":"ses_alpha","text":"Prepare","taskTitle":"Prepare","messageID":"msg_prepare"})).await.unwrap();
+    fixture.script.wait_for_member_start().await;
+    let mut task = json!({"action":"send","sessionID":"ses_waiting","text":"Check","taskTitle":"Check","messageID":"msg_waiting"});
+    if !capacity {
+        task["dependsOnTaskIDs"] = json!(["msg_prepare"]);
+    }
+    let id = support::message("msg_waiting");
+    let admission = || fixture.sessions.admission(&member, &id, "user").unwrap();
+    assert_eq!(
+        call(&runtime, master, task.clone()).await.unwrap()["reconciled"],
+        false
+    );
+    assert_eq!(
+        call(&runtime, master, task.clone()).await.unwrap()["reconciled"],
+        true
+    );
+    assert!(admission().is_none());
+    assert_eq!(fixture.script.drains("ses_waiting"), 0);
+    fixture.script.release.add_permits(1);
+    support::quiesce(fixture.execution, &alpha).await;
+    let completed = subscriber.next().unwrap().unwrap();
+    let restarted = fixture.runtime();
+    restarted.resume_admitted().await.unwrap();
+    restarted.handle(&completed.payload).await.unwrap();
+    assert!(
+        admission().is_none(),
+        "startup cannot restore dispatch authority"
+    );
+    assert_eq!(
+        call(&runtime, master, task.clone()).await.unwrap()["reconciled"],
+        true
+    );
+    assert!(
+        admission().is_none(),
+        "reconciliation cannot start suspended work"
+    );
+    fixture.coordination.pause(group).unwrap();
+    runtime.handle(&completed.payload).await.unwrap();
+    assert!(admission().is_none(), "a pause still blocks admission");
+    fixture.coordination.activate(group).unwrap();
+    runtime.handle(&completed.payload).await.unwrap();
+    support::quiesce(fixture.execution, &member).await;
+    assert!(
+        admission().is_some(),
+        "gate release must admit the fresh assignment"
+    );
+    assert!(fixture.sessions.message(&id).unwrap().is_some());
+    runtime.handle(&completed.payload).await.unwrap();
+    assert_eq!(
+        call(&runtime, master, task).await.unwrap()["reconciled"],
+        true
+    );
+    fixture.runtime().resume_admitted().await.unwrap();
+    support::quiesce(fixture.execution, &member).await;
+    assert_eq!(fixture.script.drains("ses_waiting"), 1);
+    assert_eq!(
+        support::trace(&fixture.sessions, &member),
+        [
+            "started",
+            "interrupted",
+            "admitted:msg_waiting",
+            "started",
+            "succeeded"
+        ]
+    );
+    assert_eq!(
+        runtime.board(group).await.unwrap().tasks[1].state,
+        c::TaskState::Completed
+    );
+    fixture.execution.shutdown().await.unwrap();
 }
 
 #[compio::test]
@@ -207,19 +652,8 @@ async fn closed_work_stays_lookupable_without_growing_the_active_book() {
     fixture.execution.shutdown().await.unwrap();
 }
 
-#[compio::test]
-async fn due_work_does_not_wake_a_master_with_held_input_or_revive_cancelled_work() {
-    use serde_json::json;
+async fn hold_input(fixture: &support::Fixture, id: &ycoding_schema::session::Id) {
     use ycoding_schema::{event, session_delivery::Delivery, session_pending};
-    if isolated_work_test() {
-        return;
-    }
-    let fixture = support::fixture(["ses_alpha"]).await;
-    let runtime = fixture.runtime();
-    let master = "ses_master";
-    let id = support::id(master);
-    fixture.coordination.activate(&fixture.group.id).unwrap();
-    call(&runtime, master, json!({"action":"track","workID":"reports","kind":"assignment","objective":"Prepare reports","acceptance":"Open the reports"})).await.unwrap();
     fixture
         .execution
         .prompt(
@@ -242,6 +676,21 @@ async fn due_work_does_not_wake_a_master_with_held_input_or_revive_cancelled_wor
         )
         .await
         .unwrap();
+}
+
+#[compio::test]
+async fn due_work_does_not_wake_a_master_with_held_input_or_revive_cancelled_work() {
+    use serde_json::json;
+    if isolated_work_test() {
+        return;
+    }
+    let fixture = support::fixture(["ses_alpha"]).await;
+    let runtime = fixture.runtime();
+    let master = "ses_master";
+    let id = support::id(master);
+    fixture.coordination.activate(&fixture.group.id).unwrap();
+    call(&runtime, master, json!({"action":"track","workID":"reports","kind":"assignment","objective":"Prepare reports","acceptance":"Open the reports"})).await.unwrap();
+    hold_input(&fixture, &id).await;
     fixture.runtime().review_work(100).await.unwrap();
     support::quiesce(fixture.execution, &id).await;
     assert_eq!(fixture.script.drains(master), 0);
@@ -263,6 +712,42 @@ async fn due_work_does_not_wake_a_master_with_held_input_or_revive_cancelled_wor
     assert_eq!(fixture.script.drains(master), 1);
     assert!(fixture.sessions.pending_list(&id).unwrap().is_empty());
     fixture.execution.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn deferred_attention_allows_due_work_but_live_waits_still_block() {
+    if isolated_work_test() {
+        return;
+    }
+    let f = support::fixture(["ses_alpha"]).await;
+    let master = support::id("ses_master");
+    f.coordination.activate(&f.group.id).unwrap();
+    let runtime = f.runtime();
+    call(&runtime,"ses_master",serde_json::json!({"action":"track","workID":"docs","kind":"assignment","objective":"Check docs","acceptance":"Links resolve"})).await.unwrap();
+    deferred::open(&f.store, &master).await;
+    assert!(
+        f.sessions
+            .index_snapshot()
+            .unwrap()
+            .activity
+            .waiting_roots
+            .contains(master.as_lossless())
+    );
+    let waiting = f
+        .sessions
+        .live_source(ycoding_core::session::index::Live::Waiting);
+    waiting.publish([master.as_lossless().clone()].into());
+    runtime.review_work(100).await.unwrap();
+    support::quiesce(f.execution, &master).await;
+    assert_eq!(f.script.drains("ses_master"), 0);
+    drop(waiting);
+    for now in [200, 300] {
+        f.runtime().review_work(now).await.unwrap();
+        support::quiesce(f.execution, &master).await;
+        assert_eq!(f.script.drains("ses_master"), 1);
+    }
+    deferred::assert_pending(&f.store, &master);
+    f.execution.shutdown().await.unwrap();
 }
 
 #[compio::test]

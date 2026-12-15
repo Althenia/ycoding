@@ -485,27 +485,27 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
         (
             Role::Master,
             false,
-            "613ab266789defe93f85e9ddef39aa82859c0c830ecba5008266a182a86bbf43",
+            "619374ff57bac1c2ff8d490e17260c07cdc83ecefd4374aca2455e8297fb0364",
         ),
         (
             Role::Master,
             true,
-            "613ab266789defe93f85e9ddef39aa82859c0c830ecba5008266a182a86bbf43",
+            "619374ff57bac1c2ff8d490e17260c07cdc83ecefd4374aca2455e8297fb0364",
         ),
         (
             Role::Supervisor,
             false,
-            "60aefbba3f51803c2e928f4f3203fb14ef4200606804eed37ff13d9f7e131472",
+            "04b3f2169feaa591cb193482eb8b0a41128310ed100ea16b8663aaebdcd1579d",
         ),
         (
             Role::Supervisor,
             true,
-            "60aefbba3f51803c2e928f4f3203fb14ef4200606804eed37ff13d9f7e131472",
+            "04b3f2169feaa591cb193482eb8b0a41128310ed100ea16b8663aaebdcd1579d",
         ),
         (
             Role::Executor,
             false,
-            "19f029ca25f6332f93ddf1d4e309865a91a9d854d3b7eeb8ce8a77a9bd5bd7b3",
+            "7e6497215eef8e4d2739a93155c57dbc8b9bf5f451a78ae7a36387d20652df5c",
         ),
         (
             Role::Executor,
@@ -557,6 +557,24 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
             role == Role::Supervisor,
             "{role:?}"
         );
+        assert_eq!(
+            initial
+                .as_str()
+                .unwrap()
+                .contains("Use `project status` with sessionID"),
+            role != Role::Executor
+        );
+        assert_eq!(
+            initial
+                .as_str()
+                .unwrap()
+                .contains("projectActive, archived, suspended and revert"),
+            role != Role::Executor
+        );
+        if role != Role::Executor {
+            let voice = initial.as_str().unwrap();
+            assert!(!voice.contains("always wakes it"));
+        }
         assert_eq!(digest(&initial), expected, "{role:?}, {coordinating}");
         assert_eq!((source.changed)(&value, &value).unwrap(), initial);
         if role == Role::Executor {
@@ -564,7 +582,7 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
             let expected = if coordinating {
                 "c041987d38cfa740ce9e90c29299b41eaa18739ac350226615b89c0276e3d410"
             } else {
-                "702cc8a3ee2a0bef70ec1f7e800540735233929ac31833b1048770a72c6e5563"
+                "4ffeb1cdee9482fcc16465c1ec42f832f14073bc1d59da2fe0407e277aa9f912"
             };
             assert_eq!(
                 digest(&(source.changed)(&previous, &value).unwrap()),
@@ -683,6 +701,8 @@ fn project_owners_and_executors_recover_within_their_roles_before_escalating_unr
             "Follow explicit directives without arguing; state a verified technical risk plainly once if needed, then execute the chosen direction.",
             "Work fast, reliably, and proactively toward the goal: decide reversible local choices from evidence and exhaust compliant local diagnosis and recovery on errors, conflicts, and failing checks before escalating.",
             "Keep independent authorized work moving while an affected lane waits.",
+            "With Defer on, continue independent work and leave unresolved decisions to the user in Review.",
+            "Never retry a deferred action, assume an answer or bypass a restart recovery hold.",
             "Report a blocker only after reasonable recovery, naming the blocked action and target, verified evidence, and the decision or input needed.",
             "Honor explicit pauses and cancellations.",
             "Preserve model, provider, profile, tool, toolchain and filesystem limits, protect secrets, and stay within authorized side effects.",

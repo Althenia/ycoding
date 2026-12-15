@@ -178,6 +178,27 @@ async fn spawn_discovery(executable: &Path) -> Result<acp::Spawn, Error> {
     spawn_with_settings(executable, DISCOVERY_SETTINGS).await
 }
 
+fn launch_args(settings: &str) -> Vec<String> {
+    [
+        "--settings",
+        settings,
+        "acp",
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
+pub(crate) fn check_launch(
+    policy: &LeafPolicy,
+    context: &Context,
+    executable: &Path,
+) -> Result<(), Error> {
+    acp::Host::check_launch(policy, context, executable, &launch_args(SESSION_SETTINGS))
+        .map_err(acp_error)
+}
+
 async fn spawn_with_settings(executable: &Path, settings: &str) -> Result<acp::Spawn, Error> {
     let (cwd, lifetime): (PathBuf, Option<Arc<dyn Send + Sync>>) =
         crate::exec::spawn_blocking(move || {
@@ -193,15 +214,7 @@ async fn spawn_with_settings(executable: &Path, settings: &str) -> Result<acp::S
         .ok_or(Error::ConfinementUnavailable)?;
     Ok(acp::Spawn {
         executable: executable.to_owned(),
-        args: [
-            "--settings",
-            settings,
-            "acp",
-            "--disable-telemetry",
-            "--include-default-customizations=false",
-        ]
-        .map(str::to_owned)
-        .into(),
+        args: launch_args(settings),
         cwd,
         environment: environment().collect(),
         lifetime,

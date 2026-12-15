@@ -85,7 +85,9 @@ export function actionableDecisions(input: {
         question: task.question!,
       }))
     : []
-  const reviewItems: readonly DockedDecision[] = reviewItemsInScope(view).map((item, index) => ({
+  const policy = view.autonomy
+  const dockReviews = policy?.effective?.deferred === false && !policy.effectivePending
+  const reviewItems: readonly DockedDecision[] = reviewItemsInScope(view).filter(item => item.kind === "recovery" || dockReviews).map((item, index) => ({
     key: `review:${item.itemID}`,
     kind: item.kind,
     source: "review" as const,

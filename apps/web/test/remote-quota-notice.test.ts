@@ -4,6 +4,7 @@ import { createRemoteHttp } from "../src/remote/http"
 import { createNotificationDelivery, type DesktopAlert } from "../src/remote/notifications"
 import { normalizeNotificationPreferences } from "../src/remote/preferences"
 import { createRemoteStore } from "../src/remote/store"
+import { createRemoteQueries } from "../src/remote/queries"
 import type { RemoteTransport, RemoteTransportHandlers } from "../src/remote/transport"
 import { startRelayDouble, waitFor } from "./relay-double"
 
@@ -42,6 +43,31 @@ async function quotaHarness(preferences = normalizeNotificationPreferences(undef
 }
 
 describe("live quota notices in the remote store", () => {
+  test("a Usage publication releases a dashboard awaiting recovery without replaying refresh", async () => {
+    const fixture = await quotaHarness()
+    try {
+      const store = fixture.store
+      const scope = { deviceID: store.state().activeDeviceID!, generation: store.state().generation }
+      const calls: unknown[] = []
+      const queries = createRemoteQueries({ ...store.link, request: async (_, operation, request) => {
+        calls.push([operation, request?.input])
+        if (calls.length === 1) return { status: "unknown", error: { code: "outcome_unknown", message: "Interrupted" } }
+        return { status: "ok", value: { data: { status: "preparing" } } }
+      } }, store.queryClient)
+      const loading = queries.loadUsageDashboard(scope, {}, "entry")
+      await Promise.resolve()
+      const handlers = fixture.sockets.at(-1)!.handlers
+      handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED" }])
+      await Promise.resolve()
+      expect(calls).toHaveLength(1)
+      handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_USAGE_UPDATED" }])
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(calls).toEqual([["usage.dashboard", { refresh: true }], ["usage.dashboard", { refresh: false }]])
+      await loading
+      expect(store.queryClient.getQueryData(queries.usageStage(scope).queryKey)?.quota?.phase).toBe("preparing")
+    } finally { await fixture.stop() }
+  })
+
   test("a quota frame adds one local row for the verified source machine and a repeat adds none", async () => {
     const test = await quotaHarness()
     try {

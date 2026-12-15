@@ -3,11 +3,14 @@ import { declarationsWhere, parseStylesheet } from "../../styles/css-rules"
 
 test("selected Session prose fills the same track as tools while user bubbles stay bounded", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
-  const capped = sheet.rules.filter((rule) => rule.header.includes("transcript-md") && Object.values(rule.declarations).some((value) => value.includes("--yc-measure")))
-  expect(capped).toEqual([])
   const spine = parseStylesheet("spine-node.css", await Bun.file(new URL("./spine-node.css", import.meta.url)).text())
-  const constrained = [...sheet.rules, ...spine.rules].filter(rule =>
-    /\.transcript-(message__text|md)$/.test(rule.header) &&
+  const rules = [...sheet.rules, ...spine.rules]
+  const capped = rules.filter(rule => rule.header.includes("transcript-md") && Object.values(rule.declarations).some(value => value.includes("--yc-measure")))
+  expect(capped).toEqual([])
+  const replyBlock = /\.transcript-(?:message__text|md|md__code|md__table|tool)\s*(?:,|$)/
+  const prose = /\.transcript-md(?=[\s>])[^,]*[\s>](?:p|ul|ol|blockquote|hr|:(?:is|where)\([^)]*\b(?:p|ul|ol|blockquote|hr)\b[^)]*\))\s*(?:,|$)/
+  const constrained = rules.filter(rule =>
+    (replyBlock.test(rule.header) || prose.test(rule.header)) &&
     Object.entries(rule.declarations).some(([property, value]) => /^(max-)?(width|inline-size)$/.test(property) && !["auto", "none", "100%"].includes(value)))
   expect(constrained.map(rule => [rule.header, rule.declarations])).toEqual([])
   expect(rulesFor(sheet, ".transcript-message__text")["min-inline-size"]).toBe("0")

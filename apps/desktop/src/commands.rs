@@ -40,6 +40,12 @@ pub fn run(name: &str, args: &str, scope: &Scope<'_>) -> Option<Effect> {
         return Some(effect);
     }
     match name {
+        "goal" => {
+            return scope
+                .session
+                .and(scope.revision)
+                .map(|_| Effect::Goal(args.trim().into()));
+        }
         "editor" => return Some(Effect::SessionTool(SessionTool::EditDraft)),
         "prompt" => return Some(Effect::SessionTool(SessionTool::Generation(args.into()))),
         _ => {}
@@ -133,6 +139,17 @@ pub fn composer(text: &str, locked: bool, state: &State) -> Option<Effect> {
     else {
         return None;
     };
+    if name == "goal"
+        && (state.page != Page::Chat
+            || state.connection.revision().is_none()
+            || state
+                .chat
+                .session
+                .as_ref()
+                .is_none_or(|row| state.chat.selected_session.as_ref() != Some(&row.id)))
+    {
+        return Some(Effect::Note(NEEDS_SESSION.into()));
+    }
     if name == "btw-send"
         && !state
             .chat

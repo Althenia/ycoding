@@ -22,7 +22,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-13T09:17:50Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
@@ -98,9 +98,11 @@ Every usage summary and report names what it aggregates in `scope` (`session`, `
 
 Usage publication stages prompt and task costs per Session subtree and prompt anchor, and `session.promptCosts` and `session.taskCosts` serve those entries from the current or last good revision by keyed lookup, returning `unavailable` with the preparation state until a publication covers the requested Session.[^runtime-doc]
 
+An unavailable Session summary or task cost is not evidence of zero spend. When preparation has failed, that cause takes precedence over consumer lag until a usable publication is available.[^spec-v2]
+
 A published Usage revision stays current only while its source tables are unchanged, and admission receipts are among them because prompt attribution resolves through them and receipt backfill or re-admission after a revert can change the attribution of retained requests; event, message and credential writes do not invalidate it.[^runtime-doc]
 
-Ordinary Usage lookups do not prepare reports: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`. A dashboard read, including explicit refresh, can return its ready summary with missing or failed optional report sections omitted. Refresh does not force a provider fetch. When a preparing section settles at a new accounting revision, the Web client also reads the selected ready reports omitted from that request at the older revision, without requesting preparation.[^runtime-doc]
+Ordinary Usage lookups do not prepare reports: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`. A dashboard read, including explicit refresh, can return its ready summary with missing or failed optional report sections omitted. Explicit report demand survives a cold or changing publication. A ready dashboard can queue a cold Location for background quota preparation even on a lookup. Refresh does not force a provider fetch. After an unknown outcome, the Web client waits at most one second for recovery before one lookup without Refresh, within the 30-second dashboard deadline. When a preparing section settles at a new accounting revision, the Web client also reads the selected ready reports omitted from that request at the older revision, without requesting preparation.[^runtime-doc]
 
 ## Related Concepts
 

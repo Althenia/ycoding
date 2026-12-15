@@ -816,13 +816,31 @@ impl Desktop {
             .and_then(|_| view::displayable(&state.chat.cost, &state.connection))
             .filter(|spend| spend.amount().is_some())
             .map(|spend| {
+                let stale = state.companion.as_ref().is_some_and(|data| {
+                    data.accounting[crate::companion::Account::Session as usize]
+                        .error
+                        .is_some()
+                });
                 mono()
                     .scene_probe("top-bar-cost")
+                    .relative()
                     .flex_none()
                     .px_1()
                     .text_size(px(13.))
                     .text_color(rgb(palette.secondary_ink))
                     .child(spend.label())
+                    .when(stale, |cost| {
+                        cost.child(
+                            div()
+                                .absolute()
+                                .top(px(19.))
+                                .left_1()
+                                .text_size(px(11.))
+                                .line_height(px(12.))
+                                .text_color(rgb(palette.warning_ink))
+                                .child("stale"),
+                        )
+                    })
             });
         let side = || {
             div()

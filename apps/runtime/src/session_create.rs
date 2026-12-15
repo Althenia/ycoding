@@ -12,7 +12,7 @@ use ycoding_core::ycoding_store::session::NewEvent;
 use ycoding_protocol::v5;
 
 const DECISION_AGENT: &str = "decision";
-pub(crate) const TITLE_MAX_CHARS: usize = 120;
+pub(crate) use ycoding_core::session::lifecycle::TITLE_MAX_CHARS;
 
 pub async fn create(
     invocation: Invocation,
@@ -247,15 +247,7 @@ async fn bound(state: &Path, directory: &LosslessString) -> Result<std::path::Pa
 }
 
 pub(crate) fn session_title(title: LosslessString) -> Result<LosslessString, Failure> {
-    let units = title.code_units().collect::<Vec<_>>();
-    let edge = |unit: Option<&u16>| unit.is_none_or(|unit| ecmascript_space(*unit));
-    if units
-        .iter()
-        .any(|unit| matches!(unit, 0x00..=0x1f | 0x7f..=0x9f | 0x202a..=0x202e | 0x2066..=0x2069))
-        || edge(units.first())
-        || edge(units.last())
-        || char::decode_utf16(units.iter().copied()).count() > TITLE_MAX_CHARS
-    {
+    if !ycoding_core::session::lifecycle::valid_title(&title) {
         return Err(Failure::InvalidField {
             message: format!(
                 "Title must be trimmed, nonblank, at most {TITLE_MAX_CHARS} characters, and free of control characters"
@@ -303,14 +295,6 @@ fn missing_directory(directory: &LosslessString) -> Result<bool, Failure> {
             "The selected directory could not be created",
         )),
     }
-}
-
-fn ecmascript_space(unit: u16) -> bool {
-    matches!(
-        unit,
-        0x20 | 0xa0 | 0x1680 | 0x2000
-            ..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff
-    )
 }
 
 fn create_failure(error: ycoding_core::session::run_coordinator::Error) -> Failure {

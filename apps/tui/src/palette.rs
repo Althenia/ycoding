@@ -1204,8 +1204,11 @@ pub(crate) fn gate_label(command: Command) -> Option<&'static str> {
 }
 
 /// The oldest pending request with a gate action: the one the Gate section settles.
-pub(crate) fn pending_gate(app: &App) -> Option<(String, Vec<&'static str>)> {
+pub(crate) fn pending_gate(app: &App) -> Option<(crate::decision::Identity, Vec<&'static str>)> {
     app.decisions_by_arrival().into_iter().find_map(|request| {
+        if !app.gate_ready(request) {
+            return None;
+        }
         let actions = request
             .actions
             .iter()
@@ -1216,7 +1219,7 @@ pub(crate) fn pending_gate(app: &App) -> Option<(String, Vec<&'static str>)> {
                     .any(|(label, _)| label == action)
             })
             .collect::<Vec<_>>();
-        (!actions.is_empty()).then(|| (request.identity.id().to_owned(), actions))
+        (!actions.is_empty()).then(|| (request.identity.clone(), actions))
     })
 }
 

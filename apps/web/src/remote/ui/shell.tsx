@@ -1474,13 +1474,9 @@ function ConversationView(props: {
     })
   }
   const [collapsedKey, setCollapsedKey] = createSignal<string>()
-  let activeSession = state().activeSessionID
+  const decisionScope = createMemo(() => JSON.stringify([state().activeDeviceID, state().generation, state().activeSessionID]))
+  createEffect(on(decisionScope, () => setCollapsedKey(undefined)))
   createEffect(() => {
-    const current = state().activeSessionID
-    if (current !== activeSession) {
-      activeSession = current
-      setCollapsedKey(undefined)
-    }
     setCollapsedKey((value) => nextCollapsedKey(value, decisions()))
   })
   onMount(() => {
@@ -1524,7 +1520,7 @@ function ConversationView(props: {
     const position = () => ({ index: Math.max(0, decisions().findIndex((entry) => entry.key === first.key)) + 1, total: decisions().length })
     if (first.source === "review") {
       const item = () => { const current = decision(); return current.source === "review" ? current.item : first.item }
-      return <ReviewItemCard item={item} onOpenSession={props.onOpenSession} position={position()} />
+      return <Show when={decisions().some(entry => entry.key === first.key)}><ReviewItemCard item={item} onOpenSession={props.onOpenSession} position={position()} /></Show>
     }
     if (first.kind === "subagent_question") {
       const current = () => { const latest = decision(); return latest.source === "live" && latest.kind === "subagent_question" ? latest : first }

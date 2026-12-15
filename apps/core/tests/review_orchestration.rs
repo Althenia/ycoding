@@ -343,6 +343,42 @@ fn state(harness: &Harness, child: &session::Id) -> State {
 }
 
 #[compio::test]
+async fn deferred_child_question_holds_the_child_not_the_parent_goal() {
+    use ycoding_core::session::autonomy::{self, Steer, SteerDecision, SteerFuture, SteerRequest};
+    struct Verify;
+    impl Steer for Verify {
+        fn steer(&self, _: SteerRequest) -> SteerFuture<'_> {
+            Box::pin(async { SteerDecision::continue_with("Verify the unrelated documentation.") })
+        }
+    }
+    let h = harness();
+    let parent = id("ses_one");
+    let service = autonomy::Service::new(h.store.client());
+    let (child, question) = waiting_child(&h).await;
+    service
+        .set_goal(
+            &parent,
+            autonomy::Goal::new("Verify documentation and database", None, None),
+        )
+        .await
+        .unwrap();
+    service.set_defer(&parent, true).await.unwrap();
+    let advance = || autonomy::continue_goal(&service, &h.sessions, &Verify, &parent, None, false);
+    assert!(advance().await.unwrap().is_none());
+    let item = deferred(&h, &child, &question).await;
+    assert!(advance().await.unwrap().is_some());
+    assert_eq!(answered(&h.store, &child), 0);
+    assert_eq!(state(&h, &child), State::Waiting);
+    h.review
+        .decide(decide(&child, &item, "Postgres"))
+        .await
+        .unwrap();
+    assert_eq!(answered(&h.store, &child), 1);
+    assert_eq!(state(&h, &child), State::Running);
+    assert!(advance().await.unwrap().is_none());
+}
+
+#[compio::test]
 async fn a_human_review_answer_commits_the_decision_admission_and_task_answer_together() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;

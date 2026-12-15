@@ -19,8 +19,8 @@ sources:
 - id: arch-doc
   resource: repo:///docs/architecture.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  by: agent:ycoding
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
@@ -38,7 +38,7 @@ Guardrails Auto approves every guardrail `ask` review (default dangerous rules, 
 
 ## Mediation at the Tool Boundary
 
-A YCoding file-editing tool calls `LeafPolicy::reserve` for `file_mutation` before it writes, and the guardrail service classifies the action for the root Session family.[^arch-doc] A YCoding guardrail review emits the live event `guardrail.asked`, a client answers with `session.guardrail.request.reply`, and the service emits `guardrail.replied`.[^arch-doc] YCoding records `session.guardrail.decided.1` when a guardrail request is settled automatically, by closing it, or by reconsideration, and `session.guardrail.approved.1` for a root-family guardrail `always` approval tagged with the execution mode at grant time.[^arch-doc][^spec-v2] Grants created in Sandboxed mode apply only while Sandboxed; grants created in Full Access apply in both modes.[^spec-v2]
+A YCoding file-editing tool calls `LeafPolicy::reserve` for `file_mutation` before it writes, and the guardrail service classifies the action for the root Session family.[^arch-doc] A live YCoding guardrail review emits the event `guardrail.asked`, a client answers with `session.guardrail.request.reply`, and the service emits `guardrail.replied`.[^arch-doc] With Defer on, an unresolved request stays in Review without prompting. The action remains blocked, but independent work can continue.[^guardrail-ops] YCoding records `session.guardrail.decided.1` when a guardrail request is settled automatically, by closing it, or by reconsideration, and `session.guardrail.approved.1` for a root-family guardrail `always` approval tagged with the execution mode at grant time.[^arch-doc][^spec-v2] Grants created in Sandboxed mode apply only while Sandboxed; grants created in Full Access apply in both modes.[^spec-v2]
 
 ## Capacity
 

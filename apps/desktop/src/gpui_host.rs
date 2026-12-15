@@ -1404,6 +1404,10 @@ impl Desktop {
             InputCommand::End => "End",
         };
         let (trigger, items) = self.completion_items();
+        if key == "Enter" && self.draft.text().eq_ignore_ascii_case("/goal") {
+            self.completion.chosen(trigger.as_ref());
+            return false;
+        }
         match self
             .completion
             .key(key, trigger.as_ref(), items.len(), false)
@@ -2581,6 +2585,10 @@ impl Desktop {
             self.notice = Some(error.into());
             return;
         }
+        if let Some(objective) = self.draft.goal() {
+            self.effect(palette::Effect::Goal(objective), window, cx);
+            return;
+        }
         if let Some(change) = self.draft.command() {
             self.manage_session(change, true, window, cx);
             return;
@@ -3124,6 +3132,7 @@ impl Desktop {
                 self.handle_companion(companion::Action::Toggle, window, cx)
             }
             palette::Effect::CompanionWindow => self.open_companion_window(window, cx),
+            palette::Effect::Goal(objective) => self.goal_command(objective, window, cx),
             palette::Effect::ManageSession(change) => {
                 self.manage_session(change, false, window, cx)
             }
@@ -3447,7 +3456,7 @@ fn title(text: &str) -> Div {
         .child(text.to_owned())
 }
 
-fn scroll_panel(id: &'static str, body: impl IntoElement) -> impl IntoElement {
+fn scroll_panel(id: &'static str, body: impl IntoElement) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .scene_probe(id)

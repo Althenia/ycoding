@@ -1699,6 +1699,7 @@ impl Local {
             Vec::new();
         let mut current_input_ids = Vec::new();
         let mut promoted_input_ids = Vec::new();
+        let mut step_input = react::StepInput::None;
         let mut skill_traces = Vec::new();
         let mut active_acp = None;
         let mut step_guard = None;
@@ -2120,6 +2121,7 @@ impl Local {
                         super::pending::Promotion::Rejected => continue,
                         super::pending::Promotion::Missing => continue,
                     }
+                    step_input.promote(&input);
                     promoted_input_ids.push(input.id.clone());
                     promoted_skills.extend(prepared.clone());
                     local
@@ -2159,9 +2161,11 @@ impl Local {
             }
             if promoted > 0 {
                 request_skills = promoted_skills;
-                step = 1;
-                recovery = false;
-                recovery_used = false;
+                if step_input == react::StepInput::Work || !continuation {
+                    step = 1;
+                    recovery = false;
+                    recovery_used = false;
+                }
                 if local
                     .read_session(&session.id, |store, id| {
                         Ok(super::coordination_model::current(store, id)?)
@@ -4127,6 +4131,15 @@ impl Local {
             step += 1;
             overflow = None;
             auth_refreshed = false;
+            let quiet_wait = observed_finish == Some(llm::FinishReason::Stop)
+                && !publisher.assistant_text
+                && !publisher.continuation
+                && !publisher.has_tool_call()
+                && !recovery
+                && inputs.is_empty()
+                && step_input != react::StepInput::Work
+                && ((!continuation && step_input == react::StepInput::Observations)
+                    || (continuation && local.waiting_for_work(&session.id).await?));
             let verdict = react::evaluate(
                 &react::Observation {
                     finish: observed_finish,
@@ -4134,12 +4147,7 @@ impl Local {
                     continuation: publisher.continuation,
                     recovering: recovery,
                 },
-                recovery_used
-                    || (observed_finish == Some(llm::FinishReason::Stop)
-                        && work
-                            .async_shells
-                            .as_ref()
-                            .is_some_and(|shells| !shells.running.is_empty())),
+                recovery_used || quiet_wait,
             );
             let decision = verdict.decision;
             if let Some(run) = harness.as_mut() {
@@ -4169,6 +4177,7 @@ impl Local {
             recovery = decision == react::Decision::Recover;
             recovery_used |= recovery;
             continuation = force;
+            step_input = react::StepInput::None;
             drop(step_guard.take());
         }
     }

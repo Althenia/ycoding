@@ -15,6 +15,21 @@ use ycoding_protocol::{Asset, AssetMetadata, decode_compatible, decode_strict, l
 
 pub type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+pub(crate) fn session_decision(operation: &str) -> bool {
+    matches!(
+        operation,
+        "session.permission.reply"
+            | "session.permission.reject"
+            | "session.guardrail.request.reply"
+            | "session.guardrail.request.cancel"
+            | "session.guardrail.request.retry"
+            | "session.question.reply"
+            | "session.question.reject"
+            | "session.subagent.answer"
+            | "session.review.decide"
+    )
+}
+
 pub(crate) fn availability_read_deadline(operation: &str) -> Option<Instant> {
     matches!(
         operation,

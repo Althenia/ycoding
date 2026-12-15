@@ -12,8 +12,10 @@ use crate::presentation::ShellPalette;
 /// The root `glow` hue set, in sweep order: pink, orange, yellow, mint, sky, violet.
 pub(crate) const HUES: [u32; 6] = [0xFF5FA2, 0xFF9F43, 0xFFD66B, 0x5EF0B5, 0x6FB7FF, 0xA98BFF];
 pub(crate) const PERIOD: Duration = Duration::from_millis(4000);
-const HALO_DARK: f32 = 0.45;
-const HALO_DAYLIGHT: f32 = 0.22;
+const HALO_DARK: f32 = 0.95;
+const HALO_DAYLIGHT: f32 = 0.48;
+const END_SPREAD: Pixels = px(10.);
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Glow {
     #[default]
@@ -64,42 +66,34 @@ fn reach(phase: f32) -> f32 {
 }
 
 fn layer(phase: f32, strength: f32) -> gpui::Canvas<()> {
-    let radius = reach(phase) / 4.;
+    let radius = px(reach(phase));
     canvas(
         |_, _, _| (),
         move |card: Bounds<Pixels>, (), window, _| {
-            let mask = gpui::ContentMask {
-                bounds: card.dilate(px(8.)),
-            };
-            window.with_content_mask(Some(mask), |window| {
-                let width = f32::from(card.size.width);
-                let height = f32::from(card.size.height);
-                let steps = (width / 12.).ceil().max(1.) as usize;
-                for index in 0..=steps {
-                    let t = index as f32 / steps as f32;
-                    let x = 6. + t * (width - 12.);
-                    for (y, stop) in [(5., 2. * t), (height - 5., 5. - 2. * t)] {
-                        let anchor = Bounds::new(
-                            card.origin + point(px(x - 6.), px(y - 6.)),
-                            gpui::size(px(12.), px(12.)),
-                        );
-                        window.paint_drop_shadows(
-                            anchor,
-                            Corners::all(px(6.)),
-                            &[BoxShadow {
-                                color: shell::alpha(
-                                    hue(stop / 6.),
-                                    strength * (0.55 + 0.25 * (t * 2. - 1.).abs()),
-                                ),
-                                offset: point(px(0.), px(0.)),
-                                blur_radius: px(radius),
-                                spread_radius: px(0.),
-                                inset: false,
-                            }],
-                        );
-                    }
+            let span = card.size.width + END_SPREAD * 2.;
+            let columns = (f32::from(span) / 24.).ceil().max(2.) as usize;
+            let width = span / columns as f32;
+            let half = card.size.height / 2.;
+            for index in 0..columns {
+                let t = index as f32 / (columns - 1) as f32;
+                for (y, stop) in [(px(0.), 2. * t), (half, 5. - 2. * t)] {
+                    let anchor = Bounds::new(
+                        card.origin + point(width * index as f32 - END_SPREAD, y),
+                        gpui::size(width, half),
+                    );
+                    window.paint_drop_shadows(
+                        anchor,
+                        Corners::all(px(0.)),
+                        &[BoxShadow {
+                            color: shell::alpha(hue(stop / 6.), strength),
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: radius,
+                            spread_radius: px(0.),
+                            inset: false,
+                        }],
+                    );
                 }
-            });
+            }
         },
     )
 }
@@ -205,6 +199,6 @@ mod tests {
         let light = crate::presentation::shell_palette("light", false);
         assert!(!daylight(dark) && daylight(light));
         assert!(halo_strength(light) < halo_strength(dark));
-        assert!((halo_strength(dark) - 0.45).abs() < f32::EPSILON);
+        assert!((halo_strength(dark) - 0.95).abs() < f32::EPSILON);
     }
 }

@@ -46,3 +46,47 @@ pub(super) async fn permit(
             _ => Failure::message(error),
         })
 }
+
+pub(super) async fn authorize_control(
+    policy: &LeafPolicy,
+    context: &Context,
+    tool: &str,
+    action: &str,
+    input: &JsonValue,
+) -> Result<crate::process::guardrails::Reservation, Failure> {
+    use crate::session::prompt_cache::{canonical_json, sha256};
+    let mut metadata = ycoding_schema::JsonObject::new();
+    metadata.insert(
+        "inputDigest".into(),
+        JsonValue::String(sha256(&canonical_json(input)).into()),
+    );
+    policy
+        .assert(
+            context,
+            tool,
+            vec![action.into()],
+            vec![],
+            Some(metadata.clone()),
+        )
+        .await?;
+    let reservation = policy
+        .reserve(context, tool, vec![action.into()], Some(metadata))
+        .await?;
+    let permissions = policy.permissions.clone();
+    let id = context.session_id.clone();
+    let agent = context.agent.clone();
+    let tool = tool.into();
+    let action = action.into();
+    let effect = crate::exec::spawn_read_blocking(move || {
+        permissions.evaluate_effective(&id, Some(&agent), &tool, &action)
+    })
+    .await
+    .map_err(|_| Failure::Defect("Session policy unavailable".into()))?;
+    if !matches!(effect, Ok(effect) if effect != crate::tools::policy::Effect::Deny) {
+        return Err(Failure::message("Session control denied"));
+    }
+    if context.cancellation.is_cancelled() || !context.is_current().await {
+        return Err(Failure::Cancelled);
+    }
+    Ok(reservation)
+}

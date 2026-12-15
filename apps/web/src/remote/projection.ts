@@ -438,6 +438,7 @@ export type ReviewReason = (typeof reviewReasons)[number]
 export type { EffectiveAutonomyView, ExecutionMode } from "./autonomy"
 
 export type SessionAutonomyView = AutonomyModes & {
+  readonly effectivePending?: boolean
   readonly revision?: number
   readonly execution?: ExecutionMode
   readonly goalRequest?: {
@@ -1156,7 +1157,8 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       if (data.sessionID !== view.id || !isRecord(data.state) || typeof data.revision !== "number") return view
       const state = readAutonomyState({ data: { ...data.state, revision: data.revision } })
       if (!state || data.revision <= (view.autonomy?.revision ?? -1)) return view
-      return { ...view, autonomy: { ...state, effective: view.autonomy?.effective } }
+      const pending = view.autonomy?.effectivePending || data.effectiveChanged === true || (state.defer === undefined) !== (view.autonomy?.defer === undefined)
+      return { ...view, autonomy: { ...state, effective: view.autonomy?.effective, ...(pending ? { effectivePending: true } : {}) } }
     }
     case "session.prediction.updated": {
       const sessionID = stringField(data.sessionID)

@@ -64,7 +64,7 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 fn goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption() {
     production_owner::run(|host| {
         Box::pin(async move {
-            timeout(Duration::from_secs(90), flow(host, false))
+            timeout(Duration::from_secs(90), flow(host, false, None))
                 .await
                 .unwrap();
         })
@@ -294,7 +294,7 @@ fn native_spending_decision_is_bound_to_one_effect_and_one_goal_turn() {
     }
     production_owner::run(|host| {
         Box::pin(async move {
-            timeout(Duration::from_secs(90), flow(host, true))
+            timeout(Duration::from_secs(90), flow(host, true, None))
                 .await
                 .unwrap();
         })
@@ -447,7 +447,22 @@ async fn native_spending_turn(
     );
 }
 
-async fn flow(host: &production_owner::Host, settlement: bool) {
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a macOS window and YCODING_TEST_GOAL_DESKTOP pointing to visual_scene"]
+fn desktop_generated_goal_replaces_the_retained_goal_without_chat() {
+    let binary = std::env::var_os("YCODING_TEST_GOAL_DESKTOP").expect("visual_scene binary");
+    production_owner::run(move |host| {
+        Box::pin(async move {
+            timeout(Duration::from_secs(90), flow(host, false, Some(binary)))
+                .await
+                .unwrap();
+        })
+    });
+}
+
+async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<std::ffi::OsString>) {
+    let desktop = binary.is_some();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let replies = Arc::new(Mutex::new(VecDeque::from([(200, SYNTHESIS), (200, STEER)])));
@@ -477,14 +492,33 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
             let body =
                 ycoding_core::ycoding_schema::parse_json(std::str::from_utf8(&body).unwrap())
                     .unwrap();
-            let helper = stringify_json(&body).contains("Recent conversation context:");
+            let encoded = stringify_json(&body);
+            let draft = desktop && encoded.contains("Draft a migration check");
+            let helper = encoded.contains("Recent conversation context:");
+            if draft {
+                let JsonValue::Array(messages) = field(&body, "messages") else {
+                    panic!("messages")
+                };
+                let JsonValue::String(prompt) = field(messages.last().unwrap(), "content") else {
+                    panic!("prompt")
+                };
+                let input =
+                    ycoding_core::ycoding_schema::parse_json(prompt.as_str().unwrap()).unwrap();
+                assert_eq!(field(&input, "mode"), &JsonValue::String("goal".into()));
+                assert_eq!(
+                    field(&input, "intent"),
+                    &JsonValue::String("Draft a migration check".into())
+                );
+            }
             if helper {
                 requests.try_send(body).unwrap();
                 if let Some(gate) = held.lock().await.take() {
                     let _ = gate.await;
                 }
             }
-            let (status, reply) = if !helper {
+            let (status, reply) = if draft {
+                (200, STEER)
+            } else if !helper {
                 if settlement {
                     turn_count.send_modify(|count| *count += 1);
                 }
@@ -590,13 +624,17 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
                 .as_millis() as i64;
             row.time_updated = row.time_created;
             match std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() {
-                Ok("standalone") => {
+                scope if desktop || scope == Ok("standalone") => {
                     use ycoding_core::session::autonomy::{Goal, GoalRequest, State};
-                    row.scope = "standalone".into();
+                    if !desktop {
+                        row.scope = "standalone".into();
+                    }
                     row.model = Some(ycoding_core::ycoding_store::session::Document::new(
-                        ycoding_core::ycoding_schema::parse_json(
-                            r#"{"providerID":"openai","id":"session-model","profile":"fixture"}"#,
-                        )
+                        ycoding_core::ycoding_schema::parse_json(if desktop {
+                            r#"{"providerID":"openai","id":"session-model"}"#
+                        } else {
+                            r#"{"providerID":"openai","id":"session-model","profile":"fixture"}"#
+                        })
                         .unwrap(),
                     )?);
                     row.autonomy_revision = 3;
@@ -681,6 +719,60 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
         .await
         .unwrap();
     let id = session::Id::new("ses_goal").unwrap();
+
+    if let Some(binary) = binary {
+        let (release, gate) = oneshot::channel();
+        *hold.lock().await = Some(gate);
+        let window = compio::process::Command::new(binary)
+            .env_clear()
+            .env("HOME", &root)
+            .env("TMPDIR", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .arg("--goal-journey")
+            .arg(server.address().port().to_string())
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let status = window.wait().await.unwrap();
+        if !status.success() {
+            drop(release);
+            stop_provider.send(true).unwrap();
+            server.shutdown().await.unwrap();
+            core.shutdown().await.unwrap();
+            provider.await.unwrap();
+            panic!("Desktop journey exited {status}");
+        }
+        let request = core.autonomy.get(&id).unwrap().goal_request.unwrap();
+        assert_eq!(request.generation, 2);
+        assert_eq!(
+            request.text.as_str(),
+            Some("Inspect the migration and run the focused checks.")
+        );
+        assert!(request.status.in_flight());
+        assert!(core.sessions.transcript(&id).unwrap().is_empty());
+        assert!(core.sessions.pending_list(&id).unwrap().is_empty());
+        let synthesis = timeout(Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stringify_json(&synthesis).contains(request.text.as_str().unwrap()));
+        release.send(()).unwrap();
+        wait_status(&core, &id, 2, RequestStatus::Active).await;
+        assert_eq!(
+            core.autonomy.get(&id).unwrap().goal.unwrap().raw_text,
+            Some(request.text)
+        );
+        println!(
+            "Runtime: generation 2 active, exact generated objective retained; pre-activation transcript=0 pending=0"
+        );
+        core.autonomy.stop(&id).await.unwrap();
+        core.execution.interrupt(&id).await.unwrap();
+        stop_provider.send(true).unwrap();
+        server.shutdown().await.unwrap();
+        core.shutdown().await.unwrap();
+        provider.await.unwrap();
+        return;
+    }
 
     if settlement {
         native_spending_turn(&core, &mut client, &id, &mut turns).await;

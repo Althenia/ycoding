@@ -559,6 +559,8 @@ fn terminal_and_active_goals_render_visible_reminders() {
         "Active autonomous goal (iteration 2, noProgress 1/3): Finish the bounded task"
     );
     assert_eq!(lines[1], "Execution mode: Sandboxed.");
+    assert!(active.contains("Open family reviews block completion and pause no-progress charges"));
+    assert!(active.contains("With Defer on, continue independent work"));
     assert!(lines.contains(&"Automatic answering is disabled for this Session. Resolve choices yourself from evidence; the active goal loop may answer pending questions with the Goal agent."));
     assert!(State::default().goal_reminder().is_none());
 }
@@ -794,6 +796,37 @@ mod continuation {
         goal.phase = Some(ycoding_core::session::autonomy::GoalPhase::Waiting);
         goal.wait = Some(ycoding_core::session::autonomy::GoalWait::Review);
         assert_eq!(autonomy.get(&id("ses_one")).unwrap(), expected);
+        let owner = id("ses_one");
+        autonomy.set_defer(&owner, true).await.unwrap();
+        let first = continue_goal(&autonomy, &sessions, &steer, &owner, None, false)
+            .await
+            .unwrap();
+        assert!(first.is_some(), "Defer must allow independent Goal work");
+        for _ in 0..4 {
+            continue_goal(&autonomy, &sessions, &steer, &owner, None, false)
+                .await
+                .unwrap();
+        }
+        let goal = autonomy.get(&owner).unwrap().goal.unwrap();
+        assert_eq!((goal.iteration, goal.no_progress), (2, 0));
+        assert!(goal.is_active());
+        assert_eq!(steer.requests.lock().unwrap().len(), 3);
+        assert_eq!(sessions.pending_list(&owner).unwrap().len(), 2);
+        autonomy.set_defer(&owner, false).await.unwrap();
+        assert!(
+            continue_goal(&autonomy, &sessions, &steer, &owner, None, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ycoding_core::session::review_fold::fold(
+                &store.snapshot().unwrap(),
+                &[owner.as_lossless().clone()]
+            )
+            .unwrap()[0]
+                .is_open()
+        );
     }
 
     #[compio::test]

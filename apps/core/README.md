@@ -313,7 +313,7 @@ direct/Code Mode visibility, structured/content output, progress, safe failures,
 and normal output validation/bounding. `Configuration::validate` rejects JS/TS
 executables and Node/Bun/npm/npx launchers.
 
-Exact revision 5 and fresh process generations fence registrations/calls.
+Exact revision 6 and fresh process generations fence registrations/calls.
 Cancellation waits for cleanup acknowledgement or process reaping. Replacement
 stops intake, cancels/drains calls, revokes registrations, then closes the child;
 uncertain effects never replay. Await `shutdown` to join cleanup, or `closed` to
@@ -396,13 +396,17 @@ extensions, post. Paths in this table are relative to `apps/core/src`.
 | `ycoding.tool.skill`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `tools/builtin/skill.rs::SkillTool` is the model-callable `skill` tool (direct definition only, permission `skill`): it loads local, embedded, and URL/directory skills through `load_local`, loads MCP-served skills under a manifest-bound approval, reads supporting files of active skills, and reports an already-active skill with `alreadyActive`.                                                   |
 | `ycoding.tool.question`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `tools/policy/questions.rs::Questions` supplies admission, answers, rejection, and pending reads.                                                                                                                                                                                                                                                                                                                             |
 | `ycoding.tool.subagent`, `ycoding.tool.subagent-control`, `ycoding.tool.subagent-report`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `session/orchestration/service.rs::Service` supplies launch, send, answer, cancel, resume, progress, and child questions.                                                                                                                                                                                                                                                                                                     |
-| `ycoding.tool.todowrite`, `ycoding.tool.task-complete`, `ycoding.tool.goal`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `session/todo.rs::update_todos`, `session/completion.rs::complete`, and `session/autonomy/service.rs` implement durable native controls.                                                                                                                                                                                                                                                                                      |
+| `ycoding.tool.todowrite`, `ycoding.tool.task-complete`, `ycoding.tool.goal`, `ycoding.tool.session-control`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | `session/todo.rs::update_todos`, `session/completion.rs::complete`, and `session/autonomy/service.rs` implement durable native controls.                                                                                                                                                                                                                                                                                      |
 | `ycoding.tool.decision`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `resources/decision` evaluates bounded predicate, choice, and score judgments through the Decision helper model; composition binds it with the other `SessionTools`.                                                                                                                                                                                                                                                          |
 | `ycoding.config.reference`, `ycoding.config.agent`, `ycoding.config.command`, `ycoding.config.skill`, `ycoding.config.provider`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `resources/{reference,agent,command,skill}` consume configuration entries; `resources/catalog/mod.rs::configure` applies provider/model configuration.                                                                                                                                                                                                                                                                        |
 | `ycoding.variant`, `ycoding.config.policy`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `resources/catalog/variants.rs::generate` adds the OpenAI-compatible GLM-5.2 `high` and `max` variants after configured providers; `resources/catalog/variants.rs`, `resources/model/mod.rs::with_variant`, `resources/config/validation.rs`, `tools/policy`, and `process/guardrails` supply variant and fail-closed policy behavior.                                                                                        |
 
 Native Session controls are implemented as Core services; their model-tool
 bindings are supplied by composition through `tools/context/consumers.rs::SessionTools`.
+`session_control` reads the current Session and its todos; rename and pin changes
+use `session/lifecycle.rs` with a transaction-time comparison. `project status`
+reads effective modes, suspension, staged revert, archive time and outstanding
+work under live recorded ownership, independently of child controls.
 An available generic provider route does not imply a provider-specific adapter.
 Every TS internal plugin ID is listed unless plugin configuration disables a
 disableable built-in ID; disabled IDs are omitted from the listing and their
@@ -560,11 +564,11 @@ Run the focused checks from the repository root with
 `cargo test --locked -p ycoding-core --test 'mcp_*'`.
 `mcp_table` drives a table-configured Python stdio server (`tests/mcp_table.py`)
 for resource, Skills extension, list-changed, and Service lifecycle behavior; it
-needs `python3` only. The SDK subprocess checks require Bun and cached
+needs `python3` only. The SDK subprocess checks require Bun and workspace-installed
 `@modelcontextprotocol/server` 2.3.1; set `YCODING_MCP_SERVER_ROOT` to an existing
-installation when the standard Bun cache is unavailable. `extract-fixture.mjs`
-reads upstream fixture sources through `git show main` and the Rust-owned HTTP
-fixture from `tests/mcp_protocol_http.ts`, rewrites server package import
+installation when the workspace package is unavailable. `extract-fixture.mjs`
+reads the HTTP and timeout peers from `tests/mcp_protocol_http.ts` and
+`tests/mcp_timeout.mjs` and other upstream fixtures through `git show main`, rewrites server package import
 locations, and installs nothing. Set `YCODING_MCP_FIXTURE_REF` to a committed ref
 when `main` is unavailable; verify the selected source files match the intended
 parity baseline. HTTP tests use real isolated loopback servers for JSON and SSE
@@ -1798,7 +1802,7 @@ lossless, including distinct lone surrogates.
 `session::autonomy::State` is the durable autonomy value stored in the Session
 row's `autonomy` column (`{"mode":"normal","permissions","guardrails","answers","goal"?,"defer"?}`)
 with `autonomy_revision` as its fence. Each category holds a closed
-`DecisionMode`: `manual` (default), `yolo`, or `auto`. An absent, malformed, or
+`DecisionMode`: `manual` (default), `approve_for_me`, or `auto`. An absent, malformed, or
 unmigrated column, including any column that still carries `yolo`,
 `autoPermission`, `autoGuardrail`, or `autoAnswer`, reads as all categories
 `manual` with no goal. A stored `sleep` object is read as the `defer` presence
@@ -1817,16 +1821,10 @@ revision. Rows already in the new shape are untouched and re-running either phas
 changes nothing. `DecisionChange::new(permissions, guardrails, answers)` builds a
 write from a nonempty subset of categories, and `Service::set_decisions` applies
 it in one revision. `Effective` is the policy; `Service::resolve` returns it with
-`Inherited`, the source Session IDs. Permissions resolve `yolo` over `auto` over
-`manual` across the task-parent chain, the local Session winning ties and a local
-`manual` never cancelling inherited authority; guardrails take the root family's
-mode; answers take the Session's or a task ancestor's `yolo` before the Session's
-own `auto`, and an ancestor's `auto` never propagates. Goal activity ORs
-across the chain and Defer reads the root family's marker; `can_auto_guardrail`
-is false while deferred. An active goal or Defer grants nothing. `inherited_in`
-returns the revision and digest of the whole inherited chain; evaluator results are
-discarded when it changed during evaluation. Tool policy authority reads Session
-and root autonomy through the same `State::read` and `Effective`.
+`Inherited`, the source Session IDs. Permissions and answers resolve `auto` over
+`approve_for_me` over `manual` across the task-parent chain, preferring the local
+Session on ties. Guardrails, execution and defer use the root family's settings.
+Goal activity follows the chain without widening permission or guardrail authority.
 
 `Service::set_defer` changes the root-family marker without changing category
 modes. User prompts, retries, synthetic inputs and archiving preserve it.
@@ -1834,17 +1832,10 @@ Explicit Defer off clears the marker and releases the family's keep-awake hold;
 root removal releases its hold. Startup restores holds only for nonarchived roots.
 Committed autonomy changes notify descendants. The runtime's owned notification
 task reconciles live requests once under their current category and request fences.
-Permissions YOLO admits asks, denies, ceilings and explicit-decision requests
-without an evaluator, while Project coordinator execution restrictions remain.
-Guardrails YOLO bypasses classification, including catastrophic, hard, custom,
-invalid-configuration and prior-rejection blockers; action capacity reservations
-remain in force. Answers YOLO uses the answer evaluator or a validated fallback:
-a recommendation, default, first valid option, bounded progression text, valid
-numeric minimum or true. External fields without a valid synthetic value remain
-unresolved. Permission and guardrail review items superseded by YOLO receive an
-`autonomy` withdrawal without replaying their actions. Client controls own explicit
-risk acceptance before enabling a new YOLO category; the server setter adds no
-separate approval field.
+The `goal` tool calls `create_goal_if_empty` only for an explicit initial
+objective. The write checks the pre-authorization revision, cancellation, root
+and archive state and retained Goal or request. It records no prompt or wake.
+Use `get` to verify the stored result. The tool never replaces or resumes it.
 
 Every transition runs inside one Store transaction and bumps the revision when
 it writes: `report` spends one no-progress attempt (`exhausted` at the budget),
@@ -1856,8 +1847,11 @@ the revision so a stale calculation cannot revive a missing or stopped goal.
 JSON. `State::goal_reminder` renders the visible goal reminder text.
 
 `autonomy::continue_goal` implements one goal continuation: it returns without
-work unless the goal is active, no shell is active, and no child task is active;
-it asks the `Steer` seam for the next `SteerDecision`, applies progress-aware
+work unless the goal is active and no shell, direct child or family review
+blocks it. With Defer on, ordinary reviews and children waiting on their exact
+deferred questions do not block independent parent work. Restart recovery
+holds remain blocking. All open reviews block completion and pause no-progress
+charges. When eligible, it asks the `Steer` seam for the next `SteerDecision`, applies progress-aware
 loop prevention against `GoalSupervision` (escalating once on a repeated
 intervention with unchanged evidence and otherwise entering a `stalled`
 suppression hold without advancing `iteration` or spending `no_progress` until
@@ -1921,11 +1915,9 @@ at capacity; a settled retry reserves nothing. Capacity errors name the current
 count, limit, running holders, and `guardrails.max_concurrent_subagents`.
 Retries with the same identity return the task; a changed agent, model,
 or prompt is a conflict. `get`, `send`, `answer`, `cancel`, and `resume` verify
-that the task belongs to the named parent. A child question is answered automatically
-with its single `(Recommended)` option when the child's own answers mode is
-`auto`, otherwise by the `yolo-answer` evaluator when the child's effective answers
-mode is `yolo`; anything else waits for the parent while awake or defers to the review box
-while the family sleeps. `settle`, `progress`, and
+that the task belongs to the named parent. Child questions follow the effective Answers
+mode. With Defer on, an unresolved question belongs to Review. The child
+waits for authorized settlement while the parent can work independently. `settle`, `progress`, and
 `question` serve the child side. The `session.task.updated.1` fold maintains the
 `session_task` and `session_task_notification` rows and the parent's
 `orchestration_revision`, and rejects invalid transitions.
@@ -1934,7 +1926,9 @@ while the family sleeps. `settle`, `progress`, and
 the view survives reconnect and restart. The observation omits revisions and
 clocks and sorts questions first so unchanged decisions render identical text.
 Settled background tasks produce notifications; `dispatch_notifications`
-admits each as a deterministic synthetic parent input and wakes the parent.
+admits each as a deterministic synthetic parent input. A live notice can wake
+an eligible parent; a supervising or completed parent needs a still-pending
+notice, no staged revert and no blocking review.
 The terminal child transition records its outbox row atomically. A required
 parent wake that finds execution closed defers delivery: the admitted input and
 undelivered outbox row stay durable, and the next notifier retries the same input
@@ -1964,7 +1958,9 @@ with an in-flight excerpt; a `starting` or `running` task without durable
 pending input is started and then marked lost; a task with durable pending input
 (including a terminal one) is started if needed and woken, so the runner drains
 only the durable inbox. `waiting` tasks and terminal tasks without pending input
-are left unchanged. `Service::page` orders children pinned first (by pin time),
+are left unchanged. `Service::get`, `Service::list` and `Service::page` share
+the selected child model and optional `pinnedAt` from the Session index.
+`Service::page` orders children pinned first (by pin time),
 then by state rank (waiting, starting, running, cancelling, settled), most
 recently updated first, then by identifier, and returns at most ten tasks with
 `ListAnchor` cursors in both directions plus total, active, running, and waiting
@@ -2566,26 +2562,12 @@ Invoke the custom-layer loader for each evaluation; rule changes preserve existi
 must be re-evaluated before Always reuse. The global roots are YCoding's config, data, cache, state,
 temporary, bin, log, and repository directories. Custom matching uses numeric
 priority followed by original rule order; the first matching source layer wins.
-Outside guardrails YOLO, invalid custom files ask for mutations but not read-only actions. A standard
-catastrophic deny cannot be weakened; an effective custom deny precedes hard
-review, and standard/custom hard review precedes ordinary custom allow.
+Configured denies, ceilings, Project coordinator restrictions and native payment
+limits remain binding. Manual waits for a typed response. Approve for me sends
+eligible requests to the native reviewer and escalates uncertain results. Auto
+settles permission and guardrail asks under their own rules. Answers Auto uses
+valid defaults and unique recommendations before an eligible helper call.
 
-- `manual` makes no helper call in any category, including no standard-match
-  verification. Permissions in `auto` approve ask requests by rule; permissions in
-  `yolo` admit requests directly except Project coordinator restrictions. An active goal
-  grants nothing.
-- Forms/questions in answers `auto` answer by rule (a valid default or the single
-  `(Recommended)` option) and never call a model; in answers `yolo` they go to the
-  `yolo-answer` evaluator with deterministic valid fallbacks when it cannot settle.
-- Ordinary guardrail reviews auto-approve only under the root family's guardrails
-  `auto` with Defer off. Guardrails `yolo` allows directly without match verification
-  or grading. Under `manual` or `auto`, unresolved reviews wait for a typed decision
-  with Defer off or enter the review box with reason `disabled` when it is on.
-- Hard project/ancestor deletion, direct home-child deletion, destructive Git,
-  force push, and destructive database statements require a fresh once/reject
-  reply. Always becomes reject for a hard review. Disabling ordinary guardrails,
-  custom allows, goals, `auto` modes and outside-directory exemptions do not weaken
-  it. Guardrails `yolo` bypasses hard reviews without evaluator approval.
 - A trusted leaf may set `Input.skip_review` for browser/computer operations;
   this admits ordinary/hard reviews but never a deny. Do not derive it from
   untrusted request metadata.

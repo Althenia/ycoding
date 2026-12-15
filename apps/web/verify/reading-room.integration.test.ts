@@ -331,6 +331,94 @@ for (const width of [1440, 1000, 390]) {
   }, 35_000)
 }
 
+test("mixed Defer queues show live gates across views and keep recovery actionable", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&review=1&deferred=1&sessionView=board`)
+    await until(page, `document.querySelector('.top-bar__review')?.textContent.trim() === 'review 5' && !!document.querySelector('.board-sheet[data-kind="gate"] .request')`, "mixed queue")
+    for (const mode of ["board", "timeline", "focus"]) {
+      await click(page, `#atelier-tab-${mode}`)
+      await until(page, `!!document.querySelector('.conversation-pane[data-session-view="${mode}"] .request:not([data-review-item])')`, `live ${mode} request`)
+      await settle(page)
+      expect(await page.evaluate(`document.querySelectorAll('.conversation-pane [data-review-item]').length`)).toBe(0)
+    }
+    await click(page, ".top-bar__review")
+    await until(page, `!!document.querySelector('.review-box [data-review-row="rvw_child"]')`, "child review")
+    await click(page, '.review-box [data-review-row="rvw_child"]')
+    await click(page, '.review-box [data-review-item="rvw_child"] .request__fields button')
+    await until(page, `location.search.includes('ses_child') && providerAuthState().view?.id === 'ses_child' && providerAuthState().view?.autonomy?.effective?.deferred && !!document.querySelector('.top-bar__review')`, "child Session reviews")
+    await settle(page)
+    expect(await page.evaluate(`document.querySelectorAll('#pending-requests [data-review-item], .decision-dock__collapsed').length`)).toBe(0)
+    expect(await page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.review.decide')`)).toEqual([])
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&review=recovery&deferred=1&sessionView=focus`)
+    await until(page, `!!document.querySelector('#pending-requests [data-review-item="rvw_recovery"]')`, "recovery dock")
+    expect(await page.evaluate(`[...document.querySelectorAll('#pending-requests .request__actions button')].map(b=>b.textContent.trim())`)).toEqual(["Continue", "Stop"])
+    expect(await page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.review.decide')`)).toEqual([])
+  } finally { await page.close() }
+}, 60_000)
+
+for (const width of [390, 1440]) {
+  test(`Defer preserves the reader and draft across refresh, reconnect and explicit Review at ${width}px`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.setReducedMotion(width === 390)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&transcriptProbe=1&review=1&deferred=1&sessionView=focus&theme=${width === 390 ? "light" : "dark"}`)
+      await until(page, `document.querySelector('.top-bar__review')?.textContent.trim() === 'review 5' && !!document.querySelector('[data-message-id="probe_tail"]')`, "five pending reviews")
+      await page.evaluate(`document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); document.querySelector('.fixture').style.height='100dvh'`)
+      await settle(page)
+      const capture = async (stage: string) => {
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) await Bun.write(`${dir}/defer-${width}-${stage}.png`, Buffer.from(await page.screenshot(), "base64"))
+      }
+      await capture("open")
+      expect(await page.evaluate(`document.querySelectorAll('#pending-requests [data-review-item], .decision-dock__collapsed').length`)).toBe(0)
+      await page.wheel(width / 2, 300, 0, -300)
+      await until(page, `document.querySelector('.workspace__scroll').scrollTop + 100 < document.querySelector('.workspace__scroll').scrollHeight - document.querySelector('.workspace__scroll').clientHeight`, "paused reader")
+      await page.evaluate(`document.querySelector('.workspace__scroll').scrollTop = 440`)
+      await until(page, `!!document.querySelector('[data-message-id="probe_prompt_2"]')`, "reading anchor")
+      await page.evaluate(`window.draft = document.querySelector('.composer-resident textarea'); draft.focus({preventScroll:true}); draft.value = 'Independent draft'; draft.dispatchEvent(new InputEvent('input', {bubbles:true}))`)
+      const sample = async (stage: string) => {
+        await settle(page)
+        const result = await page.evaluate(`(() => {
+          const box = selector => document.querySelector(selector).getBoundingClientRect()
+          const c = box('.composer--footer .composer__body'), r = box('[data-message-id="probe_prompt_2"]'), s = box('.workspace__scroll')
+          return {composer:[c.x,c.y,c.width,c.height].map(Math.round), anchor:Math.round(r.top-s.top), draft:draft.value, focused:document.activeElement===draft,
+            visible:r.top>=s.top && r.bottom<=c.top, overflow:document.documentElement.scrollWidth>innerWidth+1,
+            docks:document.querySelectorAll('#pending-requests [data-review-item], .decision-dock__collapsed').length}
+        })()`)
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) await Bun.write(`${dir}/defer-${width}-${stage}.json`, JSON.stringify(result))
+        return result
+      }
+      const before = await sample("before")
+      expect(before).toMatchObject({ focused: true, visible: true, draft: "Independent draft", overflow: false, docks: 0 })
+      await page.evaluate(`transcriptDelta('x'.repeat(256)); remoteReadingTail('progress')`)
+      expect(await sample("stream")).toEqual(before)
+      await page.evaluate(`window.headCount = remoteOperationReport().operations['session.snapshot']; remoteDisconnect()`)
+      await until(page, `remoteOperationReport().operations['session.snapshot'] > window.headCount && document.querySelector('.top-bar__review')?.textContent.trim() === 'review 5'`, "reconnected reviews")
+      expect(await sample("reconnect")).toEqual(before)
+      await page.evaluate(`remoteSetDefer(false)`)
+      await until(page, `!!document.querySelector('#pending-requests [data-review-item]')`, "ordinary dock when off")
+      await page.pressEscape()
+      await until(page, `!!document.querySelector('.decision-dock__collapsed')`, "collapsed dock")
+      await page.evaluate(`remoteSetDefer(true)`)
+      await until(page, `!document.querySelector('#pending-requests [data-review-item], .decision-dock__collapsed')`, "stale dock removed")
+      expect(await sample("toggle")).toEqual(before)
+      await page.evaluate(`document.querySelector('.top-bar__review').click()`)
+      await until(page, `document.querySelectorAll('.review-box [data-review-row]').length === 5`, "manual review list")
+      await page.evaluate(`document.querySelector('.review-box [data-review-row="rvw_delete"]').click()`)
+      await settle(page)
+      await capture("manual")
+      expect(await page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.review.decide')`)).toEqual([])
+      await page.evaluate(`[...document.querySelectorAll('.review-box [data-review-item="rvw_delete"] button')].find(b=>b.textContent.trim()==='Deny').click()`)
+      await until(page, `document.querySelectorAll('.review-box [data-review-row]').length === 4`, "one explicit decision")
+      expect(await page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.review.decide').map(entry=>entry.input)`)).toEqual([{ itemID: "rvw_delete", decision: { kind: "guardrail", reply: "reject" } }])
+    } finally { await page.close() }
+  }, 60_000)
+}
+
 for (const width of [390, 768, 1440]) {
   test(`Daedalus continuity: keep the reader, draft and actions in place at ${width}px`, async () => {
     const page = await browser.openPage()

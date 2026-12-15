@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T00:28:31Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
@@ -63,7 +63,7 @@ Opt-in local meeting capture starts with `ycoding-runtime serve --meeting`.[^pro
 
 ## Autonomy and Orchestration
 
-YCoding keeps permissions, guardrails, and answers as independent categories, each `manual` or `auto` (default Manual), alongside root-family execution mode (`sandboxed` default or `full_access`).[^product-dir]
+YCoding keeps permissions, guardrails, and answers as independent categories, each `manual`, `approve_for_me` or `auto` (default Manual), alongside root-family execution mode (`sandboxed` default or `full_access`).[^product-dir]
 
 Permissions Auto settles ask and explicit-decision requests once, while a Project coordinator deny, a configured deny, a permission-ceiling deny, and native spending still hold.[^product-dir]
 
@@ -78,6 +78,8 @@ A YCoding Project has one Master, and each member Session is owned by the Master
 Project ownership uses recorded ownership, dependency waits, and task receipts, and there are no lease controls.[^product-dir]
 
 The Master tracks one-time assignments, standing responsibilities and explicit recurring checks from chat. Members perform Board tasks; the Master checks results against the requested outcome. Follow-up needs the local runtime, not an open client.[^product-dir]
+
+Answers Auto reconsiders live waits, not questions already deferred to Review.[^product-dir]
 
 ## Compatibility and Provider Efficiency
 

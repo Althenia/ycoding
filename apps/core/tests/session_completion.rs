@@ -776,6 +776,12 @@ async fn an_open_review_item_anywhere_in_the_family_refuses_completion_until_it_
     );
     complete(&store, &job::Jobs::new(), "ses_one", &["ses_one"]).await;
     assert_eq!(receipts(&store, "ses_one"), []);
+    ycoding_core::session::autonomy::Service::new(store.client())
+        .set_defer(&session::Id::new("ses_one").unwrap(), true)
+        .await
+        .unwrap();
+    complete(&store, &job::Jobs::new(), "ses_one", &["ses_one"]).await;
+    assert_eq!(receipts(&store, "ses_one"), []);
     review_event(
         &store,
         "ses_grand",

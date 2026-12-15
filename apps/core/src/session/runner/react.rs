@@ -2,6 +2,7 @@ use crate::session::{projector, store::Service};
 use crate::{event_feed, session::autonomy::verification::field};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Bound,
     time::{Duration, Instant},
 };
 use ycoding_ai::{
@@ -12,7 +13,83 @@ use ycoding_schema::{
     JsonObject, JsonValue, LosslessString, ObjectEncoder, lifecycle, schema::NonNegativeInt,
     session, session_message,
 };
-use ycoding_store::{Error, session::NewEvent};
+use ycoding_store::{
+    Error, IndexOrder, IndexQuery, KeyPart,
+    session::{NewEvent, Pending, TaskTable},
+    tuple_key,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepInput {
+    None,
+    Observations,
+    Work,
+}
+
+impl StepInput {
+    pub(super) fn promote(&mut self, input: &Pending) {
+        if *self != Self::Work {
+            *self = if input.type_.as_str() == Some("synthetic") && is_observation(&input.data) {
+                Self::Observations
+            } else {
+                Self::Work
+            };
+        }
+    }
+}
+
+fn is_observation(data: &JsonValue) -> bool {
+    let metadata = field(data, "metadata");
+    match metadata.and_then(|value| field(value, "source")) {
+        Some(JsonValue::String(source)) if source.as_str() == Some("subagent_notification") => {
+            matches!(metadata.and_then(|value| field(value, "type")), Some(JsonValue::String(kind))
+                if matches!(kind.as_str(), Some("handback" | "progress")))
+        }
+        None => matches!(field(data, "description"), Some(JsonValue::String(description))
+            if description.as_str() == Some("TeamView update")),
+        _ => false,
+    }
+}
+
+impl super::Local {
+    pub(super) async fn waiting_for_work(&self, id: &session::Id) -> Result<bool, super::Error> {
+        if self
+            .0
+            .shell_jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.outstanding_sessions().contains(id))
+        {
+            return Ok(true);
+        }
+        self.read_session(id, |store, id| {
+            let snapshot = store.client.snapshot()?;
+            for state in crate::session::completion::ACTIVE_TASKS {
+                let prefix = tuple_key(&[
+                    KeyPart::String(id.as_lossless()),
+                    KeyPart::String(&state.into()),
+                ]);
+                if !snapshot
+                    .index_range::<TaskTable>(
+                        "session_task_parent_state_updated_idx",
+                        IndexQuery {
+                            lower: Bound::Unbounded,
+                            upper: Bound::Unbounded,
+                            prefix: Some(&prefix),
+                            order: IndexOrder::Ascending,
+                            after: None,
+                            limit: 1,
+                        },
+                    )?
+                    .is_empty()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Observation {
@@ -64,7 +141,7 @@ impl Verdict {
     }
 }
 
-pub fn evaluate(observation: &Observation, recovered: bool) -> Verdict {
+pub fn evaluate(observation: &Observation, recovery_blocked: bool) -> Verdict {
     if observation.continuation {
         return Verdict {
             decision: Decision::Continue,
@@ -81,7 +158,7 @@ pub fn evaluate(observation: &Observation, recovered: bool) -> Verdict {
         Some(_) => (Basis::Silent, true),
     };
     Verdict {
-        decision: if recoverable && !recovered {
+        decision: if recoverable && !recovery_blocked {
             Decision::Recover
         } else {
             Decision::Complete

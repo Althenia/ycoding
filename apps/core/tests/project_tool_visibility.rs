@@ -242,6 +242,13 @@ async fn project_create_direct_provider_advertises_the_model_object() {
         serde_json::from_str(&request.model.route.prepare(&request).unwrap().encoded_body).unwrap();
     let parameters = &body["tools"][0]["parameters"];
     assert_eq!(body["tools"][0]["strict"], false);
+    let actions = parameters["properties"]["action"]["anyOf"]
+        .as_array()
+        .unwrap();
+    assert!(actions.iter().any(|action| action["const"] == "status"));
+    for action in actions {
+        assert_eq!(action["type"], "string", "{action}");
+    }
 
     let wrong_model = provider_tool_call(
         &request,
@@ -264,6 +271,7 @@ async fn project_create_direct_provider_advertises_the_model_object() {
     assert!(error.to_utf8().unwrap().contains("Expected(\"object\")"));
 
     let wire = jsonschema::validator_for(parameters).unwrap();
+    assert!(wire.is_valid(&serde_json::json!({"action":"status","sessionID":"ses_member"})));
     for placement in [
         r#""directory":"/""#,
         r#""name":"lane","repository":"/""#,

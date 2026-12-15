@@ -147,6 +147,8 @@ fn target<'a>(
     )))
 }
 
+const PREPARATION_FAILED: &str = "Usage preparation failed and is retrying";
+
 pub fn prepared_or_request<T>(
     sessions: &Service,
     id: Option<&session::Id>,
@@ -154,17 +156,19 @@ pub fn prepared_or_request<T>(
     input: Option<&provider_request::ReportInput>,
     read: impl FnOnce() -> Result<T, Error>,
 ) -> Result<Result<T, String>, Error> {
-    match read() {
-        Ok(value) => Ok(Ok(value)),
-        Err(Error::Domain {
-            kind: "Usage.PreparedUnavailable",
-            ..
-        }) => {
+    prepared_or_reason(sessions, || {
+        let result = read();
+        if matches!(
+            result,
+            Err(Error::Domain {
+                kind: "Usage.PreparedUnavailable",
+                ..
+            })
+        ) {
             sessions.request_usage(id, selection, input)?;
-            Ok(Err(sessions.usage_unavailable_reason()))
         }
-        Err(error) => Err(error),
-    }
+        result
+    })
 }
 
 pub fn prepared_or_reason<T>(
@@ -177,6 +181,10 @@ pub fn prepared_or_reason<T>(
             kind: "Usage.PreparedUnavailable",
             ..
         }) => Ok(Err(sessions.usage_unavailable_reason())),
+        Err(Error::Domain {
+            kind: "Usage.PreparationFailed",
+            ..
+        }) => Ok(Err(PREPARATION_FAILED.into())),
         Err(error) => Err(error),
     }
 }
@@ -185,6 +193,14 @@ impl Service {
     pub fn usage_unavailable_reason(&self) -> String {
         let reason = (|| -> Result<String, Error> {
             let snapshot = self.client.snapshot()?;
+            let revision = self
+                .client
+                .analytics()
+                .map_err(analytics_error)?
+                .prepared_revision_latest_in(&snapshot);
+            if matches!(revision, Err(analytics::Error::Preparation)) {
+                return Ok(PREPARATION_FAILED.into());
+            }
             if analytics::facts::backfilling(&snapshot)? {
                 return Ok("Usage history is still being added to the change log".into());
             }
@@ -198,18 +214,12 @@ impl Service {
             if !ycoding_store::usage_cells::ready(&snapshot)? {
                 return Ok("Usage cells for older records are still being built".into());
             }
-            Ok(
-                match self
-                    .client
-                    .analytics()
-                    .map_err(analytics_error)?
-                    .prepared_revision_latest_in(&snapshot)
-                {
-                    Ok(Some(_)) => "This Usage report is queued for preparation".into(),
-                    Ok(None) => "Usage has not been published yet".into(),
-                    Err(_) => "Usage preparation failed and is retrying".into(),
-                },
-            )
+            Ok(match revision {
+                Ok(Some(_)) => "This Usage report is queued for preparation".into(),
+                Ok(None) => "Usage has not been published yet".into(),
+                Err(analytics::Error::StorageBudgetExceeded) => "Storage budget exceeded".into(),
+                Err(_) => "Usage store is unavailable".into(),
+            })
         })();
         reason.unwrap_or_else(|_| "Usage store is unavailable".into())
     }
@@ -218,6 +228,10 @@ impl Service {
 pub(crate) fn analytics_error(error: analytics::Error) -> Error {
     match error {
         analytics::Error::Unavailable => unavailable(),
+        analytics::Error::Preparation => Error::Domain {
+            kind: "Usage.PreparationFailed",
+            message: PREPARATION_FAILED,
+        },
         error => Error::Record(Box::new(error)),
     }
 }
@@ -848,26 +862,20 @@ fn presentation_inner(
         keys.push(presentation_key(*target, Some(input))?);
     }
     let handle = client.analytics().map_err(analytics_error)?;
-    let Some(mut batch) = handle
+    let mut batch = handle
         .read_presentations_in(&keys, &snapshot)
-        .map_err(analytics_error)?
-    else {
-        return Err(unavailable());
-    };
+        .map_err(analytics_error)?;
     if refresh {
         let mut refreshed = false;
-        for (index, item) in batch.items.iter().enumerate() {
-            let needs_refresh = matches!(
-                item,
-                analytics::PresentationRead::Missing { .. } | analytics::PresentationRead::Failed
-            );
-            if needs_refresh {
+        for (index, key) in keys.iter().enumerate() {
+            let item = batch.as_ref().and_then(|batch| batch.items.get(index));
+            if !matches!(item, Some(analytics::PresentationRead::Ready(_))) {
                 let input = index.checked_sub(1).and_then(|pos| inputs.get(pos));
                 let class = if id.is_none()
                     && (index == 0
                         || handle
-                            .is_standard_presentation(&keys[index])
-                            .unwrap_or(false))
+                            .is_standard_presentation(key)
+                            .map_err(analytics_error)?)
                 {
                     analytics::PresentationClass::Standard
                 } else {
@@ -878,20 +886,20 @@ fn presentation_inner(
                     client,
                     targets[index],
                     input,
-                    keys[index].clone(),
+                    key.clone(),
                     class,
                     true,
                 )?;
                 refreshed = true;
             }
         }
-        if refreshed {
+        if refreshed && batch.is_some() {
             batch = handle
                 .read_presentations_in(&keys, &snapshot)
-                .map_err(analytics_error)?
-                .ok_or_else(unavailable)?;
+                .map_err(analytics_error)?;
         }
     }
+    let batch = batch.ok_or_else(unavailable)?;
     let mut items = batch.items.into_iter();
     let summary_pres = match items.next() {
         Some(analytics::PresentationRead::Ready(value)) => value,

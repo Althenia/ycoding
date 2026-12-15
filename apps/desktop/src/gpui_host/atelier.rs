@@ -89,7 +89,7 @@ impl Desktop {
         let newest = self
             .request
             .as_ref()
-            .filter(|editor| editor.docked)
+            .filter(|_| self.decision_dock_open())
             .map(|editor| editor.key.clone())
             .or_else(|| self.collapsed_decision.clone())
             .or_else(|| {

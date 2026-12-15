@@ -20,32 +20,40 @@
 }
 
 .composer-glow {
-  --yc-glow-halo: 0.72;
+  --yc-glow-end-spread: 10px;
+  --yc-glow-halo: 0.48;
   position: absolute;
   inset: 0;
   z-index: -1;
   pointer-events: none;
   opacity: var(--yc-glow-halo);
-  filter: blur(calc(var(--yc-glow-radius) / 8));
-  clip-path: inset(-8px);
+  filter: blur(var(--yc-glow-radius));
   animation: yc-glow-breathe var(--yc-dur-halo) ease-in-out infinite alternate;
 }
 
-.composer-glow::before {
+.composer-glow::before, .composer-glow::after {
   content: "";
-  --yc-glow-radius: inherit;
   position: absolute;
-  inset: 0;
-  padding: var(--yc-glow-radius);
-  border-radius: var(--yc-radius-composer);
-  background:
-    radial-gradient(ellipse 34% var(--yc-glow-radius) at 0% 0%, var(--yc-glow-pink) 45%, transparent),
-    radial-gradient(ellipse 36% var(--yc-glow-radius) at 50% 0%, var(--yc-glow-orange) 45%, transparent),
-    radial-gradient(ellipse 34% var(--yc-glow-radius) at 100% 0%, var(--yc-glow-yellow) 45%, transparent),
-    radial-gradient(ellipse 34% var(--yc-glow-radius) at 100% 100%, var(--yc-glow-mint) 45%, transparent),
-    radial-gradient(ellipse 36% var(--yc-glow-radius) at 50% 100%, var(--yc-glow-sky) 45%, transparent),
-    radial-gradient(ellipse 34% var(--yc-glow-radius) at 0% 100%, var(--yc-glow-violet) 45%, transparent);
-  mask: linear-gradient(currentColor 0 0) content-box exclude, linear-gradient(currentColor 0 0);
+  inset-inline: 0;
+  block-size: 50%;
+  background: linear-gradient(90deg, var(--start), var(--middle), var(--end));
+  box-shadow: calc(-1 * var(--yc-glow-end-spread)) 0 var(--start), var(--yc-glow-end-spread) 0 var(--end);
+}
+
+.composer-glow::before {
+  top: 0;
+  border-radius: var(--yc-radius-composer) var(--yc-radius-composer) 0 0;
+  --start: var(--yc-glow-pink);
+  --middle: var(--yc-glow-orange);
+  --end: var(--yc-glow-yellow);
+}
+
+.composer-glow::after {
+  bottom: 0;
+  border-radius: 0 0 var(--yc-radius-composer) var(--yc-radius-composer);
+  --start: var(--yc-glow-violet);
+  --middle: var(--yc-glow-sky);
+  --end: var(--yc-glow-mint);
 }
 
 [data-theme="dark"] .composer-glow { --yc-glow-halo: 0.95; }

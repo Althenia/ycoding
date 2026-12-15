@@ -102,14 +102,25 @@ fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
 
 type WriteQueue = VecDeque<(futures_util::future::BoxFuture<'static, ()>, Unsettled)>;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WriteLane {
+    session: Option<String>,
+    decision: bool,
+}
+
 #[derive(Default)]
-struct Lanes(Arc<std::sync::Mutex<HashMap<Option<String>, WriteQueue>>>);
+struct Lanes(Arc<std::sync::Mutex<HashMap<WriteLane, WriteQueue>>>);
 
 impl Lanes {
     fn submit<F>(&mut self, key: Option<String>, job: F, unsettled: Unsettled)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let key = WriteLane {
+            decision: key.is_some()
+                && crate::dispatch::session_decision(&unsettled.descriptor.diagnostic_name),
+            session: key,
+        };
         let mut lanes = self
             .0
             .lock()
@@ -126,7 +137,7 @@ impl Lanes {
             loop {
                 let (job, unsettled) = current;
                 if !unsettled.cancelled.load(Ordering::Acquire) {
-                    run_write(key.as_deref().unwrap_or_default(), job, unsettled).await;
+                    run_write(key.session.as_deref().unwrap_or_default(), job, unsettled).await;
                 }
                 let mut lanes = lanes
                     .lock()

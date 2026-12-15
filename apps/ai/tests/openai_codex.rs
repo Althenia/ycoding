@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use std::sync::Arc;
 use ycoding_ai::{
     auth::Credential,
-    llm::{Message, Model, Request},
+    llm::{Message, Model, Request, ResponseFormat},
     openai_codex::{self, Config, TurnStates},
     route::Executor,
 };
@@ -104,6 +104,53 @@ fn codex_constructor_forces_backend_routes_and_keeps_cache_key_only() {
     let prepared = model.route.prepare(&request(&model, None, None)).unwrap();
     assert!(!prepared.headers.contains_key("chatgpt-account-id"));
     assert!(!prepared.headers.contains_key("session-id"));
+}
+
+#[test]
+fn codex_http_encodes_strict_json_without_changing_the_session_prefix() {
+    let model =
+        openai_codex::model("gpt-6.3-astra", Config::new(Credential::value("fixture"))).unwrap();
+    let mut ask = request(&model, Some("user"), Some("affinity"));
+    ask.system = vec!["Evaluate the supplied choices.".into()];
+    ask.model.defaults.provider_options =
+        Some(parse_json(r#"{"openai":{"reasoningEffort":"high","textVerbosity":"low"}}"#).unwrap());
+    let schema = serde_json::json!({"type":"object","additionalProperties":false,"required":["choice"],"properties":{"choice":{"type":"string","enum":["opt_0","opt_1"]}}});
+    ask.response_format = Some(ResponseFormat::Json(
+        parse_json(&schema.to_string()).unwrap(),
+    ));
+    let wire = |request: &Request| -> serde_json::Value {
+        let prepared = model
+            .route
+            .prepare(request)
+            .expect("Codex HTTP must support strict JSON");
+        serde_json::from_str(&prepared.encoded_body).unwrap()
+    };
+    let first = wire(&ask);
+    assert_eq!(first["model"], "gpt-6.3-astra");
+    assert_eq!(first["reasoning"]["effort"], "high");
+    assert_eq!(first["text"]["verbosity"], "low");
+    assert_eq!(
+        first["text"]["format"],
+        serde_json::json!({"type":"json_schema","name":"response","strict":true,"schema":schema})
+    );
+    assert_eq!(first["store"], false);
+    assert_eq!(first["stream"], true);
+    assert_eq!(
+        first["input"][0]["content"],
+        "Evaluate the supplied choices."
+    );
+    assert_eq!(first["prompt_cache_key"], "affinity");
+    assert!(first.get("tools").is_none());
+    ask.messages.push(Message::user("Additional evidence"));
+    let second = wire(&ask);
+    let prefix = first["input"].as_array().unwrap();
+    assert_eq!(&second["input"].as_array().unwrap()[..prefix.len()], prefix);
+    for key in ["instructions", "tools", "text", "prompt_cache_key"] {
+        assert_eq!(second[key], first[key]);
+    }
+    let ws = selected(None, true, Arc::default());
+    ask.model = ws.clone();
+    assert!(ws.route.prepare(&ask).is_err());
 }
 
 #[test]

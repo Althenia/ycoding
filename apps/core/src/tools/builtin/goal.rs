@@ -1,6 +1,6 @@
 use super::{
     native::definition,
-    session_action::{decode, invalid, output, permit},
+    session_action::{authorize_control, decode, invalid, output},
 };
 use crate::{
     session::autonomy::{self, GoalStatus, State},
@@ -26,11 +26,11 @@ impl Tool for Goal {
         definition(name, include_str!("goal.tool.json"))
     }
     fn permission(&self) -> Option<&str> {
-        None
+        Some("goal")
     }
-    fn settle(&self, input: JsonValue, context: Context) -> ToolFuture<'_> {
+    fn settle(&self, value: JsonValue, context: Context) -> ToolFuture<'_> {
         Box::pin(async move {
-            let input = decode(&input)?;
+            let input = decode(&value)?;
             let action = input
                 .tag(
                     "action",
@@ -70,32 +70,127 @@ impl Tool for Goal {
                 return Err(Failure::message("Invalid tool input: status"));
             }
             let action = action.as_str().unwrap_or_default();
-            permit(
-                &self.policy,
-                &context,
-                "goal",
-                action,
-                true,
-                "Unable to manage goal",
-            )
-            .await?;
+            let fields: &[&str] = match action {
+                "set" => &["text", "maxNoProgress"],
+                "update" => &["status"],
+                "rework" => &["unit", "reason", "state", "evidence"],
+                _ => &[],
+            };
+            if let JsonValue::Object(object) = &value
+                && object.iter().any(|(key, _)| {
+                    !key.as_str()
+                        .is_some_and(|name| name == "action" || fields.contains(&name))
+                })
+            {
+                return Err(Failure::message("Unexpected goal field for this action"));
+            }
             if context.cancellation.is_cancelled() {
                 return Err(Failure::Cancelled);
             }
-            if action == "set" {
+            let request = if action == "set" {
+                let objective: LosslessString = input.field("text").map_err(invalid)?;
+                let objective = objective
+                    .as_str()
+                    .filter(|text| {
+                        !text
+                            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                            .is_empty()
+                    })
+                    .ok_or_else(|| Failure::message("Goal text must be nonblank"))?;
+                let budget: Option<ycoding_schema::schema::PositiveInt> =
+                    input.optional("maxNoProgress").map_err(invalid)?;
+                Some((objective.to_owned(), budget.map(|value| value.get() as u64)))
+            } else {
+                None
+            };
+            let reservation = if action == "get" {
+                Some(authorize_control(&self.policy, &context, "goal", action, &value).await?)
+            } else {
+                None
+            };
+            let service = self.autonomy.clone();
+            let id = context.session_id.clone();
+            let snapshot = crate::exec::spawn_read_blocking(move || service.snapshot(&id))
+                .await
+                .map_err(|_| Failure::Defect("Goal read unavailable".into()))?
+                .map_err(failure)?;
+            let revision = snapshot.sequence;
+            let before = snapshot.state;
+            let existing = before.goal.as_ref();
+            let rework_target = if action == "rework" {
+                let service = self.autonomy.clone();
+                let id = context.session_id.clone();
+                let (owner, target) = crate::exec::spawn_read_blocking(move || {
+                    let owner = service
+                        .goal_owner(&id)
+                        .map_err(failure)?
+                        .ok_or_else(|| Failure::message("No active goal to record rework"))?;
+                    let target = service.snapshot(&owner).map_err(failure)?;
+                    Ok::<_, Failure>((owner, target))
+                })
+                .await
+                .map_err(|_| Failure::Defect("Goal owner unavailable".into()))??;
+                Some((owner, target))
+            } else {
+                None
+            };
+            let _reservation = match reservation {
+                Some(read) => read,
+                None => authorize_control(&self.policy, &context, "goal", action, &value).await?,
+            };
+            if action == "set" && (existing.is_some() || before.goal_request.is_some()) {
                 return Err(Failure::message(
-                    "Do not create or replace a goal with this tool. Goal creation and replacement require /goal or the goal dialog; manage status with get/update/report/complete/stop.",
+                    "A goal or goal request is retained. Inspect it with get; only /goal or the UI can replace or resume it.",
                 ));
             }
-            let before = match self.autonomy.get(&context.session_id) {
-                Ok(state) => state,
-                Err(autonomy::Error::NotFound(_)) => State::default(),
-                Err(error) => return Err(Failure::Defect(error.to_string())),
+            let stop = async || {
+                let applied = self
+                    .autonomy
+                    .stop_goal_if_current(
+                        &context.session_id,
+                        revision,
+                        context.cancellation.clone(),
+                    )
+                    .await
+                    .map_err(failure)?;
+                applied_state(applied, &context)
             };
-            let existing = before.goal.as_ref();
             let (returned_action, state, message) = match action {
+                "set" => {
+                    let (objective, budget) = request.expect("validated set request");
+                    let applied = self
+                        .autonomy
+                        .create_goal_if_empty(
+                            &context.session_id,
+                            revision,
+                            objective,
+                            budget,
+                            context.cancellation.clone(),
+                        )
+                        .await
+                        .map_err(failure)?;
+                    let state = applied_state(applied, &context)?;
+                    let goal = state.goal.as_ref().expect("created goal");
+                    let message = format!(
+                        "Active goal (iteration 0, noProgress 0/{}): {}",
+                        goal.max_no_progress,
+                        text(&goal.text)
+                    );
+                    (action, state, message)
+                }
                 "get" => {
                     let message = match existing {
+                        None if before
+                            .goal_request
+                            .as_ref()
+                            .is_some_and(|request| request.status.in_flight()) =>
+                        {
+                            "A user goal request is pending. Do not set another goal.".to_owned()
+                        }
+                        None if before.goal_request.is_some() => {
+                            "No active goal. A goal request is retained; use /goal or the UI."
+                                .to_owned()
+                        }
                         None => "No active goal. Goal is off.".to_owned(),
                         Some(goal) if goal.is_active() => format!(
                             "Active goal (iteration {}, noProgress {}/{}): {}",
@@ -114,18 +209,7 @@ impl Tool for Goal {
                     if !existing.is_some_and(autonomy::Goal::is_active) {
                         return Err(Failure::message("No active goal to report"));
                     }
-                    let open = self
-                        .sessions
-                        .client
-                        .snapshot()
-                        .and_then(|snapshot| {
-                            crate::session::review_fold::family_open(
-                                &snapshot,
-                                context.session_id.as_lossless(),
-                            )
-                        })
-                        .map_err(|error| Failure::Defect(error.to_string()))?
-                        .0;
+                    let (open, fence) = self.reviews(&context).await?;
                     if open > 0 {
                         let message = format!(
                             "Not counted: {open} item(s) in this Session family remain in review."
@@ -133,10 +217,8 @@ impl Tool for Goal {
                         (action, before, message)
                     } else {
                         let state = self
-                            .autonomy
-                            .report(&context.session_id)
-                            .await
-                            .map_err(failure)?;
+                            .settle_checked(&context, revision, fence, State::report)
+                            .await?;
                         let goal = state
                             .goal
                             .as_ref()
@@ -163,15 +245,16 @@ impl Tool for Goal {
                             "Resolved rework requires evidence naming the check that now passes",
                         ));
                     }
-                    let owner = self
-                        .autonomy
-                        .goal_owner(&context.session_id)
-                        .map_err(failure)?
-                        .ok_or_else(|| Failure::message("No active goal to record rework"))?;
+                    let (owner, target) = rework_target.expect("checked rework owner");
                     let unit = text(unit.as_ref().expect("validated unit"));
-                    let state = self.autonomy.get(&owner).map_err(failure)?;
+                    if owner == context.session_id && target.sequence != revision {
+                        return Err(Failure::message(
+                            "Goal changed; inspect it before recording rework",
+                        ));
+                    }
                     if !opened
-                        && !state
+                        && !target
+                            .state
                             .goal
                             .as_ref()
                             .and_then(|goal| goal.rework_open.as_ref())
@@ -184,8 +267,9 @@ impl Tool for Goal {
                     }
                     let state = self
                         .autonomy
-                        .rework(
+                        .rework_if_current(
                             &owner,
+                            Some((target.sequence, context.cancellation.clone())),
                             unit.clone(),
                             reason
                                 .as_ref()
@@ -196,6 +280,7 @@ impl Tool for Goal {
                         )
                         .await
                         .map_err(failure)?;
+                    let state = applied_state(state, &context)?;
                     let message = if opened {
                         format!(
                             "Rework opened for {unit}; rework count {}. Fix it, re-run the check, then resolve it with evidence.",
@@ -217,13 +302,9 @@ impl Tool for Goal {
                     if !existing.is_some_and(autonomy::Goal::is_active) {
                         return Err(Failure::message("No active goal to complete"));
                     }
-                    self.require_completable(&context, existing.expect("active goal"))
-                        .await?;
                     let state = self
-                        .autonomy
-                        .complete(&context.session_id)
-                        .await
-                        .map_err(failure)?;
+                        .complete(&context, revision, existing.expect("active goal"))
+                        .await?;
                     let message = format!(
                         "Goal completed: {}. It will disappear from sidebar.",
                         text(
@@ -238,27 +319,20 @@ impl Tool for Goal {
                 }
                 "update" => {
                     let goal = existing.ok_or_else(|| {
-                        Failure::message("No existing goal to update. Create a goal through /goal.")
+                        Failure::message("No existing goal to update. Use set only for an explicit user request.")
                     })?;
                     match status.as_ref().and_then(LosslessString::as_str) {
                         Some("completed") => {
-                            self.require_completable(&context, goal).await?;
-                            let message = format!("Goal marked completed: {}", text(&goal.text));
+                            let state = self.complete(&context, revision, goal).await?;
                             (
                                 action,
-                                self.autonomy
-                                    .complete(&context.session_id)
-                                    .await
-                                    .map_err(failure)?,
-                                message,
+                                state,
+                                format!("Goal marked completed: {}", text(&goal.text)),
                             )
                         }
                         Some("stopped") => (
                             action,
-                            self.autonomy
-                                .stop(&context.session_id)
-                                .await
-                                .map_err(failure)?,
+                            stop().await?,
                             "Goal stopped and removed from sidebar.".into(),
                         ),
                         Some("active") if goal.status != GoalStatus::Active => {
@@ -278,10 +352,7 @@ impl Tool for Goal {
                 }
                 _ => (
                     "stop",
-                    self.autonomy
-                        .stop(&context.session_id)
-                        .await
-                        .map_err(failure)?,
+                    stop().await?,
                     "Goal stopped and removed from sidebar.".into(),
                 ),
             };
@@ -303,11 +374,51 @@ impl Tool for Goal {
 }
 
 impl Goal {
-    async fn require_completable(
+    async fn reviews(
         &self,
         context: &Context,
+    ) -> Result<(usize, crate::session::review_fold::Fence), Failure> {
+        let client = self.sessions.client.clone();
+        let id = context.session_id.clone();
+        crate::exec::spawn_read_blocking(move || {
+            crate::session::review_fold::family_open(&client.snapshot()?, id.as_lossless())
+        })
+        .await
+        .map_err(|_| Failure::Defect("Review read unavailable".into()))?
+        .map_err(|error| Failure::Defect(error.to_string()))
+    }
+
+    async fn settle_checked(
+        &self,
+        context: &Context,
+        revision: i64,
+        fence: crate::session::review_fold::Fence,
+        transition: fn(&State) -> Option<State>,
+    ) -> Result<State, Failure> {
+        let applied = self
+            .autonomy
+            .settle_goal_if_current(
+                &context.session_id,
+                revision,
+                fence,
+                context.cancellation.clone(),
+                transition,
+            )
+            .await
+            .map_err(failure)?;
+        applied_state(applied, context)
+    }
+
+    async fn complete(
+        &self,
+        context: &Context,
+        revision: i64,
         goal: &autonomy::Goal,
-    ) -> Result<(), Failure> {
+    ) -> Result<State, Failure> {
+        if !goal.is_active() {
+            return Err(Failure::message("No active goal to complete"));
+        }
+        let (open, fence) = self.reviews(context).await?;
         let rejection = match &goal.failure {
             Some(failure) => {
                 let unit = text(&failure.unit);
@@ -331,33 +442,40 @@ impl Goal {
                     ),
                 ))
             }
-            None => self.verification_rejection(context, goal)?,
+            None => {
+                let client = self.sessions.client.clone();
+                let id = context.session_id.clone();
+                let goal = goal.clone();
+                crate::exec::spawn_read_blocking(move || {
+                    Self::verification_rejection(&client, &id, &goal)
+                })
+                .await
+                .map_err(|_| Failure::Defect("Goal verification unavailable".into()))??
+            }
         };
         let Some((reason, detail)) = rejection else {
-            return Ok(());
+            if open > 0 {
+                return Err(Failure::message(
+                    "Goal cannot complete while family reviews remain open",
+                ));
+            }
+            return self
+                .settle_checked(context, revision, fence, State::complete)
+                .await;
         };
-        let repeated = autonomy::verification::repeats_rejection(
-            &self.sessions.client,
-            &context.session_id,
-            &reason,
-        )
+        let client = self.sessions.client.clone();
+        let id = context.session_id.clone();
+        let previous = reason.clone();
+        let repeated = crate::exec::spawn_read_blocking(move || {
+            autonomy::verification::repeats_rejection(&client, &id, &previous)
+        })
+        .await
+        .map_err(|_| Failure::Defect("Goal rejection history unavailable".into()))?
         .map_err(|error| Failure::Defect(error.to_string()))?;
-        let open = crate::session::review_fold::family_open(
-            &self
-                .sessions
-                .client
-                .snapshot()
-                .map_err(|error| Failure::Defect(error.to_string()))?,
-            context.session_id.as_lossless(),
-        )
-        .map_err(|error| Failure::Defect(error.to_string()))?
-        .0;
         let budget = if repeated && open == 0 {
             let state = self
-                .autonomy
-                .report(&context.session_id)
-                .await
-                .map_err(failure)?;
+                .settle_checked(context, revision, fence, State::report)
+                .await?;
             let goal = state
                 .goal
                 .as_ref()
@@ -372,15 +490,17 @@ impl Goal {
                     ""
                 }
             )
+        } else if open > 0 {
+            "No-progress charges are paused while family reviews remain open.".into()
         } else {
-            "Calling complete again with no new tool call, check run, edit or descendant work since this rejection uses one no-progress attempt.".into()
+            "Without an open family review, calling complete again with no new tool call, check run, edit or descendant work since this rejection uses one no-progress attempt.".into()
         };
         Err(Failure::message(format!("{reason}\n{detail}\n{budget}")))
     }
 
     fn verification_rejection(
-        &self,
-        context: &Context,
+        client: &ycoding_store::Client,
+        id: &ycoding_schema::session::Id,
         goal: &autonomy::Goal,
     ) -> Result<Option<(String, String)>, Failure> {
         if let Some(open) = goal.rework_open.as_deref().filter(|open| !open.is_empty()) {
@@ -397,16 +517,26 @@ impl Goal {
         }
         let defect = |error: ycoding_store::Error| Failure::Defect(error.to_string());
         if let Some(rejection) = autonomy::verification::check_rejection(
-            &self.sessions.client,
-            &context.session_id,
+            client,
+            id,
             &text(goal.raw_text.as_ref().unwrap_or(&goal.text)),
         )
         .map_err(defect)?
         {
             return Ok(Some(rejection));
         }
-        autonomy::verification::change_rejection(&self.sessions.client, &context.session_id)
-            .map_err(defect)
+        autonomy::verification::change_rejection(client, id).map_err(defect)
+    }
+}
+fn applied_state(applied: autonomy::Applied, context: &Context) -> Result<State, Failure> {
+    if applied.applied {
+        Ok(applied.state)
+    } else if context.cancellation.is_cancelled() {
+        Err(Failure::Cancelled)
+    } else {
+        Err(Failure::message(
+            "Goal not changed. Check the current root Session, Goal and reviews before proceeding.",
+        ))
     }
 }
 fn text(value: &LosslessString) -> String {

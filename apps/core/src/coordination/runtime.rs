@@ -179,6 +179,7 @@ struct Inner {
     model_services: ModelServicesFactory,
     creator: Option<Arc<dyn MemberCreator>>,
     senders: Mutex<BTreeMap<session::Id, session::Id>>,
+    shutdown_assignments: Mutex<BTreeMap<session_message::Id, (c::GroupId, LosslessString)>>,
     creation_locks: Mutex<BTreeMap<session::Id, Weak<maitake_sync::Mutex<()>>>>,
 }
 
@@ -194,6 +195,7 @@ impl Runtime {
             model_services: options.model_services,
             creator: options.creator,
             senders: Mutex::new(BTreeMap::new()),
+            shutdown_assignments: Mutex::default(),
             creation_locks: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -603,6 +605,67 @@ impl Runtime {
         self.0.coordination.set_owner(&scope.group_id,OwnerInput{session_id:input.session_id.clone(),owner_session_id:None,reason:Some(input.reason)}).await?;
         Ok(OwnershipResult{session_id:input.session_id,owner:None})
     }).await
+    }
+    pub(crate) async fn member_status(
+        &self,
+        caller: &session::Id,
+        input: MemberInput,
+    ) -> Result<JsonValue, Error> {
+        let source = caller.clone();
+        let target = input.session_id.clone();
+        let group = self
+            .read_project(move |runtime| Ok(runtime.member_scope(&source, &target)?.group_id))
+            .await?;
+        let source = caller.clone();
+        let expected = group.clone();
+        self.0
+            .coordination
+            .with_ownership(
+                &group,
+                self.read_project(move |runtime| {
+                    let id = &input.session_id;
+                    let check = || {
+                        let scope = runtime.member_scope(&source, id)?;
+                        if scope.group_id != expected {
+                            return Err(Error::refused("Member ownership changed"));
+                        }
+                        if let Some(reason) = runtime.owner_problem(&scope, &source)? {
+                            return Err(Error::refused(reason));
+                        }
+                        Ok(scope)
+                    };
+                    let scope = check()?;
+                    let sessions = &runtime.0.sessions;
+                    let snapshot = sessions.client.snapshot()?;
+                    let row = snapshot
+                        .get::<SessionTable>(&key(id.as_lossless()))?
+                        .ok_or_else(|| Error::refused("Member not found"))?;
+                    let state = autonomy::State::read(row.autonomy.as_ref());
+                    let status = crate::session::lifecycle::control_fields(&snapshot, id, &row)
+                        .map_err(|error| Error::refused(error.to_string()))?
+                        .field("projectActive", &scope.active)
+                        .field("running", &runtime.0.execution.is_active(id))
+                        .field("backgroundWork", &runtime.background_work(id)?)
+                        .field(
+                            "goalPending",
+                            &state
+                                .goal_request
+                                .is_some_and(|request| request.status.in_flight()),
+                        )
+                        .optional(
+                            "goalStatus",
+                            &state
+                                .goal
+                                .map(|goal| LosslessString::from(goal.status.as_str())),
+                        )
+                        .finish();
+                    if check()?.active != scope.active {
+                        return Err(Error::refused("Project activity changed"));
+                    }
+                    Ok(status)
+                }),
+            )
+            .await
     }
     pub async fn member(
         &self,
@@ -1970,7 +2033,13 @@ impl Runtime {
             },
         )
     }
-    pub async fn handle(&self, payload: &Payload) -> Result<(), Error> {
+    pub fn handle<'a>(
+        &'a self,
+        payload: &'a Payload,
+    ) -> impl StdFuture<Output = Result<(), Error>> + Send + 'a {
+        Box::pin(self.handle_board_event(payload))
+    }
+    async fn handle_board_event(&self, payload: &Payload) -> Result<(), Error> {
         let (id, advance) = match payload {
             Payload::Durable(event) => {
                 let kind = event.type_.as_str().unwrap_or("");
@@ -1992,8 +2061,14 @@ impl Runtime {
                             Box::pin(async {
                                 self.complete_unowned_supervisors().await?;
                                 if kind == "coordination.group.changed.1" {
-                                    self.advance_tasks(&group).await?;
+                                    self.advance_tasks(&group, board::Trigger::Change).await?;
                                     self.0.coordination.invalidate(&group)?;
+                                } else {
+                                    self.0
+                                        .shutdown_assignments
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .retain(|_, (id, _)| id != &group);
                                 }
                                 Ok(())
                             }),
@@ -2801,13 +2876,7 @@ impl Runtime {
                 return Ok(());
             }
         }
-        if review_fold::fold(
-            &self.0.coordination.client().snapshot()?,
-            &[receiver.as_lossless().clone()],
-        )?
-        .iter()
-        .any(|item| item.is_open())
-        {
+        if review_fold::blocks_resume(&self.0.coordination.client().snapshot()?, receiver)? {
             return Ok(());
         }
         if let Err(error) = self.publish_change(receiver, Change::Started, None).await {
@@ -2990,7 +3059,10 @@ impl Runtime {
         for group in self.0.coordination.list()? {
             self.0
                 .coordination
-                .with_ownership(&group.id, self.advance_tasks(&group.id))
+                .with_ownership(
+                    &group.id,
+                    self.advance_tasks(&group.id, board::Trigger::Reconcile),
+                )
                 .await?;
             for member in &group.member_session_ids {
                 self.0
@@ -3162,11 +3234,7 @@ impl Runtime {
             };
             after = Some(last.cursor.clone());
         }
-        if run.is_some()
-            || review_fold::fold(&snapshot, &[member.as_lossless().clone()])?
-                .iter()
-                .any(|item| item.is_open())
-        {
+        if run.is_some() || review_fold::blocks_resume(&snapshot, member)? {
             return Ok(false);
         }
         if Self::uncertain_work(&snapshot, member)? {

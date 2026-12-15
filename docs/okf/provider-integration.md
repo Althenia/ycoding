@@ -31,10 +31,9 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T05:20:46Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
-
 
 ## Provider Request Lowering
 
@@ -49,6 +48,8 @@ The executor releases local calls only after successful provider settlement. Tex
 ## Inference and Tool Execution by Route
 
 OpenAI API-key requests use Responses with OpenAI performing inference and YCoding running tools, except provider-executed tool parts that the provider returns.[^arch-doc]
+
+Codex HTTP supports strict JSON assessments in `text.format`. Codex WebSocket does not advertise that capability, so the decision service rejects the request before provider dispatch.[^config-doc][^runtime-doc]
 
 OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs inference and YCoding runs tools.[^arch-doc]
 
@@ -68,7 +69,9 @@ YCoding's ACP client answers `session/request_permission` with `allow_once` only
 
 Every authorized bridge invocation executes through YCoding's permissions, guardrails, Location, and durable transcript. Antigravity ACP eagerly registers only the private YCoding bridge and directs the agent to use each tool’s declared direct name and argument schema rather than the generic dispatcher. YCoding records a reported failure before an approved call reaches the bridge without dispatching it. A terminal prompt error closes open output blocks without reporting success or replaying settled calls.[^runtime-doc][^acp-lang] A standalone provider notice for HTTP 400 invalid argument or 404 missing resource settles as an invalid request, even when ACP returns a normal end-of-turn marker.[^acp-contract][^acp-lang] A verification notice fails authentication without retry and directs the owner to the provider’s official sign-in flow.[^acp-contract][^acp-lang]
 
-YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission once per turn for the resolved `agy` executable while a YCoding Session family’s execution mode is `sandboxed`, and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
+Antigravity ACP inference and capacity probes use a native provider launch without a shell sandbox escalation request or path grant. Session connections retain `shell` permissions and guardrails. Sandboxed Sessions also honor escalation denies for the executable.[^acp-contract][^config-doc]
+
+YCoding refuses the Antigravity ACP route for a standalone Session and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 
 Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
 
@@ -140,9 +143,9 @@ Antigravity ACP gates audio and embedded video or PDF on negotiation and CLI com
 [^arch-doc]: repo:///docs/architecture.md
 [^runtime-doc]: repo:///docs/runtime.md
 [^efficiency-doc]: repo:///docs/provider-efficiency.md
+[^config-doc]: repo:///docs/configuration.md
 [^acp-contract]: repo:///docs/acp-agent-backends-plan.md
 [^acp-lang]: repo:///apps/core/src/resources/acp/language.rs
-[^config-doc]: repo:///docs/configuration.md
 [^product-dir]: repo:///docs/product-direction.md
 [^fallback-doc]: repo:///docs/runtime.md#model-fallback
 [^monitoring-spec]: repo:///specs/operational-monitoring.md

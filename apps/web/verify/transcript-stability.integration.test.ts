@@ -392,22 +392,59 @@ for (const width of [1440, 390]) for (const theme of ["light", "dark"]) for (con
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
           const bounds = stop.getBoundingClientRect(), x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2
           const card = document.querySelector('.composer__body').getBoundingClientRect()
-          return { card: [card.x,card.y,card.width,card.height], x,y, hit: stop.contains(document.elementFromPoint(x,y)), focus: document.activeElement.matches('.composer__input'), radius: getComputedStyle(glow).getPropertyValue('--yc-glow-radius').trim(), travel: !!glow.querySelector('.composer-glow__ring'), motion: glow.getAnimations({subtree:true}).length }
+          const overflow = ['html', '.workspace__main', '.workspace__scroll', '.composer__body'].filter(selector => {
+            const node = document.querySelector(selector)
+            return node.scrollWidth > node.clientWidth + 1
+          })
+          return { card: [card.x,card.y,card.width,card.height], overflow, x,y, hit: stop.contains(document.elementFromPoint(x,y)), focus: document.activeElement.matches('.composer__input'), radius: getComputedStyle(glow).getPropertyValue('--yc-glow-radius').trim(), travel: !!glow.querySelector('.composer-glow__ring'), motion: glow.getAnimations({subtree:true}).length }
         })()`, decodeRecord)
         frames.push(result)
         if (output) await Bun.write(`${stem}-${ms}.png`, Buffer.from(await page.screenshot(), "base64"))
       }
       if (output) await Bun.write(`${stem}.json`, JSON.stringify(frames))
       const initial = frames[0]!
+      if (width === 1440 && theme === "dark" && !reduced) {
+        await page.evaluate(`document.documentElement.dataset.animations = 'off'`)
+        await wait(page, `getComputedStyle(document.querySelector('.composer-glow')).getPropertyValue('--yc-glow-radius').trim() === '20px'`)
+        const still = await page.screenshot()
+        if (output) await Bun.write(`${stem}-off.png`, Buffer.from(still, "base64"))
+        const lift = await page.evaluate(`(async () => {
+          const card = document.querySelector('.composer__body').getBoundingClientRect()
+          const bitmap = await createImageBitmap(new Blob([Uint8Array.fromBase64('${still}')], { type: 'image/png' }))
+          const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')
+          context.drawImage(bitmap, 0, 0)
+          bitmap.close()
+          const sample = x => context.getImageData(x, card.y + card.height / 2, 1, 1).data.slice(0, 3)
+          return [card.left, card.right].map((edge, index) => {
+            const direction = index === 0 ? -1 : 1
+            const near = sample(edge + direction * 24), far = sample(edge + direction * 72)
+            return Math.max(...Array.from(near, (channel, i) => channel - far[i]))
+          })
+        })()`, decodeArray(decodeNumber))
+        for (const end of lift) expect(end).toBeGreaterThanOrEqual(24)
+      }
       await page.mouse("mousePressed", decodeNumber(initial.x), decodeNumber(initial.y))
       await page.mouse("mouseReleased", decodeNumber(initial.x), decodeNumber(initial.y))
       await wait(page, `window.remoteOperationReport().operations['session.interrupt'] === 1`)
       await update(false)
       await wait(page, `!document.querySelector('.composer-glow, .mini-composer__interrupt')`)
       if (output) await Bun.write(`${stem}-idle.png`, Buffer.from(await page.screenshot(), "base64"))
-      for (const frame of frames) expect(frame).toMatchObject({ card: initial.card, hit: true, focus: true, travel: false })
+      for (const frame of frames) expect(frame).toMatchObject({ card: initial.card, overflow: [], hit: true, focus: true, travel: false })
       expect(frames.map(frame => frame.radius)).toEqual(reduced ? Array(5).fill("20px") : ["16px", "20px", "24px", "20px", "16px"])
       if (reduced) expect(initial.motion).toBe(0)
     } finally { await page.close() }
   }, 30_000)
 }
+
+test("processing halo stays off when a running Board has pending gates", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=permission-guardrail-form-requests-1440&sessionView=board&details=folded&theme=dark`)
+    await wait(page, `document.querySelector('.board-sheet[data-kind="gate"] .request') && document.querySelector('.composer__body')`)
+    await page.evaluate(`window.responseSnapshot([{id:'prompt',type:'user',text:'Review the layout',time:{created:1,consumed:2}}], [], true)`)
+    await wait(page, `document.querySelector('.board-sheet[data-kind="gate"] .request') && document.querySelector('.mini-composer__interrupt')`)
+    expect(await page.evaluate(`document.querySelector('.composer-glow') === null`)).toBe(true)
+    const output = process.env.YCODING_WEB_CAPTURE_DIR
+    if (output) await Bun.write(`${output}/halo-gated.png`, Buffer.from(await page.screenshot(), "base64"))
+  } finally { await page.close() }
+}, 30_000)

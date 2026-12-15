@@ -42,6 +42,7 @@ JSON/JSONC configuration recovery treats `guardrails` as one security unit. It a
 The current runtime evaluates guardrails immediately before supported side effects:
 
 - model-facing shell and direct Session shell;
+- Session ACP connections, including Antigravity capacity probes, under `shell` with the executable and arguments as the resource;
 - edit, write, and patch commits;
 - durable subagent creation;
 - mutation-capable or process-like MCP execution;

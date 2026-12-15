@@ -55,35 +55,7 @@ impl FailedService {
                 std::fs::create_dir_all(&invalid).unwrap();
                 command.env("YCODING_DB", invalid);
             }
-            BootFailure::UnownedForm => {
-                use ycoding_core::ycoding_store::{
-                    Metadata, Options, Store, native, resources, session::Document,
-                };
-                let path = directory.0.join("form-checkpoint.redb");
-                let store = Store::initialize(
-                    &path,
-                    Options::core(),
-                    native::catalog(native::DatabaseKind::Core),
-                    Metadata::new([9; 16], 1),
-                )
-                .unwrap();
-                store
-                    .submit(|tx| {
-                        resources::set_kv(
-                            tx,
-                            &"session/forms/clean-restart".into(),
-                            &Document::new(
-                                parse_json(r#"[{"title":"private-checkpoint-content"}]"#).unwrap(),
-                            )?,
-                            1,
-                        )
-                    })
-                    .unwrap()
-                    .wait()
-                    .unwrap();
-                store.shutdown().unwrap();
-                command.env("YCODING_DB", path);
-            }
+            BootFailure::UnownedForm => unowned_form(&directory, &mut command),
             BootFailure::MissingConfigurationReference => {
                 fail_composition(&directory, &mut command);
             }
@@ -215,6 +187,34 @@ fn configure_service(directory: &Directory, port: u16) {
         format!(r#"{{"port":{port},"password":"{PASSWORD}"}}"#),
     )
     .unwrap();
+}
+
+fn unowned_form(directory: &Directory, command: &mut Command) {
+    use ycoding_core::ycoding_store::{
+        Metadata, Options, Store, native, resources, session::Document,
+    };
+    let path = directory.0.join("form-checkpoint.redb");
+    let store = Store::initialize(
+        &path,
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([9; 16], 1),
+    )
+    .unwrap();
+    store
+        .submit(|tx| {
+            resources::set_kv(
+                tx,
+                &"session/forms/clean-restart".into(),
+                &Document::new(parse_json(r#"[{"title":"private-checkpoint-content"}]"#).unwrap())?,
+                1,
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    store.shutdown().unwrap();
+    command.env("YCODING_DB", path);
 }
 
 fn fail_composition(directory: &Directory, command: &mut Command) {
@@ -604,7 +604,7 @@ async fn starting_native_owner_admits_contender_while_real_catalog_read_is_gated
     );
     let startup_error = directory.0.join("startup-error.txt");
     let mut owner_command = command(&directory, &startup_error);
-    fail_composition(&directory, &mut owner_command);
+    unowned_form(&directory, &mut owner_command);
     owner_command.env("YCODING_MODELS_PATH", &fifo);
     let runtime = Runtime::spawn(owner_command, &["serve", "--service"]);
     assert_eq!(gate.ready(), "catalog-reader-attached");
@@ -773,7 +773,7 @@ async fn enabled_remote_waits_for_ready_and_failed_or_stopped_boot_never_opens_i
         let mut owner = command(&directory, &startup_error);
         owner.env("YCODING_MODELS_PATH", &fifo);
         if outcome == "failed" {
-            fail_composition(&directory, &mut owner);
+            unowned_form(&directory, &mut owner);
         }
         let runtime = Runtime::spawn(owner, &["serve", "--service"]);
         assert_eq!(gate.ready(), "catalog-reader-attached");

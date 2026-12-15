@@ -201,6 +201,8 @@ Each new union interest advertises the backend process source epoch with `Resync
 
 The connector retains completed RPC results under temporary normal-queue pressure and admits smaller results that fit. Cancelling the request drops its retained result. An oversized result settles with a typed refusal when the refusal fits. The [runtime read deadlines](../../docs/runtime.md#runtime-liveness) stop waiting for slow reads without replaying their handlers or classifying the machine as offline.
 
+Local and connector dispatch both use `dispatch::session_decision` to serialize permission replies and rejections, guardrail replies, cancellations and retries, question replies and rejections, child answers and review decisions separately from ordinary Session writes. A pending decision can therefore release a waiting write on the same connection. Both queues share the existing mutation budget. Form operations retain their own scope. `tests/session_ingress.rs` covers the two transports with a suspended model switch and a following selection.
+
 `tests/connector_relay.rs` starts disposable workerd/D1 through the connector-specific Bun harness, enrolls the real Rust device through `/api/devices`, and verifies the Rust AGENT connection, shared subscriptions, canonical epochs, ordered live/durable delivery and release with REMOTE_CLIENT peers. Install tooling in this checkout with `bun install --frozen-lockfile`; the harness stops its Worker on exit and retains diagnostics in its worktree-owned scratch directory. It waits for the relay's `/api/devices` online state, which proves receipt confirmation beyond the initiator's local `State::On`.
 
 ```sh
@@ -294,25 +296,17 @@ as `New session - <timestamp>`. An invalid title refuses the creation.
 
 `session.autonomy.set` accepts exactly one control per request: `goal` (a
 nonblank string, `true` to resume the retained goal, or `null` to stop it) with
-an optional `maxNoProgress`, `sleep` as a boolean, or a nonempty subset of
-`permissions`, `guardrails` and `answers`, each `manual`, `yolo` or `auto`,
-applied atomically. Any other mode value is rejected and leaves every category
-unchanged. Every response carries the stored category modes and the derived
-`effective` view, whose `inherited` object names the ancestor Session that
-supplies a category's effective mode; a non-root Session always names its root
-family Session for `guardrails`.
+an optional `maxNoProgress`, `defer` as a boolean, `execution` as `sandboxed`
+or `full_access`, or a nonempty subset of `permissions`, `guardrails` and
+`answers`, each `manual`, `approve_for_me` or `auto`. The connector and local
+`ycoding_app` catalog use the same description and descriptor-derived options;
+local mutations additionally require `requestID`. Only user-authorized settings
+changes may be sent.
 
-A nonblank goal string is trimmed and sent to the Location's goal helper for
-synthesis and then a `start` user-proxy steer. Both generations must settle with
-nonempty normalized text before the autonomy revision-fenced write stores the
-raw request and synthesized objective. A concurrent stop or replacement wins
-over a late calculation. The start steer is admitted as a synthetic `steer`
-input with `Goal · steer` description and autonomy metadata, then execution
-wakes. Calculation failures return the v5 `UnknownError` with a bounded public
-message and error reference, model resolution failures identify unavailable
-goal configuration, and stale calculations return `ConflictError`. No raw
-provider failure is returned and no failed calculation replaces the goal or
-admits a steer. Null stops and true resumes retain their existing control paths.
+Client goal text enters the generation-fenced request path: acceptance precedes
+synthesis and the initial synthetic steer. A failed or superseded calculation
+does not replace the Goal. The Core `goal` tool instead records the user's first
+objective in the running Session without submitting another input or wake.
 
 ```sh
 cargo test --locked -p ycoding-runtime --test team --test goal_autonomy

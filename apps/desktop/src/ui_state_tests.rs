@@ -1168,6 +1168,101 @@ fn child_answer_action_preserves_literal_text_and_yields_to_live_review() {
 }
 
 #[test]
+fn defer_reserves_ordinary_reviews_for_explicit_selection_across_policy_and_owner_changes() {
+    use crate::companion::{Context, Owner, SessionPolicy, Snapshot};
+    use ui::ReviewKind;
+    let mut state = open_session(7, "ses_root");
+    state.page = ui::Page::Chat;
+    state.chat.selected_session = Some("ses_root".into());
+    let mut snapshot = Snapshot::new(Owner::current(&state).unwrap());
+    let request = |id: &str, kind, created| PendingRequest {
+        id: id.into(),
+        owner_session_id: "ses_child".into(),
+        title: "Check".into(),
+        details: DisplayValue::Text("Confirm".into()),
+        kind,
+        created: Some(created),
+    };
+    let rows = vec![
+        request(
+            "permission",
+            RequestKind::Review(ReviewKind::Permission {
+                allow_always: false,
+            }),
+            1,
+        ),
+        request("form", RequestKind::Review(ReviewKind::Form(vec![])), 2),
+        request(
+            "question",
+            RequestKind::Review(ReviewKind::Question(vec![])),
+            3,
+        ),
+        request(
+            "child",
+            RequestKind::Review(ReviewKind::SubagentQuestion),
+            4,
+        ),
+        request("guard", RequestKind::Review(ReviewKind::Guardrail), 5),
+        request("live", RequestKind::Guardrail, 7),
+        request("recovery", RequestKind::Review(ReviewKind::Recovery), 6),
+    ];
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: rows.clone(),
+    });
+    let policy = |deferred: bool| {
+        Read::Ready(Context {
+        policy: Ok(SessionPolicy::reported(&serde_json::json!({"effective": {
+            "permissions":"manual", "guardrails":"manual", "answers":"manual", "deferred":deferred
+        }})).unwrap()), defaults: Err("not reported".into()), guardrails: Err("not reported".into()), sections: vec![],
+    })
+    };
+    let keys = |state: &State| {
+        view::dockable_requests(state)
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    snapshot.context = policy(true);
+    state.companion = Some(snapshot.clone());
+    assert_eq!(keys(&state), ["recovery", "live"]);
+    for row in &rows {
+        assert_eq!(RequestKey::new(7, row).current(&state), Some(row));
+    }
+    snapshot.context = policy(false);
+    state.companion = Some(snapshot.clone());
+    assert_eq!(
+        keys(&state),
+        [
+            "permission",
+            "form",
+            "question",
+            "child",
+            "guard",
+            "recovery",
+            "live"
+        ]
+    );
+    let update = serde_json::json!({"type":"session.autonomy.updated", "data":{
+        "sessionID":"ses_root", "revision": 4, "effectiveChanged":true, "state":{}
+    }});
+    let mut changing = snapshot.clone();
+    assert!(changing.observe_autonomy(Some(&update)));
+    state.companion = Some(changing);
+    assert_eq!(keys(&state), ["recovery", "live"]);
+    state.companion = Some(snapshot.clone());
+    state.connection.generation += 1;
+    assert_eq!(keys(&state), ["recovery", "live"]);
+    snapshot.rebind_owner(Owner::current(&state).unwrap());
+    state.companion = Some(snapshot);
+    assert_eq!(keys(&state), ["recovery", "live"]);
+    state.companion = None;
+    assert_eq!(keys(&state), ["recovery", "live"]);
+    state.connection.phase = ConnectionPhase::Reconnecting;
+    assert!(keys(&state).is_empty());
+}
+
+#[test]
 fn decision_headers_fact_rows_collapsed_bar_and_dockable_order_match_redesign() {
     let guardrail_shell = PendingRequest {
         id: "grq_1".into(),

@@ -664,6 +664,7 @@ data: {"type":"response.completed","response":{"id":"resp_work","status":"comple
     });
     let prompt = first["input"].to_string();
     assert!(prompt.contains("Project role: Master."));
+    assert!(prompt.contains("With Defer on, continue independent work"));
     assert!(prompt.contains("`project track`"));
     assert!(prompt.contains("pass its reserved `checkTaskID` verbatim to the supervisor"));
     let project = first["tools"]
@@ -673,12 +674,18 @@ data: {"type":"response.completed","response":{"id":"resp_work","status":"comple
         .find(|tool| tool["name"] == "project")
         .unwrap();
     assert!(project["parameters"]["properties"]["workID"].is_object());
-    assert!(
-        project["description"]
-            .as_str()
-            .unwrap()
-            .contains("checkTaskID")
-    );
+    let description = project["description"].as_str().unwrap();
+    assert!(description.contains("checkTaskID"));
+    assert!(!description.contains("no review is open on that owner"));
+    for rule in [
+        "the notification is still pending",
+        "the owner has no staged revert",
+        "With Defer on, ordinary reviews on the owner do not block independent work",
+        "With Defer off, any open review on the owner blocks resumption",
+        "Open restart recovery reviews always block resumption",
+    ] {
+        assert!(description.contains(rule), "missing Project rule: {rule}");
+    }
     let result = |before: &serde_json::Value, after: &serde_json::Value, action: &str| {
         let offset = before["input"].as_array().unwrap().len();
         let call = &after["input"][offset];
@@ -979,12 +986,18 @@ async fn responses_queued_input_and_session_state_extend_prefix() {
         .unwrap()
         .await
         .unwrap();
+    ycoding_core::session::autonomy::Service::new(store.client())
+        .set_defer(&id, true)
+        .await
+        .unwrap();
     admit_input(&service, "queued", "Queued input", "queue").await;
     coordinator.run(&id).await.unwrap();
     let second = requests.recv().await.unwrap();
     assert_prefix(&first, &second, "queued input and session state");
     let wire = ycoding_schema::stringify_json(&second);
     assert!(wire.contains("Synthetic observation"));
+    assert!(wire.contains("Defer is on"));
+    assert!(wire.contains("Continue independent work"));
     assert!(wire.contains("Queued input"));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
@@ -4680,4 +4693,123 @@ async fn responses_team_view_revision_only_churn_emits_zero_extra_wire_messages(
         .filter(|entry| entry.get("description") == Some(&serde_json::json!("TeamView update")))
         .count();
     assert_eq!(durable_team_views, 1);
+}
+
+#[compio::test]
+async fn responses_goal_creation_and_session_readback_append_without_a_second_prompt() {
+    use ycoding_core::{
+        session::autonomy,
+        tools::{
+            builtin::{goal::Goal, session_control::SessionControl},
+            context::policy::LeafPolicy,
+            policy::{Authority, permissions::Permissions},
+            registry::Options,
+        },
+    };
+    const SET: &str = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_set","call_id":"call_set","type":"function_call","name":"goal","arguments":"{\"action\":\"set\",\"text\":\"Check parser\"}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_set","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}
+
+"#;
+    const GET: &str = r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_get","call_id":"call_get","type":"function_call","name":"session_control","arguments":"{\"action\":\"get\"}","status":"completed"}}
+
+data: {"type":"response.completed","response":{"id":"resp_get","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}
+
+"#;
+    let store = support::store();
+    initial_context(&store);
+    let sessions = Service::new(store.client());
+    admit_input(
+        &sessions,
+        "objective",
+        "Set the Goal to Check parser",
+        "steer",
+    )
+    .await;
+    let rules = ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"goal","resource":"set","effect":"allow"},{"action":"session_control","resource":"get","effect":"allow"}]"#).unwrap()).unwrap();
+    let policy = Arc::new(LeafPolicy {
+        permissions: Permissions::new(
+            Authority {
+                store: store.client(),
+                agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
+            },
+            ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+        guardrails: guardrails::guardrails(&store),
+    });
+    let tools = registry();
+    let autonomy = autonomy::Service::new(store.client());
+    let _registration = tools
+        .register(
+            vec![
+                (
+                    "goal".into(),
+                    Arc::new(Goal {
+                        autonomy: autonomy.clone(),
+                        sessions: sessions.clone(),
+                        policy: policy.clone(),
+                    }),
+                ),
+                (
+                    "session_control".into(),
+                    Arc::new(SessionControl {
+                        sessions: sessions.clone(),
+                        policy,
+                    }),
+                ),
+            ],
+            Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![SET, GET, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.try_recv().unwrap();
+    let second = requests.try_recv().unwrap();
+    let third = requests.try_recv().unwrap();
+    assert!(requests.is_empty());
+    assert_prefix(&first, &second, "goal set");
+    assert_prefix(&second, &third, "session readback");
+    let wire = to_serde(&third);
+    let goal = wire["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "goal")
+        .unwrap();
+    assert!(goal["description"].as_str().unwrap().contains(
+        "With no open family reviews, each report consumes one no-progress retry attempt."
+    ));
+    let outputs: Vec<_> = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert!(
+        outputs[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Check parser")
+    );
+    assert!(outputs[1]["output"].as_str().unwrap().contains("ses_one"));
+    assert_eq!(
+        wire["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "user"
+                && item.to_string().contains("Set the Goal to Check parser"))
+            .count(),
+        1
+    );
+    assert!(autonomy.get(&id).unwrap().goal.unwrap().is_active());
+    assert!(sessions.pending_list(&id).unwrap().is_empty());
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }

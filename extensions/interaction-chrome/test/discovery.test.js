@@ -28,24 +28,27 @@ describe("service discovery", () => {
     const replies = [undefined, { address: "http://127.0.0.1:43094" }, { address: "http://127.0.0.1:43095" }]
     const api = fakeApi(async () => replies.shift())
     const discover = createDiscovery(api)
-    expect(await discover()).toBeUndefined()
+    expect(await discover()).toEqual({ error: "hostError" })
     expect((await Promise.all([discover(), discover()])).map((item) => item?.address)).toEqual(["http://127.0.0.1:43094", "http://127.0.0.1:43094"])
     expect((await discover())?.address).toBe("http://127.0.0.1:43095")
     expect(api.calls).toHaveLength(3)
   })
 
-  test("a missing host, an error or a non-loopback address discovers nothing", async () => {
-    for (const response of [
-      () => Promise.reject(new Error("Specified native messaging host not found.")),
-      { error: "unavailable" },
-      {},
-      { address: "http://10.0.0.5:43094" },
-      { address: "not a url" },
-      { address: "http://127.0.0.1:99999" },
-    ]) {
-      const api = fakeApi(response)
-      expect(await createDiscovery(api)()).toBeUndefined()
-    }
+  test.each([
+    ["missing registration", () => Promise.reject(new Error("Specified native messaging host not found.")), "hostMissing"],
+    ["host launch failure", () => Promise.reject(new Error("Failed to start native messaging host.")), "hostError"],
+    ["unknown native error", () => Promise.reject(new Error("private diagnostic")), "hostError"],
+    ["unavailable service", { error: "unavailable" }, "unavailable"],
+    ["unknown reply error", { error: "private diagnostic", address: "http://127.0.0.1:43094" }, "hostError"],
+    ["empty reply", {}, "hostError"],
+    ["remote address", { address: "http://10.0.0.5:43094" }, "hostError"],
+    ["invalid address", { address: "not a url" }, "hostError"],
+    ["invalid port", { address: "http://127.0.0.1:99999" }, "hostError"],
+  ])("%s returns only the safe failure category", async (_, response, error) => {
+    const api = fakeApi(response)
+    expect(await createDiscovery(api)()).toEqual({ error })
+    expect(await pair(api)).toEqual({ error })
+    expect(api.calls).toEqual([method, "profile.connect"].map((method) => ({ host: nativeHost, message: { method } })))
   })
 })
 test("worker follows the paired service on reconnect and never restores a rejected link", async () => {
@@ -60,10 +63,13 @@ test("worker follows the paired service on reconnect and never restores a reject
   const credential = "c".repeat(43)
   const stored = { connection: { address: "http://127.0.0.1:42188", profileID, credential } }
   let service = { channel: "latest", address: "http://127.0.0.1:43094" }
-  const api = fakeApi(async () => service)
+  const api = fakeApi(async () => {
+    if (service instanceof Error) throw service
+    return service
+  })
   globalThis.chrome = {
     runtime: { ...api.runtime, id: "fixture", onStartup: event, onInstalled: event, getURL, onMessage: { addListener: (callback) => messages.push(callback) } },
-    tabs: { onActivated: event, onUpdated: event, onCreated: event, onRemoved: event, onDetached: event, onAttached: event, onReplaced: event },
+    tabs: { query: async () => [{ id: 1, windowId: 7 }], onActivated: event, onUpdated: event, onCreated: event, onRemoved: event, onDetached: event, onAttached: event, onReplaced: event },
     debugger: { onEvent: event, onDetach: event },
     tabGroups: { onUpdated: event, onRemoved: event },
     alarms: {
@@ -124,18 +130,39 @@ test("worker follows the paired service on reconnect and never restores a reject
     expect(stored.connection).toEqual({ address: service.address })
     expect(sockets).toHaveLength(2)
     expect(api.calls).toEqual(Array(4).fill({ host: nativeHost, message: { method } }))
-    const connect = (page) => new Promise((resolve) => messages[0]({ type: "connect" }, { id: "fixture", url: getURL(page) }, resolve))
+    const local = (type, page) => new Promise((resolve) => messages[0]({ type, windowId: 7 }, { id: "fixture", url: getURL(page) }, resolve))
+    const connect = (page) => local("connect", page)
     expect(await connect("panel.html")).toEqual({ ok: false, code: "invalid" })
-    service.profileID = "n".repeat(43)
+    const available = { ...service, profileID: "n".repeat(43) }
+    for (const [reply, status] of [
+      [new Error("Specified native messaging host not found."), "hostMissing"],
+      [{ error: "unavailable" }, "unavailable"],
+      [service, "hostError"],
+    ]) {
+      service = reply
+      expect(await connect("popup.html")).toEqual({ ok: true, status })
+      expect(sockets).toHaveLength(2)
+      expect(stored.connection).toEqual({ address: available.address })
+    }
+    service = available
+    for (const [opened, code, status] of [[false, 1006, "unreachable"], [true, 1006, "handshakeError"], [true, 4401, "denied"], [true, 4409, "busy"]]) {
+      expect(await connect("popup.html")).toEqual({ ok: true, status: "enrolling" })
+      const socket = sockets.at(-1)
+      if (opened) socket.dispatchEvent(new Event("open"))
+      socket.close(code)
+      expect(await local("status", "popup.html")).toMatchObject({ status, authorized: false, active: [], pending: [] })
+      expect(scheduled.size).toBe(0)
+    }
     expect(await connect("popup.html")).toEqual({ ok: true, status: "enrolling" })
-    expect(api.calls.slice(4)).toEqual([{ host: nativeHost, message: { method: "profile.connect" } }])
-    expect(sockets).toHaveLength(3)
-    const socket = sockets[2]
+    expect(api.calls.slice(4)).toEqual(Array(8).fill({ host: nativeHost, message: { method: "profile.connect" } }))
+    expect(sockets).toHaveLength(7)
+    const socket = sockets.at(-1)
     socket.dispatchEvent(new Event("open"))
     expect(socket.sent).toEqual([{ type: "enroll", profileID: service.profileID, profileLabel: "Chrome", version: 2 }])
     socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated", version: 2, credential }) }))
     await tick()
     expect(stored.connection).toEqual({ address: service.address, serviceChannel: service.channel, profileID: service.profileID, credential })
+    expect(await local("status", "popup.html")).toMatchObject({ status: "connected", authorized: true, active: [], pending: [] })
   } finally {
     sockets.at(-1)?.close(4401)
     await tick()
@@ -149,5 +176,5 @@ test("Connect uses only the profile ID returned by the native host", async () =>
   expect(await pair(api)).toEqual({ address: service.address, serviceChannel: "latest", profileID: service.profileID })
   expect(api.calls).toEqual([{ host: nativeHost, message: { method: "profile.connect" } }])
   for (const reply of [{ ...service, profileID: undefined }, { ...service, address: "https://example.org" }, {}])
-    expect(await pair(fakeApi(reply))).toBeUndefined()
+    expect(await pair(fakeApi(reply))).toEqual({ error: "hostError" })
 })

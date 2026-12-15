@@ -44,12 +44,46 @@ mod filesystem_fixture;
 #[path = "session_support/mod.rs"]
 mod support;
 
-#[test]
-fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
-    compio::runtime::Runtime::new().unwrap().block_on(async {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchPolicy {
+    Default,
+    Review,
+    ShellDeny,
+    EscalationDeny,
+    Ceiling,
+    GuardrailDeny,
+}
+
+#[compio::test]
+async fn sandboxed_antigravity_inference_and_probes_need_no_launch_prompts_or_grants() {
+    sandboxed_launch(LaunchPolicy::Default).await;
+}
+
+#[compio::test]
+async fn sandboxed_antigravity_connect_respects_shell_review_rejection_and_cancel() {
+    sandboxed_launch(LaunchPolicy::Review).await;
+}
+
+#[compio::test]
+async fn sandboxed_antigravity_denies_and_ceilings_prevent_even_cold_discovery() {
+    for policy in [
+        LaunchPolicy::ShellDeny,
+        LaunchPolicy::EscalationDeny,
+        LaunchPolicy::Ceiling,
+        LaunchPolicy::GuardrailDeny,
+    ] {
+        sandboxed_launch(policy).await;
+    }
+}
+
+async fn sandboxed_launch(policy: LaunchPolicy) {
+    use futures_util::FutureExt;
+    use ycoding_core::session::autonomy::DecisionMode;
+    use ycoding_schema::guardrail;
+    let scenario = async {
         let fixture = filesystem_fixture::Fixture::new();
         let executable = fixture.write(
-            "agent",
+            ".local/bin/agy",
             format!(
                 "#!/bin/sh\nprintf '%s\\n' launched >> '{}/all-launches'\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nexec '{}' --ignored --exact acp_wire_agent --nocapture 1>&2\n",
                 fixture.0.display(),
@@ -61,7 +95,40 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
         let directory = fixture.0.to_str().unwrap();
         let mut row = support::record("ses_sandboxed_ag");
         row.directory = directory.into();
-        row.agent = Some("build".into());
+        row.agent = Some(agent::DEFAULT_ID.into());
+        let roots = ycoding_core::resources::config::Roots::development(&fixture.0).unwrap();
+        roots.seed_user_prompts().unwrap();
+        let mut builtin =
+            agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound)
+                .unwrap()
+                .into_iter()
+                .find(|item| item.id.as_str() == Some(agent::DEFAULT_ID))
+                .unwrap();
+        let shell_rule = permission::Rule {
+            action: "shell".into(),
+            resource: format!("{} --settings *", executable.display()).into(),
+            effect: permission::Effect(
+                if policy == LaunchPolicy::Review {
+                    "ask"
+                } else {
+                    "deny"
+                }
+                .into(),
+            ),
+        };
+        match policy {
+            LaunchPolicy::Default | LaunchPolicy::GuardrailDeny => (),
+            LaunchPolicy::ShellDeny | LaunchPolicy::Review => builtin.permissions.push(shell_rule),
+            LaunchPolicy::EscalationDeny => builtin.permissions.push(permission::Rule {
+                action: "sandbox_escalation".into(),
+                resource: executable.display().to_string().into(),
+                effect: permission::Effect("deny".into()),
+            }),
+            LaunchPolicy::Ceiling => {
+                row.permission =
+                    Some(ycoding_store::session::Document::from_domain(&vec![shell_rule]).unwrap())
+            }
+        }
         store
             .submit(move |tx| {
                 ycoding_store::session::SessionTable::put(tx, &row)?;
@@ -70,40 +137,53 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             .unwrap()
             .await
             .unwrap();
-        let rules = permission::Ruleset::decode(
-            &parse_json(
-                r#"[{"action":"*","resource":"*","effect":"allow"},{"action":"sandbox_escalation","resource":"*","effect":"ask"}]"#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let rules = builtin.permissions.clone();
         let authority = Authority {
             store: store.client(),
-            agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
+            agents: Arc::new(move |_| Some((agent::DEFAULT_ID.into(), rules.clone()))),
         };
         let (requests, asked) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
-            if event.type_ == "permission.asked" {
-                requests.try_send(()).map_err(|error| error.to_string())?;
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests
+                    .try_send(event.type_)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         });
-        let permissions =
-            Permissions::new(authority.clone(), ProjectId::new("prj_one").unwrap(), publish.clone());
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
         let guardrails = Guardrails::new(
             authority,
             Settings {
                 workdir: directory.into(),
-                custom: Arc::new(Vec::new),
-                enabled: false,
+                custom: Arc::new(move || {
+                    if policy != LaunchPolicy::GuardrailDeny {
+                        return vec![];
+                    }
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "deny-acp".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Deny,
+                            actions: vec!["shell".into()],
+                            resources: vec!["* --settings *".into()],
+                            reason: "No ACP connections".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
                 limits: Limits::default(),
             },
             publish,
         );
         let tools = Arc::new(Registry::new(
-            Arc::new(tool_output_store::Store::new(
-                &ycoding_core::resources::config::Roots::development(&fixture.0).unwrap(),
-            )),
+            Arc::new(tool_output_store::Store::new(&roots)),
             None,
             Default::default(),
             Arc::new(|left, right| left.cmp(right)),
@@ -119,7 +199,7 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             )
             .unwrap(),
             models: Arc::new(model::Resolver::new(Catalog::new(Vec::new()))),
-            agents: DomainState::new(agent::Service::new(vec![agent::empty("build".into())])),
+            agents: DomainState::new(agent::Service::new(vec![builtin])),
             credentials: credential::Service::new(store.client()),
             tools,
             attachments: Arc::new(
@@ -145,13 +225,16 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
         };
         let autonomy = AutonomyService::new(store.client());
         let host = AntigravityHost::new(
-            CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+            CatalogSource::local(
+                executable.parent().unwrap().as_os_str().to_owned(),
+                Some(fixture.0.clone()),
+            ),
             Some(executable.clone()),
             LeafPolicy {
                 permissions: permissions.clone(),
                 guardrails,
             },
-            autonomy,
+            autonomy.clone(),
         );
         let runner = Arc::new(Local::new(services).with_antigravity(host));
         let coordinator = Coordinator::new(runner.clone());
@@ -165,62 +248,126 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             .switch_model(&coordinator, &id, &model, None)
             .await
             .unwrap();
-        let review = async |reply: &str| {
-            ycoding_core::exec::timeout(Duration::from_secs(10), asked.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let pending = permissions.list();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].action.as_str(), Some("sandbox_escalation"));
-            assert_eq!(
-                pending[0].resources,
-                vec![executable.display().to_string().into()]
-            );
-            permissions
-                .reply(&pending[0].id, permission::Reply(reply.into()), None)
-                .unwrap();
+        let initial = autonomy.effective(&id).unwrap();
+        assert_eq!(initial.permissions, DecisionMode::Manual);
+        assert_eq!(initial.execution, ExecutionMode::Sandboxed);
+        let launches = fixture.0.join("all-launches");
+        let reply = fixture.0.join("followup");
+        assert!(!launches.exists());
+        let admit = async |name: &str, now| {
+            checkpoint::admit(
+                &service,
+                "ses_sandboxed_ag",
+                name,
+                &format!("Follow-up at {directory}"),
+                now,
+            )
+            .await;
         };
-
-        checkpoint::admit(&service, "ses_sandboxed_ag", "msg_ag_1", "hello", 4).await;
-        let run = ycoding_core::exec::spawn({
-            let coordinator = coordinator.clone();
-            let id = id.clone();
-            async move { coordinator.run(&id).await }
-        });
-        review("reject").await;
-        let error = run.await.unwrap().unwrap_err().to_string();
+        admit("msg_ag_1", 4).await;
+        if policy == LaunchPolicy::Review {
+            for decision in ["reject", "cancel", "once"] {
+                let run = ycoding_core::exec::spawn({
+                    let coordinator = coordinator.clone();
+                    let id = id.clone();
+                    async move { coordinator.run(&id).await }
+                });
+                assert_eq!(asked.recv().await.unwrap(), "permission.asked");
+                let pending = permissions.list();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].action.as_str(), Some("shell"));
+                assert_eq!(pending[0].session_id, id);
+                assert_eq!(pending[0].resources.len(), 1);
+                assert!(
+                    pending[0].resources[0]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(&format!("{} --settings ", executable.display()))
+                );
+                assert_eq!(fs::read_to_string(&launches).unwrap().lines().count(), 2);
+                assert!(!reply.exists());
+                if decision == "cancel" {
+                    coordinator
+                        .interrupt(&id, InterruptReason::User)
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        run.await.unwrap(),
+                        Err(Error::Interrupted(InterruptReason::User))
+                    ));
+                } else {
+                    permissions
+                        .reply(&pending[0].id, permission::Reply(decision.into()), None)
+                        .unwrap();
+                    assert_eq!(run.await.unwrap().is_ok(), decision == "once");
+                }
+                assert!(permissions.list().is_empty());
+                assert_eq!(reply.exists(), decision == "once");
+                assert_eq!(
+                    service.pending_list(&id).unwrap().len(),
+                    usize::from(decision != "once")
+                );
+            }
+        } else {
+            let exercise = async {
+                let result = coordinator.run(&id).await;
+                if policy != LaunchPolicy::Default {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("rejected the Antigravity launch")
+                    );
+                    assert_eq!(service.pending_list(&id).unwrap().len(), 1);
+                    assert!(!launches.exists() && !reply.exists());
+                    return;
+                }
+                result.unwrap();
+                fs::remove_file(&reply).unwrap();
+                admit("msg_ag_2", 5).await;
+                coordinator.run(&id).await.unwrap();
+                assert!(reply.exists());
+                let before = fs::read_to_string(&launches).unwrap().lines().count();
+                for variant in ["high", "low"] {
+                    let mut target = model.clone();
+                    target.variant = Some(variant.into());
+                    runner
+                        .switch_model(&coordinator, &id, &target, None)
+                        .await
+                        .unwrap();
+                    assert_eq!(service.get(&id).unwrap().unwrap().model, Some(target));
+                }
+                assert_eq!(
+                    fs::read_to_string(&launches).unwrap().lines().count(),
+                    before + 2
+                );
+            };
+            futures_util::select_biased! {
+                event = asked.recv().fuse() => panic!("unexpected {event:?}: {:?}", permissions.list().iter().map(|p| &p.action).collect::<Vec<_>>()),
+                () = exercise.fuse() => (),
+            }
+        }
+        assert!(asked.try_recv().is_err());
+        assert_eq!(autonomy.effective(&id).unwrap(), initial);
         assert!(
-            error.contains(
-                "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
-            ),
-            "expected the rejected escalation while Sandboxed, got: {error}"
+            store
+                .snapshot()
+                .unwrap()
+                .scan::<ycoding_store::session::EventTable>(
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Unbounded,
+                    500
+                )
+                .unwrap()
+                .iter()
+                .all(|event| event.type_.as_str() != Some("session.permission.approved.1"))
         );
-        assert!(!fixture.0.join("followup").exists());
-        assert!(!fixture.0.join("all-launches").exists());
-
-        checkpoint::admit(
-            &service,
-            "ses_sandboxed_ag",
-            "msg_ag_2",
-            &format!("Follow-up at {directory}"),
-            5,
-        )
-        .await;
-        let run = ycoding_core::exec::spawn({
-            let coordinator = coordinator.clone();
-            let id = id.clone();
-            async move { coordinator.run(&id).await }
-        });
-        review("once").await;
-        run.await.unwrap().unwrap();
-        assert!(
-            asked.try_recv().is_err(),
-            "same executable must not ask sandbox_escalation twice in one turn"
-        );
-        assert!(fixture.0.join("followup").exists());
+        runner.shutdown().await;
         coordinator.shutdown().await.unwrap();
-    });
+    };
+    ycoding_core::exec::timeout(Duration::from_secs(30), scenario)
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -596,7 +743,7 @@ fn acp_wire_agent() {
             Some("session/set_config_option") => {
                 let session = &params["sessionId"];
                 let selected = if params["configId"] == "thought_level" {
-                    "low"
+                    params["value"].as_str().unwrap()
                 } else {
                     "high"
                 };

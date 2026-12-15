@@ -23,6 +23,10 @@ On both ACP routes, a new or reused downstream prompt requires a current input t
 
 ## Antigravity ACP isolation
 
+The configured ACP route starts the resolved `agy` executable directly as the host user, outside the shell tool's OS sandbox. This applies to inference and Session capacity probes, not to commands submitted through `shell`. In Sandboxed mode the runner honors an effective `sandbox_escalation` deny for the executable without asking for escalation or saving a path grant. It also checks the full ACP command for permission and guardrail denies before triggering catalog discovery. Backend inventory discovery is independent of Session connections and carries no user prompt.
+
+Each new Session connection still checks the `shell` permission and reserves guardrails for the executable and fixed arguments. A configured `ask` follows the Session's review policy. Reusing a connection rechecks denies without requesting another launch approval. Neither path changes the Session's execution mode or grants authority to a bridged tool.
+
 [Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp/) owns its ACP conversations. YCoding forks use a local message boundary, including after restart or compaction. An ACP agent message ID is not a YCoding message ID. A fork starts with its own private bridge and reconstructs the selected context instead of inheriting another Session's relay or copying the CLI conversation. The CLI's HTTP MCP support does not turn the private stdio relay into a network service. Only the YCoding bridge needs eager discovery.
 
 On `session/new` without advertised tools, YCoding sends neither a relay credential nor eager-server metadata, including when it reuses a process. Permission requests remain denied. A reported Antigravity 1.5.x version before 1.5.26 cannot receive bridge credentials. Missing version metadata does not certify a fixed release.

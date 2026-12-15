@@ -69,7 +69,7 @@ One definition per term, with the page that specifies it. Source uses these word
 | Review item | A durable record of a decision deferred to the review box. | [Runtime](./runtime.md#review-box) |
 | Autonomy | Three independent modes, for permissions, guardrails and answers, each `manual`, `approve_for_me` or `auto`, plus root-family execution mode (`sandboxed` or `full_access`). | [Runtime](./runtime.md#autonomy) |
 | Defer | A root-family setting that turns unresolved manual waits into review items. | [Runtime](./runtime.md#review-box) |
-| Goal | A durable objective set with `/goal` that the runtime keeps pursuing until it is completed, stopped or exhausted. | [Runtime](./runtime.md#goal-decision-loop) |
+| Goal | A durable objective set by the user or recorded at their request with `goal set` that the runtime keeps pursuing until it is completed, stopped or exhausted. | [Runtime](./runtime.md#goal-decision-loop) |
 
 ## Guidance, recall and knowledge
 

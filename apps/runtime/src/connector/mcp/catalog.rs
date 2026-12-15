@@ -338,7 +338,7 @@ const ROWS: &[Row] = &[
     (
         "session_autonomy_set",
         Some("session.autonomy.set"),
-        "Change a Session's autonomy: set permissions, guardrails, and answers each to manual or auto (any nonempty subset in one call); sleep is a separate setting. Grants standing authority; send only what the user authorized.",
+        "Change a Session's autonomy. In input.payload set any nonempty subset of permissions, guardrails and answers independently to manual, approve_for_me or auto. Send defer (boolean) or execution (sandboxed or full_access) separately, one setting per call. Use session_goal_set or session_goal_stop for goals. These settings can grant standing authority; send only what the user authorized.",
         &[],
     ),
     (

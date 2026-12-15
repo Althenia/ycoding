@@ -8,6 +8,8 @@ Read [`../../DESIGN.md`](../../DESIGN.md) and [`DESIGN.md`](./DESIGN.md) before 
 
 ## Browser integration verification
 
+`src/remote/decision-dock.ts` selects automatic cards for Board, Focus and Timeline, not the Review inventory. Check `bun test --cwd apps/web ./src/remote/decision-dock.test.ts` and the local `Defer preserves` cases in `verify/reading-room.integration.test.ts` for explicit Review, composer focus and reconnect.
+
 `bun test` loads `test/solid-preload.ts` through `bunfig.toml` to compile JSX with the installed `vite-plugin-solid` compiler in SSR mode. Keep DOM rendering checks in the real-browser integration suites; the Bun source suites have no browser DOM.
 
 Browser-driven checks are local-only integration tests and must not run from `src` unit suites or CI. From the repository root, provision a Chrome for Testing build (major 152 or newer), then run selected product-state, responsive-layout, design-contract, or public-route files:

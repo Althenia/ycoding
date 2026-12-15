@@ -24,7 +24,7 @@ pub(crate) enum Intent {
     View(View),
     Sheet(sheet::Key),
     Unit(String),
-    Gate(String, String),
+    Gate(crate::decision::Identity, String),
     Run(Command),
     Keys(Vec<Key>),
     Send,

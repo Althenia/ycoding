@@ -21,6 +21,7 @@ pub mod read;
 pub mod read_filesystem;
 pub mod search;
 mod session_action;
+pub mod session_control;
 pub mod shell;
 pub mod skill;
 pub mod subagent;

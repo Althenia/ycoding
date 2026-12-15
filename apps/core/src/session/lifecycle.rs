@@ -19,8 +19,78 @@ pub enum Change {
     Daybreak(Option<ycoding_schema::model::Daybreak>),
 }
 
+pub const TITLE_MAX_CHARS: usize = 120;
+
+pub fn valid_title(title: &LosslessString) -> bool {
+    let units = title.code_units().collect::<Vec<_>>();
+    let edge = |unit: Option<&u16>| {
+        unit.is_none_or(|unit| crate::process::guardrails::is_whitespace(*unit))
+    };
+    !units
+        .iter()
+        .any(|unit| matches!(unit, 0x00..=0x1f | 0x7f..=0x9f | 0x202a..=0x202e | 0x2066..=0x2069))
+        && !edge(units.first())
+        && !edge(units.last())
+        && char::decode_utf16(units).count() <= TITLE_MAX_CHARS
+}
+
+pub(crate) fn control_fields(
+    snapshot: &ycoding_store::Snapshot,
+    id: &session::Id,
+    row: &ycoding_store::session::Session,
+) -> Result<ObjectEncoder, super::autonomy::Error> {
+    let modes = super::autonomy::effective_in(snapshot, id)?;
+    let (reviews, _) = super::review_fold::family_open(snapshot, id.as_lossless())?;
+    let pending = ycoding_store::session::collection::pending_kind(snapshot, id.as_lossless())?;
+    Ok(ObjectEncoder::new()
+        .field("sessionID", id)
+        .field("title", &row.title)
+        .field("pinned", &row.time_pinned.is_some())
+        .field("archived", &row.time_archived.is_some())
+        .optional("archivedAt", &row.time_archived.map(|at| at as f64))
+        .field("suspended", &row.time_suspended.is_some())
+        .field("revert", &row.revert.is_some())
+        .field("pendingInput", &pending.is_some())
+        .field("openReviews", &(reviews as f64))
+        .optional("agent", &row.agent)
+        .field("permissions", modes.permissions.as_str())
+        .field("guardrails", modes.guardrails.as_str())
+        .field("answers", modes.answers.as_str())
+        .field("execution", modes.execution.as_str())
+        .field("defer", &modes.deferred))
+}
+
 impl Service {
     pub async fn change(&self, id: &session::Id, change: Change) -> Result<bool, Error> {
+        self.change_when(id, change, |_| true).await
+    }
+
+    pub(crate) async fn change_current(
+        &self,
+        id: &session::Id,
+        change: Change,
+        expected_title: Option<LosslessString>,
+        expected_pin: Option<i64>,
+        cancellation: crate::tools::code_mode::Cancellation,
+    ) -> Result<bool, Error> {
+        self.change_when(id, change, move |row| {
+            !cancellation.is_cancelled()
+                && row.parent_id.is_none()
+                && row.time_archived.is_none()
+                && match expected_title {
+                    Some(title) => title == row.title,
+                    None => expected_pin == row.time_pinned,
+                }
+        })
+        .await
+    }
+
+    async fn change_when(
+        &self,
+        id: &session::Id,
+        change: Change,
+        current: impl FnOnce(&ycoding_store::session::Session) -> bool + Send + 'static,
+    ) -> Result<bool, Error> {
         const DUPLICATE_PIN: &str = "Session already pinned";
         let event_id = random_event_id()?.as_lossless().clone();
         let created = chrono::Utc::now().timestamp_millis();
@@ -31,6 +101,9 @@ impl Service {
                 let Some(row) = tx.get::<SessionTable>(&key(id.as_lossless()))? else {
                     return Ok(false);
                 };
+                if !current(&row) {
+                    return Ok(false);
+                }
                 let (type_, data) = match &change {
                     Change::Archive if row.time_archived.is_none() => ("session.archived.2", None),
                     Change::Unarchive if row.time_archived.is_some() => {

@@ -22,6 +22,70 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.2.2",
+    date: "2026-12-15",
+    title: "Goal controls and more reliable Project handoffs",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "In Desktop, use `/goal <objective>` to set a Goal or `/goal` to inspect it. You can also paste a multiline Goal in the terminal without sending it as a chat message.",
+      },
+      {
+        tag: "Added",
+        text: "Ask the agent to check this Session’s settings or todos, rename or pin the Session, or set its first Goal. Replacing or resuming a Goal stays under your control.",
+      },
+      {
+        tag: "Added",
+        text: "Project coordinators can check an assigned member’s pending work, reviews and Goal before sending another assignment.",
+      },
+      {
+        tag: "Changed",
+        text: "With Defer on, ordinary decisions stay in Review while independent work continues. Open reviews still prevent Goal completion. Answers Auto leaves uncertain forms for you and never answers an item already in Review.",
+      },
+      {
+        tag: "Changed",
+        text: "Web and Desktop show a soft halo around the composer while the visible Session is working. It clears when a decision needs you.",
+      },
+      {
+        tag: "Changed",
+        text: "On first open, YCoding backs up your local store and upgrades it from catalog 13 to 14. To return to v0.2.1, stop the runtime and restore the pre-upgrade backup. Restoring it rolls back later writes.",
+      },
+      {
+        tag: "Fixed",
+        text: "Loading a skill just as another Session update finishes no longer fails because the skill list is briefly out of date.",
+      },
+      {
+        tag: "Fixed",
+        text: "A fresh Board assignment can start after a shutdown interruption once dependencies and capacity allow. Restarting alone does not replay old work.",
+      },
+      {
+        tag: "Fixed",
+        text: "Decisions can settle while a model switch is waiting. The terminal keeps each choice tied to the right request and asks you to select again after reconnecting.",
+      },
+      {
+        tag: "Fixed",
+        text: "Usage can recover from an interrupted first load without waiting for another update. Desktop keeps context usage visible while a Step runs.",
+      },
+      {
+        tag: "Fixed",
+        text: "Remote requests can make progress while older subscriptions close, and a busy stream no longer holds up unrelated updates.",
+      },
+      {
+        tag: "Fixed",
+        text: "Background progress and handbacks can finish quietly without prompting for a second answer. A user message delivered alongside them still gets a response.",
+      },
+      {
+        tag: "Fixed",
+        text: "On macOS, the installer registers the native host in Chrome’s data directory. If Connect fails, the extension distinguishes a missing host from an unavailable service or interrupted pairing.",
+      },
+      {
+        tag: "Fixed",
+        text: "If native file watching takes too long to start, YCoding switches to polling instead of leaving the workspace waiting indefinitely.",
+      },
+    ],
+  },
+  {
     version: "0.2.1",
     date: "2026-12-14",
     title: "More reliable Session switching and remote recovery",

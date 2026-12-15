@@ -349,9 +349,8 @@ impl Desktop {
                 Some(ui::Autonomy::ApproveForMe) => Some(ui::Autonomy::Auto),
                 Some(ui::Autonomy::Auto) => None,
             }),
-            "composer-approval" | "composer-execution" | "composer-goal" | "footer-defer" => {
-                context
-            }
+            "composer-goal" => Action::Companion(companion::Action::InspectGoal),
+            "composer-approval" | "composer-execution" | "footer-defer" => context,
             "footer-subagents" | "footer-shells" => Action::Intent(Intent::Show(Page::Team)),
             "companion-context" if session => Action::Companion(companion::Action::Context),
             "footer-cache" if session => context,

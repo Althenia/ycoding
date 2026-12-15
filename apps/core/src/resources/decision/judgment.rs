@@ -621,8 +621,21 @@ fn enum_schema(kind: Option<&str>, values: Vec<JsonValue>) -> JsonValue {
     let fields = ObjectEncoder::new();
     let fields = if let Some(kind) = kind {
         fields.field("type", kind)
+    } else if values
+        .iter()
+        .all(|value| matches!(value, JsonValue::String(_)))
+    {
+        fields.field("type", "string")
+    } else if values
+        .iter()
+        .all(|value| matches!(value, JsonValue::Bool(_)))
+    {
+        fields.field("type", "boolean")
     } else {
-        fields
+        fields.field(
+            "type",
+            &vec![LosslessString::from("boolean"), "string".into()],
+        )
     };
     fields.field("enum", &values).finish()
 }

@@ -2,16 +2,19 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 
 const [name, directory] = Bun.argv.slice(2)
-const local = { "mcp-protocol-http": path.join(import.meta.dir, "../../../tests/mcp_protocol_http.ts") }
+const local = {
+  "mcp-protocol-http": path.join(import.meta.dir, "../../../tests/mcp_protocol_http.ts"),
+  "mcp-timeout": path.join(import.meta.dir, "../../../tests/mcp_timeout.mjs"),
+}
 if (
-  !["mcp-output-schema", "mcp-timeout", "mcp-spawn-marker", "mcp-protocol", ...Object.keys(local)].includes(name) ||
+  !["mcp-output-schema", "mcp-spawn-marker", "mcp-protocol", ...Object.keys(local)].includes(name) ||
   !directory
 ) {
   throw new Error("Expected a supported MCP fixture and an output directory")
 }
 const server =
   process.env.YCODING_MCP_SERVER_ROOT ??
-  path.join(process.env.HOME, ".bun/install/cache/@modelcontextprotocol/server@2.3.1@@@1")
+  path.join(import.meta.dir, "../../../../../node_modules/@modelcontextprotocol/server")
 const manifest = await Bun.file(path.join(server, "package.json")).json()
 if (manifest.version !== "2.3.1") throw new Error("MCP fixtures require @modelcontextprotocol/server 2.3.1")
 const sourceRef = process.env.YCODING_MCP_FIXTURE_REF ?? "main"

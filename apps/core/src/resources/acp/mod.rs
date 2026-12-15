@@ -756,18 +756,34 @@ impl Host {
         }
     }
 
+    fn launch_resource(
+        executable: &std::path::Path,
+        args: &[String],
+    ) -> ycoding_schema::LosslessString {
+        format!("{} {}", executable.display(), args.join(" ")).into()
+    }
+
     #[cfg(unix)]
     pub(super) fn ensure_not_denied(
         &self,
         context: &crate::tools::context::Context,
     ) -> Result<(), Error> {
-        let resource: ycoding_schema::LosslessString = format!(
-            "{} {}",
-            self.spawn.executable.display(),
-            self.spawn.args.join(" ")
+        Self::check_launch(
+            &self.policy,
+            context,
+            &self.spawn.executable,
+            &self.spawn.args,
         )
-        .into();
-        let permission = self.policy.permissions.evaluate_effective(
+    }
+
+    pub(crate) fn check_launch(
+        policy: &crate::tools::context::policy::LeafPolicy,
+        context: &crate::tools::context::Context,
+        executable: &std::path::Path,
+        args: &[String],
+    ) -> Result<(), Error> {
+        let resource = Self::launch_resource(executable, args);
+        let permission = policy.permissions.evaluate_effective(
             &context.session_id,
             Some(&context.agent),
             &"shell".into(),
@@ -779,8 +795,7 @@ impl Host {
         ) {
             return Err(Error::Permission);
         }
-        let guardrail = self
-            .policy
+        let guardrail = policy
             .guardrails
             .evaluate(&crate::process::guardrails::Input {
                 session_id: context.session_id.clone(),
@@ -807,14 +822,10 @@ impl Host {
         if !launchable(&self.spawn).await {
             return Err(Error::Startup);
         }
-        let resources = vec![
-            format!(
-                "{} {}",
-                self.spawn.executable.display(),
-                self.spawn.args.join(" ")
-            )
-            .into(),
-        ];
+        let resources = vec![Self::launch_resource(
+            &self.spawn.executable,
+            &self.spawn.args,
+        )];
         self.policy
             .assert(context, "shell", resources.clone(), resources.clone(), None)
             .await

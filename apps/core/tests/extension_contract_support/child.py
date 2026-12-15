@@ -199,7 +199,8 @@ if spec.get("grandchild"):
 if spec.get("crash_before_ready"):
     os._exit(9)
 
-send(2, integer(1, 5) + field(2, identity) + field(3, gen))
+assert hello[1][0] == 6
+send(2, integer(1, 6) + field(2, identity) + field(3, gen))
 schema = field(6, field(1, field(1, field(1, "type")) + field(2, field(4, field(1, "object")))))
 batch = b""
 for tool in spec.get("tools", [{"namespace": "demo", "name": "echo"}]):

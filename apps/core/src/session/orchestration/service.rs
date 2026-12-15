@@ -2635,11 +2635,8 @@ impl Service {
 
     pub(super) fn present(&self, row: &ycoding_store::session::Task) -> Result<Task, Error> {
         let mut task = task_from_row(row)?;
-        if let Some(info) = self.sessions.get(&task.session_id)?
-            && let Some(model) = info.model
-        {
-            task.model = model;
-        }
+        let entry = self.sessions.get_cached(&task.session_id)?;
+        super::page::apply_session(&mut task, entry.as_deref())?;
         review_fold::present_task(&self.sessions.client.snapshot()?, &mut task)?;
         Ok(task)
     }

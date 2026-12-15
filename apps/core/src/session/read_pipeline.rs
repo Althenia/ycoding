@@ -56,6 +56,38 @@ mod tests {
         workspace_view::consume(store).unwrap();
     }
 
+    #[test]
+    fn skill_read_during_commit_sees_the_new_winner_before_cache_invalidation() {
+        use crate::session::store::Service;
+        use rows::prepared::WinnerTable;
+
+        let store = store();
+        let id = session::Id::new("ses_one").unwrap();
+        let reader = Arc::new(std::sync::OnceLock::<Service>::new());
+        let observer = reader.clone();
+        let owner = id.clone();
+        let (send, received) = std::sync::mpsc::channel();
+        let _observation = store.observe_projections(move |tables, _, _, _| {
+            if !tables.contains(&WinnerTable::NAME) {
+                return true;
+            }
+            send.send(observer.get().unwrap().skills(&owner, &[]))
+                .unwrap();
+            false
+        });
+        let service = reader.get_or_init(|| Service::new(store.client()));
+        assert!(service.skills(&id, &[]).unwrap().is_empty());
+        store.submit(|tx| MessageTable::insert(tx, &rows::Message {
+            id: "msg_audit".into(), session_id: "ses_one".into(), type_: "skill".into(),
+            seq: 1, time_created: 1, time_updated: 1,
+            data: parse_json(r#"{"skill":"audit","name":"audit","text":"inspect","time":{"created":1}}"#).unwrap(),
+        })).unwrap().wait().unwrap();
+        let skills = received.try_recv().unwrap().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].content.as_str(), Some("inspect"));
+        assert_eq!(skills, service.skills(&id, &[]).unwrap());
+    }
+
     struct IdleExecution;
 
     impl orchestration::Execution for IdleExecution {
@@ -2606,10 +2638,14 @@ impl ReadPipeline {
     ) -> Result<Arc<super::skill_status::Prepared>, Error> {
         let position = client.projection_position();
         let slot = self.state.skills.query_slot(id);
-        if self.state.observed.load(Ordering::Acquire) < position {
-            return Err(super::index::recovering());
-        }
-        let result = self.state.skills.fill(client, id, &slot)?;
+        let result = if self.state.observed.load(Ordering::Acquire) < position {
+            Arc::new((self.state.skills.load)(
+                &client.projection_snapshot()?,
+                id,
+            )?)
+        } else {
+            self.state.skills.fill(client, id, &slot)?
+        };
         client.downgrade().ensure_open()?;
         Ok(result)
     }

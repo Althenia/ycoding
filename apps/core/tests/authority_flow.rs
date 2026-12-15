@@ -395,7 +395,7 @@ async fn provider_server(
     replies: Vec<ProviderReply>,
 ) -> (
     String,
-    async_channel::Receiver<JsonValue>,
+    async_channel::Receiver<(String, JsonValue)>,
     ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -435,7 +435,7 @@ async fn provider_server(
             }
             let body = parse_json(std::str::from_utf8(&raw[boundary..boundary + length]).unwrap())
                 .unwrap();
-            send.try_send(body).unwrap();
+            send.try_send((headers, body)).unwrap();
             let (status, mime, reply) = match reply {
                 ProviderReply::Stream(reply) => (200, "text/event-stream", reply),
                 ProviderReply::Rejected(reply) => (400, "application/json", reply),
@@ -1061,11 +1061,39 @@ async fn test020_auto_goal_matrix_settles_every_authority_kind() {
                 let sessions = SessionStoreService::new(fixture.client());
                 let orchestration =
                     OrchestrationService::new(sessions, Arc::new(Recorder::default()));
+                let unresolved = orchestration
+                    .question(&child, "Which option?", None)
+                    .await
+                    .unwrap();
+                assert!(
+                    !unresolved.auto_answered,
+                    "unanswerable child question {label}"
+                );
+                assert_eq!(
+                    orchestration.get(&root, &child).unwrap().state,
+                    ycoding_schema::session_orchestration::State::Waiting
+                );
+                orchestration
+                    .answer(
+                        &root,
+                        &child,
+                        &unresolved.question.id,
+                        Some("human choice"),
+                        None,
+                    )
+                    .await
+                    .unwrap();
                 let asked = orchestration
                     .question_attributed(
                         &child,
                         "Which option?",
-                        None,
+                        Some(
+                            DomainDecode::decode(
+                                &parse_json(r#"{"options":["safe (Recommended)","other"]}"#)
+                                    .unwrap(),
+                            )
+                            .unwrap(),
+                        ),
                         &ycoding_core::session::usage_attribution::Attribution::Unset,
                     )
                     .await
@@ -1940,10 +1968,27 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
         };
         let permitted = !matches!(case, "denied" | "ceiling" | "invalid_request");
         let task = ycoding_core::exec::spawn(async move { tool.settle(input, context).await });
+        let receive = async || {
+            let (headers, request) = within(requests.recv()).await.unwrap();
+            assert!(headers.starts_with("POST /responses HTTP/1.1\r\n"));
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains("\r\ncontent-type: application/json\r\n"));
+            assert!(headers.contains("\r\nauthorization: bearer sentinel-credential\r\n"));
+            request
+        };
         let request = if permitted {
-            let request = within(requests.recv()).await.unwrap();
-            assert!(!stringify_json(&request).contains("\"tools\":[{"));
-            assert!(stringify_json(&request).contains("uncalibrated"));
+            let request = receive().await;
+            let body: serde_json::Value = serde_json::from_str(&stringify_json(&request)).unwrap();
+            assert_eq!(body["model"], "gpt-reasoning");
+            assert_eq!(body["stream"], true);
+            assert!(body.get("tools").is_none());
+            assert_eq!(body["text"]["format"]["type"], "json_schema");
+            assert_eq!(body["text"]["format"]["strict"], true);
+            let system = &body["input"][0];
+            assert_eq!(system["role"], "system");
+            let instruction = system["content"].as_str().unwrap();
+            assert_eq!(instruction.trim(), agent::prompts::DECISION.trim());
+            assert!(instruction.contains("Every confidence is a finite self-reported estimate from 0 to 1 inclusive, not a calibrated probability."));
             if case == "cancel" {
                 cancellation.cancel();
             }
@@ -1953,7 +1998,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
         };
         let result = within(task).await.unwrap();
         if recovery {
-            let second = within(requests.recv()).await.unwrap();
+            let second = receive().await;
             assert_eq!(
                 request.as_ref(),
                 Some(&second),
@@ -1978,6 +2023,10 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
         if matches!(case, "success" | "refusal") {
             let output = result.as_ref().unwrap();
             let response = field(&output.structured, "response");
+            assert_eq!(
+                field(response, "semantics"),
+                &JsonValue::String("model-estimate".into())
+            );
             assert_eq!(
                 field(field(response, "model"), "providerID"),
                 &JsonValue::String("openai".into())

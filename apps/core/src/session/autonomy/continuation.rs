@@ -15,15 +15,7 @@ use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, parse_json, session,
     session_error, session_message, session_pending,
 };
-use ycoding_store::{IndexOrder, IndexQuery, KeyPart, session::TaskTable, tuple_key};
-
-const ACTIVE_TASKS: [&str; 5] = [
-    "starting",
-    "running",
-    "waiting",
-    "supervising",
-    "cancelling",
-];
+use ycoding_store::{IndexOrder, IndexQuery};
 
 const SUPPRESSED_REASON: &str = "Repeated intervention on unchanged evidence; waiting for new user input, tool outcome, or state change.";
 const DEFAULT_WAIT_REASON: &str = "Waiting for new user input, tool outcome, or state change.";
@@ -185,15 +177,18 @@ pub async fn continue_after_restart(
     {
         return Ok(None);
     }
-    let text = steer
+    let text = match steer
         .steer(SteerRequest {
             session_id: session_id.clone(),
             goal: goal.clone(),
             latest_assistant_text: None,
         })
         .await
-        .map(|decision| decision.text)
-        .unwrap_or_else(|| RESTART_STEER.into());
+    {
+        Some(decision) if decision.kind == InterventionKind::Wait => return Ok(None),
+        Some(decision) => decision.text,
+        None => RESTART_STEER.into(),
+    };
     PreparedContinuation {
         revision: snapshot.sequence,
         generation,
@@ -240,20 +235,8 @@ pub(crate) async fn prepare_continuation(
     let Some(session) = sessions.get(session_id)? else {
         return Ok(None);
     };
-    let wait = if has_active_child(sessions, session_id)? {
-        Some(GoalWait::Child)
-    } else if crate::session::review_fold::family_open(
-        &sessions.client.snapshot()?,
-        session_id.as_lossless(),
-    )?
-    .0 > 0
-    {
-        Some(GoalWait::Review)
-    } else if active_shell {
-        Some(GoalWait::Shell)
-    } else {
-        None
-    };
+    let wait = crate::session::review_fold::goal_wait(&sessions.client.snapshot()?, session_id)?
+        .or(active_shell.then_some(GoalWait::Shell));
     if let Some(wait) = wait {
         autonomy
             .record_wait(session_id, snapshot.sequence, wait)
@@ -829,33 +812,6 @@ impl PreparedContinuation {
         }
         Ok(admitted)
     }
-}
-
-fn has_active_child(sessions: &store::Service, parent: &session::Id) -> Result<bool, Error> {
-    let snapshot = sessions.client.snapshot()?;
-    for state in ACTIVE_TASKS {
-        let prefix = tuple_key(&[
-            KeyPart::String(parent.as_lossless()),
-            KeyPart::String(&state.into()),
-        ]);
-        if !snapshot
-            .index_range::<TaskTable>(
-                "session_task_parent_state_updated_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Unbounded,
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: None,
-                    limit: 1,
-                },
-            )?
-            .is_empty()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn normalize_whitespace(text: &str) -> String {

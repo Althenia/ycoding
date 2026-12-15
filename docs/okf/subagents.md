@@ -23,13 +23,15 @@ sources:
   resource: repo:///docs/architecture.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T01:37:52Z'
+  at: '2026-12-14T22:51:03Z'
 verified: []
 ---
 
 ## Managed Child Sessions
 
 The YCoding `subagent` tool launches a managed child Session through orchestration, and a child always runs in the background.[^arch-doc] A YCoding managed child is a bound Session with a `parentID`.[^arch-doc] YCoding has no synchronous subagent result path.[^agents]
+
+`subagent_control list` includes the same optional `pinnedAt` value as the direct-child Session page. The tool lists tasks in creation order; the page ranks pinned children first.[^runtime-doc]
 
 ## Ceilings and Nesting
 
@@ -41,18 +43,22 @@ The default selectable YCoding primary agent is `god`, and the selectable primar
 
 ## Lifecycle and Controls
 
-A YCoding parent receives durable notifications of eight kinds, `question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress` and `handback`.[^arch-doc] All live notification types delivered by the outbox, including `progress` and `handback`, wake the parent, whereas restart-loss notifications (`lost` after restart) are admitted without a wake when the parent next starts execution.[^runtime-doc] A YCoding parent controls only its direct children: it can send with `steer` or `queue`, answer, cancel, resume and switch model.[^arch-doc] YCoding subagent task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.[^arch-doc] A YCoding owner with attached members settles to the non-terminal state `supervising`, which is neither model execution nor user waiting.[^runtime-doc] Running YCoding children receive a status, blocker and ETA request every ten minutes, and a child `timeout` defaults to 3,600,000 ms and accepts at most 86,400,000 ms.[^runtime-doc]
+A YCoding parent receives durable notifications of eight kinds, `question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress` and `handback`.[^arch-doc] Live outbox notifications, including `progress` and `handback`, can wake an eligible parent, whereas restart-loss notifications (`lost` after restart) are admitted without a wake when the parent next starts execution.[^runtime-doc] A YCoding parent controls only its direct children: it can send with `steer` or `queue`, answer, cancel, resume and switch model.[^arch-doc] YCoding subagent task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.[^arch-doc] A YCoding owner with attached members settles to the non-terminal state `supervising`, which is neither model execution nor user waiting.[^runtime-doc] Running YCoding children receive a status, blocker and ETA request every ten minutes, and a child `timeout` defaults to 3,600,000 ms and accepts at most 86,400,000 ms.[^runtime-doc]
 
 ## Projects
 
 In a YCoding Project, a managed subagent of the Master that is recorded as a member's owner acts as Supervisor for that member, and every other Session that owns no member is an Executor.[^arch-doc]
+The Master and live recorded supervisor can check a member’s effective settings, pending input, background work, open family reviews and Goal status with `project status`. Inactive Projects, archived or suspended members and staged reverts block recovery of admitted input.[^runtime-doc] This does not expose objective text or settle work.[^runtime-doc]
 Every Session in the Master's family is a Project coordinator, and the permission service denies a coordinator's `edit` requests and every `shell` command that is not recognized as read-only ahead of every other rule and mode.[^arch-doc]
+
+With Defer on, an ordinary review does not prevent independent child or member notices, already admitted Project input or due Master work from waking an eligible recipient. Live waits still gate due work. A supervising or completed owner needs a pending notice, an eligible wake and no staged revert. Recovery holds block resumption even with Defer on.[^runtime-doc]
 
 ## Project Tasks
 
-A YCoding Project `send` admits a pending member input and defaults to `queue`, and a plain send is refused at once when the member has a pending request or the Project's concurrency limit is full.[^arch-doc]
+A YCoding Project `send` admits a pending member input and defaults to `queue`, and a plain send is refused at once when the member has a live pending request or the Project's concurrency limit is full.[^arch-doc]
 A `send` with `taskTitle` or `dependsOnTaskIDs` records a durable Board task in the state `queued`, and Board task states are `queued`, `blocked`, `running`, `waiting`, `completed`, `failed` and `cancelled`.[^arch-doc]
 The Project dispatches a queued task once its dependencies completed, the Project is active and the member can take work, and each task has `recorded`, `dispatched`, `admitted` and `settled` receipts.[^arch-doc]
+After shutdown, a new authorized assignment to an eligible idle member can wait for dependencies or capacity in the same runtime. Startup and retries do not lift suspension. A promoted assignment keeps its outcome across synthetic notices, including shell completions. A replacement prompt or interruption cancels it.[^runtime-doc]
 Member notifications go to the member's recorded owner, material items escalate to the Master when no live owner exists, and YCoding Projects have no lease controls.[^arch-doc]
 
 The Master reads up to 64 open items by priority or looks up one open or archived item by `workID`. Retrying the original definition does not reopen a closed item.[^runtime-doc]

@@ -89,7 +89,7 @@ for (const scheme of ["dark", "light"] as const) for (const width of [390, 1440]
   try {
     await page.setViewport(width, 900)
     await page.setColorScheme(scheme)
-    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&usageForecast=pace`)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&usageForecast=pace&theme=system`)
     const shown = await page.evaluate(`new Promise((resolve, reject) => {
       const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Pace did not render: ' + document.body.innerText.slice(-600))); }, 10000);
       const inspect = () => {

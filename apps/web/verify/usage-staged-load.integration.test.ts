@@ -33,10 +33,12 @@ const placeholders = (state: unknown, section: Section) => Number(field(state, "
 const until = async (page: Page, expression: string, limit = 8_000) => {
   const started = performance.now()
   while (performance.now() - started < limit) {
-    if (await page.evaluate(`Boolean(${expression})`) === true) return performance.now() - started
+    if (await page.evaluate(`typeof window.stageSnapshot === 'function' && Boolean(${expression})`) === true) return performance.now() - started
     await Bun.sleep(20)
   }
-  throw new Error(`Timed out: ${expression}`)
+  if (!await page.evaluate("typeof window.stageSnapshot === 'function'")) throw new Error("Usage fixture did not mount")
+  const state = await snapshot(page)
+  throw new Error(`Timed out: ${expression}; ${JSON.stringify({ requests: await requests(page), sections: summary(state), provider: field(state, "values", "providerName"), refresh: field(state, "refresh") })}`)
 }
 const allContent = `(() => { const s = stageSnapshot().sections; return ${JSON.stringify(sections)}.every((name) => s[name].content > 0) })()`
 const clickRefresh = (page: Page, times = 1) => page.evaluate(`(() => { const button = document.querySelector('.usage-refresh'); for (let i = 0; i < ${times}; i++) button.click() })()`)
@@ -50,6 +52,10 @@ const summary = (state: unknown) => Object.fromEntries(sections.map((section) =>
 const settled = async (page: Page) => {
   await until(page, allContent)
   await until(page, "stageSnapshot().refresh?.busy === false")
+}
+const enterManually = async (page: Page, query = "") => {
+  await page.navigate(url(`&manual-enter${query}`))
+  await until(page, "typeof window.stageEnter === 'function'")
 }
 const open = async (page: Page, query = "") => {
   await page.navigate(url(query))
@@ -78,7 +84,7 @@ const firstContent = async (page: Page, enteredAt: number) => {
 test("a cold entry shows only per-section placeholders and starts exactly one fetch", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(url("&manual-enter&hold-first"))
+    await enterManually(page, "&hold-first")
     await page.evaluate("stageWatch()")
     const enteredAt = await page.evaluate("stageNow()", decodeNumber)
     await page.evaluate("stageEnter()")
@@ -100,6 +106,61 @@ test("a cold entry shows only per-section placeholders and starts exactly one fe
     record("cold entry (settled)", { fetches: await count(page), visible: summary(done), blockingMs: Math.round(blocking), firstContentMs: await firstContent(page, enteredAt) })
     expect(await count(page)).toBe(1)
     expect(field(done, "pagePlaceholders")).toBe(0)
+  } finally { await page.close() }
+}, 30_000)
+
+test("an unknown entry recovers without any further event and a second unknown leaves actionable data", async () => {
+  const page = await browser!.openPage()
+  try {
+    await enterManually(page)
+    await page.evaluate("stageNext({ unknown: true }); stageEnter()")
+    await settled(page)
+    expect(field(await snapshot(page), "refresh", "disabled")).toBe(false)
+    await page.evaluate("stageNext({ unknown: true }); stageNext({ unknown: true })")
+    await clickRefresh(page)
+    await until(page, "stageSnapshot().sections.quotas.retry === 1 && !stageSnapshot().refresh.disabled")
+    const failed = await snapshot(page)
+    for (const section of sections) expect(content(failed, section)).toBeGreaterThan(0)
+    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([true, false, true, false])
+    await clickRefresh(page)
+    await settled(page)
+    expect(await count(page)).toBe(5)
+  } finally { await page.close() }
+}, 30_000)
+
+test("a Usage notice that releases an unknown outcome is consumed by its recovery lookup", async () => {
+  const page = await browser!.openPage()
+  try {
+    await enterManually(page)
+    await page.evaluate("stageNext({ unknown: true }); stageNext({ hold: true }); stageEnter()")
+    await until(page, "stageRequests()[0]?.settledAt")
+    await page.evaluate("stageUsagePublished()")
+    await until(page, "stageHeld() === 1")
+    await page.evaluate("stageRelease()")
+    await settled(page)
+    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([true, false])
+  } finally { await page.close() }
+}, 30_000)
+
+test("a Usage notice during loading settles only missing reports and quota without refreshing", async () => {
+  const page = await browser!.openPage()
+  try {
+    await enterManually(page)
+    await page.evaluate("stageNext({ hold: true, backfilling: true, omitMonthly: true, quota: 'preparing' }); stageEnter()")
+    await until(page, "stageHeld() === 1")
+    await page.evaluate("stageNext({ hold: true }); stageUsagePublished(); stageUsagePublished(); stageRelease()")
+    await until(page, "stageRequests().length === 2 && stageHeld() === 1 && stageSnapshot().sections.spend.content > 0")
+    const partial = await snapshot(page)
+    expect(field(partial, "refresh", "disabled")).toBe(true)
+    expect(content(partial, "monthly")).toBe(0)
+    expect(content(partial, "quotas")).toBe(0)
+    expect(await page.evaluate("document.querySelector('.usage-head').textContent.includes('Totals are partial')")).toBe(true)
+    await page.evaluate("stageRelease()")
+    await settled(page)
+    const log = await requests(page)
+    expect(log.map((entry) => entry.refresh)).toEqual([true, false])
+    expect(log[1]?.slots).toEqual(["monthly"])
+    expect(field(await snapshot(page), "refresh", "disabled")).toBe(false)
   } finally { await page.close() }
 }, 30_000)
 
@@ -164,7 +225,7 @@ test("Refresh keeps visible data, shows busy, and swaps in new results when they
 test("a slow provider settles only after publication invalidates the dashboard", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(url("&manual-enter"))
+    await enterManually(page)
     await page.evaluate("stageNext({ prepareQuota: true }); stageWatch()")
     const enteredAt = await page.evaluate("stageNow()", decodeNumber)
     await page.evaluate("stageEnter()")
@@ -258,7 +319,7 @@ test("unrelated invalidation reads Preparing, then quota publication settles", a
 test("overlapping invalidations coalesce into one trailing read if quota still needs settlement", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(url("&manual-enter"))
+    await enterManually(page)
     await page.evaluate("stageNext({ prepareQuota: true }); stageEnter()")
     await until(page, "stageRequests()[0]?.settledAt && stageSnapshot().refresh?.busy === false")
     await page.evaluate("stageNext({ hold: true, quota: 'preparing' }); stageInventoryInvalidated()")
@@ -280,7 +341,7 @@ test("overlapping invalidations coalesce into one trailing read if quota still n
 test("quota publication arriving before the entry answer can still settle once", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(url("&manual-enter"))
+    await enterManually(page)
     await page.evaluate("stageNext({ prepareQuota: true, hold: true }); stageEnter()")
     await until(page, "stageHeld() === 1")
     await page.evaluate("stagePublishQuota('ready'); stageInventoryInvalidated()")
@@ -341,7 +402,7 @@ test("a failed provider answer leaves the other sections and its own staged data
 test("a failed provider on a cold entry fails inline in its own section and the rest load", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(url("&manual-enter"))
+    await enterManually(page)
     await page.evaluate("stageNext({ quota: 'error' })")
     await page.evaluate("stageEnter()")
     await until(page, `(() => { const s = stageSnapshot().sections; return ['spend', 'daily', 'monthly', 'breakdown'].every((name) => s[name].content > 0) })()`)
@@ -477,6 +538,7 @@ test("while the transport is closed staged data stays visible, Refresh is disabl
     await page.evaluate("stageLink(true)")
     await until(page, "stageRequests().length === 2 && stageSnapshot().refresh?.disabled === false")
     expect(await count(page)).toBe(2)
+    expect((await requests(page)).map((entry) => entry.refresh)).toEqual([true, false])
     expect(await evaluateJSON(page, "stageIncidentRequests()")).toEqual(["dev_fixture", "dev_fixture"])
     expect(field(await snapshot(page), "refresh", "disabled")).toBe(false)
   } finally { await page.close() }
@@ -570,7 +632,7 @@ test("a late settlement for a superseded report input cannot replace current ove
 test("a retired device invalidation and delayed quota settlement cannot affect the new scope", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(url("&manual-enter"))
+    await enterManually(page)
     await page.evaluate("stageNext({ prepareQuota: true }); stageEnter()")
     await until(page, "stageRequests()[0]?.settledAt && stageSnapshot().refresh?.busy === false")
     await page.evaluate("stageNext({ hold: true, quota: 'error' }); stageInventoryInvalidated()")

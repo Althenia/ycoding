@@ -32,6 +32,8 @@ pub enum WorkspaceError {
     NotConfirmed(&'static str),
     #[error("{0}")]
     Read(&'static str),
+    #[error("{0}")]
+    Preparing(&'static str),
     #[error(
         "Project creation was not confirmed. Reuse Master Session {0} through Existing Session."
     )]
@@ -572,6 +574,12 @@ impl Workspace {
             WorkspaceError::Read
         };
         let failed = |error| match error {
+            ClientError::ReadUnavailable(reason)
+                if matches!(name, "session.usage" | "session.taskCosts")
+                    && crate::client::USAGE_PREPARING.contains(&reason) =>
+            {
+                WorkspaceError::Preparing(reason)
+            }
             ClientError::ReadUnavailable(reason) if !mutation => after(reason),
             _ => after(FAILED),
         };

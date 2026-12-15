@@ -15,12 +15,20 @@ use ycoding_store::session as store_session;
 struct GoalClock {
     time: see::sync::Sender<i64>,
     sleeps: async_channel::Sender<i64>,
+    reads: std::sync::OnceLock<async_channel::Sender<i64>>,
 }
 impl GoalClock {
     fn new() -> (Arc<Self>, async_channel::Receiver<i64>) {
         let (time, _) = see::sync::channel(1);
         let (sleeps, receiver) = async_channel::unbounded();
-        (Arc::new(Self { time, sleeps }), receiver)
+        (
+            Arc::new(Self {
+                time,
+                sleeps,
+                reads: Default::default(),
+            }),
+            receiver,
+        )
     }
     fn advance(&self, millis: i64) {
         self.time.send_modify(|time| *time += millis);
@@ -28,7 +36,11 @@ impl GoalClock {
 }
 impl ycoding_core::session::runner::Clock for GoalClock {
     fn now(&self) -> i64 {
-        *self.time.borrow()
+        let now = *self.time.borrow();
+        if let Some(reads) = self.reads.get() {
+            let _ = reads.try_send(now);
+        }
+        now
     }
     fn sleep(
         &self,
@@ -262,11 +274,13 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
                 .unwrap();
         };
         set_task("waiting");
+        let (reads, observed_time) = async_channel::unbounded();
+        clock.reads.set(reads).unwrap();
         clock.advance(601_000);
-        loop {
-            if sleeps.recv().await.unwrap() > 601_001 {
-                break;
-            }
+        assert_eq!(observed_time.recv().await.unwrap(), 601_001);
+        assert_eq!(observed_time.recv().await.unwrap(), 601_001);
+        while let Ok(deadline) = sleeps.try_recv() {
+            assert!(deadline <= 601_001);
         }
         assert!(
             autonomy
@@ -319,6 +333,162 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
         drop(registration);
     })
     .await;
+}
+
+#[compio::test]
+async fn quiet_handback_wakes_once_and_leaves_the_goal_waiting_for_its_supervising_child() {
+    use ycoding_core::session::{execution::ProcessExecution, orchestration};
+    use ycoding_schema::session_message::Info;
+    use ycoding_store::coordination::{Group, GroupTable, Member, MemberTable};
+
+    bounded(async {
+        let world = world();
+        let parent = world.seed("ses_quiet_parent", "/quiet-parent");
+        let (endpoint, requests, _server) = server(vec![
+            TEXT,
+            session_flow_support::EMPTY,
+            session_flow_support::EMPTY,
+            session_flow_support::EMPTY,
+            session_flow_support::EMPTY,
+        ])
+        .await;
+        world.place("/quiet-parent", &endpoint, registry());
+        admit(
+            &world.sessions,
+            "ses_quiet_parent",
+            "quiet_start",
+            "Review the work",
+            "steer",
+        )
+        .await;
+        world.execution.resume(&parent).await.unwrap();
+        world.execution.await_idle(&parent).await;
+        requests.try_recv().unwrap();
+        let autonomy = autonomy::Service::new(world.client.clone());
+        autonomy
+            .set_goal(&parent, autonomy::Goal::new("Review the work", None, None))
+            .await
+            .unwrap();
+        let child = world.running_child(&parent, "quiet_child").await;
+        let member = world.seed("ses_quiet_member", "/quiet-member");
+        let owner = child.as_lossless().clone();
+        world
+            .client
+            .submit(move |tx| {
+                GroupTable::insert(
+                    tx,
+                    &Group {
+                        id: "cgrp_quiet".into(),
+                        name: "Quiet".into(),
+                        revision: 1,
+                        master_session_id: "ses_quiet_parent".into(),
+                        concurrency: None,
+                        delegated_decisions: None,
+                        time_created: 1,
+                        time_updated: 1,
+                    },
+                )?;
+                MemberTable::insert(
+                    tx,
+                    &Member {
+                        group_id: "cgrp_quiet".into(),
+                        session_id: member.as_lossless().clone(),
+                        owner_session_id: Some(owner),
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        world
+            .publish(
+                &child,
+                "session.task.updated.1",
+                r#""change":{"type":"completed","excerpt":"Checkpoint"}"#,
+            )
+            .await;
+        let notices =
+            orchestration::Service::new(world.sessions.clone(), Arc::new(ProcessExecution));
+        notices.dispatch_notifications().await.unwrap();
+        requests.recv().await.unwrap();
+        world.execution.await_idle(&parent).await;
+        assert_eq!(notices.dispatch_notifications().await.unwrap(), 0);
+        let history = world.sessions.context(&parent).unwrap();
+        let updates = history
+            .iter()
+            .filter_map(|item| match item {
+                Info::Synthetic(update) => Some(update),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let handback = updates[0].metadata.as_ref().unwrap();
+        assert_eq!(
+            handback.get(&"source".into()),
+            Some(&ycoding_schema::JsonValue::String(
+                "subagent_notification".into()
+            ))
+        );
+        assert_eq!(
+            handback.get(&"type".into()),
+            Some(&ycoding_schema::JsonValue::String("handback".into()))
+        );
+        assert_eq!(
+            updates[1].description.as_ref().unwrap().as_str(),
+            Some("TeamView update")
+        );
+        assert!(
+            updates[1]
+                .metadata
+                .as_ref()
+                .unwrap()
+                .get(&"source".into())
+                .is_none()
+        );
+        let goal = autonomy.get(&parent).unwrap().goal.unwrap();
+        assert_eq!(
+            (goal.phase(), goal.wait),
+            (
+                autonomy::GoalPhase::Waiting,
+                Some(autonomy::GoalWait::Child)
+            )
+        );
+        assert!(goal.failure.is_none() && goal.rework.is_none());
+        assert_eq!((goal.iteration, goal.no_progress), (0, 0));
+        assert_eq!(updates.len(), 2);
+        assert!(!world.steers.requests.lock().unwrap().contains_key(&parent));
+        assert!(requests.try_recv().is_err());
+    })
+    .await;
+}
+
+#[compio::test]
+async fn quiet_progress_during_a_user_request_cannot_reset_text_only_recovery() {
+    use session_flow_support::{EMPTY, local, request};
+    bounded(async {
+        let root = Root::new();
+        let store = file_store(&root);
+        let sessions = Service::new(store.client());
+        let (release, gate) = oneshot::channel();
+        let (endpoint, requests, _server) = server_replies(vec![
+            Reply::Held(gate, EMPTY), Reply::Status(200, EMPTY), Reply::Status(200, TEXT),
+        ]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        admit(&sessions, "ses_one", "ask", "Review the work", "steer").await;
+        let run = {
+            let coordinator = coordinator.clone();
+            ycoding_core::exec::spawn(async move { coordinator.run(&goal_id()).await })
+        };
+        requests.recv().await.unwrap();
+        sessions.admit(request("ses_one", "msg_progress", r#"{"type":"synthetic","data":{"text":"Checkpoint","metadata":{"source":"subagent_notification","type":"progress"}},"delivery":"steer"}"#, "evt_progress")).await.unwrap();
+        release.send(()).unwrap();
+        run.await.unwrap().unwrap();
+        let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        assert!(recovery.contains("Checkpoint") && !recovery.contains("\"tools\""));
+        assert!(requests.try_recv().is_err());
+        let Some(ycoding_schema::session_message::Info::Assistant(last)) = sessions.latest(&goal_id(), "assistant").unwrap() else { panic!() };
+        assert_eq!(last.error.unwrap().r#type.as_str(), Some("provider.invalid-output"));
+        coordinator.shutdown().await.unwrap();
+    }).await;
 }
 
 #[compio::test]

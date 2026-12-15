@@ -1126,6 +1126,7 @@ pub struct ActivityPartition {
     pub running_children_by_active: CowBTreeSet<ActiveTimeKey>,
     pub running_children_by_parent: CowBTreeMap<LosslessString, CowBTreeSet<ActiveTimeKey>>,
     pub waiting_roots: CowBTreeSet<LosslessString>,
+    pub(crate) live_waiting_roots: CowBTreeSet<LosslessString>,
     pub permission_roots: CowBTreeSet<LosslessString>,
     pub question_roots: CowBTreeSet<LosslessString>,
     pub waiting_roots_by_active: CowBTreeSet<ActiveTimeKey>,
@@ -1184,12 +1185,18 @@ impl ActivityPartition {
         for id in live.seeds(Live::Question).filter_map(root) {
             activity.question_roots.insert(id);
         }
+        for id in live
+            .seeds(Live::Waiting)
+            .chain(activity.permission_roots.iter())
+            .chain(activity.question_roots.iter())
+            .filter_map(root)
+        {
+            activity.live_waiting_roots.insert(id);
+        }
         for (id, key) in reviews
             .roots_with_open_reviews
             .iter()
-            .chain(live.seeds(Live::Waiting))
-            .chain(activity.permission_roots.iter())
-            .chain(activity.question_roots.iter())
+            .chain(activity.live_waiting_roots.iter())
             .filter_map(keyed)
         {
             activity.waiting_roots.insert(id);

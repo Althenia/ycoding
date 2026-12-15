@@ -51,7 +51,7 @@ impl std::fmt::Display for Error {
             Self::ApprovalUnavailable => "Process-extension launch requires approval, which no Session can give while its Location starts",
             Self::Spawn => "Process-extension launch failed",
             Self::Protocol => "Invalid process-extension channel frame",
-            Self::Negotiation => "Process extension requires exact revision 5 and the assigned identity/generation",
+            Self::Negotiation => return write!(formatter, "Process extension requires exact revision {} and the assigned identity/generation", wire::REVISION),
             Self::Unauthorized => "Process-extension registration is outside host grants",
             Self::Schema => "Process-extension schema or value is invalid or unsupported",
             Self::Stopped => "Process-extension generation is closed",

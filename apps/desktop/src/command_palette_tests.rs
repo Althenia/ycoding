@@ -770,6 +770,162 @@ fn native_effects_cover_navigation_find_models_rail_and_quit() {
 }
 
 #[test]
+fn native_goal_routes_objectives_and_exposes_inspection_only_for_the_selected_session() {
+    let mut state = ui::State {
+        page: Page::Chat,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "synthetic".into(),
+        pid: 1,
+    };
+    let owner = session_owner("ses_a");
+    state.chat.selected_session = owner.session_id.clone();
+    for running in [true, false] {
+        let mut session = row("ses_a", "Alpha");
+        session.running = running;
+        state.chat.session = Some(session.clone());
+        let scope = commands::Scope::of(&state);
+        let effect = commands::composer("/goal complete all assigned tasks", false, &state)
+            .expect("local Goal command, never chat");
+        assert!(!matches!(effect, palette::Effect::Note(_)), "{effect:?}");
+        assert!(!effect.clears_composer());
+        let list = palette::native_actions(actions(&context(&[session], Some(&owner))), &scope);
+        let goal = list.iter().find(|a| a.id == "command-goal").unwrap();
+        assert_eq!(goal.group, Group::Autonomy);
+        let inspect = palette::effect(&goal.run, &scope).unwrap();
+        assert_eq!(Some(inspect), commands::composer("/GOAL", false, &state));
+        assert!(palette::effect(&goal.run, &commands::Scope::default()).is_none());
+    }
+}
+
+#[test]
+fn native_goal_never_submits_a_compact_paste_as_a_prompt() {
+    let mut state = ui::State {
+        page: Page::Chat,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "fixture".into(),
+        pid: 1,
+    };
+    state.chat.selected_session = Some("ses_a".into());
+    state.chat.session = Some(row("ses_a", "Alpha"));
+    let objective = format!("Finish the review\n\n{}", "確認 🧪".repeat(500));
+    for prefix in ["", "/goal "] {
+        let mut draft = view::DraftEditor::default();
+        draft.edit(prefix.into());
+        let paste = if prefix.is_empty() {
+            format!("/GOAL\n{objective}")
+        } else {
+            objective.clone()
+        };
+        draft.paste_text(&paste, prefix.len(), 0, true).unwrap();
+        let before = draft.text().to_owned();
+        assert_eq!(draft.goal().as_ref(), Some(&objective));
+        assert!(
+            draft
+                .send(&state, None, || panic!("Goal entered prompt admission"))
+                .is_none()
+        );
+        assert_eq!(draft.text(), before);
+        assert_eq!(draft.pastes()[0].text, paste);
+    }
+}
+
+#[test]
+fn native_goal_only_clears_the_matching_unchanged_text_draft() {
+    let mut state = ui::State::default();
+    state.chat.selected_session = Some("ses_a".into());
+    let mut draft = view::DraftEditor::default();
+    for (accepted, clear) in [("Other", false), ("Check inputs", true)] {
+        draft.edit("/goal Check inputs".into());
+        draft.await_command(&state);
+        state.session_action.started += 1;
+        draft.sync(&state);
+        assert_eq!(draft.goal().as_deref(), Some("Check inputs"));
+        state.session_action.completed = state.session_action.started;
+        state.session_action.accepted_goal = Some(("ses_a".into(), accepted.into()));
+        draft.sync(&state);
+        assert_eq!(draft.text().is_empty(), clear);
+    }
+    draft.edit("/goal Check inputs".into());
+    draft.await_command(&state);
+    draft.edit("Changed while waiting".into());
+    state.session_action.completed += 1;
+    draft.sync(&state);
+    assert_eq!(draft.text(), "Changed while waiting");
+    draft.edit("/goal Check inputs".into());
+    draft
+        .paste_image(std::sync::Arc::from(b"\x89PNG\r\n\x1a\n".as_slice()), 6, 0)
+        .unwrap();
+    assert!(draft.image_prompt_error().is_some());
+    assert!(
+        draft
+            .send(&state, None, || panic!("attachment escaped"))
+            .is_none()
+    );
+    assert_eq!(draft.images().len(), 1);
+}
+
+#[test]
+fn native_goal_rechecks_selected_session_busy_state_and_baseline_before_replacement() {
+    use crate::companion::{
+        Context as PolicyContext, Owner, SessionPolicy, Snapshot, policy_intent,
+    };
+    let mut state = ui::State {
+        page: Page::Chat,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "fixture".into(),
+        pid: 1,
+    };
+    state.chat.selected_session = Some("ses_a".into());
+    state.chat.session = Some(row("ses_a", "Alpha"));
+    let owner = Owner::current(&state).unwrap();
+    let mut panel = Snapshot::new(owner.clone());
+    let policy = SessionPolicy::reported(&serde_json::json!({
+        "revision":9,"goal":{"text":"Initial","status":"active"},
+        "goalRequest":{"text":"Update","status":"generating","generation":2},
+        "effective":{"permissions":"manual","guardrails":"auto","answers":"manual","deferred":false}
+    }))
+    .unwrap();
+    let change = |text: &str, revision| ui::SessionManage::SetGoal {
+        text: text.into(),
+        previous: policy.goal.clone(),
+        policy_revision: Some(revision),
+    };
+    panel.context = ui::Read::Ready(PolicyContext {
+        policy: Ok(policy.clone()),
+        defaults: Err(String::new()),
+        guardrails: Err(String::new()),
+        sections: vec![],
+    });
+    state.companion = Some(panel);
+    for duplicate in ["Initial", "Update"] {
+        assert!(policy_intent(&state, &owner, change(duplicate, 9)).is_none());
+    }
+    assert!(policy_intent(&state, &owner, change("Next", 8)).is_none());
+    assert!(matches!(
+        policy_intent(&state, &owner, change("Next", 9)),
+        Some(ui::Intent::ManageSession { revision: 4, .. })
+    ));
+    state.session_action.busy = true;
+    assert!(policy_intent(&state, &owner, change("Next", 9)).is_none());
+    state.session_action.busy = false;
+    state.chat.selected_session = Some("ses_b".into());
+    assert!(policy_intent(&state, &owner, change("Next", 9)).is_none());
+    assert_eq!(
+        commands::composer("/goal Next", false, &state),
+        Some(palette::Effect::Note(ui::NEEDS_SESSION.into()))
+    );
+}
+
+#[test]
 fn palette_offers_commands_that_require_typed_arguments() {
     let rows = [row("ses_a", "Alpha")];
     let owner = session_owner("ses_a");

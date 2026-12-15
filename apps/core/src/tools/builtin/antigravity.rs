@@ -172,10 +172,6 @@ pub enum Error {
     AuthenticationRequired,
     #[error("The official Antigravity CLI execution boundary could not be verified.")]
     ConfinementUnavailable,
-    #[error(
-        "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
-    )]
-    EscalationRejected,
     #[error("Enter a nonempty Antigravity prompt of at most 16 KiB.")]
     InvalidPrompt,
     #[error("The official Antigravity CLI could not complete this run.")]

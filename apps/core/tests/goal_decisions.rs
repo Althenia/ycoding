@@ -1,3 +1,5 @@
+#[path = "session_support/deferred.rs"]
+mod deferred;
 include!("policy_fixture.rs");
 
 use maitake_sync::WaitQueue;
@@ -722,11 +724,13 @@ async fn a_native_answer_resumes_the_owner_exactly_once() {
         harness.outcomes(&owner),
         vec!["waiting:explicit-decision:purchase-spend"]
     );
+    deferred::open(&harness.fixture.store, &owner).await;
     harness.approve(&owner, &id);
     wait.await.unwrap();
     let event = replied(&owner, &question_name(&id), false);
     goals.handle(&event).await;
     goals.handle(&event).await;
+    deferred::assert_pending(&harness.fixture.store, &owner);
     assert_eq!(
         *harness.execution.wakes.lock().unwrap(),
         vec![owner.clone()]
@@ -1751,6 +1755,9 @@ async fn a_committed_spending_decision_recovers_the_goal_without_replaying_dispa
     };
     let owner = session::Id::new("ses_spending_restart").unwrap();
     let goals = h.goals(true);
+    let pipeline =
+        ycoding_core::session::read_pipeline::ReadPipeline::for_client(&h.fixture.store.client());
+    pipeline.sync().await.unwrap();
     let evidence = root.join("synthetic-effects");
     let register = || {
         h.questions.request_spending(
@@ -1773,6 +1780,10 @@ async fn a_committed_spending_decision_recovers_the_goal_without_replaying_dispa
         let (id, wait) = register().unwrap();
         goals.inspect(&owner).await;
         assert!(!evidence.exists());
+        assert_eq!(
+            h.outcomes(&owner),
+            ["waiting:explicit-decision:purchase-spend"]
+        );
         h.approve(&owner, &id);
         wait.await.unwrap();
         let feed = small_feed(&h);
@@ -1788,10 +1799,19 @@ async fn a_committed_spending_decision_recovers_the_goal_without_replaying_dispa
     } else {
         assert!(matches!(register(), Err(Error::Duplicate)));
         goals.recover_pending_question_settlements().await.unwrap();
+        pipeline.sync().await.unwrap();
         goals.recover_pending_question_settlements().await.unwrap();
         assert_eq!(
-            h.execution.wakes.lock().unwrap().len(),
-            usize::from(stage == "recover")
+            h.outcomes(&owner),
+            ["waiting:explicit-decision:purchase-spend", "resumed"]
+        );
+        assert_eq!(
+            *h.execution.wakes.lock().unwrap(),
+            if stage == "recover" {
+                vec![owner]
+            } else {
+                vec![]
+            }
         );
     }
     assert_eq!(std::fs::read_to_string(evidence).unwrap(), "effect\n");
@@ -2033,6 +2053,40 @@ async fn crash_settled_roots_and_unprocessed_inputs_resume_with_a_fallback_steer
     let mut wakes = harness.execution.wakes.lock().unwrap().clone();
     wakes.sort();
     assert_eq!(wakes, vec![crashed, queued]);
+}
+
+#[compio::test]
+async fn restart_does_not_turn_a_deferred_wait_into_a_retry() {
+    let harness = Harness::new();
+    let owner = harness.owner("ses_deferred", true, "manual");
+    deferred::open(&harness.fixture.store, &owner).await;
+    shutdown(&harness, &owner, "evt_shutdown_wait");
+    let steer = RestartSteer(
+        AtomicUsize::new(0),
+        Some("KIND: wait\nFOCUS: review\nDIRECTIVE: Await the user's choice."),
+    );
+    harness.goals(true).recover_restart(&steer).await;
+    assert_eq!(steer.0.load(Ordering::SeqCst), 1);
+    assert!(restart_inputs(&harness, &owner).is_empty());
+    assert!(harness.execution.wakes.lock().unwrap().is_empty());
+    deferred::assert_pending(&harness.fixture.store, &owner);
+}
+
+#[compio::test]
+async fn deferred_review_allows_one_restart_input_and_no_decision() {
+    let harness = Harness::new();
+    let owner = harness.owner("ses_deferred", true, "manual");
+    deferred::open(&harness.fixture.store, &owner).await;
+    shutdown(&harness, &owner, "evt_shutdown_deferred");
+    let steer = RestartSteer(AtomicUsize::new(0), Some("Verify the other file."));
+    for _ in 0..2 {
+        harness.goals(true).recover_restart(&steer).await;
+    }
+    assert_eq!(restart_inputs(&harness, &owner).len(), 1);
+    assert_eq!(steer.0.load(Ordering::SeqCst), 1);
+    assert!(harness.execution.wakes.lock().unwrap().contains(&owner));
+    assert!(harness.outcomes(&owner).is_empty());
+    deferred::assert_pending(&harness.fixture.store, &owner);
 }
 
 #[compio::test]

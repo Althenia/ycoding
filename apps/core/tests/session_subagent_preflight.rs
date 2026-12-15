@@ -706,13 +706,10 @@ mod switch {
             ),
         };
         let autonomy = ycoding_core::session::autonomy::Service::new(f.fixture.store.client());
-        autonomy
-            .set_execution(
-                &parent(),
-                ycoding_core::session::autonomy::ExecutionMode::FullAccess,
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            autonomy.execution(&f.child).unwrap(),
+            ycoding_core::session::autonomy::ExecutionMode::Sandboxed
+        );
         let host = AntigravityHost::new(
             CatalogSource::new(Some(executable.clone()), Some(directory.0.clone())),
             Some(executable),

@@ -620,6 +620,32 @@ async fn reviews_pause_reports_and_identical_rejection_charges() {
         panic!("tool failure")
     };
     assert!(!message.contains("charged"));
+    assert!(message.contains("No-progress charges are paused while family reviews remain open"));
+    let result = call(&tool, "ses_tool", serde_json::json!({"action":"report"}))
+        .await
+        .unwrap();
+    assert!(ycoding_schema::stringify_json(&result.structured).contains("Not counted"));
+    tool.autonomy
+        .set_defer(&id("ses_tool"), true)
+        .await
+        .unwrap();
+    record(
+        &f,
+        "ses_tool",
+        4,
+        "shell",
+        serde_json::json!({"command":"./verify.sh"}),
+        serde_json::json!({"exit":0}),
+        None,
+    );
+    let Failure::Tool { message, .. } =
+        call(&tool, "ses_tool", serde_json::json!({"action":"complete"}))
+            .await
+            .unwrap_err()
+    else {
+        panic!("expected review fence")
+    };
+    assert!(message.contains("family reviews remain open"), "{message}");
     let result = call(&tool, "ses_tool", serde_json::json!({"action":"report"}))
         .await
         .unwrap();
@@ -683,5 +709,283 @@ fn verification_summary_tracks_completed_changes_opened_rework_and_later_shell_c
         None,
     );
     assert!(summary().contains("next step must run"));
+    f.cleanup();
+}
+
+#[compio::test]
+async fn set_respects_a_stop_during_authorization_pending_generation_and_child_ownership() {
+    let f = ToolFixture::new();
+    let tool = tool(&f);
+    let root = id("ses_tool");
+    let child = f
+        .authority
+        .session("ses_child", Some("ses_tool"), 0, false, None);
+    f.authority
+        .store
+        .submit(|tx| {
+            for name in ["ses_tool", "ses_child"] {
+                let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&name.into())]);
+                let mut row = tx
+                    .get::<ycoding_store::session::SessionTable>(&key)?
+                    .unwrap();
+                row.autonomy = None;
+                ycoding_store::session::SessionTable::put(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let set = serde_json::json!({"action":"set","text":"Verify parser"});
+    assert!(call(&tool, "ses_child", set.clone()).await.is_err());
+    assert!(tool.autonomy.get(&child).unwrap().goal.is_none());
+    let mut context = f.context();
+    let stop = tool.autonomy.clone();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    context.current = Some(std::sync::Arc::new(move || {
+        let stop = stop.clone();
+        let first = !once.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if first {
+                stop.stop(&id("ses_tool")).await.unwrap();
+            }
+            Ok(())
+        })
+    }));
+    assert!(
+        tool.settle(parse_json(&set.to_string()).unwrap(), context)
+            .await
+            .is_err()
+    );
+    let after = tool.autonomy.snapshot(&root).unwrap();
+    assert!(after.state.goal.is_none());
+    assert_eq!(after.sequence, 1);
+    let accepted = tool
+        .autonomy
+        .accept_goal(
+            &root,
+            after.sequence,
+            Some(1),
+            "New client request".into(),
+            3,
+        )
+        .await
+        .unwrap();
+    assert!(accepted.applied);
+    assert!(call(&tool, "ses_tool", set).await.is_err());
+    assert_eq!(tool.autonomy.get(&root).unwrap(), accepted.state);
+    f.cleanup();
+}
+
+#[compio::test]
+async fn control_guardrails_and_permission_ceilings_override_auto_without_mutation() {
+    use ycoding_core::tools::builtin::session_control::SessionControl;
+    use ycoding_schema::{DomainDecode, guardrail::RuleDecision};
+    for (name, request) in [
+        ("goal", r#"{"action":"set","text":"Check parser"}"#),
+        ("session_control", r#"{"action":"pin"}"#),
+    ] {
+        for ceiling in [false, true] {
+            let mut f = ToolFixture::new();
+            if !ceiling {
+                f = f.with_guardrail_rule(RuleDecision::Deny, name);
+            }
+            let rules = ceiling.then(|| {
+                ycoding_schema::permission::Ruleset::decode(
+                    &parse_json(&format!(
+                        r#"[{{"action":"{name}","resource":"*","effect":"deny"}}]"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap()
+            });
+            let target = f.authority.session("ses_denied", None, 2, false, rules);
+            f.authority
+                .store
+                .submit(|tx| {
+                    let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(
+                        &"ses_denied".into(),
+                    )]);
+                    let mut row = tx
+                        .get::<ycoding_store::session::SessionTable>(&key)?
+                        .unwrap();
+                    let mut state = autonomy::State::read(row.autonomy.as_ref());
+                    state.goal = None;
+                    row.autonomy = Some(state.encode());
+                    ycoding_store::session::SessionTable::put(tx, &row)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let goal = tool(&f);
+            let metadata = SessionControl {
+                sessions: goal.sessions.clone(),
+                policy: f.policy.clone(),
+            };
+            let control: &dyn Tool = if name == "goal" { &goal } else { &metadata };
+            let before = goal.autonomy.snapshot(&target).unwrap();
+            assert!(
+                control
+                    .settle(
+                        parse_json(request).unwrap(),
+                        Context::new("ses_denied", "test", "msg_denied", "call_denied").unwrap()
+                    )
+                    .await
+                    .is_err(),
+                "{name}: ceiling={ceiling}"
+            );
+            assert_eq!(goal.autonomy.snapshot(&target).unwrap(), before);
+            assert!(
+                goal.sessions
+                    .get(&target)
+                    .unwrap()
+                    .unwrap()
+                    .time
+                    .pinned
+                    .is_none()
+            );
+            f.cleanup();
+        }
+    }
+}
+
+#[compio::test]
+async fn goal_mutations_do_not_skip_guardrail_denials() {
+    let f = ToolFixture::new()
+        .with_guardrail_rule(ycoding_schema::guardrail::RuleDecision::Deny, "goal");
+    let goal = tool(&f);
+    let root = id("ses_tool");
+    goal.autonomy
+        .set_goal(&root, autonomy::Goal::new("Verify parser", None, None))
+        .await
+        .unwrap();
+    let before = goal.autonomy.snapshot(&root).unwrap();
+    for request in [
+        serde_json::json!({"action":"report"}),
+        serde_json::json!({"action":"rework","unit":"parser","state":"opened","reason":"check failed"}),
+        serde_json::json!({"action":"complete"}),
+        serde_json::json!({"action":"update","status":"completed"}),
+        serde_json::json!({"action":"clear"}),
+        serde_json::json!({"action":"stop"}),
+    ] {
+        assert!(
+            call(&goal, "ses_tool", request.clone()).await.is_err(),
+            "{request}"
+        );
+        assert_eq!(goal.autonomy.snapshot(&root).unwrap(), before);
+    }
+    f.cleanup();
+}
+
+#[compio::test]
+async fn current_controls_recheck_metadata_and_goal_after_authorization() {
+    use ycoding_core::{
+        session::lifecycle::Change, tools::builtin::session_control::SessionControl,
+    };
+    let f = ToolFixture::new();
+    let goal = tool(&f);
+    let root = id("ses_tool");
+    let meta = SessionControl {
+        sessions: goal.sessions.clone(),
+        policy: f.policy.clone(),
+    };
+    f.authority
+        .session("ses_child", Some("ses_tool"), 0, false, None);
+    let child = || Context::new("ses_child", "test", "msg_child", "call_meta").unwrap();
+    let child_view = meta
+        .settle(parse_json(r#"{"action":"get"}"#).unwrap(), child())
+        .await
+        .unwrap();
+    let view: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&child_view.structured)).unwrap();
+    assert_eq!(view["sessionID"], "ses_child");
+    assert_eq!(view["guardrails"], "auto");
+    assert_eq!(view["permissions"], "manual");
+    assert!(
+        meta.settle(parse_json(r#"{"action":"pin"}"#).unwrap(), child())
+            .await
+            .is_err()
+    );
+    assert!(
+        goal.sessions
+            .get(&id("ses_child"))
+            .unwrap()
+            .unwrap()
+            .time
+            .pinned
+            .is_none()
+    );
+    let mut context = f.context();
+    let store = goal.sessions.clone();
+    context.current = Some(std::sync::Arc::new(move || {
+        let store = store.clone();
+        Box::pin(async move {
+            store.change(&id("ses_tool"), Change::Pin).await.unwrap();
+            Ok(())
+        })
+    }));
+    assert!(
+        meta.settle(parse_json(r#"{"action":"unpin"}"#).unwrap(), context)
+            .await
+            .is_err()
+    );
+    assert!(
+        goal.sessions
+            .get(&root)
+            .unwrap()
+            .unwrap()
+            .time
+            .pinned
+            .is_some()
+    );
+    goal.autonomy
+        .set_goal(&root, autonomy::Goal::new("First", None, None))
+        .await
+        .unwrap();
+    let mut context = f.context();
+    let service = goal.autonomy.clone();
+    let once = std::sync::atomic::AtomicBool::new(false);
+    context.current = Some(std::sync::Arc::new(move || {
+        let service = service.clone();
+        let first = !once.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if first {
+                service
+                    .set_goal(
+                        &id("ses_tool"),
+                        autonomy::Goal::new("Replacement", None, None),
+                    )
+                    .await
+                    .unwrap();
+            }
+            Ok(())
+        })
+    }));
+    assert!(
+        goal.settle(parse_json(r#"{"action":"complete"}"#).unwrap(), context)
+            .await
+            .is_err()
+    );
+    let current = goal.autonomy.get(&root).unwrap().goal.unwrap();
+    assert_eq!(current.text.as_str(), Some("Replacement"));
+    assert!(current.is_active());
+    goal.sessions.change(&root, Change::Archive).await.unwrap();
+    assert!(
+        meta.settle(parse_json(r#"{"action":"unpin"}"#).unwrap(), f.context())
+            .await
+            .is_err()
+    );
+    let archived = goal.sessions.get(&root).unwrap().unwrap();
+    assert!(archived.time.pinned.is_some());
+    let result = meta
+        .settle(parse_json(r#"{"action":"get"}"#).unwrap(), f.context())
+        .await
+        .unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&result.structured)).unwrap();
+    assert_eq!(
+        value["archivedAt"].as_f64(),
+        Some(archived.time.archived.unwrap().epoch_millis() as f64)
+    );
     f.cleanup();
 }

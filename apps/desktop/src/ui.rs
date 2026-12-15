@@ -812,6 +812,7 @@ pub enum SessionManage {
     SetGoal {
         text: String,
         previous: Option<(String, String)>,
+        policy_revision: Option<u64>,
     },
     Delete,
     Compact,
@@ -942,6 +943,7 @@ impl SessionManage {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SessionAction {
     pub busy: bool,
+    pub(crate) accepted_goal: Option<(String, String)>,
     pub uncertain: Option<String>,
     pub note: Option<String>,
     pub started: u64,

@@ -106,12 +106,7 @@ impl TaskIndex {
         items: impl DoubleEndedIterator<Item = &'a review_fold::Folded> + Clone,
     ) -> Result<(), StoreError> {
         let mut task = task_from_row(row)?;
-        if let Some(entry) = entry {
-            if let Some(model) = &entry.info.model {
-                task.model = model.clone();
-            }
-            task.pinned_at = entry.pinned.map(non_negative).transpose()?;
-        }
+        apply_session(&mut task, entry.map(Arc::as_ref))?;
         review_fold::present_indexed(items, &mut task);
         if self.get(&row.session_id) == Some(&task) {
             return Ok(());
@@ -200,6 +195,19 @@ impl Children {
             next,
         })
     }
+}
+
+pub(super) fn apply_session(
+    task: &mut Task,
+    entry: Option<&SessionEntry>,
+) -> Result<(), StoreError> {
+    if let Some(entry) = entry {
+        if let Some(model) = &entry.info.model {
+            task.model = model.clone();
+        }
+        task.pinned_at = entry.pinned.map(non_negative).transpose()?;
+    }
+    Ok(())
 }
 
 fn non_negative(value: i64) -> Result<NonNegativeInt, StoreError> {

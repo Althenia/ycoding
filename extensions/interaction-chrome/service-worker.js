@@ -101,7 +101,7 @@ async function closed(current, closeCode) {
     return retry()
   }
   if (current.first.type === "enroll" && !current.ready) {
-    status = closeCode === closeBusy ? "busy" : current.opened ? "denied" : "unavailable"
+    status = closeCode === closeBusy ? "busy" : closeCode === closeRejected ? "denied" : current.opened ? "handshakeError" : "unreachable"
     return
   }
   if (closeCode === closeRejected) {
@@ -129,8 +129,8 @@ async function resume() {
   if (!await api.alarms.get(reconnectAlarm)) await api.alarms.create(reconnectAlarm, { periodInMinutes: 0.5 })
   const service = await discover()
   if (channel || revision !== linkRevision) return
-  if (!service || saved.serviceChannel && saved.serviceChannel !== "manual" && saved.serviceChannel !== service.serviceChannel) {
-    status = saved.forget ? "forgetting" : "offline"
+  if (service.error || saved.serviceChannel && saved.serviceChannel !== "manual" && saved.serviceChannel !== service.serviceChannel) {
+    status = saved.forget ? "forgetting" : service.error ?? "offline"
     return retry()
   }
   if (saved.forget) return open(service, { type: "forget", extensionID: api.runtime.id, ...saved.forget })
@@ -210,8 +210,8 @@ async function connect() {
     status = "enrolling"
     const service = await pair(api)
     if (channel || revision !== linkRevision) return
-    if (!service) {
-      status = "unavailable"
+    if (service.error) {
+      status = service.error
       return
     }
     clearTimeout(retryTimer)

@@ -654,6 +654,8 @@ mod runner {
             assert_eq!(asked.type_, "permission.asked");
             let pending = permissions.list();
             assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].action.as_str(), Some("shell"));
+            assert_eq!(&pending[0].session_id, id);
             permissions
                 .reply(&pending[0].id, permission::Reply("once".into()), None)
                 .unwrap();
@@ -850,10 +852,7 @@ mod runner {
         )));
         let coordinator = Coordinator::new(runner.clone());
         let id = session::Id::new("ses_agy_compact").unwrap();
-        autonomy
-            .set_execution(&id, ExecutionMode::FullAccess)
-            .await
-            .unwrap();
+        assert_eq!(autonomy.execution(&id).unwrap(), ExecutionMode::Sandboxed);
         let selected = Ref::decode(
             &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
                 .unwrap(),

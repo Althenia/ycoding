@@ -9,6 +9,8 @@ mod plugins;
 pub use plugins::plugins_recovery;
 
 mod focus;
+mod goal;
+pub use goal::goal_journey;
 mod pages;
 mod paging;
 pub use paging::paging_journey;
@@ -129,11 +131,16 @@ enum Scene {
     ReadingTimeline,
     ReadingInspector,
     AtelierFocus,
+    AtelierDeferred,
     AtelierFocusDetails,
     AtelierProcessing,
     AtelierProcessingBoard,
     AtelierCompanionWindow,
     AtelierTimeline,
+    TimelineContext,
+    TimelineLag,
+    TimelineGoal,
+    GoalPalette,
     AtelierTimelineV2,
     AtelierTimelineGates,
     AtelierRecovery,
@@ -186,7 +193,10 @@ impl Scene {
     fn palette_open(self) -> bool {
         matches!(
             self,
-            Self::AtelierPalette | Self::AtelierPaletteCalm | Self::AtelierPaletteEmpty
+            Self::AtelierPalette
+                | Self::AtelierPaletteCalm
+                | Self::AtelierPaletteEmpty
+                | Self::GoalPalette
         )
     }
 
@@ -210,6 +220,7 @@ impl Scene {
             | Self::ReadingOutcomes
             | Self::ReadingMenu
             | Self::AtelierFocus
+            | Self::AtelierDeferred
             | Self::AtelierFocusDetails
             | Self::AtelierProcessing
             | Self::AtelierCompanionWindow
@@ -220,6 +231,10 @@ impl Scene {
             Self::ReadingTimeline
             | Self::ReadingInspector
             | Self::AtelierTimeline
+            | Self::TimelineContext
+            | Self::TimelineLag
+            | Self::TimelineGoal
+            | Self::GoalPalette
             | Self::AtelierSlashTimeline
             | Self::AtelierTimelineV2
             | Self::AtelierTimelineGates
@@ -249,12 +264,17 @@ impl Scene {
             "reading-menu" => Ok(Self::ReadingMenu),
             "reading-timeline" => Ok(Self::ReadingTimeline),
             "reading-inspector" => Ok(Self::ReadingInspector),
+            "atelier-deferred" => Ok(Self::AtelierDeferred),
             "atelier-focus" => Ok(Self::AtelierFocus),
             "atelier-focus-details" => Ok(Self::AtelierFocusDetails),
             "atelier-processing" => Ok(Self::AtelierProcessing),
             "atelier-processing-board" => Ok(Self::AtelierProcessingBoard),
             "atelier-companion-window" => Ok(Self::AtelierCompanionWindow),
             "atelier-timeline" => Ok(Self::AtelierTimeline),
+            "atelier-timeline-context" => Ok(Self::TimelineContext),
+            "atelier-timeline-lag" => Ok(Self::TimelineLag),
+            "atelier-timeline-goal" => Ok(Self::TimelineGoal),
+            "atelier-goal-palette" => Ok(Self::GoalPalette),
             "atelier-timeline-v2" => Ok(Self::AtelierTimelineV2),
             "atelier-timeline-gates" => Ok(Self::AtelierTimelineGates),
             "atelier-recovery" => Ok(Self::AtelierRecovery),
@@ -296,6 +316,11 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
+            Self::TimelineContext | Self::TimelineLag | Self::TimelineGoal | Self::GoalPalette => {
+                let mut state = timeline_state();
+                focus::timeline_context(&mut state, self == Self::TimelineLag);
+                return state;
+            }
             Self::AtelierHome | Self::AtelierSlashHome | Self::AtelierTools => {
                 return pages::connected(Page::Chat);
             }
@@ -339,6 +364,25 @@ impl Scene {
                 });
                 catalog.value.current.as_mut().unwrap().profile = Some("Work".into());
             }
+            return state;
+        }
+        if self == Self::AtelierDeferred {
+            let mut state = Self::AtelierProcessing.state();
+            let Read::Ready(context) = &mut state.companion.as_mut().unwrap().context else {
+                unreachable!()
+            };
+            context.policy.as_mut().unwrap().deferred = true;
+            state.chat.requests = Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: vec![ui::PendingRequest {
+                    id: "rvw_check".into(),
+                    owner_session_id: SESSION_ID.into(),
+                    title: "Check build".into(),
+                    kind: ui::RequestKind::Review(ui::ReviewKind::Guardrail),
+                    details: ui::DisplayValue::Text("Build output".into()),
+                    created: Some(1),
+                }],
+            });
             return state;
         }
         if self == Self::AtelierFocus {
@@ -1166,17 +1210,35 @@ fn tool(id: &str, name: &str, input: &str) -> ui::MessagePart {
     }
 }
 
-struct Fixture(Arc<State>);
+struct Fixture {
+    state: Arc<State>,
+    admissions: RefCell<Vec<Intent>>,
+}
+
+impl Fixture {
+    fn new(state: State) -> Self {
+        Self {
+            state: Arc::new(state),
+            admissions: RefCell::default(),
+        }
+    }
+}
 
 impl Application for Fixture {
-    fn submit(&self, _: Intent) -> Result<(), &'static str> {
+    fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+        if matches!(
+            intent,
+            Intent::Send(_) | Intent::ManageSession { .. } | Intent::Stop { .. }
+        ) {
+            self.admissions.borrow_mut().push(intent);
+        }
         Ok(())
     }
     fn snapshot(&self) -> Arc<State> {
-        self.0.clone()
+        self.state.clone()
     }
     fn drain_attention(&self) -> (ui::Connection, Vec<serde_json::Value>) {
-        (self.0.connection.clone(), Vec::new())
+        (self.state.connection.clone(), Vec::new())
     }
     fn shutdown(&self) {}
 }
@@ -1305,7 +1367,12 @@ pub fn capture_frames(
     let (base, animated) = scene_name
         .strip_suffix("-motion")
         .map_or((scene_name, false), |base| (base, true));
-    let (scene, light) = Scene::themed(base)?;
+    let reduced = base == "atelier-processing-board-reduced";
+    let (scene, light) = Scene::themed(if reduced {
+        "atelier-processing-board"
+    } else {
+        base
+    })?;
     let requested = viewport
         .map(parse_viewport)
         .transpose()?
@@ -1326,6 +1393,9 @@ pub fn capture_frames(
     gpui_platform::application().run(move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
+        if reduced {
+            cx.set_reduce_motion(true);
+        }
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
         let capture_result = result.clone();
@@ -1337,7 +1407,7 @@ pub fn capture_frames(
             std::future::ready(())
         })
         .detach();
-        let app: Rc<dyn Application> = Rc::new(Fixture(Arc::new(scene.state())));
+        let app = Rc::new(Fixture::new(scene.state()));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = output.join("fixture-preferences").join("layout.json");
         let init = result.clone();
@@ -1346,7 +1416,7 @@ pub fn capture_frames(
             move |window, cx| {
                 cx.new(|cx| {
                     window.resize(window_size);
-                    match Desktop::new(app, layout, window, cx) {
+                    match Desktop::new(app.clone(), layout, window, cx) {
                         Ok(mut desktop) => {
                             desktop.appearance = presentation::Presentation {
                                 theme: if light { "light" } else { "dark" },
@@ -1380,6 +1450,34 @@ pub fn capture_frames(
                             }
                             if scene == Scene::AtelierPaletteEmpty {
                                 desktop.palette.set_query("zzz".into());
+                            }
+                            if scene == Scene::GoalPalette {
+                                desktop.palette.set_query("goal".into());
+                            }
+                            if matches!(scene, Scene::TimelineContext | Scene::TimelineLag) {
+                                desktop.companion.state.show(model::Tab::Context);
+                            }
+                            if scene == Scene::TimelineGoal {
+                                let objective = format!("Review all pages\n{}", "Verify Ω 🧪\n".repeat(500));
+                                desktop.draft.paste_text(&format!("/goal {objective}"), 0, 0, true).unwrap();
+                                desktop.draft_sync = true;
+                                desktop.update_inputs();
+                                desktop.handle(Action::Compose, window, cx);
+                                assert_eq!(desktop.draft.pastes().len(), 1);
+                                assert_eq!(app.admissions.take(), [Intent::ManageSession {
+                                    revision: 1,
+                                    session_id: SESSION_ID.into(),
+                                    change: ui::SessionManage::SetGoal {
+                                        text: objective.trim().into(),
+                                        previous: None,
+                                        policy_revision: Some(1),
+                                    },
+                                }]);
+                                desktop.draft.edit("/goal".into());
+                                desktop.draft_sync = true;
+                                desktop.handle(Action::Compose, window, cx);
+                                assert!(app.admissions.borrow().is_empty());
+                                desktop.update_inputs();
                             }
                             desktop.reading.left = matches!(scene,Scene::ReadingSessions|Scene::ReadingBoth);
                             desktop.reading.right = matches!(scene,Scene::ReadingChanges|Scene::ReadingBoth|Scene::ReadingInspector|Scene::ReadingOutcomes);
@@ -1589,6 +1687,22 @@ pub fn capture_frames(
                             let canvas = sample(x + 3.)?;
                             (0..3).map(|i| dot[i].abs_diff(canvas[i])).max()
                         });
+                        let halo_ends = geometry.as_ref().and_then(|items| {
+                            if scene != Scene::AtelierProcessingBoard || light {
+                                return None;
+                            }
+                            let [left, top, width, height] = *items.get("processing-edge")?;
+                            let y = ((top + height / 2.) * scale) as u32;
+                            let end = |x: f32, direction: f32| {
+                                let sample = |distance: f32| {
+                                    image.get_pixel_checked(((x + direction * distance) * scale) as u32, y)
+                                };
+                                let near = sample(24.)?;
+                                let far = sample(72.)?;
+                                (0..3).map(|i| near[i].saturating_sub(far[i])).max()
+                            };
+                            Some([end(left, -1.)?, end(left + width, 1.)?])
+                        });
                         let halo_peak = geometry.as_ref().and_then(|items| {
                             if scene != Scene::AtelierProcessing || light {
                                 return None;
@@ -1647,6 +1761,7 @@ pub fn capture_frames(
                             "palette": listing.0,
                             "glow": listing.1,
                             "haloPeak": halo_peak,
+                            "haloEnds": halo_ends,
                             "gutterDot": gutter_dot,
                             "appearance": if light { "light" } else { "dark" },
                             "nativeComposerMirrored": true,
@@ -2050,7 +2165,7 @@ pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
     let result = outcome.clone();
     gpui_platform::application().run(move |cx| {
         cx.set_quit_mode(QuitMode::Explicit);
-        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let backend: Rc<dyn Application> = Rc::new(Fixture::new(state.clone()));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = std::env::temp_dir()
             .join(format!("ycoding-view-keys-{}", std::process::id()))
@@ -2267,7 +2382,7 @@ pub fn needs_you_journey(viewport: Option<&str>) -> Result<(), String> {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
         cx.set_quit_mode(QuitMode::Explicit);
-        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let backend: Rc<dyn Application> = Rc::new(Fixture::new(state.clone()));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = std::env::temp_dir()
             .join(format!("ycoding-needs-you-{}", std::process::id()))
@@ -2481,7 +2596,7 @@ pub fn floating_journey(viewport: Option<&str>) -> Result<(), String> {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
         cx.set_quit_mode(QuitMode::Explicit);
-        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let backend: Rc<dyn Application> = Rc::new(Fixture::new(state.clone()));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = std::env::temp_dir()
             .join(format!("ycoding-floating-{}", std::process::id()))
@@ -2646,7 +2761,7 @@ fn run_click_journey(
         MIRROR_COMPOSER.set(true);
         shell::fix_clock(HOME_HOUR, HOME_NOW);
         cx.set_quit_mode(QuitMode::Explicit);
-        let backend: Rc<dyn Application> = Rc::new(Fixture(Arc::new(state.clone())));
+        let backend: Rc<dyn Application> = Rc::new(Fixture::new(state.clone()));
         let bounds = Bounds::centered(None, window_size, cx);
         let layout = std::env::temp_dir()
             .join(format!("ycoding-click-journey-{}", std::process::id()))

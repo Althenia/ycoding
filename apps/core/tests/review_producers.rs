@@ -652,6 +652,22 @@ async fn sleep_entry_converts_every_pending_request_beyond_the_cap_and_settles_w
     );
     assert!(guardrails.for_session(&root).unwrap().is_empty());
     assert_eq!(questions.defer_pending(&root).await.unwrap(), 0);
+    for enabled in [false, true] {
+        harness.autonomy.set_defer(&root, enabled).await.unwrap();
+        assert_eq!(harness.items(&root), items);
+        assert!(items.iter().all(|item| !admitted(&harness, item)));
+        assert!(questions.list().is_empty() && permissions.list().is_empty());
+        assert!(guardrails.for_session(&root).unwrap().is_empty());
+    }
+    harness
+        .decide(
+            &root,
+            &items[0],
+            r#"{"kind":"question","answers":[["Use plan A"]]}"#,
+        )
+        .await;
+    assert!(admitted(&harness, &items[0]));
+    assert_eq!(harness.items(&root), items[1..]);
 }
 
 #[test]

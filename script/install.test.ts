@@ -145,9 +145,30 @@ describe("combined installer", () => {
     expect(await readFile(path.join(legacy, "ycoding-runtime"), "utf8")).toBe(runtime)
   })
 
+  test("a pinned CLI reinstall registers Chrome added later and preserves Chromium registration", async () => {
+    const f = await desktopFixture("0.2.1")
+    const support = path.join(f.home, "Library/Application Support")
+    const chrome = path.join(support, "Google/Chrome")
+    const chromium = path.join(support, "Chromium")
+    const manifest = path.join("NativeMessagingHosts", `${interactionChromeHostManifest}.json`)
+    await mkdir(chromium, { recursive: true })
+    const first = await f.invoke(["--cli-only"], f.pins)
+    expect(first.exitCode, first.stderr).toBe(0)
+    expect(await readdir(support)).toEqual(["Chromium"])
+    const registered = await readFile(path.join(chromium, manifest), "utf8")
+    await mkdir(path.join(chrome, "Default"), { recursive: true })
+    await mkdir(path.join(support, "Google Chrome"))
+    const repair = await f.invoke(["--cli-only"], f.pins)
+    expect(repair.exitCode, repair.stderr).toBe(0)
+    expect(await readdir(chrome)).toContain("NativeMessagingHosts")
+    expect(await readFile(path.join(chrome, manifest), "utf8")).toBe(registered)
+    expect(await readFile(path.join(chromium, manifest), "utf8")).toBe(registered)
+    expect(await readdir(path.join(support, "Google Chrome"))).toEqual([])
+  })
+
   test("pinned CLI commits despite browser registration failure and never edits the profile", async () => {
     const f = await desktopFixture()
-    await Bun.write(path.join(f.home, "Library/Application Support/Google Chrome/NativeMessagingHosts"), "blocked")
+    await Bun.write(path.join(f.home, "Library/Application Support/Google/Chrome/NativeMessagingHosts"), "blocked")
     const result = await f.invoke(["--cli-only"], f.pins)
     expect(result.exitCode, result.stderr).toBe(0)
     expect(result.stderr).toContain("Warning")
@@ -166,7 +187,7 @@ describe("combined installer", () => {
     const first = await f.invoke(["--cli-only"], f.pins)
     expect(first.exitCode, first.stderr).toBe(0)
     const update = await desktopFixture("0.1.3")
-    await mkdir(path.join(f.home, "Library/Application Support/Google Chrome"), { recursive: true })
+    await mkdir(path.join(f.home, "Library/Application Support/Google/Chrome"), { recursive: true })
     await writeExecutable(path.join(update.path.split(":")[0]!, "mv"), `#!/bin/sh
 set -eu
 /bin/mv "$@"
@@ -221,7 +242,7 @@ describe("native release installer", () => {
   macTest("0.15 installer installs the Chrome native host and registers its manifest for an existing browser", async () => {
     const f = await splitInstallFixture("valid", "0.15.0")
     const install = path.join(f.home, ".ycoding/bin")
-    const chrome = path.join(f.home, "Library/Application Support/Google Chrome")
+    const chrome = path.join(f.home, "Library/Application Support/Google/Chrome")
     await mkdir(path.join(chrome, "Default"), { recursive: true })
     const result = await f.run()
     expect(result.exitCode, result.stderr).toBe(0)
@@ -1060,7 +1081,7 @@ exec /bin/mv "$@"
   macTest("a failing legacy cleanup is a warning: the install commits, registers the Chrome host and exits 0", async () => {
     const f = await splitInstallFixture("valid", "0.15.0")
     const legacy = path.join(f.home, ".local/bin")
-    const chrome = path.join(f.home, "Library/Application Support/Google Chrome")
+    const chrome = path.join(f.home, "Library/Application Support/Google/Chrome")
     await mkdir(path.join(chrome, "Default"), { recursive: true })
     await mkdir(legacy, { recursive: true })
     await writeExecutable(path.join(legacy, "ycoding"), nativeExecutable)
@@ -1110,7 +1131,7 @@ exec /bin/mv "$@"
 
   macTest("a downgrade below the Chrome host layout removes the manifest that points at the installed host", async () => {
     const chromeHost = await splitInstallFixture("valid", "0.15.0")
-    const chrome = path.join(chromeHost.home, "Library/Application Support/Google Chrome")
+    const chrome = path.join(chromeHost.home, "Library/Application Support/Google/Chrome")
     const manifest = path.join(chrome, "NativeMessagingHosts", `${interactionChromeHostManifest}.json`)
     await mkdir(path.join(chrome, "Default"), { recursive: true })
     expect((await chromeHost.run()).exitCode).toBe(0)

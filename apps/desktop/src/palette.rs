@@ -830,6 +830,7 @@ pub enum Effect {
     Theme(&'static str),
     Stash,
     ComposeCommand(&'static str),
+    Goal(String),
     SessionTool(SessionTool),
     Interaction(Run),
     Gate { key: RequestKey, answer: Answer },
@@ -846,6 +847,7 @@ impl Effect {
         !matches!(
             self,
             Self::Note(_)
+                | Self::Goal(_)
                 | Self::ConfirmQuit
                 | Self::SessionTool(_)
                 | Self::Interaction(_)
@@ -870,7 +872,7 @@ pub fn effect(run: &Run, scope: &crate::commands::Scope<'_>) -> Option<Effect> {
         Run::Command {
             name:
                 "interrupt" | "background" | "defer" | "sandbox" | "always-ask" | "approve-for-me"
-                | "auto",
+                | "auto" | "goal",
             session,
         } if session.as_deref() != scope.session.map(|row| row.id.as_str()) => None,
         Run::Command { name, .. }

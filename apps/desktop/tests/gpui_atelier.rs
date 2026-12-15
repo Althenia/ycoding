@@ -19,6 +19,7 @@ struct Capture {
     animating: u64,
     glow: String,
     halo_peak: Option<u64>,
+    halo_ends: Option<[u8; 2]>,
     gutter_dot: Option<u64>,
     wires: BTreeMap<String, Vec<[f32; 2]>>,
     paint_order: Vec<String>,
@@ -145,6 +146,7 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
         animating: manifest["animating"].as_u64().expect("animating"),
         glow: manifest["glow"].as_str().expect("glow").to_owned(),
         halo_peak: manifest["haloPeak"].as_u64(),
+        halo_ends: serde_json::from_value(manifest["haloEnds"].clone()).expect("halo samples"),
         gutter_dot: manifest["gutterDot"].as_u64(),
         palette: manifest["palette"].clone(),
         paint_order: manifest["paintOrder"]
@@ -603,6 +605,19 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
 }
 
 #[test]
+fn deferred_review_preserves_focus_geometry_and_independent_work() {
+    for (suffix, size) in [("", (1440, 900)), ("-daylight", (1000, 780))] {
+        let before = capture(&format!("atelier-processing{suffix}"), size);
+        let after = capture(&format!("atelier-deferred{suffix}"), size);
+        assert!(!after.has("decision-dock") && !after.has("decision-dock-collapsed"));
+        assert_eq!(before.glow, after.glow);
+        for key in ["composer-dock", "focus-manuscript", "status-footer"] {
+            assert_eq!(before.rect(key), after.rect(key), "{key} at {size:?}");
+        }
+    }
+}
+
+#[test]
 fn every_pending_decision_gets_its_own_gate_sheet_in_arrival_order() {
     let scene = capture("atelier-gates", (1440, 900));
     let gates = scene.sheets("gate");
@@ -820,13 +835,23 @@ fn pending_wires_paint_before_every_sheet_so_cards_cover_them() {
 fn processing_board_keeps_the_dotted_desk_visible_beside_the_composer() {
     for name in [
         "atelier-processing-board",
+        "atelier-processing-board-reduced-motion",
         "atelier-processing-board-daylight",
     ] {
         let scene = capture(name, (1440, 900));
+        assert_eq!(scene.glow, "static");
+        assert_eq!(scene.animating, 0);
         let contrast = scene
             .gutter_dot
             .expect("sample the dot and adjacent canvas");
         assert!(contrast > 2, "{name} lost the desk dot: {contrast}");
+        if scene.appearance == "dark" {
+            let ends = scene.halo_ends.expect("both ends on the dotted desk");
+            assert!(
+                ends.iter().all(|lift| *lift >= 24),
+                "24pt end lift: {ends:?}"
+            );
+        }
     }
 }
 
@@ -1350,6 +1375,46 @@ fn the_composer_glows_only_while_the_session_runs_ungated_and_holds_still_withou
             "{away} has no running composer"
         );
     }
+}
+
+#[test]
+fn timeline_context_keeps_accounting_and_controls_in_place_through_lag() {
+    let live = capture("atelier-timeline-context", (1440, 1000));
+    let lag = capture("atelier-timeline-lag", (1440, 1000));
+    for name in [
+        "atelier-bell",
+        "top-bar-cost",
+        "companion-context-values",
+        "companion-cache",
+        "Loaded child task costs",
+        "companion-policy",
+        "companion-usage",
+        "refresh-context",
+    ] {
+        assert_eq!(live.rect(name), lag.rect(name), "{name} shifted");
+    }
+    for scene in [&live, &lag] {
+        assert!(!scene.has("retry-context-report"));
+        for name in ["companion-usage", "refresh-context"] {
+            let [_, _, width, height] = scene.rect(name);
+            assert_eq!((width, height), (36., 36.), "{name} hit area");
+            assert_inside(scene.rect(name), scene.rect("companion"), name);
+        }
+    }
+    let goal = capture("atelier-timeline-goal", (1440, 1000));
+    assert_inside(
+        goal.rect("companion-policy-goal"),
+        goal.rect("companion"),
+        "Goal inspection",
+    );
+    let palette = capture("atelier-goal-palette-daylight", (1080, 840));
+    assert_eq!(
+        palette_rows(&palette)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect::<Vec<_>>(),
+        [("command-goal".into(), None)]
+    );
 }
 
 #[test]

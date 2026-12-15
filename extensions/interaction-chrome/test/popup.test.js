@@ -287,6 +287,11 @@ describe("interaction-chrome popup states and contracts", () => {
   })
 
   test.each([
+    { state: "hostMissing", expected: "Chrome can’t find the YCoding native host. Rerun the YCoding installer, then reload the extension." },
+    { state: "hostError", expected: "The YCoding native host didn’t respond correctly. Reinstall YCoding and reload the extension." },
+    { state: "unavailable", expected: "No local service found. Start YCoding on this Mac, then connect again." },
+    { state: "unreachable", expected: "Can’t reach the local service. Check that YCoding is running and try again." },
+    { state: "handshakeError", expected: "Pairing was interrupted. Reload the extension and try again." },
     { state: "denied", expected: "Could not pair. Update YCoding and try again." },
     { state: "rejected", expected: "Profile disconnected. Connect again to pair." },
     { state: "busy", expected: "Another Chrome profile is connected" },

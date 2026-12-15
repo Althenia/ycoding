@@ -127,6 +127,14 @@ impl Desktop {
         }
     }
 
+    pub(super) fn park_hidden_review(&mut self) {
+        if !self.inspector_review_open()
+            && self.request.as_ref().is_some_and(|editor| editor.inspector)
+        {
+            self.park_review();
+        }
+    }
+
     pub(super) fn inspector_review_open(&self) -> bool {
         self.inspector_open()
             && self.companion.state.tab == crate::companion::Tab::Review
@@ -135,8 +143,10 @@ impl Desktop {
 
     pub(super) fn decision_dock_open(&self) -> bool {
         self.pane == Pane::Transcript
-            && self.request.as_ref().is_some_and(|editor| editor.docked)
-            && !self.inspector_review_open()
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|editor| editor.docked && !editor.inspector)
     }
 
     fn decision_position(&self, key: &RequestKey) -> Option<(usize, usize)> {
@@ -331,6 +341,7 @@ impl Desktop {
         if collapse
             && let Some(editor) = &self.request
             && editor.docked
+            && !editor.inspector
             && editor.key.current(&self.state).is_some()
             && !self.sent_requests.contains(&editor.key)
             && !self.sent_child_answers.contains(&editor.key)
@@ -518,8 +529,12 @@ impl Desktop {
         }
         if self.request.as_ref().is_some_and(|editor| {
             editor.docked
-                && (!dockable.contains(&editor.key) || self.sent_requests.contains(&editor.key))
+                && !self.inspector_review_open()
+                && (editor.inspector
+                    || !dockable.contains(&editor.key)
+                    || self.sent_requests.contains(&editor.key))
         }) {
+            self.park_review();
             self.close_request();
         }
         if self.request.is_some()
