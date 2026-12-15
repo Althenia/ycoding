@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
+import type { RemoteErrorCode } from "@ycoding-ai/remote"
 import { launchBrowser, decodeBoolean, decodeNullable, decodeNumber, decodeRecord, decodeString } from "./cdp"
 import { startRelayDouble } from "../test/relay-double"
 import { readModelRef, type ModelRefView } from "../src/remote/projection"
@@ -48,7 +49,7 @@ async function harness(initial: ModelRefView | null = { providerID: "openai", id
   let current: ModelRefView | undefined = initial ?? undefined
   let catalogModels: readonly ModelOption[] = models
   let refused = false
-  let promptRejection: { readonly code: string; readonly message: string } | undefined
+  let promptRejection: { readonly code: RemoteErrorCode; readonly message: string } | undefined
   let sessionRevision = 2
   const admitted: Array<{ readonly id: unknown; readonly text: unknown; readonly delivery: unknown; readonly model: ModelRefView | undefined }> = []
   const session = () => ({ id: "ses_a", title: "Model replay", agent: "god", model: current === undefined ? undefined : { ...current }, time: { created: 1, updated: sessionRevision++ } })
@@ -96,7 +97,7 @@ async function harness(initial: ModelRefView | null = { providerID: "openai", id
   return {
     page, relay, admitted, current: () => current,
     refuse: () => { refused = true },
-    rejectNextPrompt: (code = "forbidden", message = "Prompt admission was rejected") => { promptRejection = { code, message } },
+    rejectNextPrompt: (code: RemoteErrorCode = "forbidden", message = "Prompt admission was rejected") => { promptRejection = { code, message } },
     rejectNextPromptTransient: (message = "Temporary admission outage") => { promptRejection = { code: "internal_error", message } },
     refreshSessionInfo: () => relay.pushSessions(["ses_a"]),
     setCatalogModels: (next: readonly ModelOption[]) => { catalogModels = next },
