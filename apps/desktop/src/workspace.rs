@@ -33,6 +33,10 @@ pub enum WorkspaceError {
     #[error("{0}")]
     Read(&'static str),
     #[error("{0}")]
+    ProjectFence(String),
+    #[error("{0}")]
+    ProjectUnavailable(String),
+    #[error("{0}")]
     Preparing(&'static str),
     #[error(
         "Project creation was not confirmed. Reuse Master Session {0} through Existing Session."
@@ -573,7 +577,20 @@ impl Workspace {
         } else {
             WorkspaceError::Read
         };
+        let project_read = !mutation
+            && matches!(
+                name,
+                "coordination.list"
+                    | "coordination.get"
+                    | "coordination.settings"
+                    | "coordination.continuity"
+            );
         let failed = |error| match error {
+            ClientError::Authentication | ClientError::EndpointStatus(401 | 403)
+                if project_read =>
+            {
+                WorkspaceError::ProjectFence(error.to_string())
+            }
             ClientError::ReadUnavailable(reason)
                 if matches!(name, "session.usage" | "session.taskCosts")
                     && crate::client::USAGE_PREPARING.contains(&reason) =>
@@ -646,6 +663,23 @@ impl Workspace {
             Some(v5::result::Outcome::Error(error)) if matching && name == "session.snapshot" => {
                 return Err(snapshot_error(error));
             }
+            Some(v5::result::Outcome::Error(error)) if matching && project_read => {
+                let parsed = domain_json::decode(&error.type_name, &error.payload)
+                    .map_err(|_| WorkspaceError::ProjectFence(INVALID_DATA.to_string()))?;
+                let error = ycoding_client::Error::Server {
+                    type_name: error.type_name,
+                    payload: parsed,
+                };
+                let message = crate::view::safe_text(&error.to_string())
+                    .chars()
+                    .take(384)
+                    .collect();
+                return Err(if error.service_unavailable() {
+                    WorkspaceError::ProjectUnavailable(message)
+                } else {
+                    WorkspaceError::ProjectFence(message)
+                });
+            }
             Some(v5::result::Outcome::Error(error)) if matching && name == "dots.allow" => {
                 return Err(after(dots_allow_remediation(&error).unwrap_or(FAILED)));
             }
@@ -656,13 +690,25 @@ impl Workspace {
             {
                 return Ok((json!({"data":{"outcome":"stale"}}), false));
             }
+            _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
         };
         if !matching || success.type_name != descriptor.result_type {
-            return Err(after("The backend response did not match the request."));
+            let reason = "The backend response did not match the request.";
+            return Err(if project_read {
+                WorkspaceError::ProjectFence(reason.into())
+            } else {
+                after(reason)
+            });
         }
-        let data = domain_json::decode(&descriptor.result_type, &success.payload)
-            .map_err(|_| after("The backend returned invalid workspace data."))?;
+        let data =
+            domain_json::decode(&descriptor.result_type, &success.payload).map_err(|_| {
+                if project_read {
+                    WorkspaceError::ProjectFence(INVALID_DATA.to_string())
+                } else {
+                    after("The backend returned invalid workspace data.")
+                }
+            })?;
         let (data, conditional) = match snapshot {
             Some(snapshot) => snapshot
                 .resolve_with_status(data)
@@ -2141,6 +2187,55 @@ impl Workspace {
             return Err(INVALID_DATA);
         }
         parse_project_board(board)
+    }
+
+    pub(crate) async fn project_continuity(
+        &self,
+        target: &crate::project_home::Target,
+    ) -> Result<ycoding_client::project::Brief, WorkspaceError> {
+        let lease = self.lease(Some(target.revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "coordination.continuity",
+                machine(),
+                json!({"params":{"groupID":target.group_id}}),
+            )
+            .await?;
+        ycoding_client::project::Brief::parse(
+            field(&response, "data")?,
+            &target.group_id,
+            &target.master_session_id,
+            target.group_revision,
+            target.active,
+        )
+        .map_err(|error| WorkspaceError::ProjectFence(error.into()))
+    }
+
+    pub(crate) async fn project_inbox(
+        &self,
+        target: &crate::project_home::Target,
+    ) -> Result<Vec<ycoding_client::project::Entry>, WorkspaceError> {
+        let lease = self.lease(Some(target.revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "coordination.get",
+                machine(),
+                json!({"params":{"groupID":target.group_id}}),
+            )
+            .await?;
+        let detail = field(&response, "data")?;
+        if text(detail, "id")? != target.group_id
+            || integer(detail, "revision")? != target.group_revision
+            || boolean(detail, "active")? != target.active
+            || text(field(detail, "master")?, "sessionID")? != target.master_session_id
+        {
+            return Err(WorkspaceError::ProjectFence(
+                "The Project changed. Refresh Project home.".into(),
+            ));
+        }
+        Ok(ycoding_client::project::inbox(detail))
     }
 
     pub async fn projects(&self, input: PageInput) -> Result<AtRevision<Projects>, WorkspaceError> {

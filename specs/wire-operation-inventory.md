@@ -41,6 +41,14 @@ When the agent connection ends while a response transfer is already streaming to
 
 These operations use [the bound Session's registered MCP services](../docs/executor-bridge.md#local-app-server). The request's Session must match the outer scope. Stored placement determines the Location; the submitted directory and project are expected values for that placement, not routing inputs. Neither operation is a public HTTP endpoint or a connector/relay capability.
 
+## Local Project operations
+
+| Descriptor | ID | Role | Scope | Mutation |
+| --- | ---: | --- | --- | --- |
+| `coordination.memberExecution` | 6010 | `LOCAL_CLIENT` | `MACHINE` | Mutation |
+
+The local TUI resolves the user's `/sandbox members full_access` or `/sandbox members sandboxed` command from a fresh `coordination.list` response whose `masterSessionID` exactly matches the current Session. The [mutation](../protocol/ycoding/v5/coordination.proto) carries the selected group, Master Session ID, revision and member count. A stale revision or changed member count is refused before any member changes; the client does not retry automatically. The result reports effective execution where available, whether it changed, and any error for each current member. The mutation affects only member execution mode, leaves plain `/sandbox` unchanged, and is not available to models, tools, the connector or the relay.
+
 ## API Spec: Complete Local Endpoint Inventory
 
 | Protocol source under `packages/protocol/src/groups/` | Count | Complete endpoint IDs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -87,7 +95,7 @@ These operations use [the bound Session's registered MCP services](../docs/execu
 | `usage.ts`                                            | 3     | `usage.get`; `usage.report`; `usage.dashboard`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `vcs.ts`                                              | 3     | `vcs.status`; `vcs.branch`; `vcs.diff`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
-| `coordination.ts` | 3 | `coordination.attach`; `coordination.detach`; `coordination.board` |
+| `coordination.proto` | 4 | `coordination.attach`; `coordination.detach`; `coordination.board`; `coordination.continuity` |
 | `guardrail.ts` | 2 | `session.guardrail.request.cancel`; `session.guardrail.request.retry` |
 | `session.ts` | 3 | `session.pending.remove`; `session.pending.steer`; `session.deleteMessage` |
 | `interaction.ts` | 5 | `session.interaction.status`; `session.interaction.request`; `session.interaction.preview`; `session.interaction.stop`; `session.interaction.resume` |
@@ -250,6 +258,7 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | `coordination.attach` | 1 | RPC: canonical `coordination.attach`. |
 | `coordination.detach` | 1 | RPC: canonical `coordination.detach`. |
 | `coordination.board` | 1 | RPC: canonical `coordination.board`. |
+| `coordination.continuity` | 1 | RPC: canonical `coordination.continuity`. |
 | `index.subscribe` | 1 | RPC: canonical `index.subscribe`. |
 | `index.unsubscribe` | 1 | RPC: canonical `index.unsubscribe`. |
 
@@ -363,6 +372,7 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 | coordination.attach | coordination.attach | 6006 | A | S | MUTATION |
 | coordination.detach | coordination.detach | 6007 | A | S | MUTATION |
 | coordination.board | coordination.board | 6008 | A | S | READ |
+| coordination.continuity | coordination.continuity | 6009 | A | S | READ |
 | session.pending.remove | session.pending.remove | 4105 | A | S | MUTATION |
 | session.pending.steer | session.pending.steer | 4106 | A | S | MUTATION |
 | session.message.delete | session.deleteMessage | 4112 | A | S | MUTATION |

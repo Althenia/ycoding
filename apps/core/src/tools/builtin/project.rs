@@ -289,6 +289,9 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
         .tag(
             "action",
             &[
+                "continuity",
+                "checkpoint",
+                "decide",
                 "work",
                 "track",
                 "link",
@@ -314,7 +317,8 @@ fn input(value: &JsonValue) -> Result<Input, Failure> {
         .as_str()
         .ok_or_else(|| Failure::message("Invalid project operation"))?;
     let allowed: &[&str] = match action {
-        "work" | "track" | "link" | "resolve" | "prioritize" => return Ok(Input::Work),
+        "continuity" | "checkpoint" | "decide" | "work" | "track" | "link" | "resolve"
+        | "prioritize" => return Ok(Input::Work),
         "list" => &["action"],
         "inspect" => &["action", "sessionID", "requestID"],
         "send" => &[
@@ -615,6 +619,9 @@ mod tests {
         );
         let mut track = json!({"action":"track","workID":"api_v2-1","kind":"assignment","objective":"Restore exports","acceptance":"CSV opens"});
         for value in [
+            json!({"action":"continuity","sinceRevision":"a".repeat(64)}),
+            json!({"action":"decide","key":"target","value":"Preview","revision":0}),
+            json!({"action":"checkpoint","workID":"audit","revision":2,"taskID":"msg_audit","note":"Missing export"}),
             json!({"action":"work"}),
             json!({"action":"work","workID":"audit"}),
             track.clone(),
@@ -652,6 +659,9 @@ mod tests {
             assert!(!schema.is_valid(&resolution));
         }
         for value in [
+            json!({"action":"continuity","sessionID":"ses_other"}),
+            json!({"action":"decide","key":"target","value":"Preview"}),
+            json!({"action":"checkpoint","workID":"audit","revision":2,"taskID":"msg_audit","note":"x".repeat(501)}),
             json!({"action":"work","sessionID":"ses_member"}),
             json!({"action":"work","workID":"bad slug"}),
             json!({"action":"link","workID":"bad slug","revision":1,"taskID":"msg_audit"}),

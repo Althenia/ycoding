@@ -7,7 +7,7 @@ pub mod runtime;
 mod service;
 
 pub use error::Error;
-pub use service::{Access, Group, OwnerInput, Role, Scope, Service, can_act};
+pub use service::{Access, Group, MemberExecution, OwnerInput, Role, Scope, Service, can_act};
 
 pub(crate) fn work_key(id: &ycoding_schema::LosslessString) -> Vec<u8> {
     authority::key(&ycoding_store::coordination::work_name(id))

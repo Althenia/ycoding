@@ -1,14 +1,29 @@
+pub(super) mod continuity;
+
 use super::{board::BoardView, work_wake::WorkDelivery, *};
 use crate::coordination::work_key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ycoding_store::coordination::{
-    GroupTable, WORK_PREFIX, WorkArchive, WorkArchiveTable, work_name,
+    GroupTable, WORK_PREFIX, WorkArchive, WorkArchiveTable, context_name, work_name,
 };
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+    Continuity {
+        #[serde(rename = "sinceRevision")]
+        since: Option<String>,
+    },
+    Decide(DecisionRecord),
+    Checkpoint {
+        #[serde(rename = "workID")]
+        id: String,
+        revision: u64,
+        #[serde(rename = "taskID")]
+        task: String,
+        note: String,
+    },
     Work {
         #[serde(rename = "workID")]
         id: Option<String>,
@@ -36,6 +51,16 @@ enum Command {
         task: Option<String>,
         evidence: String,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionRecord {
+    #[serde(rename = "workID", skip_serializing_if = "Option::is_none")]
+    work: Option<String>,
+    key: String,
+    value: String,
+    revision: i64,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +118,8 @@ struct Item {
     next_due: Option<i64>,
     occurrence: u64,
     notified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -100,6 +127,14 @@ struct Book {
     open: bool,
     items: Vec<Item>,
     batch: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_master: Option<String>,
+    #[serde(default)]
+    decisions: Vec<DecisionRecord>,
+    #[serde(default)]
+    recent: Vec<String>,
+    #[serde(default)]
+    more: bool,
 }
 
 struct Archive<'a> {
@@ -195,6 +230,7 @@ impl Item {
             evidence: None,
             next_due,
             notified: false,
+            note: None,
         })
     }
 
@@ -204,6 +240,7 @@ impl Item {
         self.after = board.last.unwrap_or(0);
         self.task = None;
         self.evidence = None;
+        self.note = None;
         self.revision += 1;
         self.occurrence += 1;
         self.notified = false;
@@ -315,6 +352,7 @@ impl Item {
             }
         };
         self.after = board.last.unwrap_or(0);
+        self.note = None;
         self.evidence = Some(evidence);
         Ok(())
     }
@@ -369,6 +407,29 @@ impl Book {
         }
         let mut changed = true;
         let (action, item) = match command {
+            Command::Continuity { .. } => {
+                return Err(Error::refused("Expected a scoped continuity read"));
+            }
+            Command::Decide(record) => return self.decide(record),
+            Command::Checkpoint {
+                id,
+                revision,
+                task,
+                note,
+            } => {
+                let item = self.change(&id, revision)?;
+                if item.stage != Stage::Linked
+                    || item.task.as_ref() != Some(&task)
+                    || item.state(board)? != "assigned"
+                    || !continuity::valid_fact(&note)
+                {
+                    return Err(Error::refused(
+                        "Checkpoint requires a current unresolved assignment and a short fact",
+                    ));
+                }
+                item.note = Some(note);
+                ("checkpoint", &*item)
+            }
             Command::Work { id } => {
                 let items = self
                     .items
@@ -457,6 +518,9 @@ impl Book {
             }
         };
         let result = encode(&json!({"action":action,"item":item.view(board)?}))?;
+        if changed && !item.open() {
+            self.seed_recent(archive)?;
+        }
         self.items
             .sort_by_key(|item| (!item.open(), std::cmp::Reverse(item.priority)));
         self.open = self.items.iter().any(Item::open);
@@ -510,6 +574,7 @@ impl Book {
             }
         }
         self.batch.clear();
+        self.batch_master = None;
     }
 
     fn prepare(
@@ -534,7 +599,10 @@ impl Book {
 
 impl Runtime {
     fn work_book(snapshot: &Snapshot, group: &c::GroupId) -> Result<Book, Error> {
-        let row = snapshot.get::<KvTable>(&work_key(group.as_lossless()))?;
+        let row = match snapshot.get::<KvTable>(&work_key(group.as_lossless()))? {
+            Some(row) => Some(row),
+            None => snapshot.get::<KvTable>(&key(&context_name(group.as_lossless())))?,
+        };
         match row {
             None => Ok(Book::default()),
             Some(row) => {
@@ -548,6 +616,13 @@ impl Runtime {
         let master = scope.master_session_id.as_lossless().clone();
         let mut closed = Vec::new();
         for item in book.items.extract_if(.., |item| !item.open()) {
+            book.decisions
+                .retain(|record| record.work.as_ref() != Some(&item.definition.id));
+            book.recent.insert(0, item.definition.id.clone());
+            if book.recent.len() > continuity::RECENT {
+                book.recent.pop();
+                book.more = true;
+            }
             closed.push(WorkArchive {
                 group_id: group.clone(),
                 work_id: item.definition.id.as_str().into(),
@@ -559,7 +634,14 @@ impl Runtime {
                 value: Document::new(encode(&item)?)?,
             });
         }
-        let value = book.open.then(|| encode(book)).transpose()?;
+        let (name, previous) = if book.open {
+            (work_name(&group), context_name(&group))
+        } else {
+            book.batch.clear();
+            book.batch_master = None;
+            (context_name(&group), work_name(&group))
+        };
+        let value = encode(book)?;
         self.client()
             .submit(move |tx| {
                 let row = tx
@@ -571,23 +653,9 @@ impl Runtime {
                 for row in closed {
                     WorkArchiveTable::insert(tx, &row)?;
                 }
-                let Some(value) = value else {
-                    ycoding_store::resources::remove_kv(tx, &work_name(&group))?;
-                    return Ok(());
-                };
+                ycoding_store::resources::remove_kv(tx, &previous)?;
                 let time = chrono::Utc::now().timestamp_millis();
-                let created = tx
-                    .get::<KvTable>(&work_key(&group))?
-                    .map_or(time, |kv| kv.time_created);
-                KvTable::put(
-                    tx,
-                    &Kv {
-                        key: work_name(&group),
-                        value: Document::new(value)?,
-                        time_created: created,
-                        time_updated: time,
-                    },
-                )
+                ycoding_store::resources::set_kv(tx, &name, &Document::new(value)?, time)
             })?
             .await?;
         Ok(())
@@ -601,6 +669,25 @@ impl Runtime {
         }
         let command: Command = serde_json::from_str(&stringify_json(input))
             .map_err(|_| Error::refused("Invalid Project work fields"))?;
+        if let Command::Continuity { since } = command {
+            let source = caller.clone();
+            return self
+                .read_project(move |runtime| {
+                    runtime.scope_for(&source)?;
+                    let view = runtime
+                        .coordination()
+                        .continuity_for(&runtime.0.sessions, &source, since.as_deref())?
+                        .ok_or_else(|| {
+                            Error::refused("Project continuity is unavailable to this Session")
+                        })?;
+                    let JsonValue::Object(mut fields) = view.encode() else {
+                        return Err(invalid_book());
+                    };
+                    fields.insert("action".into(), "continuity".encode());
+                    Ok(JsonValue::Object(fields))
+                })
+                .await;
+        }
         let refusal = "Only the Master manages Project work";
         let owner = caller.clone();
         let group = self
@@ -643,6 +730,10 @@ impl Runtime {
                     .await?;
                 if changed {
                     self.save_work(&scope, &mut book).await?;
+                    self.read_project(move |runtime| {
+                        runtime.coordination().invalidate(&scope.group_id)
+                    })
+                    .await?;
                 }
                 Ok(result)
             })
@@ -709,13 +800,20 @@ impl Runtime {
                 let mut delivered = false;
                 if !book.batch.is_empty() {
                     let data = serde_json::to_string(&book.batch).map_err(|_| invalid_book())?;
-                    let id = runtime.work_notice_id(&scope, &data)?;
-                    match Self::work_receipt(&snapshot, &scope, &id)? {
-                        WorkDelivery::Promoted => {
+                    let (recipient, receipt) = runtime.batch_receipt(
+                        &snapshot,
+                        &scope,
+                        &data,
+                        book.batch_master.as_deref(),
+                    )?;
+                    match receipt {
+                        WorkDelivery::Pending if recipient == scope.master_session_id => {
+                            return Ok(Some((scope, book, false)));
+                        }
+                        WorkDelivery::Pending | WorkDelivery::Promoted => {
                             book.delivered();
                             delivered = true;
                         }
-                        WorkDelivery::Pending => return Ok(Some((scope, book, false))),
                         WorkDelivery::New => {}
                         WorkDelivery::Blocked => return Ok(None),
                     }
@@ -730,7 +828,11 @@ impl Runtime {
                     },
                     now,
                 )?;
-                Ok(Some((scope, book, changed || delivered)))
+                let recipient = (!book.batch.is_empty())
+                    .then(|| readable(scope.master_session_id.as_lossless()));
+                let rebound = book.batch_master != recipient;
+                book.batch_master = recipient;
+                Ok(Some((scope, book, changed || delivered || rebound)))
             })
             .await?
         else {

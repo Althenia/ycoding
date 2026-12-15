@@ -327,7 +327,7 @@ pub(super) fn projects() -> State {
         revision: 1,
         value: vec![
             ui::ProjectGroup {
-                id: "prj_release".into(),
+                id: "cgrp_release".into(),
                 name: "Release train".into(),
                 revision: 3,
                 active: true,
@@ -383,6 +383,33 @@ pub(super) fn projects() -> State {
                 )],
             },
         ],
+    });
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/project-home.json")).unwrap();
+    let Read::Ready(projects) = &state.projects else {
+        unreachable!()
+    };
+    let project = &projects.value[0];
+    state.project_home.projection = Some(crate::project_home::Projection {
+        target: crate::project_home::Target::for_group(&state, project, 1),
+        refreshing: false,
+        brief: crate::project_home::Observation {
+            value: Some(
+                ycoding_client::project::Brief::parse(
+                    &fixture["continuity"],
+                    &project.id,
+                    &project.master.session_id,
+                    project.revision,
+                    project.active,
+                )
+                .unwrap(),
+            ),
+            error: None,
+        },
+        inbox: crate::project_home::Observation {
+            value: Some(ycoding_client::project::inbox(&fixture["detail"])),
+            error: None,
+        },
     });
     state
 }

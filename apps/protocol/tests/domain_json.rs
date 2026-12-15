@@ -30,6 +30,80 @@ fn encode(name: &str, value: &Domain) -> Result<Vec<u8>, domain_json::Error> {
 }
 
 #[test]
+fn continuity_request_preserves_optional_opaque_revision() {
+    let name = v5::CoordinationContinuityRequest::full_name();
+    for since in [None, Some(text("")), Some(Domain::Text(vec![0xd800]))] {
+        let mut params = vec![("groupID", text("cgrp_fixture"))];
+        params.extend(since.map(|revision| ("sinceRevision", revision)));
+        let value = object(&[("params", object(&params))]);
+        let bytes = encode(&name, &value).unwrap();
+        assert_eq!(domain_json::decode(&name, &bytes).unwrap(), value);
+    }
+}
+
+#[test]
+fn continuity_result_preserves_list_presence_and_bounds_decision_snapshot_revisions() {
+    let name = v5::CoordinationContinuityResult::full_name();
+    let snapshot = |changed, decisions| {
+        object(&[(
+            "data",
+            object(&[
+                ("groupID", text("cgrp_fixture")),
+                ("masterSessionID", text("ses_master")),
+                ("groupRevision", Domain::Number(4.0)),
+                ("revision", text("opaque")),
+                ("active", Domain::Bool(true)),
+                ("changed", Domain::Bool(changed)),
+                ("truncated", Domain::Bool(false)),
+                ("outcomes", Domain::List(vec![])),
+                ("workers", Domain::List(vec![])),
+                ("decisions", Domain::List(decisions)),
+            ]),
+        )])
+    };
+    let decision = |supersedes| {
+        object(&[
+            ("key", text("choice")),
+            ("value", Domain::Text(vec![0xd800])),
+            ("revision", Domain::Number(9_007_199_254_740_991.0)),
+            ("workID", text("work-fixture")),
+            ("supersedes", Domain::Number(supersedes)),
+        ])
+    };
+    for value in [snapshot(false, vec![]), snapshot(true, vec![decision(0.0)])] {
+        let bytes = encode(&name, &value).unwrap();
+        assert_eq!(domain_json::decode(&name, &bytes).unwrap(), value);
+    }
+    for invalid in [-1.0, 0.5, 9_007_199_254_740_992.0] {
+        assert!(encode(&name, &snapshot(true, vec![decision(invalid)])).is_err());
+    }
+}
+
+#[test]
+fn member_execution_reply_keeps_members_as_a_named_list() {
+    let name = "ycoding.v5.coordination_member_execution_Reply";
+    for members in [
+        vec![],
+        vec![
+            object(&[
+                ("sessionID", text("ses_changed")),
+                ("execution", text("sandboxed")),
+                ("changed", Domain::Bool(true)),
+            ]),
+            object(&[
+                ("sessionID", text("ses_unavailable")),
+                ("changed", Domain::Bool(false)),
+                ("error", text("Effective execution unavailable")),
+            ]),
+        ],
+    ] {
+        let result = object(&[("data", object(&[("members", Domain::List(members))]))]);
+        let bytes = encode(name, &result).unwrap();
+        assert_eq!(domain_json::decode(name, &bytes).unwrap(), result);
+    }
+}
+
+#[test]
 fn admission_commands_return_content_free_receipts() {
     for (name, kind) in [
         ("ycoding.v5.session_prompt_Result", "user"),

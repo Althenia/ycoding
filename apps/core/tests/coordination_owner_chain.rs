@@ -45,7 +45,7 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     KeyPart,
-    session::{Document, Notification, NotificationTable, SessionTable, Task, TaskTable},
+    session::{Document, NewEvent, Notification, NotificationTable, SessionTable, Task, TaskTable},
     tuple_key,
 };
 
@@ -907,28 +907,473 @@ async fn status_world() -> StatusWorld {
     }
 }
 
+fn isolated_owner_test() -> bool {
+    const CHILD: &str = "YCODING_TEST_ISOLATED_OWNER_STATUS";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+impl StatusWorld {
+    fn continuity(&self, caller: &SessionId, since: Option<&str>) -> Option<c::Continuity> {
+        self.runtime
+            .coordination()
+            .continuity_for(&self.sessions, caller, since)
+            .unwrap()
+    }
+
+    async fn record_task(&self, id: &str, dependencies: &[&str]) {
+        let group = self
+            .runtime
+            .coordination()
+            .scope_of(&self.master)
+            .unwrap()
+            .unwrap();
+        let task = c::BoardTask {
+            task_id: session_message::Id::new(id).unwrap(),
+            session_id: self.alpha.clone(),
+            owner_session_id: self.owner.clone(),
+            title: "Prepare".into(),
+            depends_on_task_ids: dependencies
+                .iter()
+                .map(|id| session_message::Id::new(*id).unwrap())
+                .collect(),
+            state: c::TaskState::Queued,
+            result: None,
+        };
+        let event = NewEvent {
+            id: format!("evt_{id}").into(),
+            aggregate_id: group.group_id.as_lossless().clone(),
+            created: 2,
+            type_: "coordination.task.recorded.1".into(),
+            data: ObjectEncoder::new()
+                .field("task", &task)
+                .field("text", "Prepare")
+                .finish(),
+        };
+        self.fixture
+            .store
+            .submit(move |tx| ycoding_store::session::append(tx, &event, None))
+            .unwrap()
+            .await
+            .unwrap();
+    }
+}
+
+#[compio::test]
+async fn continuity_keeps_identical_work_and_decision_keys_local_to_each_project() {
+    if isolated_owner_test() {
+        return;
+    }
+    let world = status_world().await;
+    let other = world.fixture.session("ses_other", None, 0, false, None);
+    let detached = world
+        .fixture
+        .session("ses_standalone", None, 0, false, None);
+    let service = world.runtime.coordination();
+    let second = service
+        .create(c::CreateInput {
+            name: "Separate".into(),
+            master_session_id: other.clone(),
+            member_session_ids: vec![],
+        })
+        .await
+        .unwrap();
+    service.activate(&second.id).unwrap();
+    for (master, value) in [(&world.master, "first-only"), (&other, "second-only")] {
+        for input in [
+            serde_json::json!({"action":"track","workID":"same","kind":"assignment","objective":value,"acceptance":"Compare"}),
+            serde_json::json!({"action":"decide","key":"target","workID":"same","value":value,"revision":0}),
+        ] {
+            world
+                .runtime
+                .work(master, &parse_json(&input.to_string()).unwrap())
+                .await
+                .unwrap();
+        }
+    }
+    let first = world.continuity(&world.master, None).unwrap();
+    let second = world.continuity(&other, first.revision.as_str()).unwrap();
+    assert!(second.changed);
+    assert_ne!(first.group_id, second.group_id);
+    for (view, value) in [(&first, "first-only"), (&second, "second-only")] {
+        assert_eq!(view.outcomes.len(), 1);
+        assert_eq!(view.outcomes[0].objective.as_str(), Some(value));
+        assert_eq!(view.decisions.len(), 1);
+        assert_eq!(view.decisions[0].value.as_str(), Some(value));
+    }
+    assert!(
+        world
+            .continuity(&detached, first.revision.as_str())
+            .is_none()
+    );
+    let foreign = Fixture::default();
+    assert!(
+        service
+            .continuity_for(
+                &SessionStore::new(foreign.store.client()),
+                &world.master,
+                None
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(world.wakes.load(Ordering::SeqCst), 0);
+}
+
+#[compio::test]
+async fn restart_review_revokes_the_held_supervisor_view_without_reassigning_members() {
+    if isolated_owner_test() {
+        return;
+    }
+    let world = status_world().await;
+    let group = world.continuity(&world.master, None).unwrap().group_id;
+    let sibling = world
+        .fixture
+        .session("ses_sibling", Some("ses_master"), 0, false, None);
+    let beta = world.fixture.session("ses_beta", None, 0, false, None);
+    put(
+        &world.fixture.store,
+        task("ses_sibling", "ses_master", "running"),
+    );
+    world
+        .runtime
+        .coordination()
+        .add_member(&group, beta.clone(), Some(sibling.clone()), true)
+        .await
+        .unwrap();
+    put(
+        &world.fixture.store,
+        task("ses_owner", "ses_master", "waiting"),
+    );
+    let before = world.continuity(&world.owner, None).unwrap();
+    let other = world.continuity(&sibling, None).unwrap();
+    assert_eq!(other.workers.len(), 1);
+    assert_eq!(other.workers[0].session_id, beta);
+    world.sessions.publish(NewEvent {
+        id: "evt_owner_restart".into(),
+        aggregate_id: world.owner.as_lossless().clone(),
+        created: 20,
+        type_: "session.review.deferred.1".into(),
+        data: parse_json(&serde_json::json!({
+            "sessionID": "ses_owner", "itemID": "rvw_owner_restart", "kind": "recovery", "reason": "restart",
+            "origin": {"questionID": "qst_one"},
+            "payload": {"type": "recovery", "tools": [{"messageID": "msg_unknown", "callID": "call_write", "name": "write"}]}
+        }).to_string()).unwrap(),
+    }).await.unwrap();
+    let reviews = world
+        .sessions
+        .index_snapshot()
+        .unwrap()
+        .open_reviews_for_root(world.master.as_lossless());
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].session_id, world.owner);
+    assert!(
+        world
+            .continuity(&world.owner, before.revision.as_str())
+            .is_none()
+    );
+    assert!(world.continuity(&world.owner, None).is_none());
+    assert_eq!(world.continuity(&sibling, None).unwrap(), other);
+    let client = world
+        .runtime
+        .continuity(&before.group_id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .workers
+            .iter()
+            .find(|w| w.session_id == world.alpha)
+            .unwrap()
+            .owner_session_id
+            .as_ref(),
+        Some(&world.owner)
+    );
+    assert_eq!(
+        world
+            .sessions
+            .index_snapshot()
+            .unwrap()
+            .open_reviews_for_root(world.master.as_lossless()),
+        reviews
+    );
+    assert_eq!(world.wakes.load(Ordering::SeqCst), 0);
+}
+
+#[compio::test]
+async fn legacy_review_batch_reconciles_the_original_master_receipt_after_handoff() {
+    if isolated_owner_test() {
+        return;
+    }
+    review_batch_after_handoff(true).await;
+}
+
+#[compio::test]
+async fn pending_review_batch_stays_with_the_original_master_after_handoff() {
+    if isolated_owner_test() {
+        return;
+    }
+    review_batch_after_handoff(false).await;
+}
+
+async fn review_batch_after_handoff(legacy_promoted: bool) {
+    let world = status_world().await;
+    let next = world.fixture.session("ses_next", None, 0, false, None);
+    let service = world.runtime.coordination();
+    let group = world.continuity(&world.master, None).unwrap();
+    world.runtime.work(&world.master, &parse_json(r#"{"action":"track","workID":"archive","kind":"assignment","objective":"Check archive","acceptance":"Reopen archive"}"#).unwrap()).await.unwrap();
+    world.runtime.review_work(100).await.unwrap();
+    until(|| world.wakes.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(world.sessions.pending_list(&world.master).unwrap().len(), 1);
+    if legacy_promoted {
+        assert!(
+            world
+                .sessions
+                .promote_next_queued(&world.master, 101)
+                .await
+                .unwrap()
+        );
+    }
+    let pending = world.sessions.pending_list(&world.master).unwrap();
+    assert_eq!(pending.is_empty(), legacy_promoted);
+    service
+        .update(
+            &group.group_id,
+            c::UpdateInput {
+                revision: group.group_revision,
+                master_session_id: Some(next.clone()),
+                member_session_ids: None,
+                name: None,
+                settings: None,
+            },
+        )
+        .await
+        .unwrap();
+    if legacy_promoted {
+        let name = ycoding_store::coordination::work_name(group.group_id.as_lossless());
+        world
+            .fixture
+            .store
+            .submit(move |tx| {
+                use ycoding_store::resources::KvTable;
+                let mut row = tx
+                    .get::<KvTable>(&tuple_key(&[KeyPart::String(&name)]))?
+                    .unwrap();
+                let mut old: serde_json::Value =
+                    serde_json::from_str(&stringify_json(row.value.value())).unwrap();
+                assert_eq!(old["batch"], serde_json::json!([["archive", 1]]));
+                old.as_object_mut()
+                    .unwrap()
+                    .retain(|k, _| matches!(k.as_str(), "open" | "items" | "batch"));
+                row.value = Document::new(parse_json(&old.to_string()).unwrap())?;
+                KvTable::put(tx, &row)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    for now in [200, 300] {
+        world.runtime.review_work(now).await.unwrap();
+        assert!(
+            world.sessions.pending_list(&next).unwrap().is_empty(),
+            "existing admission belongs to this batch"
+        );
+        assert_eq!(world.sessions.pending_list(&world.master).unwrap(), pending);
+        assert_eq!(world.wakes.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(
+        world.continuity(&next, None).unwrap().outcomes[0]
+            .state
+            .as_str(),
+        Some("ready")
+    );
+}
+
+#[compio::test]
+async fn continuity_hides_unlinked_board_task_ids_from_supervisor_and_worker() {
+    if isolated_owner_test() {
+        return;
+    }
+    let world = status_world().await;
+    world.record_task("msg_unlinked", &[]).await;
+    let master = world.continuity(&world.master, None).unwrap();
+    assert_eq!(
+        master.workers[0].task_id,
+        Some(session_message::Id::new("msg_unlinked").unwrap())
+    );
+    for caller in [&world.owner, &world.alpha] {
+        let view = world.continuity(caller, None).unwrap();
+        assert_eq!(view.workers.len(), 1);
+        let worker = &view.workers[0];
+        assert_eq!(worker.session_id, world.alpha);
+        assert_eq!(worker.owner_session_id.as_ref(), Some(&world.owner));
+        assert!(worker.pending);
+        assert!(worker.note.is_none());
+        assert!(view.outcomes.is_empty() && view.decisions.is_empty());
+        assert_eq!(worker.task_id, None, "{caller:?}");
+    }
+    assert_eq!(world.wakes.load(Ordering::SeqCst), 0);
+}
+
+#[compio::test]
+async fn continuity_limits_dependencies_and_checkpoints_to_live_links_after_handoff() {
+    if isolated_owner_test() {
+        return;
+    }
+    let world = status_world().await;
+    let sibling = world
+        .fixture
+        .session("ses_sibling", Some("ses_master"), 0, false, None);
+    put(
+        &world.fixture.store,
+        task("ses_sibling", "ses_master", "running"),
+    );
+    for input in [
+        r#"{"action":"track","workID":"prepare","kind":"assignment","objective":"Prepare","acceptance":"Open artifact"}"#,
+        r#"{"action":"track","workID":"review","kind":"assignment","objective":"Review","acceptance":"Check artifact"}"#,
+    ] {
+        world
+            .runtime
+            .work(&world.master, &parse_json(input).unwrap())
+            .await
+            .unwrap();
+    }
+    world.record_task("msg_prepare", &[]).await;
+    world.record_task("msg_private", &[]).await;
+    world
+        .record_task("msg_review", &["msg_private", "msg_prepare"])
+        .await;
+    for input in [
+        r#"{"action":"link","workID":"prepare","revision":1,"taskID":"msg_prepare"}"#,
+        r#"{"action":"link","workID":"review","revision":1,"taskID":"msg_review"}"#,
+        r#"{"action":"checkpoint","workID":"prepare","revision":2,"taskID":"msg_prepare","note":"Waiting for artifact"}"#,
+    ] {
+        world
+            .runtime
+            .work(&world.master, &parse_json(input).unwrap())
+            .await
+            .unwrap();
+    }
+    let before = world.continuity(&world.owner, None).unwrap();
+    assert!(
+        world
+            .continuity(&sibling, before.revision.as_str())
+            .is_none()
+    );
+    world
+        .runtime
+        .assign(
+            &world.master,
+            coordination::runtime::AssignInput {
+                session_id: world.alpha.clone(),
+                owner_session_id: sibling.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        world
+            .continuity(&world.owner, before.revision.as_str())
+            .is_none()
+    );
+    let master = world.continuity(&world.master, None).unwrap();
+    let dependencies = |view: &c::Continuity| {
+        view.outcomes
+            .iter()
+            .find(|item| item.work_id.as_str() == Some("review"))
+            .unwrap()
+            .depends_on_task_ids
+            .clone()
+    };
+    let prepare = session_message::Id::new("msg_prepare").unwrap();
+    assert_eq!(
+        dependencies(&master),
+        [
+            session_message::Id::new("msg_private").unwrap(),
+            prepare.clone()
+        ]
+    );
+    for caller in [&sibling, &world.alpha] {
+        let view = world.continuity(caller, before.revision.as_str()).unwrap();
+        assert!(view.changed);
+        assert_eq!(view.group_revision, before.group_revision);
+        assert_eq!(view.workers[0].owner_session_id.as_ref(), Some(&sibling));
+        assert_eq!(view.workers[0].task_id.as_ref(), Some(&prepare));
+        assert_eq!(
+            view.workers[0].note.as_ref().unwrap().as_str(),
+            Some("Waiting for artifact")
+        );
+        assert_eq!(
+            dependencies(&view),
+            std::slice::from_ref(&prepare),
+            "{caller:?}"
+        );
+    }
+    world
+        .runtime
+        .coordination()
+        .pause(&master.group_id)
+        .unwrap();
+    for caller in [&sibling, &world.alpha, &world.master] {
+        assert!(world.continuity(caller, None).is_none());
+    }
+    assert_eq!(world.wakes.load(Ordering::SeqCst), 0);
+}
+
 #[compio::test]
 async fn member_status_rejects_a_stale_recorded_owner_and_unrelated_callers() {
-    if std::env::var_os("YCODING_TEST_ISOLATED_OWNER_STATUS").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "member_status_rejects_a_stale_recorded_owner_and_unrelated_callers",
-            ])
-            .env("YCODING_TEST_ISOLATED_OWNER_STATUS", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if isolated_owner_test() {
         return;
     }
     let StatusWorld {
         fixture,
         runtime,
         wakes,
+        sessions,
         ..
     } = status_world().await;
     fixture.session("ses_other", None, 0, false, None);
+    fixture.session("ses_descendant", Some("ses_alpha"), 0, false, None);
+    let client = fixture.store.client();
+    let restarted = Service::new(client.clone(), Feed::attach(&client));
+    let projection = |caller: &str| {
+        restarted
+            .continuity_for(&sessions, &sid(caller), None)
+            .unwrap()
+    };
+    assert!(projection("ses_other").is_none());
+    assert!(projection("ses_descendant").is_none());
+    let supervised = projection("ses_owner").unwrap();
+    assert_eq!(supervised.workers.len(), 1);
+    assert_eq!(supervised.workers[0].session_id, sid("ses_alpha"));
+    assert_eq!(
+        supervised.workers[0].owner_session_id,
+        Some(sid("ses_owner"))
+    );
+    let before = projection("ses_master").unwrap();
     put(&fixture.store, task("ses_owner", "ses_master", "lost"));
+    assert!(projection("ses_owner").is_none());
+    let after = projection("ses_master").unwrap();
+    assert_eq!(before.group_revision, after.group_revision);
+    assert_ne!(before.revision, after.revision);
+    assert!(after.workers[0].owner_session_id.is_none());
     let project = Project {
         runtime: Arc::new(OnceLock::from(runtime)),
     };
@@ -964,6 +1409,8 @@ async fn member_status_rejects_a_stale_recorded_owner_and_unrelated_callers() {
     assert_eq!(value["answers"], "auto");
     assert_eq!(value["execution"], "full_access");
     assert_eq!(value["defer"], true);
+    assert!(projection("ses_alpha").is_none());
+    assert!(projection("ses_master").unwrap().workers[0].stopped);
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 }
 

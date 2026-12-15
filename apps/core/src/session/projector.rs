@@ -226,6 +226,15 @@ fn fold_decoded(
             "Session event aggregate differs from sessionID",
         ));
     }
+    if matches!(
+        event.type_.as_str(),
+        Some("session.moved.1" | "session.revert.committed.1" | "session.deleted.2")
+    ) {
+        ycoding_store::resources::remove_kv(
+            tx,
+            &super::runner::project_context::layout_key(&event.aggregate_id),
+        )?;
+    }
     match event.type_.as_str() {
         Some("session.autonomy.updated.1") => {
             let mut row =

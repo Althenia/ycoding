@@ -1,5 +1,5 @@
 import { QueryClient, queryOptions, skipToken, type QueryKey } from "@tanstack/solid-query"
-import type { CoordinationBoard } from "./presentation/contracts"
+import type { CoordinationBoard, CoordinationContinuity } from "./presentation/contracts"
 import type {
   RemoteIncidentGuidance,
   RemoteIncidentGuidanceInput,
@@ -22,6 +22,7 @@ import { describeOutcome } from "./outcome"
 import { readMonitoring, type Monitoring } from "./monitoring"
 import { readSnapshot } from "./projection"
 import { readTeamChildren } from "./team-read"
+import { ProjectReadError, readProjectContinuity, type ContinuityTarget } from "./project-continuity"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
 import { reportKey, reportNeedsNewerConnector, settleUsageSection, unsupportedReportMessage, usageReportSlots, usageStageReportKey, type UsageOverview, type UsageProvider, type UsageQuota, type UsageReport, type UsageReportInput, type UsageSection, type UsageSectionName, type UsageStage, type UsageSummary } from "./ui/usage-model"
 
@@ -42,6 +43,13 @@ export const createRemoteQueryClient = () => new QueryClient({
 })
 
 const idleScope: QueryScope = { deviceID: "", generation: 0 }
+
+function projectReadError(outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string) {
+  const code = outcome.status === "failed" ? outcome.error.code : undefined
+  const clear = code !== undefined && !["timeout", "rate_limited", "service_unavailable", "internal_error", "agent_unavailable"].includes(code)
+  const retry = code === "unknown_operation" || outcome.status === "unavailable" && outcome.reason === "connection-changed"
+  return new ProjectReadError(describeOutcome(outcome, label), clear, retry)
+}
 
 export const remoteKeys = {
   root: ["remote"] as const,
@@ -68,6 +76,8 @@ export const remoteKeys = {
   fsBrowse: (scope: QueryScope, directory: string, showHidden: boolean, includeFiles: boolean) =>
     [...remoteKeys.scope(scope), "fs-browse", directory, showHidden ? "hidden" : "visible", includeFiles ? "all" : "dirs"] as const,
   coordination: (scope: QueryScope) => [...remoteKeys.scope(scope), "coordination"] as const,
+  projectContinuities: (scope: QueryScope) => [...remoteKeys.scope(scope), "project-continuity"] as const,
+  projectContinuity: (scope: QueryScope, target: ContinuityTarget) => [...remoteKeys.projectContinuities(scope), target.id, target.master.sessionID, target.revision, target.active] as const,
   swarmBoard: (scope: QueryScope, masterSessionID: string, groupID: string) => [...remoteKeys.scope(scope), "swarm-board", masterSessionID, groupID] as const,
   projectCandidates: (scope: QueryScope, search: string) => [...remoteKeys.scope(scope), "project-candidates", search] as const,
   childSnapshot: (scope: QueryScope, sessionID: string, revision: number) => [...remoteKeys.scope(scope), "child-snapshot", sessionID, revision] as const,
@@ -717,16 +727,16 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       retry: false,
       queryFn: async (): Promise<CoordinationOverview> => {
         const listed = await link.request(current, "coordination.list", { timeoutMs: 10_000 })
-        if (listed.status !== "ok") throw new Error(describeOutcome(listed, "Projects"))
+        if (listed.status !== "ok") throw projectReadError(listed, "Projects")
         const summaries = readProjects(listed.value)
         if (summaries === undefined) throw unreadable
         const groups: ProjectBundle[] = []
         for (let start = 0; start < summaries.length; start += 3) {
           groups.push(...await Promise.all(summaries.slice(start, start + 3).map(async (summary) => {
             const outcome = await link.request(current, "coordination.get", { input: { groupID: summary.id }, timeoutMs: 10_000 })
-            if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Projects"))
+            if (outcome.status !== "ok") throw projectReadError(outcome, "Projects")
             const detail = readProject(outcome.value)
-            if (detail === undefined) throw unreadable
+            if (detail === undefined || detail.id !== summary.id) throw unreadable
             return { summary, detail }
           })))
         }
@@ -737,6 +747,23 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   }
 
   const refreshCoordination = (scope: QueryScope) => refetchFresh([remoteKeys.coordination(scope)])
+
+  const projectContinuity = (scope: QueryScope | undefined, enabled: boolean, target: ContinuityTarget) => {
+    const current = scope ?? idleScope
+    return queryOptions<CoordinationContinuity>({
+      queryKey: remoteKeys.projectContinuity(current, target),
+      enabled: scope !== undefined && enabled ? (query) => !(query.state.error instanceof ProjectReadError && query.state.error.requiresRetry) : false,
+      retry: false,
+      refetchOnMount: "always",
+      queryFn: async ({ signal }) => {
+        const outcome = await link.request(current, "coordination.continuity", { input: { groupID: target.id }, timeoutMs: 10_000, signal })
+        if (outcome.status !== "ok") throw projectReadError(outcome, "Project publication")
+        const snapshot = readProjectContinuity(outcome.value, target)
+        if (snapshot === undefined) throw new ProjectReadError("Project publication is unreadable or belongs to a different Project revision. Refresh Projects to confirm the current Master and Project state.", true)
+        return snapshot
+      },
+    })
+  }
 
   const swarmBoard = (scope: QueryScope | undefined, enabled: boolean, masterSessionID: string, groupID: string) => {
     const current = scope ?? idleScope
@@ -860,7 +887,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   }
 
   return {
-    coordination, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
+    coordination, projectContinuity, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
     usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, releaseUsageDashboard, loadUsageDashboard, refreshUsage, retryUsageReport,
     incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
     monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces, browseDirectory, openWorkspace,

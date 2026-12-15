@@ -12,6 +12,7 @@ mod ingress;
 mod max_steps;
 pub(crate) mod messages;
 mod notifier;
+pub(super) mod project_context;
 mod publication;
 mod publisher;
 pub mod react;
@@ -264,6 +265,7 @@ struct Tracked {
     begin: provider_request::Begin,
     pending: provider_request::Pending,
     continuation: ContinuationPlan,
+    project: Option<project_context::Fence>,
 }
 #[derive(Clone)]
 struct ContinuationPlan {
@@ -2739,18 +2741,38 @@ impl Local {
             let provider = prepared.model.provider.0.clone();
             let model = text(&selection.id);
             let replay_state = stateless(&prepared);
-            let (accounts, states) = local
+            let project_scope = ceiling
+                .project
+                .zip(local.0.instructions.as_ref())
+                .filter(|(project, context)| {
+                    local.0.standalone.is_none()
+                        && !services
+                            .analysis
+                            .as_ref()
+                            .is_some_and(|analysis| analysis.contains(&session.id))
+                        && (session.parent_id.is_none()
+                            || project.role == crate::coordination::Role::Supervisor)
+                        && project_context::permitted(context, &session, agent)
+                })
+                .map(|(project, context)| (project, context.coordination.clone()));
+            let (accounts, states, mut project) = local
                 .read_session(&session.id, move |store, id| {
+                    let project = match project_scope {
+                        Some((role, coordination)) => {
+                            project_context::Package::load(&coordination, store, id, role)?
+                        }
+                        None => None,
+                    };
                     let accounts = match &account {
                         Some(digest) => store.provider_accounts(id, digest)?,
                         None => Default::default(),
                     };
-                    let states = if replay_state {
+                    let states = if replay_state && project.is_none() {
                         store.provider_states(id, &provider, &model, &accounts)?
                     } else {
                         Default::default()
                     };
-                    Ok((accounts, states))
+                    Ok((accounts, states, project))
                 })
                 .await?;
             let replay = messages::Replay {
@@ -2990,6 +3012,16 @@ impl Local {
                 .or(prepared.model.defaults.output_limit);
             let context_window = context_pressure::effective_input_window(&resolved.info);
             let input_limit = context_window - services.compaction.context_safety_margin_tokens;
+            if let Some(package) = &mut project {
+                package.insert(
+                    &mut prepared,
+                    after.unwrap_or(0),
+                    covered,
+                    &sequences,
+                    |id| recall_slots.get(id).map(|(selection, _)| selection.after),
+                    input_limit,
+                );
+            }
             let mut local_skills = std::collections::BTreeSet::new();
             if session.parent_id.is_some() && (!recall_slots.is_empty() || new_recall.is_some()) {
                 let visible = prepared
@@ -3302,6 +3334,14 @@ impl Local {
             if overflow == Some(Overflow::Pending) {
                 overflow = Some(Overflow::Used);
             }
+            let project = match project {
+                Some(package) => {
+                    package
+                        .record(&services.store, &session.id, services.clock.now())
+                        .await?
+                }
+                None => None,
+            };
             if let Some((user, selection, recordings, now, opportunity)) = recall_record {
                 super::activation::record_recall_selection(
                     &services.store,
@@ -3492,6 +3532,7 @@ impl Local {
             }
             let eligible = direct_responses
                 && !recalled
+                && project.is_none()
                 && !history_had_skills
                 && route.current.is_none()
                 && account_identity.is_some()
@@ -3564,7 +3605,7 @@ impl Local {
                     .field("sessionKey", cache.wire_key.as_str())
                     .field("fingerprint", ws_fingerprint.as_str())
                     .field("messageBoundary", &(prepared.messages.len() as f64))
-                    .field("fullReplay", &(recovery || recalled))
+                    .field("fullReplay", &(recovery || recalled || project.is_some()))
                     .finish();
                 with_provider_field(
                     &mut prepared.provider_options,
@@ -3655,6 +3696,7 @@ impl Local {
                 },
                 begin,
                 continuation: continuation_plan,
+                project,
             };
             let mut work = Work::new(
                 assistant.clone(),
@@ -3729,6 +3771,8 @@ impl Local {
                 work.queue.clone(),
             );
             publisher.reject_local_tools = recovery;
+            publisher.scoped_context =
+                tracked.project.is_some() || (session.parent_id.is_some() && recalled);
             if replay_opportunity {
                 use ycoding_store::analytics::operations::recall::Opportunity;
 
@@ -4379,6 +4423,7 @@ impl Local {
                         publisher.queue.clone(),
                     );
                     replacement.reject_local_tools = reject_local_tools;
+                    replacement.scoped_context = publisher.scoped_context;
                     *publisher = Arc::new(replacement);
                 }
             }
@@ -4440,7 +4485,7 @@ impl Local {
         consumption: &mut Consumption<'_>,
     ) -> Result<(), AttemptError> {
         let services = &self.0.services;
-        let (request_id, model) = work
+        let (request_id, model, project) = work
             .recording
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -4449,6 +4494,7 @@ impl Local {
                 (
                     recording.tracked.pending.id.clone(),
                     recording.tracked.begin.model.clone(),
+                    recording.tracked.project.clone(),
                 )
             })
             .ok_or_else(|| {
@@ -4498,6 +4544,9 @@ impl Local {
             outcome: super::generation_meter::Outcome::Cancelled,
         };
         let result = async {
+            if let Some(fence) = project {
+                fence.check(self, &publisher.session).await.map_err(AttemptError::Local)?;
+            }
             if let Some((_, dispatched)) = work
                 .model_fallback
                 .lock()
@@ -4739,6 +4788,7 @@ impl Local {
                             })),
                         };
                         let mut measurement = ToolMeasurement::new();
+                        let continuity_read = project_context::is_read(&call);
                         let invocation = tools
                             .invoke(
                                 call.name.as_str().ok_or_else(|| {
@@ -4791,9 +4841,18 @@ impl Local {
                                     )
                                     .await;
                                 }
-                                let output = settlement.output.ok_or_else(|| {
+                                let mut output = settlement.output.ok_or_else(|| {
                                     error("tool.execution", "Tool result has no output")
                                 })?;
+                                let result = if continuity_read {
+                                    let JsonValue::Object(fields) = &output.structured else {
+                                        return Err(error("project.context", "Invalid Project continuity response"));
+                                    };
+                                    output = project_context::read_receipt(fields);
+                                    Some(output.result().to_json())
+                                } else {
+                                    invocations.is_none().then(|| settlement.result.to_json())
+                                };
                                 let structured = match output.structured {
                                     JsonValue::Object(structured) => structured,
                                     value => {
@@ -4802,8 +4861,6 @@ impl Local {
                                         wrapped
                                     }
                                 };
-                                let result =
-                                    invocations.is_none().then(|| settlement.result.to_json());
                                 let structured = match invocations {
                                     Some(invocations) => {
                                         invocations.finish(structured, clock.now()).await?

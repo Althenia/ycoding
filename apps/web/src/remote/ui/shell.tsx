@@ -364,6 +364,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     openSession(sessionID)
   }
   const projects = createProjectsData(() => true, openSession)
+  const openProjectHome = (groupID: string | undefined, replace = false) => {
+    const current = state().activeSessionID
+    if (current !== undefined && !conversationHidden() && state().history !== undefined) rememberReader(current, atelier.view())
+    const deviceID = state().activeDeviceID
+    void navigate({ to: "/remote/projects", search: groupID === undefined ? {} : { group_id: groupID, device_id: deviceID }, replace })
+  }
   const swarm = createSwarmExecution(() => state().team?.rootID, () => projectOf(projects.groups(), state().team?.rootID ?? state().activeSessionID ?? "")?.detail)
   const sessionProject = (id: string) => {
     const project = projects.ready() ? projectOf(projects.groups(), id) : undefined
@@ -415,6 +421,12 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const [activation, setActivation] = createSignal(0)
   const ownsUsageRoute = () => usageDevice() === undefined || usageDevice() === usageLanded()
   const usageActive = () => view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()
+  const projectID = () => {
+    const groupID = search().group_id
+    return view() === "/remote/projects" && typeof groupID === "string" ? groupID : undefined
+  }
+  const projectDevice = () => projectID() === undefined ? undefined : search().device_id
+  const projectsActive = () => view() === "/remote/projects" && routeError() === undefined && (projectID() === undefined || isAlertDeviceID(projectDevice()) && projectDevice() === state().activeDeviceID)
   const landOnMachine = (deviceID: string, landing: string, copy: { readonly unavailable: string; readonly offline: string }) => {
     const device = state().devices.find((item) => item.id === deviceID)
     if ((device?.status !== "active" || !device.online) && deviceID !== state().activeDeviceID && reread !== landing) {
@@ -430,6 +442,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   createEffect(() => {
     const target = requested()
     const usage = usageDevice()
+    const groupID = projectID()
+    const projectMachine = projectDevice()
     const attempt = activation()
     setRouteError(undefined)
     if (usage !== undefined) {
@@ -440,6 +454,16 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       return
     }
     setUsageLanded(undefined)
+    if (groupID !== undefined) {
+      if (!/^cgrp_[A-Za-z0-9_-]{1,91}$/.test(groupID) || !isAlertDeviceID(projectMachine)) {
+        setRouteError("The Project link is invalid. Select a Project from Projects.")
+      } else if (state().owner !== undefined && state().activeDeviceID !== projectMachine) {
+        landOnMachine(projectMachine, JSON.stringify([projectMachine, groupID, attempt]), {
+          unavailable: "The machine for this Project is unavailable to this account.", offline: "The machine for this Project is offline. Reconnect it to open the Project.",
+        })
+      }
+      return
+    }
     if (target === undefined) {
       if (view() === "/remote/session" && search().session_id !== undefined) setRouteError("The Session link is invalid. Select a Session from Sessions.")
       return
@@ -696,7 +720,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                       <ProjectFreshness data={projects} />
                     </div>
                     <div class="project-actions project-heading__actions" role="group" aria-label="Project actions">
-                      <Link to="/remote/projects" class="button button--ghost button--icon" ariaLabel="Projects" data-tooltip="Projects"><Icon name="sessions" size={16} /></Link>
+                      <button type="button" class="button button--ghost" onClick={() => openProjectHome(context().detail.id)}><Icon name="sessions" size={16} />Project home</button>
                       <Show when={!master()}><button type="button" class="button button--ghost button--icon" aria-label="Back to project chat" data-tooltip="Back to project chat" onClick={() => openSession(context().detail.master.sessionID)}><Icon name="arrow-left" size={16} /></button></Show>
                       <button type="button" class="button button--ghost button--icon" aria-label="Session companion" data-tooltip="Session companion" onClick={() => { closeProjectContext(); openTeam() }}><Icon name="panel-left" size={16} /></button>
                       <button type="button" class="button button--ghost button--icon project-heading__refresh" aria-label="Refresh project" data-tooltip="Refresh project" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={16} /></button>
@@ -759,7 +783,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                       onSelectSession={openSession}
                     />
                   </RoutePanel>
-                  <RoutePanel active={view() === "/remote/projects"}><ProjectsPage data={projects} phoneLayout={phoneLayout()} /></RoutePanel>
+                  <RoutePanel active={view() === "/remote/projects" && !projectsActive()}><Show when={routeError()} fallback={<LoadingPlaceholder kind="screen" label="Finding the Project’s machine…" />}><p class="notice-strip" role="alert">{routeError()} <Link to="/remote/projects">Back to Projects</Link></p></Show></RoutePanel>
+                  <RoutePanel active={projectsActive()}><ProjectsPage data={projects} phoneLayout={phoneLayout()} active={projectsActive()} projectID={projectID()} onSelectProject={openProjectHome} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/workspaces"}><WorkspacesPage phoneLayout={phoneLayout()} onNewChat={openWorkspaceNewSession} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/usage" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
                   <RoutePanel active={usageActive()}><UsagePage active={usageActive()} /></RoutePanel>
@@ -778,7 +803,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               <TodoPanel todos={state().todos} />
             </Show>
             <Show when={selected()}>
-                <RoutePanel active={!managedChild() && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
+                <RoutePanel active={!managedChild() && view() !== "/remote/projects" && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
                   footer={<StatusFooterTail context={false} onUsage={openUsagePage} onTeam={openTeam} teamExpanded={teamOpen() && !teamClosing()} />}
                   glow={composerHostsFooter() && !conversationHidden()}
                   registerPaletteModel={registerPaletteModel}
@@ -812,7 +837,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
         </SharedWorkspaceFrame>
         <Show when={projectContext() ? projectSheet() : undefined} keyed>{(generation) => <Show when={projectContext()}>{(context) => <Modal class="overlay--sheet project-sheet" label={context().detail.name} returnFocus={projectContextTrigger!} onClose={() => { if (projectSheet() === generation) setProjectSheet(undefined) }}><div class="project-sheet__phone-details">
           <div class="project-context"><strong>{context().role === "master" ? "Master" : "Member"} of {context().detail.name}</strong><span class="project-meta">Master: {context().detail.master.title}</span><ProjectStatus data={projects} project={context().detail} /><ProjectFreshness data={projects} /><Show when={!context().detail.active}><span class="project-meta">Send a message in the Master chat to resume.</span></Show></div>
-          <div class="project-sheet__actions"><Link to="/remote/projects" class="button button--secondary button--icon" ariaLabel="Projects" data-tooltip="Projects" onClick={() => setProjectSheet(undefined)}><Icon name="sessions" size={18} /></Link><button type="button" class="button button--secondary button--icon" aria-label="Session companion" data-tooltip="Session companion" onClick={() => { setProjectSheet(undefined); openTeam() }}><Icon name="panel-left" size={18} /></button><button type="button" class="button button--secondary button--icon" aria-label="Refresh project" data-tooltip="Refresh project" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={18} /></button><Show when={context().role !== "master"}><button type="button" class="button button--secondary button--icon" aria-label="Back to project chat" data-tooltip="Back to project chat" onClick={() => { setProjectSheet(undefined); openSession(context().detail.master.sessionID) }}><Icon name="arrow-left" size={18} /></button></Show></div>
+          <div class="project-sheet__actions"><button type="button" class="button button--secondary button--small" onClick={() => { setProjectSheet(undefined); openProjectHome(context().detail.id) }}><Icon name="sessions" size={18} />Project home</button><button type="button" class="button button--secondary button--icon" aria-label="Session companion" data-tooltip="Session companion" onClick={() => { setProjectSheet(undefined); openTeam() }}><Icon name="panel-left" size={18} /></button><button type="button" class="button button--secondary button--icon" aria-label="Refresh project" data-tooltip="Refresh project" disabled={projects.query().isFetching} onClick={projects.refresh}><Icon name="refresh" size={18} /></button><Show when={context().role !== "master"}><button type="button" class="button button--secondary button--icon" aria-label="Back to project chat" data-tooltip="Back to project chat" onClick={() => { setProjectSheet(undefined); openSession(context().detail.master.sessionID) }}><Icon name="arrow-left" size={18} /></button></Show></div>
         </div><ProjectPanel data={projects} project={context().detail} onManage={() => {
           setProjectSheet(undefined)
           return projectContextTrigger!

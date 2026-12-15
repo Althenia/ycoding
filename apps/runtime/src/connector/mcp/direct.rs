@@ -883,6 +883,12 @@ mod tests {
                 "browser relay must not expose direct-only tool {expected}"
             );
         }
+        assert!(
+            catalog::direct_specs()
+                .iter()
+                .chain(catalog::specs())
+                .all(|spec| spec.tool.operation != Some("coordination.memberExecution"))
+        );
         for excluded in [
             "dots_allow",
             "dots_set",

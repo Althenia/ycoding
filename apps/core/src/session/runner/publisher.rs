@@ -112,6 +112,7 @@ pub struct Publisher {
     tools: BTreeMap<LosslessString, Tool>,
     pub(super) waits: Vec<llm::ToolCall>,
     pub captures: Vec<Capture>,
+    pub(super) scoped_context: bool,
     pub settlement: Option<llm::Finish>,
     pub evidence: bool,
     pub assistant_text: bool,
@@ -146,6 +147,7 @@ impl Publisher {
             tools: BTreeMap::new(),
             waits: Vec::new(),
             captures: Vec::new(),
+            scoped_context: false,
             settlement: None,
             evidence: false,
             assistant_text: false,
@@ -788,7 +790,12 @@ impl Publisher {
         kind: &'static str,
     ) -> Option<JsonObject> {
         let raw = raw_state(&self.metadata_key, metadata)?;
-        if let Some(item) = raw.get(&OPAQUE_COMPACTION_ITEM.into()) {
+        if self.scoped_context && kind == "reasoning" && self.metadata_key == "openai" {
+            return None;
+        }
+        if !self.scoped_context
+            && let Some(item) = raw.get(&OPAQUE_COMPACTION_ITEM.into())
+        {
             self.captures.push(Capture {
                 message: self.assistant.clone(),
                 ordinal,

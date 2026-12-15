@@ -918,7 +918,12 @@ impl Desktop {
                 owner.is_some()
                     || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting)
             });
-        if dot.is_none() && parent.is_none() {
+        let project = state
+            .project_home
+            .conversation
+            .as_ref()
+            .filter(|_| dot.is_none());
+        if dot.is_none() && parent.is_none() && project.is_none() {
             return None;
         }
         let mut strip = div()
@@ -928,6 +933,17 @@ impl Desktop {
             .gap_2()
             .h(px(36.))
             .child(div().flex_1());
+        if let Some(group) = project {
+            strip = strip.child(text_action(
+                self.button(
+                    "return-to-project-home",
+                    "Back to Project home",
+                    None,
+                    Action::Intent(Intent::SelectProject(group.clone())),
+                ),
+                palette,
+            ));
+        }
         if let Some(dot) = dot {
             let status = dot
                 .thread

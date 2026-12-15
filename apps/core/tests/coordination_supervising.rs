@@ -1,5 +1,9 @@
 #[path = "session_support/deferred.rs"]
 mod deferred;
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "filesystem_fixture.rs"]
+mod filesystem;
 use std::{
     ops::Bound,
     sync::{
@@ -528,6 +532,233 @@ async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfin
             .contains(&ycoding_schema::LosslessString::from("ses_root")),
         "settled shell notice still owes ancestors: {work:?}"
     );
+}
+
+#[cfg(unix)]
+async fn project_member_switch_uses_the_authorized_cli_catalog_and_rechecks_policy(
+    store: &Store,
+    coordination: &Service,
+    execution: &'static Execution,
+    wakes: &AtomicUsize,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::{
+        process::guardrails::{Guardrails, Limits, Settings},
+        resources::{
+            agent, attachment_store, catalog::Catalog, credential, domain_state::DomainState, model,
+        },
+        session::{autonomy, runner::AntigravityHost},
+        tools::{
+            builtin::antigravity::CatalogSource,
+            context::policy::LeafPolicy,
+            policy::{Authority, Publisher, permissions::Permissions},
+        },
+    };
+    use ycoding_schema::{Nullable, model as schema};
+
+    let before = wakes.load(Ordering::SeqCst);
+    for id in ["ses_switch_master", "ses_cold", "ses_ready"] {
+        put_session(&store.client(), row(id, None));
+    }
+    let master = sid("ses_switch_master");
+    let member = sid("ses_cold");
+    let group = coordination
+        .create(c::CreateInput {
+            name: "Switch".into(),
+            master_session_id: master.clone(),
+            member_session_ids: vec![member.clone(), sid("ses_ready")],
+        })
+        .await
+        .unwrap();
+    coordination.activate(&group.id).unwrap();
+    let sessions = SessionStore::new(store.client());
+    let directory = filesystem::Fixture::new();
+    let executable = directory.write("agy", include_str!("fixtures/antigravity/acp.sh"));
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let allowed = rules(r#"[{"action":"*","resource":"*","effect":"allow"}]"#);
+    let authority = Authority {
+        store: store.client(),
+        agents: Arc::new(move |_| Some(("build".into(), allowed.clone()))),
+    };
+    let publish: Publisher = Arc::new(|_| Ok(()));
+    let permissions = Permissions::new(
+        authority.clone(),
+        ycoding_schema::project_id::ProjectId::new("prj_u5").unwrap(),
+        publish.clone(),
+    );
+    let guardrails = Guardrails::new(
+        authority,
+        Settings {
+            workdir: "/synthetic".into(),
+            custom: Arc::new(Vec::new),
+            enabled: false,
+            limits: Limits::default(),
+        },
+        publish,
+    );
+    let host = AntigravityHost::new(
+        CatalogSource::new(Some(executable.clone()), Some(directory.0.clone())),
+        Some(executable),
+        LeafPolicy {
+            permissions,
+            guardrails,
+        },
+        autonomy::Service::new(store.client()),
+    );
+    let models = Arc::new(model::Resolver::new(Catalog::new(vec![])));
+    let resolver = orchestration::Preflight::new(
+        sessions.clone(),
+        DomainState::new(agent::Service::new(vec![agent::empty("build".into())])),
+        models.clone(),
+        credential::Service::new(store.client()),
+    )
+    .with_antigravity(host)
+    .model_switch(
+        Default::default(),
+        Arc::new(attachment_store::Store::new(directory.0.join("attachments")).unwrap()),
+    );
+    let runtime = Runtime::new(Options {
+        coordination: coordination.clone(),
+        sessions: sessions.clone(),
+        execution,
+        decisions: Arc::new(Controls),
+        jobs: execution.jobs().clone(),
+        validate_model: Arc::new({
+            let resolver = resolver.clone();
+            let sessions = sessions.clone();
+            move |id, model| {
+                let resolver = resolver.clone();
+                let session = sessions.get(&id).unwrap().unwrap();
+                Box::pin(async move {
+                    resolver
+                        .validate_antigravity(&session, &model)
+                        .await
+                        .map_err(|err| coordination::Error::refused(err.to_string()))
+                })
+            }
+        }),
+        model_services: Arc::new(move |_| {
+            let resolver = resolver.clone();
+            Box::pin(async move {
+                Ok(coordination::runtime::ModelServices {
+                    resolver,
+                    lease: Arc::new(()),
+                    is_current: Arc::new(|| true),
+                })
+            })
+        }),
+        creator: None,
+    });
+    let target = schema::Ref::decode(
+        &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    let selection = coordination::runtime::ModelInput {
+        session_id: member.clone(),
+        expected_model: Nullable::Null,
+        model: target.clone(),
+    };
+    let launches = directory.0.join("launches");
+    let mut denied = Catalog::new(vec![]);
+    denied.set_disabled(&target.provider_id, true);
+    let mut disabled = Catalog::new(vec![]);
+    disabled
+        .configure(&[parse_json(
+            r#"{"providers":{"antigravity":{"models":{"gemini-4-neon":{"disabled":true}}}}}"#,
+        )
+        .unwrap()])
+        .unwrap();
+    for catalog in [denied, disabled.clone()] {
+        models.replace(catalog).unwrap();
+        assert!(
+            Box::pin(runtime.set_model(&master, selection.clone()))
+                .await
+                .is_err()
+        );
+        assert!(!launches.exists());
+    }
+    models.replace(Catalog::new(vec![])).unwrap();
+    let result = Box::pin(runtime.set_model(&master, selection.clone()))
+        .await
+        .unwrap();
+    assert_eq!(result.model, Nullable::Value(target.clone()));
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        2
+    );
+    assert!(
+        Box::pin(runtime.set_model(&master, selection.clone()))
+            .await
+            .is_err()
+    );
+    let mut next = selection;
+    next.expected_model = Nullable::Value(target.clone());
+    for (id, variant) in [
+        ("unlisted", Some("low")),
+        ("gemini-4-neon", Some("medium")),
+        ("gemini-4-neon", None),
+    ] {
+        next.model.id = id.into();
+        next.model.variant = variant.map(Into::into);
+        assert!(
+            Box::pin(runtime.set_model(&master, next.clone()))
+                .await
+                .is_err()
+        );
+    }
+    next.model.variant = Some("high".into());
+    let send = || coordination::runtime::SendInput {
+        session_id: member.clone(),
+        text: "Work".into(),
+        delivery: None,
+        message_id: None,
+        model: Some(next.model.clone()),
+    };
+    models.replace(disabled).unwrap();
+    assert!(
+        Box::pin(runtime.set_model(&master, next.clone()))
+            .await
+            .is_err()
+    );
+    assert!(Box::pin(runtime.send(&master, send())).await.is_err());
+    assert!(sessions.pending_list(&member).unwrap().is_empty());
+    assert_eq!(
+        sessions.get(&member).unwrap().unwrap().model,
+        Some(target.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        2
+    );
+    models.replace(Catalog::new(vec![])).unwrap();
+    let ready = coordination::runtime::ModelInput {
+        session_id: sid("ses_ready"),
+        expected_model: Nullable::Null,
+        model: target.clone(),
+    };
+    let result = Box::pin(runtime.set_model(&master, ready)).await.unwrap();
+    assert_eq!(result.model, Nullable::Value(target));
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        3
+    );
+    assert_eq!(wakes.load(Ordering::SeqCst), before);
+    let admitted = Box::pin(runtime.send(&master, send())).await.unwrap();
+    assert_eq!(
+        &sessions.pending_list(&member).unwrap()[0].id,
+        admitted.message_id.as_lossless()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&launches).unwrap().lines().count(),
+        3
+    );
+    Box::pin(runtime.interrupt(
+        &master,
+        coordination::runtime::InterruptInput { session_id: member },
+    ))
+    .await
+    .unwrap();
 }
 
 #[compio::test]
@@ -1200,6 +1431,16 @@ async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
         &root,
         &group.id,
     ))
+    .await;
+    #[cfg(unix)]
+    Box::pin(
+        project_member_switch_uses_the_authorized_cli_catalog_and_rechecks_policy(
+            &store,
+            &coordination,
+            execution,
+            &wakes,
+        ),
+    )
     .await;
     execution.shutdown().await.unwrap();
     let _ = wakes;

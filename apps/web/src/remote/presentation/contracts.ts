@@ -49,6 +49,49 @@ export type InteractionGeneration = string
 
 export type CoordinationTaskResult = { messageID?: string; summary?: string }
 
+export type CoordinationOutcome = {
+  workID: string
+  kind: string
+  objective: string
+  acceptance: string
+  priority: number
+  revision: number
+  state: string
+  occurrence: number
+  taskID?: string
+  sessionID?: string
+  ownerSessionID?: string
+  evidence?: string
+  nextDueAt?: number
+  dependsOnTaskIDs: readonly string[]
+}
+
+export type CoordinationWorker = {
+  sessionID: string
+  ownerSessionID?: string
+  state: string
+  taskID?: string
+  pending: boolean
+  uncertain: boolean
+  stopped: boolean
+  note?: string
+}
+
+export type CoordinationDecision = { key: string; value: string; revision: number; workID?: string; supersedes?: number }
+
+export type CoordinationContinuity = {
+  groupID: string
+  masterSessionID: string
+  groupRevision: number
+  revision: string
+  active: boolean
+  changed: boolean
+  truncated: boolean
+  outcomes: readonly CoordinationOutcome[]
+  workers: readonly CoordinationWorker[]
+  decisions: readonly CoordinationDecision[]
+}
+
 export type CoordinationBoardHandoff = { sessionID: string; fromSessionID?: string; toSessionID?: string; time: number }
 
 export type InteractionPlatform = "chrome" | "macos"

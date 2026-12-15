@@ -177,6 +177,170 @@ fn projects_state() -> ui::State {
 }
 
 #[gpui::test]
+fn project_home_reads_in_outcome_order_at_the_native_width_floor(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state: projects_state(),
+        actions: output,
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(600.)));
+    let home = cx.debug_bounds("project-detail-cgrp_example").unwrap();
+    let sections = [
+        "project-home-outcome",
+        "project-home-next",
+        "project-home-inbox",
+        "project-home-priorities",
+        "project-home-responsibilities",
+        "project-home-results",
+        "project-home-provenance",
+    ];
+    let mut bottom = home.top();
+    for section in sections {
+        let bounds = cx
+            .debug_bounds(section)
+            .unwrap_or_else(|| panic!("Missing Project home section: {section}"));
+        assert!(
+            bounds.top() >= bottom,
+            "{section} overlaps the preceding section"
+        );
+        assert!(bounds.left() >= home.left() && bounds.right() <= home.right());
+        bottom = bounds.bottom();
+    }
+    assert!(cx.debug_bounds("project-section-Tasks").is_none());
+    assert!(actions.borrow().is_empty(), "rendering is not an action");
+}
+
+#[gpui::test]
+fn project_home_opens_its_master_conversation_only_on_activation(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let state = projects_state();
+    let ui::Read::Ready(projects) = &state.projects else {
+        unreachable!()
+    };
+    let target = ycoding_desktop::project_home::Target::for_group(&state, &projects.value[0], 5);
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(600.)));
+    assert!(actions.borrow().is_empty());
+    let conversation = cx
+        .debug_bounds("project-conversation-ses_master")
+        .expect("named Project conversation entry");
+    cx.simulate_click(conversation.center(), Default::default());
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[Intent::OpenProjectConversation(target)]
+    );
+}
+
+#[gpui::test]
+fn project_home_reconnect_preserves_inbox_geometry_without_active_navigation(
+    cx: &mut TestAppContext,
+) {
+    use ycoding_desktop::project_home::{Observation, Projection, Target};
+    let mut state = projects_state();
+    let ui::Read::Ready(projects) = &state.projects else {
+        unreachable!()
+    };
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/project-home.json")).unwrap();
+    state.project_home.projection = Some(Projection {
+        target: Target::for_group(&state, &projects.value[0], 5),
+        refreshing: false,
+        brief: Observation::default(),
+        inbox: Observation {
+            value: Some(ycoding_client::project::inbox(&fixture["detail"])),
+            error: None,
+        },
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (root, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    let inbox = cx.debug_bounds("project-inbox-open-0").unwrap();
+    let conversation = cx.debug_bounds("project-conversation-ses_master").unwrap();
+    cx.simulate_click(conversation.center(), Default::default());
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Intent::OpenProjectConversation(_)]
+    ));
+    actions.borrow_mut().clear();
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Intent::OpenProjectConversation(_)]
+    ));
+    actions.borrow_mut().clear();
+    let focused = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("conversation focus");
+    cx.update(|_, cx| {
+        root.update(cx, |workspace, cx| {
+            workspace.state.connection.phase = ui::ConnectionPhase::Reconnecting;
+            workspace.state.connection.generation += 1;
+            cx.notify();
+        })
+    });
+    assert_eq!(cx.debug_bounds("project-inbox-open-0"), Some(inbox));
+    assert_eq!(
+        cx.debug_bounds("project-conversation-ses_master"),
+        Some(conversation)
+    );
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(focused));
+    cx.simulate_keystrokes("enter");
+    cx.simulate_click(inbox.center(), Default::default());
+    assert!(actions.borrow().is_empty());
+    cx.update(|_, cx| {
+        root.update(cx, |workspace, cx| {
+            workspace.state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 6,
+                version: "new".into(),
+                pid: 1,
+            };
+            if let ui::Read::Ready(projects) = &mut workspace.state.projects {
+                projects.revision = 6;
+            }
+            cx.notify();
+        })
+    });
+    cx.simulate_click(inbox.center(), Default::default());
+    assert!(
+        actions.borrow().is_empty(),
+        "prior inbox is not actionable on the new revision"
+    );
+    cx.update(|_, cx| {
+        root.update(cx, |workspace, cx| {
+            let ui::Read::Ready(projects) = &workspace.state.projects else {
+                unreachable!()
+            };
+            let target = Target::for_group(&workspace.state, &projects.value[0], 6);
+            workspace
+                .state
+                .project_home
+                .projection
+                .as_mut()
+                .unwrap()
+                .target = target;
+            cx.notify();
+        })
+    });
+    cx.simulate_click(inbox.center(), Default::default());
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[Intent::SelectSession {
+            revision: 6,
+            session_id: "ses_relay".into()
+        }]
+    );
+}
+
+#[gpui::test]
 fn project_board_sections_collapse_independently(cx: &mut TestAppContext) {
     let mut state = projects_state();
     state.project_board = Some(ui::ProjectBoardRead {
@@ -213,6 +377,8 @@ fn project_delete_dispatches_the_confirmed_intent_for_that_project(cx: &mut Test
         state,
         actions: output,
     });
+    let sessions = cx.debug_bounds("project-sessions-cgrp_example").unwrap();
+    cx.simulate_click(sessions.center(), Default::default());
     let delete = cx.debug_bounds("project-delete-cgrp_example").unwrap();
     cx.simulate_click(delete.center(), Default::default());
     assert_eq!(
@@ -502,6 +668,9 @@ fn projects_list_selects_a_project_into_the_detail_pane_by_click_and_arrow_keys(
         detail.left() > list.right(),
         "the detail pane sits beside the list"
     );
+    assert!(cx.debug_bounds("project-roster-ses_master").is_none());
+    let sessions = cx.debug_bounds("project-sessions-cgrp_example").unwrap();
+    cx.simulate_click(sessions.center(), Default::default());
     assert!(cx.debug_bounds("project-roster-ses_master").is_some());
     assert!(cx.debug_bounds("project-roster-ses_member").is_some());
     assert!(cx.debug_bounds("project-detail-cgrp_docs").is_none());
@@ -510,19 +679,30 @@ fn projects_list_selects_a_project_into_the_detail_pane_by_click_and_arrow_keys(
     cx.simulate_click(docs.center(), Default::default());
     assert!(cx.debug_bounds("project-detail-cgrp_docs").is_some());
     assert!(cx.debug_bounds("project-detail-cgrp_example").is_none());
-    assert!(cx.debug_bounds("project-roster-ses_docs").is_some());
+    assert!(cx.debug_bounds("project-roster-ses_docs").is_none());
 
     cx.simulate_keystrokes("up");
     assert!(cx.debug_bounds("project-detail-cgrp_example").is_some());
     cx.simulate_keystrokes("down");
     assert!(cx.debug_bounds("project-detail-cgrp_docs").is_some());
-    assert!(actions.borrow().is_empty(), "selection reads nothing");
+    assert_eq!(
+        actions.borrow().as_slice(),
+        &[
+            Intent::SelectProject("cgrp_docs".into()),
+            Intent::SelectProject("cgrp_example".into()),
+            Intent::SelectProject("cgrp_docs".into()),
+        ],
+        "selection only requests a Project read"
+    );
+    let sessions = cx.debug_bounds("project-sessions-cgrp_docs").unwrap();
+    cx.simulate_click(sessions.center(), Default::default());
+    assert!(cx.debug_bounds("project-roster-ses_docs").is_some());
     let open = cx
         .debug_bounds("project-open-ses_docs")
         .expect("Open Session control");
     cx.simulate_click(open.center(), Default::default());
     assert_eq!(
-        actions.borrow().as_slice(),
+        &actions.borrow()[3..],
         &[Intent::SelectSession {
             revision: 5,
             session_id: "ses_docs".into()

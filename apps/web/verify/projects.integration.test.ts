@@ -23,10 +23,11 @@ async function until(page: Page, expression: string, timeout = 8_000) {
   while (performance.now() < deadline) { if (await page.evaluate(expression)) return; await Bun.sleep(40) }
   throw new Error(`Projects did not settle: ${expression}`)
 }
-async function open(width = 1440, extra = "", theme = "light") {
+async function open(width = 1440, extra = "", theme = "light", reducedMotion = false) {
   const page = await browser!.openPage()
   await page.setViewport(width, 900)
   if (width < 768) await page.setCoarsePointer(true)
+  if (reducedMotion) await page.setReducedMotion(true)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-${width < 768 ? 390 : 1440}&${extra}`)
   await until(page, `!!document.querySelector('.projects')`, 42_000)
   await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
@@ -50,7 +51,11 @@ const sessionCounts = (page: Page) => page.evaluate(`(()=>{
 const panel = (width: number) => width < 1024 ? "dialog .project-panel" : ".project-desktop .project-panel"
 async function openProject(page: Page, width = 1440) {
   await until(page, `document.querySelectorAll('.project-card').length===2`)
-  await click(page, "Open project Release train")
+  if (width < 768) {
+    await click(page, "View project Release train")
+    await until(page, `!!${button("Open Master conversation for Release train")}`)
+  }
+  await click(page, "Open Master conversation for Release train")
   await until(page, `!!${button("Project")}`)
   await click(page, "Project")
   await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
@@ -65,6 +70,30 @@ async function openSheet(page: Page) {
 async function closeSheet(page: Page) {
   await page.pressEscape()
   await until(page, `document.querySelector('.overlay--sessions-sheet') === null`)
+}
+
+async function dismissProjectDialog(page: Page, label = "Release train", expectTooltip?: boolean) {
+  const writes = await page.evaluate(`window.remoteMutationReport()`)
+  expect(await page.evaluate(`Array.from(document.querySelectorAll('dialog[open]'), dialog => dialog.ariaLabel)`)).toEqual([label])
+  await page.evaluate(`window.addEventListener('keydown', () => {
+    const dialog = document.querySelector('dialog[open]'), trigger = document.activeElement
+    const tip = dialog.querySelector('[role="tooltip"]')
+    window.projectEscape = { dialog, trigger, tip, described: tip && trigger.getAttribute('aria-describedby')?.split(' ').includes(tip.id) }
+  }, { capture: true, once: true })`)
+  await page.pressEscape()
+  const tooltip = await page.evaluate(`!!window.projectEscape.tip`, decodeBoolean)
+  if (expectTooltip !== undefined) expect(tooltip).toBe(expectTooltip)
+  if (tooltip) {
+    expect(await page.evaluate(`(() => {
+      const { dialog, trigger, tip, described } = window.projectEscape
+      return described && dialog === document.querySelector('dialog[open]') && trigger === document.activeElement &&
+        !dialog.querySelector('[role="tooltip"]') && !trigger.getAttribute('aria-describedby')?.split(' ').includes(tip.id)
+    })()`)).toBe(true)
+    await page.pressEscape()
+  }
+  await until(page, `!document.querySelector('dialog[open],dialog.project-sheet,dialog.project-dialog')`)
+  expect(await page.evaluate(`document.activeElement === ${button("Project")} && document.activeElement.matches('.project-context-toggle')`)).toBe(true)
+  expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual(writes)
 }
 
 const identity = "Project identity details"
@@ -83,6 +112,229 @@ async function disclosure(page: Page, name: string, open: boolean) {
 }
 
 describe("Projects", () => {
+  test("Home refreshes a scoped decision in place without replacing or swapping same-key rows", async () => {
+    const page = await open(1440, "scopedDecisions=1")
+    const home = `document.querySelector('.project-home')`
+    const rows = `Array.from(${home}.querySelectorAll('[data-section="decisions"] li'))`
+    const contents = () => page.evaluate(`${rows}.map(row => Array.from(row.children, field => field.textContent))`)
+    const global = ["Destination", "Local build", "Revision 1"]
+    try {
+      await until(page, `${home}?.textContent.includes('publication-1') || ${home}?.textContent.includes('Project publication is unreadable')`)
+      expect(await contents()).toEqual([global, ["Destination", "Preview build", "Revision 1 · Work work_checkout"]])
+      await page.evaluate(`window.originalDecisions=${rows}; window.readStart=requestLog.length; window.remoteProjectPublication('ready')`)
+      await until(page, `${home}.textContent.includes('publication-2')`)
+      expect(await contents()).toEqual([global, ["Destination", "Test build", "Revision 2 · Work work_checkout · Supersedes revision 1"]])
+      expect(await page.evaluate(`${rows}.every((row, index) => row === window.originalDecisions[index])`)).toBe(true)
+      expect(await page.evaluate(`requestLog.slice(readStart).filter(x => x.operation==='coordination.continuity').map(x => x.input)`)).toEqual([{ groupID: "cgrp_release" }])
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("Home is the same wide and phone brief, with keyboard navigation and a retained Master draft", async () => {
+    for (const [width, theme] of [[1440, "light"], [320, "dark"]] as const) {
+      const page = await open(width, "", theme)
+      const home = `document.querySelector('.project-home')`
+      const master = "Open Master conversation for Release train"
+      try {
+        await until(page, `document.querySelectorAll('.project-card').length===2`)
+        if (width < 768) {
+          await page.evaluate(`${button("View project Release train")}.focus()`)
+          await page.pressKey("Enter", "Enter", 13, "\r")
+        }
+        await until(page, `${home}?.innerText.includes('Release the checkout API')`)
+        expect(await page.evaluate(`Array.from(${home}.querySelectorAll('h3'), x => x.textContent)`)).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
+        expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth && Array.from(${home}.querySelectorAll('section')).every(section => section.scrollWidth <= section.clientWidth)`)).toBe(true)
+        expect(await page.evaluate(`!!${home}.closest('dialog[open]')`)).toBe(width < 768)
+        expect(await page.evaluate(`${home}.querySelector('[data-section="verified"]').innerText`)).toContain("Documentation and links checked")
+        const activeTab = `document.querySelector('.projects-detail__tabs [aria-selected="true"]')`
+        await page.evaluate(`${activeTab}.focus()`)
+        await page.pressKey("ArrowRight", "ArrowRight", 39)
+        expect(await page.evaluate(`document.activeElement.textContent.trim()`)).toBe("Sessions (5)")
+        expect(await page.evaluate(`${activeTab}.textContent.trim()`)).toBe("Home")
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        expect(await page.evaluate(`${activeTab}.textContent.trim()`)).toBe("Sessions (5)")
+        expect(await page.evaluate(`document.querySelectorAll('.projects-detail .project-member').length`)).toBe(5)
+        await page.pressKey("Home", "Home", 36)
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        await until(page, `${home}?.innerText.includes('Release the checkout API')`)
+        const dir = process.env.YCODING_WEB_CAPTURE_DIR
+        if (dir) await Bun.write(`${dir}/project-home-${width}-${theme}.png`, Buffer.from(await page.screenshot(), "base64"))
+        const mutationsBefore = await page.evaluate(`window.remoteMutationReport()`)
+        await page.evaluate(`${button(master)}.focus()`)
+        await page.pressKey("Enter", "Enter", 13, "\r")
+        await until(page, `!!${button("Project")} && !!document.querySelector('.composer-resident textarea')`)
+        expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBe("ses_lead")
+        await page.evaluate(`(()=>{const field=document.querySelector('.composer-resident textarea'); field.value='Retain the Master draft'; field.dispatchEvent(new InputEvent('input',{bubbles:true})); window.originalProjectDraft=field})()`)
+        await page.evaluate(`window.remoteProjectTextDelta()`)
+        await until(page, `document.body.innerText.includes('Streaming Project text')`)
+        await click(page, "Project")
+        await until(page, `!!${button("Project home")}`)
+        await click(page, "Project home")
+        await until(page, `${home}?.innerText.includes('Release the checkout API') && window.originalProjectDraft.closest('[inert]') !== null`)
+        expect(await page.evaluate(`new URL(location.href).searchParams.get('group_id')`)).toBe("cgrp_release")
+        await click(page, master)
+        await until(page, `!!document.querySelector('.composer-resident:not([inert]) textarea')`)
+        const snapshots = await page.evaluate(`window.remoteOperationReport().operations['session.snapshot']`, decodeNumber)
+        await click(page, "Simulate disconnect and reconnect")
+        await until(page, `window.remoteOperationReport().operations['session.snapshot']>${snapshots} && !!${button("Project")}`)
+        expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBe("ses_lead")
+        expect(await page.evaluate(`document.querySelector('.composer-resident textarea') === window.originalProjectDraft && window.originalProjectDraft.value === 'Retain the Master draft'`)).toBe(true)
+        expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual(mutationsBefore)
+      } finally { await page.close() }
+    }
+  }, 60_000)
+
+  test("Home reconciles inventory and reconnect without scrolling away or reading on streaming deltas", async () => {
+    const page = await open()
+    const home = `document.querySelector('.project-home')`
+    const readCount = () => page.evaluate(`window.remoteOperationReport().operations['coordination.continuity']`, decodeNumber)
+    try {
+      await until(page, `${home}?.textContent.includes('publication-1')`)
+      const action = button("Open session Test runner to review")
+      await page.evaluate(`${action}.scrollIntoView({block:'center',behavior:'instant'}); ${action}.focus(); window.focusedInboxAction = document.activeElement`)
+      const position = () => page.evaluate(`window.focusedInboxAction.getBoundingClientRect().top - window.focusedInboxAction.closest('.workspace__scroll').getBoundingClientRect().top`, decodeNumber)
+      const anchor = await position()
+      const before = await readCount()
+      await page.evaluate(`window.remoteProjectTextDelta()`)
+      expect(await readCount()).toBe(before)
+      await page.evaluate(`window.remoteProjectPublication('truncated')`)
+      await until(page, `${home}?.textContent.includes('publication-2')`)
+      expect(await page.evaluate(`document.activeElement === window.focusedInboxAction`)).toBe(true)
+      expect(await page.evaluate(`${home}.textContent`)).toContain("partial publication")
+      expect(Math.abs(await position() - anchor)).toBeLessThanOrEqual(1)
+      await page.evaluate(`window.remoteProjectPublication('error')`)
+      await until(page, `${home}?.textContent.includes('Showing the last confirmed publication')`)
+      expect(await page.evaluate(`${home}.textContent`)).toContain("Release the checkout API")
+      await page.evaluate(`window.remoteProjectPublication('refused')`)
+      await until(page, `${home}?.textContent.includes('Project publication access revoked')`)
+      expect(await page.evaluate(`${home}.textContent`)).not.toContain("Release the checkout API")
+      await page.evaluate(`window.remoteProjectPublication('mismatch')`)
+      await until(page, `${home}?.textContent.includes('different Project revision')`)
+      expect(await page.evaluate(`${home}.textContent`)).not.toContain("Release the checkout API")
+      await page.evaluate(`window.remoteProjectPublication('ready')`)
+      await until(page, `${home}?.textContent.includes('publication-6')`)
+      const reconnect = await readCount()
+      await click(page, "Simulate disconnect and reconnect")
+      await until(page, `${home}?.textContent.includes('Disconnected. Showing the last confirmed')`)
+      expect(await page.evaluate(`${action}.getAttribute('aria-disabled')`)).toBe("true")
+      expect(Math.abs(await position() - anchor)).toBeLessThanOrEqual(1)
+      await until(page, `window.remoteOperationReport().operations['coordination.continuity']>${reconnect} && ${action}.getAttribute('aria-disabled')==='false'`)
+      expect(await page.evaluate(`${home}.textContent`)).toContain("publication-6")
+      expect(await page.evaluate(`document.activeElement === window.focusedInboxAction`)).toBe(true)
+      expect(Math.abs(await position() - anchor)).toBeLessThanOrEqual(1)
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 45_000)
+
+  for (const approach of ["focus then scroll", "Tab"]) test(`Home keeps the wide retry action visible after ${approach}`, async () => {
+    const page = await open(1440, "scopedDecisions=1", "light", true)
+    const home = `document.querySelector('.project-home')`
+    const inbox = button("Open session Test runner to review")
+    const refresh = button("Refresh publication")
+    const geometry = () => page.evaluate(`(() => {
+      const action = window.retryAction, port = action.closest('.workspace__scroll')
+      const box = action.getBoundingClientRect(), bounds = port.getBoundingClientRect()
+      return { top: box.top - bounds.top, clearance: bounds.bottom - box.bottom, scroll: port.scrollTop,
+        focused: action === document.activeElement && action === ${refresh},
+        visible: box.top >= bounds.top && box.bottom <= bounds.bottom && action.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+        overflow: document.documentElement.scrollWidth - innerWidth }
+    })()`, value => {
+      const result = decodeRecord(value)
+      return { ...result, top: decodeNumber(result.top), scroll: decodeNumber(result.scroll) }
+    })
+    try {
+      await until(page, `${home}?.innerText.includes('publication-1') && !!${inbox}`)
+      const route = await page.evaluate(`location.href`)
+      await page.evaluate(`document.fonts.ready.then(() => { const action = ${inbox}; action.focus({preventScroll:true}); action.scrollIntoView({block:'center',behavior:'instant'}) })`)
+      await page.evaluate(`window.remoteProjectPublication('truncated')`)
+      await until(page, `${home}.innerText.includes('partial publication')`)
+      await click(page, "Simulate disconnect and reconnect")
+      await until(page, `${home}.innerText.includes('Disconnected.') && ${inbox}.ariaDisabled==='true'`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `${inbox}.ariaDisabled==='false' && ${home}.innerText.includes('Publication read at')`)
+      await page.evaluate(`window.coordinationListFailure=true; window.coordinationRefresh()`)
+      await until(page, `${home}.innerText.includes('The Project roster refresh failed') && ${inbox}.ariaDisabled==='true'`)
+      expect(await page.evaluate(`document.activeElement === ${inbox}`)).toBe(true)
+      if (approach === "Tab") {
+        for (let i = 0; i < 3; i++) await page.pressKey("Tab", "Tab", 9)
+      } else {
+        await page.evaluate(`${home}.querySelector('.project-home__freshness').scrollIntoView({block:'center',behavior:'instant'})`)
+        await page.evaluate(`(() => { const action = ${refresh}; action.focus({preventScroll:true}); action.scrollIntoView({block:'center',behavior:'instant'}) })()`)
+      }
+      await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
+      await page.evaluate(`window.retryAction=document.activeElement; window.coordinationListFailure=false; window.beforeRetry=requestLog.length`)
+      const before = await geometry()
+      expect(before).toMatchObject({ focused: true, visible: true, overflow: 0 })
+      expect(before.scroll).toBeGreaterThan(0)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `${inbox}.ariaDisabled==='false' && ${home}.innerText.includes('Publication read at') && ${home}.innerText.includes('publication-2')`)
+      await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
+      const after = await geometry()
+      console.log("Project retry", approach, JSON.stringify({ before, after }))
+      expect(await page.evaluate(`location.href`)).toBe(route)
+      expect(await page.evaluate(`requestLog.slice(beforeRetry).filter(x => x.operation.startsWith('coordination.')).map(x => JSON.stringify([x.operation, x.input ?? null])).sort()`)).toEqual([
+        ["coordination.continuity", { groupID: "cgrp_release" }], ["coordination.get", { groupID: "cgrp_release" }],
+        ["coordination.get", { groupID: "cgrp_docs" }], ["coordination.list", null], ["coordination.settings", null],
+      ].map(read => JSON.stringify(read)).sort())
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+      expect(after).toMatchObject({ focused: true, visible: true, overflow: 0 })
+      expect(after.scroll).toBeLessThan(before.scroll)
+      expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1)
+    } finally { await page.close() }
+  }, 45_000)
+
+  test("Home keeps the focused phone Inbox in place through partial reconnect and roster retry", async () => {
+    const page = await open(320)
+    const inbox = button("Open session Test runner to review")
+    const home = `document.querySelector('.project-home')`
+    const position = () => page.evaluate(`window.inboxAction.getBoundingClientRect().top - window.inboxAction.closest('.overlay__body').getBoundingClientRect().top`, decodeNumber)
+    try {
+      await until(page, `!!${button("View project Release train")}`)
+      await click(page, "View project Release train")
+      await until(page, `${home}?.innerText.includes('publication-1')`)
+      await page.evaluate(`document.fonts.ready.then(() => Promise.allSettled(document.querySelector('dialog[open]').getAnimations({subtree:true}).filter(a=>a.effect.getComputedTiming().iterations!==Infinity).map(a=>a.finished))).then(()=>undefined)`)
+      await page.evaluate(`window.inboxAction=${inbox}; inboxAction.focus({preventScroll:true}); inboxAction.scrollIntoView({block:'center',behavior:'instant'})`)
+      const top = await position()
+      const checkAnchor = async () => {
+        expect(await page.evaluate(`document.activeElement===window.inboxAction && window.inboxAction===${inbox}`)).toBe(true)
+        expect(Math.abs(await position() - top)).toBeLessThanOrEqual(1)
+      }
+      await page.evaluate(`window.remoteProjectPublication('truncated')`)
+      await until(page, `${home}.innerText.includes('partial publication')`)
+      await checkAnchor()
+      await click(page, "Simulate disconnect and reconnect")
+      await until(page, `${home}.innerText.includes('Disconnected.') && inboxAction.ariaDisabled==='true'`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await checkAnchor()
+      await until(page, `inboxAction.ariaDisabled==='false' && ${home}.innerText.includes('Publication read at')`)
+      await checkAnchor()
+      await page.evaluate(`window.coordinationListFailure=true; window.coordinationRefresh()`)
+      await until(page, `${home}.innerText.includes('The Project roster refresh failed') && inboxAction.ariaDisabled==='true'`)
+      await checkAnchor()
+      await page.evaluate(`window.coordinationListFailure=false; window.beforeRetry=requestLog.length; ${button("Refresh publication")}.focus()`)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `inboxAction.ariaDisabled==='false' && ${home}.innerText.includes('Publication read at')`)
+      expect(await page.evaluate(`requestLog.slice(beforeRetry).filter(x=>x.operation==='coordination.continuity').map(x=>x.input)`)).toEqual([{ groupID: "cgrp_release" }])
+      expect(await page.evaluate(`requestLog.slice(beforeRetry).filter(x=>x.operation==='coordination.list').length`)).toBe(1)
+      expect(await page.evaluate(`document.activeElement===${button("Refresh publication")}`)).toBe(true)
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 60_000)
+
+  for (const width of [320, 1440]) test(`Home keeps Project names and controls readable at enlarged text at ${width}px`, async () => {
+    const page = await open(width)
+    try {
+      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      if (width < 768) await click(page, "View project Release train")
+      await until(page, `document.querySelector('.project-home')?.innerText.includes('publication-1')`)
+      await page.evaluate(`document.fonts.ready.then(() => {
+        const root = document.documentElement
+        for (const name of ['--yc-size-2xs','--yc-size-xs','--yc-size-sm','--yc-size-md']) root.style.setProperty(name,parseFloat(getComputedStyle(root).getPropertyValue(name))*2+'px')
+      })`)
+      expect(await page.evaluate(`Array.from(document.querySelectorAll('.project-card__head, .project-card h2, .project-card .project-meta, .project-home__meta, .project-home button, .project-home summary')).filter(node => !node.clientWidth || node.scrollWidth > node.clientWidth+1 || node.scrollHeight > node.clientHeight+1).map(node=>node.className||node.tagName)`)).toEqual([])
+    } finally { await page.close() }
+  }, 45_000)
+
   test("the status mark alone signals a failed refresh and exposes its details", async () => {
     const page = await browser!.openPage()
     try {
@@ -168,7 +420,7 @@ describe("Projects", () => {
     const page = await open()
     try {
       await until(page, `document.querySelectorAll('.project-card').length===2`)
-      await click(page, "Open project Release train")
+      await click(page, "Open Master conversation for Release train")
       const control = `document.querySelector('.top-bar button[aria-label="Project"]')`
       await until(page, `!!document.querySelector('.transcript') && !!document.querySelector('.composer-resident textarea') && !!${control}`)
       expect(await page.evaluate(`${control}?.getAttribute('aria-expanded')`)).toBe("false")
@@ -190,7 +442,7 @@ describe("Projects", () => {
       expect(header).toContain("Release train")
       expect(header).toContain("Master")
       expect(header).toContain("Active")
-      for (const action of ["Projects", "Refresh project", "Close project", "Session companion"]) expect(await page.evaluate(`${usable(action)} && !!${button(action)}.querySelector('svg')`), action).toBe(true)
+      for (const action of ["Project home", "Refresh project", "Close project", "Session companion"]) expect(await page.evaluate(`${usable(action)} && !!${button(action)}.querySelector('svg')`), action).toBe(true)
       expect(await page.evaluate(`document.activeElement.id`)).toBe("project-context-panel")
       await page.pressEscape()
       await until(page, `${control}.getAttribute('aria-expanded') === 'false' && document.activeElement === ${control}`)
@@ -216,7 +468,8 @@ describe("Projects", () => {
           const panel = document.querySelector('.project-desktop'), header = panel.querySelector('.project-topbar')
           const box = (selector) => panel.querySelector(selector).getBoundingClientRect()
           const title = box('h1'), close = box('[aria-label="Close project"]'), refresh = box('[aria-label="Refresh project"]')
-          const projects = box('[aria-label="Projects"]'), companion = box('[aria-label="Session companion"]')
+          const projects = box('.project-heading__actions .button:first-child'), companion = box('[aria-label="Session companion"]')
+          const actions = Array.from(panel.querySelectorAll('.project-heading__actions .button'), button => button.getBoundingClientRect())
           const status = box('.project-status'), freshness = box('.project-freshness')
           const footer = [...document.querySelectorAll('.composer--footer .composer__controls, .status-footer--standalone')].find(node => node.getClientRects().length)
           const footerTop = footer.getBoundingClientRect().top, panelBottom = panel.getBoundingClientRect().bottom
@@ -224,6 +477,8 @@ describe("Projects", () => {
           return {
             closeAlongsideTitle: close.top < title.bottom && close.bottom > title.top && close.left >= title.right,
             actionsAligned: Math.abs(projects.top - refresh.top) < 1 && Math.abs(companion.top - refresh.top) < 1,
+            actionBoxes: actions.map(action => [action.top, action.height]),
+            fullTargets: actions.length === 4 && actions.every(action => Math.abs(action.top - refresh.top) < 1 && Math.abs(action.bottom - refresh.bottom) < 1 && action.height >= 44),
             metadataSeparate: Math.min(status.top, freshness.top) >= title.bottom && Math.max(status.bottom, freshness.bottom) <= projects.top,
             coordinationLabeled: panel.querySelector('[aria-label="Expand project coordination"]').textContent.trim() === 'Project coordination',
             footerClear: panelBottom <= footerTop && footer.contains(document.elementFromPoint(footerAction.x + footerAction.width / 2, footerAction.y + footerAction.height / 2)),
@@ -231,7 +486,7 @@ describe("Projects", () => {
             clearance: Math.round(footerTop - panelBottom),
           }
         })()`)
-        expect(layout, `${width}px ${theme}: ${JSON.stringify(layout)}`).toMatchObject({ closeAlongsideTitle: true, actionsAligned: true, metadataSeparate: true, coordinationLabeled: true, footerClear: true, fits: true })
+        expect(layout, `${width}px ${theme}: ${JSON.stringify(layout)}`).toMatchObject({ closeAlongsideTitle: true, actionsAligned: true, fullTargets: true, metadataSeparate: true, coordinationLabeled: true, footerClear: true, fits: true })
         const dir = process.env.YCODING_WEB_CAPTURE_DIR
         if (dir) await Bun.write(`${dir}/project-polished-${width}-${theme}.png`, Buffer.from(await page.screenshot(), "base64"))
         console.log("Project overlay header and footer", width, theme, JSON.stringify(layout))
@@ -245,7 +500,7 @@ describe("Projects", () => {
       try {
         await openProject(page, width)
         const overviewID = await disclosure(page, overview, true)
-        if (width === 390) { await page.pressEscape(); await until(page, `!document.querySelector('dialog.project-sheet')`) }
+        if (width === 390) await dismissProjectDialog(page)
         const identityID = width === 1440 ? await disclosure(page, identity, true) : undefined
         if (width === 390) { await click(page, "Project"); await until(page, `!!${button(overview)}`) }
         const currentOverviewID = await disclosure(page, overview, true)
@@ -274,8 +529,7 @@ describe("Projects", () => {
           await click(page, "Project")
           expect(await page.evaluate(expanded("Project"))).toBe("false")
         } else {
-          await page.pressEscape()
-          await until(page, `!document.querySelector('dialog.project-sheet')`)
+          await dismissProjectDialog(page)
         }
         await click(page, "Project")
         if (width === 1440) {
@@ -290,13 +544,15 @@ describe("Projects", () => {
         await click(page, overview)
         expect(await disclosure(page, overview, true)).toBe(reopenedID)
         expect(await page.evaluate(`${controlled(overview)}.querySelector('[role="meter"]').getAttribute('aria-valuetext')`)).toBe("1 of 2 running")
-        if (width === 390) { await page.pressEscape(); await until(page, `!document.querySelector('dialog.project-sheet')`) }
+        if (width === 390) await dismissProjectDialog(page)
         if (width === 1440) expect(await disclosure(page, identity, false)).toBe(identityID)
         expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
         if (width === 1440) { await click(page, identity); await disclosure(page, identity, true) }
         if (width === 1440) await click(page, memberOpen)
         else { await click(page, "Project"); await until(page, `!!${button(memberOpen)}`); await click(page, memberOpen) }
-        await until(page, `new URL(location.href).searchParams.get('session_id') === 'ses_api' && document.querySelector('.project-topbar h1')?.textContent === 'Update checkout API'`)
+        const title = width === 390 ? ".top-bar__title" : ".project-topbar h1"
+        await until(page, `new URL(location.href).searchParams.get('session_id') === 'ses_api' && document.querySelector('${title}')?.textContent === 'Update checkout API'`)
+        if (width === 390) expect(await page.evaluate(`!!document.querySelector('dialog.project-sheet')`)).toBe(false)
         expect(await page.evaluate("window.remoteMutationReport()")).toEqual(requests)
       } finally { await page.close() }
     }
@@ -319,7 +575,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`window.remoteMutationReport().length`)).toBe(requests)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
       await until(page, `document.querySelectorAll('.project-card').length===2`)
-      await click(page, "Open project Release train")
+      await click(page, "Open Master conversation for Release train")
       await until(page, `!!${button("Project")}`)
       expect(await page.evaluate(`${button("Project")}.getAttribute('aria-expanded')`)).toBe("false")
       await click(page, "Project")
@@ -408,8 +664,8 @@ describe("Projects", () => {
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/projects"]').click()`)
       await until(page, `${button("Docs sweep")} !== undefined`)
       await click(page, "Docs sweep")
-      await until(page, `${button("Open project Docs sweep")} !== undefined`)
-      await click(page, "Open project Docs sweep")
+      await until(page, `${button("Open Master conversation for Docs sweep")} !== undefined`)
+      await click(page, "Open Master conversation for Docs sweep")
       await until(page, `!!${button("Project")}`)
       if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
       await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Docs sweep')`)
@@ -720,6 +976,7 @@ describe("Projects", () => {
     const page = await open()
     try {
       await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await click(page, "Settings")
       await click(page, "Delete project Release train")
       expect(await page.evaluate(`document.querySelector('dialog').textContent`)).toContain("keep running and keep their histories")
       await click(page, "Delete project")
@@ -734,11 +991,16 @@ describe("Projects", () => {
     try {
       await openProject(page, 390)
       await page.evaluate(`document.querySelector('dialog .overlay__close').focus()`)
-      await page.evaluate(`document.querySelector('dialog').dispatchEvent(new KeyboardEvent('keydown', {key:'Tab',shiftKey:true,bubbles:true,cancelable:true}))`)
+      await page.pressKey("Tab", "Tab", 9, undefined, 8)
       expect(await page.evaluate(`!!document.activeElement.closest('dialog')`)).toBe(true)
-      await page.pressKey("Escape", "Escape", 27)
-      await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
+      await page.evaluate(`${button("Project home")}.focus()`)
+      await dismissProjectDialog(page, "Release train", false)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
+      await page.evaluate(`${button("Project home")}.focus()`)
+      await page.pressKey("Tab", "Tab", 9, undefined, 8)
+      await until(page, `document.activeElement === ${button("Close Release train")} && !!document.querySelector('dialog[open] [role="tooltip"]')`)
+      await dismissProjectDialog(page, "Release train", true)
     } finally { await page.close() }
   }, 30_000)
 
@@ -746,21 +1008,15 @@ describe("Projects", () => {
     const page = await open(1023)
     try {
       await openProject(page, 1023)
-      await page.pressEscape()
-      await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
+      await dismissProjectDialog(page)
       await click(page, "Project")
       await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
       await page.setViewport(390, 900)
-      await page.pressEscape()
-      await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
+      await dismissProjectDialog(page)
       await click(page, "Project")
       await until(page, `!!document.querySelector('dialog[open].project-sheet')`)
       await page.setViewport(1440, 900)
-      await page.pressEscape()
-      await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.classList.contains('project-context-toggle')`)).toBe(true)
+      await dismissProjectDialog(page)
     } finally { await page.close() }
   }, 30_000)
 
@@ -790,17 +1046,16 @@ describe("Projects", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("a phone action replaces the sheet with one dialog and returns focus to Sessions", async () => {
+  test("a phone action replaces the sheet with one dialog and returns focus to Project", async () => {
     const page = await open(390)
     try {
       await openProject(page, 390)
       await click(page, "New session…")
       await until(page, `document.querySelector('dialog[open]')?.getAttribute('aria-label')==='New session in this project'`)
-      await Bun.sleep(300)
+      await until(page, `!document.querySelector('dialog.project-sheet')`)
       expect(await page.evaluate(`document.querySelectorAll('dialog[open]').length`)).toBe(1)
-      await page.pressKey("Escape", "Escape", 27)
-      await until(page, `!document.querySelector('dialog[open]')`)
-      expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Project")
+      await dismissProjectDialog(page, "New session in this project")
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
     } finally { await page.close() }
   }, 30_000)
 })

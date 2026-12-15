@@ -1828,7 +1828,8 @@ fn session_project_overlays_the_same_track_at_both_widths() {
             for id in [
                 "reading-project",
                 "project-panel-close",
-                "reading-member-prj_release-ses_relay",
+                "reading-member-cgrp_release-ses_relay",
+                "project-panel-home",
                 "project-panel-open",
             ] {
                 assert_inside(scene.rect(id), panel, id);
@@ -1839,6 +1840,68 @@ fn session_project_overlays_the_same_track_at_both_widths() {
             assert!(!scene.has("reading-changes"));
         }
     }
+}
+
+#[test]
+fn project_home_preserves_reading_order_and_reconnect_geometry() {
+    for (name, viewport) in [
+        ("atelier-projects", (1000, 600)),
+        ("atelier-projects-daylight", (1440, 900)),
+    ] {
+        let capture = capture(name, viewport);
+        let track = capture.rect("project-home-scroll");
+        let mut lower_edge = top(track);
+        for name in [
+            "project-home-outcome",
+            "project-home-next",
+            "project-conversation-ses_lead",
+            "project-home-inbox",
+            "project-home-priorities",
+            "project-home-responsibilities",
+            "project-home-results",
+            "project-home-decisions",
+            "project-home-provenance",
+        ] {
+            let item = capture.rect(name);
+            assert!(
+                top(item) >= lower_edge,
+                "{name} overlaps the previous section"
+            );
+            assert!(
+                left(item) >= left(track) && right(item) <= right(track),
+                "{name} overflows the paper reading track"
+            );
+            lower_edge = bottom(item);
+        }
+        assert_inside(
+            capture.rect("project-conversation-ses_lead"),
+            track,
+            "conversation entry",
+        );
+        assert!(!capture.has("project-section-Tasks"));
+    }
+    let ready = capture("atelier-projects", (1000, 700));
+    let reconnecting = capture("atelier-projects-reconnect", (1000, 700));
+    let failed = capture("atelier-projects-error", (1000, 700));
+    for name in [
+        "project-home-scroll",
+        "project-home-outcome",
+        "project-conversation-ses_lead",
+        "project-inbox-open-0",
+        "project-home-results",
+    ] {
+        assert_eq!(
+            ready.rect(name),
+            reconnecting.rect(name),
+            "{name} moved while reconnecting"
+        );
+        assert_eq!(
+            ready.rect(name),
+            failed.rect(name),
+            "{name} moved after an error"
+        );
+    }
+    assert!(failed.has("project-home-error"));
 }
 
 #[test]

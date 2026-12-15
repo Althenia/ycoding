@@ -224,6 +224,7 @@ struct View {
     file_request: u64,
     system_request: u64,
     project_board_request: u64,
+    project_source: Option<(url::Url, String)>,
     backend_settings_request: u64,
     remote_read: Option<(u64, u64)>,
     remote_epoch: u64,
@@ -315,6 +316,7 @@ struct Reads {
     rail: bool,
     chat: bool,
     page: bool,
+    project_home: bool,
     directories: bool,
     transcript_history: bool,
 }
@@ -325,6 +327,7 @@ impl Reads {
         rail: true,
         chat: true,
         page: true,
+        project_home: true,
         directories: true,
         transcript_history: true,
     };
@@ -334,6 +337,7 @@ impl Reads {
         self.rail |= other.rail;
         self.chat |= other.chat;
         self.page |= other.page;
+        self.project_home |= other.project_home;
         self.directories |= other.directories;
         self.transcript_history |= other.transcript_history;
     }
@@ -1036,6 +1040,9 @@ async fn run(
                         view.cancel_refresh(&mut pending_reads);
                         view.usage_force_refresh = page == ui::Page::Usage;
                         update(&snapshot, |state| {
+                            if state.page == ui::Page::Projects || page == ui::Page::Projects {
+                                state.project_home.invalidate();
+                            }
                             state.page = page;
                             state.project_panel = false;
                             state.project_board = None;
@@ -1248,6 +1255,37 @@ async fn run(
                             continue;
                         }
                         open_session(&mut view, &snapshot, &mut pending_reads, session_id);
+                    }
+                    Intent::OpenProjectConversation(target) => {
+                        if workspace.revision() != Some(target.revision)
+                            || !target.matches(&lock(&snapshot))
+                        {
+                            continue;
+                        }
+                        let session = target.master_session_id;
+                        if view.selected.as_deref() == Some(&session)
+                            && lock(&snapshot).chat.selected_session.as_deref() == Some(&session)
+                        {
+                            view.cancel_refresh(&mut pending_reads);
+                            view.dot_thread = None;
+                            update(&snapshot, |state| {
+                                state.page = ui::Page::Chat;
+                                state.dot_thread = None;
+                                state.project_panel = false;
+                                state.project_home.conversation = Some(target.group_id);
+                                state.project_home.invalidate();
+                            });
+                            pending_reads.chat = true;
+                            pending_reads.transcript_history = true;
+                        } else {
+                            open_session_with_project(
+                                &mut view,
+                                &snapshot,
+                                &mut pending_reads,
+                                session,
+                                Some(target.group_id),
+                            );
+                        }
                     }
                     Intent::OpenSibling {
                         revision,
@@ -1650,6 +1688,25 @@ async fn run(
                             if state.page == ui::Page::Chat {
                                 state.project_panel = open;
                                 pending_reads.page |= open;
+                            }
+                        });
+                    }
+                    Intent::SelectProject(group_id) => {
+                        update(&snapshot, |state| {
+                            let refresh_catalog = state.page != ui::Page::Projects
+                                || state.project_home.catalog_error.is_some()
+                                || view.active_reads.page;
+                            if crate::project_home::Home::select(state, group_id) {
+                                pending_reads.page |= refresh_catalog;
+                                pending_reads.project_home = true;
+                            }
+                        });
+                    }
+                    Intent::RefreshProjectHome => {
+                        update(&snapshot, |state| {
+                            if state.page == ui::Page::Projects {
+                                state.project_home.invalidate();
+                                pending_reads.page = true;
                             }
                         });
                     }
@@ -2073,6 +2130,7 @@ async fn run(
                     }
                     Intent::Refresh => {
                         view.usage_force_refresh |= lock(&snapshot).page == ui::Page::Usage;
+                        invalidate_project_home(&snapshot);
                         pending_reads = Reads::ALL;
                         if let Some(revision) = workspace.revision()
                             && let Some(thread_id) = view.dot_thread.clone()
@@ -2583,6 +2641,24 @@ async fn run(
                     }
                     Notice::Ready { ready, .. } if workspace.revision() == Some(ready.revision) => {
                         restoring = false;
+                        let source =
+                            workspace
+                                .lease(Some(ready.revision), false)
+                                .ok()
+                                .and_then(|lease| {
+                                    lease
+                                        .client
+                                        .project_source()
+                                        .map(|(origin, epoch)| (origin.clone(), epoch.to_owned()))
+                                });
+                        if source.is_none() || view.project_source != source {
+                            update(&snapshot, |state| {
+                                state.project_home.clear_source();
+                                state.projects = ui::Read::Unavailable;
+                                state.project_board = None;
+                            });
+                        }
+                        view.project_source = source;
                         lock(&view.live_overlay).clear_all();
                         for entry in &mut view.outbox {
                             if entry.in_flight != Some(ready.revision) {
@@ -2634,6 +2710,7 @@ async fn run(
                     Notice::Event { revision, event } if workspace.revision() == Some(revision) => {
                         match &event {
                             connection::Event::IndexResync => {
+                                invalidate_project_home(&snapshot);
                                 let (page, panel) = {
                                     let state = lock(&snapshot);
                                     (state.page, state.project_panel)
@@ -2769,8 +2846,23 @@ async fn run(
                                 }
                                 let mut reads =
                                     invalidation(value.as_ref(), view.selected.as_deref());
-                                if lock(&snapshot).page == ui::Page::Usage {
-                                    reads.page = crate::usage::invalidated(value.as_ref());
+                                let page = lock(&snapshot).page;
+                                match page {
+                                    ui::Page::Usage => {
+                                        reads.page = crate::usage::invalidated(value.as_ref());
+                                    }
+                                    ui::Page::Projects => {
+                                        let state = lock(&snapshot);
+                                        reads.page = crate::project_home::invalidated(
+                                            &state,
+                                            value.as_ref(),
+                                        );
+                                        drop(state);
+                                        if reads.page {
+                                            invalidate_project_home(&snapshot);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                                 pending_reads.union(reads);
                                 if lock(&snapshot)
@@ -3979,6 +4071,7 @@ async fn run(
                 || reads.rail
                 || reads.chat
                 || reads.page
+                || reads.project_home
                 || reads.directories
                 || reads.transcript_history)
         {
@@ -3987,6 +4080,7 @@ async fn run(
             pending_reads.transcript_history &= !reads.transcript_history;
             pending_reads.rail = false;
             pending_reads.page = false;
+            pending_reads.project_home = false;
             pending_reads.directories = false;
             read_id = read_id.wrapping_add(1);
             let request = Refresh {
@@ -4423,6 +4517,16 @@ async fn begin_connection(jobs: &mut JoinSet<Job>, (selection, lifecycle): Nativ
 }
 
 fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, session_id: String) {
+    open_session_with_project(view, snapshot, pending, session_id, None);
+}
+
+fn open_session_with_project(
+    view: &mut View,
+    snapshot: &Snapshot,
+    pending: &mut Reads,
+    session_id: String,
+    project: Option<String>,
+) {
     view.pending_input_request = view.pending_input_request.wrapping_add(1);
     if let Some(job) = view.attachment_job.take() {
         job.abort();
@@ -4441,6 +4545,7 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
     view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
         clear_chat(state);
+        state.project_home.conversation = project;
         state.dot_thread = None;
         state.chat.selected_session = view.selected.clone();
         state.attachment = None;
@@ -5229,6 +5334,7 @@ fn native_source(source: ui::ModelSource) -> Source {
 
 fn clear_chat(state: &mut ui::State) {
     state.project_panel = false;
+    state.project_home.conversation = None;
     state.attachment = None;
     let directories = std::mem::take(&mut state.chat.directories);
     state.chat = ui::Chat {
@@ -5301,7 +5407,12 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
             state.dot_threads = ui::Read::Unavailable;
             state.dot_thread = None;
             state.workspace = ui::Read::Unavailable;
+            state.projects = ui::Read::Unavailable;
+            state.project_home.clear_source();
+            state.project_board = None;
             state.usage = ui::Read::Unavailable;
+        } else {
+            state.project_home.invalidate();
         }
         let previous = std::mem::take(&mut state.chat);
         if reconnecting {
@@ -5457,6 +5568,7 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
         rail,
         chat,
         page: chat || directories,
+        project_home: false,
         directories,
         transcript_history: selected.is_some()
             && selected == session
@@ -5487,6 +5599,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 rail: true,
                 chat,
                 page: chat,
+                project_home: false,
                 directories: false,
                 transcript_history: selected.is_some()
                     && selected == session
@@ -5502,6 +5615,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 rail: true,
                 chat,
                 page: chat,
+                project_home: false,
                 directories: false,
                 transcript_history: false,
             }
@@ -5520,6 +5634,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 rail: true,
                 chat: related && task_changed,
                 page: related,
+                project_home: false,
                 directories: false,
                 transcript_history: false,
             }
@@ -5531,6 +5646,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 rail: true,
                 chat,
                 page: true,
+                project_home: false,
                 directories: false,
                 transcript_history: false,
             }
@@ -5540,6 +5656,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
             rail: false,
             chat: false,
             page: true,
+            project_home: false,
             directories: true,
             transcript_history: false,
         },
@@ -5550,6 +5667,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 rail: true,
                 chat,
                 page: true,
+                project_home: false,
                 directories: false,
                 transcript_history: false,
             }
@@ -5561,6 +5679,7 @@ fn index_invalidation(event: &Value, index_kind: &str, selected: Option<&str>) -
                 rail: false,
                 chat,
                 page: chat || selected.is_some() && unscoped_shell(event, index_kind),
+                project_home: false,
                 directories: false,
                 transcript_history: false,
             }
@@ -6201,6 +6320,17 @@ async fn refresh_with_overlay(
             });
             return;
         }
+        if request.page == ui::Page::Projects {
+            if request.reads.page
+                && !refresh_project_catalog(&workspace, &snapshot, request.revision).await
+            {
+                return;
+            }
+            if request.reads.page || request.reads.project_home {
+                refresh_project_home(&workspace, &snapshot, request.revision).await;
+            }
+            return;
+        }
         if !request.reads.page
             || matches!(
                 request.page,
@@ -6298,28 +6428,6 @@ async fn refresh_with_overlay(
         publish(&workspace, &snapshot, request.revision, |state| {
             if state.page != request.page {
                 return;
-            }
-            match &result {
-                Ok(read) => {
-                    if let Some(groups) = &read.value.projects {
-                        state.projects = ui::Read::Ready(ui::AtRevision {
-                            revision: read.revision,
-                            value: groups.clone(),
-                        });
-                        if state
-                            .project_board
-                            .as_ref()
-                            .is_some_and(|board| !board.target.matches(state))
-                        {
-                            state.project_board = None;
-                        }
-                    }
-                }
-                Err(error) if request.page == ui::Page::Projects => {
-                    state.projects = ui::Read::Failed(error.to_string());
-                    state.project_board = None;
-                }
-                Err(_) => {}
             }
             state.workspace = to_read(result, |read| read.rows);
         });
@@ -6448,6 +6556,142 @@ fn settle_transcript_page(
         }
         Err(error) => history.error = Some(error.to_string()),
     }
+}
+
+fn invalidate_project_home(snapshot: &Snapshot) {
+    let mut state = lock(snapshot);
+    if state.page == ui::Page::Projects {
+        snapshot.edit(&mut state).project_home.invalidate();
+    }
+}
+
+async fn refresh_project_catalog(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    revision: u64,
+) -> bool {
+    let mut request_generation = None;
+    publish(workspace, snapshot, revision, |state| {
+        if state.page == ui::Page::Projects {
+            request_generation = Some((
+                state.connection.generation,
+                state.project_home.request_epoch(),
+            ));
+            if !matches!(state.projects, ui::Read::Ready(_)) {
+                state.projects = ui::Read::Loading;
+            }
+        }
+    });
+    let Some((generation, epoch)) = request_generation else {
+        return false;
+    };
+    let result = workspace_rows(workspace, ui::Page::Projects, None).await;
+    let mut accepted = false;
+    publish(workspace, snapshot, revision, |state| {
+        if state.page != ui::Page::Projects
+            || state.connection.generation != generation
+            || state.project_home.request_epoch() != epoch
+        {
+            return;
+        }
+        match result {
+            Ok(page) => {
+                accepted = true;
+                let groups = page.value.projects.unwrap_or_default();
+                if state
+                    .project_home
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !groups.iter().any(|group| &group.id == id))
+                {
+                    state.project_home.selected = None;
+                }
+                let group = crate::project_home::selected_group(state, &groups);
+                if group.is_none_or(|group| state.project_home.display(group).is_none()) {
+                    state.project_home.projection = None;
+                }
+                state.project_home.catalog_error = None;
+                state.projects = ui::Read::Ready(ui::AtRevision {
+                    revision,
+                    value: groups,
+                });
+                if state
+                    .project_board
+                    .as_ref()
+                    .is_some_and(|board| !board.target.matches(state))
+                {
+                    state.project_board = None;
+                }
+                state.workspace = ui::Read::Ready(ui::AtRevision {
+                    revision,
+                    value: page.value.rows,
+                });
+            }
+            Err(error) => {
+                if matches!(&error, WorkspaceError::ProjectFence(_)) {
+                    state.project_home.projection = None;
+                    state.project_board = None;
+                    state.projects = ui::Read::Unavailable;
+                }
+                let error = error.to_string();
+                state.project_home.catalog_error = Some(error.clone());
+                if !matches!(state.projects, ui::Read::Ready(_)) {
+                    state.projects = ui::Read::Failed(error);
+                }
+            }
+        }
+    });
+    accepted
+}
+
+async fn refresh_project_home(workspace: &Workspace, snapshot: &Snapshot, revision: u64) {
+    let mut bound = None;
+    publish(workspace, snapshot, revision, |state| {
+        if let Some(target) = crate::project_home::Target::current(state)
+            && let Some(groups) = crate::view::visible(&state.projects, Some(revision))
+            && let Some(group) = crate::project_home::selected_group(state, groups)
+        {
+            state.project_home.begin(target.clone(), group);
+            bound = Some(target);
+        }
+    });
+    let Some(target) = bound else {
+        return;
+    };
+    let (brief, inbox) = futures_util::join!(
+        workspace.project_continuity(&target),
+        workspace.project_inbox(&target),
+    );
+    publish(workspace, snapshot, revision, |state| {
+        if target.matches(state)
+            && let Some(project) = &mut state.project_home.projection
+            && project.target == target
+        {
+            if matches!(&brief, Err(WorkspaceError::ProjectFence(_)))
+                || matches!(&inbox, Err(WorkspaceError::ProjectFence(_)))
+            {
+                let error = |result: Option<WorkspaceError>| {
+                    result.map_or_else(
+                        || "Project data requires revalidation.".into(),
+                        |error| error.to_string(),
+                    )
+                };
+                project.brief = Default::default();
+                project.inbox = Default::default();
+                project.brief.settle(Err(error(brief.err())));
+                project.inbox.settle(Err(error(inbox.err())));
+                project.refreshing = false;
+                return;
+            }
+            project
+                .brief
+                .settle(brief.map_err(|error| error.to_string()));
+            project
+                .inbox
+                .settle(inbox.map_err(|error| error.to_string()));
+            project.refreshing = false;
+        }
+    });
 }
 
 fn publish(
@@ -11309,6 +11553,101 @@ mod workspace_page_tests {
         other.group_id = "cgrp_other".into();
         assert!(workspace.project_board(&other).await.is_err());
         assert_eq!(client.calls().len(), 2);
+    }
+
+    #[compio::test]
+    async fn project_home_reads_one_paused_project_and_drops_data_when_the_scope_fails() {
+        use workspace_support::{assert_request_data, operation, success};
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/project-home.json")).unwrap();
+        let mut continuity = fixture["continuity"].clone();
+        continuity["active"] = json!(false);
+        let mut detail = fixture["detail"].clone();
+        detail["active"] = json!(false);
+        let variant = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let script_variant = variant.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let mut continuity = continuity.clone();
+            let detail = detail.clone();
+            let variant = script_variant.load(std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                assert_request_data(&request, json!({"params":{"groupID":"cgrp_release"}}));
+                let response = match operation(&request).diagnostic_name.as_str() {
+                    "coordination.continuity" => {
+                        if variant == 1 {
+                            return Err(crate::client::ClientError::Unavailable);
+                        }
+                        if variant == 2 {
+                            continuity["masterSessionID"] = json!("ses_other");
+                        }
+                        continuity
+                    }
+                    "coordination.get" => {
+                        if variant == 3 {
+                            return Err(crate::client::ClientError::Authentication);
+                        }
+                        detail
+                    }
+                    name => panic!("unexpected operation {name}"),
+                };
+                Ok(success(request, json!({"data":response})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let group = crate::members::parse_group(&json!({
+            "id":"cgrp_release","name":"Release train","revision":3,"active":false,
+            "master":{"sessionID":"ses_lead","title":"Lead","directory":"/synthetic/release","state":"idle"},
+            "members":[]
+        })).unwrap();
+        let other = ui::ProjectGroup {
+            id: "cgrp_other".into(),
+            master: ui::Participant {
+                session_id: "ses_other".into(),
+                ..group.master.clone()
+            },
+            ..group.clone()
+        };
+        let snapshot = Snapshot::default();
+        update(&snapshot, |state| {
+            state.page = ui::Page::Projects;
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 2,
+                version: "fixture".into(),
+                pid: 1,
+            };
+            state.chat.selected_session = Some("ses_lead".into());
+            state.projects = ui::Read::Ready(ui::AtRevision {
+                revision: 2,
+                value: vec![other, group],
+            });
+        });
+        for mode in [0, 1, 2, 0, 3] {
+            variant.store(mode, std::sync::atomic::Ordering::Relaxed);
+            invalidate_project_home(&snapshot);
+            refresh_project_home(&workspace, &snapshot, 2).await;
+            let state = lock(&snapshot);
+            let result = state.project_home.projection.as_ref().unwrap();
+            assert!(!result.target.active);
+            assert_eq!(result.target.master_session_id, "ses_lead");
+            assert!(!result.refreshing);
+            if matches!(mode, 0 | 1) {
+                assert_eq!(
+                    result.brief.value.as_ref().unwrap().revision,
+                    "snapshot_release_7"
+                );
+                let inbox = result.inbox.value.as_ref().unwrap();
+                assert_eq!(inbox[0].session_id.as_deref(), Some("ses_relay"));
+                assert_eq!(inbox[0].detail.as_deref(), Some("From ses_check"));
+                assert_eq!(result.brief.error.is_some(), mode == 1);
+            } else {
+                assert!(result.brief.value.is_none());
+                assert!(result.inbox.value.is_none());
+                assert!(result.brief.error.is_some());
+                assert!(result.inbox.error.is_some());
+            }
+        }
+        assert_eq!(client.calls().len(), 10);
     }
 
     fn dashboard_response(request: &ycoding_protocol::v5::Request) -> Value {

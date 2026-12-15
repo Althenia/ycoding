@@ -23,7 +23,7 @@ sources:
   resource: repo:///docs/architecture.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T22:51:03Z'
+  at: '2026-12-15T14:04:55Z'
 verified: []
 ---
 
@@ -47,11 +47,15 @@ A YCoding parent receives durable notifications of eight kinds, `question`, `com
 
 ## Projects
 
+Enrollment through `project create`, `coordination.create` or `coordination.update` copies only the Master’s effective permissions, guardrails and answers modes. Attachment preserves those modes. Project members never inherit execution from the Master: a new root starts `sandboxed` even under a Full Access Master, and existing roots keep their execution mode.[^runtime-doc]
+
 In a YCoding Project, a managed subagent of the Master that is recorded as a member's owner acts as Supervisor for that member, and every other Session that owns no member is an Executor.[^arch-doc]
 The Master and live recorded supervisor can check a member’s effective settings, pending input, background work, open family reviews and Goal status with `project status`. Inactive Projects, archived or suspended members and staged reverts block recovery of admitted input.[^runtime-doc] This does not expose objective text or settle work.[^runtime-doc]
 Every Session in the Master's family is a Project coordinator, and the permission service denies a coordinator's `edit` requests and every `shell` command that is not recognized as read-only ahead of every other rule and mode.[^arch-doc]
 
 With Defer on, an ordinary review does not prevent independent child or member notices, already admitted Project input or due Master work from waking an eligible recipient. Live waits still gate due work. A supervising or completed owner needs a pending notice, an eligible wake and no staged revert. Recovery holds block resumption even with Defer on.[^runtime-doc]
+
+The Master can detach an inactive failed member while its family retains undelivered restart-loss notices. This changes membership, not delivery or completion: no loss is consumed and no Session wakes. Unfinished assignments or child tasks, outstanding jobs, queued work, other undelivered notices, live requests and open family reviews still block removal.[^runtime-doc]
 
 ## Project Tasks
 
@@ -66,6 +70,8 @@ The Master reads up to 64 open items by priority or looks up one open or archive
 The Master links each attempt to a fresh Board task from the recorded supervisor. For a responsibility, the supervisor uses the attempt’s `checkTaskID` as `messageID`, so the check is excluded from rechecks even before linking. A successful task is ready for review, not proof of acceptance. Verification requires the current revision, linked `taskID` and evidence of the Master’s independent check. Rework needs a fresh task. Cancelling tracking does not interrupt execution.[^runtime-doc]
 
 Verification closes an assignment, puts a responsibility on watch for later successful Board work other than responsibility checks, or schedules a routine’s next future tick. Missed intervals coalesce. At startup and every 30 seconds, the runtime checks active Projects and can queue one synthetic notice covering several actionable items. The notice grants no authority and does not replay interrupted work.[^runtime-doc]
+
+After context loss, `project continuity` gives the current Master a bounded snapshot of outcomes, ownership, pending operations and evidence. A live supervisor sees only its assigned members; a member root receives only its own work in model context. A scoped decision supersedes the current value for that key, and a checkpoint is a short unresolved fact, never proof or authorization. Session scratch stays separate.[^runtime-doc]
 
 ## Restart
 

@@ -52,6 +52,7 @@ export function createAppRouter(options: { readonly createRemoteStore?: () => Re
       ...(typeof search.device_id === "string" ? { device_id: search.device_id } : {}),
       ...(typeof search.notice_id === "string" ? { notice_id: search.notice_id } : {}),
       ...(typeof search.workspace_id === "string" ? { workspace_id: search.workspace_id } : {}),
+      ...(typeof search.group_id === "string" ? { group_id: search.group_id } : {}),
       ...(search.source === "sessions" || search.source === "sidebar" ? { source: search.source } : {}),
     }),
     beforeLoad: ({ preload }) => {

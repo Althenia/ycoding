@@ -120,6 +120,7 @@ operations! {
     CoordinationAttach => "coordination.attach",
     CoordinationDetach => "coordination.detach",
     CoordinationBoard => "coordination.board",
+    CoordinationMemberExecution => "coordination.memberExecution",
     SessionPendingRemove => "session.pending.remove",
     SessionPendingSteer => "session.pending.steer",
     SessionInteractionStatus => "session.interaction.status",

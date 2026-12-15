@@ -42,7 +42,11 @@ const deliver = (events: Fixture["events"]) => {
 }
 
 beforeAll(async () => {
-  relay = await startRelayDouble({})
+  relay = await startRelayDouble({ handler: (request) => {
+    if (request.operation !== "coordination.board") return "default"
+    if (request.input?.groupID !== "cgrp_snapshot") return { ok: false, code: "not_found", message: "Unexpected Project in Board refresh" }
+    return { ok: true, value: { data: { groupID: "cgrp_snapshot", nodes: [{ sessionID: expected.masterID, role: "master", title: "Master", state: "running" }], tasks: [], handoffs: [], reviews: [] } } }
+  } })
   store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
     createTransport: (deviceID, created, fence) => { handlers = created; return createRemoteTransport({ url: relay.wsURL(deviceID), handlers: created, ...fence }) },
@@ -232,5 +236,42 @@ test("a pushed Project change invalidates the Projects overview once per push", 
     expect(store.queryClient.getQueryState(key)?.isInvalidated).toBe(false)
   } finally {
     store.queryClient.invalidateQueries = invalidate
+  }
+})
+
+test("Project Home publications revalidate for live decisions and reconnect, not text deltas", async () => {
+  const homeRelay = await startRelayDouble({})
+  let homeHandlers: RemoteTransportHandlers | undefined
+  const home = createRemoteStore({
+    http: createRemoteHttp({ baseURL: homeRelay.httpURL }),
+    createTransport: (deviceID, created, fence) => { homeHandlers = created; return createRemoteTransport({ url: homeRelay.wsURL(deviceID), handlers: created, ...fence }) },
+    batchMs: 1,
+  })
+  try {
+    await home.load()
+    await waitFor(() => home.state().sessions.length > 0 && homeHandlers !== undefined)
+    const scope = { deviceID: home.state().activeDeviceID!, generation: home.state().generation }
+    const target = { id: "cgrp_snapshot", master: { sessionID: expected.masterID }, revision: 9, active: true }
+    const key = remoteKeys.projectContinuity(scope, target)
+    const otherKey = remoteKeys.projectContinuity({ ...scope, generation: scope.generation + 1 }, target)
+    const publication = { groupID: target.id, masterSessionID: expected.masterID, groupRevision: 9, active: true, changed: true, truncated: false, revision: "publication-9", outcomes: [], workers: [], decisions: [] }
+    home.queryClient.setQueryData(key, publication)
+    home.queryClient.setQueryData(otherKey, publication)
+    homeHandlers!.onEvents!(expected.masterID, [{ type: "session.text.delta", data: { assistantMessageID: "msg_home", ordinal: 0, delta: "Still working" } }])
+    await Promise.resolve()
+    expect(home.queryClient.getQueryState(key)?.isInvalidated).toBe(false)
+    for (const type of ["form.replied", "coordination.updated"]) {
+      homeHandlers!.onEvents!(expected.masterID, [{ type, data: { groupID: target.id, sessionID: expected.masterID, revision: 9 } }])
+      await waitFor(() => home.queryClient.getQueryState(key)?.isInvalidated === true)
+      expect(home.queryClient.getQueryData<typeof publication>(key)).toBe(publication)
+      expect(home.queryClient.getQueryState(otherKey)?.isInvalidated).toBe(false)
+      home.queryClient.setQueryData(key, publication)
+    }
+    homeHandlers!.onReconnect!()
+    expect(home.queryClient.getQueryState(key)?.isInvalidated).toBe(true)
+    expect(home.queryClient.getQueryState(otherKey)?.isInvalidated).toBe(false)
+  } finally {
+    home.dispose()
+    await homeRelay.stop()
   }
 })

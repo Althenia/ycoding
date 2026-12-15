@@ -177,7 +177,13 @@ cargo test --locked -p ycoding-runtime --test config_ops
 
 `debug.location` lists the cached Location keys. `debug.location.evict` removes the canonical key for the request Location scope; held leases keep their service set, the next acquisition builds a new one, and durable history is unchanged.
 
+## Project member execution
+
+`coordination.memberExecution` accepts a local operator request for the current Master and a revisioned Project roster. Core reports each root’s effective mode, change and error without sending input. The operation is absent from MCP and remote control. See [Project coordination](../../specs/coordination.md) and `tests/coordination_wire.rs`.
+
 ## Project work reviews
+
+`coordination.continuity` (6009) reads a single Project, including while it is paused. It uses the same private machine-scoped local and authorized remote dispatch as `coordination.board`, without accepting a caller-selected Location or adding an MCP tool. A missing or different `sinceRevision` returns the current bounded snapshot; the same revision returns metadata and empty outcome, worker and decision lists. `tests/coordination_wire.rs` covers both outcomes and the dispatch boundary.
 
 The coordination worker in `src/coordination.rs` checks for due Project work at startup and every 30 seconds, independently of member events. Core decides whether to admit a [Master review notice](../../specs/coordination.md#master-review-notices) through the Session runner. The timer neither runs Board tasks nor grants authority. `tests/coordination_binding.rs` checks delivery for an overdue routine without a member event.
 

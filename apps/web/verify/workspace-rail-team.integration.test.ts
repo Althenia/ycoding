@@ -169,8 +169,8 @@ test("project context keeps the shared Session search and its draft through rout
   try {
     await page.setViewport(1440, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open project Release train"]')`); attempt++) await Bun.sleep(25)
-    await page.evaluate(`document.querySelector('[aria-label="Open project Release train"]').click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Master conversation for Release train"]')`); attempt++) await Bun.sleep(25)
+    await page.evaluate(`document.querySelector('[aria-label="Open Master conversation for Release train"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.top-bar .project-context-toggle')`); attempt++) await Bun.sleep(25)
     await openSheet(page)
     expect(await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations [aria-current="page"]').dataset.destination`)).toBe("chat")
@@ -417,8 +417,8 @@ test("Project coordination inspects members and reported requests without switch
   const page = await browser.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open project Release train"]')`); attempt++) await Bun.sleep(50)
-    await page.evaluate(`document.querySelector('[aria-label="Open project Release train"]').click()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Open Master conversation for Release train"]')`); attempt++) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('[aria-label="Open Master conversation for Release train"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('[aria-label="Expand project coordination"]')`); attempt++) await Bun.sleep(50)
     const before = await page.evaluate("location.href")
     await page.evaluate(`document.querySelector('[aria-label="Expand project coordination"]').click()`)

@@ -210,7 +210,9 @@ The inventory below uses the current `packages/core/src/database/schema.gen.ts` 
 
 `coordination::work_name` keys the Master’s [tracked work](../../specs/coordination.md#tracked-project-work) by coordination group, not repository: `coordination.work.<groupID>` in `resources::KvTable`. `coordination_work_archive` stores each archived JSON document under `(group_id, work_id)`. The unique `coordination_work_archive_task_idx` indexes `(group_id, task_id)` only for records linked to a task.
 
-`coordination::delete` removes the work KV row, archive records and their index entries with the roster and group. `coordination::remove_session` uses that same path for the Master. Removing a member leaves the group’s work intact. `tests/coordination.rs` checks that another group’s records survive across page boundaries.
+When no work remains open, Core moves the same book to `coordination.context.<groupID>` (`coordination::context_name`) outside the due-work scan. It retains current Project decisions and a bounded list of recent archive IDs, not a second copy of the outcomes. Reopening the active list moves the book back in the same transaction. Older books without these fields remain readable.
+
+`coordination::delete` removes both possible KV keys, archive records and their index entries with the roster and group. `coordination::remove_session` uses that same path for the Master. Removing a member leaves the group’s work intact. `tests/coordination.rs` checks that another group’s records survive across page boundaries.
 
 ## Session-core tables
 

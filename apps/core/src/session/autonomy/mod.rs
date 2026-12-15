@@ -19,7 +19,7 @@ pub use goal_state::{
     InterventionKind, RecoverySeen,
 };
 pub use service::{Applied, Changes, Error, Resolved, Service, Snapshot};
-pub(crate) use service::{effective_in, inherited_in, inherited_in_tx};
+pub(crate) use service::{effective_in, inherited_in, inherited_in_tx, set_root_execution_in};
 pub use state::{
     DEFAULT_MAX_NO_PROGRESS, DecisionChange, DecisionMode, Effective, ExecutionMode, Goal,
     GoalChange, GoalRequest, GoalStatus, Inherited, RequestFailure, RequestStatus, State,

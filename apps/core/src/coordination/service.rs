@@ -62,6 +62,13 @@ pub struct Access {
     pub owned_session_ids: Vec<session::Id>,
     pub owner_session_id: Option<session::Id>,
 }
+#[derive(Debug)]
+pub struct MemberExecution {
+    pub session_id: session::Id,
+    pub execution: Option<autonomy::ExecutionMode>,
+    pub changed: bool,
+    pub error: Option<&'static str>,
+}
 #[derive(Clone, Debug)]
 pub struct OwnerInput {
     pub session_id: session::Id,
@@ -122,7 +129,7 @@ impl Service {
             .await
             .map_err(|_| Error::Store(ycoding_store::Error::Closed))?
     }
-    async fn inherit_master_autonomy(
+    async fn inherit_master_decisions(
         &self,
         master: &session::Id,
         members: &[session::Id],
@@ -235,6 +242,83 @@ impl Service {
         let _ownership = mutex.lock().await;
         effect.await
     }
+    pub async fn set_member_execution(
+        &self,
+        id: &c::GroupId,
+        master: session::Id,
+        revision: u64,
+        count: u64,
+        mode: autonomy::ExecutionMode,
+    ) -> Result<Vec<MemberExecution>, Error> {
+        self.with_ownership(id, async {
+            let group = id.clone();
+            let (mut results, snapshot) = self
+                .client
+                .submit_with_snapshot(move |tx| {
+                    let row = tx
+                        .get::<GroupTable>(&key(group.as_lossless()))?
+                        .ok_or_else(error::not_found)?;
+                    if row.master_session_id != *master.as_lossless()
+                        || !tx
+                            .get::<SessionTable>(&key(master.as_lossless()))?
+                            .is_some_and(|root| {
+                                root.parent_id.is_none()
+                                    && root.scope.as_str() == Some("bound")
+                                    && root.time_archived.is_none()
+                            })
+                    {
+                        return Err(error::denied(
+                            "Select this Project's current Master Session",
+                        ));
+                    }
+                    let members = tables::members_in(tx, &row.id)?;
+                    if row.revision as u64 != revision || members.len() as u64 != count {
+                        return Err(error::conflict());
+                    }
+                    members
+                        .into_iter()
+                        .map(|member| {
+                            let session_id = session::Id::new(member.session_id).map_err(record)?;
+                            let root = tx.get::<SessionTable>(&key(session_id.as_lossless()))?;
+                            let (changed, error) = match root {
+                                Some(root)
+                                    if session_id != master
+                                        && root.parent_id.is_none()
+                                        && root.scope.as_str() == Some("bound") =>
+                                {
+                                    (autonomy::set_root_execution_in(tx, &root, mode)?, None)
+                                }
+                                _ => (false, Some("Not a bound member root")),
+                            };
+                            Ok(MemberExecution {
+                                session_id,
+                                execution: None,
+                                changed,
+                                error,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, ycoding_store::Error>>()
+                })?
+                .await?;
+            self.off_reactor(move |_| {
+                for result in &mut results {
+                    match autonomy::effective_in(&snapshot, &result.session_id) {
+                        Ok(effective) => {
+                            result.execution = Some(effective.execution);
+                            if effective.execution != mode && result.error.is_none() {
+                                result.error =
+                                    Some("Effective execution differs from requested mode");
+                            }
+                        }
+                        Err(_) => result.error = Some("Effective execution unavailable"),
+                    }
+                }
+                Ok(results)
+            })
+            .await
+        })
+        .await
+    }
     pub async fn create(&self, input: c::CreateInput) -> Result<Group, Error> {
         let input = c::CreateInput::decode(&input.encode())?;
         let random = random_event_id()?;
@@ -288,7 +372,7 @@ impl Service {
                 change(row, members, Some(Live::Created), false, true)
             })
             .await?;
-        self.inherit_master_autonomy(&master, &members).await?;
+        self.inherit_master_decisions(&master, &members).await?;
         self.announce(announcement, &commit.updated, master);
         self.off_reactor(move |service| service.group(commit.row, commit.members))
             .await
@@ -360,7 +444,7 @@ impl Service {
             })
             .await?;
         if !preserve_autonomy {
-            self.inherit_master_autonomy(
+            self.inherit_master_decisions(
                 &session::Id::new(commit.row.master_session_id.clone())?,
                 std::slice::from_ref(&joined),
             )
@@ -462,9 +546,6 @@ impl Service {
                 if let Some(name) = input.name {
                     row.name = name;
                 }
-                if master.as_lossless() != &row.master_session_id {
-                    tx.delete::<KvTable>(&pause_key(&id))?;
-                }
                 row.master_session_id = master.into_lossless();
                 row.revision = row.revision.checked_add(1).ok_or_else(error::conflict)?;
                 c::Revision::new(row.revision).map_err(record)?;
@@ -515,7 +596,7 @@ impl Service {
             .filter(|member| !previous.contains(member))
             .cloned()
             .collect::<Vec<_>>();
-        self.inherit_master_autonomy(&group.master_session_id, &added)
+        self.inherit_master_decisions(&group.master_session_id, &added)
             .await?;
         self.announce(announcement, &updated, group.master_session_id.clone());
         Ok(group)
@@ -747,7 +828,11 @@ impl Service {
             },
         );
     }
-    fn group(&self, row: tables::Group, members: Vec<tables::Member>) -> Result<Group, Error> {
+    pub(super) fn group(
+        &self,
+        row: tables::Group,
+        members: Vec<tables::Member>,
+    ) -> Result<Group, Error> {
         let id = c::GroupId::new(row.id.clone())?;
         let live = self
             .shared
@@ -807,7 +892,7 @@ fn pause_name(id: &c::GroupId) -> LosslessString {
     units.extend(id.as_lossless().code_units());
     LosslessString::from_utf16(units)
 }
-fn pause_key(id: &c::GroupId) -> Vec<u8> {
+pub(super) fn pause_key(id: &c::GroupId) -> Vec<u8> {
     ycoding_store::tuple_key(&[KeyPart::String(&pause_name(id))])
 }
 fn scope(group: Group) -> Scope {

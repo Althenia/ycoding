@@ -55,6 +55,7 @@ mod palette;
 mod pictures;
 mod prediction;
 mod project_form;
+mod project_home;
 mod project_members;
 mod project_views;
 mod projects;

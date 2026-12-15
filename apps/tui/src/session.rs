@@ -27,6 +27,8 @@ use std::{
 };
 use ycoding_client::{Client, Error, Location, Scope};
 
+mod member_execution;
+
 struct JoinSet<T> {
     tasks: FuturesUnordered<compio::runtime::JoinHandle<Result<T, Aborted>>>,
 }
@@ -167,7 +169,7 @@ pub(crate) struct App {
     remote_runtime: bool,
     pub system_light: bool,
     pub modal: Modal,
-    pub(crate) legacy_help_scroll: usize,
+    pub(crate) text_dialog_scroll: usize,
     frontend_package_cache: Option<std::path::PathBuf>,
     frontend_manifests: Vec<crate::frontend_extensions::Manifest>,
     frontend_route: Option<(usize, usize)>,
@@ -342,6 +344,10 @@ pub(crate) enum Modal {
     Decision,
     Pending(usize),
     Help,
+    MemberExecution {
+        master: Arc<str>,
+        rows: Option<Vec<String>>,
+    },
     Update(crate::confirm::Confirm),
     Context(usize),
     SessionMemory(crate::session_memory::Memory),
@@ -949,7 +955,7 @@ enum Reply {
         Option<Value>,
         Option<Value>,
     ),
-    Projects(Result<crate::projects::Snapshot, String>),
+    ProjectBrief(u64, Result<ycoding_client::project::Brief, String>),
     RailSwarm(u64, String, String, String, Result<Value, String>),
     Recall(u64, String, io::Result<crate::recall::Recall>),
     Editor(String, Result<Option<Value>, String>),
@@ -969,6 +975,7 @@ enum Reply {
     AttentionProjects(u64, Result<crate::projects::Snapshot, String>),
     AttentionSettled(String, String, u64, bool, io::Result<Value>),
     AttentionFailure(String, String, u64, Value, io::Result<Value>),
+    MemberExecution(Arc<str>, Result<Vec<String>, String>),
     ProjectWrite(crate::projects::Write, Result<Option<String>, String>),
     InlineProjectWrite(
         u64,
@@ -1286,6 +1293,7 @@ enum Action {
     RetrySend,
     Control(Identity, Call, &'static str),
     Projects,
+    MemberExecution(Arc<str>, &'static str),
     ProjectWrite(crate::projects::Write),
     InlineProjectWrite(crate::projects::Write),
     Workspaces(crate::workspaces::Load),
@@ -2357,7 +2365,7 @@ impl App {
             remote_runtime: false,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
-            legacy_help_scroll: 0,
+            text_dialog_scroll: 0,
             frontend_package_cache: None,
             frontend_manifests: Vec::new(),
             frontend_route: None,
@@ -2878,9 +2886,15 @@ impl App {
     }
 
     fn open_session(&mut self, id: String, created: bool) {
+        let conversation = matches!(&self.modal, Modal::Projects(projects)
+            if projects.view == crate::project_views::View::Home
+                && projects.project_ref().is_some_and(|project| project.master.session == id));
         self.dot_thread = None;
         if self.id.as_ref() == Some(&id) {
             self.modal = Modal::None;
+            if conversation {
+                self.switch_view(crate::sheet::View::Focus);
+            }
             return;
         }
         let carry_landing = self.id.is_none()
@@ -2930,8 +2944,12 @@ impl App {
             self.draft = draft;
         }
         self.reset();
-        self.sheets.view = view;
-        self.sheets.chosen = chosen;
+        self.sheets.view = if conversation {
+            crate::sheet::View::Focus
+        } else {
+            view
+        };
+        self.sheets.chosen = chosen || conversation;
         self.restore_view(&id);
         if let Some(active) = self
             .composer
@@ -3082,6 +3100,9 @@ impl App {
         let route = match &mut self.modal {
             Modal::Projects(state) => {
                 state.observe(event);
+                if kind.starts_with("coordination.") || kind == "server.connected" {
+                    state.invalidate_home();
+                }
                 let due = refresh && !state.scheduled;
                 state.scheduled |= due;
                 due
@@ -3368,6 +3389,17 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        if let Modal::Projects(state) = &mut self.modal {
+            state.home = Default::default();
+            state.error = Some(reason.to_owned());
+        }
+        if let Modal::MemberExecution { rows, .. } = &mut self.modal
+            && rows.is_none()
+        {
+            *rows = Some(vec![format!(
+                "{reason}. Member execution outcome unknown; not retried."
+            )]);
+        }
         crate::actions::goal_disconnected(self);
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
@@ -4605,6 +4637,12 @@ impl App {
                 }
                 if up { Key::Up } else { Key::Down }
             }
+            Key::Click { row, col } if matches!(self.modal, Modal::Projects(_)) => {
+                match crate::atelier::page_row(row, dimensions, crate::projects::PAGE_SKIP) {
+                    Some(row) => Key::Click { row, col },
+                    None => return Action::None,
+                }
+            }
             Key::Click { row, col } if matches!(self.modal, Modal::Usage(_)) => {
                 match crate::atelier::page_row(row, dimensions, crate::usage::PAGE_SKIP) {
                     Some(row) => Key::Click { row, col },
@@ -4878,6 +4916,18 @@ impl App {
             .is_some_and(|when| when.elapsed() > self.settings.leader_timeout())
         {
             self.leader = None;
+        }
+        if let Modal::Projects(projects) = &mut self.modal
+            && projects.view == crate::project_views::View::List
+            && projects.confirm.is_none()
+            && self
+                .keymap
+                .commands(self.leader.is_some(), &key)
+                .contains(&"projects.home")
+        {
+            self.leader = None;
+            projects.open_home();
+            return Action::None;
         }
         if self.leader.is_none()
             && matches!(self.modal, Modal::Workspaces(_))
@@ -5663,11 +5713,11 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Help => {
-                let limit = view::legacy_help_scroll_limit(self, dimensions);
-                let offset = self.legacy_help_scroll.min(limit);
+            Modal::Help | Modal::MemberExecution { .. } => {
+                let limit = view::text_dialog_scroll_limit(self, dimensions);
+                let offset = self.text_dialog_scroll.min(limit);
                 let page = bounded.map_or(1, |(_, _, _, height)| height.saturating_sub(4).max(1));
-                self.legacy_help_scroll = match key {
+                self.text_dialog_scroll = match key {
                     Key::Escape => {
                         self.modal = Modal::None;
                         0
@@ -6232,6 +6282,9 @@ impl App {
         if crate::composer::worker(self) {
             return Action::None;
         }
+        if let Some(action) = self.member_sandbox(delivery) {
+            return action;
+        }
         if let Some(next) = crate::actions::submit(self) {
             return self.act(next);
         }
@@ -6632,7 +6685,7 @@ impl App {
                 Action::None
             }
             Command::Help => {
-                self.legacy_help_scroll = 0;
+                self.text_dialog_scroll = 0;
                 self.modal = Modal::Help;
                 Action::None
             }
@@ -6666,6 +6719,7 @@ impl App {
             Command::Projects => {
                 let mut projects = crate::projects::Projects::new(self.id.clone(), epoch_millis());
                 projects.notifications = self.settings.coordination_notifications();
+                projects.home_key = self.keymap.label("projects.home", false);
                 self.modal = Modal::Projects(Box::new(projects));
                 Action::Projects
             }
@@ -10713,7 +10767,9 @@ async fn connected(
         swarm_read: 0,
         project_reads: 0,
         project_read_active: false,
-        project_read_due: app.inline_projects.is_some() || app.rail_swarm.is_some(),
+        project_read_due: app.inline_projects.is_some()
+            || app.rail_swarm.is_some()
+            || matches!(app.modal, Modal::Projects(_)),
         project_snapshot: None,
     };
     next_frontend_manifest(
@@ -10724,6 +10780,7 @@ async fn connected(
         app.frontend_package_cache.as_deref(),
         &mut state.frontend_specs,
     );
+    let mut brief_generation = 0;
     let mut next_refresh = Instant::now() + Duration::from_secs(10);
     let mut next_editor = Instant::now();
     let (editor_tx, editor_rx) = async_channel::bounded(32);
@@ -10816,11 +10873,31 @@ async fn connected(
         if state.project_read_due && !state.project_read_active {
             state.project_read_due = false;
             state.project_read_active = true;
+            if let Modal::Projects(projects) = &mut app.modal {
+                projects.scheduled = false;
+            }
             let client = client.clone();
             let read = state.project_reads;
             jobs.spawn(async move {
                 Reply::AttentionProjects(read, crate::projects::load(&client).await)
             });
+        }
+        if !state.project_read_active
+            && let Modal::Projects(projects) = &mut app.modal
+            && projects.view == crate::project_views::View::Home
+            && !projects.revalidating
+            && projects.error.is_none()
+            && let Some(project) = projects
+                .items
+                .as_ref()
+                .and_then(|items| items.get(projects.cursor_index()))
+        {
+            projects
+                .home
+                .start(project, &mut brief_generation, |read, target| {
+                    let client = client.clone();
+                    jobs.spawn(async move { Reply::ProjectBrief(read, target.load(&client).await) })
+                });
         }
         if let Some(swarm) = &mut app.rail_swarm
             && swarm.dirty
@@ -11407,7 +11484,10 @@ async fn connected(
                                     swarm.invalidate();
                                 }
                                 state.project_snapshot = None;
-                                if app.inline_projects.is_some() || app.rail_swarm.is_some() {
+                                if let Modal::Projects(projects) = &mut app.modal {
+                                    projects.invalidate_home();
+                                }
+                                if app.inline_projects.is_some() || app.rail_swarm.is_some() || matches!(app.modal, Modal::Projects(_)) {
                                     state.project_reads = state.project_reads.wrapping_add(1);
                                     state.project_read_due = true;
                                 }
@@ -11419,6 +11499,11 @@ async fn connected(
                             Feed::SessionCovered(id) | Feed::SessionResubscribed(id) => {
                                 if app.id.as_deref() == Some(id.as_str()) {
                                     app.resubscribed();
+                                    if let Modal::Projects(projects) = &mut app.modal {
+                                        projects.invalidate_home();
+                                        state.project_reads = state.project_reads.wrapping_add(1);
+                                        state.project_read_due = true;
+                                    }
                                     state.sync = None;
                                     state.sync_retry.reset();
                                     state.buffered = Backlog::default();
@@ -11536,15 +11621,8 @@ async fn connected(
                                 {
                                     usage_jobs(&mut jobs, client, &app.location, usage.event(kind));
                                 }
-                                if reads.route {
-                                    let client = client.clone();
-                                    jobs.spawn(async move {
-                                        compio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                        Reply::Projects(crate::projects::load(&client).await)
-                                    });
-                                }
                                 notification_event(app, &event);
-                                if reads.attention {
+                                if reads.route || reads.attention {
                                     state.project_reads = state.project_reads.wrapping_add(1);
                                     state.project_read_due = true;
                                 }
@@ -11583,17 +11661,10 @@ async fn connected(
                                     app.forms_fresh = false;
                                     state.needs_forms = true;
                                 }
-                                if wire::field(&event, "type") == Some("coordination.subagent.request.blocked")
+                                if wire::field(&event, "type").is_some_and(|kind| kind.starts_with("coordination."))
                                 {
                                     let reads = app.project_event(&event);
-                                    if reads.route {
-                                        let client = client.clone();
-                                        jobs.spawn(async move {
-                                            compio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                            Reply::Projects(crate::projects::load(&client).await)
-                                        });
-                                    }
-                                    if reads.attention {
+                                    if reads.route || reads.attention {
                                         state.project_reads = state.project_reads.wrapping_add(1);
                                         state.project_read_due = true;
                                     }
@@ -11714,7 +11785,7 @@ async fn connected(
                                 transition=Some(Transition::Switch(id));
                                 break;
                             }
-                            Action::Switch(_)=>{app.dot_thread=None; app.modal=Modal::None;},
+                            Action::Switch(id)=>app.switch(id),
                             Action::DotThread(op)=>{
                                 let client=client.clone(); let location=app.location.clone();
                                 jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
@@ -11898,8 +11969,8 @@ async fn connected(
                                 break;
                             }
                             Action::Projects=>{
-                                let client=client.clone();
-                                jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
+                                state.project_reads=state.project_reads.wrapping_add(1);
+                                state.project_read_due=true;
                             }
                             Action::InlineProjectWrite(mut write)=>{
                                 if let Some((owner,project))=app.inline_projects.as_ref().and_then(|inline| inline.current.as_ref().zip(inline.project_ref())) {
@@ -11911,6 +11982,13 @@ async fn connected(
                                         Reply::InlineProjectWrite(epoch,owner,project,write,result)
                                     });
                                 }
+                            }
+                            Action::MemberExecution(master,execution)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {
+                                    let result=member_execution::perform(&client,&master,execution).await;
+                                    Reply::MemberExecution(master,result)
+                                });
                             }
                             Action::ProjectWrite(write)=>{
                                 let client=client.clone();
@@ -12069,10 +12147,8 @@ async fn connected(
                         if let Some(skills) = data.skills { app.skill_catalog = skills; }
                     }
                     Reply::Completion(location, serial, (result, references))=>app.completion_settled(location,serial,result,references),
-                    Reply::Projects(result)=>if let Modal::Projects(projects)=&mut app.modal {
-                        projects.scheduled=false;
-                        projects.apply(result,epoch_millis());
-                        crate::browse::focus(app);
+                    Reply::ProjectBrief(read,result)=>if let Modal::Projects(projects)=&mut app.modal {
+                        projects.home.settle(read,result);
                     },
                     Reply::Recall(session_gen,id,result)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) {
                         match result {Ok(mut recall)=>{for mut event in std::mem::take(&mut app.recall.entries) {event["type"]=json!("session.recall.recorded");recall.event(&event);} app.recall=recall;},Err(error)=>app.status(format!("Recall history unavailable: {error}"),true)}
@@ -12099,6 +12175,10 @@ async fn connected(
                     Reply::AttentionProjects(read,result)=>{
                         state.project_read_active=false;
                         if read!=state.project_reads {continue;}
+                        if let Modal::Projects(projects)=&mut app.modal {
+                            projects.apply(result.clone(),epoch_millis());
+                            crate::browse::focus(app);
+                        }
                         match result {
                             Ok(snapshot)=>{
                                 apply_project_snapshot(app,&snapshot);
@@ -12171,10 +12251,11 @@ async fn connected(
                             if app.id.as_ref()!=Some(&id) {transition=Some(Transition::Switch(id));}
                         }
                     }
+                    Reply::MemberExecution(master,result)=>app.settle_member_execution(&master,result),
                     Reply::ProjectWrite(write,result)=>{
                         let open=if let Modal::Projects(projects)=&mut app.modal {projects.settle(&write,result)} else {None};
-                        let client=client.clone();
-                        jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
+                        state.project_reads=state.project_reads.wrapping_add(1);
+                        state.project_read_due=true;
                         if let Some(id)=open {
                             app.modal=Modal::None;
                             if app.id.as_ref()!=Some(&id) {transition=Some(Transition::Switch(id));}
@@ -17004,6 +17085,20 @@ mod tests {
                 "Intent: inspect\n\n# Details\nCheck this"
             );
         }
+    }
+
+    #[test]
+    fn invalid_member_sandbox_command_never_enters_prompt_outbox() {
+        let mut app = transcript_app("ses_test", vec![]);
+        app.draft.insert("/sandbox members full-access");
+
+        let action = app.edit(Key::Enter, (80, 24));
+
+        assert!(
+            matches!(action, Action::None) && !app.has_local_submissions(),
+            "invalid member sandbox command must not enter model admission"
+        );
+        assert!(app.notice.contains("/sandbox members"), "{}", app.notice);
     }
 
     #[test]
@@ -22918,6 +23013,67 @@ mod tests {
             app.project_event(&json!({"type":"server.connected","data":{}}))
                 .attention
         );
+    }
+
+    #[test]
+    fn project_home_keeps_drafts_and_uses_the_scoped_binding_and_master_focus() {
+        let size = (140, 40);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_one".into()),
+        );
+        app.draft.insert("Unsent draft");
+        app.keymap = crate::keymap::Keymap::new(&json!({"projects.home":"<leader>h"}));
+        assert!(matches!(app.run(Command::Projects), Action::Projects));
+        let Modal::Projects(projects) = &mut app.modal else {
+            panic!("expected Projects");
+        };
+        projects.apply(Ok(live_project(epoch_millis(), "running")), epoch_millis());
+        let screen = |app: &App| {
+            crate::testing::grid(&view::frame(app, size))
+                .rows()
+                .join("\n")
+        };
+        assert!(screen(&app).contains("Project home"));
+        assert_eq!(
+            app.project_event(&json!({"type":"message.part.delta","data":{"sessionID":"ses_one"}})),
+            ProjectReads::default()
+        );
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.edit(Key::Tab, size), Action::None));
+        assert!(screen(&app).contains("[⌃x h] Project home"));
+        assert!(matches!(app.edit(Key::Ctrl('x'), size), Action::None));
+        assert!(matches!(app.edit(Key::Char('h'), size), Action::None));
+        assert!(screen(&app).contains("Master conversation"));
+        assert!(
+            app.project_event(&json!({"type":"coordination.updated"}))
+                .route
+        );
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(screen(&app).contains("Refreshing Project"));
+        assert!(!screen(&app).contains("Master conversation"));
+        assert_eq!(app.draft.text(), "Unsent draft");
+        app.disconnected("Connection closed");
+        assert!(screen(&app).contains("Connection closed"));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.edit(Key::Char('r'), size), Action::Projects));
+        let Modal::Projects(projects) = &mut app.modal else {
+            panic!("expected Projects");
+        };
+        projects.apply(Ok(live_project(epoch_millis(), "idle")), epoch_millis());
+        let Action::Switch(target) = app.edit(Key::Enter, size) else {
+            panic!("expected navigation");
+        };
+        assert_eq!(target, "ses_master");
+        app.switch(target);
+        app.sheets.adapt(size.0);
+        assert_eq!(app.sheets.view, crate::sheet::View::Focus);
+        assert!(app.draft.text().is_empty());
+        app.switch("ses_one".into());
+        assert_eq!(app.draft.text(), "Unsent draft");
     }
 
     #[test]

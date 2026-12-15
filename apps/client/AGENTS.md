@@ -21,6 +21,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | `src/executor.rs`, `src/executor/native.rs`, `src/executor/codex.rs` | `Backend`, `NativeExecutor`, and the decoder for the Codex app-server subset |
 | `src/terminal.rs` | PTY info, ticket and control requests |
 | `src/monitoring.rs` | Shared TUI and Desktop text for prepared monitoring observations |
+| `src/project.rs` | TUI and Desktop Project brief and inbox presentation, scoped to the selected group, Master, revision and active state |
 | `src/quota.rs` | Match windows to forecast evidence within one Usage dashboard publication |
 | `src/usage.rs` | Present token-reporting coverage for native Usage reports |
 | `src/lifecycle.rs`, `src/live_deltas.rs`, `src/recall.rs` | Folds of lifecycle and recall events and the subgroup-independent live delta overlay for rendering |

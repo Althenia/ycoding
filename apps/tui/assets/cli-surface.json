@@ -1173,6 +1173,11 @@
     "operationID": 6008
   },
   {
+    "method": "coordination.continuity",
+    "operation": "coordination.continuity",
+    "operationID": 6009
+  },
+  {
     "method": "dots.get",
     "operation": "dots.get",
     "operationID": 2068

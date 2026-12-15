@@ -352,6 +352,7 @@ pub(crate) struct Project {
     pub created: u64,
     pub paused_reason: Option<String>,
     pub delegated: Option<Value>,
+    pub inbox: Vec<ycoding_client::project::Entry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +395,7 @@ impl Project {
             paused_reason: value["pausedReason"].as_str().map(str::to_owned),
             delegated: Some(value["settings"]["delegatedDecisions"].clone())
                 .filter(|value| !value.is_null()),
+            inbox: ycoding_client::project::inbox(value),
         })
     }
 
@@ -539,6 +541,10 @@ pub(crate) struct Projects {
     pub entry: crate::project_members::Mode,
     pub confirm: Option<(crate::confirm::Confirm, Write)>,
     pub scheduled: bool,
+    pub revalidating: bool,
+    pub home: crate::project_home::Home,
+    pub home_key: Option<String>,
+    pub home_hit: std::cell::Cell<Option<(usize, usize)>>,
     pub recovery: Option<crate::project_views::Recovery>,
     position: usize,
     selected: Option<String>,
@@ -595,11 +601,21 @@ impl Projects {
         Self {
             current,
             clock,
+            home_key: crate::keymap::Keymap::default().label("projects.home", false),
             ..Self::default()
         }
     }
 
+    pub(crate) fn invalidate_home(&mut self) {
+        self.home = Default::default();
+        self.revalidating = true;
+    }
+
     pub fn apply(&mut self, result: Result<Snapshot, String>, now: u64) {
+        use crate::project_views::View;
+        let initial = self.view == View::List && self.items.is_none();
+        self.scheduled = false;
+        self.revalidating = false;
         match result {
             Ok(mut snapshot) => {
                 let observed = self
@@ -619,8 +635,34 @@ impl Projects {
                 self.choices = snapshot.roots;
                 self.error = None;
                 self.loaded_at = Some(now);
+                if initial
+                    && let Some(current) = &self.current
+                    && let Some(index) = self
+                        .items
+                        .iter()
+                        .flatten()
+                        .position(|item| item.role(current).is_some())
+                {
+                    self.select_index(index);
+                    self.open_home();
+                } else if self.view == View::Home {
+                    if let Some(project) = self
+                        .items
+                        .as_ref()
+                        .and_then(|items| items.get(self.cursor_index()))
+                        && Some(&project.id) == self.selected.as_ref()
+                    {
+                        self.home.refresh(project);
+                    } else {
+                        self.home = Default::default();
+                        self.view = View::List;
+                    }
+                }
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.home = Default::default();
+                self.error = Some(error);
+            }
         }
         if !matches!(
             self.view,
@@ -659,6 +701,19 @@ impl Projects {
         let clock = self.at(now);
         let (width, height) = size;
         let mut canvas = Canvas::new(size);
+        self.home_hit.set(None);
+        if self.view == View::Home
+            && let Some(project) = self.project_ref()
+        {
+            if self.revalidating && self.error.is_none() {
+                canvas.text(3, 3, width, "Refreshing Project…", QUIET, false);
+                canvas.text(3, height.saturating_sub(1), width, "esc back", QUIET, false);
+                return canvas.frame(None);
+            }
+            return self
+                .home
+                .render(canvas, size, project, self.error.as_deref());
+        }
         if width < 8 || height < 6 {
             return canvas.frame(None);
         }
@@ -669,7 +724,7 @@ impl Projects {
             .map(|project| project.name.as_str())
             .unwrap_or_default();
         let suffix = match self.view {
-            View::List => String::new(),
+            View::List | View::Home => String::new(),
             View::New => " › New project".into(),
             View::Settings => format!(" › {name} › Settings"),
             View::Members => format!(" › {name} › Members"),
@@ -894,11 +949,22 @@ impl Projects {
             canvas.text(inner, row, limit, "  [n] + New project", INFO, false);
         }
         if footer > 0 {
+            let home = self
+                .home_key
+                .as_ref()
+                .map(|key| format!("[{key}] Project home  "))
+                .unwrap_or_default();
+            if !home.is_empty() {
+                self.home_hit.set(Some((
+                    y + h - 3,
+                    (inner + home.trim_end().width()).min(limit),
+                )));
+            }
             canvas.text(
                 inner,
                 y + h - 3,
                 limit,
-                "[a] Add session  [m] Members",
+                &format!("{home}[a] Add session  [m] Members"),
                 INFO,
                 false,
             );
@@ -1345,6 +1411,7 @@ pub(crate) fn refreshes(kind: &str) -> bool {
             | "server.connected"
     ) || [
         "session.execution.",
+        "session.review.",
         "form.",
         "question.",
         "permission.",
@@ -1422,7 +1489,9 @@ pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
         )
         .await?;
         projects.push(
-            Project::parse(&detail["data"]).ok_or_else(|| "Invalid Project data".to_owned())?,
+            Project::parse(&detail["data"])
+                .filter(|project| project.id == id)
+                .ok_or_else(|| "Invalid Project data".to_owned())?,
         );
     }
     let mut roots = Vec::new();
@@ -2071,6 +2140,66 @@ mod tests {
             let action = crate::project_form::titlecase(&confirm.label);
             assert!(frame.lines.iter().any(|line| line.text.contains(&action)));
         }
+    }
+
+    #[test]
+    fn project_home_opens_on_the_current_project_and_keeps_the_master_explicit() {
+        let mut projects = Projects::new(Some("ses_apiworker0001".into()), NOW);
+        projects.apply(Ok(snapshot(ready())), NOW);
+        assert_eq!(projects.project().unwrap().name, "Release train");
+        for size in [(80, 24), (140, 40)] {
+            let frame = projects.render(size, NOW, "", 0);
+            let lines = frame
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                lines.contains("Project home") && lines.contains("Release train"),
+                "{lines}"
+            );
+            assert!(
+                lines.contains("Loading brief") && lines.contains("Master conversation"),
+                "{lines}"
+            );
+            assert!(!lines.contains("Migration agent"));
+        }
+        assert!(matches!(projects.key(&Key::Enter), Outcome::Open(id) if id == "ses_lead00000001"));
+        assert!(matches!(projects.key(&Key::Escape), Outcome::None));
+        assert_eq!(projects.view, crate::project_views::View::List);
+        assert_eq!(projects.cursor_index(), 1);
+        assert!(matches!(projects.key(&Key::Escape), Outcome::Back));
+    }
+
+    #[test]
+    fn project_home_inbox_names_the_reported_request_without_answering_it() {
+        let project = Project::parse(&json!({
+            "id":"cgrp_release0001", "name":"Release", "active":true, "revision":5,
+            "master":participant("ses_lead00000001"),
+            "members":[{"sessionID":"ses_infraworker01", "title":"Infra worker", "state":"waiting",
+                "pending":[{"kind":"question", "requestID":"req_1", "summary":"Which target?", "fingerprint":"private-marker"}]}]
+        })).unwrap();
+        let mut projects = Projects::new(Some("ses_lead00000001".into()), NOW);
+        projects.apply(Ok(snapshot(vec![project])), NOW);
+        let frame = projects.render((80, 24), NOW, "", 0);
+        let lines = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lines.contains("Inbox")
+                && lines.contains("Which target?")
+                && lines.contains("Infra worker"),
+            "{lines}"
+        );
+        assert!(!lines.contains("private-marker"));
+        assert!(matches!(projects.key(&Key::Down), Outcome::None));
+        assert!(
+            matches!(projects.key(&Key::Enter), Outcome::Open(id) if id == "ses_infraworker01")
+        );
     }
 
     #[test]

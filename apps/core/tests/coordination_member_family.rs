@@ -682,15 +682,33 @@ async fn phase_recovered_child_question(family: &Family, runtimes: &Runtimes) {
     assert_eq!(runtimes.sessions.pending_list(&member_id).unwrap().len(), 1);
 }
 
+#[path = "coordination_member_family/detach.rs"]
+mod detach;
+
+fn isolated_detach() -> bool {
+    if std::env::var_os("YCODING_TEST_ISOLATED_DETACH").is_some() {
+        return true;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env("YCODING_TEST_ISOLATED_DETACH", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[compio::test]
 async fn detaching_member_ignores_settled_external_subagent_notification_without_assistant_fields()
 {
-    if std::env::var_os("YCODING_TEST_ISOLATED_DETACH").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "detaching_member_ignores_settled_external_subagent_notification_without_assistant_fields"])
-            .env("YCODING_TEST_ISOLATED_DETACH", "1")
-            .status().unwrap();
-        assert!(status.success());
+    if !isolated_detach() {
         return;
     }
     let family = family().await;

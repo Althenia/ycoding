@@ -730,6 +730,11 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, intent: Intent) {
+        if let Intent::OpenProjectConversation(target) = &intent
+            && !target.matches(&self.state)
+        {
+            return;
+        }
         if let Intent::OpenTeamChild {
             revision,
             master_id,
@@ -757,13 +762,18 @@ impl Desktop {
             self.clear_pairing_disclosure();
             self.system_opener = None;
         }
-        if matches!(
-            intent,
-            Intent::SelectSession { .. }
-                | Intent::OpenTeamChild { .. }
-                | Intent::NewChat
-                | Intent::OpenDotThread(_)
-        ) {
+        let switching_project_conversation = matches!(&intent,
+            Intent::OpenProjectConversation(target)
+                if self.state.chat.selected_session.as_ref() != Some(&target.master_session_id));
+        if switching_project_conversation
+            || matches!(
+                intent,
+                Intent::SelectSession { .. }
+                    | Intent::OpenTeamChild { .. }
+                    | Intent::NewChat
+                    | Intent::OpenDotThread(_)
+            )
+        {
             self.pane = Pane::Transcript;
             self.park_review();
             self.close_request();
@@ -785,6 +795,9 @@ impl Desktop {
             Intent::OpenTeamChild {
                 revision, child_id, ..
             } => Some((*revision, child_id.clone())),
+            Intent::OpenProjectConversation(target) if switching_project_conversation => {
+                Some((target.revision, target.master_session_id.clone()))
+            }
             _ => None,
         };
         let navigating =
@@ -1038,8 +1051,12 @@ impl Desktop {
             } else if view::focus_connection_mode(Some(prior_page), self.state.page) {
                 window.focus(&self.mode_focus, cx);
             } else if self.state.page == Page::Chat && !self.palette.is_open() {
+                if self.state.project_home.conversation.is_some() {
+                    self.set_atelier_view(crate::atelier::View::Focus);
+                }
                 window.focus(&self.composer.focus_handle(cx), cx);
-            } else if prior_page == Page::Chat && self.composer.focus_handle(cx).is_focused(window)
+            } else if self.state.page == Page::Projects
+                || (prior_page == Page::Chat && self.composer.focus_handle(cx).is_focused(window))
             {
                 window.focus(&self.focus, cx);
             }
@@ -1865,6 +1882,8 @@ impl Desktop {
                     Intent::NewChat
                         | Intent::SelectSession { .. }
                         | Intent::OpenTeamChild { .. }
+                        | Intent::OpenProjectConversation(_)
+                        | Intent::SelectProject(_)
                         | Intent::Show(Page::Team)
                 ) || matches!(intent, Intent::Show(page) if page != Page::Chat)
                 {
@@ -1884,7 +1903,10 @@ impl Desktop {
                 {
                     self.close_switcher(window, cx);
                 }
-                if matches!(intent, Intent::NewChat | Intent::Show(_)) {
+                if matches!(intent, Intent::NewChat | Intent::Show(_))
+                    || matches!(intent, Intent::SelectProject(_))
+                        && self.state.page != Page::Projects
+                {
                     self.reading = reading::Panels::default();
                 }
                 self.dispatch(intent);
@@ -3668,11 +3690,17 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .child(top_bar)
-            .child(div().mx(px(margin)).child(gpui_view::connection_banner(
-                &state,
-                palette,
-                submit.clone(),
-            )))
+            .when(
+                state.page != Page::Projects
+                    || state.connection.phase != ui::ConnectionPhase::Reconnecting,
+                |content| {
+                    content.child(div().mx(px(margin)).child(gpui_view::connection_banner(
+                        &state,
+                        palette,
+                        submit.clone(),
+                    )))
+                },
+            )
             .child(page)
             .children(self.panel_menu(bar_width, palette));
         let content = if show_companion {

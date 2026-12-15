@@ -2,6 +2,7 @@ syntax = "proto2";
 package ycoding.v5;
 import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
+import "ycoding/v5/session.proto";
 import "ycoding/v5/shared.proto";
 
 option (ycoding.v5.operation_range) = { first: 6000 last: 6099 };
@@ -394,6 +395,119 @@ message Coordination_BoardReview {
   required Coordination_PendingRequest request = 2;
 }
 
+message coordination_continuity_Request_params {
+  required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }];
+  optional LosslessString sinceRevision = 2;
+}
+
+message coordination_continuity_Request {
+  required coordination_continuity_Request_params params = 1;
+}
+
+message coordination_continuity_Result {
+  required Coordination_Continuity data = 1;
+}
+
+message Coordination_Continuity {
+  required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }];
+  required LosslessString masterSessionID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  required uint64 groupRevision = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.Revision" integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString revision = 4;
+  required bool active = 5;
+  required bool changed = 6;
+  required bool truncated = 7;
+  required Coordination_Continuity_outcomes outcomes = 8;
+  required Coordination_Continuity_workers workers = 9;
+  required Coordination_Continuity_decisions decisions = 10;
+}
+
+message Coordination_Continuity_outcomes {
+  repeated Coordination_ContinuityOutcome items = 1;
+}
+
+message Coordination_ContinuityOutcome {
+  required LosslessString workID = 1;
+  required LosslessString kind = 2;
+  required LosslessString objective = 3;
+  required LosslessString acceptance = 4;
+  required uint64 priority = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 revision = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString state = 7;
+  required uint64 occurrence = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString taskID = 9 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/coordination.ts#CoordinationGroup" }];
+  optional LosslessString sessionID = 10 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  optional LosslessString ownerSessionID = 11 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  optional LosslessString evidence = 12;
+  optional uint64 nextDueAt = 13 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required Coordination_ContinuityOutcome_dependsOnTaskIDs dependsOnTaskIDs = 14;
+}
+
+message Coordination_ContinuityOutcome_dependsOnTaskIDs {
+  repeated LosslessString items = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/coordination.ts#CoordinationGroup" }];
+}
+
+message Coordination_Continuity_workers {
+  repeated Coordination_ContinuityWorker items = 1;
+}
+
+message Coordination_ContinuityWorker {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  optional LosslessString ownerSessionID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  required LosslessString state = 3;
+  optional LosslessString taskID = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/coordination.ts#CoordinationGroup" }];
+  required bool pending = 5;
+  required bool uncertain = 6;
+  required bool stopped = 7;
+  optional LosslessString note = 8;
+}
+
+message Coordination_Continuity_decisions {
+  repeated Coordination_ContinuityDecision items = 1;
+}
+
+message Coordination_ContinuityDecision {
+  required LosslessString key = 1;
+  required LosslessString value = 2;
+  required uint64 revision = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString workID = 4;
+  optional uint64 supersedes = 5 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message coordination_member_execution_Request_params {
+  required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }];
+}
+
+message Coordination_MemberExecutionInput {
+  required LosslessString masterSessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  required uint64 revision = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.Revision" integer_min: "0" integer_max: "9007199254740991" }];
+  required SessionAutonomy_ExecutionMode execution = 3;
+  required uint64 memberCount = 4 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "64" }];
+}
+
+message coordination_member_execution_Request {
+  required coordination_member_execution_Request_params params = 1;
+  required Coordination_MemberExecutionInput payload = 2;
+}
+
+message coordination_member_execution_Reply {
+  required Coordination_MemberExecutionResult data = 1;
+}
+
+message Coordination_MemberExecutionResult {
+  required Coordination_MemberExecutionResult_members members = 1;
+}
+
+message Coordination_MemberExecutionResult_members {
+  repeated Coordination_MemberExecution items = 1 [(ycoding.v5.constraints) = { count_max: 64 }];
+}
+
+message Coordination_MemberExecution {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
+  optional SessionAutonomy_ExecutionMode execution = 2;
+  required bool changed = 3;
+  optional LosslessString error = 4;
+}
+
 service server_coordination {
   rpc coordination_settings(coordination_settings_Request) returns (coordination_settings_Result) {
     option (ycoding.v5.operation) = {
@@ -551,6 +665,40 @@ service server_coordination {
       roles: RELAY
       scope: MACHINE
       mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc coordination_continuity(coordination_continuity_Request) returns (coordination_continuity_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 6009
+      diagnostic_name: "coordination.continuity"
+      error_types: "ycoding.v5.CoordinationError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc coordination_member_execution(coordination_member_execution_Request) returns (coordination_member_execution_Reply) {
+    option (ycoding.v5.operation) = {
+      operation_id: 6010
+      diagnostic_name: "coordination.memberExecution"
+      error_types: "ycoding.v5.CoordinationError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      scope: MACHINE
+      mutation: MUTATION
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK

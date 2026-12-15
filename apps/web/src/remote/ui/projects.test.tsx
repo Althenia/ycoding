@@ -2,7 +2,9 @@ import { expect, test } from "bun:test"
 import { QueryClient, QueryObserver } from "@tanstack/solid-query"
 import { renderToString } from "solid-js/web"
 import { ProjectPanel, ProjectsPage, projectDirectoryTarget, type ProjectsData } from "./projects"
+import { ProjectHomeView } from "./project-home"
 import type { ProjectDetail } from "../coordination"
+import { ProjectReadError, readProjectContinuity } from "../project-continuity"
 
 const project: ProjectDetail = {
   id: "cgrp_sample", name: "Sample", revision: 1, active: true, created: 1, updated: 1,
@@ -12,10 +14,10 @@ const project: ProjectDetail = {
     pending: [{ kind: "permission", requestID: "req_sample", summary: "Approve workspace access" }] }],
 }
 
-function projectData(): ProjectsData {
+function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data"]>["groups"] = [], connected = true): ProjectsData {
   const query = new QueryObserver<NonNullable<ReturnType<ProjectsData["query"]>["data"]>>(new QueryClient(), {
     queryKey: ["project-panel"], enabled: false,
-    initialData: { groups: [], central: undefined },
+    initialData: { groups, central: undefined },
     queryFn: async () => { throw new Error("Initial Project rows do not start queries") },
   })
   return {
@@ -23,9 +25,9 @@ function projectData(): ProjectsData {
     freshness: () => ({ stale: false, text: "Updated just now", cause: undefined, lastGood: "Updated just now" }),
     get remote(): never { throw new Error("Initial Project rows do not read the connection") },
     query: () => query.getCurrentResult(),
-    connected: () => true,
+    connected: () => connected,
     ready: () => query.getCurrentResult().data,
-    groups: () => [],
+    groups: () => groups,
     creating: () => false,
     setCreating: () => { throw new Error("Unexpected creation change") },
     setPending: () => { throw new Error("Unexpected pending change") },
@@ -62,6 +64,100 @@ test("Atelier gap: an empty Projects page has one New project action", () => {
   expect(html.match(/New project<\/button>/g)).toHaveLength(1)
 })
 
+test("the selected Project starts with outcomes, not execution or member management", () => {
+  const html = renderToString(() => <ProjectsPage data={projectData([{
+    detail: project,
+    summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+  }])} />)
+  const sectionTitles = [...html.matchAll(/<h3\b[^>]*>([^<]+)<\/h3>/g)].map((match) => match[1]?.replaceAll("&amp;", "&"))
+  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
+  expect(html).toContain("Open Master conversation")
+  expect(html).toContain('aria-label="Open session Member to review"')
+  expect(html).not.toContain("Capacity &amp; activity")
+  expect(html).not.toContain('aria-label="Delete session Member"')
+  expect(html).not.toContain('aria-label="Open session Member"')
+})
+
+const publication = {
+  groupID: project.id, masterSessionID: project.master.sessionID, groupRevision: project.revision, revision: "publication-2", active: true, changed: true, truncated: true,
+  outcomes: [
+    { workID: "work_first", kind: "assignment", objective: "Keep the runtime order", acceptance: "Check the published order", priority: 3, revision: 4, state: "blocked", occurrence: 1, dependsOnTaskIDs: ["msg_prior"] },
+    { workID: "work_verify", kind: "assignment", objective: "Verify checkout", acceptance: "The checkout check succeeds", priority: 1, revision: 2, state: "verified", occurrence: 1, evidence: "Checkout check exited zero", dependsOnTaskIDs: [] },
+    { workID: "work_review", kind: "assignment", objective: "Still needs review", acceptance: "Read check output", priority: 0, revision: 2, state: "review", occurrence: 1, dependsOnTaskIDs: [] },
+    { workID: "work_watch", kind: "responsibility", objective: "Watch readiness", acceptance: "Check ongoing readiness", priority: 0, revision: 2, state: "watching", occurrence: 2, dependsOnTaskIDs: [] },
+    { workID: "work_cancel", kind: "assignment", objective: "Cancel old migration", acceptance: "Old migration is no longer required", priority: 0, revision: 2, state: "cancelled", occurrence: 1, dependsOnTaskIDs: [] },
+  ],
+  workers: [{ sessionID: "ses_member", ownerSessionID: "ses_master", state: "waiting", pending: true, uncertain: false, stopped: false, taskID: "msg_verify" }],
+  decisions: [{ key: "Migration sequence", value: "Check the database before switching traffic", revision: 5, workID: "work_first", supersedes: 4 }],
+}
+
+function knownHome(error?: ProjectReadError, selected = project, connected = true) {
+  const parsed = readProjectContinuity({ data: publication }, project)
+  expect(parsed).toBeDefined()
+  return renderToString(() => <ProjectHomeView data={projectData([], connected)} project={selected} publication={parsed} error={error} enabled={connected} onRefresh={() => undefined} />)
+}
+
+function section(html: string, name: string) {
+  return html.split(`data-section="${name}"`)[1]?.split("</section>")[0]?.replace(/<!--.*?-->/g, "") ?? ""
+}
+
+test("Home keeps same-key decisions in their published scopes before and after supersession", () => {
+  const global = { key: "Destination", value: "Local build", revision: 1 }
+  const first = { key: "Destination", value: "Preview build", workID: "work_first", revision: 1 }
+  const review = { key: "Destination", value: "Review build", workID: "work_review", revision: 1 }
+  const rows = (decision: typeof first & { supersedes?: number }) => {
+    const snapshot = { ...publication, decisions: [global, decision, review] }
+    const html = renderToString(() => <ProjectHomeView data={projectData()} project={project} publication={snapshot} enabled onRefresh={() => { throw new Error("Unexpected refresh") }} />)
+    return [...section(html, "decisions").matchAll(/<li>(.*?)<\/li>/g)].map((row) => row[1]!.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim())
+  }
+  const projectChoice = "Destination Local build Revision 1"
+  const reviewChoice = "Destination Review build Revision 1 · Work work_review"
+  expect(rows(first)).toEqual([projectChoice, "Destination Preview build Revision 1 · Work work_first", reviewChoice])
+  expect(rows({ ...first, value: "Test build", revision: 2, supersedes: 1 })).toEqual([
+    projectChoice, "Destination Test build Revision 2 · Work work_first · Supersedes revision 1", reviewChoice,
+  ])
+})
+
+test("the populated Home preserves server order, sections and reported provenance without making decisions", () => {
+  const html = knownHome()
+  expect(section(html, "outcome")).toContain("Keep the runtime order")
+  expect(section(html, "next")).toContain("Review the pending requests in Inbox.")
+  expect(section(html, "inbox")).toContain("Approve workspace access")
+  expect(section(html, "priorities")).toContain("Still needs review")
+  expect(section(html, "priorities")).not.toContain("Watch readiness")
+  expect(section(html, "responsibilities")).toContain("Watch readiness")
+  expect(section(html, "responsibilities")).toContain("msg_verify")
+  expect(section(html, "verified")).toContain("Checkout check exited zero")
+  expect(section(html, "verified")).not.toContain("Still needs review")
+  expect(section(html, "decisions")).toContain("Supersedes revision 4")
+  expect(section(html, "context")).toContain("publication-2")
+  expect(section(html, "context")).toContain("Cancel old migration")
+  expect(html).toContain("The runtime returned a partial publication")
+  expect(html).not.toContain("<form")
+})
+
+test("Project provenance and cancellation disclosures own their expandable indicators", () => {
+  const html = knownHome()
+  const summaries = [...html.matchAll(/<summary>(.*?)<\/summary>/g)].map((match) => match[1])
+  expect(summaries).toHaveLength(6)
+  for (const summary of summaries) expect(summary).toMatch(/<svg[^>]+aria-hidden="true"/)
+})
+
+test("transport errors label a same-identity publication stale, while refusal and identity changes clear it", () => {
+  const stale = knownHome(new ProjectReadError("Connection timed out", false))
+  expect(stale).toContain("Showing the last confirmed publication.")
+  expect(stale).toContain("Checkout check exited zero")
+  const disconnected = knownHome(undefined, project, false)
+  expect(disconnected).toContain("Disconnected. Showing the last confirmed Project publication.")
+  expect(disconnected).toContain('aria-disabled="true"')
+  for (const html of [knownHome(new ProjectReadError("Read denied", true)), knownHome(undefined, { ...project, revision: 2 })]) {
+    expect(html).not.toContain("Keep the runtime order")
+    expect(html).not.toContain("Checkout check exited zero")
+    expect(html).not.toContain("publication-2")
+    expect(html).toContain("Outcome not confirmed")
+  }
+})
+
 test("Project context floats above the footer without claiming a chat column and wraps row identity", async () => {
   const css = await Bun.file(new URL("projects.css", import.meta.url)).text()
   expect(css).toMatch(/\.project-desktop \{[^}]*position:absolute;[^}]*anchor\(--project-footer top,/)
@@ -90,7 +186,7 @@ test("Windows, UNC and backslash home paths reach the target exactly as typed, t
 
 test("Ledger: Projects uses a two-pane Atelier master-detail workspace with open hairline rows and serif hierarchy", async () => {
   const read = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
-  const [css, pages, tsx] = await Promise.all([read("projects.css"), read("management-pages.css"), read("projects.tsx")])
+  const [css, pages, home] = await Promise.all([read("projects.css"), read("management-pages.css"), read("project-home.tsx")])
   const card = css.match(/\n\.project-card \{([^}]*)\}/)?.[1] ?? ""
   expect(card).toContain("background:transparent")
   expect(card).toContain("border-block-start:var(--yc-border-width) solid var(--yc-line-divider)")
@@ -99,8 +195,8 @@ test("Ledger: Projects uses a two-pane Atelier master-detail workspace with open
   expect(css).toMatch(/@media \(min-width:768px\) \{[^@]*\.projects-shell \{[^}]*grid-template-columns:15\.5rem minmax\(0,1fr\)/)
   expect(css).toMatch(/@media \(min-width:1024px\) \{[^@]*\.projects-shell \{[^}]*grid-template-columns:18\.75rem minmax\(0,1fr\)/)
   expect(css).toMatch(/\.project-card h2 \{[^}]*font-family:var\(--yc-font-serif\)/)
-  expect(tsx).toContain('<button class="button button--secondary project-open" aria-label={`Open project ${project().name}`}')
-  expect(tsx).not.toContain('<button class="button button--primary" aria-label={`Open project')
+  expect(home).toContain('class="button button--secondary project-open" aria-label={`Open Master conversation for ${props.project.name}`}')
+  expect(home).not.toContain('class="button button--primary project-open"')
 })
 
 test("Atelier gap: Project coordination uses open rows and serif hierarchy", async () => {

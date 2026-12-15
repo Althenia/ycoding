@@ -65,6 +65,7 @@ impl FakeRuntime {
         expected: Value,
         response: Result<Value, Value>,
         finished: oneshot::Receiver<()>,
+        authorization: Option<&'static str>,
     ) {
         let Self {
             mut listener,
@@ -76,12 +77,21 @@ impl FakeRuntime {
             let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
             let count = res.unwrap();
             assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
+            let headers = String::from_utf8_lossy(&buffer[..count]);
+            let actual = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                });
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 document.len(),
                 document
             );
             stream.write_all(reply).await.0.unwrap();
+            assert!(actual == authorization, "unexpected health authentication");
         });
         let descriptor = OPERATIONS
             .iter()
@@ -89,6 +99,10 @@ impl FakeRuntime {
             .unwrap()
             .clone();
         let incoming = listener.accept().await.unwrap();
+        assert!(
+            incoming.token() == authorization.map(str::as_bytes),
+            "unexpected MoQ authentication"
+        );
         let mut socket = incoming.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
         let mut machine = Connection::new(
             Config {
@@ -197,7 +211,9 @@ async fn run(
     let (done, finished) = oneshot::channel();
     let command = async {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
-        command.env_remove("YCODING_PASSWORD");
+        command
+            .env_remove("YCODING_PASSWORD")
+            .env_remove("YCODING_SERVER_PASSWORD");
         if server_first {
             command
                 .arg("--server")
@@ -222,10 +238,127 @@ async fn run(
         output
     };
     let ((), output) = futures_util::join!(
-        runtime.answer(expected_name, expected, response, finished),
+        runtime.answer(expected_name, expected, response, finished, None),
         command
     );
     output
+}
+
+#[compio::test]
+async fn explicit_loopback_only_uses_a_matching_private_registration() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("0.3.0");
+    write_executable(
+        &install.dir().join("ycoding-runtime"),
+        r#"#!/bin/sh
+test "$*" = --paths || exit 1
+printf '{"state":"%s","serviceFilename":"service.json"}' "$UPDATE_FIXTURE_STATE"
+"#,
+    );
+    let path = install.root.join("state/service.json");
+    for (case, expected) in [
+        ("wrong-port", None),
+        ("symlink", None),
+        ("wildcard", None),
+        ("public", None),
+        ("override", Some("Basic eWNvZGluZzpvdmVycmlkZQ==")),
+        ("match", Some("Basic eWNvZGluZzpzeW50aGV0aWM=")),
+    ] {
+        let runtime = FakeRuntime::bind().await;
+        let address = runtime.address();
+        let mut registered = address;
+        if case == "wrong-port" {
+            registered.set_port(1);
+        }
+        if case == "wildcard" {
+            registered.set_ip(std::net::Ipv4Addr::UNSPECIFIED.into());
+        }
+        install.register(registered);
+        let mode = if case == "public" { 0o644 } else { 0o600 };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        if case == "symlink" {
+            let other = path.with_extension("other");
+            std::fs::rename(&path, &other).unwrap();
+            std::os::unix::fs::symlink(other, &path).unwrap();
+        }
+        let mut command = install.command(
+            &install.dir().join("ycoding"),
+            &[
+                "--server",
+                &format!("http://{address}"),
+                "api",
+                "session.list",
+            ],
+        );
+        if case == "override" {
+            command.env("YCODING_PASSWORD", "override");
+        }
+        let (done, finished) = oneshot::channel();
+        let run = async move {
+            let output = compio::runtime::spawn_blocking(move || command.output().unwrap())
+                .await
+                .unwrap();
+            let _ = done.send(());
+            output
+        };
+        let reply = runtime.answer(
+            "session.list",
+            json!({"query":{}}),
+            Ok(json!({"data":{"data":[],"cursor":{}}})),
+            finished,
+            expected,
+        );
+        let ((), output) = timeout(
+            Duration::from_secs(20),
+            futures_util::future::join(reply, run),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"data":[],"cursor":{}})
+        );
+    }
+}
+
+#[compio::test]
+async fn project_home_reads_a_paused_project_and_an_unchanged_revision_over_moq() {
+    for changed in [true, false] {
+        let mut args = vec!["coordination.continuity", "--param", "groupID=cgrp_demo"];
+        let mut expected = json!({"params":{"groupID":"cgrp_demo"}});
+        if !changed {
+            args.extend(["--param", "sinceRevision=rev_123"]);
+            expected["params"]["sinceRevision"] = json!("rev_123");
+        }
+        let response = json!({"data":{
+            "groupID":"cgrp_demo", "masterSessionID":"ses_master", "groupRevision":4,
+            "active":false, "revision":"rev_123", "truncated":false, "changed":changed,
+            "outcomes":[], "workers":[], "decisions":[]
+        }});
+        let output = run(
+            &args,
+            "coordination.continuity",
+            expected,
+            Ok(response.clone()),
+            false,
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            response
+        );
+    }
 }
 
 #[compio::test]
@@ -677,6 +810,7 @@ impl Install {
                     json!({"query":{}}),
                     Ok(json!({"data":[],"running":running,"failed":[],"lost":[]})),
                     finished,
+                    Some("Basic eWNvZGluZzpzeW50aGV0aWM="),
                 ),
                 update,
             ),

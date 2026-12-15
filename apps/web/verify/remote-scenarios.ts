@@ -512,7 +512,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       baseSession({ id: "ses_audit", title: "Audit dashboards", time: time(26) }),
       baseSession({ id: "ses_available", title: "Triage flaky tests", time: time(35) }),
     ],
-    expectedText: ["Projects", "Release train", "Docs sweep", "Open project"],
+    expectedText: ["Projects", "Release train", "Docs sweep", ...(viewport < 768 ? [] : ["Open Master conversation"])],
   }
   return {
     ...common,

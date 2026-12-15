@@ -28,7 +28,7 @@ use ycoding_core::{
     },
     event_feed::{Feed, Payload, Subscriber},
     resources::config,
-    session::{execution::Execution, store},
+    session::{execution::Execution, orchestration, store},
     tools::{
         builtin::{filesystem::Paths, worktree::create_managed_worktree},
         context::{Context, policy::LeafPolicy},
@@ -72,6 +72,20 @@ pub(crate) fn bind(bindings: Bindings) -> Runtime {
     })
 }
 
+fn model_switch(
+    sessions: store::Service,
+    composed: &crate::production::Composed,
+) -> orchestration::ModelSwitch {
+    orchestration::Preflight::new(
+        sessions,
+        composed.agents.clone(),
+        composed.models.clone(),
+        composed.credentials.clone(),
+    )
+    .with_antigravity(composed.runner.antigravity_host())
+    .model_switch(composed.runner.compaction(), composed.runner.attachments())
+}
+
 fn model_services(locations: WeakLocations, sessions: store::Service) -> ModelServicesFactory {
     Arc::new(move |id| {
         let locations = locations.clone();
@@ -85,13 +99,7 @@ fn model_services(locations: WeakLocations, sessions: store::Service) -> ModelSe
                 return Err(unavailable());
             }
             let composed = held.production.as_ref().ok_or_else(unavailable)?;
-            let resolver = ycoding_core::session::orchestration::ModelSwitch::new(
-                sessions,
-                composed.models.clone(),
-                composed.credentials.clone(),
-                composed.runner.compaction(),
-                composed.runner.attachments(),
-            );
+            let resolver = model_switch(sessions, composed);
             let pinned = held.clone();
             let weak = current.downgrade();
             Ok(ModelServices {
@@ -488,13 +496,26 @@ fn validate_model(locations: WeakLocations) -> ValidateModel {
                     ))
                 };
                 let composed = held.production.as_ref().ok_or_else(refused)?;
-                composed
-                    .session_generate
-                    .models
-                    .resolve(&info, &model)
-                    .await
-                    .map(drop)
-                    .map_err(|_| refused())
+                if !current.is_current(&held) {
+                    return Err(unavailable());
+                }
+                if composed.models.catalog().uses_antigravity_cli(&model) {
+                    model_switch(composed.session_generate.store.clone(), composed)
+                        .validate_antigravity(&info, &model)
+                        .await
+                        .map_err(|error| Error::refused(error.to_string()))?;
+                } else {
+                    composed
+                        .session_generate
+                        .models
+                        .resolve(&info, &model)
+                        .await
+                        .map_err(|_| refused())?;
+                }
+                if !current.is_current(&held) {
+                    return Err(unavailable());
+                }
+                Ok(())
             })
         },
     )
@@ -802,6 +823,8 @@ pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationEr
     dispatcher.handle("coordination.list", list)?;
     dispatcher.handle("coordination.get", get)?;
     dispatcher.handle("coordination.board", board)?;
+    dispatcher.handle("coordination.continuity", continuity)?;
+    dispatcher.handle("coordination.memberExecution", member_execution)?;
     dispatcher.handle("coordination.create", create)?;
     dispatcher.handle("coordination.update", update)?;
     dispatcher.handle("coordination.attach", attach)?;
@@ -831,13 +854,75 @@ async fn get(
     let group = runtime(&invocation)?.get(&id).await.map_err(failure)?;
     result(&ObjectEncoder::new().field("data", &group).finish())
 }
+async fn member_execution(
+    invocation: Invocation,
+    request: v5::CoordinationMemberExecutionRequest,
+) -> Result<v5::CoordinationMemberExecutionReply, Failure> {
+    if invocation.remote || invocation.mcp.is_some() || invocation.external.is_some() {
+        return Err(Failure::Unauthorized(
+            "Member execution requires a local user".into(),
+        ));
+    }
+    let id = convert::identifier::<c::GroupId>(&request.params.group_id)?;
+    let input = request.payload;
+    let members = invocation
+        .core()?
+        .coordination
+        .set_member_execution(
+            &id,
+            convert::identifier(&input.master_session_id)?,
+            input.revision,
+            input.member_count,
+            convert::execution_mode(input.execution)?,
+        )
+        .await
+        .map_err(failure)?;
+    Ok(v5::CoordinationMemberExecutionReply {
+        data: v5::CoordinationMemberExecutionResult {
+            members: v5::CoordinationMemberExecutionResultMembers {
+                items: members
+                    .into_iter()
+                    .map(|member| v5::CoordinationMemberExecution {
+                        session_id: convert::wire(member.session_id.as_lossless()),
+                        changed: member.changed,
+                        execution: member.execution.map(convert::execution_value),
+                        error: member.error.map(convert::text),
+                    })
+                    .collect(),
+            },
+        },
+    })
+}
 async fn board(
     invocation: Invocation,
     request: v5::CoordinationBoardRequest,
 ) -> Result<v5::CoordinationBoardResult, Failure> {
     let id = convert::identifier::<c::GroupId>(&request.params.group_id)?;
     let board = runtime(&invocation)?.board(&id).await.map_err(failure)?;
-    result(&ObjectEncoder::new().field("data", &board).finish())
+    result_with_limit(
+        &ObjectEncoder::new().field("data", &board).finish(),
+        limits::BULK_MESSAGE_BYTES as usize,
+    )
+}
+async fn continuity(
+    invocation: Invocation,
+    request: v5::CoordinationContinuityRequest,
+) -> Result<v5::CoordinationContinuityResult, Failure> {
+    let id = convert::identifier::<c::GroupId>(&request.params.group_id)?;
+    let since = request
+        .params
+        .since_revision
+        .as_ref()
+        .map(convert::domain)
+        .transpose()?;
+    let view = runtime(&invocation)?
+        .continuity(&id, since.as_ref().and_then(|revision| revision.as_str()))
+        .await
+        .map_err(failure)?;
+    result_with_limit(
+        &ObjectEncoder::new().field("data", &view).finish(),
+        limits::BULK_MESSAGE_BYTES as usize,
+    )
 }
 async fn create(
     invocation: Invocation,
@@ -941,10 +1026,16 @@ fn decode<T: DomainDecode, Q: Message + Name>(message: &Q) -> Result<T, Failure>
     })
 }
 fn result<R: Message + Name + Default>(value: &impl DomainEncode) -> Result<R, Failure> {
+    result_with_limit(value, limits::INLINE_BODY_BYTES as usize)
+}
+fn result_with_limit<R: Message + Name + Default>(
+    value: &impl DomainEncode,
+    limit: usize,
+) -> Result<R, Failure> {
     let bytes = domain_json::encode(
         &R::full_name(),
         &convert::json_domain(&value.encode()),
-        limits::INLINE_BODY_BYTES as usize,
+        limit,
     )
     .map_err(|_| Failure::Unavailable("Project result cannot be encoded".into()))?;
     R::decode(bytes.as_slice())

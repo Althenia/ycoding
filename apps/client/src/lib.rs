@@ -7,6 +7,7 @@ pub mod executor;
 pub mod lifecycle;
 pub mod live_deltas;
 pub mod monitoring;
+pub mod project;
 pub mod quota;
 pub mod recall;
 pub mod terminal;

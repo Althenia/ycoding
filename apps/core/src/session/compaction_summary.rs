@@ -1243,6 +1243,9 @@ fn assistant_values(part: &session_message::AssistantContent) -> Vec<String> {
         }
         session_message::AssistantContent::Tool(tool) => tool,
     };
+    if super::runner::project_context::receipt(tool).is_some() {
+        return vec!["Tool project: continuity read completed.".into()];
+    }
     let (status, input, rest) = match &tool.state {
         session_message::ToolState::Streaming(state) => (
             "streaming",

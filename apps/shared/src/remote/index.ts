@@ -121,6 +121,7 @@ export const remoteOperations = [
   "coordination.attach",
   "coordination.detach",
   "coordination.board",
+  "coordination.continuity",
   "machine.keepAwake.get",
   "machine.keepAwake.set",
   "machine.autonomyDefaults.get",
@@ -419,6 +420,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "coordination.attach": "mutation",
   "coordination.detach": "mutation",
   "coordination.board": "read",
+  "coordination.continuity": "read",
   "machine.keepAwake.get": "read",
   "machine.keepAwake.set": "mutation",
   "machine.autonomyDefaults.get": "read",
@@ -1272,6 +1274,9 @@ function validCoordinationInput(operation: RemoteOperation, input: unknown): boo
   if (!coordinationID(input.groupID, "cgrp_")) return false
   if (operation === "coordination.get" || operation === "coordination.delete" || operation === "coordination.board")
     return coordinationKeys(input, ["groupID"])
+  if (operation === "coordination.continuity")
+    return coordinationKeys(input, ["groupID", "sinceRevision"]) &&
+      (input.sinceRevision === undefined || typeof input.sinceRevision === "string")
   if (operation === "coordination.attach")
     return coordinationKeys(input, ["groupID", "sessionID", "ownerSessionID"]) && isSessionID(input.sessionID) &&
       (input.ownerSessionID === undefined || isSessionID(input.ownerSessionID))

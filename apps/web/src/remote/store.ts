@@ -94,6 +94,7 @@ import { createInteractionControl, interactionEventGeneration, readInteractionSt
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
 import { describeOutcome } from "./outcome"
+import { changesProjectInbox } from "./project-continuity"
 import { createRemoteQueries, createRemoteQueryClient, readWorkspaces, remoteKeys, type CoordinationOverview, type QueryScope, type RemoteLink } from "./queries"
 export type TodoView = { readonly content: string; readonly status: "pending" | "in_progress" | "completed" | "cancelled"; readonly priority: "high" | "medium" | "low" }
 
@@ -3324,10 +3325,23 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
   }
 
+  let scheduledCoordination: RemoteTransport | undefined
   const invalidateCoordination = (owner: RemoteTransport) => {
     const scope = currentScope()
     if (!isCurrentConnection(owner) || scope === undefined) return
     void queryClient.invalidateQueries({ queryKey: remoteKeys.coordination(scope), exact: true })
+    if (scheduledCoordination === owner) return
+    scheduledCoordination = owner
+    queueMicrotask(() => {
+      if (scheduledCoordination !== owner) return
+      scheduledCoordination = undefined
+      if (!isCurrentConnection(owner) || !inScope(scope)) return
+      const continuity = { queryKey: remoteKeys.projectContinuities(scope) }
+      void queryClient.cancelQueries(continuity).then(() => {
+        if (!isCurrentConnection(owner) || !inScope(scope)) return
+        void queryClient.invalidateQueries(continuity, { cancelRefetch: false })
+      })
+    })
   }
 
   /**
@@ -4779,11 +4793,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         onEvents: (sessionID, events) => {
           if (!isCurrentConnection(created)) return
           if (events.length > 0) resetSubscriptionLossRetries(created, sessionID)
+          let projectChanged = events.some(changesProjectInbox)
           const swarmScope = currentScope()
           if (swarmScope) recordSwarmEvents(queryClient, swarmScope, events)
           for (const event of events) {
             if (typeof event === "object" && event !== null && Reflect.get(event, "type") === "coordination.updated") {
-              invalidateCoordination(created)
+              projectChanged = true
               const scope = currentScope()
               const groupID = boardUpdateGroup(event, sessionID)
               if (scope && sessionID === container.state.activeSessionID && groupID !== undefined) {
@@ -4800,6 +4815,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             if (typeof createdAt === "number" && Number.isFinite(createdAt)) latency.recordClient("stream.delay", now() - createdAt)
             queueEvent(sessionID, event)
           }
+          if (projectChanged) invalidateCoordination(created)
         },
         onReconnect: () => {
           if (!isCurrentConnection(created)) return
@@ -5968,6 +5984,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (scope !== undefined) {
       void queryClient.invalidateQueries({ queryKey: swarmLedgerKey(scope), exact: true })
       void queryClient.invalidateQueries({ queryKey: [...remoteKeys.scope(scope), "swarm-board"] })
+      void queryClient.invalidateQueries({ queryKey: remoteKeys.projectContinuities(scope) }, { cancelRefetch: false })
     }
     if (container.state.activeSessionID === undefined) {
       setState({ notice: "Reconnected." })

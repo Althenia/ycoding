@@ -12,7 +12,7 @@ tags:
 - memory-recall
 generated:
   by: agent:ycoding
-  at: '2026-12-11T07:40:15Z'
+  at: '2026-12-15T10:37:50Z'
 verified: []
 sources:
 - id: cue-doc
@@ -94,7 +94,7 @@ When memory recall finds no candidate, the runner writes no receipt and stores a
 The `session.recall.recorded.1` receipt carries the trigger, the retrieval methods, the outcome `injected`, `abstained` or `restored`, and up to 64 items with their stage, method, scores, reason, rejection, source revision, OKF trust, freshness and lifecycle, and token count.[^cue-doc][^schema]
 YCoding stores identities and reconstructs bodies: a private selection row keeps the history position, a digest of the YCoding Session Location and the reference identities with their digests, and never the reference text.[^cue-doc][^replay]
 On later Steps, after a reopen and after a restart, the runner re-reads each source and keeps it only while its bytes still match the recorded digest, and a changed, missing, stale or unauthorized source is dropped silently without a new receipt.[^cue-doc][^replay]
-A child Session restores the references its parent selected before the child's first completed assistant message, under the child's own permissions.[^cue-doc][^recall]
+Before its first completed assistant message, a child can restore up to 64 references from its direct parent’s 16 latest indexed Recall receipts. The original binding, Location, source revision and child permissions must still match on replay. A Project member is an independent root; its scoped Project context does not transfer the Master’s Recall selections.[^cue-doc][^recall][^replay]
 
 ## Operational Measurements and Ranking Evidence
 

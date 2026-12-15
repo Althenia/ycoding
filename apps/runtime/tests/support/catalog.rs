@@ -66,6 +66,7 @@ pub const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<analytics::IntentTable>(),
         TableDeclaration::of::<coordination::GroupTable>(),
         TableDeclaration::of::<coordination::MemberTable>(),
+        TableDeclaration::of::<coordination::WorkArchiveTable>(),
         TableDeclaration::of::<resources::KvTable>(),
         TableDeclaration::of::<ycoding_core::ycoding_store::model_incident::IncidentTable>(),
         TableDeclaration::of::<ycoding_core::ycoding_store::model_incident::GuidanceClearTable>(),

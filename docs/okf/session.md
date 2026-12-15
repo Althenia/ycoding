@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T23:36:53Z'
+  at: '2026-12-15T09:22:06Z'
 verified: []
 ---
 
@@ -56,6 +56,8 @@ YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `a
 A question-tool Form stays hidden during automatic assessment. A validated answer publishes one reply, not a live request. Uncertainty or failed reply publication preserves the original Form for live input or durable Review. Answers Auto never answers an item already in Review.[^runtime-doc][^spec-v2]
 
 With Defer on, ordinary open reviews do not stop independent Goal work. A child waiting on its exact deferred question stays parked while the parent can proceed. Recovery holds still block. All open reviews block completion and pause no-progress charges.[^runtime-doc]
+
+In the local TUI, the user can set execution once for the current Project roster from the Master Session. The TUI reads `coordination.list` afresh, matches the exact Master Session ID and submits the revision and member count once. It reports effective modes and errors by member without automatic retry. The operation leaves the Master and later joins unaffected and is not available to model tools.[^runtime-doc]
 
 `session_control get` reports suspension, staged revert, archival, pending input, open reviews and effective settings without changing them.[^runtime-doc]
 

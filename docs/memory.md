@@ -10,16 +10,19 @@ A bundle is a directory of Markdown files. A concept is a non-reserved `.md` fil
 
 ## What memory is not
 
-Four stores can look alike because each carries context between requests. They differ in owner, content, lifetime, writer, and whether automatic recall reads them.
+Several records carry context between requests. They differ in owner, content, lifetime, writer, and whether automatic recall reads them.
 
 | Store | Owner module and store | Holds | Lifetime | Writer | Feeds automatic recall |
 | --- | --- | --- | --- | --- | --- |
 | Session history: what happened | `apps/core/src/session`; the `session_message` and Session event tables in `apps/store/src/session` | Messages, durable events, and provider-request records | The Session; the retention sweep prunes covered message rows and message-only events below a valid checkpoint | The Session runner | No. Recall uses the newest user message only as its query |
+| Project continuity: what is current | `apps/core/src/coordination/runtime/work`; tracked work, recorded decisions, links to Board tasks and temporary checkpoints | Objectives, acceptance, ownership, current work, progress and evidence references | Project records survive restart; a checkpoint belongs to its unresolved assignment, not the repository | Authorized Project operations | No. The runner requests a [scoped Project brief](./provider-efficiency.md#project-context) separately |
 | OKF memory: what was learned | `apps/core/src/resources/memory`; Markdown files under the memory base | Verified, durable concepts with their sources | Until an explicit delete or purge; nothing expires | The `memory` tool, people editing files, and Harness² reflection | Yes, for the repository collection |
 | Provider prompt cache | `apps/ai/src/cache.rs` and the provider adapters in `apps/ai`; the provider holds the cached prefix | Provider-side prefix reuse; locally, only digests and counts in provider-request records and cache diagnostics | The provider's cache retention | Request lowering in `apps/ai`, when it sends a request | No |
 | Compaction | `apps/core/src/session/compaction*.rs`; the `compaction_manifest_blob` and `session_compaction_job` tables in `apps/store/src/session/tables.rs` | A content-addressed manifest and one generated summary | The Session | The compaction worker | No |
 
 Compaction summaries are never written to memory. The summary format is a TOON document rooted at `conversation_memory`; that name is a Session artifact and has no relation to OKF memory. Cue & Recall decides what belongs in a given request and records its choice as a receipt, as described in [Cue & Recall](./cue-retrieval.md). Harness² experiences feed guidance through the memory store, as described in [Recursive harness adaptation](./harness.md).
+
+A Session scratchpad is private working material, not a source to scan for other Sessions. A Project checkpoint shares a short fact explicitly through the current assignment. Neither a checkpoint, a decision nor an evidence reference is a verified OKF concept. Project context assembly does not open referenced paths, copy another Session's transcript, mine notes or write knowledge. Keep temporary progress, blockers and next actions with the work. If a verified finding applies beyond that work, record it separately with sources through the normal [permission boundary](#permission-boundary).
 
 ## How knowledge enters memory
 

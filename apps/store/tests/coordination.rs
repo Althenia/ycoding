@@ -345,6 +345,15 @@ fn cleanup_matches_cascade_and_set_null_without_touching_group_version_or_events
                 ycoding_store::resources::KvTable::insert(
                     tx,
                     &ycoding_store::resources::Kv {
+                        key: format!("coordination.context.{group}").into(),
+                        value: session::Document::new(parse_json(r#"{"open":false}"#).unwrap())?,
+                        time_created: 1,
+                        time_updated: 1,
+                    },
+                )?;
+                ycoding_store::resources::KvTable::insert(
+                    tx,
+                    &ycoding_store::resources::Kv {
                         key: format!("coordination.work.{group}").into(),
                         value: session::Document::new(parse_json(r#"{"open":true}"#).unwrap())?,
                         time_created: 1,
@@ -365,6 +374,16 @@ fn cleanup_matches_cascade_and_set_null_without_touching_group_version_or_events
                     .is_none()
             );
             coordination::remove_session(tx, &"ses_master".into())?;
+            for (group, retained) in [("cgrp_doomed", false), ("cgrp_survives", true)] {
+                assert_eq!(
+                    tx.get::<ycoding_store::resources::KvTable>(&key(&format!(
+                        "coordination.context.{group}"
+                    )))?
+                    .is_some(),
+                    retained,
+                    "only the deleted Project loses its dormant checkpoints"
+                );
+            }
             assert!(
                 tx.get::<ycoding_store::resources::KvTable>(&key("coordination.work.cgrp_doomed"))?
                     .is_none()

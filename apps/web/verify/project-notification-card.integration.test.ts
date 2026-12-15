@@ -36,7 +36,7 @@ async function openCards(page: Page, theme: "light" | "dark") {
   await wait(page, `!!document.querySelector('.project-card')`)
   await page.evaluate(`document.querySelectorAll('.fixture__banner,.fixture__controls').forEach(element => element.remove())`)
   expect(await page.evaluate(`document.documentElement.dataset.theme`)).toBe(theme)
-  await page.evaluate(`[...document.querySelectorAll('button')].find(e => e.getAttribute('aria-label') === 'Open project Release train').click()`)
+  await page.evaluate(`[...document.querySelectorAll('button')].find(e => e.getAttribute('aria-label') === 'Open Master conversation for Release train').click()`)
   await wait(page, `document.querySelectorAll('.project-event').length === 5`)
   await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))`)
   await page.evaluate(`Promise.all(document.getAnimations().filter(animation => animation.effect && Number.isFinite(animation.effect.getComputedTiming().endTime)).map(animation => animation.finished.catch(() => undefined)))`)

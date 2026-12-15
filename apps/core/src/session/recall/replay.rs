@@ -18,8 +18,24 @@ pub(crate) struct Selection {
 }
 
 pub(super) struct Block {
-    delegated: bool,
+    delegation: Option<String>,
     sources: Vec<Value>,
+}
+
+pub(super) fn binding(
+    child: &LosslessString,
+    parent: &LosslessString,
+    project: &LosslessString,
+    moved: Option<i64>,
+) -> String {
+    sha256(&stringify_json(
+        &ycoding_schema::ObjectEncoder::new()
+            .field("child", child)
+            .field("parent", parent)
+            .field("project", project)
+            .optional("moved", &moved.map(|seq| seq as f64))
+            .finish(),
+    ))
 }
 
 #[derive(Default)]
@@ -61,12 +77,38 @@ impl Selection {
         session: &session::Id,
         prompt: &session_message::Id,
     ) -> Result<Option<Self>, Error> {
-        resources::get_kv(
+        let Some(row) = resources::get_kv(
             snapshot,
             &selection_key(session.as_lossless(), prompt.as_lossless()),
         )?
-        .map(|row| decode(row.value()))
-        .transpose()
+        else {
+            return Ok(None);
+        };
+        let mut selection = decode(row.value())?;
+        if selection
+            .blocks
+            .iter()
+            .any(|block| block.delegation.is_some())
+        {
+            let child = snapshot
+                .get::<ycoding_store::session::SessionTable>(&key(session.as_lossless()))?;
+            let current = if let Some(child) = &child
+                && let Some(parent) = &child.parent_id
+            {
+                Some(binding(
+                    &child.id,
+                    parent,
+                    &child.project_id,
+                    super::parent_move(snapshot, parent)?,
+                ))
+            } else {
+                None
+            };
+            selection
+                .blocks
+                .retain(|block| block.delegation.is_none() || block.delegation == current);
+        }
+        Ok(Some(selection))
     }
 
     pub fn write(
@@ -80,10 +122,14 @@ impl Selection {
             .blocks
             .into_iter()
             .map(|block| {
-                serde_json::json!({
-                    "delegated": block.delegated,
+                let mut value = serde_json::json!({
+                    "delegated": block.delegation.is_some(),
                     "sources": block.sources,
-                })
+                });
+                if let Some(binding) = block.delegation {
+                    value["binding"] = Value::String(binding);
+                }
+                value
             })
             .collect::<Vec<_>>();
         let serialized =
@@ -102,7 +148,7 @@ impl Selection {
     }
 
     pub async fn resolve(
-        self,
+        mut self,
         recall: &Context,
         context: &Delegation<'_>,
         memory_tool: bool,
@@ -110,14 +156,25 @@ impl Selection {
         if self.location != location(context.child) || self.blocks.is_empty() {
             return Resolved::default();
         }
-        let memory = (memory_tool
+        let delegated = self.blocks.iter().any(|block| block.delegation.is_some());
+        if delegated && !super::same_location(context.store, context.child) {
+            self.blocks.retain(|block| block.delegation.is_none());
+        }
+        let memory = if memory_tool
             && self
                 .blocks
                 .iter()
                 .flat_map(|block| &block.sources)
-                .any(|source| source["kind"] == "memory"))
-        .then(|| recall.memory.status(Scope::Repository).ok())
-        .flatten()
+                .any(|source| source["kind"] == "memory")
+        {
+            if delegated {
+                super::repository_state(recall.memory.clone(), context.child).await
+            } else {
+                recall.memory.status(Scope::Repository).ok()
+            }
+        } else {
+            None
+        }
         .filter(|state| memory_allowed(recall, context, state));
         let mut resolved = Resolved {
             blocks: self.blocks,
@@ -180,6 +237,11 @@ impl Selection {
 
 impl Resolved {
     pub fn restore(mut self, recall: &Context, context: &Delegation<'_>) -> Restored {
+        if self.blocks.iter().any(|block| block.delegation.is_some())
+            && !super::same_location(context.store, context.child)
+        {
+            self.blocks.retain(|block| block.delegation.is_none());
+        }
         let active = active_skills(context, &self.skills);
         let memory = self
             .memory
@@ -230,7 +292,7 @@ impl Resolved {
                     })
                     .collect();
                 Some(RestoredBlock {
-                    message: message(block.delegated, &block.sources),
+                    message: message(block.delegation.is_some(), &block.sources),
                     memories,
                 })
             })
@@ -261,10 +323,11 @@ fn restore_memory(
     state: &memory::State,
     invalidated: &mut bool,
 ) -> bool {
-    if !state
-        .repository
-        .as_ref()
-        .is_some_and(|repository| source["origin"] == repository.id.as_str())
+    if source["scope"] != "repository"
+        || !state
+            .repository
+            .as_ref()
+            .is_some_and(|repository| source["origin"] == repository.id.as_str())
     {
         return false;
     }
@@ -330,7 +393,7 @@ fn allowed_skill<'a>(
 }
 
 impl Block {
-    pub(super) fn capture(delegated: bool, mut sources: Vec<Value>) -> Self {
+    pub(super) fn capture(delegation: Option<String>, mut sources: Vec<Value>) -> Self {
         for source in &mut sources {
             if let Some(entry) = source.as_object_mut() {
                 let content = entry.remove("content");
@@ -341,7 +404,10 @@ impl Block {
                 }
             }
         }
-        Self { delegated, sources }
+        Self {
+            delegation,
+            sources,
+        }
     }
 }
 
@@ -353,7 +419,7 @@ pub(super) fn message(delegated: bool, sources: &[Value]) -> llm::Message {
     message
 }
 
-fn current_memory(id: &str, content: &str, service: &memory::Service) -> bool {
+pub(super) fn current_memory(id: &str, content: &str, service: &memory::Service) -> bool {
     memory::format::parse(id, content, service.now()).is_ok_and(|concept| {
         !concept.summary.signals.stale
             && !matches!(concept.summary.meta.status, memory::okf::Status::Deprecated)
@@ -375,7 +441,9 @@ fn decode(value: &ycoding_schema::JsonValue) -> Result<Selection, Error> {
             .iter()
             .map(|block| {
                 Some(Block {
-                    delegated: block["delegated"].as_bool()?,
+                    delegation: block["delegated"]
+                        .as_bool()?
+                        .then(|| block["binding"].as_str().unwrap_or_default().to_owned()),
                     sources: block["sources"].as_array()?.clone(),
                 })
             })

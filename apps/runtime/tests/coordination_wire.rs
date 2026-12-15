@@ -9,12 +9,17 @@ use std::{
     time::Duration,
 };
 use support::{machine, operation, record, services, session_scope, text, world};
+use ycoding_core::ycoding_schema::{ObjectEncoder, coordination, session as schema_session};
 use ycoding_core::ycoding_store::{IndexOrder, IndexQuery, KeyPart, session, tuple_key};
 use ycoding_protocol::{
     domain_json::{self, Domain},
-    v5,
+    limits, v5,
 };
-use ycoding_runtime::{Environment, LocalAuth, Settled, Staging, Subscriptions, standard};
+use ycoding_runtime::{
+    Environment, LocalAuth, Settled, Staging, Subscriptions,
+    connector::{Credential, Enrolled, Peer},
+    standard,
+};
 
 static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 static REQUEST: AtomicU64 = AtomicU64::new(0);
@@ -68,6 +73,22 @@ fn seed(rows: &[(&str, Option<&str>, Option<i64>)]) {
 }
 
 async fn settle(name: &str, payload: Vec<u8>, scope: v5::Scope) -> v5::Result {
+    dispatch(name, payload, scope, None).await
+}
+
+async fn dispatch(
+    name: &str,
+    payload: Vec<u8>,
+    scope: v5::Scope,
+    peer: Option<&Peer>,
+) -> v5::Result {
+    let Settled::Result(result) = invoke(name, payload, scope, peer).await else {
+        panic!("small coordination result must use inline settlement");
+    };
+    result
+}
+
+async fn invoke(name: &str, payload: Vec<u8>, scope: v5::Scope, peer: Option<&Peer>) -> Settled {
     let descriptor = operation(name);
     ycoding_protocol::validate_binary(&descriptor.request_type, &payload).unwrap();
     let request_id = format!(
@@ -80,29 +101,42 @@ async fn settle(name: &str, payload: Vec<u8>, scope: v5::Scope) -> v5::Result {
         subscriptions: Subscriptions::default(),
         uploads: Staging::default(),
     });
-    let settled = ycoding_core::exec::timeout(
-        Duration::from_secs(30),
-        standard().unwrap().invoke(
-            environment,
-            "coordination-boundary".into(),
-            v5::Request {
-                request_id: request_id.clone(),
-                operation_id: descriptor.operation_id,
-                scope,
-                payload,
-            },
-        ),
-    )
+    let request = v5::Request {
+        request_id: request_id.clone(),
+        operation_id: descriptor.operation_id,
+        scope,
+        payload,
+    };
+    let settled = ycoding_core::exec::timeout(Duration::from_secs(30), async {
+        let dispatcher = standard().unwrap();
+        let connection = "coordination-boundary".into();
+        match peer {
+            Some(peer) => {
+                dispatcher
+                    .invoke_remote(environment, connection, peer, request)
+                    .await
+            }
+            None => dispatcher.invoke(environment, connection, request).await,
+        }
+    })
     .await
     .expect("public dispatcher exceeded its time bound")
-    .expect("current operation must dispatch for a local client");
-    let Settled::Result(result) = settled else {
-        panic!("small coordination result must use inline settlement");
-    };
-    assert_eq!(result.request_id, request_id);
-    assert_eq!(result.operation_id, descriptor.operation_id);
-    assert_eq!(result.settlement, descriptor.settlement);
-    result
+    .expect("current operation must dispatch for the client");
+    match &settled {
+        Settled::Result(result) => {
+            assert_eq!(result.request_id, request_id);
+            assert_eq!(result.operation_id, descriptor.operation_id);
+            assert_eq!(result.settlement, descriptor.settlement);
+        }
+        Settled::Bulk(bulk) => {
+            assert_eq!(bulk.request_id, request_id);
+            assert_eq!(bulk.operation_id, descriptor.operation_id);
+            assert_eq!(bulk.type_name, descriptor.result_type);
+            assert_eq!(bulk.content_kind, v5::ContentKind::TypedMessage);
+        }
+        Settled::Asset { .. } => panic!("unexpected asset for {name}"),
+    }
+    settled
 }
 
 fn success(name: &str, result: v5::Result) -> v5::TypedPayload {
@@ -128,16 +162,20 @@ async fn refused(name: &str, request: Domain, reason: &str) {
 async fn rejection(name: &str, request: Domain, reason: &str) -> v5::CoordinationError {
     let descriptor = operation(name);
     let bytes = domain_json::encode(&descriptor.request_type, &request, 65_536).unwrap();
-    let result = settle(name, bytes, machine()).await;
-    let payload = match result.outcome {
-        Some(v5::result::Outcome::Error(payload)) => payload,
-        other => panic!("{name} must reject, got {other:?}"),
-    };
-    assert!(descriptor.error_types.contains(&payload.type_name));
+    let payload = error_payload(name, settle(name, bytes, machine()).await);
     assert_eq!(payload.type_name, v5::CoordinationError::full_name());
     let error = v5::CoordinationError::decode(payload.payload.as_slice()).unwrap();
     assert_eq!(error.reason, text(reason));
     error
+}
+
+fn error_payload(name: &str, result: v5::Result) -> v5::TypedPayload {
+    let payload = match result.outcome {
+        Some(v5::result::Outcome::Error(payload)) => payload,
+        other => panic!("{name} must reject, got {other:?}"),
+    };
+    assert!(operation(name).error_types.contains(&payload.type_name));
+    payload
 }
 
 fn create_request(name: &str, master: &str, members: &[&str]) -> Domain {
@@ -156,6 +194,504 @@ fn create_request(name: &str, master: &str, members: &[&str]) -> Domain {
 
 fn group_request(id: &Domain) -> Domain {
     object([("params", object([("groupID", id.clone())]))])
+}
+
+const CONTINUITY: &str = "coordination.continuity";
+
+fn continuity_request(id: &Domain, since_revision: Option<&Domain>) -> Vec<u8> {
+    let mut params = vec![("groupID".encode_utf16().collect(), id.clone())];
+    if let Some(revision) = since_revision {
+        params.push(("sinceRevision".encode_utf16().collect(), revision.clone()));
+    }
+    domain_json::encode(
+        &operation(CONTINUITY).request_type,
+        &object([("params", Domain::Object(params))]),
+        65_536,
+    )
+    .unwrap()
+}
+
+async fn continuity(id: &Domain, since_revision: Option<&Domain>, peer: Option<&Peer>) -> Domain {
+    let request = continuity_request(id, since_revision);
+    let payload = success(
+        CONTINUITY,
+        dispatch(CONTINUITY, request, machine(), peer).await,
+    );
+    domain_json::decode(&payload.type_name, &payload.payload).unwrap()
+}
+
+#[compio::test]
+async fn coordination_continuity_refreshes_stale_revisions_and_keeps_equal_reads_quiet() {
+    let _serial = SERIAL.lock().await;
+    let core = &world().core;
+    let master = "ses_continuity_master";
+    let foreign_master = "ses_continuity_other_master";
+    seed(&[(master, None, None), (foreign_master, None, None)]);
+
+    let mut groups = Vec::new();
+    for (master, work) in [(master, "kept"), (foreign_master, "foreign")] {
+        let created = call(
+            "coordination.create",
+            create_request("Continuity", master, &[]),
+        )
+        .await;
+        let id = field(field(&created, "data"), "id").clone();
+        let Domain::Text(units) = &id else {
+            panic!("group ID must be text")
+        };
+        let group = coordination::GroupId::new(String::from_utf16(units).unwrap()).unwrap();
+        let caller = schema_session::Id::new(master).unwrap();
+        core.coordination.activate_async(&group).await.unwrap();
+        let runtime = core.coordination_runtime.as_ref().unwrap();
+        for input in [
+            ObjectEncoder::new()
+                .field("action", "track")
+                .field("kind", "assignment")
+                .field("workID", work)
+                .field("objective", "Review output")
+                .field("acceptance", "Output matches")
+                .finish(),
+            ObjectEncoder::new()
+                .field("action", "resolve")
+                .field("workID", work)
+                .field("revision", &coordination::Revision::new(1).unwrap())
+                .field("outcome", "cancelled")
+                .field("evidence", "Synthetic cancellation")
+                .finish(),
+        ] {
+            runtime.work(&caller, &input).await.unwrap();
+        }
+        core.coordination.pause_master_async(&caller).await.unwrap();
+        groups.push(id);
+    }
+
+    let id = &groups[0];
+    let history = events(id);
+    let full = continuity(id, None, None).await;
+    let data = field(&full, "data");
+    assert_eq!(field(data, "groupID"), id);
+    assert_eq!(field(data, "masterSessionID"), &string(master));
+    assert_eq!(field(data, "active"), &Domain::Bool(false));
+    assert_eq!(field(data, "changed"), &Domain::Bool(true));
+    assert_eq!(field(data, "truncated"), &Domain::Bool(false));
+    let Domain::List(outcomes) = field(data, "outcomes") else {
+        panic!("outcomes must be a list")
+    };
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(field(&outcomes[0], "workID"), &string("kept"));
+    assert_eq!(field(&outcomes[0], "state"), &string("cancelled"));
+    assert_eq!(
+        field(&outcomes[0], "evidence"),
+        &string("Synthetic cancellation")
+    );
+
+    let revision = field(data, "revision");
+    let Domain::Text(token) = revision else {
+        panic!("revision must be text")
+    };
+    assert!(!token.is_empty());
+    let stale = string("stale:opaque/revision");
+    assert_ne!(revision, &stale);
+    assert_eq!(continuity(id, Some(&stale), None).await, full);
+    let quiet = continuity(id, Some(revision), None).await;
+    let quiet = field(&quiet, "data");
+    for key in [
+        "groupID",
+        "masterSessionID",
+        "groupRevision",
+        "revision",
+        "active",
+        "truncated",
+    ] {
+        assert_eq!(field(quiet, key), field(data, key));
+    }
+    assert_eq!(field(quiet, "changed"), &Domain::Bool(false));
+    for key in ["outcomes", "workers", "decisions"] {
+        assert_eq!(field(quiet, key), &Domain::List(vec![]));
+    }
+    assert_eq!(events(id), history);
+
+    for group in &groups {
+        call("coordination.delete", group_request(group)).await;
+    }
+    for unknown in [id, &string("cgrp_continuity_unknown")] {
+        let bytes = continuity_request(unknown, Some(revision));
+        let payload = error_payload(CONTINUITY, settle(CONTINUITY, bytes, machine()).await);
+        assert_eq!(payload.type_name, v5::CoordinationError::full_name());
+        let error = v5::CoordinationError::decode(payload.payload.as_slice()).unwrap();
+        assert_eq!(error.reason, text("Coordination.NotFoundError"));
+    }
+}
+
+#[compio::test]
+async fn coordination_continuity_uses_board_remote_access_and_machine_placement() {
+    let _serial = SERIAL.lock().await;
+    let descriptor = operation(CONTINUITY);
+    let board = operation("coordination.board");
+    assert_eq!(descriptor.operation_id, 6009);
+    assert_eq!(descriptor.roles, board.roles);
+    assert_eq!(descriptor.role_scopes, board.role_scopes);
+    assert_eq!(descriptor.scope, board.scope);
+    assert_eq!(descriptor.sensitivity, board.sensitivity);
+    assert_eq!(descriptor.mutation, v5::MutationClass::Read as i32);
+
+    let master = "ses_continuity_remote_master";
+    seed(&[(master, None, None)]);
+    let created = call(
+        "coordination.create",
+        create_request("Remote continuity", master, &[]),
+    )
+    .await;
+    let id = field(field(&created, "data"), "id");
+    let origin = "https://relay.invalid";
+    let device = "continuity-device";
+    let enrolled = Enrolled::new(origin, device.into()).unwrap();
+    let peer = |expires| {
+        Peer::authenticate(
+            &enrolled,
+            &Credential::new("synthetic".into(), expires, origin.into(), device.into()),
+            0,
+        )
+        .unwrap()
+    };
+    let authorized = peer(i64::MAX);
+    assert_eq!(
+        continuity(id, None, Some(&authorized)).await,
+        continuity(id, None, None).await
+    );
+    for scope in [
+        support::wire::location_scope("/caller-chosen"),
+        session_scope(master),
+    ] {
+        let result = dispatch(
+            CONTINUITY,
+            continuity_request(id, None),
+            scope,
+            Some(&authorized),
+        )
+        .await;
+        assert_eq!(
+            error_payload(CONTINUITY, result).type_name,
+            v5::InvalidRequestError::full_name()
+        );
+    }
+    let expired = peer(1);
+    let result = dispatch(
+        CONTINUITY,
+        continuity_request(id, None),
+        machine(),
+        Some(&expired),
+    )
+    .await;
+    assert_eq!(
+        error_payload(CONTINUITY, result).type_name,
+        v5::UnauthorizedError::full_name()
+    );
+    call("coordination.delete", group_request(id)).await;
+}
+
+#[compio::test]
+async fn coordination_board_round_trips_inline_and_typed_bulk() {
+    let _serial = SERIAL.lock().await;
+    let name = "coordination.board";
+    let descriptor = operation(name);
+    assert_eq!(descriptor.streaming, v5::Streaming::TypedBulk as i32);
+    let inline = limits::INLINE_BODY_BYTES as usize;
+    let bulk = limits::BULK_MESSAGE_BYTES as usize;
+    let master = "ses_board_bulk_master";
+    let member = "ses_board_bulk_member";
+    seed(&[(master, None, None), (member, None, None)]);
+    let created = call(
+        "coordination.create",
+        create_request("Board boundary", master, &[member]),
+    )
+    .await;
+    let id = field(field(&created, "data"), "id");
+    let request =
+        domain_json::encode(&descriptor.request_type, &group_request(id), inline).unwrap();
+    let small = success(name, settle(name, request.clone(), machine()).await);
+    assert!(small.payload.len() <= inline);
+    let mut board = v5::CoordinationBoardResult::decode(small.payload.as_slice()).unwrap();
+    assert_eq!(board.data.nodes.items.len(), 2);
+    let mut rows = Vec::new();
+    for (node, session) in board.data.nodes.items.iter_mut().zip([master, member]) {
+        assert_eq!(node.session_id, text(session));
+        assert_eq!(node.title, text(&format!("Title of {session}")));
+        let mut row = record(session);
+        let title = format!("{session}:{}", "x".repeat(inline / 2));
+        node.title = text(&title);
+        row.title = title.into();
+        rows.push(row);
+    }
+    world()
+        .store
+        .submit(move |tx| {
+            for row in rows {
+                session::SessionTable::put(tx, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let expected = domain_json::decode(&descriptor.result_type, &board.encode_to_vec()).unwrap();
+    assert_eq!(
+        domain_json::encode(&descriptor.result_type, &expected, inline),
+        Err(domain_json::Error("domain byte limit"))
+    );
+    let encoded = domain_json::encode(&descriptor.result_type, &expected, bulk).unwrap();
+    assert!(encoded.len() > inline && encoded.len() <= bulk);
+    match invoke(name, request, machine(), None).await {
+        Settled::Bulk(result) => {
+            assert_eq!(result.body.len(), encoded.len());
+            let actual = domain_json::decode(&result.type_name, &result.body).unwrap();
+            assert_eq!(actual, expected);
+        }
+        Settled::Result(result) => {
+            let error = error_payload(name, result);
+            let detail = v5::InvalidRequestError::decode(error.payload.as_slice()).unwrap();
+            panic!(
+                "expected {} bytes as typed bulk, got {}: {}",
+                encoded.len(),
+                error.type_name,
+                support::units(&detail.message)
+            );
+        }
+        Settled::Asset { .. } => unreachable!(),
+    }
+    call("coordination.delete", group_request(id)).await;
+}
+
+#[compio::test]
+async fn member_execution_is_a_local_only_operator_mutation() {
+    let name = "coordination.memberExecution";
+    assert_eq!(operation(name).roles, [v5::PeerRole::LocalClient as i32]);
+    assert!(standard().unwrap().wired().contains(&name));
+    let _serial = SERIAL.lock().await;
+    let master = "ses_execution_master";
+    let child = "ses_execution_child";
+    let member = "ses_execution_member";
+    let other = "ses_execution_other";
+    seed(&[
+        (master, None, None),
+        (child, Some(master), None),
+        (member, None, None),
+        (other, None, None),
+    ]);
+    let created = call(
+        "coordination.create",
+        create_request("Execution", master, &[member]),
+    )
+    .await;
+    let id = field(field(&created, "data"), "id");
+    let request = |caller, revision, count, mode| {
+        object([
+            ("params", object([("groupID", id.clone())])),
+            (
+                "payload",
+                object([
+                    ("masterSessionID", string(caller)),
+                    ("revision", Domain::Number(revision)),
+                    ("memberCount", Domain::Number(count)),
+                    ("execution", string(mode)),
+                ]),
+            ),
+        ])
+    };
+    for caller in [member, child, other] {
+        refused(
+            name,
+            request(caller, 0., 1., "full_access"),
+            "CoordinationRuntime.RefusedError",
+        )
+        .await;
+    }
+    for (revision, count) in [(1., 1.), (0., 2.)] {
+        refused(
+            name,
+            request(master, revision, count, "full_access"),
+            "Coordination.ConflictError",
+        )
+        .await;
+    }
+    let before = events(id);
+    for (mode, changed) in [
+        ("sandboxed", false),
+        ("full_access", true),
+        ("full_access", false),
+        ("sandboxed", true),
+    ] {
+        let prior = events(&string(member));
+        let reply = call(name, request(master, 0., 1., mode)).await;
+        let Domain::List(rows) = field(field(&reply, "data"), "members") else {
+            panic!("missing member readback")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(field(&rows[0], "sessionID"), &string(member));
+        assert_eq!(field(&rows[0], "execution"), &string(mode));
+        assert_eq!(field(&rows[0], "changed"), &Domain::Bool(changed));
+        if !changed {
+            assert_eq!(events(&string(member)), prior);
+        }
+        assert_eq!(events(id), before);
+    }
+    call("coordination.detach", detach_request(id, member)).await;
+    refused(
+        name,
+        request(master, 0., 1., "full_access"),
+        "Coordination.ConflictError",
+    )
+    .await;
+    let empty = call(name, request(master, 1., 0., "full_access")).await;
+    assert_eq!(
+        field(field(&empty, "data"), "members"),
+        &Domain::List(vec![])
+    );
+    call("coordination.delete", group_request(id)).await;
+    refused(
+        name,
+        request(master, 1., 0., "full_access"),
+        "Coordination.NotFoundError",
+    )
+    .await;
+}
+
+#[compio::test]
+async fn member_execution_reads_back_partial_failures_and_preserves_other_families() {
+    use ycoding_core::{
+        session::{
+            autonomy::{DecisionChange, DecisionMode, ExecutionMode, Goal},
+            review::OpenInput,
+        },
+        ycoding_schema::{
+            DomainDecode, parse_json,
+            session::Id,
+            session_review::{Kind, Reason},
+        },
+    };
+    let _serial = SERIAL.lock().await;
+    let master = "ses_bulk_master";
+    let member = "ses_bulk_member";
+    let child = "ses_bulk_child";
+    let private = "ses_bulk_private";
+    let other = "ses_bulk_other";
+    let other_member = "ses_bulk_outside";
+    seed(&[
+        (master, None, None),
+        (member, None, None),
+        (child, Some(member), None),
+        (private, None, None),
+        (other, None, None),
+        (other_member, None, None),
+    ]);
+    let created = call(
+        "coordination.create",
+        create_request("Bulk", master, &[member, private]),
+    )
+    .await;
+    let id = field(field(&created, "data"), "id");
+    let unrelated = call(
+        "coordination.create",
+        create_request("Other", other, &[other_member]),
+    )
+    .await;
+    let core = &world().core;
+    let sid = |s: &str| Id::new(s).unwrap();
+    core.autonomy
+        .set_decisions(
+            &sid(member),
+            DecisionChange::new(
+                Some(DecisionMode::Auto),
+                None,
+                Some(DecisionMode::ApproveForMe),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    core.autonomy
+        .set_goal(&sid(member), Goal::new("retain", None, None))
+        .await
+        .unwrap();
+    core.autonomy.set_defer(&sid(member), true).await.unwrap();
+    let hold = core.reviews.open(OpenInput {
+        session_id: sid(child),
+        kind: Kind::Recovery,
+        reason: Reason::Restart,
+        choice: None,
+        confidence: None,
+        grades: None,
+        origin: DomainDecode::decode(&parse_json(r#"{"questionID":"qst_bulk_recovery"}"#).unwrap()).unwrap(),
+        payload: DomainDecode::decode(&parse_json(r#"{"type":"recovery","tools":[{"messageID":"msg_bulk","callID":"call_bulk","name":"edit"}]}"#).unwrap()).unwrap(),
+        limit: 16,
+        conversion: false,
+        created: 10,
+    }).await.unwrap();
+    let mut expected = core.autonomy.get(&sid(member)).unwrap();
+    expected.execution = Some(ExecutionMode::FullAccess);
+    world()
+        .store
+        .submit(move |tx| {
+            let mut row = record(private);
+            row.scope = "standalone".into();
+            session::SessionTable::put(tx, &row)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let untouched =
+        [master, other, other_member, private].map(|s| core.autonomy.snapshot(&sid(s)).unwrap());
+    let request = object([
+        ("params", object([("groupID", id.clone())])),
+        (
+            "payload",
+            object([
+                ("masterSessionID", string(master)),
+                ("revision", Domain::Number(0.)),
+                ("memberCount", Domain::Number(2.)),
+                ("execution", string("full_access")),
+            ]),
+        ),
+    ]);
+    for changed in [true, false] {
+        let reply = call("coordination.memberExecution", request.clone()).await;
+        let Domain::List(rows) = field(field(&reply, "data"), "members") else {
+            panic!("missing member readback")
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(field(&rows[0], "sessionID"), &string(member));
+        assert_eq!(field(&rows[0], "changed"), &Domain::Bool(changed));
+        assert_eq!(field(&rows[0], "execution"), &string("full_access"));
+        assert_eq!(field(&rows[1], "sessionID"), &string(private));
+        assert_eq!(field(&rows[1], "changed"), &Domain::Bool(false));
+        assert_eq!(field(&rows[1], "execution"), &string("sandboxed"));
+        assert_eq!(field(&rows[1], "error"), &string("Not a bound member root"));
+        assert_eq!(core.autonomy.get(&sid(member)).unwrap(), expected);
+        assert_eq!(
+            core.reviews.list(&sid(member)).unwrap(),
+            std::slice::from_ref(&hold)
+        );
+        assert_eq!(
+            core.autonomy.execution(&sid(child)).unwrap(),
+            ExecutionMode::FullAccess
+        );
+        assert_eq!(
+            [master, other, other_member, private]
+                .map(|s| core.autonomy.snapshot(&sid(s)).unwrap()),
+            untouched
+        );
+        for s in [member, private, master, child] {
+            assert!(!core.execution.is_active(&sid(s)));
+            assert!(core.sessions.pending_list(&sid(s)).unwrap().is_empty());
+        }
+    }
+    call("coordination.delete", group_request(id)).await;
+    call(
+        "coordination.delete",
+        group_request(field(field(&unrelated, "data"), "id")),
+    )
+    .await;
 }
 
 #[compio::test]

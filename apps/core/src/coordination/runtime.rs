@@ -851,7 +851,15 @@ impl Runtime {
         let boundary = step_boundary::for_client(&self.0.sessions.client);
         let _selection = boundary.selection(&input.session_id);
         self.0.execution.with_transition(&input.session_id, async {
-            self.switchable_member(caller, &input.session_id)?;
+            let (_, member) = self.switchable_member(caller, &input.session_id)?;
+            let expected = match &input.expected_model {
+                Nullable::Null => None,
+                Nullable::Value(model) => Some(model),
+            };
+            let conflict = || Error::refused("The member or expected model changed before selection; read the member and retry");
+            if member.model.as_ref() != expected {
+                return Err(conflict());
+            }
             let binding = self.0.sessions.profile_binding(&input.session_id)?;
             let services = (self.0.model_services)(input.session_id.clone()).await?;
             let _lease = services.lease.clone();
@@ -860,22 +868,19 @@ impl Runtime {
             }
             let resolved = services
                 .resolver
-                .resolve(&input.model, None)
+                .resolve_for_session(&member, &input.model, None)
+                .await
                 .map_err(|error| Error::refused(error.to_string()))?;
             let _boundary = boundary.boundary_guard(&input.session_id).await;
             self.under_ownership(caller, async {
                 let (scope, current) = self.switchable_member(caller, &input.session_id)?;
-                let expected = match &input.expected_model {
-                    Nullable::Null => None,
-                    Nullable::Value(model) => Some(model),
-                };
-                let conflict = || Error::refused("The member or expected model changed before selection; read the member and retry");
-                if current.model.as_ref() != expected || !(services.is_current)() {
+                if current.model.as_ref() != expected || current.location != member.location || !(services.is_current)() {
                     return Err(conflict());
                 }
                 let committed = services
                     .resolver
-                    .resolve(&input.model, resolved.binding.as_ref())
+                    .resolve_for_session(&current, &input.model, Some(&resolved))
+                    .await
                     .map_err(|error| Error::refused(error.to_string()))?;
                 if committed.digest != resolved.digest {
                     return Err(conflict());
@@ -1494,9 +1499,17 @@ impl Runtime {
             return Ok(None);
         }
         let snapshot = self.0.coordination.client().snapshot()?;
+        Self::owner_problem_in(&snapshot, &scope.master_session_id, owner)
+    }
+
+    fn owner_problem_in(
+        snapshot: &Snapshot,
+        master: &session::Id,
+        owner: &session::Id,
+    ) -> Result<Option<String>, Error> {
         let task = snapshot
             .get::<TaskTable>(&key(owner.as_lossless()))?
-            .filter(|task| task.parent_id == *scope.master_session_id.as_lossless());
+            .filter(|task| task.parent_id == *master.as_lossless());
         let session = snapshot.get::<SessionTable>(&key(owner.as_lossless()))?;
         let (Some(task), Some(session)) = (task, session) else {
             return Ok(Some(format!(

@@ -1402,7 +1402,11 @@ pub(crate) fn slash_entries(app: &App) -> Vec<(Command, &'static str, &'static [
         .map(|entry| {
             (
                 entry.command,
-                entry.description.unwrap_or(entry.title),
+                if entry.command == Command::Sandbox && app.id.is_some() {
+                    "Toggle execution · Master: /sandbox members full_access|sandboxed"
+                } else {
+                    entry.description.unwrap_or(entry.title)
+                },
                 entry.slash,
             )
         })

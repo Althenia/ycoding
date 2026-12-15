@@ -165,6 +165,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("dialog.select.end", "end"),
     ("dialog.select.submit", "return"),
     (DIALOG_PROMPT_SUBMIT, "return"),
+    ("projects.home", "tab"),
     ("workspaces.back", "escape"),
     ("workspaces.open", "return"),
     ("workspaces.delete", "ctrl+d"),
@@ -880,6 +881,7 @@ mod tests {
                 "prompt.autocomplete.complete",
                 "dialog.image.next",
                 "agent_cycle",
+                "projects.home",
                 "dialog.project_copy.generate",
                 "diff_switch_focus",
                 "board_next"
@@ -1014,6 +1016,7 @@ mod tests {
             [
                 "prompt.autocomplete.complete",
                 "dialog.image.next",
+                "projects.home",
                 "dialog.project_copy.generate",
                 "diff_switch_focus",
                 "board_next"

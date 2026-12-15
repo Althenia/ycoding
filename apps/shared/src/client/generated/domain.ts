@@ -2605,6 +2605,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "125": "coordination.board",
     "126": "machine.autonomyDefaults.get",
     "127": "machine.autonomyDefaults.set",
+    "129": "coordination.memberExecution",
   },
   "ycoding.v5.Telemetry_RequestSample_outcome": {
     "1": "ok",

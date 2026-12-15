@@ -17,6 +17,8 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/main.rs`, `src/launch.rs`, `src/launch/` | Argument parsing, `VERSION`, subcommand dispatch, managed or private runtime startup, `service` and `update` (`launch/unix/update.rs` embeds `script/install.sh`) |
 | `src/updates.rs` | App-scoped terminal release checks, update notice, explicit install confirmation and completion; the embedded installer in `launch/unix/update.rs` owns selection and verification |
 | `src/session.rs` | The `App` state, the event loop, reconnect and prompt submission |
+| `src/projects.rs`, `src/project_home.rs`, `src/project_views.rs`, `src/project_members.rs`, `src/project_form.rs` | Projects list, selected Project’s outcome brief, Master conversation navigation, roster, settings and creation forms |
+| `src/session/member_execution.rs` | Local Master `/sandbox members full_access` and `/sandbox members sandboxed` commands, fresh Project resolution and per-member execution readback |
 | `src/feed.rs`, `src/wire.rs`, `src/transcript.rs` | The `index` and per-Session `session/<id>/live` event tracks (with legacy fallback), JSON field access to client results, the resident transcript, watermark and `LiveOverlay` delta state |
 | `src/view.rs`, `src/message.rs`, `src/rail.rs`, `src/chrome.rs` | Frame composition (including the management-page chrome and page names), transcript rows, sidebar and model speed inks |
 | `src/sheet.rs`, `src/sheet_view.rs` | The Atelier model derived from resident state (prompt units, Board lanes, sheets and wires, folios, the output-first plan) and its rendering of the active view only: Board (borderless sheets with state bars, unframed gates with plain keyed actions), Focus title, and the region that hosts the Timeline |
@@ -54,7 +56,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 - Only `src/ui/` writes escape sequences to the terminal. Images reach the screen as `graphics::Slice` values on a `Line`; never emit Kitty commands elsewhere, and delete only image IDs the process allocated.
 - Decisions go through `decision.rs` with the request's own Session and ID. A prompt, a transcript line or a dialog default never answers a request.
 - Unit tests live in `#[cfg(test)]` modules inside `src/` and run with `--bin ycoding-tui`. Panel fixtures in `tests/fixtures/*.panel` and `*.tsv` are expected output: change one only when the displayed result is meant to change, and review the diff cell by cell.
-- `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`.
+- `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`. Keep `coordination.memberExecution` out of the generic CLI, including its canonical-name fallback. Only an explicit local Master TUI command may submit it, using the revision and member count from a fresh `coordination.list`. Never retry the mutation automatically or route its arguments to model admission.
 - Do not add a keybinding without an entry in `keymap.rs`; `docs/configuration.md` names that file as the authority for `keybinds`.
 - `ycoding update` runs only the installer embedded from `script/install.sh`; never add a second archive, checksum or signature check here or execute a downloaded script. For a non-migrating same-version update on macOS without `--force`, use its registration-only repair, not a reinstall or service restart. Keep interactive and automatic checks read-only. Restart the service through the newly installed `ycoding service restart`, never in-process, because this process carries the previous `VERSION`.
 - `ycoding service compact` stops the managed runtime if running, invokes the bundled sibling `ycoding-runtime compact` binary to compact the closed store offline (`CompactionMode::Maximum`), and restarts the service if it was running; `ycoding-tui` never opens or depends on `ycoding-store`.
@@ -74,6 +76,7 @@ Run from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-tui --bin ycoding-tui session::decision_dock_design_tests
+cargo test --locked -p ycoding-tui --bin ycoding-tui -- member_execution member_sandbox sandbox_command_autonomous
 cargo test --locked -p ycoding-tui --test operator_cli
 cargo test --locked -p ycoding-tui --test operator_peer
 cargo test --locked -p ycoding-tui --test decision_cli

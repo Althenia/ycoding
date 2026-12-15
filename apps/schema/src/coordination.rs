@@ -89,6 +89,58 @@ crate::schema::record_type!(Board {
     handoffs: Vec<BoardHandoff> => "handoffs", reviews: Vec<BoardReview> => "reviews",
 } {});
 
+crate::schema::record_type!(Continuity {
+    group_id: GroupId => "groupID",
+    master_session_id: SessionId => "masterSessionID",
+    group_revision: Revision => "groupRevision",
+    revision: LosslessString => "revision",
+    active: bool => "active",
+    changed: bool => "changed",
+    truncated: bool => "truncated",
+    outcomes: Vec<ContinuityOutcome> => "outcomes",
+    workers: Vec<ContinuityWorker> => "workers",
+    decisions: Vec<ContinuityDecision> => "decisions",
+} {});
+
+crate::schema::record_type!(ContinuityOutcome {
+    work_id: LosslessString => "workID",
+    kind: LosslessString => "kind",
+    objective: LosslessString => "objective",
+    acceptance: LosslessString => "acceptance",
+    priority: NonNegativeInt => "priority",
+    revision: NonNegativeInt => "revision",
+    state: LosslessString => "state",
+    occurrence: NonNegativeInt => "occurrence",
+    depends_on_task_ids: Vec<session_message::Id> => "dependsOnTaskIDs",
+} {
+    task_id: session_message::Id => "taskID",
+    session_id: SessionId => "sessionID",
+    owner_session_id: SessionId => "ownerSessionID",
+    evidence: LosslessString => "evidence",
+    next_due_at: NonNegativeInt => "nextDueAt",
+});
+
+crate::schema::record_type!(ContinuityWorker {
+    session_id: SessionId => "sessionID",
+    state: LosslessString => "state",
+    pending: bool => "pending",
+    uncertain: bool => "uncertain",
+    stopped: bool => "stopped",
+} {
+    owner_session_id: SessionId => "ownerSessionID",
+    task_id: session_message::Id => "taskID",
+    note: LosslessString => "note",
+});
+
+crate::schema::record_type!(ContinuityDecision {
+    key: LosslessString => "key",
+    value: LosslessString => "value",
+    revision: NonNegativeInt => "revision",
+} {
+    work_id: LosslessString => "workID",
+    supersedes: NonNegativeInt => "supersedes",
+});
+
 fn bounded_array<T>(
     values: Vec<T>,
     minimum: usize,

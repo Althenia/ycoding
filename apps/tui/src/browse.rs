@@ -46,10 +46,10 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
                 's'
             };
             app.browse.focus = Some((owner.project, view));
-            app.modal = Modal::Projects(Box::new(crate::projects::Projects::new(
-                app.id.clone(),
-                crate::session::epoch_millis(),
-            )));
+            let mut projects =
+                crate::projects::Projects::new(app.id.clone(), crate::session::epoch_millis());
+            projects.home_key = app.keymap.label("projects.home", false);
+            app.modal = Modal::Projects(Box::new(projects));
             Next::Projects
         }
         _ => Next::None,

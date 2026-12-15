@@ -941,22 +941,7 @@ impl Service {
                     || state.guardrails != next.guardrails
                     || state.answers != next.answers
                     || state.execution_mode() != next.execution_mode();
-                publish_state(tx, &row, &next, now, changed_modes)?;
-                if changed_modes {
-                    for member in family::members(&mut family::Reader::Transaction(tx), &row.id)? {
-                        if member != row.id
-                            && let Some(child) = tx.get::<SessionTable>(&key(&member))?
-                        {
-                            publish_state(
-                                tx,
-                                &child,
-                                &State::read(child.autonomy.as_ref()),
-                                now,
-                                true,
-                            )?;
-                        }
-                    }
-                }
+                publish_family(tx, &row, &next, now, changed_modes)?;
                 if let Some(input) = input {
                     crate::session::pending::admit_in(tx, &input, &None)?;
                 }
@@ -991,6 +976,43 @@ fn accepted(mut state: State) -> State {
         goal.accepted = Some(chrono::Utc::now().timestamp_millis().max(0) as u64);
     }
     state
+}
+
+pub(crate) fn set_root_execution_in(
+    tx: &mut ycoding_store::Write<'_>,
+    row: &ycoding_store::session::Session,
+    mode: ExecutionMode,
+) -> Result<bool, ycoding_store::Error> {
+    let state = State::read(row.autonomy.as_ref());
+    if state.execution_mode() == mode {
+        return Ok(false);
+    }
+    let next = State {
+        execution: Some(mode),
+        ..state
+    };
+    publish_family(tx, row, &next, chrono::Utc::now().timestamp_millis(), true)?;
+    Ok(true)
+}
+
+fn publish_family(
+    tx: &mut ycoding_store::Write<'_>,
+    row: &ycoding_store::session::Session,
+    next: &State,
+    now: i64,
+    changed_modes: bool,
+) -> Result<(), ycoding_store::Error> {
+    publish_state(tx, row, next, now, changed_modes)?;
+    if changed_modes {
+        for member in family::members(&mut family::Reader::Transaction(tx), &row.id)? {
+            if member != row.id
+                && let Some(child) = tx.get::<SessionTable>(&key(&member))?
+            {
+                publish_state(tx, &child, &State::read(child.autonomy.as_ref()), now, true)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn publish_state(

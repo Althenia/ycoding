@@ -799,9 +799,17 @@ pub(super) struct BoardView {
     pub(super) successes: CowBTreeMap<i64, session_message::Id>,
     tasks: CowBTreeMap<i64, (Arc<c::BoardTask>, bool)>,
     positions: CowBTreeMap<session_message::Id, i64>,
+    workers: BTreeMap<session::Id, WorkerTasks>,
     owners: BTreeMap<session::Id, Option<session::Id>>,
     handoffs: CowBTreeMap<i64, Arc<c::BoardHandoff>>,
     pub(super) last: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+struct WorkerTasks {
+    first: i64,
+    latest: i64,
+    pending: crate::session::cow_btree::CowBTreeSet<i64>,
 }
 
 impl Boards {
@@ -864,6 +872,20 @@ impl Boards {
 }
 
 impl BoardView {
+    pub(super) fn worker_task(&self, id: &session::Id) -> Option<(&c::BoardTask, bool)> {
+        let worker = self.workers.get(id)?;
+        let position = worker.pending.first().unwrap_or(&worker.latest);
+        self.tasks
+            .get(position)
+            .map(|(task, dispatched)| (task.as_ref(), *dispatched))
+    }
+
+    pub(super) fn current_task(&self, id: &session_message::Id) -> Option<&c::BoardTask> {
+        let position = self.positions.get(id)?;
+        let (task, _) = self.tasks.get(position)?;
+        (*position >= self.workers.get(&task.session_id)?.first).then_some(task)
+    }
+
     pub(super) fn task(&self, id: &str) -> Result<(i64, &c::BoardTask), Error> {
         let id = session_message::Id::new(id)?;
         self.positions
@@ -907,6 +929,15 @@ impl BoardView {
             Some(RECORDED) => {
                 let object = ObjectDecoder::new(&event.data, &path)?;
                 let task: c::BoardTask = object.field("task")?;
+                let worker = self
+                    .workers
+                    .entry(task.session_id.clone())
+                    .or_insert_with(|| WorkerTasks {
+                        first: event.seq,
+                        ..WorkerTasks::default()
+                    });
+                worker.latest = event.seq;
+                worker.pending.insert(event.seq);
                 self.positions.insert(task.task_id.clone(), event.seq);
                 self.tasks.insert(event.seq, (Arc::new(task), false));
             }
@@ -921,6 +952,9 @@ impl BoardView {
                     } else {
                         let task = Arc::make_mut(task);
                         task.state = object.field("state")?;
+                        if let Some(worker) = self.workers.get_mut(&task.session_id) {
+                            worker.pending.remove(position);
+                        }
                         if task.state == c::TaskState::Completed {
                             self.successes.insert(event.seq, id);
                         }
@@ -946,6 +980,8 @@ impl BoardView {
             }
             Some("coordination.group.changed.1") => {
                 let current = c::Snapshot::decode(&event.data)?;
+                self.workers
+                    .retain(|id, _| current.member_session_ids.contains(id));
                 self.owners
                     .retain(|id, _| current.member_session_ids.contains(id));
             }
@@ -1017,7 +1053,7 @@ fn completed(entries: &[Assignment]) -> BTreeSet<session_message::Id> {
         .collect()
 }
 
-fn terminal(state: c::TaskState) -> bool {
+pub(super) fn terminal(state: c::TaskState) -> bool {
     matches!(
         state,
         c::TaskState::Completed | c::TaskState::Failed | c::TaskState::Cancelled

@@ -856,6 +856,8 @@ function createFixtureStore(): Fixture {
   const coordinationTime = accountParams.get("coordinationTime")
   let coordinationPulse = 0
   let coordinationSeq = 0
+  let continuityRevision = 1
+  let continuityCondition: "ready" | "truncated" | "error" | "refused" | "mismatch" = "ready"
   let coordinationGroups: FixtureGroup[] = coordinationMode === "empty" ? [] : [
     { id: "cgrp_release", name: "Release train", active: true, revision: 3, created: ago(60), updated: ago(2), settings: { concurrency: 2 }, masterSessionID: "ses_lead", memberSessionIDs: ["ses_docs", "ses_tests", "ses_api", "ses_audit"] },
     { id: "cgrp_docs", name: "Docs sweep", active: false, pausedReason: "interrupted", revision: 1, created: ago(30), updated: ago(30), settings: { concurrency: null }, masterSessionID: "ses_spare", memberSessionIDs: [] },
@@ -889,6 +891,31 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: { enabled: central !== "off", categories: ["question", "permission", "review"] } } }
     }
     if (operation === "coordination.get") return group === undefined ? missing : { status: "ok", value: { data: coordinationInfo(group) } }
+    if (operation === "coordination.continuity") {
+      if (group === undefined) return missing
+      if (continuityCondition === "refused") return { status: "failed", error: { code: "forbidden", message: "Project publication access revoked" } }
+      if (continuityCondition === "error") return { status: "failed", error: { code: "service_unavailable", message: "Project publication temporarily unavailable" } }
+      const release = group.id === "cgrp_release"
+      const revision = `publication-${continuityRevision}`
+      const changed = input?.sinceRevision !== revision
+      const decisions = accountParams.get("scopedDecisions") === "1" ? [
+        { key: "Destination", value: "Local build", revision: 1 },
+        { key: "Destination", workID: "work_checkout", value: continuityRevision === 1 ? "Preview build" : "Test build", revision: continuityRevision,
+          ...(continuityRevision > 1 && { supersedes: continuityRevision - 1 }) },
+      ] : [{ key: "Migration order", value: "Check the database before switching traffic", revision: 2, workID: "work_checkout", supersedes: 1 }]
+      return { status: "ok", value: { data: {
+        groupID: group.id,
+        masterSessionID: group.masterSessionID,
+        groupRevision: group.revision + (continuityCondition === "mismatch" ? 1 : 0),
+        revision, changed, active: group.active, truncated: continuityCondition === "truncated",
+        outcomes: release && changed ? [
+          { workID: "work_checkout", kind: "assignment", objective: "Release the checkout API", acceptance: "Complete the checkout migration check", priority: 2, revision: continuityRevision, state: "blocked", occurrence: 1, taskID: "msg_release_task", sessionID: "ses_api", ownerSessionID: group.masterSessionID, dependsOnTaskIDs: ["msg_index_task"] },
+          { workID: "work_docs", kind: "assignment", objective: "Publish the migration notes", acceptance: "Check the public links", priority: 1, revision: 3, state: "verified", occurrence: 1, evidence: "Documentation and links checked", dependsOnTaskIDs: [] },
+        ] : [],
+        workers: release && changed ? group.memberSessionIDs.map((id) => ({ sessionID: id, ownerSessionID: group.masterSessionID, state: participant(id).state, pending: id === "ses_tests", uncertain: false, stopped: false })) : [],
+        decisions: release && changed ? decisions : [],
+      } } }
+    }
     if (operation === "coordination.board") return group === undefined ? missing : { status: "ok", value: { data: {
       groupID: group.id,
       nodes: [group.masterSessionID, ...group.memberSessionIDs].map((id) => ({ sessionID: id, role: id === group.masterSessionID ? "master" : "member", title: participant(id).title, state: "idle" })),
@@ -953,6 +980,12 @@ function createFixtureStore(): Fixture {
     return { status: "failed", error: { code: "unknown_operation", message: "Unsupported coordination operation" } }
   }
   Object.assign(window, {
+    remoteProjectPublication: (condition: typeof continuityCondition) => {
+      continuityCondition = condition
+      continuityRevision++
+      handlers?.onSessions?.()
+    },
+    remoteProjectTextDelta: () => emitEvent("ses_lead", { type: "session.text.delta", data: { assistantMessageID: "msg_stream_release", ordinal: 0, delta: "Streaming Project text" } }),
     coordinationBump: (groupID: string) => { const group = coordinationGroups.find((entry) => entry.id === groupID); if (group) group.revision += 1 },
     coordinationRefresh: async () => {
       coordinationPulse += 1

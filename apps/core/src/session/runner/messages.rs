@@ -127,7 +127,7 @@ pub fn convert(
                             parts.push(llm::Part::ToolCall(llm::ToolCall { id: tool.id.clone(), name: tool.name.clone(), input, provider_executed: tool.executed, provider_metadata: if reuse_tool { metadata(call_state.as_ref()) } else { None } }));
                             let (result, output) = match &tool.state {
                                 session_message::ToolState::Completed(state) => {
-                                    let tool_output = llm::ToolOutput {
+                                    let tool_output = super::project_context::receipt(tool).unwrap_or_else(|| llm::ToolOutput {
                                         structured: if tool.name.as_str() == Some("question")
                                             && state.structured.get(&"deferredItemID".into()).is_none()
                                             && state.structured.get(&"reviewFull".into()).is_none()
@@ -161,7 +161,7 @@ pub fn convert(
                                                 part.clone()
                                             })
                                             .collect(),
-                                    };
+                                    });
                                     (Some(tool_output.result()), Some(tool_output))
                                 }
                                 session_message::ToolState::Error(state) => (

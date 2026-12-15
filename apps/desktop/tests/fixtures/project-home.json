@@ -1,0 +1,34 @@
+{
+  "continuity": {
+    "groupID": "cgrp_release",
+    "masterSessionID": "ses_lead",
+    "groupRevision": 3,
+    "revision": "snapshot_release_7",
+    "active": true,
+    "changed": true,
+    "truncated": false,
+    "outcomes": [
+      { "workID": "release", "kind": "assignment", "objective": "Verify the release is ready to hand off", "acceptance": "The signed bundle opens and reconnects without losing Session state.", "state": "blocked", "priority": 1, "revision": 3, "occurrence": 1, "sessionID": "ses_bundle", "taskID": "msg_bundle", "dependsOnTaskIDs": ["msg_reconnect"] },
+      { "workID": "relay", "kind": "assignment", "objective": "Verify relay reconnect", "acceptance": "A failed delivery does not end the active Session.", "state": "verified", "priority": 2, "revision": 5, "occurrence": 1, "evidence": "4 of 4 scoped reconnect checks passed.", "taskID": "msg_reconnect", "sessionID": "ses_relay", "dependsOnTaskIDs": [] }
+    ],
+    "workers": [
+      { "sessionID": "ses_relay", "ownerSessionID": "ses_lead", "state": "waiting", "taskID": "msg_reconnect", "pending": true, "uncertain": true, "stopped": false, "note": "Waiting for a confirmed test target." }
+    ],
+    "decisions": [
+      { "key": "validation target", "value": "Signed staging bundle", "revision": 5, "workID": "release", "supersedes": 4 }
+    ]
+  },
+  "detail": {
+    "id": "cgrp_release",
+    "name": "Release train",
+    "revision": 3,
+    "active": true,
+    "master": { "sessionID": "ses_lead", "title": "Coordinate the release", "location": { "directory": "/synthetic/release" }, "state": "running", "lastActivity": 4, "pending": [] },
+    "members": [
+      { "sessionID": "ses_relay", "title": "Relay reconnect", "location": { "directory": "/synthetic/release" }, "state": "waiting", "lastActivity": 3, "pending": [ { "kind": "question", "requestID": "request_target", "fingerprint": "example", "summary": "Confirm the signed staging bundle.", "requestSessionID": "ses_check" } ] },
+      { "sessionID": "ses_bundle", "title": "Bundle verification", "location": { "directory": "/synthetic/release" }, "state": "failed", "lastActivity": 2, "pending": [] }
+    ],
+    "settings": { "concurrency": 2 },
+    "time": { "created": 1, "updated": 4 }
+  }
+}

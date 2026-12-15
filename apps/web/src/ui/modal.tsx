@@ -77,7 +77,7 @@ export function Modal(props: {
       aria-hidden={closing() ? "true" : undefined}
       inert={closing()}
       data-closing={closing() ? "" : undefined}
-      onClose={() => { if (!closing()) close() }}
+      onClose={(event) => { if (event.currentTarget.isConnected && !closing()) close() }}
       onCancel={(event) => { event.preventDefault(); event.stopPropagation(); close() }}
       onPointerDown={(event) => {
         setPointerFocus(true)

@@ -12,6 +12,7 @@ for file in sorted((source / "ycoding/v5").glob("*.proto")):
 digest_text = "".join(f"\\{byte:03o}" for byte in digest.digest())
 windows = "receive_windows { normal_bytes: 1048576 event_bytes: 1048576 bulk_bytes: 524288 }"
 header = 'revision: 5 connection_epoch: "epoch" delivery_ordinal: 1'
+member_execution_request = 'params { groupID { utf8: "cgrp_test" } } payload { masterSessionID { utf8: "ses_master" } revision: 42 execution: SESSIONAUTONOMY_EXECUTIONMODE_FULL_ACCESS memberCount: 4 }'
 cases = [
     ("empty-string", "LosslessString", 'utf8: ""', 0),
     ("scalar-string", "LosslessString", 'utf8: "A\\357\\273\\277\\360\\237\\230\\200"', 0),
@@ -52,6 +53,9 @@ cases = [
     ("upload-raw", "session_attachment_upload_Request_payload", 'uploadID { utf8: "00000000-0000-4000-8000-000000000001" } index: 0 last: true data: "\\000\\377" offset: 0', 0),
     ("global-form-scope", "Scope", 'global_form { directory { utf8: "/project" } workspace_id { utf8: "workspace" } }', 0),
     ("fs-asset-metadata", "fs_read_Result", 'data { mime { utf8: "text/plain" } byteCount: 0 }', 0),
+    ("member-execution-request", "coordination_member_execution_Request", member_execution_request, 0),
+    ("member-execution-readback", "coordination_member_execution_Reply", 'data { members { items { sessionID { utf8: "ses_changed" } execution: SESSIONAUTONOMY_EXECUTIONMODE_FULL_ACCESS changed: true } items { sessionID { utf8: "ses_already" } execution: SESSIONAUTONOMY_EXECUTIONMODE_FULL_ACCESS changed: false } items { sessionID { utf8: "ses_failed" } execution: SESSIONAUTONOMY_EXECUTIONMODE_SANDBOXED changed: false error { utf8: "Execution unchanged" } } items { sessionID { utf8: "ses_unavailable" } changed: false error { utf8: "Effective execution unavailable" } } } }', 0),
+    ("member-execution-empty", "coordination_member_execution_Reply", 'data { members {} }', 0),
     ("asset-empty-start", "Frame", f'{header} ledger: NORMAL bulk_start {{ request_id: "r" transfer_id: "t" operation_id: 1007 type_name: "ycoding.v5.fs_read_Result" content_kind: ASSET byte_count: 0 chunk_count: 0 }}', 5),
 ]
 quota = 'provider_id { utf8: "openai" } window_id { utf8: "weekly" } milestone: QUOTA_PACE_MILESTONE_CUTTING_IT_CLOSE reset_at: 1800000000000'
@@ -107,6 +111,7 @@ negatives = [
     ("asset-metadata-client", "Frame", encoded["asset-metadata-empty"], 1),
     ("asset-bad-mime", "AssetMetadataResult", encode("AssetMetadataResult", asset_metadata.replace("text/plain", "invalid")), 0),
     ("asset-oversize", "AssetMetadataResult", encode("AssetMetadataResult", asset_metadata.replace("byte_count: 0", "byte_count: 67108865")), 0),
+    ("member-execution-count-too-large", "coordination_member_execution_Request", encode("coordination_member_execution_Request", member_execution_request.replace("memberCount: 4", "memberCount: 65")), 0),
     ("asset-empty-extra-piece", "Frame", encode("Frame", f'{header} ledger: NORMAL bulk_start {{ request_id: "r" transfer_id: "t" operation_id: 1007 type_name: "ycoding.v5.fs_read_Result" content_kind: ASSET byte_count: 0 chunk_count: 1 }}'), 5),
     ("bad-utf8", "LosslessString", b"\x0a\x02\xc0\x80", 0),
     ("surrogate-utf8", "LosslessString", b"\x0a\x03\xed\xa0\x80", 0),

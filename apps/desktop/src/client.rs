@@ -160,6 +160,10 @@ pub trait Client: Send + Sync {
         None
     }
 
+    fn project_source(&self) -> Option<(&Url, &str)> {
+        None
+    }
+
     fn snapshot_head_source(&self) -> Option<(&Url, &str)> {
         None
     }
@@ -1210,6 +1214,10 @@ async fn next_session_event(
 impl Client for NativeClient {
     fn origin(&self) -> Option<&Url> {
         Some(self.client.origin())
+    }
+
+    fn project_source(&self) -> Option<(&Url, &str)> {
+        Some((self.client.origin(), self.client.source_epoch()))
     }
 
     fn snapshot_head_source(&self) -> Option<(&Url, &str)> {

@@ -13,6 +13,45 @@ fn round_trip<T: DomainDecode + DomainEncode>(json: &str) {
 }
 
 #[test]
+fn continuity_domain_records_use_branded_ids_and_non_negative_numbers() {
+    use ycoding_schema::coordination::Continuity;
+
+    round_trip::<Continuity>(
+        r#"{"groupID":"cgrp_fixture","masterSessionID":"ses_master","groupRevision":4,"revision":"opaque","active":false,"changed":false,"truncated":true,"outcomes":[],"workers":[],"decisions":[]}"#,
+    );
+    let full = r#"{
+        "groupID":"cgrp_fixture","masterSessionID":"ses_master","groupRevision":4,"revision":"opaque",
+        "active":true,"changed":true,"truncated":false,
+        "outcomes":[{"workID":"work-fixture","kind":"recurring","objective":"deliver","acceptance":"verified",
+            "priority":0,"revision":3,"state":"running","occurrence":1,"taskID":"msg_task","sessionID":"ses_worker",
+            "ownerSessionID":"ses_owner","evidence":"checked","nextDueAt":0,"dependsOnTaskIDs":["msg_dependency"]}],
+        "workers":[{"sessionID":"ses_worker","ownerSessionID":"ses_owner","state":"waiting","taskID":"msg_task",
+            "pending":true,"uncertain":false,"stopped":false,"note":"awaiting review"}],
+        "decisions":[{"key":"choice","value":"selected","revision":9007199254740991,"workID":"work-fixture","supersedes":0}]
+    }"#;
+    round_trip::<Continuity>(full);
+    for (valid, invalid) in [
+        ("cgrp_fixture", "ses_fixture"),
+        ("ses_master", "msg_master"),
+        ("msg_task", "ses_task"),
+        ("msg_dependency", "ses_dependency"),
+        (r#""occurrence":1"#, r#""occurrence":-1"#),
+        (r#""supersedes":0"#, r#""supersedes":9007199254740992"#),
+        (r#""pending":true"#, r#""pending":1"#),
+    ] {
+        assert!(
+            Continuity::decode(&parse_json(&full.replace(valid, invalid)).unwrap()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn member_execution_is_a_canonical_telemetry_operation() {
+    round_trip::<ycoding_schema::telemetry::Operation>(r#""coordination.memberExecution""#);
+}
+
+#[test]
 fn current_provider_windows_preserve_optional_nonempty_groups() {
     round_trip::<ycoding_schema::provider_usage::Window>(
         r#"{"id":"fixture","label":"Fixture","group":"account","unit":"percent"}"#,

@@ -1867,6 +1867,11 @@ fn help_options(app: &App, cols: usize) -> Vec<crate::dialog::CompactOption> {
             (keys.display("variant_cycle"), "cycle variant"),
             (keys.display("command_list"), "commands"),
         ],
+        vec![("/sandbox".to_owned(), "toggle this Session family")],
+        vec![(
+            "/sandbox members full_access|sandboxed".to_owned(),
+            "local Master only",
+        )],
         vec![
             (
                 crate::keymap::footer(app, crate::palette::Command::Exit, ""),
@@ -1894,22 +1899,35 @@ fn help_options(app: &App, cols: usize) -> Vec<crate::dialog::CompactOption> {
     .collect()
 }
 
-fn help_dialog(
+fn text_dialog(
     app: &App,
     size: (usize, usize),
     scroll: usize,
 ) -> (crate::dialog::CompactPanel, usize) {
     let (_, _, width, _) = crate::dialog::compact_geometry(size);
-    let options = help_options(app, width.saturating_sub(10));
-    let show = |options| {
-        crate::dialog::compact_panel(
+    let cols = width.saturating_sub(10);
+    let (title, options, footer) = match &app.modal {
+        Modal::MemberExecution { rows, .. } => {
+            let options = match rows {
+                None => vec![crate::dialog::CompactOption::from(
+                    "Updating members…".to_owned(),
+                )],
+                Some(rows) => rows
+                    .iter()
+                    .flat_map(|line| crate::rail::words(&terminal::safe(line), cols))
+                    .map(crate::dialog::CompactOption::from)
+                    .collect(),
+            };
+            ("Project member execution", options, "↑↓ scroll · Esc close")
+        }
+        _ => (
             "Keyboard shortcuts",
-            options,
-            usize::MAX,
-            "",
-            &["Esc close · Ctrl+C quit".into()],
-            size,
-        )
+            help_options(app, cols),
+            "Esc close · Ctrl+C quit",
+        ),
+    };
+    let show = |options| {
+        crate::dialog::compact_panel(title, options, usize::MAX, "", &[footer.into()], size)
     };
     let initial = show(&options[..]);
     let limit = options.len().saturating_sub(initial.options.len().max(1));
@@ -1923,8 +1941,8 @@ fn help_dialog(
     (panel, limit)
 }
 
-pub(crate) fn legacy_help_scroll_limit(app: &App, size: (usize, usize)) -> usize {
-    help_dialog(app, size, 0).1
+pub(crate) fn text_dialog_scroll_limit(app: &App, size: (usize, usize)) -> usize {
+    text_dialog(app, size, 0).1
 }
 
 fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::CompactPanel> {
@@ -1933,7 +1951,9 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
     {
         Modal::Approval(selected) => return Some(approval_dialog(app, selected, size)),
         Modal::Decision => return Some(crate::review_dialog::layout(app, size).dialog),
-        Modal::Help => return Some(help_dialog(app, size, app.legacy_help_scroll).0),
+        Modal::Help | Modal::MemberExecution { .. } => {
+            return Some(text_dialog(app, size, app.text_dialog_scroll).0);
+        }
         Modal::Attachments(selected) => (
             "Export attachment",
             crate::attachment::list(&app.transcript.messages)
@@ -2876,7 +2896,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Sessions(_)
         | Modal::DotThreads(_)
         | Modal::SessionMemory(_) => {}
-        Modal::Decision | Modal::Help | Modal::Update(_) => {}
+        Modal::Decision | Modal::Help | Modal::MemberExecution { .. } | Modal::Update(_) => {}
     }
     if height >= 3 {
         lines.resize_with(height - 1, || Line::new("", Ink::Normal));
@@ -2927,6 +2947,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Pending(_)
             | Modal::Decision
             | Modal::Help
+            | Modal::MemberExecution { .. }
             | Modal::Update(_) => "",
             Modal::SessionMemory(_) => "",
             Modal::Context(_) => "↑↓ scroll · Esc back",
@@ -4756,9 +4777,9 @@ mod tests {
         app.online = true;
         app.fresh = true;
         app.modal = Modal::Help;
-        let limit = legacy_help_scroll_limit(&app, size);
+        let limit = text_dialog_scroll_limit(&app, size);
         assert!(limit > 0);
-        app.legacy_help_scroll = limit;
+        app.text_dialog_scroll = limit;
         let view = frame(&app, size);
         assert!(
             view.lines

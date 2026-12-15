@@ -205,7 +205,9 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
     let descriptor = OPERATIONS
         .iter()
         .find(|op| {
-            op.diagnostic_name == canonical && op.roles.contains(&(PeerRole::LocalClient as i32))
+            op.diagnostic_name == canonical
+                && op.diagnostic_name != "coordination.memberExecution"
+                && op.roles.contains(&(PeerRole::LocalClient as i32))
         })
         .ok_or_else(|| error(format!("Operation not found: {name}")))?;
     let coverage = coverage.or_else(|| surface.iter().find(|entry| entry.operation == canonical));
@@ -230,10 +232,11 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
     let mut path_values = Map::new();
     if let Some(path) = field(root, "params") {
         for item in schema(path.target)?.fields {
-            let value = params
-                .remove(item.name)
-                .ok_or_else(|| error(format!("Missing path parameter: {}", item.name)))?;
-            path_values.insert(item.name.into(), parameter(item, &value, item.name)?);
+            if let Some(value) = params.remove(item.name) {
+                path_values.insert(item.name.into(), parameter(item, &value, item.name)?);
+            } else if item.required {
+                return Err(error(format!("Missing path parameter: {}", item.name)));
+            }
         }
         data.insert("params".into(), Value::Object(path_values.clone()));
     }
@@ -499,6 +502,28 @@ mod tests {
     }
 
     #[test]
+    fn member_execution_is_not_a_generic_cli_operation() {
+        let name = "coordination.memberExecution";
+        assert!(
+            OPERATIONS
+                .iter()
+                .any(|op| op.operation_id == 6010 && op.diagnostic_name == name)
+        );
+        let args = [
+            name,
+            "--param",
+            "groupID=cgrp_fixture",
+            "--data",
+            r#"{"masterSessionID":"ses_master","revision":3,"memberCount":1,"execution":"full_access"}"#,
+        ];
+        let Err(error) = parse(args.into_iter().map(OsString::from).collect()) else {
+            panic!("generic API exposed member execution");
+        };
+        assert_eq!(error.to_string(), format!("Operation not found: {name}"));
+        assert_eq!(request(&["coordination.list"]).scope, Scope::Machine);
+    }
+
+    #[test]
     fn named_session_reads_and_goal_controls_preserve_typed_requests() {
         let read = request(&[
             "session.snapshot",
@@ -628,6 +653,31 @@ mod tests {
             };
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn project_home_read_is_machine_scoped_and_preserves_the_opaque_revision() {
+        assert!(
+            surface()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.operation == "coordination.continuity")
+        );
+        let initial = request(&["coordination.continuity", "--param", "groupID=cgrp_demo"]);
+        assert_eq!(initial.body, json!({"params":{"groupID":"cgrp_demo"}}));
+        assert!(parse(vec!["coordination.continuity".into()]).is_err());
+        let read = request(&[
+            "coordination.continuity",
+            "--param",
+            "groupID=cgrp_demo",
+            "--param",
+            "sinceRevision=rev_123",
+        ]);
+        assert_eq!(read.scope, Scope::Machine);
+        assert_eq!(
+            read.body,
+            json!({"params":{"groupID":"cgrp_demo","sinceRevision":"rev_123"}})
+        );
     }
 
     #[test]

@@ -11,8 +11,8 @@ tags:
 - shared-knowledge
 - explicit-writes
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:01:42Z'
+  by: agent:ycoding
+  at: '2026-12-15T10:37:50Z'
 verified: []
 sources:
 - id: memory-doc
@@ -65,6 +65,8 @@ An explicit `search` or a `/suggest` or `/prompt` request can read the `knowledg
 
 Session history holds what happened and lives in the core store, OKF memory holds verified durable concepts as Markdown files, the provider prompt cache is the provider's own prefix reuse, and compaction writes a Session checkpoint and one summary.[^memory-doc]
 Only OKF memory's repository collection feeds automatic recall.[^memory-doc]
+
+Project continuity reads the Project work book and Board, not Session scratchpads. An explicit checkpoint belongs to its unresolved assignment. It is not an OKF concept, a Recall reference or an instruction to execute.[^memory-doc]
 
 ## Lifecycle and Storage
 

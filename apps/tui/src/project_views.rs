@@ -20,6 +20,7 @@ const NOTIFICATIONS: &str = "all Sessions";
 pub(crate) enum View {
     #[default]
     List,
+    Home,
     New,
     Settings,
     Members,
@@ -303,12 +304,22 @@ impl Projects {
 
     fn back(&mut self) -> Outcome {
         if self.view != View::List {
+            self.home = Default::default();
             self.view = View::List;
             self.failure = None;
             self.sync_pane();
             return Outcome::None;
         }
         Outcome::Back
+    }
+
+    pub(crate) fn open_home(&mut self) {
+        if self.view != View::List || self.confirm.is_some() || self.selected_project().is_none() {
+            return;
+        }
+        self.select_index(self.cursor_index());
+        self.view = View::Home;
+        self.home = Default::default();
     }
 
     pub(crate) fn open_members(&mut self, mode: Mode) {
@@ -734,10 +745,40 @@ impl Projects {
             self.sync_pane();
             return Outcome::None;
         }
+        if self.view == View::Home {
+            match key {
+                Key::Escape => return self.back(),
+                _ if self.revalidating && self.error.is_none() => return Outcome::None,
+                Key::Char('r') => return Outcome::Refresh,
+                Key::Char('m' | 's') if self.error.is_none() => {
+                    self.back();
+                    return self.key(key);
+                }
+                _ => {
+                    let Some(project) = self
+                        .items
+                        .as_ref()
+                        .and_then(|items| items.get(self.cursor_index()))
+                    else {
+                        return self.back();
+                    };
+                    return self.home.key(key, project, self.error.is_some());
+                }
+            }
+        }
         let list = self.view == View::List;
         let rows = self.rows();
         let count = self.count();
         match key {
+            Key::Click { row, col }
+                if list
+                    && self
+                        .home_hit
+                        .get()
+                        .is_some_and(|(y, end)| y == *row && (5..end).contains(col)) =>
+            {
+                self.open_home()
+            }
             Key::Up if list => self.select_index(self.cursor_index().saturating_sub(1)),
             Key::Down if list => self.select_index((self.cursor_index() + 1).min(count)),
             Key::Home if list => self.select_index(0),
@@ -874,6 +915,7 @@ impl Projects {
                 "↑↓ project · enter open · D delete · a add · m members · n new · esc back".into()
             }
             View::Members => "↑↓ member · enter/o open · a add · n new session · esc back".into(),
+            View::Home => self.home.hint(self.error.is_some()),
             View::New => {
                 "↑↓ field · ←→ master source · enter pick / edit · c create · esc cancel".into()
             }

@@ -1656,6 +1656,16 @@ returned from the settlement.
 the newest receipt of each root Session in ascending Session ID order after
 `after`, with `next` set to the last Session ID when more remain.
 
+### Project member execution
+
+`coordination::Service::set_member_execution` checks the current Master, revision
+and roster size in the transaction that sets each member root’s execution mode.
+It returns effective modes from the committed snapshot without admitting input.
+Only the [local user control](../../specs/coordination.md#member-execution-control)
+calls it. Enrollment never copies execution: new roots start sandboxed, and
+existing roots retain their mode. Ordinary enrollment copies only permissions,
+guardrails and answers; attaching a Session preserves those settings too.
+
 ### Tracked Project work
 
 `src/coordination/runtime/work.rs` handles the Master-only actions in the
@@ -1665,6 +1675,13 @@ fence. Closing an item archives it atomically with the open-list update.
 `work` looks up archived items by `workID` without listing the archive.
 `src/coordination/runtime/work_wake.rs` reconciles synthetic review notices
 against the Master inbox. A promoted notice is delivery, not verification.
+
+`src/coordination/runtime/work/continuity.rs` projects bounded outcomes,
+current decisions and worker checkpoints. `Service::continuity_for` runs off
+the reactor and checks the Session's current Project role and ownership. A
+missing binding gives no context. `Runtime::continuity` is the read for
+authorized clients, including when the Project is paused. Neither read
+advances a routine, admits a prompt or reads Session transcripts.
 
 ### Session retention
 

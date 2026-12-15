@@ -154,6 +154,8 @@ enum Scene {
     AtelierSettings,
     AtelierUsage,
     AtelierProjects,
+    AtelierProjectsReconnect,
+    AtelierProjectsError,
     AtelierWorkspaces,
     AtelierTeam,
     AtelierSessions,
@@ -288,6 +290,8 @@ impl Scene {
             "atelier-settings" => Ok(Self::AtelierSettings),
             "atelier-usage" => Ok(Self::AtelierUsage),
             "atelier-projects" => Ok(Self::AtelierProjects),
+            "atelier-projects-reconnect" => Ok(Self::AtelierProjectsReconnect),
+            "atelier-projects-error" => Ok(Self::AtelierProjectsError),
             "atelier-workspaces" => Ok(Self::AtelierWorkspaces),
             "atelier-team" => Ok(Self::AtelierTeam),
             "atelier-sessions" => Ok(Self::AtelierSessions),
@@ -332,6 +336,18 @@ impl Scene {
             Self::AtelierSettings => return pages::settings(),
             Self::AtelierUsage => return pages::usage(),
             Self::AtelierProjects => return pages::projects(),
+            Self::AtelierProjectsReconnect | Self::AtelierProjectsError => {
+                let mut state = pages::projects();
+                if self == Self::AtelierProjectsReconnect {
+                    state.connection.phase = ui::ConnectionPhase::Reconnecting;
+                    state.connection.cause = Some("The backend event stream disconnected.".into());
+                    state.project_home.invalidate();
+                } else {
+                    state.project_home.projection.as_mut().unwrap().brief.error =
+                        Some("The Project snapshot is temporarily unavailable.".into());
+                }
+                return state;
+            }
             Self::AtelierWorkspaces => return pages::workspaces(),
             Self::AtelierSessions => return pages::sessions(),
             Self::AtelierDots => return pages::dots(),

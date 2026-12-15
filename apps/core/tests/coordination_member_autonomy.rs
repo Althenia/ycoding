@@ -13,7 +13,7 @@ use ycoding_core::{
     event_feed::Feed,
     job,
     session::{
-        autonomy::{DecisionChange, DecisionMode, Service as Autonomy},
+        autonomy::{DecisionChange, DecisionMode, ExecutionMode, Service as Autonomy},
         execution::{Execution, Locations, Runner},
         run_coordinator::{DrainRequest, RunFuture},
         store::Service as SessionStore,
@@ -218,6 +218,22 @@ async fn updating_a_project_gives_only_newly_added_members_the_masters_modes() {
         .await
         .unwrap();
     promote_master(&world).await;
+    world
+        .autonomy
+        .set_execution(&sid("ses_master"), ExecutionMode::FullAccess)
+        .await
+        .unwrap();
+    world
+        .service
+        .set_member_execution(
+            &group.id,
+            sid("ses_master"),
+            group.revision.get() as u64,
+            1,
+            ExecutionMode::FullAccess,
+        )
+        .await
+        .unwrap();
     let update = |revision, members: &[&str]| c::UpdateInput {
         revision: c::Revision::new(revision).unwrap(),
         name: None,
@@ -233,6 +249,14 @@ async fn updating_a_project_gives_only_newly_added_members_the_masters_modes() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        world.autonomy.execution(&sid("ses_alpha")).unwrap(),
+        ExecutionMode::FullAccess
+    );
+    assert_eq!(
+        world.autonomy.execution(&sid("ses_beta")).unwrap(),
+        ExecutionMode::Sandboxed
+    );
     assert_eq!(modes(&world, "ses_beta"), MASTER_MODES);
     assert_eq!(
         modes(&world, "ses_alpha"),
@@ -269,6 +293,10 @@ async fn updating_a_project_gives_only_newly_added_members_the_masters_modes() {
         "a later explicit choice persists across updates"
     );
     assert_eq!(modes(&world, "ses_gamma"), MASTER_MODES);
+    assert_eq!(
+        world.autonomy.execution(&sid("ses_gamma")).unwrap(),
+        ExecutionMode::Sandboxed
+    );
 }
 
 #[compio::test]
@@ -330,6 +358,11 @@ async fn replacing_the_master_leaves_existing_members_unchanged_and_goal_and_sle
 async fn an_attached_session_keeps_its_own_modes_while_a_created_member_takes_the_masters() {
     let world = world(&["ses_alpha"]);
     promote_master(&world).await;
+    world
+        .autonomy
+        .set_execution(&sid("ses_master"), ExecutionMode::FullAccess)
+        .await
+        .unwrap();
     let group = world
         .service
         .create(c::CreateInput {
@@ -357,6 +390,18 @@ async fn an_attached_session_keeps_its_own_modes_while_a_created_member_takes_th
         .unwrap();
     let members = world.service.get(&group.id).unwrap().member_session_ids;
     assert!(members.contains(&attached) && members.contains(&joined));
+    assert_eq!(
+        world.autonomy.execution(&attached).unwrap(),
+        ExecutionMode::Sandboxed
+    );
+    assert_eq!(
+        world.autonomy.execution(&sid("ses_alpha")).unwrap(),
+        ExecutionMode::Sandboxed
+    );
+    assert_eq!(
+        world.autonomy.execution(&joined).unwrap(),
+        ExecutionMode::Sandboxed
+    );
     assert_eq!(modes(&world, "ses_attached"), MANUAL);
     assert_eq!(modes(&world, "ses_joined"), MASTER_MODES);
 }
@@ -442,7 +487,7 @@ async fn a_member_subagent_inherits_the_modes_the_member_took_from_the_master() 
 }
 
 #[compio::test]
-async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes() {
+async fn a_member_created_by_the_master_inherits_only_decision_modes_not_full_access() {
     let world = world(&[]);
     let group = world
         .service
@@ -455,6 +500,11 @@ async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes(
         .unwrap();
     world.service.activate(&group.id).unwrap();
     promote_master(&world).await;
+    world
+        .autonomy
+        .set_execution(&sid("ses_master"), ExecutionMode::FullAccess)
+        .await
+        .unwrap();
     let client = world.fixture.store.client();
     let sessions = SessionStore::new(client);
     let jobs = job::Jobs::new();
@@ -481,21 +531,22 @@ async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes(
         }),
         creator: None,
     });
+    let input = CreateInput {
+        id: sid("ses_lane_member"),
+        agent_permissions: permission::Ruleset::default(),
+        target: coordination::runtime::CreateTarget::Worktree {
+            name: "lane-member".into(),
+            repository: None,
+        },
+        owner_session_id: None,
+        title: None,
+        prompt: None,
+        model: None,
+    };
     let created = runtime
         .create(
             &sid("ses_master"),
-            CreateInput {
-                id: sid("ses_lane_member"),
-                agent_permissions: permission::Ruleset::default(),
-                target: coordination::runtime::CreateTarget::Worktree {
-                    name: "lane-member".into(),
-                    repository: None,
-                },
-                owner_session_id: None,
-                title: None,
-                prompt: None,
-                model: None,
-            },
+            input.clone(),
             Some(coordination::runtime::CreateProvider::Worktree(Box::new(
                 |name| {
                     Box::pin(async move {
@@ -520,6 +571,11 @@ async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes(
             .contains(&created.session_id)
     );
     let effective = world.autonomy.effective(&created.session_id).unwrap();
+    assert_eq!(effective.execution, ExecutionMode::Sandboxed);
+    assert_eq!(
+        world.autonomy.get(&created.session_id).unwrap().execution,
+        None
+    );
     assert_eq!(
         (
             effective.permissions,
@@ -527,6 +583,19 @@ async fn a_member_created_by_the_master_starts_with_the_masters_effective_modes(
             effective.answers
         ),
         MASTER_MODES
+    );
+    world
+        .autonomy
+        .set_execution(&created.session_id, ExecutionMode::Sandboxed)
+        .await
+        .unwrap();
+    runtime
+        .create(&sid("ses_master"), input, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        world.autonomy.execution(&created.session_id).unwrap(),
+        ExecutionMode::Sandboxed
     );
     execution.shutdown().await.unwrap();
 }

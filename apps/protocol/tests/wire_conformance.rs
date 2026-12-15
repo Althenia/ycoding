@@ -304,7 +304,7 @@ fn reencode<T: Message + Default + prost::Name>(bytes: &[u8]) -> Vec<u8> {
     decode_strict::<T>(bytes).unwrap().encode_to_vec()
 }
 
-const GOLDEN_VECTORS: [&str; 62] = [
+const GOLDEN_VECTORS: [&str; 65] = [
     "empty-string",
     "scalar-string",
     "lone-high",
@@ -344,6 +344,9 @@ const GOLDEN_VECTORS: [&str; 62] = [
     "upload-raw",
     "global-form-scope",
     "fs-asset-metadata",
+    "member-execution-request",
+    "member-execution-readback",
+    "member-execution-empty",
     "asset-empty-start",
     "ping",
     "pong",
@@ -369,10 +372,11 @@ const GOLDEN_VECTORS: [&str; 62] = [
     "asset-metadata-empty",
 ];
 
-const NEGATIVE_VECTORS: [&str; 48] = [
+const NEGATIVE_VECTORS: [&str; 49] = [
     "asset-metadata-client",
     "asset-bad-mime",
     "asset-oversize",
+    "member-execution-count-too-large",
     "asset-empty-extra-piece",
     "bad-utf8",
     "surrogate-utf8",
@@ -453,6 +457,12 @@ fn independent_golden_and_negative_vectors() {
             "ycoding.v5.Scope" => reencode::<v5::Scope>(&bytes),
             "ycoding.v5.Credit" => reencode::<v5::Credit>(&bytes),
             "ycoding.v5.fs_read_Result" => reencode::<v5::FsReadResult>(&bytes),
+            "ycoding.v5.coordination_member_execution_Request" => {
+                reencode::<v5::CoordinationMemberExecutionRequest>(&bytes)
+            }
+            "ycoding.v5.coordination_member_execution_Reply" => {
+                reencode::<v5::CoordinationMemberExecutionReply>(&bytes)
+            }
             "ycoding.v5.OperationDescriptor" => reencode::<v5::OperationDescriptor>(&bytes),
             "ycoding.v5.PublicEvent" => reencode::<v5::PublicEvent>(&bytes),
             "ycoding.v5.session_attachment_upload_Request_payload" => {

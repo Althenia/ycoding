@@ -6,6 +6,14 @@ Use Daedalus for frontend reviews. Follow the [repository review checks](../../A
 
 Read [`../../DESIGN.md`](../../DESIGN.md) and [`DESIGN.md`](./DESIGN.md) before changing web UI; their approved rules bind. `src/styles/design-md.test.ts` fails when `DESIGN.md` token values drift from `src/styles/tokens.css`, and `src/styles/contrast.test.ts` holds color pairs, including every scrollbar thumb state, to their ratios.
 
+## Project Home
+
+`ProjectsPage` mounts the same `ProjectHome` in the wide detail pane and the phone inspection sheet. A selected Home link names the coordination `group_id` and `device_id`; it does not select the Master Session, settle an Inbox request, or send a draft. **Open Master conversation** opens the ordinary Session. Composer drafts stay resident and inert while visiting Home.
+
+Home reads `coordination.continuity` without `sinceRevision`. `project-continuity.ts` rejects another group's, Master's, activation's or revision's publication before display. It does not rank outcomes or treat recorded Project decisions as permission. Inbox reads `coordination.get` participant requests and links to their Sessions. Reconnect and durable inventory, coordination or decision signals revalidate; streaming text does not. A known authority or identity loss clears the publication. Same-identity unavailable reads can retain explicitly stale observations, not active request controls.
+
+Keep keyboard focus and the visible action anchored during Home refreshes. A native close event from an already unmounted sheet must not dismiss the destination Session. Run `bun test --cwd apps/web ./src/remote/ui/projects.test.tsx ./src/remote/queries.test.ts ./test/remote-project-continuity.test.ts` and the configured-Chrome `bun test --cwd apps/web verify/projects.integration.test.ts verify/mobile-native.integration.test.ts`. Use `YCODING_WEB_CAPTURE_DIR` for private fixture captures from the Projects tests.
+
 ## Browser integration verification
 
 `src/remote/decision-dock.ts` selects automatic cards for Board, Focus and Timeline, not the Review inventory. Check `bun test --cwd apps/web ./src/remote/decision-dock.test.ts` and the local `Defer preserves` cases in `verify/reading-room.integration.test.ts` for explicit Review, composer focus and reconnect.

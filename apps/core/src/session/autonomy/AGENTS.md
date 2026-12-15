@@ -29,7 +29,7 @@ It does not own permission or guardrail decisions (`../../tools/policy`, `../../
 - Guardrails Auto approves guardrail `ask` reviews regardless of defer.
 - Execution mode is stored on the root Session (`sandboxed` by default) and inherited by all family Sessions.
 - Defaults come from global configuration only (`manual`, `approve_for_me` or `auto`).
-- A Project member takes the Master's modes at join time; Goal and defer state are not copied ([Local coordination](../../../../../docs/runtime.md#local-coordination)).
+- Project enrollment copies only the Master's permissions, guardrails and answers; attachment preserves them. New roots default to Sandboxed. No join copies execution, Goal or defer. Explicit Project execution writes publish family state without triggering decision reconciliation or Goal work ([Local coordination](../../../../../docs/runtime.md#local-coordination)).
 
 ## Changing it
 

@@ -317,6 +317,8 @@ pub(super) struct MasterList {
     pub(super) selected: usize,
 }
 
+type ListSelection = Rc<dyn Fn(&str)>;
+
 impl MasterList {
     pub(super) fn new(
         scope: &str,
@@ -324,10 +326,20 @@ impl MasterList {
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) -> Self {
+        Self::with_initial(scope, keys, None, window, cx)
+    }
+
+    pub(super) fn with_initial(
+        scope: &str,
+        keys: Vec<String>,
+        initial: Option<String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Self {
         let selection = window.use_keyed_state(
             gpui::SharedString::from(format!("{scope}-selected")),
             cx,
-            |_, _| None::<String>,
+            |_, _| initial,
         );
         let selected = selection
             .read(cx)
@@ -356,18 +368,37 @@ impl MasterList {
     }
 
     pub(super) fn select(&self, index: usize) -> Rc<dyn Fn(&mut gpui::App)> {
+        self.select_and_notify(index, None)
+    }
+
+    pub(super) fn select_and_notify(
+        &self,
+        index: usize,
+        notify: Option<ListSelection>,
+    ) -> Rc<dyn Fn(&mut gpui::App)> {
         let selection = self.selection.clone();
         let key = self.keys[index].clone();
         Rc::new(move |cx| {
             selection.update(cx, |selected, cx| {
                 *selected = Some(key.clone());
                 cx.notify();
-            })
+            });
+            if let Some(notify) = &notify {
+                notify(&key);
+            }
         })
     }
 
     pub(super) fn on_key(
         &self,
+    ) -> impl Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App) + 'static {
+        self.on_key_and_notify(None, None)
+    }
+
+    pub(super) fn on_key_and_notify(
+        &self,
+        notify: Option<ListSelection>,
+        scroll: Option<gpui::ScrollHandle>,
     ) -> impl Fn(&gpui::KeyDownEvent, &mut gpui::Window, &mut gpui::App) + 'static {
         let (selection, keys, focus) = (
             self.selection.clone(),
@@ -392,10 +423,16 @@ impl MasterList {
             };
             let key = keys[target].clone();
             selection.update(cx, |selected, cx| {
-                *selected = Some(key);
+                *selected = Some(key.clone());
                 cx.notify();
             });
             window.focus(&focus[target], cx);
+            if let Some(scroll) = &scroll {
+                scroll.scroll_to_item(target);
+            }
+            if let Some(notify) = &notify {
+                notify(&key);
+            }
             cx.stop_propagation();
         }
     }

@@ -1,9 +1,10 @@
 import { launchBrowser, decodeBoolean, decodeRecord, decodeString } from "./cdp"
+import { isAbsolute, join } from "node:path"
 
 const executable = process.env.YCODING_WEB_CHROME
 const auditPath = process.env.DAEDALUS_RENDER_AUDIT
-if (!executable || !auditPath) throw new Error("Set YCODING_WEB_CHROME and DAEDALUS_RENDER_AUDIT")
-const output = new URL("../../../.cache/projects-redesign/web/build-captures/", import.meta.url)
+const output = process.env.YCODING_WEB_CAPTURE_DIR
+if (!executable || !auditPath || output === undefined || !isAbsolute(output)) throw new Error("Set YCODING_WEB_CHROME, DAEDALUS_RENDER_AUDIT and an absolute YCODING_WEB_CAPTURE_DIR")
 const audit = await Bun.file(auditPath).text()
 const port = 4604
 const server = Bun.spawn(["bun", "run", "preview", "--", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: new URL("..", import.meta.url).pathname, stdout: "ignore", stderr: "ignore" })
@@ -22,7 +23,7 @@ async function capture(page: Page, scene: string, width: number, theme: string, 
   await page.evaluate("document.fonts.ready")
   await Bun.sleep(220)
   const filename = `${width}-${theme}-${scene}.png`
-  await Bun.write(new URL(filename, output), Buffer.from(await page.screenshot(), "base64"))
+  await Bun.write(join(output!, filename), Buffer.from(await page.screenshot(), "base64"))
   await page.evaluate(audit)
   const result = await page.evaluate(`auditRender({root:${JSON.stringify(root)},spacing:[0,1,2,4,6,8,12,16,20,24,28,32,40,48,64],iconSizes:[14,16,18,20,24],controlHeights:[24,32,36,40,44,48],minTarget:24,coarseTarget:44})`)
   const overflow = await page.evaluate("document.documentElement.scrollWidth>innerWidth")
@@ -46,7 +47,10 @@ try {
       await page.evaluate(`document.querySelector('.fixture__banner').remove();document.querySelector('.fixture__controls').remove()`)
       await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
       await capture(page, "list", width, theme, ".projects")
-      await click(page, "Open project Release train")
+      if (width === 390) await click(page, "View project Release train")
+      await wait(page, "!!document.querySelector('.project-home')")
+      await capture(page, "home", width, theme, width === 390 ? "dialog" : ".projects-detail")
+      await click(page, "Open Master conversation for Release train")
       await wait(page, "!!document.querySelector('.project-context-toggle')")
       await capture(page, "chat", width, theme, ".workspace")
       await click(page, "Project")
@@ -64,8 +68,14 @@ try {
       await capture(page, "delete-session", width, theme, "dialog")
       await page.pressKey("Escape", "Escape", 27)
       await wait(page, "!document.querySelector('dialog[open]')")
-      await click(page, "Projects")
+      if (width === 390) await click(page, "Project")
+      await click(page, "Project home")
       await wait(page, "document.querySelectorAll('.project-card').length===2")
+      if (width === 390) {
+        await wait(page, "!!document.querySelector('dialog[open] .project-home')")
+        await page.pressEscape()
+        await wait(page, "!document.querySelector('dialog[open]')")
+      }
       await click(page, "New project")
       await capture(page, "create", width, theme, ".projects")
       for (const state of ["loading", "empty", "error"]) {
@@ -76,7 +86,7 @@ try {
       }
     } finally { await page.close() }
   }
-  await Bun.write(new URL("render-audit.json", output), JSON.stringify(results, null, 2))
+  await Bun.write(join(output, "render-audit.json"), JSON.stringify(results, null, 2))
   console.log(JSON.stringify(results.map((entry) => { const record = decodeRecord(entry); return { file: decodeString(record.filename), overflow: decodeBoolean(record.overflow), counts: decodeRecord(record.audit).counts } }), null, 2))
 } finally {
   await browser?.close()

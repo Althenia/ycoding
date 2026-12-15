@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T04:23:36Z'
+  at: '2026-12-15T05:13:25Z'
 verified: []
 ---
 
@@ -85,6 +85,8 @@ Reads dispatch through the dedicated `ReadPool` (two cores) and `ycoding-read-bl
 Native client admission separates reads, idle waits and commands, limiting each Session within each class. A temporary Session lookup failure rejects the affected track with `INTERNAL_ERROR` and allows resubscription on the same connection. Queued blocking work releases its captured data on cancellation. Warm Session queries check owner-specific projection generations; a relevant commit fences reads until staged, while unrelated work does not impose a global barrier. Background transcript maintenance does not wait on the writer in the staging loop. During recovery, staging coordinates its database snapshot with index rebuild and catch-up.[^arch-doc][^runtime-doc]
 
 Local and remote connections bound read and write handler permits and completion channels independently of wire request slots so write saturation never starves reads. Canceling a queued local mutation releases its write permit without allowing a successor to overtake a running command. A started mutation retains its permit until it settles; overload settles only the new request in that lane as unavailable.[^runtime-doc]
+
+Project continuity joins the work book with published Board tasks, Session state and receipts. Core filters it before computing the revision. The dormant book keeps bounded archive references and decisions outside the due-work scan. A read does not replay a transcript, dispatch work or change authority.[^arch-doc]
 
 ## Failure and Recovery
 

@@ -423,7 +423,7 @@ pub fn lower(
                             let result = match &tool.state {
                                 session_message::ToolState::Completed(state) => {
                                     let content = state.content.iter().map(|item| match item {ycoding_schema::llm::ToolContent::File(file) if tool.executed != Some(true) => replay.tool_descriptions.get(file.uri.as_str().unwrap_or_default()).map(|text| ycoding_schema::llm::ToolContent::Text(ycoding_schema::llm::ToolTextContent {text: text.as_str().into()})).unwrap_or_else(|| item.clone()), _ => item.clone()}).collect();
-                                    Some(llm::ToolOutput {structured: JsonValue::Object(state.structured.clone()), content}.result())
+                                    Some(super::runner::project_context::receipt(tool).unwrap_or_else(|| llm::ToolOutput {structured: JsonValue::Object(state.structured.clone()), content}).result())
                                 }
                                 session_message::ToolState::Error(state) => Some(llm::ToolResultValue::Error(ObjectEncoder::new().field("error", &state.error).field("structured", &state.structured).field("content", &state.content).finish())),
                                 _ => assistant.error.as_ref().map(|error| llm::ToolResultValue::Error(ObjectEncoder::new().field("error", error).finish())),

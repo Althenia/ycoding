@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T01:34:35Z'
+  at: '2026-12-15T09:22:06Z'
 verified: []
 ---
 
@@ -75,6 +75,7 @@ The YCoding `harness` runtime object configures recursive harness adaptation, an
 
 Remote access is a runtime connector that the TUI command palette's Remote connection toggle or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc]
 Permissions, guardrails and answers are independent autonomy categories, each set to `manual`, `approve_for_me` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
+Plain `/sandbox` toggles the current root family. In the Project’s Master Session, the local TUI accepts `/sandbox members full_access` or `/sandbox members sandboxed` for the current roster only. These commands set no default for future members.[^config-doc]
 The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses `set` for initial creation. Neither tool changes autonomy modes.[^config-doc]
 The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]

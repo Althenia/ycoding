@@ -388,6 +388,7 @@ impl Desktop {
         let selected = state.chat.selected_session.as_deref();
         let mut body = column().px_4().gap_3();
         let mut found = false;
+        let mut project_home = None;
         if let (Some(groups), Some(revision)) = (view::visible(&state.projects, revision), revision)
         {
             for group in groups {
@@ -399,6 +400,7 @@ impl Desktop {
                     continue;
                 }
                 found = true;
+                project_home = Some(group.id.clone());
                 body = body
                     .child(
                         div()
@@ -490,6 +492,20 @@ impl Desktop {
                     )),
             )
             .child(scroll_panel("project-panel-roster", body))
+            .when_some(project_home, |panel, group| {
+                panel.child(
+                    shell::text_action(
+                        self.button(
+                            "project-panel-home",
+                            "Open Project home",
+                            None,
+                            super::Action::Intent(Intent::SelectProject(group)),
+                        ),
+                        palette,
+                    )
+                    .mx_3(),
+                )
+            })
             .child(
                 shell::text_action(
                     self.button(

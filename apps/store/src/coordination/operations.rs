@@ -64,6 +64,7 @@ pub fn delete(tx: &mut Write<'_>, group: &LosslessString) -> Result<bool, Error>
         crate::session::remove_primary_prefix::<WorkArchiveTable>(tx, &key(group))?;
     }
     crate::resources::remove_kv(tx, &super::work_name(group))?;
+    crate::resources::remove_kv(tx, &super::context_name(group))?;
     tx.delete::<GroupTable>(&key(group))
 }
 

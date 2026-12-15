@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 use ycoding_ai::llm;
-use ycoding_schema::{DomainDecode, LosslessString, session, session_message};
+use ycoding_schema::{DomainDecode, LosslessString, recall, session, session_message};
 use ycoding_store::analytics::operations::{self, Metric, Outcome, recall::Opportunity};
 
 pub(crate) mod replay;
@@ -148,6 +148,116 @@ pub struct Delegation<'a> {
     pub automatic_budget: usize,
 }
 
+fn same_location(store: &super::store::Service, child: &session::Info) -> bool {
+    let (Some(parent), Ok(index)) = (&child.parent_id, store.index_snapshot()) else {
+        return false;
+    };
+    let Some(owner) = index.get(parent.as_lossless()) else {
+        return false;
+    };
+    parent != &child.id
+        && child.scope == session::Scope::Bound
+        && owner.info.scope == child.scope
+        && owner.info.time.archived.is_none()
+        && owner.info.location == child.location
+        && owner.info.project_id == child.project_id
+        && index.get(child.id.as_lossless()).is_some_and(|current| {
+            current.info.scope == child.scope
+                && current.info.time.archived.is_none()
+                && current.info.parent_id == child.parent_id
+                && current.info.location == child.location
+                && current.info.project_id == child.project_id
+        })
+}
+
+fn latest_events(
+    snapshot: &ycoding_store::Snapshot,
+    parent: &LosslessString,
+    kind: &str,
+    limit: usize,
+) -> Result<Vec<ycoding_store::IndexEntry<ycoding_store::session::Event>>, ycoding_store::Error> {
+    use std::ops::Bound;
+    use ycoding_store::{IndexOrder, IndexQuery, KeyPart, session::EventTable, tuple_key};
+
+    let prefix = tuple_key(&[KeyPart::String(parent), KeyPart::String(&kind.into())]);
+    snapshot.index_range::<EventTable>(
+        "event_aggregate_type_seq_idx",
+        IndexQuery {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            prefix: Some(&prefix),
+            order: IndexOrder::Descending,
+            after: None,
+            limit,
+        },
+    )
+}
+
+fn parent_move(
+    snapshot: &ycoding_store::Snapshot,
+    parent: &LosslessString,
+) -> Result<Option<i64>, ycoding_store::Error> {
+    Ok(latest_events(snapshot, parent, "session.moved.1", 1)?
+        .first()
+        .map(|row| row.record.seq))
+}
+
+async fn parent_references(
+    store: &super::store::Service,
+    parent: &session::Id,
+) -> Result<(Option<i64>, Vec<recall::Item>), ycoding_store::Error> {
+    let client = store.client.clone();
+    let parent = parent.clone();
+    super::read_pipeline::read_rows(move || {
+        let snapshot = client.snapshot()?;
+        let parent = parent.as_lossless();
+        let moved = parent_move(&snapshot, parent)?;
+        let mut seen = BTreeSet::new();
+        let mut selected = Vec::new();
+        for row in latest_events(&snapshot, parent, "session.recall.recorded.1", 16)? {
+            if moved.is_some_and(|seq| row.record.seq <= seq) {
+                break;
+            }
+            let event = super::projector::decode(&row.record)?;
+            if !matches!(event.0.data.0.get(&"sessionID".into()), Some(ycoding_schema::JsonValue::String(id)) if id == parent) {
+                continue;
+            }
+            let Some(value) = event.0.data.0.get(&"items".into()) else {
+                continue;
+            };
+            for item in recall::Items::decode(value).map_err(super::projector::record_error)?.0 {
+                if matches!(item.stage, recall::Stage::Injected | recall::Stage::Restored)
+                    && seen.insert((item.kind, item.id.clone()))
+                {
+                    selected.push(item);
+                    if selected.len() == 64 {
+                        return Ok((moved, selected));
+                    }
+                }
+            }
+        }
+        Ok((moved, selected))
+    }).await
+}
+
+async fn repository_state(
+    memory: Arc<memory::Service>,
+    child: &session::Info,
+) -> Option<memory::State> {
+    let location = child.location.directory.as_lossless().clone();
+    crate::exec::spawn_blocking(move || {
+        let state = memory.status(Scope::Repository).ok()?;
+        let directory = std::fs::canonicalize(location.as_str()?).ok()?;
+        (state.enabled
+            && state.directory == directory
+            && directory.starts_with(&state.repository.as_ref()?.directory))
+        .then_some(state)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 impl Context {
     fn allowed(
         &self,
@@ -204,54 +314,29 @@ impl Context {
         let Some(parent) = &child.parent_id else {
             return Ok(Appended::none());
         };
-        let mut previous = BTreeMap::new();
-        let mut after = None;
-        loop {
-            let page = store.log(parent, after, 512)?;
-            if page.events.is_empty() {
-                break;
-            }
-            after = page.events.last().map(|event| event.seq);
-            for entry in page.events {
-                if entry.event.0.event_type.as_str() != Some("session.recall.recorded") {
-                    continue;
-                }
-                let Some(value) = entry.event.0.data.0.get(&"items".into()) else {
-                    continue;
-                };
-                let Ok(items) = ycoding_schema::recall::Items::decode(value) else {
-                    continue;
-                };
-                for item in items.0 {
-                    if matches!(
-                        item.stage,
-                        ycoding_schema::recall::Stage::Injected
-                            | ycoding_schema::recall::Stage::Restored
-                    ) {
-                        previous.insert(
-                            (
-                                item.kind.as_str().to_owned(),
-                                item.id.to_utf8().unwrap_or_default(),
-                            ),
-                            item,
-                        );
-                    }
-                }
-            }
-        }
         let remaining = input_limit
             .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
             .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
         let remaining = remaining.min(automatic_budget);
-        if remaining == 0 {
+        if remaining == 0 || !same_location(store, child) {
             return Ok(Appended::none());
         }
-        let memory_for_status = self.memory.clone();
-        let state =
-            crate::exec::spawn_blocking(move || memory_for_status.status(Scope::Repository))
-                .await
-                .ok()
-                .and_then(Result::ok);
+        let (moved, previous) = parent_references(store, parent).await?;
+        if previous.is_empty() {
+            return Ok(Appended::none());
+        }
+        let state = if previous
+            .iter()
+            .any(|item| item.kind == recall::Kind::Memory)
+            && request
+                .tools
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("memory"))
+        {
+            repository_state(self.memory.clone(), child).await
+        } else {
+            None
+        };
         let allowed = |action: &str, resource: &LosslessString| {
             self.allowed(&child.id, agent, action, resource)
         };
@@ -260,28 +345,33 @@ impl Context {
         let mut checks = Vec::new();
         let mut memory_revisions = Vec::new();
         let catalog = match resolver {
-            Some(resolver) => resolver.list().await.ok(),
-            None => None,
+            Some(resolver) if previous.iter().any(|item| item.kind == recall::Kind::Skill) => {
+                resolver.list().await.ok()
+            }
+            _ => None,
         };
-        let active_skills = store.skills_async(parent, &[]).await?;
-        for (_, mut item) in previous {
-            item.activation_message_id = None;
+        let active_skills = if catalog.is_some() {
+            store.skills_async(parent, &[]).await?
+        } else {
+            Vec::new()
+        };
+        for mut item in previous {
+            if item.rejection.is_some() {
+                continue;
+            }
             let value = match item.kind {
                 ycoding_schema::recall::Kind::Memory => {
-                    let Some(state) = state.as_ref().filter(|state| state.enabled) else {
+                    let Some(state) = state.as_ref() else {
                         continue;
                     };
                     let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
-                    if !request
-                        .tools
-                        .iter()
-                        .any(|tool| tool.name.as_str() == Some("memory"))
-                        || !allowed("memory", &resource)
-                        || !allowed("memory_read", &resource)
-                    {
+                    if !allowed("memory", &resource) || !allowed("memory_read", &resource) {
                         continue;
                     }
                     let Some(id) = item.id.as_str() else { continue };
+                    if item.source.id.as_str() != Some(format!("memory:repository/{id}").as_str()) {
+                        continue;
+                    }
                     let memory = self.memory.clone();
                     let state_owned = state.clone();
                     let id_owned = id.to_owned();
@@ -293,18 +383,7 @@ impl Context {
                         {
                             return None;
                         }
-                        let concept =
-                            memory::format::parse(&id_owned, &read.content, memory.now()).ok()?;
-                        if concept.summary.signals.stale
-                            || matches!(
-                                concept.summary.meta.status,
-                                memory::okf::Status::Deprecated
-                            )
-                            || concept.summary.meta.superseded_by.is_some()
-                        {
-                            return None;
-                        }
-                        Some(read)
+                        replay::current_memory(&id_owned, &read.content, &memory).then_some(read)
                     })
                     .await
                     else {
@@ -316,21 +395,24 @@ impl Context {
                     serde_json::json!({"kind":"memory","scope":"repository","origin":state.repository.as_ref().map(|repo| &repo.id),"matches":[{"id":id,"mode":"delegation"}],"sha256":read.digest,"content":read.content})
                 }
                 ycoding_schema::recall::Kind::Skill => {
-                    if local_skills.contains(&item.id) {
+                    if item.source.id != item.id || local_skills.contains(&item.id) {
                         continue;
                     }
                     if !active_skills.iter().any(|status| {
-                        status.id.as_str() == item.id.as_str()
+                        status.id == item.id
                             && status.state == ycoding_schema::session_skill_status::State::Active
+                            && item
+                                .activation_message_id
+                                .as_ref()
+                                .is_none_or(|id| id == &status.activation_message_id)
                     }) {
                         continue;
                     }
                     let Some(resolver) = resolver else { continue };
-                    let Some(info) = catalog.as_ref().and_then(|items| {
-                        items
-                            .iter()
-                            .find(|info| info.id.as_str() == item.id.as_str())
-                    }) else {
+                    let Some(info) = catalog
+                        .as_ref()
+                        .and_then(|items| items.iter().find(|info| info.id == item.id))
+                    else {
                         continue;
                     };
                     if !super::skill::in_scope(info, child, configuration) {
@@ -339,11 +421,10 @@ impl Context {
                     if !allowed("skill", &item.id) {
                         continue;
                     }
-                    let text = info.content.to_utf8().unwrap_or_default();
-                    if super::activation::source(item.id.as_str().unwrap_or_default(), &text)
-                        .revision
-                        != item.source.revision
-                    {
+                    let (Some(id), Ok(text)) = (item.id.as_str(), info.content.to_utf8()) else {
+                        continue;
+                    };
+                    if super::activation::source(id, &text) != item.source {
                         continue;
                     }
                     let Ok(content) = resolver.instructions(info).await else {
@@ -352,10 +433,14 @@ impl Context {
                     if !allowed("skill", &item.id) {
                         continue;
                     }
+                    let Ok(content) = content.to_utf8() else {
+                        continue;
+                    };
                     checks.push(("skill", item.id.clone()));
-                    serde_json::json!({"kind":"skill","id":item.id.as_str(),"content":content.to_utf8().unwrap_or_default()})
+                    serde_json::json!({"kind":"skill","id":id,"content":content})
                 }
             };
+            item.activation_message_id = None;
             values.push(value);
             let message = replay::message(true, &values);
             if message_tokens(&message) > remaining {
@@ -378,9 +463,10 @@ impl Context {
             crate::exec::spawn_blocking(move || {
                 memory.status(Scope::Repository).as_ref() != Ok(&state)
                     || memory_revisions.iter().any(|(id, digest)| {
-                        !memory
-                            .read_at(&state, id)
-                            .is_ok_and(|read| read.digest == *digest)
+                        !memory.read_at(&state, id).is_ok_and(|read| {
+                            read.digest == *digest
+                                && replay::current_memory(id, &read.content, &memory)
+                        })
                     })
             })
             .await
@@ -388,10 +474,27 @@ impl Context {
         } else {
             false
         };
+        if checks.iter().any(|(action, _)| *action == "skill") {
+            let current = store.skills_async(parent, &[]).await?;
+            if checks.iter().any(|(action, id)| {
+                *action == "skill"
+                    && !current.iter().any(|status| {
+                        status.id == *id
+                            && status.state == ycoding_schema::session_skill_status::State::Active
+                            && active_skills.iter().any(|prior| {
+                                prior.id == status.id
+                                    && prior.activation_message_id == status.activation_message_id
+                            })
+                    })
+            }) {
+                return Ok(Appended::none());
+            }
+        }
         if checks
             .iter()
             .any(|(action, resource)| !allowed(action, resource))
             || memory_recheck_failed
+            || !same_location(store, child)
         {
             return Ok(Appended::none());
         }
@@ -403,7 +506,15 @@ impl Context {
             items,
             opportunity: None,
             context_tokens,
-            selection: Some(replay::Block::capture(true, values)),
+            selection: Some(replay::Block::capture(
+                Some(replay::binding(
+                    child.id.as_lossless(),
+                    parent.as_lossless(),
+                    child.project_id.as_lossless(),
+                    moved,
+                )),
+                values,
+            )),
         })
     }
 
@@ -520,7 +631,7 @@ impl Context {
             items,
             opportunity: Some(Opportunity::Injected),
             context_tokens,
-            selection: Some(replay::Block::capture(false, selection)),
+            selection: Some(replay::Block::capture(None, selection)),
         }
     }
 }

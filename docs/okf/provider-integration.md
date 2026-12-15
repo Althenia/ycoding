@@ -31,7 +31,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-14T22:51:03Z'
+  at: '2026-12-15T10:37:50Z'
 verified: []
 ---
 
@@ -95,6 +95,8 @@ The baseline namespace excludes the YCoding Session ID, context revision, ordina
 CodeMode keeps one fixed provider-visible `execute` definition, so a tool catalog change does not rewrite that schema.[^efficiency-doc]
 
 YCoding appends changed running-shell observations without rewriting the earlier model input or starting a new Codex HTTP turn.[^efficiency-doc]
+
+The runner assembles eligible Project context from the current role and linked work. It rechecks the scoped revision before each provider attempt, including retries. The 32 KiB budget must fit complete objectives, acceptance checks and decisions or dispatch fails. Temporary notes use remaining space only. A layout stores digests and positions, not earlier content or authority.[^efficiency-doc]
 
 ## Anthropic and OpenAI Caching
 

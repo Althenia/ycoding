@@ -136,6 +136,7 @@ pub struct State {
     pub project_panel: bool,
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
     pub project_board: Option<ProjectBoardRead>,
+    pub project_home: crate::project_home::Home,
     pub system: Read<AtRevision<SystemView>>,
     pub system_busy: bool,
     pub service_attempt: Option<ServiceAttempt>,
@@ -1996,6 +1997,9 @@ pub enum Intent {
         change: SystemChange,
     },
     ProjectPanel(bool),
+    SelectProject(String),
+    OpenProjectConversation(crate::project_home::Target),
+    RefreshProjectHome,
     ToggleProjectBoard(ProjectBoardTarget),
     RetryProjectBoard(ProjectBoardTarget),
     ChangeMember {

@@ -245,7 +245,12 @@ async fn project_create_direct_provider_advertises_the_model_object() {
     let actions = parameters["properties"]["action"]["anyOf"]
         .as_array()
         .unwrap();
-    assert!(actions.iter().any(|action| action["const"] == "status"));
+    for name in ["status", "continuity", "decide", "checkpoint"] {
+        assert!(
+            actions.iter().any(|action| action["const"] == name),
+            "{name}"
+        );
+    }
     for action in actions {
         assert_eq!(action["type"], "string", "{action}");
     }
@@ -271,6 +276,28 @@ async fn project_create_direct_provider_advertises_the_model_object() {
     assert!(error.to_utf8().unwrap().contains("Expected(\"object\")"));
 
     let wire = jsonschema::validator_for(parameters).unwrap();
+    assert!(
+        !wire.is_valid(&serde_json::json!({"action":"memberExecution","execution":"full_access"}))
+    );
+    assert!(parameters["properties"].get("execution").is_none());
+    for arguments in [
+        r#"{"action":"memberExecution","execution":"full_access"}"#,
+        r#"{"action":"create","directory":"/","execution":"full_access"}"#,
+        r#"{"action":"status","sessionID":"ses_member","execution":"full_access"}"#,
+    ] {
+        let result = tools
+            .invoke(
+                "project",
+                parse_json(arguments).unwrap(),
+                ToolContext::new("ses_master", "build", "msg_project", "invalid").unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.result,
+            ycoding_ai::llm::ToolResultValue::Error(_)
+        ));
+    }
     assert!(wire.is_valid(&serde_json::json!({"action":"status","sessionID":"ses_member"})));
     for placement in [
         r#""directory":"/""#,

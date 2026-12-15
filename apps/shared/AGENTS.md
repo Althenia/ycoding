@@ -32,6 +32,7 @@
 - The package depends only on `@bufbuild/protobuf` (and `@bufbuild/protoc-gen-es` for generation). Keep it free of DOM, Solid and Node-only imports so the Worker, the browser and Bun tests can all load it.
 - The carrier and connection code are sans-IO: no sockets, timers or clock reads. Callers pass bytes in and monotonic milliseconds, then drain decisions. Keep the TypeScript machine behavior equal to `apps/protocol`'s `Connection` ([sans-IO API](../protocol/README.md#sans-io-connection-api), [`connection/README.md`](./src/protocol/v5/connection/README.md)).
 - An operation reaches the browser only if its descriptor lists the `REMOTE_CLIENT` role and `remoteOperations` names it. Adding to the list never widens a role and a remote request never chooses a Location.
+- `coordination.continuity` is a machine-scoped read. Accept only the group ID and optional opaque `sinceRevision`, never a Session scope or an action. Check the real v5 codec with `bun test --cwd apps/shared ./test/coordination-continuity.test.ts`.
 - Any change to a `.proto`, `remoteOperations` or a codec is a public-contract change: update the relevant `specs/` page and the generated bindings in the same change ([wire inventory](../../specs/wire-operation-inventory.md)).
 - Follow the root TypeScript [style](../../AGENTS.md#style).
 

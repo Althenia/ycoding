@@ -212,7 +212,7 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 273);
+    assert_eq!(operations.len(), 274);
     for (name, id, roles) in [
         ("mcp.app.call", 2087, &[1, 2, 3][..]),
         ("mcp.app.resource", 2088, &[1, 2, 3][..]),
@@ -339,8 +339,8 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 153),
-            (vec![1, 2, 3], 102),
+            (vec![1], 154),
+            (vec![1, 2, 3], 103),
             (vec![2, 3], 14),
             (vec![2], 4),
         ]),
@@ -497,6 +497,12 @@ fn coordination_operations_have_ids_in_declared_range_and_machine_scope() {
         ("coordination.attach", 6006, v5::MutationClass::Mutation),
         ("coordination.detach", 6007, v5::MutationClass::Mutation),
         ("coordination.board", 6008, v5::MutationClass::Read),
+        ("coordination.continuity", 6009, v5::MutationClass::Read),
+        (
+            "coordination.memberExecution",
+            6010,
+            v5::MutationClass::Mutation,
+        ),
     ];
     let declared: Vec<_> = ycoding_protocol::OPERATIONS
         .iter()
@@ -516,7 +522,12 @@ fn coordination_operations_have_ids_in_declared_range_and_machine_scope() {
             .find(|operation| operation.diagnostic_name == name)
             .unwrap();
         assert_eq!(operation.operation_id, id, "{name}");
-        assert_eq!(operation.roles, [1, 2, 3], "{name}");
+        let roles: &[i32] = if name == "coordination.memberExecution" {
+            &[v5::PeerRole::LocalClient as i32]
+        } else {
+            &[1, 2, 3]
+        };
+        assert_eq!(operation.roles, roles, "{name}");
         assert!(operation.role_scopes.is_empty(), "{name}");
         assert_eq!(operation.scope, v5::ScopeKind::Machine as i32, "{name}");
         assert_eq!(operation.mutation, mutation as i32, "{name}");
