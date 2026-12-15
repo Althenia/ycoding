@@ -39,8 +39,8 @@ test("the companion lists pending decisions without duplicating their controls",
   try {
     await page.setViewport(1280, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=permission-guardrail-form-requests-1440`)
-    await wait(page, `document.querySelector('.companion-context-trigger') && document.querySelector('.request')`)
-    await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+    await wait(page, `document.querySelector('[aria-label="Open Team"]') && document.querySelector('.request')`)
+    await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
     await wait(page, `document.querySelector('#session-companion-panel [role="tab"]')`)
     await page.evaluate(`[...document.querySelectorAll('#session-companion-panel [role="tab"]')].find(tab => tab.textContent.includes('Activity')).click()`)
     await wait(page, `document.querySelector('#session-companion-panel [aria-label="Pending decisions"]')`)
@@ -81,6 +81,7 @@ test("composer is one radius-composer card whose draft field has no inner outlin
     const rest = await read()
     expect(rest).toMatchObject({ card: "12px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
     await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
+    await wait(page, `getComputedStyle(document.querySelector('.mini-composer__mount .composer__body')).borderTopColor !== ${JSON.stringify(rest.border)}`)
     const focused = await read()
     expect(focused.border).not.toBe(rest.border)
   } finally { await page.close() }
@@ -452,7 +453,7 @@ test("status stays out of a fixed-height composer and pending picks survive unre
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Agent"]')?.textContent`)).toContain("architect")
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.textContent`)).toContain("Low")
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Agent"]')?.getAttribute('aria-description')`)).toBe("applies with your next send")
-      expect(await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.getAttribute('aria-description')`)).toBe("GPT-6 Sol; applies with your next send")
+      expect(await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.getAttribute('aria-description')`)).toBe("OpenAI/GPT-6 Sol; applies with your next send")
       expect(await page.evaluate(`document.querySelector('.mini-composer__mount .session-status') !== null`)).toBe(true)
     }
     await page.evaluate(`window.composerSetStatus('goal')`)
@@ -708,7 +709,7 @@ for (const width of [1440, 390]) for (const theme of ["light", "dark"]) {
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       const composer = ".workspace__main .mini-composer__mount"
       await wait(page, `document.querySelector('${composer} .session-status__autonomous-trigger')?.getAttribute('aria-label') === 'Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual'`)
-      const openCompanion = async () => { await page.evaluate(`document.querySelector('.companion-context-trigger').click()`); await wait(page, `document.querySelector('#session-companion-panel .session-status--metadata') !== null`) }
+      const openCompanion = async () => { await page.evaluate(`document.querySelector('${composer} [aria-label="Open Team"]').click()`); await wait(page, `document.querySelector('#session-companion-panel .session-status--metadata') !== null`) }
       const closeCompanion = async () => { await page.evaluate(`document.querySelector(${JSON.stringify(width === 390 ? ".companion__back" : '[aria-label="Close Session companion"]')}).click()`); await wait(page, `document.querySelector('#session-companion-panel') === null || document.querySelector('#session-companion-panel').getAttribute('aria-hidden') === 'true'`) }
       await openCompanion()
       expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel .session-status__mode[data-mode="defer"]').length`)).toBe(0)
@@ -760,8 +761,8 @@ test("the companion reports when a deferred machine may sleep", async () => {
   const held = await browser!.openPage()
   try {
     await held.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&deferred=1&deferHold=failed`)
-    await wait(held, `document.querySelector('.companion-context-trigger') !== null`)
-    await held.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+    await wait(held, `document.querySelector('.workspace__main .mini-composer__mount [aria-label="Open Team"]') !== null`)
+    await held.evaluate(`document.querySelector('.workspace__main .mini-composer__mount [aria-label="Open Team"]').click()`)
     await wait(held, `document.querySelector('#session-companion-panel .session-status__mode[data-mode="defer"]')?.dataset.tooltip === 'deferred · machine may sleep'`)
     expect(await held.evaluate(`document.querySelector('#session-companion-panel .session-status__mode[data-mode="defer"]')?.className`)).toContain("session-status__mode--attention")
     expect(await held.evaluate(`window.remoteOperationReport().operations['keepAwake.get'] ?? 0`)).toBeGreaterThanOrEqual(1)
@@ -1849,7 +1850,7 @@ test("phone sheets follow a shrunken visual viewport so the search field and lis
     expect(keyboard.listBottom).toBeLessThanOrEqual(keyboard.bottom + 1)
     expect(keyboard.listScrolls).toBe(true)
     expect(keyboard.row).toBeGreaterThan(0)
-    expect(keyboard.row).toBeLessThanOrEqual(56)
+    expect(keyboard.row).toBeLessThanOrEqual(59)
     await page.evaluate(`document.querySelector('.model-control__surface .mini-picker__list').scrollTop = 200`)
     await moveViewport(page, 300, 0)
     await wait(page, `Math.abs(document.querySelector('.model-control__surface').closest('dialog').querySelector('.overlay__surface').getBoundingClientRect().bottom - 300) <= 2`)

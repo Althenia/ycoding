@@ -111,7 +111,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     const selectedProfile = profile || undefined
     const remembered = props.rememberedVariant?.(item, selectedProfile)
     const currentVariant = selected()?.variant
-    const variant = defaultVariantForModel(item, selectedProfile, currentVariant ?? remembered)
+    const variant = defaultVariantForModel(item, selectedProfile, remembered) ?? defaultVariantForModel(item, selectedProfile, currentVariant)
     props.onChange({ providerID: item.providerID, id: item.id, ...(variant === undefined ? {} : { variant }), ...(selectedProfile === undefined ? {} : { profile: selectedProfile }) })
     returnToSettings()
   }

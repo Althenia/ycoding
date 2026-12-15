@@ -7,7 +7,8 @@ use futures_channel::oneshot;
 use prost::{Message as _, Name as _};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 use ycoding_moq::{Carrier, Incoming, Listener, Mapping, Options, PublishDoneCode};
 use ycoding_protocol::connection::{
     Budgets, Config, Connection, Decision, Direction, EventMetadata,
@@ -469,6 +470,81 @@ async fn managed_switch_after_ready_waits_for_real_acquisition_and_driver_retire
         assert_eq!(runtime.receive().await, vec![Decision::Established]);
         runtime.flush();
         timeout(GUARD, pending).await.unwrap().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let closed_after_release = released.clone();
+        let peer = compio::runtime::spawn(async move {
+            let started = Instant::now();
+            let mut pings = 0usize;
+            loop {
+                match timeout(GUARD, runtime.socket.recv()).await.unwrap() {
+                    Incoming::Frame(bytes) => {
+                        runtime.now = runtime.now.max(started.elapsed().as_millis() as u64);
+                        let token = runtime
+                            .connection
+                            .admit_incoming(bytes.len() as u64)
+                            .unwrap();
+                        let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+                        assert!(
+                            matches!(
+                                frame.body,
+                                Some(v5::frame::Body::Control(v5::Control {
+                                    kind: Some(v5::control::Kind::Ping(_))
+                                }))
+                            ),
+                            "unexpected frame while waiting for retirement: {frame:?}"
+                        );
+                        let decisions = runtime
+                            .connection
+                            .accept_incoming(&token, frame, runtime.now)
+                            .unwrap();
+                        assert!(
+                            decisions.is_empty(),
+                            "unexpected decisions while serving keepalive ping: {decisions:?}"
+                        );
+                        pings += 1;
+                        while let Some(prepared) = runtime.connection.prepare_handoff(runtime.now) {
+                            let bytes = prepared.frame().encode_to_vec();
+                            assert!(matches!(
+                                runtime
+                                    .connection
+                                    .handoff(prepared, bytes.len() as u64, runtime.now)
+                                    .unwrap()
+                                    .as_slice(),
+                                [Decision::Send(_)]
+                            ));
+                            if !runtime.socket.send(bytes) {
+                                assert!(
+                                    closed_after_release.load(Ordering::SeqCst),
+                                    "carrier send closed before acquisition gate released"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    Incoming::Closed { code, reason } => {
+                        assert!(
+                            closed_after_release.load(Ordering::SeqCst),
+                            "driver closed before acquisition gate released: code={code:?}, reason={reason:?}"
+                        );
+                        assert!(
+                            pings > 0,
+                            "expected keepalive pings while acquisition was gated"
+                        );
+                        assert_eq!(
+                            Incoming::Closed { code, reason },
+                            Incoming::Closed {
+                                code: Some(1000),
+                                reason: String::new()
+                            }
+                        );
+                        break;
+                    }
+                    other => {
+                        panic!("unexpected incoming event while waiting for retirement: {other:?}")
+                    }
+                }
+            }
+        });
         let blocked = Err(LifecycleError::NativeRetirement);
         assert_eq!(
             timeout(Duration::from_secs(15), lifecycle.connect(Selection::Own))
@@ -479,14 +555,9 @@ async fn managed_switch_after_ready_waits_for_real_acquisition_and_driver_retire
         assert_eq!(lifecycle.connect(Selection::Own).await, blocked);
         assert_eq!(backend.preparations.load(Ordering::SeqCst), 1);
         assert!(!release.is_canceled());
+        released.store(true, Ordering::SeqCst);
         release.send(()).unwrap();
-        assert_eq!(
-            timeout(GUARD, runtime.socket.recv()).await.unwrap(),
-            Incoming::Closed {
-                code: Some(1000),
-                reason: String::new()
-            }
-        );
+        timeout(GUARD, peer).await.unwrap().unwrap();
         timeout(GUARD, async {
             while notices.recv().await.unwrap() != State::Idle {}
         })

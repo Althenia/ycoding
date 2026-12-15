@@ -488,9 +488,10 @@ describe("remote data", () => {
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
       await test.store.sendPrompt({ text: "Do not send", delivery: "steer", model: { providerID: "openai", id: "unavailable" } })
-      await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.switchModel").length >= 2)
+      await waitFor(() => test.store.state().mutations.some((item) => item.kind === "prompt" && item.phase === "preparing" && item.state === "failed"))
+      expect(test.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
       expect(test.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
-      expect(test.store.state().mutations.some((item) => item.kind === "prompt" && item.phase === "preparing" && item.state === "sending")).toBe(true)
+      expect(test.store.state().mutations.some((item) => item.kind === "prompt" && item.phase === "preparing" && item.state === "failed" && item.detail === "Model switch refused. Unavailable")).toBe(true)
       await test.store.runCommand({ command: "build", arguments: "--fast", delivery: "queue", files: [{ uri: "file:///work/a.ts" }] })
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.command"))
       expect(test.relay.requests.find((request) => request.operation === "session.command")?.input).toMatchObject({

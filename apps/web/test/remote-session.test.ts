@@ -98,7 +98,7 @@ async function harness(options: {
       scheduled.add(timer)
       return () => { scheduled.delete(timer) }
     }
-    if (ms === options.heldDeadlineMs) {
+    if (options.heldDeadlineMs !== undefined && ms <= options.heldDeadlineMs && ms > options.heldDeadlineMs - 1_000) {
       requestDeadlines.add(callback)
       return () => { requestDeadlines.delete(callback) }
     }

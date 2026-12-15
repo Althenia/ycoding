@@ -395,7 +395,11 @@ impl Peer {
         self.settle(None, None).await
     }
 
-    pub(crate) async fn answer_only(&mut self, name: &str, data: serde_json::Value) -> (String, serde_json::Value) {
+    pub(crate) async fn answer_only(
+        &mut self,
+        name: &str,
+        data: serde_json::Value,
+    ) -> (String, serde_json::Value) {
         self.settle(Some(name), Some(Ok(data))).await
     }
 

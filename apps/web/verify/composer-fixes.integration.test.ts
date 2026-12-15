@@ -368,8 +368,8 @@ describe("composer", () => {
         await type(page, "Draft")
         await wait(page, `document.querySelector('.mini-composer__send:not(:disabled)') !== null`)
         const colors = decodeRecord(await page.evaluate(`(() => { const style = (selector, property, pseudo) => { const node = document.querySelector(selector); return node ? getComputedStyle(node, pseudo)[property] : '' }; const typing = document.querySelector('.transcript-activity__typing span'); return { send: style('.mini-composer__send', 'color'), fill: style('.mini-composer__send', 'backgroundColor'), bubble: style('.transcript-message__bubble', 'backgroundColor'), focus: style('.mini-composer__mount .composer__body', 'borderTopColor'), bar: style('.mini-composer__mount .composer__body', 'backgroundColor', '::before'), typing: typing ? getComputedStyle(typing).backgroundColor : '' } })()`))
-        expect(decodeString(colors["fill"]), `${scheme} send stays plain text`).toBe("rgba(0, 0, 0, 0)")
-        for (const key of ["send", "bubble", "focus", "bar"]) expect(cobaltDominant(decodeString(colors[key])), `${scheme} ${key} ${colors[key]}`).toBe(true)
+        expect(cobaltDominant(decodeString(colors["fill"])), `${scheme} send fill ${colors["fill"]}`).toBe(true)
+        for (const key of ["bubble", "focus", "bar"]) expect(cobaltDominant(decodeString(colors[key])), `${scheme} ${key} ${colors[key]}`).toBe(true)
         if (decodeString(colors["typing"]) !== "") expect(cobaltDominant(decodeString(colors["typing"])), `${scheme} working dots`).toBe(true)
         await page.navigate(shell(`&theme=${scheme}`))
         await wait(page, `document.querySelector('.atelier-tabs__tab[aria-selected="true"]') !== null`)
@@ -615,13 +615,13 @@ describe("workspace shell", () => {
             const box = label.getBoundingClientRect(), icon = item.querySelector(':scope > svg').getBoundingClientRect(), outer = item.getBoundingClientRect();
             const middle = rect => (rect.top + rect.bottom) / 2;
             const backdrop = (node) => { for (let current = node; current; current = current.parentElement) { const color = getComputedStyle(current).backgroundColor; if (!/^rgba\\(.*, 0\\)$/.test(color) && color !== 'transparent') return color } return getComputedStyle(document.documentElement).backgroundColor };
-            return { hovered: item.matches(':hover'), background: backdrop(item), label: getComputedStyle(label).color, badge: badge ? [getComputedStyle(badge).color, backdrop(badge)] : null, inside: box.left >= outer.left - 1 && box.right <= outer.right + 1 && box.top >= outer.top - 1 && box.bottom <= outer.bottom + 1, badgeInside: badge ? badge.getBoundingClientRect().right <= outer.right + 1 : true, aligned: icon.width === 0 && icon.height === 0 && middle(box) > outer.top && middle(box) < outer.bottom };
+            return { hovered: item.matches(':hover'), background: backdrop(item), label: getComputedStyle(label).color, badge: badge ? [getComputedStyle(badge).color, backdrop(badge)] : null, inside: box.left >= outer.left - 1 && box.right <= outer.right + 1 && box.top >= outer.top - 1 && box.bottom <= outer.bottom + 1, badgeInside: badge ? badge.getBoundingClientRect().right <= outer.right + 1 : true, aligned: icon.width > 0 && icon.height > 0 && Math.abs(middle(icon) - middle(box)) <= 2 && middle(box) > outer.top && middle(box) < outer.bottom };
           })()`))
           expect(decodeBoolean(measured["hovered"])).toBe(true)
           expect(contrast(decodeString(measured["label"]), decodeString(measured["background"])), `${scheme} ${id} label`).toBeGreaterThanOrEqual(4.5)
           expect(decodeBoolean(measured["inside"]), `${scheme} ${id} label inside`).toBe(true)
           expect(decodeBoolean(measured["badgeInside"]), `${scheme} ${id} badge inside`).toBe(true)
-          expect(decodeBoolean(measured["aligned"]), `${scheme} ${id} reads as a text-only destination with its label centered in the row`).toBe(true)
+          expect(decodeBoolean(measured["aligned"]), `${scheme} ${id} icon and label stay centered in the row`).toBe(true)
           if (measured["badge"] !== null) {
             const [color, background] = decodeArray(decodeString)(measured["badge"])
             expect(contrast(color!, background!), `${scheme} ${id} badge`).toBeGreaterThanOrEqual(4.5)

@@ -332,7 +332,7 @@ test("a long selected profile stays inside the composer model trigger without hi
     h.setCatalogModels(models.map((item) => item.id === "model-a" ? { ...item, profiles: [{ name: profile, active: true, variants: ["high"] }] } : item))
     await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true})`)
     await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.find(item=>item.id==='model-a')?.profiles?.[0]?.name === ${JSON.stringify(profile)}`)
-    expect(await h.page.evaluate(`(() => { const trigger=document.querySelector('.model-control__trigger'), rect=trigger.getBoundingClientRect(); return trigger.scrollWidth<=trigger.clientWidth && trigger.querySelector('.model-control__name').getBoundingClientRect().width>=24 && [...trigger.children].every(child=>{ const box=child.getBoundingClientRect(); return box.left>=rect.left && box.right<=rect.right; }); })()`)).toBe(true)
+    expect(await h.page.evaluate(`(() => { const trigger=document.querySelector('.model-control__trigger'), rect=trigger.getBoundingClientRect(); return trigger.scrollWidth<=trigger.clientWidth && trigger.querySelector('.model-control__name').getBoundingClientRect().width>=24 && [...trigger.children].filter(child => getComputedStyle(child).display !== 'none').every(child=>{ const box=child.getBoundingClientRect(); return box.left>=rect.left && box.right<=rect.right; }); })()`)).toBe(true)
   } finally { await h.close() }
 })
 
@@ -566,11 +566,8 @@ test("a confirmed same-profile rebind is not repeated when retrying rejected pro
     await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('profileA')).click()`)
     await send(h.page, "Retry admission only")
     await waitForOperation(h.relay, "session.prompt")
-    await wait(h.page, `window.modelReplayStore.state().mutations.some(item=>item.state==='failed')`)
-    const mutationID = await h.page.evaluate(`window.modelReplayStore.state().mutations.find(item=>item.state==='failed').id`)
-    await h.page.evaluate(`window.modelReplayStore.retryMutation(${JSON.stringify(mutationID)})`)
-    await waitForOperation(h.relay, "session.prompt")
     for (let attempt = 0; attempt < 100 && h.relay.requests.filter((request) => request.operation === "session.prompt").length < 2; attempt++) await Bun.sleep(30)
+    await wait(h.page, `window.modelReplayStore.state().mutations.length === 0`)
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
     expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(2)
   } finally { await h.close() }
@@ -584,10 +581,11 @@ test("a retry fails closed if another client changes the model after the confirm
     await h.page.evaluate(`document.querySelector('[aria-label="Profile"]').click()`)
     await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('profileA')).click()`)
     await send(h.page, "Do not retry under a different profile")
-    await wait(h.page, `window.modelReplayStore.state().mutations.some(item=>item.state==='failed')`)
-    const mutationID = await h.page.evaluate(`window.modelReplayStore.state().mutations.find(item=>item.state==='failed').id`)
+    await waitForOperation(h.relay, "session.prompt")
     h.external({ providerID: "openai", id: "model-a", profile: "profileB" })
     await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo.model.profile === 'profileB'`)
+    await wait(h.page, `window.modelReplayStore.state().mutations.some(item=>item.state==='failed')`)
+    const mutationID = await h.page.evaluate(`window.modelReplayStore.state().mutations.find(item=>item.state==='failed').id`)
     await h.page.evaluate(`window.modelReplayStore.retryMutation(${JSON.stringify(mutationID)})`)
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
     expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
@@ -620,9 +618,9 @@ test("two Sessions retain independent profile picks and drafts across composer s
   const session = (id: string) => ({ id, title: id, agent: "god", model: current.get(id), time: { created: 1, updated: 2 } })
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a", "ses_b"],
-    snapshot: (id) => ({ session: session(id), messages: [], watermark: { type: "log.synced", aggregateID: id, seq: 0 } }),
+    snapshot: (id) => ({ sourceEpoch: "epoch_1", session: session(id), messages: [], watermark: { type: "log.synced", aggregateID: id, seq: 0 } }),
     handler: (request) => {
-      if (request.operation === "session.catalog") return { ok: true, value: { defaultModel: { providerID: "openai", id: "model-a" }, agents: [{ id: "god", name: "God", mode: "primary" }], models, commands: [], skills: [], references: [], resources: [] } }
+      if (request.operation === "catalog.get") return { ok: true, value: { defaultModel: { providerID: "openai", id: "model-a" }, agents: [{ id: "god", name: "God", mode: "primary", hidden: false }], models, commands: [], skills: [], references: [], resources: [] } }
       if (request.operation === "session.list") return { ok: true, value: { data: [...current.keys()].map(session), cursor: {} } }
       if (request.operation === "session.get") return { ok: true, value: { data: session(request.sessionID!) } }
       if (request.operation === "session.switchModel") {
@@ -728,7 +726,7 @@ test("a confirmed local choice releases its override, an external model owns lat
     h.refuse()
     await choose(h.page, "Model A")
     await send(h.page, "Retain on refusal")
-    await wait(h.page, `window.modelReplayStore.state().mutations.some(mutation=>mutation.kind==='prompt' && mutation.state==='failed' && mutation.detail==='Switch refused')`)
+    await wait(h.page, `window.modelReplayStore.state().mutations.some(mutation=>mutation.kind==='prompt' && mutation.state==='failed' && mutation.detail==='Model switch refused. Switch refused')`)
     expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(2)
     expect(await h.page.evaluate(`window.modelReplayStore.state().mutations.find(mutation=>mutation.state==='failed')?.input.text`)).toBe("Retain on refusal")
   } finally { await h.close() }
@@ -758,7 +756,7 @@ test("an omitted effort stays unselected with authoritative diagnostics and no i
   const h = await harness({ providerID: "openai", id: "model-a" })
   try {
     const sample = { model: h.current(), tokens: 12, durationNs: 2_000_000_000, tokensPerSecond: 6 }
-    h.relay.pushEvent("ses_a", { type: "session.diagnostics.updated", data: { sessionID: "ses_a", diagnostics: { model: h.current(), context: { total: 800, limit: 2_000 }, generationSpeed: { latest: sample, recent: [sample] } } } })
+    h.relay.pushEvent("ses_a", { type: "session.diagnostics.updated", data: { sessionID: "ses_a", diagnostics: { model: h.current(), context: { total: 800, limit: 2_000, remaining: 1_200, percent: 40 }, tokens: { uncachedInput: 800, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, cache: { mechanism: "none", eligible: 800, readReported: false, writeReported: false }, generationSpeed: { latest: sample, recent: [sample] } } } })
     await wait(h.page, `window.modelReplayStore.state().view.contextWindow?.used === 800`)
     expect(await h.page.evaluate(`document.querySelector('.model-control__effort')?.textContent ?? null`)).toBe(null)
     expect(await h.page.evaluate(`document.querySelector('.composer__speed')?.textContent ?? ''`)).toContain("6 tok/s")

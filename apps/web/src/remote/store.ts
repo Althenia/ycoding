@@ -3346,7 +3346,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const selectedWorkspaceID = groups.some((group) => group.id === container.state.selectedWorkspaceID)
       ? container.state.selectedWorkspaceID : groups[0]?.id
     const sameWorkspace = selectedWorkspaceID === container.state.selectedWorkspaceID
-    const pageToken = sameWorkspace ? token : ++sessionsToken
+    const pageToken = sameWorkspace && loadingPageToken !== token ? token : ++sessionsToken
     if (!sameWorkspace) sessionPages = []
     setState({ ...recoveredConnection(owner), sessionGroups: groups, selectedWorkspaceID,
       carouselSessions: container.state.carouselSessions?.map((row) => ({ ...row, workspaceName: groups.find((group) =>
@@ -3404,6 +3404,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     cancelSearch?.()
     cancelSearch = undefined
+    if (loadingPageToken !== undefined) {
+      sessionsToken += 1
+      loadingPageToken = undefined
+    }
     void refreshSessionGroups(owner)
     const sessionID = container.state.activeSessionID
     if (sessionID !== undefined && selectionReadyToken === selectionToken && subscribedSessionID === sessionID) {
@@ -4007,7 +4011,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
                 : view?.id === sessionID ? view.model : undefined
               const modelChanged = knownModel === undefined || model === undefined || model.id !== knownModel.id || model.providerID !== knownModel.providerID ||
                 model.variant !== knownModel.variant || model.profile !== knownModel.profile
-              if (modelChanged) prerequisite.completed = false
+              if (modelChanged) {
+                if (prerequisite.force) {
+                  if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, "failed", "Model switch refused. Another client changed the Session model before this input was admitted.")
+                  return
+                }
+                prerequisite.completed = false
+              }
             }
             const agentChanged = prerequisite.operation === "session.switchAgent" && prerequisite.input.agent !== view?.agent
             if (agentChanged) prerequisite.completed = false
